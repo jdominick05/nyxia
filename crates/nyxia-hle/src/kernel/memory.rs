@@ -474,12 +474,251 @@ pub(super) struct PinnedRange {
     pub(super) writable: bool,
 }
 
+/// Result of resolving a guest virtual address range `[va .. va + size)` through live
+/// `UpdatePageMappingsX` physical-page aliases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackingAlias {
+    /// No byte of `[va .. va + size)` overlaps any live `UpdatePageMappingsX` alias destination
+    /// (regular memory, static `MEM_PHYSICAL`, or unmapped outside tracked aliases).
+    NotAliased,
+    /// The entire `[va .. va + size)` lies within a single contiguous `UpdatePageMappingsX`
+    /// destination run aliasing `[backing_va .. backing_va + size)` inside a stable physical
+    /// backing pool, and that backing range is not itself an active alias destination.
+    ContiguousBacking {
+        /// Corresponding guest virtual address in the stable physical backing pool.
+        backing_va: u64,
+    },
+    /// `[va .. va + size)` overlaps at least one live `UpdatePageMappingsX` alias destination
+    /// (or chains through another aliased destination), so it cannot be covered by a single
+    /// contiguous stable backing run.
+    NonContiguousOrUnmapped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BackingAliasRun {
+    /// Non-zero byte length of this contiguous alias run.
+    pub(super) len: u64,
+    /// Corresponding backing-pool guest virtual address for `dest_start`.
+    pub(super) backing_start: u64,
+}
+
+/// Coalescing interval map tracking live `UpdatePageMappingsX` `[dest_start .. dest_end) ->
+/// backing_start` physical-page aliases.
+///
+/// Invariants:
+/// - Every entry `(dest_start, BackingAliasRun { len, backing_start })` satisfies `len > 0`,
+///   `dest_start.checked_add(len).is_some()`, and `backing_start.checked_add(len).is_some()`.
+/// - All destination intervals `[dest_start .. dest_start + len)` are pairwise disjoint.
+/// - Adjacent entries `(d1, r1)` and `(d2, r2)` with `d1 + r1.len == d2` never satisfy
+///   `r1.backing_start + r1.len == r2.backing_start` (such runs are always coalesced).
+#[derive(Debug, Default)]
+pub(super) struct BackingAliasTable {
+    entries: BTreeMap<u64, BackingAliasRun>,
+}
+
+impl BackingAliasTable {
+    /// Remove and split any tracked alias intervals whose destination overlaps
+    /// `[range_start .. range_end)`.
+    pub(super) fn remove_dest_range(&mut self, range_start: u64, range_end: u64) {
+        if range_start >= range_end || self.entries.is_empty() {
+            return;
+        }
+        let mut overlapping: Vec<(u64, BackingAliasRun)> = Vec::new();
+        if let Some((&prev_start, &prev_run)) = self.entries.range(..range_start).next_back()
+            && prev_start.saturating_add(prev_run.len) > range_start
+        {
+            overlapping.push((prev_start, prev_run));
+        }
+        for (&start, &run) in self.entries.range(range_start..range_end) {
+            overlapping.push((start, run));
+        }
+        for (start, run) in overlapping {
+            self.entries.remove(&start);
+            let end = start.saturating_add(run.len);
+            if start < range_start {
+                self.entries.insert(
+                    start,
+                    BackingAliasRun {
+                        len: range_start - start,
+                        backing_start: run.backing_start,
+                    },
+                );
+            }
+            if end > range_end {
+                let delta = range_end - start;
+                self.entries.insert(
+                    range_end,
+                    BackingAliasRun {
+                        len: end - range_end,
+                        backing_start: run.backing_start.saturating_add(delta),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Remove and split any tracked alias intervals whose backing range overlaps
+    /// `[range_start .. range_end)`.
+    ///
+    /// Called on backing-side teardown/overwrite (`VirtualFree`, `MEM_DECOMMIT`,
+    /// `XMemUnmapPhysicalPages`, `XMemMapPhysicalPages`) so freed-and-reused backing VAs never
+    /// silently re-alias stale destinations.
+    pub(super) fn remove_backing_range(&mut self, range_start: u64, range_end: u64) {
+        if range_start >= range_end || self.entries.is_empty() {
+            return;
+        }
+        let affected: Vec<(u64, BackingAliasRun)> = self
+            .entries
+            .iter()
+            .filter_map(|(&dest_start, &run)| {
+                let b_start = run.backing_start;
+                let b_end = b_start.saturating_add(run.len);
+                (b_start < range_end && b_end > range_start).then_some((dest_start, run))
+            })
+            .collect();
+        for (dest_start, run) in affected {
+            self.entries.remove(&dest_start);
+            let b_start = run.backing_start;
+            let b_end = b_start.saturating_add(run.len);
+            let ov_start = b_start.max(range_start);
+            let ov_end = b_end.min(range_end);
+            if ov_start > b_start {
+                self.entries.insert(
+                    dest_start,
+                    BackingAliasRun {
+                        len: ov_start - b_start,
+                        backing_start: b_start,
+                    },
+                );
+            }
+            if ov_end < b_end {
+                let delta = ov_end - b_start;
+                self.entries.insert(
+                    dest_start.saturating_add(delta),
+                    BackingAliasRun {
+                        len: b_end - ov_end,
+                        backing_start: ov_end,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Drop/split every alias interval whose destination OR backing range overlaps
+    /// `[range_start .. range_end)`.
+    pub(super) fn clear_range(&mut self, range_start: u64, range_end: u64) {
+        self.remove_dest_range(range_start, range_end);
+        self.remove_backing_range(range_start, range_end);
+    }
+
+    /// Insert `[dest_start .. dest_start + len) -> backing_start`, replacing any overlapping
+    /// destination intervals and coalescing contiguous left/right neighbors.
+    pub(super) fn insert_and_coalesce(&mut self, dest_start: u64, backing_start: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let Some(dest_end) = dest_start.checked_add(len) else {
+            return;
+        };
+        if backing_start.checked_add(len).is_none() {
+            return;
+        }
+        self.remove_dest_range(dest_start, dest_end);
+
+        let mut merged_dest = dest_start;
+        let mut merged_backing = backing_start;
+        let mut merged_len = len;
+
+        if let Some((&prev_dest, &prev_run)) = self.entries.range(..merged_dest).next_back()
+            && prev_dest.checked_add(prev_run.len) == Some(merged_dest)
+            && prev_run.backing_start.checked_add(prev_run.len) == Some(merged_backing)
+        {
+            merged_dest = prev_dest;
+            merged_backing = prev_run.backing_start;
+            merged_len = prev_run.len.saturating_add(merged_len);
+        }
+
+        if let Some(merged_end) = merged_dest.checked_add(merged_len)
+            && let Some((&next_dest, &next_run)) = self.entries.range(merged_end..).next()
+            && next_dest == merged_end
+            && merged_backing.checked_add(merged_len) == Some(next_run.backing_start)
+        {
+            self.entries.remove(&next_dest);
+            merged_len = merged_len.saturating_add(next_run.len);
+        }
+
+        self.entries.insert(
+            merged_dest,
+            BackingAliasRun {
+                len: merged_len,
+                backing_start: merged_backing,
+            },
+        );
+    }
+
+    /// Return `true` if any active alias destination interval overlaps `[start .. end)`.
+    #[inline]
+    fn has_overlapping_dest(&self, start: u64, end: u64) -> bool {
+        if start >= end || self.entries.is_empty() {
+            return false;
+        }
+        self.entries
+            .range(..end)
+            .next_back()
+            .is_some_and(|(&d, run)| d.saturating_add(run.len) > start)
+    }
+
+    /// Resolve `[va .. va + size)` through live destination -> backing alias intervals.
+    pub(super) fn resolve(&self, va: u64, size: u64) -> BackingAlias {
+        if va == 0 || size == 0 || self.entries.is_empty() {
+            return BackingAlias::NotAliased;
+        }
+        let Some(end) = va.checked_add(size) else {
+            let overlaps = self
+                .entries
+                .range(..=va)
+                .next_back()
+                .is_some_and(|(&d, r)| d.saturating_add(r.len) > va)
+                || self.entries.range(va..).next().is_some();
+            return if overlaps {
+                BackingAlias::NonContiguousOrUnmapped
+            } else {
+                BackingAlias::NotAliased
+            };
+        };
+        let Some((&dest_start, &run)) = self.entries.range(..end).next_back() else {
+            return BackingAlias::NotAliased;
+        };
+        let dest_end = dest_start.saturating_add(run.len);
+        if dest_end <= va {
+            return BackingAlias::NotAliased;
+        }
+        if va < dest_start || end > dest_end {
+            return BackingAlias::NonContiguousOrUnmapped;
+        }
+        let offset = va - dest_start;
+        let Some(backing_va) = run.backing_start.checked_add(offset) else {
+            return BackingAlias::NonContiguousOrUnmapped;
+        };
+        let Some(backing_end) = backing_va.checked_add(size) else {
+            return BackingAlias::NonContiguousOrUnmapped;
+        };
+        // Reject chained aliases where the resolved backing range is itself an active
+        // `UpdatePageMappingsX` destination, ensuring pins land only on stable pool VAs.
+        if self.has_overlapping_dest(backing_va, backing_end) {
+            return BackingAlias::NonContiguousOrUnmapped;
+        }
+        BackingAlias::ContiguousBacking { backing_va }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct VirtualMemoryState {
     pub(super) allocations: BTreeMap<usize, GuestAllocation>,
     pub(super) reservations: HashMap<usize, HostReservation>,
     pub(super) pinned_ranges: Vec<PinnedRange>,
     pub(super) next_pin_id: u64,
+    pub(super) page_mapping_aliases: BackingAliasTable,
 }
 
 impl VirtualMemoryState {
@@ -962,6 +1201,9 @@ impl KernelContext {
             );
         }
         alloc.set_physical_runs(rel_offset, total_len, runs);
+        guard
+            .page_mapping_aliases
+            .clear_range(addr as u64, end as u64);
         set_last_error(ERROR_SUCCESS);
         PhysicalMapTargetOutcome::Mapped
     }
@@ -1032,6 +1274,9 @@ impl KernelContext {
         let last_idx = (rel_offset + total_len) / page_size;
         alloc.set_range_state(first_idx..last_idx, PageState::UNCOMMITTED);
         alloc.clear_physical_range(rel_offset, rel_offset + total_len);
+        guard
+            .page_mapping_aliases
+            .clear_range(addr as u64, end as u64);
         set_last_error(ERROR_SUCCESS);
         PhysicalMapTargetOutcome::Mapped
     }
@@ -1064,6 +1309,16 @@ impl KernelContext {
         alloc.resolve_physical_subrange(rel_offset, total_len)
     }
 
+    /// Resolve `[va .. va + size)` through live `UpdatePageMappingsX` physical-page aliases.
+    #[must_use]
+    pub fn resolve_backing_alias(&self, va: u64, size: u64) -> BackingAlias {
+        let guard = self
+            .virtual_memory
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.page_mapping_aliases.resolve(va, size)
+    }
+
     /// Atomically validate and apply a batch of Xbox GPU virtual-memory page mapping operations.
     ///
     /// Every destination range and source backing range is validated and resolved under the
@@ -1080,6 +1335,7 @@ impl KernelContext {
                 rel_offset: usize,
                 total_len: usize,
                 page_size: usize,
+                backing_va: u64,
                 runs: Vec<PhysicalMapping>,
             },
             Unmap {
@@ -1201,6 +1457,7 @@ impl KernelContext {
                         rel_offset: dest - dest_base,
                         total_len,
                         page_size,
+                        backing_va,
                         runs,
                     });
                 }
@@ -1285,6 +1542,7 @@ impl KernelContext {
                     rel_offset,
                     total_len,
                     page_size,
+                    backing_va,
                     runs,
                 } => {
                     let Some(host_region) = guard.host_region_for(reservation_base) else {
@@ -1349,6 +1607,16 @@ impl KernelContext {
                         );
                     }
                     alloc.set_physical_runs(rel_offset, total_len, &runs);
+                    let dest_start = (dest_base + rel_offset) as u64;
+                    let dest_end = dest_start.saturating_add(total_len as u64);
+                    guard
+                        .page_mapping_aliases
+                        .remove_backing_range(dest_start, dest_end);
+                    guard.page_mapping_aliases.insert_and_coalesce(
+                        dest_start,
+                        backing_va,
+                        total_len as u64,
+                    );
                 }
                 PreparedOp::Unmap {
                     dest_base,
@@ -1399,6 +1667,9 @@ impl KernelContext {
                     let last_idx = (rel_offset + total_len) / page_size;
                     alloc.set_range_state(first_idx..last_idx, PageState::UNCOMMITTED);
                     alloc.clear_physical_range(rel_offset, rel_offset + total_len);
+                    let dest_start = (dest_base + rel_offset) as u64;
+                    let dest_end = dest_start.saturating_add(total_len as u64);
+                    guard.page_mapping_aliases.clear_range(dest_start, dest_end);
                 }
             }
         }
@@ -1772,6 +2043,9 @@ impl KernelContext {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
             };
+            guard
+                .page_mapping_aliases
+                .clear_range(alloc_base as u64, alloc_end as u64);
             drop(guard);
             if let Some(region) = host_region_to_free
                 && self.memory.free(region).is_err()
@@ -1870,6 +2144,9 @@ impl KernelContext {
                     alloc_mut.was_placeholder = false;
                     alloc_mut.is_physical = false;
                 }
+                guard
+                    .page_mapping_aliases
+                    .clear_range(addr as u64, (addr + total_size) as u64);
                 set_last_error(ERROR_SUCCESS);
                 return true;
             }
@@ -2007,6 +2284,9 @@ impl KernelContext {
                     alloc.clear_physical_range(page_start, page_end);
                 }
             }
+            guard
+                .page_mapping_aliases
+                .clear_range((base + page_start) as u64, (base + page_end) as u64);
             set_last_error(ERROR_SUCCESS);
             return true;
         }
@@ -2653,5 +2933,367 @@ mod physical_backing_tests {
         clear_hle_trace();
         assert!(!ctx.apply_xbox_page_mappings(&[op]));
         assert_eq!(recent_xbox_page_mapping_traces().len(), 1);
+    }
+
+    #[test]
+    fn backing_alias_map_unmap_partial_remap_coalesce_chain_and_teardown() {
+        use super::{BackingAlias, MEM_DECOMMIT};
+
+        let ctx = test_kernel();
+        let g = ALLOCATION_GRANULARITY;
+        let g64 = g as u64;
+        let pages = 6usize;
+        let total = pages * g;
+
+        let backing = ctx.virtual_alloc_physical(0, total, 0);
+        let dest = ctx.virtual_alloc_physical(0, total, 0);
+        let dest2 = ctx.virtual_alloc_physical(0, 2 * g, 0);
+        assert!(backing != 0 && dest != 0 && dest2 != 0);
+
+        let sec = Arc::new(PhysicalSection::allocate(total).unwrap());
+        let init_run = PhysicalMapping {
+            va_offset: 0,
+            len: total,
+            section: Arc::clone(&sec),
+            section_offset: 0,
+        };
+        assert_eq!(
+            ctx.map_physical_runs(backing, total, &[init_run]),
+            PhysicalMapTargetOutcome::Mapped
+        );
+
+        // Unaliased queries return NotAliased (including static MEM_PHYSICAL backing pool).
+        assert_eq!(ctx.resolve_backing_alias(0, 256), BackingAlias::NotAliased);
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64, 0),
+            BackingAlias::NotAliased
+        );
+        assert_eq!(
+            ctx.resolve_backing_alias(backing as u64, 256),
+            BackingAlias::NotAliased
+        );
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64, 256),
+            BackingAlias::NotAliased
+        );
+
+        // 1. Map dest[0..4) -> backing[0..4) in two separate contiguous calls -> coalesces into
+        //    a single contiguous interval covering straddling spans.
+        assert!(ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest as u64,
+            backing_va: backing as u64,
+            byte_len: 2 * g64,
+        }]));
+        assert!(ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest as u64 + 2 * g64,
+            backing_va: backing as u64 + 2 * g64,
+            byte_len: 2 * g64,
+        }]));
+        {
+            let guard = ctx.virtual_memory.read().unwrap();
+            assert_eq!(guard.page_mapping_aliases.entries.len(), 1);
+        }
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + 2 * g64 - 0x100, 0x200),
+            BackingAlias::ContiguousBacking {
+                backing_va: backing as u64 + 2 * g64 - 0x100,
+            }
+        );
+        // Span extending past mapped [0..4) into unmapped page 4 -> NonContiguousOrUnmapped.
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + 4 * g64 - 0x100, 0x200),
+            BackingAlias::NonContiguousOrUnmapped
+        );
+        // Unmapped page 4 wholly outside alias -> NotAliased.
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + 4 * g64, 0x100),
+            BackingAlias::NotAliased
+        );
+
+        // 2. Partial remap of interior page 1 -> backing[5] splits into 3 intervals:
+        //    page 1 resolves to backing[5], straddling boundaries return NonContiguousOrUnmapped.
+        assert!(ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest as u64 + g64,
+            backing_va: backing as u64 + 5 * g64,
+            byte_len: g64,
+        }]));
+        {
+            let guard = ctx.virtual_memory.read().unwrap();
+            assert_eq!(guard.page_mapping_aliases.entries.len(), 3);
+        }
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + g64 + 0x123, 0x40),
+            BackingAlias::ContiguousBacking {
+                backing_va: backing as u64 + 5 * g64 + 0x123,
+            }
+        );
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + g64 - 0x10, 0x20),
+            BackingAlias::NonContiguousOrUnmapped
+        );
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + 2 * g64 - 0x10, 0x20),
+            BackingAlias::NonContiguousOrUnmapped
+        );
+
+        // Remapping page 1 back to backing[1] coalesces left+right back into 1 interval.
+        assert!(ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest as u64 + g64,
+            backing_va: backing as u64 + g64,
+            byte_len: g64,
+        }]));
+        {
+            let guard = ctx.virtual_memory.read().unwrap();
+            assert_eq!(guard.page_mapping_aliases.entries.len(), 1);
+        }
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + g64 - 0x10, 0x20),
+            BackingAlias::ContiguousBacking {
+                backing_va: backing as u64 + g64 - 0x10,
+            }
+        );
+
+        // 3. Chained alias rejection: dest2[0..1) -> dest[0..1) -> backing[0..1).
+        //    dest[0] still resolves to backing[0], while dest2[0] is rejected as
+        //    NonContiguousOrUnmapped because its backing (`dest`) is itself an alias destination.
+        assert!(ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest2 as u64,
+            backing_va: dest as u64,
+            byte_len: g64,
+        }]));
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + 0x40, 0x80),
+            BackingAlias::ContiguousBacking {
+                backing_va: backing as u64 + 0x40,
+            }
+        );
+        assert_eq!(
+            ctx.resolve_backing_alias(dest2 as u64 + 0x40, 0x80),
+            BackingAlias::NonContiguousOrUnmapped
+        );
+
+        // 4. Failed multi-op validation leaves alias table completely untouched.
+        assert!(!ctx.apply_xbox_page_mappings(&[
+            PhysicalPageMappingOp::Unmap {
+                dest_va: dest as u64,
+                byte_len: g64,
+            },
+            PhysicalPageMappingOp::Map {
+                dest_va: dest as u64 + g64,
+                backing_va: 0, // invalid -> fails validation phase
+                byte_len: g64,
+            },
+        ]));
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + 0x40, 0x80),
+            BackingAlias::ContiguousBacking {
+                backing_va: backing as u64 + 0x40,
+            }
+        );
+
+        // 5. Unmapping dest[0..1) drops both dest[0] (dest side) and dest2[0] (backing side).
+        assert!(
+            ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Unmap {
+                dest_va: dest as u64,
+                byte_len: g64,
+            }])
+        );
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + 0x40, 0x80),
+            BackingAlias::NotAliased
+        );
+        assert_eq!(
+            ctx.resolve_backing_alias(dest2 as u64 + 0x40, 0x80),
+            BackingAlias::NotAliased
+        );
+        // dest[1..4) survived intact.
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + g64 + 0x40, 0x80),
+            BackingAlias::ContiguousBacking {
+                backing_va: backing as u64 + g64 + 0x40,
+            }
+        );
+
+        // 6. Backing-side unmap (`XMemUnmapPhysicalPages` -> `unmap_physical_range`) splits
+        //    dest[1..4) by dropping backing[2], leaving dest[1] and dest[3] intact.
+        assert_eq!(
+            ctx.unmap_physical_range(backing + 2 * g, g),
+            PhysicalMapTargetOutcome::Mapped
+        );
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + g64 + 0x40, 0x80),
+            BackingAlias::ContiguousBacking {
+                backing_va: backing as u64 + g64 + 0x40,
+            }
+        );
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + 2 * g64 + 0x40, 0x80),
+            BackingAlias::NotAliased
+        );
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + 3 * g64 + 0x40, 0x80),
+            BackingAlias::ContiguousBacking {
+                backing_va: backing as u64 + 3 * g64 + 0x40,
+            }
+        );
+
+        // 7. Backing-side overwrite via `map_physical_runs` clears aliases for the overwritten
+        //    backing page (`backing[1]`), while leaving `dest[3]` intact.
+        let sec2 = Arc::new(PhysicalSection::allocate(g).unwrap());
+        assert_eq!(
+            ctx.map_physical_runs(
+                backing + g,
+                g,
+                &[PhysicalMapping {
+                    va_offset: 0,
+                    len: g,
+                    section: sec2,
+                    section_offset: 0,
+                }],
+            ),
+            PhysicalMapTargetOutcome::Mapped
+        );
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + g64 + 0x40, 0x80),
+            BackingAlias::NotAliased
+        );
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + 3 * g64 + 0x40, 0x80),
+            BackingAlias::ContiguousBacking {
+                backing_va: backing as u64 + 3 * g64 + 0x40,
+            }
+        );
+
+        // 8. `VirtualFree(MEM_RELEASE)` on the backing pool clears all remaining aliases whose
+        //    backing resided inside that freed reservation so a later allocation reusing the same
+        //    VA cannot silently re-alias stale destinations.
+        assert!(ctx.virtual_free(backing, 0, MEM_RELEASE));
+        assert_eq!(
+            ctx.resolve_backing_alias(dest as u64 + 3 * g64 + 0x40, 0x80),
+            BackingAlias::NotAliased
+        );
+
+        // 9. `VirtualFree(MEM_DECOMMIT)` clears aliases covering the decommitted range.
+        let backing2 = ctx.virtual_alloc_physical(0, g, 0);
+        let dest3 = ctx.virtual_alloc_physical(0, g, 0);
+        let sec3 = Arc::new(PhysicalSection::allocate(g).unwrap());
+        assert_eq!(
+            ctx.map_physical_runs(
+                backing2,
+                g,
+                &[PhysicalMapping {
+                    va_offset: 0,
+                    len: g,
+                    section: sec3,
+                    section_offset: 0,
+                }],
+            ),
+            PhysicalMapTargetOutcome::Mapped
+        );
+        assert!(ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest3 as u64,
+            backing_va: backing2 as u64,
+            byte_len: g64,
+        }]));
+        assert_eq!(
+            ctx.resolve_backing_alias(dest3 as u64, 0x100),
+            BackingAlias::ContiguousBacking {
+                backing_va: backing2 as u64,
+            }
+        );
+        assert!(ctx.virtual_free(backing2, g, MEM_DECOMMIT));
+        assert_eq!(
+            ctx.resolve_backing_alias(dest3 as u64, 0x100),
+            BackingAlias::NotAliased
+        );
+
+        assert!(ctx.virtual_free(dest, 0, MEM_RELEASE));
+        assert!(ctx.virtual_free(dest2, 0, MEM_RELEASE));
+        assert!(ctx.virtual_free(dest3, 0, MEM_RELEASE));
+        assert!(ctx.virtual_free(backing2, 0, MEM_RELEASE));
+    }
+
+    #[test]
+    fn backing_alias_concurrent_query_vs_remap_never_observes_torn_state() {
+        use super::BackingAlias;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ctx = test_kernel();
+        let g = ALLOCATION_GRANULARITY;
+        let g64 = g as u64;
+        let backing = ctx.virtual_alloc_physical(0, 4 * g, 0);
+        let dest = ctx.virtual_alloc_physical(0, 2 * g, 0);
+        assert!(backing != 0 && dest != 0);
+
+        let sec = Arc::new(PhysicalSection::allocate(4 * g).unwrap());
+        assert_eq!(
+            ctx.map_physical_runs(
+                backing,
+                4 * g,
+                &[PhysicalMapping {
+                    va_offset: 0,
+                    len: 4 * g,
+                    section: sec,
+                    section_offset: 0,
+                }],
+            ),
+            PhysicalMapTargetOutcome::Mapped
+        );
+        assert!(ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest as u64,
+            backing_va: backing as u64,
+            byte_len: 2 * g64,
+        }]));
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_ctx = Arc::clone(&ctx);
+        let reader_done = Arc::clone(&done);
+        let b0 = backing as u64;
+        let b2 = backing as u64 + 2 * g64;
+        let d0 = dest as u64;
+
+        let reader = std::thread::spawn(move || {
+            let mut iters = 0usize;
+            while !reader_done.load(Ordering::Acquire) || iters < 64 {
+                let res = reader_ctx.resolve_backing_alias(d0 + 0x100, 2 * g64 - 0x200);
+                // Every atomic batch maps all 2 pages contiguously to either b0 or b2 (or
+                // unmaps both together), so a torn half-remapped NonContiguousOrUnmapped state
+                // must never be observed.
+                let ok = match res {
+                    BackingAlias::NotAliased => true,
+                    BackingAlias::ContiguousBacking { backing_va } => {
+                        backing_va == b0 + 0x100 || backing_va == b2 + 0x100
+                    }
+                    BackingAlias::NonContiguousOrUnmapped => false,
+                };
+                assert!(
+                    ok,
+                    "unexpected alias resolution during concurrent atomic remap: {res:?}"
+                );
+                iters += 1;
+            }
+        });
+
+        for i in 0..80 {
+            let target_backing = if i % 2 == 0 { b2 } else { b0 };
+            assert!(ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+                dest_va: d0,
+                backing_va: target_backing,
+                byte_len: 2 * g64,
+            }]));
+            if i % 7 == 0 {
+                assert!(
+                    ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Unmap {
+                        dest_va: d0,
+                        byte_len: 2 * g64,
+                    }])
+                );
+            }
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+
+        assert!(ctx.virtual_free(dest, 0, MEM_RELEASE));
+        assert!(ctx.virtual_free(backing, 0, MEM_RELEASE));
     }
 }

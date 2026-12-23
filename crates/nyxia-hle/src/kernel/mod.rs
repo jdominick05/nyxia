@@ -15,7 +15,9 @@ pub(crate) use self::fs::{
     parse_guest_path_route,
 };
 pub(crate) use self::memory::PhysicalMapTargetOutcome;
-pub use self::memory::{PhysicalPageMappingOp, VirtualAllocationInfo, VirtualRangePin};
+pub use self::memory::{
+    BackingAlias, PhysicalPageMappingOp, VirtualAllocationInfo, VirtualRangePin,
+};
 pub(crate) use self::threads::WorkerContextGuard;
 #[cfg(test)]
 use self::threads::{MIN_GUEST_THREAD_STACK_BYTES, effective_guest_thread_stack_size};

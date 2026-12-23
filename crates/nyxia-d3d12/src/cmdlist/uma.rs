@@ -1,13 +1,12 @@
 //! `BufferAddressRegistry`, `UmaAutoImporter`, `GuestVaSync` fallback, and UMA slab aliasing.
 
-use crate::device::{SparseRemappedIntervalSet, SparseRemappedReservations};
+use crate::exports::{BackingAlias, BackingAliasResolver};
 use crate::resource::{
     ExternalHostImportBacking, ResourceInner, is_committed_readable_guest_range,
     is_readable_page_protection, range_touches_physical_allocation,
 };
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{BufferId, GpuError, HostGpu};
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use super::copy::align_up_u64;
@@ -17,9 +16,42 @@ use super::copy::align_up_u64;
 #[derive(Default)]
 pub struct BufferAddressRegistry {
     entries: RwLock<Vec<(u64, u64, BufferId)>>,
+    backing_alias_resolver: Option<BackingAliasResolver>,
 }
 
 impl BufferAddressRegistry {
+    /// Construct a new [`BufferAddressRegistry`] with an optional live `UpdatePageMappingsX`
+    /// backing-VA alias resolver.
+    pub(crate) fn with_backing_alias_resolver(
+        backing_alias_resolver: Option<BackingAliasResolver>,
+    ) -> Self {
+        Self {
+            entries: RwLock::new(Vec::new()),
+            backing_alias_resolver,
+        }
+    }
+
+    /// Translate `[address .. address + min_span)` through the live `UpdatePageMappingsX`
+    /// backing-alias resolver before consulting `self.entries`:
+    /// - `ContiguousBacking { backing_va }`: resolve against `backing_va` in the stable backing
+    ///   pool so remapping `dest_va` from `backing_A` to `backing_B` immediately resolves to
+    ///   `backing_B` with zero stale cache hits.
+    /// - `NotAliased` / `NonContiguousOrUnmapped`: resolve against `address` directly (matching
+    ///   static entries or transient-pinned `GuestVaSync` fallback buffers).
+    #[inline]
+    fn translate_lookup_va(&self, address: u64, min_span: u64) -> u64 {
+        if address == 0 {
+            return 0;
+        }
+        let Some(resolver) = self.backing_alias_resolver.as_ref() else {
+            return address;
+        };
+        match resolver(address, min_span.max(1)) {
+            BackingAlias::ContiguousBacking { backing_va } => backing_va,
+            BackingAlias::NotAliased | BackingAlias::NonContiguousOrUnmapped => address,
+        }
+    }
+
     /// Register a buffer's `(gpu_address, size, id)`.
     pub fn insert(&self, address: u64, size: u64, id: BufferId) {
         if address != 0 && size != 0 {
@@ -41,8 +73,7 @@ impl BufferAddressRegistry {
             .retain(|&(_, _, entry_id)| entry_id != id);
     }
 
-    /// Resolve a GPU virtual address to `(BufferId, offset, remaining_size)`.
-    pub fn resolve(&self, address: u64) -> Option<(BufferId, u64, u64)> {
+    pub(super) fn resolve_raw(&self, address: u64) -> Option<(BufferId, u64, u64)> {
         let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
         for &(base, size, id) in guard.iter().rev() {
             if address >= base && address < base.saturating_add(size) {
@@ -53,9 +84,11 @@ impl BufferAddressRegistry {
         None
     }
 
-    /// Resolve a GPU virtual address to `(BufferId, offset, remaining_size)`, preferring the
-    /// newest entry whose `remaining_size >= min_span`.
-    pub fn resolve_covering(&self, address: u64, min_span: u64) -> Option<(BufferId, u64, u64)> {
+    pub(super) fn resolve_covering_raw(
+        &self,
+        address: u64,
+        min_span: u64,
+    ) -> Option<(BufferId, u64, u64)> {
         let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
         for &(base, size, id) in guard.iter().rev() {
             if address >= base && address < base.saturating_add(size) {
@@ -69,20 +102,17 @@ impl BufferAddressRegistry {
         None
     }
 
-    /// Resolve a guest GPU virtual address to its live host buffer device address and remaining
-    /// byte count.
-    ///
-    /// Returns `None` if `gpu_va` is unregistered, the host reports an error or zero device
-    /// address for the backing buffer, or `base + offset` overflows.
-    pub fn resolve_host_address(&self, host: &dyn HostGpu, gpu_va: u64) -> Option<(u64, u64)> {
-        let (buf_id, offset, rem) = self.resolve(gpu_va)?;
+    pub(super) fn resolve_host_address_raw(
+        &self,
+        host: &dyn HostGpu,
+        gpu_va: u64,
+    ) -> Option<(u64, u64)> {
+        let (buf_id, offset, rem) = self.resolve_raw(gpu_va)?;
         let base = host.buffer_address(buf_id).ok().filter(|&b| b != 0)?;
         base.checked_add(offset).map(|addr| (addr, rem))
     }
 
-    /// Resolve a guest GPU virtual address to its live host buffer device address and remaining
-    /// byte count, preferring the newest entry whose `remaining_size >= min_span`.
-    pub fn resolve_host_address_covering(
+    pub(super) fn resolve_host_address_covering_raw(
         &self,
         host: &dyn HostGpu,
         gpu_va: u64,
@@ -104,6 +134,41 @@ impl BufferAddressRegistry {
         }
         None
     }
+
+    /// Resolve a GPU virtual address to `(BufferId, offset, remaining_size)`.
+    pub fn resolve(&self, address: u64) -> Option<(BufferId, u64, u64)> {
+        let effective = self.translate_lookup_va(address, 1);
+        self.resolve_raw(effective)
+    }
+
+    /// Resolve a GPU virtual address to `(BufferId, offset, remaining_size)`, preferring the
+    /// newest entry whose `remaining_size >= min_span`.
+    pub fn resolve_covering(&self, address: u64, min_span: u64) -> Option<(BufferId, u64, u64)> {
+        let effective = self.translate_lookup_va(address, min_span);
+        self.resolve_covering_raw(effective, min_span)
+    }
+
+    /// Resolve a guest GPU virtual address to its live host buffer device address and remaining
+    /// byte count.
+    ///
+    /// Returns `None` if `gpu_va` is unregistered, the host reports an error or zero device
+    /// address for the backing buffer, or `base + offset` overflows.
+    pub fn resolve_host_address(&self, host: &dyn HostGpu, gpu_va: u64) -> Option<(u64, u64)> {
+        let effective = self.translate_lookup_va(gpu_va, 1);
+        self.resolve_host_address_raw(host, effective)
+    }
+
+    /// Resolve a guest GPU virtual address to its live host buffer device address and remaining
+    /// byte count, preferring the newest entry whose `remaining_size >= min_span`.
+    pub fn resolve_host_address_covering(
+        &self,
+        host: &dyn HostGpu,
+        gpu_va: u64,
+        min_span: u64,
+    ) -> Option<(u64, u64)> {
+        let effective = self.translate_lookup_va(gpu_va, min_span);
+        self.resolve_host_address_covering_raw(host, effective, min_span)
+    }
 }
 
 /// Maximum default byte span of an Xbox UMA auto-import slab window (4 GiB).
@@ -112,14 +177,13 @@ impl BufferAddressRegistry {
 /// down to granularity when non-zero) so contiguous committed Xbox UMA arenas import as a single
 /// slab instead of fragmenting.
 pub(crate) const MAX_UMA_AUTO_IMPORT_WINDOW: u64 = 4 * 1024 * 1024 * 1024;
-/// Maximum default byte span of a static (non-sparse-remapped) `MEM_PHYSICAL` UMA auto-import
-/// slab window (16 MiB).
+/// Maximum default byte span of a `MEM_PHYSICAL` UMA auto-import slab window (16 MiB).
 ///
-/// Large enough for thousands of neighboring CBVs/VBs/IBs sharing pages in a multi-GiB
-/// `MEM_PHYSICAL` arena to coalesce into clean zero-copy slabs (avoiding `import_overlap` and
-/// `GuestVaSync` fallback storms), while bounded so any later `UpdatePageMappingsX` remap only
-/// evicts the targeted subrange. Clamped by `self.max_window`, `allocation_base` boundaries, and
-/// clipped around recorded sparse-remapped intervals.
+/// Large enough for thousands of neighboring CBVs/VBs/IBs/placed buffers sharing pages in a
+/// multi-GiB `MEM_PHYSICAL` backing pool or static reservation to coalesce into clean zero-copy
+/// slabs (avoiding `import_overlap` and `GuestVaSync` fallback storms), while bounded so any
+/// rare first-time `UpdatePageMappingsX` targeting a previously static `MEM_PHYSICAL` range only
+/// evicts the targeted subrange. Clamped by `self.max_window` and `allocation_base` boundaries.
 pub(crate) const MAX_PHYSICAL_UMA_IMPORT_WINDOW: u64 = 16 * 1024 * 1024;
 /// Default alignment granularity for bounded Xbox UMA auto-import subrange windows (64 KiB).
 const UMA_AUTO_IMPORT_GRANULARITY: u64 = 64 * 1024;
@@ -427,10 +491,9 @@ pub(super) struct ImportedUmaSlab {
     pub(super) buf_id: BufferId,
     pub(super) pin: Box<dyn crate::exports::GuestMemoryPin>,
     pub(super) range_guard: crate::resource::HostImportRangeGuard,
-    /// `true` when this slab overlaps any `MEM_PHYSICAL` reservation.
-    ///
-    /// Physical slabs are never returned by `resolve_or_import_slab` (so no `ID3D12Resource`
-    /// aliases them) and may be evicted on demand by `UpdatePageMappingsX`.
+    /// `true` when this slab overlaps any `MEM_PHYSICAL` reservation (either a stable backing
+    /// pool or a static `MEM_PHYSICAL` allocation), so rare first-time `UpdatePageMappingsX`
+    /// eviction can quiesce and release it if a previously static physical range is targeted.
     pub(super) touches_physical: bool,
 }
 
@@ -473,11 +536,12 @@ pub struct UmaAutoImporter {
     pub(super) max_window: u64,
     pub(super) active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
     pub(super) upload_tracker: Option<Arc<crate::resource::UploadTracker>>,
-    pub(super) sparse_reservations: SparseRemappedReservations,
+    pub(super) backing_alias_resolver: Option<BackingAliasResolver>,
     /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss, paired
     /// with their base/size, lifetime pins, and non-overlap range reservations, plus bounded
     /// `GuestVaSync` fallback buffers for `import_overlap`, `no_import_align`,
-    /// `import_unsupported`, and `physical_range` spans. Also serializes concurrent auto-imports.
+    /// `import_unsupported`, and `NonContiguousOrUnmapped` spans. Also serializes concurrent
+    /// auto-imports.
     pub(super) imported_regions: Mutex<UmaImporterState>,
 }
 
@@ -508,7 +572,7 @@ impl UmaAutoImporter {
             max_window,
             active_host_imports: Arc::new(crate::resource::ActiveHostImportRegistry::default()),
             upload_tracker: None,
-            sparse_reservations: SparseRemappedReservations::default(),
+            backing_alias_resolver: None,
             imported_regions: Mutex::new(UmaImporterState::default()),
         }
     }
@@ -524,8 +588,8 @@ impl UmaAutoImporter {
     }
 
     /// Share the device-level [`crate::resource::UploadTracker`] so `import_overlap`,
-    /// `no_import_align`, `import_unsupported`, and `physical_range` spans can fall back to
-    /// bounded, coherent `GuestVaSync` upload buffers.
+    /// `no_import_align`, `import_unsupported`, and `NonContiguousOrUnmapped` spans can fall back
+    /// to bounded, coherent `GuestVaSync` upload buffers.
     pub(crate) fn with_upload_tracker(
         mut self,
         upload_tracker: Arc<crate::resource::UploadTracker>,
@@ -534,19 +598,40 @@ impl UmaAutoImporter {
         self
     }
 
-    /// Share the device-level [`SparseRemappedReservations`] set so `MEM_PHYSICAL` reservations
-    /// targeted by `UpdatePageMappingsX` bypass permanent host imports and fall back to
-    /// transient-pinned `GuestVaSync`.
-    pub(crate) fn with_sparse_reservations(
+    /// Install the live `UpdatePageMappingsX` backing-VA alias resolver so contiguous sparse
+    /// ranges pin/import their stable backing pool VA instead of pinning sparse destinations.
+    pub(crate) fn with_backing_alias_resolver(
         mut self,
-        sparse_reservations: SparseRemappedReservations,
+        backing_alias_resolver: Option<BackingAliasResolver>,
     ) -> Self {
-        self.sparse_reservations = sparse_reservations;
+        self.backing_alias_resolver = backing_alias_resolver;
         self
     }
 
-    pub(crate) fn sparse_reservations(&self) -> &SparseRemappedReservations {
-        &self.sparse_reservations
+    /// Resolve `[va .. va + size)` through the installed backing-VA alias resolver, returning
+    /// [`BackingAlias::NotAliased`] when no resolver is installed.
+    #[inline]
+    pub(crate) fn resolve_backing_alias(&self, va: u64, size: u64) -> BackingAlias {
+        if va == 0 {
+            return BackingAlias::NotAliased;
+        }
+        let Some(resolver) = self.backing_alias_resolver.as_ref() else {
+            return BackingAlias::NotAliased;
+        };
+        resolver(va, size.max(1))
+    }
+
+    /// Return `Some((buf_id, va - slab_base))` if `self` already owns a slab covering
+    /// `[va .. va + size)` without performing any new host import.
+    pub(crate) fn find_existing_slab(&self, va: u64, size: u64) -> Option<(BufferId, u64)> {
+        if !self.is_xbox || va == 0 || size == 0 {
+            return None;
+        }
+        let state = self
+            .imported_regions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Self::find_covering_slab(&state.slabs, va, size)
     }
 
     pub(crate) fn virtual_allocation_query(
@@ -557,11 +642,8 @@ impl UmaAutoImporter {
 
     /// Register a live static `MEM_PHYSICAL` placed-buffer external host import so
     /// [`Self::evict_overlapping_slabs`] can quiesce, destroy, and unpin it if
-    /// `UpdatePageMappingsX` later targets its range while the `ID3D12Resource` is still live.
-    ///
-    /// Callers MUST invoke this while holding `sparse_reservations.read()` so lock ordering stays
-    /// strictly `sparse_reservations` -> `imported_regions` and no concurrent `UpdatePageMappingsX`
-    /// can miss the newly pinned import.
+    /// `UpdatePageMappingsX` later targets its previously non-aliased range while the
+    /// `ID3D12Resource` is still live.
     pub(crate) fn register_evictable_placed_import(
         &self,
         import: Weak<Mutex<Option<ExternalHostImportBacking>>>,
@@ -695,9 +777,6 @@ impl UmaAutoImporter {
     ) -> Option<(BufferId, u64)> {
         let req_end = va.checked_add(size)?;
         for slab in slabs.iter().rev() {
-            if slab.touches_physical {
-                continue;
-            }
             let slab_end = slab.base.saturating_add(slab.size);
             if va >= slab.base && req_end <= slab_end {
                 return Some((slab.buf_id, va - slab.base));
@@ -706,17 +785,14 @@ impl UmaAutoImporter {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_import_clamped_slab_locked_with_sparse(
+    pub(super) fn try_import_clamped_slab_locked(
         &self,
         imported: &mut Vec<ImportedUmaSlab>,
-        sparse_intervals: &BTreeMap<u64, u64>,
-        guest_va_usize: usize,
+        target_va_usize: usize,
         clamp_min_len: u64,
         win_start: u64,
         win_end: u64,
         align: u64,
-        allow_static_physical: bool,
     ) -> Result<(u64, u64, BufferId), &'static str> {
         let (Ok(_win_start_usize), Ok(_win_end_usize), Ok(align_usize), Ok(clamp_min_usize)) = (
             usize::try_from(win_start),
@@ -729,9 +805,9 @@ impl UmaAutoImporter {
         let Some(pinner) = self.memory_pinner.as_ref() else {
             return Err("no_pinner");
         };
-        let guest_va = guest_va_usize as u64;
-        let required_start = align_down_u64(guest_va, align);
-        let Some(required_end) = guest_va
+        let target_va = target_va_usize as u64;
+        let required_start = align_down_u64(target_va, align);
+        let Some(required_end) = target_va
             .checked_add(clamp_min_len.max(1))
             .and_then(|e| align_up_u64(e, align))
         else {
@@ -758,7 +834,7 @@ impl UmaAutoImporter {
             };
             let Some((clamped_start_usize, clamped_end_usize, range_guard)) =
                 self.active_host_imports.try_reserve_clamped(
-                    guest_va_usize,
+                    target_va_usize,
                     clamp_min_usize,
                     cur_start_usize,
                     cur_end_usize,
@@ -775,27 +851,42 @@ impl UmaAutoImporter {
             let clamped_start = clamped_start_usize as u64;
             let clamped_end = clamped_end_usize as u64;
             let clamped_size = clamped_size_usize as u64;
+            // Never permanently pin or call `import_host_buffer` on any clamped slab that overlaps
+            // an active `UpdatePageMappingsX` alias destination: trim speculative prefix/suffix
+            // wings back to `[required_start .. required_end)` before rejecting.
+            if self.resolve_backing_alias(clamped_start, clamped_size) != BackingAlias::NotAliased {
+                drop(range_guard);
+                if clamped_start < required_start
+                    && self.resolve_backing_alias(clamped_start, required_start - clamped_start)
+                        != BackingAlias::NotAliased
+                {
+                    cur_start = required_start;
+                    continue;
+                }
+                if clamped_end > required_end
+                    && self.resolve_backing_alias(required_end, clamped_end - required_end)
+                        != BackingAlias::NotAliased
+                {
+                    cur_end = required_end;
+                    continue;
+                }
+                return Err("physical_range");
+            }
             let touches_physical = self.virtual_allocation_query.as_ref().is_some_and(|query| {
                 range_touches_physical_allocation(query, clamped_start, clamped_size)
             });
-            // Never permanently pin or call `import_host_buffer` on any clamped slab that overlaps
-            // a sparse-remapped interval (or any `MEM_PHYSICAL` reservation when importing an
-            // aliasable slab for `CreatePlacedResourceX`).
-            if touches_physical
-                && (!allow_static_physical
-                    || SparseRemappedIntervalSet::overlaps_locked(
-                        sparse_intervals,
-                        clamped_start,
-                        clamped_size,
-                    ))
-            {
-                drop(range_guard);
-                return Err("physical_range");
-            }
             let Some(pin) = pinner.pin_readable(clamped_start_usize, clamped_size_usize) else {
                 drop(range_guard);
                 return Err("pin_failed");
             };
+            // Post-pin ABA guard: while `pin` is held, no concurrent `apply_xbox_page_mappings`
+            // can modify `[clamped_start .. clamped_end)`. If an alias raced into place just
+            // before `pin` was acquired, release immediately and retry from the top.
+            if self.resolve_backing_alias(clamped_start, clamped_size) != BackingAlias::NotAliased {
+                drop(pin);
+                drop(range_guard);
+                return Err("alias_changed");
+            }
             let desc = BufferDesc::new(clamped_size, desc_usage).in_memory(MemoryClass::Upload);
             // SAFETY: `is_committed_readable_guest_range` verified coverage for
             // `[win_start .. win_end)` which contains `[clamped_start .. clamped_end)`,
@@ -867,6 +958,7 @@ impl UmaAutoImporter {
         min_span: u64,
         query: &crate::exports::VirtualAllocationQueryCallback,
         reason: &'static str,
+        force_transient_pin: bool,
     ) -> Result<(u64, u64, BufferId), &'static str> {
         let Some(upload_tracker) = self.upload_tracker.as_ref() else {
             return Err(reason);
@@ -931,7 +1023,8 @@ impl UmaAutoImporter {
         if new_total > total_cap {
             return Err(reason);
         }
-        let touches_physical = range_touches_physical_allocation(query, fb_start, fb_size);
+        let use_transient_pin =
+            force_transient_pin || range_touches_physical_allocation(query, fb_start, fb_size);
         // Pin readable BEFORE reading guest RAM or constructing `GuestVaSync`.
         let Some(pin) = pinner.pin_readable(fb_start_usize, fb_size_usize) else {
             return Err("pin_failed");
@@ -945,9 +1038,10 @@ impl UmaAutoImporter {
         let initial =
             unsafe { std::slice::from_raw_parts(fb_start_usize as *const u8, fb_size_usize) }
                 .to_vec();
-        let retained_pin = if touches_physical {
+        let retained_pin = if use_transient_pin {
             // Release the transient pin immediately after snapshotting guest RAM (before host
-            // buffer creation, mapping, or upload) so `MEM_PHYSICAL` ranges stay remappable.
+            // buffer creation, mapping, or upload) so `MEM_PHYSICAL` / sparse-aliased ranges stay
+            // remappable.
             drop(pin);
             None
         } else {
@@ -1033,6 +1127,7 @@ impl UmaAutoImporter {
         existing: Option<(T, u64)>,
         query: &crate::exports::VirtualAllocationQueryCallback,
         reason: &'static str,
+        force_transient_pin: bool,
         resolve_covering: impl Fn(&BufferAddressRegistry, &dyn HostGpu, u64, u64) -> Option<(T, u64)>,
         resolve_any: impl Fn(&BufferAddressRegistry, &dyn HostGpu, u64) -> Option<(T, u64)>,
     ) -> Result<(T, u64), &'static str> {
@@ -1087,6 +1182,7 @@ impl UmaAutoImporter {
                 clamp_min_len,
                 query,
                 reason,
+                force_transient_pin,
             )
             .is_err()
         {
@@ -1108,102 +1204,87 @@ impl UmaAutoImporter {
         guest_va: u64,
         min_span_bytes: u64,
         require_full_span: bool,
-        resolve_covering: impl Fn(&BufferAddressRegistry, &dyn HostGpu, u64, u64) -> Option<(T, u64)>,
-        resolve_any: impl Fn(&BufferAddressRegistry, &dyn HostGpu, u64) -> Option<(T, u64)>,
+        resolve_covering_raw: impl Fn(
+            &BufferAddressRegistry,
+            &dyn HostGpu,
+            u64,
+            u64,
+        ) -> Option<(T, u64)>,
+        resolve_any_raw: impl Fn(&BufferAddressRegistry, &dyn HostGpu, u64) -> Option<(T, u64)>,
     ) -> Result<(T, u64), &'static str> {
         let min_span = min_span_bytes.max(1);
-        if let Some(res) = resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span) {
-            return Ok(res);
-        }
-        let existing = resolve_any(&self.buffer_addrs, &*self.host, guest_va);
-        let fallback_existing = |err: &'static str| {
-            if require_full_span {
-                if existing.is_some() {
-                    Err("span_exceeds_buffer")
-                } else {
-                    Err(err)
-                }
-            } else if let Some(ex) = existing {
-                Ok(ex)
-            } else {
-                Err(err)
-            }
-        };
         if guest_va == 0 {
             return Err("zero_va");
         }
-        if !self.is_xbox {
-            return fallback_existing("unmapped_va");
-        }
-        let Some(query) = self.virtual_allocation_query.as_ref() else {
-            return fallback_existing("no_query");
-        };
-        let Ok(guest_va_usize) = usize::try_from(guest_va) else {
-            return fallback_existing("unmapped_va");
-        };
-        let initial_is_physical = query(guest_va_usize).is_some_and(|info| info.is_physical);
-        let span_cap = if initial_is_physical {
-            self.max_window.min(MAX_PHYSICAL_UMA_IMPORT_WINDOW)
-        } else {
-            self.max_window
-        };
-        let (span_base, span_size) =
-            match contiguous_committed_readable_span(query, guest_va, min_span, span_cap) {
-                Ok(span) => span,
-                Err(err) => return fallback_existing(err),
-            };
-        if self.memory_pinner.is_none() {
-            return fallback_existing("no_pinner");
-        }
-        let Some(align) = self
-            .host
-            .host_memory_import_alignment()
-            .filter(|&a| a != 0 && a.is_power_of_two())
-        else {
-            return self.ensure_guest_va_sync_fallback(
-                guest_va,
-                min_span,
-                require_full_span,
-                span_base,
-                span_size,
-                existing,
-                query,
-                "no_import_align",
-                resolve_covering,
-                resolve_any,
-            );
-        };
-        let touches_physical = range_touches_physical_allocation(query, guest_va, min_span);
-        if touches_physical && self.sparse_reservations.overlaps(guest_va, min_span) {
-            return self.ensure_guest_va_sync_fallback(
-                guest_va,
-                min_span,
-                require_full_span,
-                span_base,
-                span_size,
-                existing,
-                query,
-                "physical_range",
-                resolve_covering,
-                resolve_any,
-            );
-        }
-        let window_cap = if touches_physical {
-            if self.max_window == 0 {
-                0
+        for attempt in 0..3usize {
+            // Translate `guest_va` through the live `UpdatePageMappingsX` backing-alias resolver
+            // FIRST before consulting `BufferAddressRegistry` or attempting any import:
+            // - `ContiguousBacking { backing_va }`: resolve/import/register strictly at
+            //   `backing_va` inside the stable backing pool (never pinning `dest_va`).
+            // - `NonContiguousOrUnmapped`: fall back cleanly to transient-pinned `GuestVaSync`
+            //   at `dest_va` without permanent pins or `import_host_buffer`.
+            // - `NotAliased`: resolve/import at `guest_va` directly (including static
+            //   `MEM_PHYSICAL` reservations).
+            let alias = if self.is_xbox {
+                self.resolve_backing_alias(guest_va, min_span)
             } else {
-                effective_uma_max_window(MAX_PHYSICAL_UMA_IMPORT_WINDOW, self.max_window, align)
+                BackingAlias::NotAliased
+            };
+            let (target_va, is_non_contiguous_alias) = match alias {
+                BackingAlias::ContiguousBacking { backing_va } => {
+                    if backing_va == 0 || backing_va.checked_add(min_span).is_none() {
+                        return Err("unmapped_va");
+                    }
+                    (backing_va, false)
+                }
+                BackingAlias::NotAliased => (guest_va, false),
+                BackingAlias::NonContiguousOrUnmapped => (guest_va, true),
+            };
+            if let Some(res) =
+                resolve_covering_raw(&self.buffer_addrs, &*self.host, target_va, min_span)
+            {
+                return Ok(res);
             }
-        } else {
-            self.max_window
-        };
-        let maybe_window = compute_uma_auto_import_window_with_cap(
-            guest_va, min_span, span_base, span_size, align, window_cap,
-        );
-        let Some((mut win_start, win_size)) = maybe_window else {
-            if touches_physical {
+            let existing = resolve_any_raw(&self.buffer_addrs, &*self.host, target_va);
+            let fallback_existing = |err: &'static str| {
+                if require_full_span {
+                    if existing.is_some() {
+                        Err("span_exceeds_buffer")
+                    } else {
+                        Err(err)
+                    }
+                } else if let Some(ex) = existing {
+                    Ok(ex)
+                } else {
+                    Err(err)
+                }
+            };
+            if !self.is_xbox {
+                return fallback_existing("unmapped_va");
+            }
+            let Some(query) = self.virtual_allocation_query.as_ref() else {
+                return fallback_existing("no_query");
+            };
+            let Ok(target_va_usize) = usize::try_from(target_va) else {
+                return fallback_existing("unmapped_va");
+            };
+            let initial_is_physical = query(target_va_usize).is_some_and(|info| info.is_physical);
+            let span_cap = if initial_is_physical {
+                self.max_window.min(MAX_PHYSICAL_UMA_IMPORT_WINDOW)
+            } else {
+                self.max_window
+            };
+            let (span_base, span_size) =
+                match contiguous_committed_readable_span(query, target_va, min_span, span_cap) {
+                    Ok(span) => span,
+                    Err(err) => return fallback_existing(err),
+                };
+            if self.memory_pinner.is_none() {
+                return fallback_existing("no_pinner");
+            }
+            if is_non_contiguous_alias {
                 return self.ensure_guest_va_sync_fallback(
-                    guest_va,
+                    target_va,
                     min_span,
                     require_full_span,
                     span_base,
@@ -1211,153 +1292,154 @@ impl UmaAutoImporter {
                     existing,
                     query,
                     "physical_range",
-                    resolve_covering,
-                    resolve_any,
+                    true,
+                    resolve_covering_raw,
+                    resolve_any_raw,
                 );
             }
-            return fallback_existing("unaligned");
-        };
-        let Some(mut win_end) = win_start.checked_add(win_size) else {
-            return fallback_existing("unaligned");
-        };
-        let pre_clip_rem = win_end.saturating_sub(guest_va);
-        if require_full_span && pre_clip_rem < min_span {
-            return Err("span_exceeds_buffer");
-        }
-        let pre_clip_min_len = if require_full_span {
-            min_span
-        } else {
-            min_span.min(pre_clip_rem).max(1)
-        };
-        if touches_physical {
-            let Some((clipped_start, clipped_end)) = self.sparse_reservations.clip_window(
-                guest_va,
-                pre_clip_min_len,
-                win_start,
-                win_end,
-                align,
-            ) else {
+            let Some(align) = self
+                .host
+                .host_memory_import_alignment()
+                .filter(|&a| a != 0 && a.is_power_of_two())
+            else {
                 return self.ensure_guest_va_sync_fallback(
-                    guest_va,
+                    target_va,
                     min_span,
                     require_full_span,
                     span_base,
                     span_size,
                     existing,
                     query,
-                    "physical_range",
-                    resolve_covering,
-                    resolve_any,
+                    "no_import_align",
+                    false,
+                    resolve_covering_raw,
+                    resolve_any_raw,
                 );
             };
-            win_start = clipped_start;
-            win_end = clipped_end;
-        }
-        let win_size = win_end.saturating_sub(win_start);
-        let win_rem = win_end.saturating_sub(guest_va);
-        if require_full_span && win_rem < min_span {
-            return Err("span_exceeds_buffer");
-        }
-        if let Some((_, existing_rem)) = existing
-            && win_rem <= existing_rem
-        {
-            // No wider committed window extends past the existing buffer; keep the existing
-            // entry (for best-effort callers) or fail closed (for exact-span callers).
-            return if require_full_span {
-                Err("span_exceeds_buffer")
+            let touches_physical = range_touches_physical_allocation(query, target_va, min_span);
+            let window_cap = if touches_physical {
+                if self.max_window == 0 {
+                    0
+                } else {
+                    effective_uma_max_window(MAX_PHYSICAL_UMA_IMPORT_WINDOW, self.max_window, align)
+                }
             } else {
-                Ok(existing.expect("checked Some"))
+                self.max_window
             };
-        }
-        if !is_committed_readable_guest_range(query, win_start, win_size) {
-            return fallback_existing("unreadable");
-        }
-        let clamp_min_len = if require_full_span {
-            min_span
-        } else {
-            min_span.min(win_rem).max(1)
-        };
-        // Lock order: `sparse_reservations` (read) -> `imported_regions` (mutex), preventing a
-        // concurrent `UpdatePageMappingsX` from marking an overlapping range sparse between check
-        // and pin.
-        let sparse_guard = self.sparse_reservations.read();
-        let mut state = self
-            .imported_regions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        // Double-checked locking prevents duplicate concurrent imports of the same region.
-        if let Some(res) = resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span) {
-            return Ok(res);
-        }
-        let import_res = if touches_physical {
-            match SparseRemappedIntervalSet::clip_window_locked(
-                &sparse_guard,
-                guest_va,
-                clamp_min_len,
-                win_start,
-                win_end,
-                align,
-            ) {
-                Some((clipped_start, clipped_end)) => self
-                    .try_import_clamped_slab_locked_with_sparse(
-                        &mut state.slabs,
-                        &sparse_guard,
-                        guest_va_usize,
-                        clamp_min_len,
-                        clipped_start,
-                        clipped_end,
-                        align,
+            let maybe_window = compute_uma_auto_import_window_with_cap(
+                target_va, min_span, span_base, span_size, align, window_cap,
+            );
+            let Some((win_start, win_size)) = maybe_window else {
+                if touches_physical {
+                    return self.ensure_guest_va_sync_fallback(
+                        target_va,
+                        min_span,
+                        require_full_span,
+                        span_base,
+                        span_size,
+                        existing,
+                        query,
+                        "physical_range",
                         true,
-                    ),
-                None => Err("physical_range"),
+                        resolve_covering_raw,
+                        resolve_any_raw,
+                    );
+                }
+                return fallback_existing("unaligned");
+            };
+            let Some(win_end) = win_start.checked_add(win_size) else {
+                return fallback_existing("unaligned");
+            };
+            let win_rem = win_end.saturating_sub(target_va);
+            if require_full_span && win_rem < min_span {
+                return Err("span_exceeds_buffer");
             }
-        } else {
-            self.try_import_clamped_slab_locked_with_sparse(
+            if let Some((_, existing_rem)) = existing
+                && win_rem <= existing_rem
+            {
+                // No wider committed window extends past the existing buffer; keep the existing
+                // entry (for best-effort callers) or fail closed (for exact-span callers).
+                return if require_full_span {
+                    Err("span_exceeds_buffer")
+                } else {
+                    Ok(existing.expect("checked Some"))
+                };
+            }
+            if !is_committed_readable_guest_range(query, win_start, win_size) {
+                return fallback_existing("unreadable");
+            }
+            let clamp_min_len = if require_full_span {
+                min_span
+            } else {
+                min_span.min(win_rem).max(1)
+            };
+            let mut state = self
+                .imported_regions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            // Double-checked locking prevents duplicate concurrent imports of the same region.
+            if let Some(res) =
+                resolve_covering_raw(&self.buffer_addrs, &*self.host, target_va, min_span)
+            {
+                return Ok(res);
+            }
+            let import_res = self.try_import_clamped_slab_locked(
                 &mut state.slabs,
-                &sparse_guard,
-                guest_va_usize,
+                target_va_usize,
                 clamp_min_len,
                 win_start,
                 win_end,
                 align,
-                true,
-            )
-        };
-        drop(sparse_guard);
-        if let Err(err) = import_res
-            && (!matches!(
-                err,
-                "import_overlap" | "import_unsupported" | "physical_range"
-            ) || self
-                .try_create_guest_va_sync_fallback_locked(
-                    &mut state,
-                    guest_va,
-                    clamp_min_len,
-                    query,
+            );
+            if import_res == Err("alias_changed") && attempt + 1 < 3 {
+                drop(state);
+                continue;
+            }
+            let normalized_res = import_res.map_err(|err| {
+                if err == "alias_changed" {
+                    "physical_range"
+                } else {
+                    err
+                }
+            });
+            if let Err(err) = normalized_res
+                && (!matches!(
                     err,
-                )
-                .is_err())
-        {
-            return fallback_existing(err);
+                    "import_overlap" | "import_unsupported" | "physical_range"
+                ) || self
+                    .try_create_guest_va_sync_fallback_locked(
+                        &mut state,
+                        target_va,
+                        clamp_min_len,
+                        query,
+                        err,
+                        err == "physical_range",
+                    )
+                    .is_err())
+            {
+                return fallback_existing(err);
+            }
+            drop(state);
+            return if require_full_span {
+                resolve_covering_raw(&self.buffer_addrs, &*self.host, target_va, min_span)
+                    .ok_or("span_exceeds_buffer")
+            } else {
+                resolve_covering_raw(&self.buffer_addrs, &*self.host, target_va, min_span)
+                    .or_else(|| resolve_any_raw(&self.buffer_addrs, &*self.host, target_va))
+                    .ok_or("import_failed")
+            };
         }
-        drop(state);
-        if require_full_span {
-            resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
-                .ok_or("span_exceeds_buffer")
-        } else {
-            resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
-                .or_else(|| resolve_any(&self.buffer_addrs, &*self.host, guest_va))
-                .ok_or("import_failed")
-        }
+        Err("physical_range")
     }
 
-    /// Resolve a covering host slab strictly owned by `self` for `[va .. va + size)`, or
-    /// auto-import a gap-clamped committed readable Xbox UMA slab covering it.
-    ///
-    /// Returns `Some((slab_buf_id, va - slab_base))` only when `slab_buf_id` is owned by `self`,
-    /// guaranteeing that any resource retaining `Arc<UmaAutoImporter>` strictly outlives the
-    /// underlying host buffer. Never aliases unrelated entries in `BufferAddressRegistry`.
-    pub(crate) fn resolve_or_import_slab(&self, va: u64, size: u64) -> Option<(BufferId, u64)> {
+    /// Same as [`Self::resolve_or_import_slab`], also returning the exact resolved `effective_va`
+    /// (`backing_va` for `ContiguousBacking`, or `va` for `NotAliased`) so callers pairing the
+    /// slab offset with a CPU-mapped address stay consistent even across concurrent remaps.
+    pub(crate) fn resolve_or_import_slab_with_va(
+        &self,
+        va: u64,
+        size: u64,
+    ) -> Option<(BufferId, u64, u64)> {
         if !self.is_xbox || va == 0 || size == 0 || size > self.max_window {
             return None;
         }
@@ -1366,59 +1448,105 @@ impl UmaAutoImporter {
             .host
             .host_memory_import_alignment()
             .filter(|&a| a != 0 && a.is_power_of_two())?;
-        {
-            let state = self
+        let query = self.virtual_allocation_query.as_ref()?;
+        self.memory_pinner.as_ref()?;
+        for attempt in 0..3usize {
+            let target_va = match self.resolve_backing_alias(va, size) {
+                BackingAlias::ContiguousBacking { backing_va } => {
+                    if backing_va == 0 {
+                        return None;
+                    }
+                    let _ = backing_va.checked_add(size)?;
+                    backing_va
+                }
+                BackingAlias::NonContiguousOrUnmapped => return None,
+                BackingAlias::NotAliased => va,
+            };
+            {
+                let state = self
+                    .imported_regions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some((buf_id, offset)) =
+                    Self::find_covering_slab(&state.slabs, target_va, size)
+                {
+                    return Some((buf_id, offset, target_va));
+                }
+            }
+            let target_va_usize = usize::try_from(target_va).ok()?;
+            let initial_is_physical = query(target_va_usize).is_some_and(|info| info.is_physical);
+            let span_cap = if initial_is_physical {
+                self.max_window.min(MAX_PHYSICAL_UMA_IMPORT_WINDOW)
+            } else {
+                self.max_window
+            };
+            let (span_base, span_size) =
+                contiguous_committed_readable_span(query, target_va, size, span_cap).ok()?;
+            let touches_physical = range_touches_physical_allocation(query, target_va, size);
+            let window_cap = if touches_physical {
+                if self.max_window == 0 {
+                    0
+                } else {
+                    effective_uma_max_window(MAX_PHYSICAL_UMA_IMPORT_WINDOW, self.max_window, align)
+                }
+            } else {
+                self.max_window
+            };
+            let (win_start, win_size) = compute_uma_auto_import_window_with_cap(
+                target_va, size, span_base, span_size, align, window_cap,
+            )?;
+            let win_end = win_start.checked_add(win_size)?;
+            if win_end.saturating_sub(target_va) < size {
+                return None;
+            }
+            if !is_committed_readable_guest_range(query, win_start, win_size) {
+                return None;
+            }
+            let mut state = self
                 .imported_regions
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if let Some(hit) = Self::find_covering_slab(&state.slabs, va, size) {
-                return Some(hit);
+            if let Some((buf_id, offset)) = Self::find_covering_slab(&state.slabs, target_va, size)
+            {
+                return Some((buf_id, offset, target_va));
             }
-        }
-        let query = self.virtual_allocation_query.as_ref()?;
-        self.memory_pinner.as_ref()?;
-        if range_touches_physical_allocation(query, va, size) {
-            return None;
-        }
-        let va_usize = usize::try_from(va).ok()?;
-        let (span_base, span_size) =
-            contiguous_committed_readable_span(query, va, size, self.max_window).ok()?;
-        let (win_start, win_size) = compute_uma_auto_import_window_with_cap(
-            va,
-            size,
-            span_base,
-            span_size,
-            align,
-            self.max_window,
-        )?;
-        let win_end = win_start.checked_add(win_size)?;
-        if win_end.saturating_sub(va) < size {
-            return None;
-        }
-        if !is_committed_readable_guest_range(query, win_start, win_size) {
-            return None;
-        }
-        let sparse_guard = self.sparse_reservations.read();
-        let mut state = self
-            .imported_regions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if let Some(hit) = Self::find_covering_slab(&state.slabs, va, size) {
-            return Some(hit);
-        }
-        let (slab_base, _slab_size, buf_id) = self
-            .try_import_clamped_slab_locked_with_sparse(
+            match self.try_import_clamped_slab_locked(
                 &mut state.slabs,
-                &sparse_guard,
-                va_usize,
+                target_va_usize,
                 size,
                 win_start,
                 win_end,
                 align,
-                false,
-            )
-            .ok()?;
-        Some((buf_id, va - slab_base))
+            ) {
+                Ok((slab_base, _slab_size, buf_id)) => {
+                    return Some((buf_id, target_va - slab_base, target_va));
+                }
+                Err("alias_changed") if attempt + 1 < 3 => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// Resolve a covering host slab strictly owned by `self` for `[va .. va + size)`, or
+    /// auto-import a gap-clamped committed readable Xbox UMA slab covering it.
+    ///
+    /// Translates `va` through `backing_alias_resolver` first:
+    /// - `ContiguousBacking { backing_va }`: resolves or imports a slab covering `backing_va` in
+    ///   the stable backing pool (never pinning or importing `dest_va`).
+    /// - `NonContiguousOrUnmapped`: returns `None` so callers fall back to transient-pinned
+    ///   `GuestVaSync`.
+    /// - `NotAliased`: resolves or imports a slab covering `va` directly (including static
+    ///   `MEM_PHYSICAL` allocations).
+    ///
+    /// Returns `Some((slab_buf_id, effective_va - slab_base))` only when `slab_buf_id` is owned
+    /// by `self`, guaranteeing that any resource retaining `Arc<UmaAutoImporter>` strictly
+    /// outlives the underlying host buffer. Never aliases unrelated entries in
+    /// `BufferAddressRegistry`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn resolve_or_import_slab(&self, va: u64, size: u64) -> Option<(BufferId, u64)> {
+        self.resolve_or_import_slab_with_va(va, size)
+            .map(|(buf_id, offset, _)| (buf_id, offset))
     }
 
     /// Resolve a guest VA to `(BufferId, offset, remaining_size)` covering at least
@@ -1433,10 +1561,10 @@ impl UmaAutoImporter {
             min_span_bytes,
             true,
             |reg, _host, va, span| {
-                reg.resolve_covering(va, span)
+                reg.resolve_covering_raw(va, span)
                     .map(|(id, off, rem)| ((id, off), rem))
             },
-            |reg, _host, va| reg.resolve(va).map(|(id, off, rem)| ((id, off), rem)),
+            |reg, _host, va| reg.resolve_raw(va).map(|(id, off, rem)| ((id, off), rem)),
         )
         .map(|((id, off), rem)| (id, off, rem))
     }
@@ -1453,8 +1581,8 @@ impl UmaAutoImporter {
             guest_va,
             min_span_bytes,
             false,
-            |reg, host, va, span| reg.resolve_host_address_covering(host, va, span),
-            |reg, host, va| reg.resolve_host_address(host, va),
+            |reg, host, va, span| reg.resolve_host_address_covering_raw(host, va, span),
+            |reg, host, va| reg.resolve_host_address_raw(host, va),
         )
     }
 }

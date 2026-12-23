@@ -7802,8 +7802,10 @@ fn cmdlist_queries_validate_bounds_types_and_record_pending_resolves() {
 
 #[test]
 fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
-    use crate::device::SparseRemappedReservations;
-    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+    use crate::exports::{
+        BackingAlias, BackingAliasResolver, GuestMemoryPin, GuestMemoryPinner,
+        GuestVirtualAllocation,
+    };
     use crate::resource::UploadTracker;
 
     const ALIGN: usize = 64 * 1024;
@@ -7876,18 +7878,28 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
         Arc::new(host)
     };
 
-    // Mark `[phys_va .. phys_va + ALIGN)` as a sparse-remapped MEM_PHYSICAL interval.
-    let sparse = SparseRemappedReservations::default();
-    sparse.record_ranges(&[(phys_va as u64, (phys_va + ALIGN) as u64)]);
+    // Mark `[phys_va .. phys_va + ALIGN)` as a non-contiguous/unmapped sparse alias range.
+    let alias_resolver: BackingAliasResolver = Arc::new(move |va: u64, size: u64| {
+        let end = va.saturating_add(size.max(1));
+        let phys_start = phys_va as u64;
+        let phys_end = (phys_va + ALIGN) as u64;
+        if va < phys_end && end > phys_start {
+            BackingAlias::NonContiguousOrUnmapped
+        } else {
+            BackingAlias::NotAliased
+        }
+    });
 
-    // 1. Without UploadTracker, sparse-remapped physical range returns distinct `"physical_range"`
+    // 1. Without UploadTracker, non-contiguous sparse range returns distinct `"physical_range"`
     //    token with zero `import_host_buffer` calls and zero pins.
     let no_tracker_host = make_host(Some(ALIGN as u64));
     let no_tracker_acquires = Arc::new(AtomicUsize::new(0));
     let no_tracker_live = Arc::new(AtomicUsize::new(0));
     let no_tracker_uma = UmaAutoImporter::new(
         no_tracker_host.clone(),
-        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(BufferAddressRegistry::with_backing_alias_resolver(Some(
+            Arc::clone(&alias_resolver),
+        ))),
         Some(Arc::clone(&query)),
         Some(Arc::new(LivePinner {
             allow: Arc::new(AtomicBool::new(true)),
@@ -7896,7 +7908,7 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
         })),
         true,
     )
-    .with_sparse_reservations(Arc::clone(&sparse));
+    .with_backing_alias_resolver(Some(Arc::clone(&alias_resolver)));
     assert_eq!(
         no_tracker_uma.resolve_or_auto_import_buffer((phys_va + 64) as u64, 128),
         Err("physical_range")
@@ -7905,7 +7917,7 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
     assert_eq!(no_tracker_acquires.load(Ordering::Acquire), 0);
     assert_eq!(no_tracker_live.load(Ordering::Acquire), 0);
 
-    // 2. With UploadTracker, sparse-remapped physical range uses GuestVaSync with transient
+    // 2. With UploadTracker, non-contiguous sparse range uses GuestVaSync with transient
     //    pinning: zero `import_host_buffer`, zero permanent pins, syncs when mapped, skips when
     //    unmapped.
     let host = make_host(Some(ALIGN as u64));
@@ -7920,15 +7932,18 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
     });
     let uma = UmaAutoImporter::new(
         host.clone(),
-        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(BufferAddressRegistry::with_backing_alias_resolver(Some(
+            Arc::clone(&alias_resolver),
+        ))),
         Some(Arc::clone(&query)),
         Some(pinner.clone()),
         true,
     )
     .with_upload_tracker(Arc::clone(&tracker))
-    .with_sparse_reservations(Arc::clone(&sparse));
+    .with_backing_alias_resolver(Some(Arc::clone(&alias_resolver)));
 
-    // `resolve_or_import_slab` refuses physical ranges cleanly without importing or pinning.
+    // `resolve_or_import_slab` refuses NonContiguousOrUnmapped ranges cleanly without importing or
+    // pinning.
     assert_eq!(uma.resolve_or_import_slab((phys_va + 64) as u64, 128), None);
     assert_eq!(host.import_attempts.load(Ordering::Relaxed), 0);
     assert_eq!(acquires.load(Ordering::Acquire), 0);
@@ -7936,7 +7951,7 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
 
     let (phys_buf, phys_buf_off, phys_rem) = uma
         .resolve_or_auto_import_buffer((phys_va + 64) as u64, 128)
-        .expect("sparse physical range falls back to transient-pinned GuestVaSync");
+        .expect("non-contiguous sparse range falls back to transient-pinned GuestVaSync");
     assert_eq!(host.import_attempts.load(Ordering::Relaxed), 0);
     assert_eq!(host.created_buffers.load(Ordering::Relaxed), 1);
     assert_eq!(phys_buf_off, 64);
@@ -7975,31 +7990,42 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
     assert_eq!(live.load(Ordering::Acquire), 0);
     assert_eq!(read_host(&host, phys_buf, 64, 8), [0xEE; 8]);
 
-    // 3. Direct clamped-slab call touching sparse-remapped physical memory returns
-    //    `"physical_range"` with zero imports or pins (guarding `[clamped_start .. clamped_end)`
-    //    even when guest_va is non-physical). Lock order: `sparse_reservations` -> `imported_regions`.
+    // 3. Direct clamped-slab call whose speculative suffix bleeds into an aliased destination
+    //    trims cleanly back to `[base_va .. base_va + ALIGN)` (never pinning `phys_va`), while
+    //    targeting `phys_va` directly returns `"physical_range"` with zero imports or pins.
     {
-        let sparse_guard = uma.sparse_reservations.read();
         let mut st = uma.imported_regions.lock().unwrap();
         assert_eq!(
-            uma.try_import_clamped_slab_locked_with_sparse(
+            uma.try_import_clamped_slab_locked(
                 &mut st.slabs,
-                &sparse_guard,
-                base_va,
+                phys_va,
                 64,
-                base_va as u64,
+                phys_va as u64,
                 (phys_va + ALIGN) as u64,
                 ALIGN as u64,
-                true,
             ),
             Err("physical_range")
         );
         assert_eq!(host.import_attempts.load(Ordering::Relaxed), 0);
         assert_eq!(live.load(Ordering::Acquire), 0);
+
+        let (trimmed_base, trimmed_size, _) = uma
+            .try_import_clamped_slab_locked(
+                &mut st.slabs,
+                base_va,
+                64,
+                base_va as u64,
+                (phys_va + ALIGN) as u64,
+                ALIGN as u64,
+            )
+            .expect("speculative wing overlapping aliased destination trims cleanly");
+        assert_eq!((trimmed_base, trimmed_size), (base_va as u64, ALIGN as u64));
+        assert_eq!(host.import_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(live.load(Ordering::Acquire), 1);
     }
 
-    // 4. Ordinary non-physical range adjacent to MEM_PHYSICAL STILL gets zero-copy import +
-    //    permanent pin unchanged (without coalescing into the adjacent physical arena).
+    // 4. Ordinary non-physical range adjacent to aliased range resolves from the trimmed zero-copy
+    //    slab unchanged.
     let (reg_buf, reg_off, reg_rem) = uma
         .resolve_or_auto_import_buffer(base_va as u64, 64)
         .expect("adjacent non-physical range retains zero-copy import");

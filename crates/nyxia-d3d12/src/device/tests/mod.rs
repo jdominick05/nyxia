@@ -2365,7 +2365,6 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
                       pinner: Option<Arc<dyn GuestMemoryPinner>>| {
         let buffer_addrs = Arc::new(BufferAddressRegistry::default());
         let active_host_imports = Arc::new(crate::resource::ActiveHostImportRegistry::default());
-        let sparse_reservations = SparseRemappedReservations::default();
         let uma_importer = Arc::new(
             UmaAutoImporter::new(
                 Arc::clone(&host),
@@ -2374,8 +2373,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
                 pinner.clone(),
                 true,
             )
-            .with_active_host_imports(Arc::clone(&active_host_imports))
-            .with_sparse_reservations(Arc::clone(&sparse_reservations)),
+            .with_active_host_imports(Arc::clone(&active_host_imports)),
         );
         DeviceState {
             host,
@@ -2399,7 +2397,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             frame_pipeline_token: AtomicU64::new(0),
             xbox_virtual_mappings: Mutex::new(Vec::new()),
             uma_importer,
-            sparse_reservations,
+            backing_alias_resolver: None,
             active_host_imports,
             inline_sampler_root_sigs: Mutex::new(HashMap::new()),
             com_this: AtomicUsize::new(0),
