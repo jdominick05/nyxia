@@ -68,7 +68,6 @@ pub(super) unsafe extern "win64" fn dev_create_command_queue(
         unsafe { *desc },
         dev.state.device_origin,
         Some(Arc::clone(&dev.state.uma_importer)),
-        Some(Arc::clone(&dev.state.sparse_reservations)),
         dev.state.virtual_allocation_query.clone(),
     );
     return_com_interface(q, riid, pp_command_queue)

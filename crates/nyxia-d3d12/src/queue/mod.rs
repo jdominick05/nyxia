@@ -40,7 +40,7 @@ use crate::com::{
     ComImpl, ComObject, ComPtr, DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, GUID, HRESULT,
     IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, S_OK,
 };
-use crate::device::{DeviceOrigin, SparseRemappedReservations};
+use crate::device::DeviceOrigin;
 use crate::dxgi::{
     AsyncReadbackRing, FrameSink, PresentedFrame, StagingReadback, compute_readback_layout,
     make_ring_flusher,
@@ -426,12 +426,9 @@ pub struct CommandQueueState {
     frame_sink: Mutex<Option<Arc<FrameSink>>>,
     /// Optional per-queue Xbox VM mapper overriding `D3D12RuntimeContext::current()`.
     xbox_vm_mapper: Mutex<Option<Arc<dyn XboxVirtualMemoryMapper>>>,
-    /// Optional shared Xbox UMA auto-importer used by `UpdatePageMappingsX` to evict
-    /// overlapping host-imported slabs before remapping physical pages.
+    /// Optional shared Xbox UMA auto-importer used by `UpdatePageMappingsX` for rare first-time
+    /// eviction when a previously non-aliased static `MEM_PHYSICAL` range is remapped.
     uma_importer: Option<Arc<UmaAutoImporter>>,
-    /// Optional shared sparse-remapped `MEM_PHYSICAL` interval set updated by
-    /// `UpdatePageMappingsX` before remapping physical pages.
-    sparse_reservations: Option<SparseRemappedReservations>,
     /// Lazily initialized synchronous texture readback context.
     sync_readback: Mutex<Option<StagingReadback>>,
     /// Lazily initialized async 2-slot readback ring shared weakly with the sink flusher.
@@ -686,14 +683,6 @@ impl CommandQueueState {
             return per_queue;
         }
         D3D12RuntimeContext::current().and_then(|ctx| ctx.xbox_vm_mapper.clone())
-    }
-
-    pub(super) fn resolve_sparse_reservations(&self) -> Option<&SparseRemappedReservations> {
-        self.sparse_reservations.as_ref().or_else(|| {
-            self.uma_importer
-                .as_ref()
-                .map(|uma| uma.sparse_reservations())
-        })
     }
 
     pub(super) fn uma_importer(&self) -> Option<&Arc<UmaAutoImporter>> {
@@ -1107,7 +1096,7 @@ impl ID3D12CommandQueue {
 }
 
 /// Create a new `ID3D12CommandQueue` COM object wired to a device's descriptor registry,
-/// optional UMA auto-importer, sparse-remapped reservation tracker, and virtual-allocation query.
+/// optional UMA auto-importer, and virtual-allocation query.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_command_queue_for_device(
     host: Arc<dyn HostGpu>,
@@ -1116,7 +1105,6 @@ pub(crate) fn new_command_queue_for_device(
     desc: D3D12_COMMAND_QUEUE_DESC,
     origin: DeviceOrigin,
     uma_importer: Option<Arc<UmaAutoImporter>>,
-    sparse_reservations: Option<SparseRemappedReservations>,
     _virtual_allocation_query: Option<VirtualAllocationQueryCallback>,
 ) -> ComPtr<ID3D12CommandQueue> {
     let vtbl = match origin {
@@ -1134,7 +1122,6 @@ pub(crate) fn new_command_queue_for_device(
             frame_sink: Mutex::new(None),
             xbox_vm_mapper: Mutex::new(None),
             uma_importer,
-            sparse_reservations,
             sync_readback: Mutex::new(None),
             ring_readback: Arc::new(Mutex::new(None)),
             readback_flusher: Mutex::new(None),
@@ -1163,16 +1150,7 @@ pub fn new_command_queue_for_origin_with_descriptors(
     desc: D3D12_COMMAND_QUEUE_DESC,
     origin: DeviceOrigin,
 ) -> ComPtr<ID3D12CommandQueue> {
-    new_command_queue_for_device(
-        host,
-        upload_tracker,
-        descriptors,
-        desc,
-        origin,
-        None,
-        None,
-        None,
-    )
+    new_command_queue_for_device(host, upload_tracker, descriptors, desc, origin, None, None)
 }
 
 /// Create a new `ID3D12CommandQueue` COM object with the vtable layout for `origin`.

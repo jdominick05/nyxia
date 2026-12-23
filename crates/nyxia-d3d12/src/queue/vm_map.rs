@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicU32;
 
 use crate::com::{E_FAIL, E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
 use crate::device::DeviceOrigin;
-use crate::exports::XboxPageMappingOp;
+use crate::exports::{BackingAlias, XboxPageMappingOp};
 
 use super::diag::{claim_queue_trace_slot, emit_queue_diag_line};
 use super::{
@@ -212,7 +212,10 @@ fn prepare_page_mapping_ops(queue: &CommandQueueState, ops: &[XboxPageMappingOp]
     if ops.is_empty() {
         return;
     }
-    let mut dest_ranges: Vec<(u64, u64)> = Vec::with_capacity(ops.len());
+    let Some(uma) = queue.uma_importer() else {
+        return;
+    };
+    let mut candidate_evict_ranges: Vec<(u64, u64)> = Vec::new();
     for op in ops {
         let (dest_va, byte_len) = match *op {
             XboxPageMappingOp::Map {
@@ -220,27 +223,27 @@ fn prepare_page_mapping_ops(queue: &CommandQueueState, ops: &[XboxPageMappingOp]
             }
             | XboxPageMappingOp::Unmap { dest_va, byte_len } => (dest_va, byte_len),
         };
-        if byte_len > 0
-            && let Some(end) = dest_va.checked_add(byte_len)
-        {
-            dest_ranges.push((dest_va, end));
+        if byte_len == 0 {
+            continue;
+        }
+        let Some(end) = dest_va.checked_add(byte_len) else {
+            continue;
+        };
+        // Contiguously aliased destinations never hold permanent pins or host imports on
+        // `dest_va` (imports land in the stable backing pool), so skip eviction completely.
+        // For `NotAliased` (or mixed `NonContiguousOrUnmapped` batches that may include a
+        // previously static `MEM_PHYSICAL` page), retain rare first-time eviction so
+        // `apply_page_mappings` never encounters `overlapping_pin` without permanently
+        // blacklisting `dest_va`.
+        if !matches!(
+            uma.resolve_backing_alias(dest_va, byte_len),
+            BackingAlias::ContiguousBacking { .. }
+        ) {
+            candidate_evict_ranges.push((dest_va, end));
         }
     }
-    if dest_ranges.is_empty() {
-        return;
-    }
-    // 1. Record the exact remapped `[dest_va .. dest_va + byte_len)` intervals in
-    //    `sparse_reservations` before evicting overlapping slabs (lock order:
-    //    `sparse_reservations` before `UmaAutoImporter::imported_regions`, never held
-    //    simultaneously here).
-    if let Some(sparse) = queue.resolve_sparse_reservations() {
-        sparse.record_ranges(&dest_ranges);
-    }
-    // 2. Evict any cached `MEM_PHYSICAL` `UmaAutoImporter` slabs overlapping the destination
-    //    pages so their host buffers are quiesced/destroyed, removed from `BufferAddressRegistry`,
-    //    and unpinned BEFORE `mapper.apply_page_mappings(&ops)` checks `has_overlapping_pin`.
-    if let Some(uma) = queue.uma_importer() {
-        let _ = uma.evict_overlapping_slabs(&dest_ranges);
+    if !candidate_evict_ranges.is_empty() {
+        let _ = uma.evict_overlapping_slabs(&candidate_evict_ranges);
     }
 }
 

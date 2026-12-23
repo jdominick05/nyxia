@@ -11,11 +11,12 @@ use anyhow::Result;
 use gantry_host_api::swapchain::PresentMode;
 use gantry_host_api::{GpuError, HostGpu};
 use nyxia_d3d12::{
-    D3D12RuntimeContext, EventSignalerCallback, FrameSink, GuestAllocationOutcome, GuestMemoryPin,
-    GuestMemoryPinner, GuestResourceAllocator, GuestVirtualAllocation, NativeSwapchainPresenter,
-    SessionHostGpu, VirtualAllocationQueryCallback, XboxPageMappingOp, XboxVirtualMemoryMapper,
+    BackingAlias, BackingAliasResolver, D3D12RuntimeContext, EventSignalerCallback, FrameSink,
+    GuestAllocationOutcome, GuestMemoryPin, GuestMemoryPinner, GuestResourceAllocator,
+    GuestVirtualAllocation, NativeSwapchainPresenter, SessionHostGpu,
+    VirtualAllocationQueryCallback, XboxPageMappingOp, XboxVirtualMemoryMapper,
 };
-use nyxia_hle::kernel::PhysicalPageMappingOp;
+use nyxia_hle::kernel::{BackingAlias as HleBackingAlias, PhysicalPageMappingOp};
 use nyxia_hle::{
     KernelContext, XMemTitleHookAllocOutcome, xmem_alloc_through_title_hooks, xmem_free_guest,
 };
@@ -141,9 +142,24 @@ pub(crate) fn kernel_xbox_virtual_memory_mapper(
     })
 }
 
+/// Adapt `KernelContext`'s live `UpdatePageMappingsX` backing-VA alias table to the
+/// `nyxia-d3d12` backing-alias resolver callback.
+pub(crate) fn kernel_backing_alias_resolver(kernel: &Arc<KernelContext>) -> BackingAliasResolver {
+    let kernel = Arc::clone(kernel);
+    Arc::new(
+        move |va: u64, size: u64| match kernel.resolve_backing_alias(va, size) {
+            HleBackingAlias::NotAliased => BackingAlias::NotAliased,
+            HleBackingAlias::ContiguousBacking { backing_va } => {
+                BackingAlias::ContiguousBacking { backing_va }
+            }
+            HleBackingAlias::NonContiguousOrUnmapped => BackingAlias::NonContiguousOrUnmapped,
+        },
+    )
+}
+
 /// Build a D3D12 runtime context with the guest virtual-allocation query, the HLE-backed
-/// committed-resource guest allocator, the guest virtual-memory pinner, and the Xbox
-/// virtual-memory page mapper installed.
+/// committed-resource guest allocator, the guest virtual-memory pinner, the Xbox
+/// virtual-memory page mapper, and the live backing-VA alias resolver installed.
 pub(crate) fn build_d3d12_runtime_context(
     host: Arc<dyn HostGpu>,
     frame_sink: Arc<FrameSink>,
@@ -155,6 +171,7 @@ pub(crate) fn build_d3d12_runtime_context(
         .with_guest_resource_allocator(kernel_guest_resource_allocator(kernel))
         .with_guest_memory_pinner(kernel_guest_memory_pinner(kernel))
         .with_xbox_virtual_memory_mapper(kernel_xbox_virtual_memory_mapper(kernel))
+        .with_backing_alias_resolver(kernel_backing_alias_resolver(kernel))
 }
 
 pub(super) struct TempDir(PathBuf);

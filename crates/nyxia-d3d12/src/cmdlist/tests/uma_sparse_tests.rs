@@ -1,13 +1,15 @@
-//! Unit tests for exact sparse-remapped interval tracking (`SparseRemappedIntervalSet`),
-//! bounded `MEM_PHYSICAL` UMA auto-import slab windows + clipping, `allocation_base` coalescing
-//! boundaries, `BufferAddressRegistry::remove_by_id`, and `UmaAutoImporter::evict_overlapping_slabs`.
+//! Unit tests for zero-copy backing-VA aliasing in `BufferAddressRegistry` and
+//! `UmaAutoImporter`, bounded `MEM_PHYSICAL` UMA auto-import slab windows, `allocation_base`
+//! coalescing boundaries, `BufferAddressRegistry::remove_by_id`, and
+//! `UmaAutoImporter::evict_overlapping_slabs`.
 
 use super::*;
 use crate::cmdlist::uma::{
     MAX_PHYSICAL_UMA_IMPORT_WINDOW, compute_uma_auto_import_window_with_cap,
 };
-use crate::device::{SparseRemappedIntervalSet, SparseRemappedReservations};
-use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+use crate::exports::{
+    BackingAlias, BackingAliasResolver, GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation,
+};
 use crate::resource::{ActiveHostImportRegistry, UploadTracker};
 
 struct CountingPin(Arc<AtomicUsize>);
@@ -22,15 +24,28 @@ struct CountingPinner {
     allow: Arc<AtomicBool>,
     acquires: Arc<AtomicUsize>,
     live: Arc<AtomicUsize>,
+    pinned_addrs: Arc<Mutex<Vec<(usize, usize)>>>,
+}
+
+impl CountingPinner {
+    fn new(allow: Arc<AtomicBool>, acquires: Arc<AtomicUsize>, live: Arc<AtomicUsize>) -> Self {
+        Self {
+            allow,
+            acquires,
+            live,
+            pinned_addrs: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
 }
 
 impl GuestMemoryPinner for CountingPinner {
-    fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+    fn pin_readable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
         if !self.allow.load(Ordering::Acquire) {
             return None;
         }
         self.acquires.fetch_add(1, Ordering::AcqRel);
         self.live.fetch_add(1, Ordering::AcqRel);
+        self.pinned_addrs.lock().unwrap().push((addr, size));
         Some(Box::new(CountingPin(Arc::clone(&self.live))))
     }
 }
@@ -156,442 +171,255 @@ fn buffer_address_registry_remove_by_id_removes_only_matching_entries() {
 }
 
 #[test]
-fn sparse_remapped_interval_set_coalesce_overlap_and_clip_window() {
-    const PAGE_64K: u64 = 64 * 1024;
-    const ALIGN_4K: u64 = 4 * 1024;
-    const ALIGN_128K: u64 = 128 * 1024;
-    const BASE: u64 = 0x1_0000_0000;
-
-    let set = SparseRemappedIntervalSet::default();
-    assert!(!set.overlaps(BASE, PAGE_64K));
-    assert_eq!(
-        set.clip_window(BASE + 128, 256, BASE, BASE + 4 * PAGE_64K, ALIGN_4K),
-        Some((BASE, BASE + 4 * PAGE_64K))
-    );
-
-    // Ignore empty / inverted intervals.
-    set.record_ranges(&[(BASE, BASE), (BASE + PAGE_64K, BASE)]);
-    assert!(set.snapshot().is_empty());
-
-    // Record out-of-order, adjacent, overlapping, contained, and bridging intervals.
-    set.record_ranges(&[
-        (BASE + 4 * PAGE_64K, BASE + 5 * PAGE_64K),
-        (BASE, BASE + PAGE_64K),
-        (BASE + PAGE_64K, BASE + 2 * PAGE_64K), // adjacent right -> merges with [0..1)
-    ]);
-    assert_eq!(
-        set.snapshot(),
-        vec![
-            (BASE, BASE + 2 * PAGE_64K),
-            (BASE + 4 * PAGE_64K, BASE + 5 * PAGE_64K),
-        ]
-    );
-    // Contained subrange is a no-op; overlapping extension coalesces cleanly.
-    set.record_ranges(&[
-        (BASE + 1024, BASE + 2048),
-        (BASE + 3 * PAGE_64K, BASE + 4 * PAGE_64K), // adjacent left -> merges with [4..5)
-    ]);
-    assert_eq!(
-        set.snapshot(),
-        vec![
-            (BASE, BASE + 2 * PAGE_64K),
-            (BASE + 3 * PAGE_64K, BASE + 5 * PAGE_64K),
-        ]
-    );
-
-    // Exact half-open boundary overlap checks.
-    assert!(!set.overlaps(BASE - PAGE_64K, PAGE_64K)); // left-adjacent
-    assert!(set.overlaps(BASE - 1, 2)); // straddles start
-    assert!(set.overlaps(BASE, 1)); // exact start
-    assert!(set.overlaps(BASE + 2 * PAGE_64K - 1, 1)); // last byte
-    assert!(!set.overlaps(BASE + 2 * PAGE_64K, PAGE_64K)); // exact gap [2..3)
-    assert!(set.overlaps(BASE + 2 * PAGE_64K, PAGE_64K + 1)); // touches [3..5)
-    assert!(!set.overlaps(BASE + 5 * PAGE_64K, PAGE_64K)); // right-adjacent
-    assert!(set.overlaps(BASE - PAGE_64K, 10 * PAGE_64K)); // enclosing
-    assert!(!set.overlaps(BASE, 0)); // empty query
-    // Overflowing query fails closed when an interval lies at or past start.
-    assert!(set.overlaps(BASE + PAGE_64K, u64::MAX));
-    assert!(!set.overlaps(BASE + 10 * PAGE_64K, u64::MAX));
-
-    // Clipping inside the gap [2..3) trims BOTH win_start and win_end cleanly.
-    assert_eq!(
-        set.clip_window(
-            BASE + 2 * PAGE_64K + 64,
-            112,
-            BASE,
-            BASE + 8 * PAGE_64K,
-            ALIGN_4K
-        ),
-        Some((BASE + 2 * PAGE_64K, BASE + 3 * PAGE_64K))
-    );
-    // Clipping to the right of all intervals trims only win_start.
-    assert_eq!(
-        set.clip_window(
-            BASE + 5 * PAGE_64K + 64,
-            256,
-            BASE,
-            BASE + 8 * PAGE_64K,
-            ALIGN_4K
-        ),
-        Some((BASE + 5 * PAGE_64K, BASE + 8 * PAGE_64K))
-    );
-    // Clipping to the left of all intervals trims only win_end.
-    assert_eq!(
-        set.clip_window(
-            BASE - PAGE_64K + 64,
-            256,
-            BASE - 2 * PAGE_64K,
-            BASE + 4 * PAGE_64K,
-            ALIGN_4K
-        ),
-        Some((BASE - 2 * PAGE_64K, BASE))
-    );
-    // Clipping returns None when guest_va is inside or straddles a sparse interval.
-    assert_eq!(
-        set.clip_window(BASE + 64, 128, BASE, BASE + 8 * PAGE_64K, ALIGN_4K),
-        None
-    );
-    assert_eq!(
-        set.clip_window(
-            BASE + 3 * PAGE_64K - 16,
-            64,
-            BASE,
-            BASE + 8 * PAGE_64K,
-            ALIGN_4K
-        ),
-        None
-    );
-
-    // Coarse alignment (128 KiB > 64 KiB sparse interval): sparse intervals expand outward to
-    // 128 KiB boundaries before clipping so a slab never shares an aligned block with a remapped
-    // page.
-    let coarse = SparseRemappedIntervalSet::default();
-    coarse.record_ranges(&[(BASE + PAGE_64K, BASE + 2 * PAGE_64K)]); // upper half of [0..128K)
-    // Request in lower half [0..64K) shares the 128K block with [64K..128K) -> None!
-    assert_eq!(
-        coarse.clip_window(BASE + 64, 128, BASE, BASE + 4 * PAGE_64K, ALIGN_128K),
-        None
-    );
-    // Request in next 128K block [128K..256K) clips cleanly at BASE + 128K.
-    assert_eq!(
-        coarse.clip_window(
-            BASE + 2 * PAGE_64K + 64,
-            128,
-            BASE,
-            BASE + 4 * PAGE_64K,
-            ALIGN_128K
-        ),
-        Some((BASE + 2 * PAGE_64K, BASE + 4 * PAGE_64K))
-    );
-
-    // Bridging interval merges all touched entries into one.
-    set.record_ranges(&[(BASE + PAGE_64K, BASE + 4 * PAGE_64K)]);
-    assert_eq!(set.snapshot(), vec![(BASE, BASE + 5 * PAGE_64K)]);
-}
-
-#[test]
-fn uma_auto_importer_static_physical_window_eviction_and_sparse_interval_clipping() {
-    const ALIGN: usize = 64 * 1024;
-    const PAGE_READWRITE: u32 = 0x04;
-    // Layout:
-    // [reg_va .. reg_va + ALIGN): non-physical
-    // [phys_va .. phys_va + 4*ALIGN): single MEM_PHYSICAL reservation (256 KiB = 4 pages)
-    let mut backing = vec![0u8; 6 * ALIGN];
-    let reg_va = (backing.as_ptr() as usize + (ALIGN - 1)) & !(ALIGN - 1);
-    let reg_off = reg_va - backing.as_ptr() as usize;
-    let phys_va = reg_va + ALIGN;
-    let phys_off = reg_off + ALIGN;
-    backing[phys_off + 64..phys_off + 72].copy_from_slice(&[0x11; 8]);
-    backing[phys_off + ALIGN + 64..phys_off + ALIGN + 72].copy_from_slice(&[0x22; 8]);
-    backing[phys_off + 2 * ALIGN + 64..phys_off + 2 * ALIGN + 72].copy_from_slice(&[0x33; 8]);
-
-    let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
-        if (reg_va..phys_va).contains(&addr) {
-            Some(GuestVirtualAllocation {
-                allocation_base: reg_va,
-                allocation_size: ALIGN,
-                region_base: reg_va,
-                region_size: ALIGN,
-                committed: true,
-                protection: PAGE_READWRITE,
-                is_physical: false,
-            })
-        } else if (phys_va..phys_va + 4 * ALIGN).contains(&addr) {
-            Some(GuestVirtualAllocation {
-                allocation_base: phys_va,
-                allocation_size: 4 * ALIGN,
-                region_base: phys_va,
-                region_size: 4 * ALIGN,
-                committed: true,
-                protection: PAGE_READWRITE,
-                is_physical: true,
-            })
-        } else {
-            None
-        }
-    });
-
-    let host = Arc::new(ReplayTestHost::new());
-    *host.import_align.lock().unwrap() = Some(ALIGN as u64);
-    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
-    let active_imports = Arc::new(ActiveHostImportRegistry::default());
-    let tracker = Arc::new(UploadTracker::default());
-    let sparse = SparseRemappedReservations::default();
-    let acquires = Arc::new(AtomicUsize::new(0));
-    let live = Arc::new(AtomicUsize::new(0));
-    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(CountingPinner {
-        allow: Arc::new(AtomicBool::new(true)),
-        acquires: Arc::clone(&acquires),
-        live: Arc::clone(&live),
-    });
-    let uma = UmaAutoImporter::new(
-        host.clone(),
-        Arc::clone(&buffer_addrs),
-        Some(Arc::clone(&query)),
-        Some(pinner),
-        true,
-    )
-    .with_active_host_imports(Arc::clone(&active_imports))
-    .with_upload_tracker(Arc::clone(&tracker))
-    .with_sparse_reservations(Arc::clone(&sparse))
-    .with_max_window_for_test((4 * ALIGN) as u64);
-
-    // 1. Static MEM_PHYSICAL coalesces into a single bounded slab covering the non-remapped
-    //    reservation (up to MAX_PHYSICAL_UMA_IMPORT_WINDOW / max_window), so neighboring views
-    //    share ONE zero-copy import instead of fragmenting per CBV.
-    let (p0_buf, p0_off, p0_rem) = uma
-        .resolve_or_auto_import_buffer((phys_va + 64) as u64, 128)
-        .expect("static MEM_PHYSICAL coalesced import succeeds");
-    assert_eq!(p0_off, 64);
-    assert_eq!(p0_rem, (4 * ALIGN - 64) as u64);
-    assert_eq!(
-        host.imported_ptrs.lock().unwrap().as_slice(),
-        &[(phys_va, (4 * ALIGN) as u64)]
-    );
-    assert_eq!(live.load(Ordering::Acquire), 1);
-
-    // Neighboring CBVs on page 1 and page 2 hit the exact same zero-copy slab (0 new imports,
-    // 0 GuestVaSync fallbacks).
-    let (p2_buf, p2_off, p2_rem) = uma
-        .resolve_or_auto_import_buffer((phys_va + 2 * ALIGN + 64) as u64, 128)
-        .expect("page 2 reuses coalesced static MEM_PHYSICAL slab");
-    assert_eq!(p2_buf, p0_buf);
-    assert_eq!(p2_off, (2 * ALIGN + 64) as u64);
-    assert_eq!(p2_rem, (2 * ALIGN - 64) as u64);
-    assert_eq!(host.created_buffers.load(Ordering::Relaxed), 0);
-    assert_eq!(live.load(Ordering::Acquire), 1);
-
-    // 2. `resolve_or_import_slab` NEVER returns or aliases a MEM_PHYSICAL slab.
-    assert_eq!(uma.resolve_or_import_slab((phys_va + 64) as u64, 128), None);
-    assert_eq!(
-        uma.resolve_or_import_slab((phys_va + ALIGN + 64) as u64, 128),
-        None
-    );
-
-    // 3. Non-physical slab created via `resolve_or_import_slab` is aliasable and NEVER evicted.
-    let (reg_buf, reg_slab_off) = uma
-        .resolve_or_import_slab((reg_va + 128) as u64, 256)
-        .expect("non-physical slab aliases cleanly");
-    assert_eq!(reg_slab_off, 128);
-    assert_eq!(live.load(Ordering::Acquire), 2);
-
-    // Evicting only the non-physical range evicts 0 slabs and skips `wait_idle`.
-    assert_eq!(
-        uma.evict_overlapping_slabs(&[(reg_va as u64, (reg_va + ALIGN) as u64)]),
-        0
-    );
-    assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(live.load(Ordering::Acquire), 2);
-
-    // 4. `UpdatePageMappingsX` targets ONLY page 0 `[phys_va .. phys_va + ALIGN)`:
-    //    records exact interval `[phys_va, phys_va + ALIGN)` and evicts the overlapping pre-remap
-    //    slab, releasing its BufferAddressRegistry entry, pin, and ActiveHostImportRegistry guard!
-    sparse.record_ranges(&[(phys_va as u64, (phys_va + ALIGN) as u64)]);
-    assert_eq!(
-        uma.evict_overlapping_slabs(&[(phys_va as u64, (phys_va + ALIGN) as u64)]),
-        1
-    );
-    assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(host.destroyed_buffers.load(Ordering::Relaxed), 1);
-    assert_eq!(live.load(Ordering::Acquire), 1); // only non-physical slab remains
-    assert_eq!(buffer_addrs.resolve((phys_va + 64) as u64), None);
-    assert_eq!(
-        buffer_addrs.resolve((phys_va + 2 * ALIGN + 64) as u64),
-        None
-    );
-    assert_eq!(
-        buffer_addrs.resolve(reg_va as u64).map(|x| x.0),
-        Some(reg_buf)
-    );
-    let re_guard = active_imports
-        .try_reserve(phys_va, 4 * ALIGN)
-        .expect("evicted physical slab range guard must be released");
-    drop(re_guard);
-
-    // 5. Re-importing the remapped page 0 `[phys_va .. phys_va + ALIGN)` uses transient-pinned
-    //    GuestVaSync with zero new `import_host_buffer` calls and zero additional permanent pins.
-    let imports_before = host.import_attempts.load(Ordering::Relaxed);
-    let (fb_buf, fb_off, fb_rem) = uma
-        .resolve_or_auto_import_buffer((phys_va + 64) as u64, 128)
-        .expect("sparse-remapped page 0 falls back to GuestVaSync");
-    assert_ne!(fb_buf, p0_buf);
-    assert_eq!(fb_off, 64);
-    assert!(fb_rem >= 128);
-    assert_eq!(host.import_attempts.load(Ordering::Relaxed), imports_before);
-    assert_eq!(live.load(Ordering::Acquire), 1);
-
-    // Mutate guest RAM on page 0 and flush -> transient pin acquires & drops immediately.
-    backing[phys_off + 64..phys_off + 72].copy_from_slice(&[0x77; 8]);
-    tracker.flush_all_mapped().unwrap();
-    assert_eq!(live.load(Ordering::Acquire), 1);
-    let mut readback = vec![0u8; 8];
-    let mut mapped = host.map_buffer(fb_buf, 64, 8).unwrap();
-    mapped.read(0, &mut readback).unwrap();
-    host.unmap_buffer(mapped);
-    assert_eq!(readback, [0x77; 8]);
-
-    // 6. Non-remapped pages `[phys_va + ALIGN .. phys_va + 4*ALIGN)` of the SAME `allocation_base`
-    //    STILL get a single zero-copy `import_host_buffer` slab clipped cleanly at `phys_va + ALIGN`
-    //    so page 0 is NEVER overlapped or pinned!
-    let created_before = host.created_buffers.load(Ordering::Relaxed);
-    let (clip_buf, clip_off, clip_rem) = uma
-        .resolve_or_auto_import_buffer((phys_va + ALIGN + 64) as u64, 112)
-        .expect("non-remapped pages in same MEM_PHYSICAL reservation import zero-copy");
-    assert_eq!(clip_off, 64);
-    assert_eq!(clip_rem, (3 * ALIGN - 64) as u64);
-    assert_eq!(
-        host.imported_ptrs.lock().unwrap().last().copied(),
-        Some((phys_va + ALIGN, (3 * ALIGN) as u64))
-    );
-    assert_eq!(
-        host.import_attempts.load(Ordering::Relaxed),
-        imports_before + 1
-    );
-    assert_eq!(host.created_buffers.load(Ordering::Relaxed), created_before);
-    assert_eq!(live.load(Ordering::Acquire), 2);
-    // Page 0 remains unreserved in ActiveHostImportRegistry.
-    drop(
-        active_imports
-            .try_reserve(phys_va, ALIGN)
-            .expect("clipped slab must never overlap or reserve remapped page 0"),
-    );
-    // Subsequent CBVs across pages 1..3 reuse the exact same clipped zero-copy slab!
-    let (cbv2_buf, cbv2_off, _) = uma
-        .resolve_or_auto_import_buffer((phys_va + ALIGN + 256) as u64, 256)
-        .unwrap();
-    let (cbv3_buf, cbv3_off, _) = uma
-        .resolve_or_auto_import_buffer((phys_va + 3 * ALIGN + 128) as u64, 4096)
-        .unwrap();
-    assert_eq!(cbv2_buf, clip_buf);
-    assert_eq!(cbv2_off, 256);
-    assert_eq!(cbv3_buf, clip_buf);
-    assert_eq!(cbv3_off, (2 * ALIGN + 128) as u64);
-    assert_eq!(
-        host.import_attempts.load(Ordering::Relaxed),
-        imports_before + 1
-    );
-    assert_eq!(host.created_buffers.load(Ordering::Relaxed), created_before);
-
-    drop(uma);
-    assert_eq!(live.load(Ordering::Acquire), 0);
-}
-
-#[test]
-fn uma_auto_importer_shared_4k_page_cbvs_coalesce_and_clip_between_sparse_intervals() {
+fn uma_backing_va_aliasing_zero_copy_remap_and_non_contiguous_fallback() {
     const PAGE_64K: usize = 64 * 1024;
     const ALIGN_4K: usize = 4 * 1024;
     const PAGE_READWRITE: u32 = 0x04;
 
-    // 4 * 64 KiB single MEM_PHYSICAL reservation with page 0 [0..64K) and page 3 [192K..256K)
-    // sparse-remapped, and host import alignment = 4 KiB (real hardware granularity).
-    let backing = vec![0xABu8; 5 * PAGE_64K];
-    let phys_va = (backing.as_ptr() as usize + (PAGE_64K - 1)) & !(PAGE_64K - 1);
+    // Layout:
+    // - `backing_pool`: 4 * 64 KiB stable MEM_PHYSICAL backing pool (pages 0..4)
+    // - `dest_arena`:   2 * 64 KiB sparse MEM_PHYSICAL destination arena (pages 0..2)
+    // - `static_phys`:  1 * 64 KiB static MEM_PHYSICAL reservation (NotAliased)
+    let mut mem = vec![0u8; 8 * PAGE_64K];
+    let backing_pool = (mem.as_ptr() as usize + (PAGE_64K - 1)) & !(PAGE_64K - 1);
+    let backing_off = backing_pool - mem.as_ptr() as usize;
+    let dest_arena = backing_pool + 4 * PAGE_64K;
+    let dest_off = backing_off + 4 * PAGE_64K;
+    let static_phys = dest_arena + 2 * PAGE_64K;
+
+    // Seed distinct markers across backing pool pages 0..4 and dest_arena straddle bytes.
+    mem[backing_off + 0x100..backing_off + 0x108].fill(0xA1);
+    mem[backing_off + PAGE_64K + 0x100..backing_off + PAGE_64K + 0x108].fill(0xB2);
+    mem[backing_off + 2 * PAGE_64K + 0x100..backing_off + 2 * PAGE_64K + 0x108].fill(0xC3);
+    mem[backing_off + 3 * PAGE_64K + 0x100..backing_off + 3 * PAGE_64K + 0x108].fill(0xD4);
+    mem[dest_off + PAGE_64K - 0x40..dest_off + PAGE_64K + 0x40].fill(0x5E);
+
     let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
-        if (phys_va..phys_va + 4 * PAGE_64K).contains(&addr) {
+        if (backing_pool..backing_pool + 4 * PAGE_64K).contains(&addr) {
             Some(GuestVirtualAllocation {
-                allocation_base: phys_va,
+                allocation_base: backing_pool,
                 allocation_size: 4 * PAGE_64K,
-                region_base: phys_va,
+                region_base: backing_pool,
                 region_size: 4 * PAGE_64K,
                 committed: true,
                 protection: PAGE_READWRITE,
                 is_physical: true,
             })
+        } else if (dest_arena..dest_arena + 2 * PAGE_64K).contains(&addr) {
+            Some(GuestVirtualAllocation {
+                allocation_base: dest_arena,
+                allocation_size: 2 * PAGE_64K,
+                region_base: dest_arena,
+                region_size: 2 * PAGE_64K,
+                committed: true,
+                protection: PAGE_READWRITE,
+                is_physical: true,
+            })
+        } else if (static_phys..static_phys + PAGE_64K).contains(&addr) {
+            Some(GuestVirtualAllocation {
+                allocation_base: static_phys,
+                allocation_size: PAGE_64K,
+                region_base: static_phys,
+                region_size: PAGE_64K,
+                committed: true,
+                protection: PAGE_READWRITE,
+                is_physical: true,
+            })
         } else {
             None
         }
     });
 
+    // Dynamic alias state for `dest_arena`:
+    // Mode 0: dest[0..2) -> backing[0..2) (contiguous backing A)
+    // Mode 1: dest[0..2) -> backing[2..4) (contiguous backing B)
+    // Mode 2: dest[0] -> backing[0], dest[1] -> backing[3] (non-contiguous across page boundary)
+    // Mode 3: dest[0..2) unmapped (`NotAliased`)
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_r = Arc::clone(&mode);
+    let resolver: BackingAliasResolver = Arc::new(move |va: u64, size: u64| {
+        let end = va.saturating_add(size.max(1));
+        let d0 = dest_arena as u64;
+        let d1 = (dest_arena + PAGE_64K) as u64;
+        let d2 = (dest_arena + 2 * PAGE_64K) as u64;
+        if va >= d2 || end <= d0 {
+            return BackingAlias::NotAliased;
+        }
+        match mode_r.load(Ordering::Acquire) {
+            0 => {
+                if va >= d0 && end <= d2 {
+                    BackingAlias::ContiguousBacking {
+                        backing_va: (backing_pool as u64) + (va - d0),
+                    }
+                } else {
+                    BackingAlias::NonContiguousOrUnmapped
+                }
+            }
+            1 => {
+                if va >= d0 && end <= d2 {
+                    BackingAlias::ContiguousBacking {
+                        backing_va: (backing_pool + 2 * PAGE_64K) as u64 + (va - d0),
+                    }
+                } else {
+                    BackingAlias::NonContiguousOrUnmapped
+                }
+            }
+            2 => {
+                if va >= d0 && end <= d1 {
+                    BackingAlias::ContiguousBacking {
+                        backing_va: (backing_pool as u64) + (va - d0),
+                    }
+                } else if va >= d1 && end <= d2 {
+                    BackingAlias::ContiguousBacking {
+                        backing_va: (backing_pool + 3 * PAGE_64K) as u64 + (va - d1),
+                    }
+                } else {
+                    BackingAlias::NonContiguousOrUnmapped
+                }
+            }
+            _ => BackingAlias::NotAliased,
+        }
+    });
+
     let host = Arc::new(ReplayTestHost::new());
     *host.import_align.lock().unwrap() = Some(ALIGN_4K as u64);
-    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::with_backing_alias_resolver(Some(
+        Arc::clone(&resolver),
+    )));
     let active_imports = Arc::new(ActiveHostImportRegistry::default());
     let tracker = Arc::new(UploadTracker::default());
-    let sparse = SparseRemappedReservations::default();
-    sparse.record_ranges(&[
-        (phys_va as u64, (phys_va + PAGE_64K) as u64),
-        (
-            (phys_va + 3 * PAGE_64K) as u64,
-            (phys_va + 4 * PAGE_64K) as u64,
-        ),
-    ]);
+    let acquires = Arc::new(AtomicUsize::new(0));
     let live = Arc::new(AtomicUsize::new(0));
+    let pinner = Arc::new(CountingPinner::new(
+        Arc::new(AtomicBool::new(true)),
+        Arc::clone(&acquires),
+        Arc::clone(&live),
+    ));
     let uma = UmaAutoImporter::new(
         host.clone(),
         Arc::clone(&buffer_addrs),
-        Some(query),
-        Some(Arc::new(CountingPinner {
-            allow: Arc::new(AtomicBool::new(true)),
-            acquires: Arc::new(AtomicUsize::new(0)),
-            live: Arc::clone(&live),
-        })),
+        Some(Arc::clone(&query)),
+        Some(Arc::clone(&pinner) as Arc<dyn GuestMemoryPinner>),
         true,
     )
     .with_active_host_imports(Arc::clone(&active_imports))
     .with_upload_tracker(Arc::clone(&tracker))
-    .with_sparse_reservations(Arc::clone(&sparse));
+    .with_backing_alias_resolver(Some(Arc::clone(&resolver)));
 
-    // Multiple small CBVs sharing the SAME 4 KiB page + a 4 KiB view on page 2 all reuse ONE
-    // clipped zero-copy slab [phys_va + 64K .. phys_va + 192K) with ZERO GuestVaSync fallbacks!
-    let (_bda1, rem1) = uma
-        .resolve_or_auto_import_host_address((phys_va + PAGE_64K) as u64, 112)
-        .expect("112B CBV #1 zero-copy");
-    assert_eq!(rem1, (2 * PAGE_64K) as u64);
-    let (b2, off2, _rem2) = uma
-        .resolve_or_auto_import_buffer((phys_va + PAGE_64K + 0x100) as u64, 112)
-        .expect("112B CBV #2 on same 4 KiB page reuses slab");
-    let (b3, off3, _) = uma
-        .resolve_or_auto_import_buffer((phys_va + PAGE_64K + 0x800) as u64, 256)
-        .expect("256B CBV #3 on same 4 KiB page reuses slab");
-    let (b4, off4, _) = uma
-        .resolve_or_auto_import_buffer((phys_va + 2 * PAGE_64K + 0x200) as u64, 4096)
-        .expect("4 KiB VB on page 2 reuses same slab");
-    assert_eq!(b2, b3);
-    assert_eq!(b2, b4);
-    assert_eq!(off2, 0x100);
-    assert_eq!(off3, 0x800);
-    assert_eq!(off4, (PAGE_64K + 0x200) as u64);
+    // 1. Contiguous sparse-arena lookup resolves zero-copy through `backing_pool`:
+    //    imports ONE slab on `backing_pool` with ZERO pins/imports on `dest_arena`!
+    let (buf_a, off_a, rem_a) = uma
+        .resolve_or_auto_import_buffer((dest_arena + 0x100) as u64, 256)
+        .expect("contiguous sparse lookup resolves zero-copy via backing_pool");
+    assert_eq!(off_a, 0x100);
+    assert_eq!(rem_a, (4 * PAGE_64K - 0x100) as u64);
     assert_eq!(
         host.imported_ptrs.lock().unwrap().as_slice(),
-        &[(phys_va + PAGE_64K, (2 * PAGE_64K) as u64)]
+        &[(backing_pool, (4 * PAGE_64K) as u64)]
     );
-    assert_eq!(host.import_attempts.load(Ordering::Relaxed), 1);
     assert_eq!(host.created_buffers.load(Ordering::Relaxed), 0);
     assert_eq!(live.load(Ordering::Acquire), 1);
-
-    // Neither sparse boundary page 0 nor page 3 was reserved or pinned.
+    assert_eq!(
+        pinner.pinned_addrs.lock().unwrap().as_slice(),
+        &[(backing_pool, 4 * PAGE_64K)]
+    );
+    // `dest_arena` is completely unreserved in `ActiveHostImportRegistry`.
     drop(
         active_imports
-            .try_reserve(phys_va, PAGE_64K)
-            .expect("page 0 must stay unreserved"),
-    );
-    drop(
-        active_imports
-            .try_reserve(phys_va + 3 * PAGE_64K, PAGE_64K)
-            .expect("page 3 must stay unreserved"),
+            .try_reserve(dest_arena, 2 * PAGE_64K)
+            .expect("dest_arena must never be reserved or pinned"),
     );
 
-    // Pure 6.2 GiB arena cap check: physical window cap is 16 MiB and clips at sparse page 0.
+    // `resolve_or_import_slab` reuses the backing-pool slab for `dest_arena` AND supports
+    // `NotAliased` static `MEM_PHYSICAL`!
+    assert_eq!(
+        uma.resolve_or_import_slab((dest_arena + 0x200) as u64, 128),
+        Some((buf_a, 0x200))
+    );
+    let (static_buf, static_off) = uma
+        .resolve_or_import_slab((static_phys + 0x80) as u64, 128)
+        .expect("NotAliased static MEM_PHYSICAL resolves zero-copy slab");
+    assert_ne!(static_buf, buf_a);
+    assert_eq!(static_off, 0x80);
+    assert_eq!(live.load(Ordering::Acquire), 2);
+
+    // 2. Remap `dest_arena` from backing[0..2) (A) to backing[2..4) (B):
+    //    BOTH `BufferAddressRegistry::resolve_covering` and `UmaAutoImporter` IMMEDIATELY
+    //    resolve `dest_arena + 0x100` to offset `2*PAGE_64K + 0x100` in the backing-pool slab
+    //    with ZERO stale hits, ZERO evictions, and ZERO new imports!
+    mode.store(1, Ordering::Release);
+    assert_eq!(
+        buffer_addrs.resolve_covering((dest_arena + 0x100) as u64, 256),
+        Some((
+            buf_a,
+            (2 * PAGE_64K + 0x100) as u64,
+            (2 * PAGE_64K - 0x100) as u64
+        ))
+    );
+    let (buf_b, off_b, _) = uma
+        .resolve_or_auto_import_buffer((dest_arena + 0x100) as u64, 256)
+        .expect("remapped dest immediately resolves to backing B");
+    assert_eq!(buf_b, buf_a);
+    assert_eq!(off_b, (2 * PAGE_64K + 0x100) as u64);
+    assert_eq!(host.import_attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(host.created_buffers.load(Ordering::Relaxed), 0);
+
+    // 3. Unmap `dest_arena` (`NotAliased` and never registered at `dest_arena`):
+    //    `BufferAddressRegistry` immediately returns `None` (no stale cache entry!).
+    mode.store(3, Ordering::Release);
+    assert_eq!(buffer_addrs.resolve((dest_arena + 0x100) as u64), None);
+
+    // 4. Non-contiguous multi-page span (mode 2: dest[0]->backing[0], dest[1]->backing[3]):
+    //    - In-page lookup on dest[1] resolves zero-copy to backing[3].
+    //    - Straddling span `[dest + 64K - 0x40 .. dest + 64K + 0x40)` returns
+    //      `NonContiguousOrUnmapped`, refuses `resolve_or_import_slab`, and falls back cleanly
+    //      to transient-pinned `GuestVaSync` with ZERO permanent pins on `dest_arena`!
+    mode.store(2, Ordering::Release);
+    assert_eq!(
+        buffer_addrs.resolve_covering((dest_arena + PAGE_64K + 0x100) as u64, 256),
+        Some((
+            buf_a,
+            (3 * PAGE_64K + 0x100) as u64,
+            (PAGE_64K - 0x100) as u64
+        ))
+    );
+    assert_eq!(
+        uma.resolve_or_import_slab((dest_arena + PAGE_64K - 0x40) as u64, 0x80),
+        None
+    );
+    let imports_before_fb = host.import_attempts.load(Ordering::Relaxed);
+    let (fb_buf, fb_off, fb_rem) = uma
+        .resolve_or_auto_import_buffer((dest_arena + PAGE_64K - 0x40) as u64, 0x80)
+        .expect("non-contiguous straddling span falls back to transient-pinned GuestVaSync");
+    assert_ne!(fb_buf, buf_a);
+    assert!(fb_rem >= 0x80);
+    assert_eq!(
+        host.import_attempts.load(Ordering::Relaxed),
+        imports_before_fb
+    );
+    assert_eq!(host.created_buffers.load(Ordering::Relaxed), 1);
+    assert_eq!(live.load(Ordering::Acquire), 2); // zero permanent pin added on dest_arena
+    let mut fb_bytes = vec![0u8; 0x80];
+    let mut mapped = host.map_buffer(fb_buf, fb_off, 0x80).unwrap();
+    mapped.read(0, &mut fb_bytes).unwrap();
+    host.unmap_buffer(mapped);
+    assert_eq!(fb_bytes, vec![0x5Eu8; 0x80]);
+
+    // 5. Remap `dest_arena` back to contiguous backing B (mode 1):
+    //    Even though a GuestVaSync fallback entry exists at `dest_arena + 64K - 0x40`,
+    //    `BufferAddressRegistry` translates `dest_va -> backing_va` FIRST and immediately resolves
+    //    zero-copy to backing B's slab!
+    mode.store(1, Ordering::Release);
+    assert_eq!(
+        buffer_addrs.resolve_covering((dest_arena + PAGE_64K - 0x40) as u64, 0x80),
+        Some((
+            buf_a,
+            (3 * PAGE_64K - 0x40) as u64,
+            (PAGE_64K + 0x40) as u64
+        ))
+    );
+
+    // Pure 6.2 GiB arena cap check: physical window cap remains 16 MiB.
     const ARENA_BASE: u64 = 0x1_0000_0000;
     const ARENA_SIZE: u64 = 99_776 * 64 * 1024;
     let phys_cap = effective_uma_max_window(
@@ -610,18 +438,6 @@ fn uma_auto_importer_shared_4k_page_cbvs_coalesce_and_clip_between_sparse_interv
     )
     .expect("16 MiB gridded physical window");
     assert_eq!((ws, wz), (ARENA_BASE, 16 * 1024 * 1024));
-    let arena_sparse = SparseRemappedIntervalSet::default();
-    arena_sparse.record_ranges(&[(ARENA_BASE, ARENA_BASE + PAGE_64K as u64)]);
-    assert_eq!(
-        arena_sparse.clip_window(
-            ARENA_BASE + PAGE_64K as u64 + 128,
-            112,
-            ws,
-            ws + wz,
-            ALIGN_4K as u64,
-        ),
-        Some((ARENA_BASE + PAGE_64K as u64, ARENA_BASE + 16 * 1024 * 1024))
-    );
 
     drop(uma);
     assert_eq!(live.load(Ordering::Acquire), 0);
@@ -659,11 +475,11 @@ fn uma_auto_importer_evict_overlapping_slabs_wait_idle_failure_fails_closed() {
         host.clone(),
         Arc::clone(&buffer_addrs),
         Some(query),
-        Some(Arc::new(CountingPinner {
-            allow: Arc::new(AtomicBool::new(true)),
-            acquires: Arc::new(AtomicUsize::new(0)),
-            live: Arc::clone(&live),
-        })),
+        Some(Arc::new(CountingPinner::new(
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&live),
+        ))),
         true,
     )
     .with_active_host_imports(Arc::clone(&active_imports));
@@ -726,11 +542,11 @@ fn uma_auto_importer_evict_overlapping_placed_imports_coalesces_wait_idle_and_fa
     let buffer_addrs = Arc::new(BufferAddressRegistry::default());
     let active_imports = Arc::new(ActiveHostImportRegistry::default());
     let live = Arc::new(AtomicUsize::new(0));
-    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(CountingPinner {
-        allow: Arc::new(AtomicBool::new(true)),
-        acquires: Arc::new(AtomicUsize::new(0)),
-        live: Arc::clone(&live),
-    });
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(CountingPinner::new(
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::clone(&live),
+    ));
     let uma = UmaAutoImporter::new(
         host.clone(),
         Arc::clone(&buffer_addrs),

@@ -170,6 +170,27 @@ pub trait XboxVirtualMemoryMapper: Send + Sync {
     fn apply_page_mappings(&self, ops: &[XboxPageMappingOp]) -> bool;
 }
 
+/// Result of resolving a guest virtual address range `[va .. va + size)` through live
+/// `UpdatePageMappingsX` physical-page aliases without coupling `nyxia-d3d12` to `nyxia-hle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackingAlias {
+    /// No byte of `[va .. va + size)` overlaps any live `UpdatePageMappingsX` alias destination.
+    NotAliased,
+    /// The entire `[va .. va + size)` maps contiguously onto `[backing_va .. backing_va + size)`
+    /// inside a stable physical backing pool (not itself an alias destination).
+    ContiguousBacking {
+        /// Corresponding guest virtual address in the stable physical backing pool.
+        backing_va: u64,
+    },
+    /// `[va .. va + size)` overlaps at least one live `UpdatePageMappingsX` alias destination
+    /// but crosses non-contiguous runs, an unmapped hole, or a chained alias destination.
+    NonContiguousOrUnmapped,
+}
+
+/// Optional query callback resolving a guest virtual address range `[va .. va + size)` through
+/// live `UpdatePageMappingsX` physical-page aliases.
+pub type BackingAliasResolver = Arc<dyn Fn(u64, u64) -> BackingAlias + Send + Sync>;
+
 /// Active D3D12/DXGI runtime state bound during guest PE32+ execution.
 pub struct D3D12RuntimeContext {
     /// Host GPU backend (`VkHost` or `MockHost`).
@@ -190,6 +211,9 @@ pub struct D3D12RuntimeContext {
     pub shader_cache: Option<Arc<ShaderCache>>,
     /// Optional Xbox virtual-memory page mapper backing `ID3D12CommandQueue` slot `31` (`+0xF8`).
     pub xbox_vm_mapper: Option<Arc<dyn XboxVirtualMemoryMapper>>,
+    /// Optional live `UpdatePageMappingsX` backing-VA alias resolver used by `UmaAutoImporter`,
+    /// `BufferAddressRegistry`, and `CreatePlacedResourceX`.
+    pub backing_alias_resolver: Option<BackingAliasResolver>,
 }
 
 thread_local! {
@@ -234,12 +258,13 @@ impl D3D12RuntimeContext {
             dirty_page_tracker: None,
             shader_cache: None,
             xbox_vm_mapper: None,
+            backing_alias_resolver: None,
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// resource allocator, memory pinner, dirty-page tracker, shader cache, and Xbox VM mapper
-    /// with `query` installed. Call before `enter()`.
+    /// resource allocator, memory pinner, dirty-page tracker, shader cache, Xbox VM mapper, and
+    /// backing-alias resolver with `query` installed. Call before `enter()`.
     #[must_use]
     pub fn with_virtual_allocation_query(
         self: Arc<Self>,
@@ -255,12 +280,13 @@ impl D3D12RuntimeContext {
             dirty_page_tracker: self.dirty_page_tracker.clone(),
             shader_cache: self.shader_cache.clone(),
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
+            backing_alias_resolver: self.backing_alias_resolver.clone(),
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// virtual-allocation query, memory pinner, dirty-page tracker, shader cache, and Xbox VM
-    /// mapper with `allocator` installed. Call before `enter()`.
+    /// virtual-allocation query, memory pinner, dirty-page tracker, shader cache, Xbox VM mapper,
+    /// and backing-alias resolver with `allocator` installed. Call before `enter()`.
     #[must_use]
     pub fn with_guest_resource_allocator(
         self: Arc<Self>,
@@ -276,12 +302,13 @@ impl D3D12RuntimeContext {
             dirty_page_tracker: self.dirty_page_tracker.clone(),
             shader_cache: self.shader_cache.clone(),
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
+            backing_alias_resolver: self.backing_alias_resolver.clone(),
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// virtual-allocation query, resource allocator, dirty-page tracker, shader cache, and Xbox
-    /// VM mapper with `pinner` installed. Call before `enter()`.
+    /// virtual-allocation query, resource allocator, dirty-page tracker, shader cache, Xbox VM
+    /// mapper, and backing-alias resolver with `pinner` installed. Call before `enter()`.
     #[must_use]
     pub fn with_guest_memory_pinner(
         self: Arc<Self>,
@@ -297,12 +324,13 @@ impl D3D12RuntimeContext {
             dirty_page_tracker: self.dirty_page_tracker.clone(),
             shader_cache: self.shader_cache.clone(),
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
+            backing_alias_resolver: self.backing_alias_resolver.clone(),
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// virtual-allocation query, resource allocator, memory pinner, shader cache, and Xbox VM
-    /// mapper with `tracker` installed. Call before `enter()`.
+    /// virtual-allocation query, resource allocator, memory pinner, shader cache, Xbox VM mapper,
+    /// and backing-alias resolver with `tracker` installed. Call before `enter()`.
     #[must_use]
     pub fn with_dirty_page_tracker(
         self: Arc<Self>,
@@ -318,12 +346,13 @@ impl D3D12RuntimeContext {
             dirty_page_tracker: Some(tracker),
             shader_cache: self.shader_cache.clone(),
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
+            backing_alias_resolver: self.backing_alias_resolver.clone(),
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// virtual-allocation query, resource allocator, memory pinner, dirty-page tracker, and Xbox
-    /// VM mapper with `shader_cache` installed. Call before `enter()`.
+    /// virtual-allocation query, resource allocator, memory pinner, dirty-page tracker, Xbox VM
+    /// mapper, and backing-alias resolver with `shader_cache` installed. Call before `enter()`.
     #[must_use]
     pub fn with_shader_cache(self: Arc<Self>, shader_cache: Arc<ShaderCache>) -> Arc<Self> {
         Arc::new(Self {
@@ -336,6 +365,7 @@ impl D3D12RuntimeContext {
             dirty_page_tracker: self.dirty_page_tracker.clone(),
             shader_cache: Some(shader_cache),
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
+            backing_alias_resolver: self.backing_alias_resolver.clone(),
         })
     }
 
@@ -356,6 +386,29 @@ impl D3D12RuntimeContext {
             dirty_page_tracker: self.dirty_page_tracker.clone(),
             shader_cache: self.shader_cache.clone(),
             xbox_vm_mapper: Some(mapper),
+            backing_alias_resolver: self.backing_alias_resolver.clone(),
+        })
+    }
+
+    /// Return a new context sharing this context's existing callbacks and caches with
+    /// `resolver` installed for zero-copy `UpdatePageMappingsX` backing-VA aliasing. Call before
+    /// `enter()`.
+    #[must_use]
+    pub fn with_backing_alias_resolver(
+        self: Arc<Self>,
+        resolver: BackingAliasResolver,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            host: Arc::clone(&self.host),
+            frame_sink: Arc::clone(&self.frame_sink),
+            event_signaler: self.event_signaler.clone(),
+            virtual_allocation_query: self.virtual_allocation_query.clone(),
+            resource_allocator: self.resource_allocator.clone(),
+            memory_pinner: self.memory_pinner.clone(),
+            dirty_page_tracker: self.dirty_page_tracker.clone(),
+            shader_cache: self.shader_cache.clone(),
+            xbox_vm_mapper: self.xbox_vm_mapper.clone(),
+            backing_alias_resolver: Some(resolver),
         })
     }
 
@@ -412,6 +465,7 @@ fn create_runtime_device(
         ctx.memory_pinner.clone(),
         ctx.dirty_page_tracker.clone(),
         ctx.shader_cache.clone(),
+        ctx.backing_alias_resolver.clone(),
         device_origin,
     )
 }

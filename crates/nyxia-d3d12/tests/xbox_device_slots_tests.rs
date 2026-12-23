@@ -4357,16 +4357,21 @@ mod uma_placed_sync_tests {
     #[test]
     fn create_placed_resource_x_physical_range_skips_import_and_uses_transient_pin() {
         use nyxia_d3d12::com::IID_ID3D12COMMAND_QUEUE;
-        use nyxia_d3d12::exports::{XboxPageMappingOp, XboxVirtualMemoryMapper};
+        use nyxia_d3d12::exports::{
+            BackingAlias, BackingAliasResolver, XboxPageMappingOp, XboxVirtualMemoryMapper,
+        };
         use nyxia_d3d12::queue::{
             D3D12XboxPageMappingRange, D3D12XboxPageMappingRegion, ID3D12CommandQueue,
             XBOX_PAGE_MAPPING_OP_UNMAP, XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX,
         };
         use nyxia_d3d12::types::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC};
 
-        struct AcceptAllMapper;
-        impl XboxVirtualMemoryMapper for AcceptAllMapper {
+        struct TrackingNonContiguousMapper {
+            non_contiguous: Arc<AtomicBool>,
+        }
+        impl XboxVirtualMemoryMapper for TrackingNonContiguousMapper {
             fn apply_page_mappings(&self, _ops: &[XboxPageMappingOp]) -> bool {
+                self.non_contiguous.store(true, Ordering::Release);
                 true
             }
         }
@@ -4425,13 +4430,44 @@ mod uma_placed_sync_tests {
             }
         });
 
+        let sparse_non_contiguous = Arc::new(AtomicBool::new(false));
+        let sparse_nc_r = Arc::clone(&sparse_non_contiguous);
+        let alias_resolver: BackingAliasResolver = Arc::new(move |va: u64, size: u64| {
+            let end = va.saturating_add(size.max(1));
+            if sparse_nc_r.load(Ordering::Acquire)
+                && va < (sparse_phys + ALIGN_64K) as u64
+                && end > sparse_phys as u64
+            {
+                BackingAlias::NonContiguousOrUnmapped
+            } else {
+                BackingAlias::NotAliased
+            }
+        });
+
         let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
         let pin_events = Arc::new(Mutex::new(Vec::new()));
         let pinner = TestMemoryPinner::new(true, Arc::clone(&pin_events));
-        let dev_ptr = create_xbox_dev(
-            Arc::clone(&host),
-            Some(query),
-            Some(Arc::clone(&pinner) as Arc<dyn GuestMemoryPinner>),
+        let ctx = D3D12RuntimeContext::new(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            Arc::new(FrameSink::new()),
+            None,
+        )
+        .with_virtual_allocation_query(query)
+        .with_guest_memory_pinner(Arc::clone(&pinner) as Arc<dyn GuestMemoryPinner>)
+        .with_backing_alias_resolver(alias_resolver);
+        let _ctx_guard = ctx.enter();
+        let riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                win64_d3d12_xbox_create_device(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &riid,
+                    &mut dev_ptr,
+                )
+            },
+            S_OK
         );
 
         let live_pins = |events: &Arc<Mutex<Vec<String>>>| -> isize {
@@ -4482,7 +4518,9 @@ mod uma_placed_sync_tests {
             S_OK
         );
         let queue = unsafe { &*(queue_ptr as *const ID3D12CommandQueue) };
-        queue.set_xbox_vm_mapper(Some(Arc::new(AcceptAllMapper)));
+        queue.set_xbox_vm_mapper(Some(Arc::new(TrackingNonContiguousMapper {
+            non_contiguous: Arc::clone(&sparse_non_contiguous),
+        })));
         let slot31 = unsafe {
             (*queue.vtbl).xbox_discovery.slots[XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX]
                 .update_page_mappings_x
@@ -4690,10 +4728,11 @@ mod uma_placed_sync_tests {
         }
 
         const ALIGN_64K: usize = 65_536;
-        let backing = vec![0x42u8; 3 * ALIGN_64K];
+        let backing = vec![0x42u8; 4 * ALIGN_64K];
         let phys_base = (backing.as_ptr() as usize + (ALIGN_64K - 1)) & !(ALIGN_64K - 1);
         let addr0 = phys_base;
         let addr1 = phys_base + ALIGN_64K;
+        let pool_va = phys_base + 2 * ALIGN_64K;
 
         let query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
             if (phys_base..phys_base + 2 * ALIGN_64K).contains(&addr) {
@@ -4706,10 +4745,46 @@ mod uma_placed_sync_tests {
                     protection: PAGE_READWRITE,
                     is_physical: true,
                 })
+            } else if (pool_va..pool_va + ALIGN_64K).contains(&addr) {
+                Some(GuestVirtualAllocation {
+                    allocation_base: pool_va,
+                    allocation_size: ALIGN_64K,
+                    region_base: pool_va,
+                    region_size: ALIGN_64K,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                    is_physical: true,
+                })
             } else {
                 None
             }
         });
+
+        // Dynamic alias mode for `addr0`:
+        // 0 => NotAliased (initial static MEM_PHYSICAL)
+        // 1 => NonContiguousOrUnmapped (falls back to transient-pinned buffer-upload-sync)
+        // 2 => ContiguousBacking { backing_va: pool_va } (zero-copy backing-pool alias)
+        let alias_mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let alias_mode_r = Arc::clone(&alias_mode);
+        let alias_resolver: nyxia_d3d12::BackingAliasResolver =
+            Arc::new(move |va: u64, size: u64| {
+                let end = va.saturating_add(size.max(1));
+                let a0 = addr0 as u64;
+                let a0_end = (addr0 + ALIGN_64K) as u64;
+                if va >= a0_end || end <= a0 {
+                    return nyxia_d3d12::BackingAlias::NotAliased;
+                }
+                match alias_mode_r.load(Ordering::Acquire) {
+                    1 => nyxia_d3d12::BackingAlias::NonContiguousOrUnmapped,
+                    2 if va >= a0 && end <= a0_end => {
+                        nyxia_d3d12::BackingAlias::ContiguousBacking {
+                            backing_va: (pool_va as u64) + (va - a0),
+                        }
+                    }
+                    2 => nyxia_d3d12::BackingAlias::NonContiguousOrUnmapped,
+                    _ => nyxia_d3d12::BackingAlias::NotAliased,
+                }
+            });
 
         let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
         let pin_events = Arc::new(Mutex::new(Vec::new()));
@@ -4724,7 +4799,8 @@ mod uma_placed_sync_tests {
         )
         .with_virtual_allocation_query(query)
         .with_guest_memory_pinner(Arc::clone(&pinner) as Arc<dyn GuestMemoryPinner>)
-        .with_guest_resource_allocator(alloc);
+        .with_guest_resource_allocator(alloc)
+        .with_backing_alias_resolver(alias_resolver);
         let _guard = ctx.enter();
 
         let riid = guid_to_bytes(&IID_ID3D12DEVICE11);
@@ -4881,31 +4957,48 @@ mod uma_placed_sync_tests {
             "releasing an already-evicted placed import must not call wait_idle or destroy_buffer again"
         );
 
-        // 5. Subsequent `CreatePlacedResourceX` overlapping the remapped interval `addr0` skips
-        //    `import_host_buffer` and falls back to transient-pinned `buffer-upload-sync`, while a
-        //    placed buffer on untouched page `addr1` of the SAME `MEM_PHYSICAL` reservation STILL
+        // 5. Non-contiguous sparse `addr0` (`NonContiguousOrUnmapped`) skips `import_host_buffer`
+        //    and falls back to transient-pinned `buffer-upload-sync` (0 permanent pins), while a
+        //    contiguous alias (`ContiguousBacking { backing_va: pool_va }`) imports/pins `pool_va`
+        //    zero-copy (never pinning `addr0`) and an untouched `NotAliased` page `addr1` STILL
         //    receives zero-copy evictable `import_host_buffer`!
+        alias_mode.store(1, Ordering::Release);
         let placed_sparse_ptr = unsafe { call_slot133(dev_ptr, addr0 as u64, &rd_uav) };
         assert_eq!(host.import_calls.lock().unwrap().len(), 1);
         assert_eq!(host.create_calls.lock().unwrap().len(), 2);
         assert_eq!(live_pins(&pin_events), 0);
 
-        let placed_neighbor_ptr = unsafe { call_slot133(dev_ptr, addr1 as u64, &rd_uav) };
+        alias_mode.store(2, Ordering::Release);
+        let placed_aliased_ptr = unsafe { call_slot133(dev_ptr, addr0 as u64, &rd_uav) };
+        let placed_aliased = unsafe { &*(placed_aliased_ptr as *const ID3D12Resource) };
+        assert_eq!(placed_aliased.state.inner.gpu_address, addr0 as u64);
         {
             let imports = host.import_calls.lock().unwrap();
             assert_eq!(imports.len(), 2);
-            assert_eq!(imports[1].1, addr1);
-            assert_eq!(imports[1].0.size, 4096);
+            assert_eq!(imports[1].1, pool_va);
+            assert_eq!(imports[1].0.size, ALIGN_64K as u64);
         }
         assert_eq!(host.create_calls.lock().unwrap().len(), 2);
         assert_eq!(live_pins(&pin_events), 1);
 
+        let placed_neighbor_ptr = unsafe { call_slot133(dev_ptr, addr1 as u64, &rd_uav) };
+        {
+            let imports = host.import_calls.lock().unwrap();
+            assert_eq!(imports.len(), 3);
+            assert_eq!(imports[2].1, addr1);
+            assert_eq!(imports[2].0.size, 4096);
+        }
+        assert_eq!(host.create_calls.lock().unwrap().len(), 2);
+        assert_eq!(live_pins(&pin_events), 2);
+
         assert_eq!(unsafe { release_com(placed_neighbor_ptr) }, 0);
-        assert_eq!(live_pins(&pin_events), 0);
+        assert_eq!(live_pins(&pin_events), 1); // backing pool slab owned by UmaAutoImporter
+        assert_eq!(unsafe { release_com(placed_aliased_ptr) }, 0);
         assert_eq!(unsafe { release_com(placed_sparse_ptr) }, 0);
         assert_eq!(unsafe { release_com(committed_ptr) }, 0);
         assert_eq!(unsafe { release_com(queue_ptr) }, 0);
         assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+        assert_eq!(live_pins(&pin_events), 0);
     }
 }
 

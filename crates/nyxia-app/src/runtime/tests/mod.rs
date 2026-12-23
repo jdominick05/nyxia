@@ -3207,7 +3207,6 @@ impl gantry_host_api::HostGpu for ImportSpyHost {
 
 #[test]
 fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mappings_x() {
-    use gantry_host_api::BufferId;
     use nyxia_d3d12::cmdlist::ID3D12XboxGraphicsCommandListVtbl;
     use nyxia_d3d12::com::{
         E_FAIL, GUID, IID_ID3D12COMMAND_QUEUE, IID_ID3D12GRAPHICS_COMMAND_LIST, S_OK,
@@ -3226,9 +3225,7 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
     };
     use nyxia_d3d12::win64_d3d12_xbox_create_device;
     use nyxia_d3d12::xbox_device::XBOX_DEVICE_EXT_BASE_SLOT;
-    use nyxia_hle::kernel::{
-        MEM_COMMIT, MEM_PHYSICAL, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, PhysicalPageMappingOp,
-    };
+    use nyxia_hle::kernel::{MEM_COMMIT, MEM_PHYSICAL, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     use nyxia_hle::pe::ImportSymbol;
     use nyxia_hle::{ExportRegistry, register_gamecore_exports};
     use nyxia_os::ALLOCATION_GRANULARITY;
@@ -3314,14 +3311,12 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         std::slice::from_raw_parts_mut(static_phys_va as *mut u8, 64).fill(0xE5);
     }
 
-    // Initially map backing pages 0..2 into `gpu_va` via kernel before D3D12 UpdatePageMappingsX
-    // has ever run on `gpu_va` (simulating a pre-remap UmaAutoImporter hit).
-    assert!(
-        kernel.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
-            dest_va: gpu_va as u64,
-            backing_va: backing_va as u64,
-            byte_len: (2 * ALLOCATION_GRANULARITY) as u64,
-        }])
+    // Initially map pages 0..2 directly into `gpu_va` via `XMemMapPhysicalPages` (NOT yet
+    // aliased through `UpdatePageMappingsX`, simulating a rare previously static `MEM_PHYSICAL`
+    // reservation later targeted by `UpdatePageMappingsX` for the first time).
+    assert_eq!(
+        unsafe { map_phys(gpu_va as *mut c_void, 2, pfns[0..2].as_ptr()) } as usize,
+        gpu_va
     );
 
     let spy_host = Arc::new(ImportSpyHost::new());
@@ -3584,9 +3579,10 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         S_OK
     );
 
-    // 5. Subsequent `CreatePlacedResourceX` (page 0) AND `UmaAutoImporter` (page 1) inside the
-    //    now sparse-remapped `gpu_va` reservation MUST use transient-pinned `GuestVaSync` with
-    //    ZERO new `import_host_buffer` calls!
+    // 5. Subsequent `CreatePlacedResourceX` (page 0) AND `UmaAutoImporter` (page 1) inside
+    //    `gpu_va` (now contiguously aliased to `backing_va[0..2)`) MUST resolve ZERO-COPY
+    //    through `backing_va` in the stable backing pool (0 `GuestVaSync` buffers, 0 pins on
+    //    `gpu_va`!).
     let buf_desc = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
     let mut phys_res_ptr: *mut c_void = std::ptr::null_mut();
     assert_eq!(
@@ -3608,6 +3604,7 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         S_OK
     );
     let phys_res = unsafe { &*(phys_res_ptr as *const ID3D12Resource) };
+    assert_eq!(phys_res.state.inner.gpu_address, gpu_va as u64);
     let ResourceHandle::Buffer(placed_buf_id) = phys_res.state.inner.handle else {
         panic!("expected buffer");
     };
@@ -3619,33 +3616,56 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         .state
         .buffer_addrs
         .resolve((gpu_va + ALLOCATION_GRANULARITY) as u64)
-        .expect("post-remap UMA auto-import over sparse MEM_PHYSICAL registered fallback buffer");
-    assert_ne!(uma_buf_id, pre_remap_uma_buf);
-    assert_eq!(uma_off, 0);
+        .expect("aliased UMA lookup resolves zero-copy through backing_va");
+    assert_eq!(
+        uma_buf_id, placed_buf_id,
+        "placed buffer and UMA lookup share the single backing-pool slab"
+    );
+    assert_eq!(uma_off, ALLOCATION_GRANULARITY as u64);
     assert!(uma_rem >= 256);
-    // Zero new `import_host_buffer` calls for either sparse path!
-    assert_eq!(spy_host.imports.lock().unwrap().len(), 3);
+    // Exactly ONE new zero-copy import on `backing_va` (NEVER `gpu_va`!), and ZERO
+    // `GuestVaSync` Upload buffers created!
+    assert_eq!(
+        spy_host.imports.lock().unwrap().as_slice(),
+        &[
+            (static_phys_va, 4096),
+            (gpu_va, 4096),
+            expected_pre_remap_uma,
+            (backing_va, total as u64),
+        ]
+    );
+    assert_eq!(
+        spy_host
+            .created_buffers
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "contiguous UpdatePageMappingsX sparse ranges must use 0 GuestVaSync fallbacks"
+    );
 
-    let read_buf = |buf_id: BufferId, len: usize| -> Vec<u8> {
-        let mut out = vec![0u8; len];
-        let mut mapped = spy_host.map_buffer(buf_id, 0, len as u64).unwrap();
-        mapped.read(0, &mut out).unwrap();
-        spy_host.unmap_buffer(mapped);
-        out
-    };
-    assert_eq!(read_buf(placed_buf_id, 64), vec![0xA1u8; 64]);
-    assert_eq!(read_buf(uma_buf_id, 64), vec![0xB2u8; 64]);
-
-    // 6. Repeated `UpdatePageMappingsX` unmap -> flush -> remap -> flush -> unmap cycles succeed
-    //    with zero `overlapping_pin`.
+    // 6. Repeated `UpdatePageMappingsX` unmap -> remap(backing_B) -> unmap cycles succeed with
+    //    ZERO `overlapping_pin`, ZERO `wait_idle()`, and ZERO evictions while `backing_va`
+    //    remains pinned! Remapping `gpu_va` from pages 0..2 to pages 2..4 immediately resolves
+    //    `gpu_va` to offsets 2..4 of the backing-pool slab with zero stale cache entries!
+    let waits_before_cycles = spy_host
+        .wait_idle_calls
+        .load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(
         unsafe { slot31(queue_ptr, 1, unmap_region.as_ptr(), 0, 0, 0) },
         S_OK,
-        "Unmap over sparse MEM_PHYSICAL placed buffer + UMA fallback must succeed"
+        "Unmap over backing-aliased sparse range must succeed with zero overlapping_pin"
     );
-    dev.state.upload_tracker.flush_all_mapped().unwrap();
-    assert_eq!(read_buf(placed_buf_id, 64), vec![0xA1u8; 64]);
-    assert_eq!(read_buf(uma_buf_id, 64), vec![0xB2u8; 64]);
+    assert_eq!(
+        spy_host
+            .wait_idle_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        waits_before_cycles,
+        "Unmap of aliased dest_va must skip eviction and wait_idle()"
+    );
+    assert_eq!(
+        dev.state.buffer_addrs.resolve(gpu_va as u64),
+        None,
+        "Unmapped dest_va must not retain stale BufferAddressRegistry entries"
+    );
 
     let map_repl_range = [D3D12XboxPageMappingRange {
         op: XBOX_PAGE_MAPPING_OP_MAP,
@@ -3670,16 +3690,50 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
             )
         },
         S_OK,
-        "Remap over sparse MEM_PHYSICAL placed buffer + UMA fallback must succeed"
+        "Remap to backing pages 2..4 must succeed with zero overlapping_pin"
     );
-    dev.state.upload_tracker.flush_all_mapped().unwrap();
-    assert_eq!(read_buf(placed_buf_id, 64), vec![0xC3u8; 64]);
-    assert_eq!(read_buf(uma_buf_id, 64), vec![0xD4u8; 64]);
+    assert_eq!(
+        spy_host
+            .wait_idle_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        waits_before_cycles
+    );
+    let (remapped_buf, remapped_off, _) = dev
+        .state
+        .buffer_addrs
+        .resolve(gpu_va as u64)
+        .expect("remapped dest_va immediately resolves to backing pages 2..4");
+    assert_eq!(remapped_buf, placed_buf_id);
+    assert_eq!(remapped_off, (2 * ALLOCATION_GRANULARITY) as u64);
+    let (remapped_p1_buf, remapped_p1_off, _) = dev
+        .state
+        .buffer_addrs
+        .resolve((gpu_va + ALLOCATION_GRANULARITY) as u64)
+        .expect("remapped dest_va page 1 immediately resolves to backing page 3");
+    assert_eq!(remapped_p1_buf, placed_buf_id);
+    assert_eq!(remapped_p1_off, (3 * ALLOCATION_GRANULARITY) as u64);
+    // Live backing bytes at the resolved offset reflect replacement pages 2 and 3 (0xC3 / 0xD4).
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts((backing_va + remapped_off as usize) as *const u8, 8) },
+        [0xC3u8; 8]
+    );
+    assert_eq!(
+        unsafe {
+            std::slice::from_raw_parts((backing_va + remapped_p1_off as usize) as *const u8, 8)
+        },
+        [0xD4u8; 8]
+    );
 
     assert_eq!(
         unsafe { slot31(queue_ptr, 1, unmap_region.as_ptr(), 0, 0, 0) },
         S_OK,
-        "Unmap immediately after GuestVaSync flush must succeed (transient pin released)"
+        "Subsequent unmap succeeds cleanly with zero wait_idle"
+    );
+    assert_eq!(
+        spy_host
+            .wait_idle_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        waits_before_cycles
     );
 
     // 7. Ordinary non-physical VirtualAlloc STILL uses zero-copy `import_host_buffer` + permanent pin.
@@ -3708,6 +3762,7 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
             (static_phys_va, 4096),
             (gpu_va, 4096),
             expected_pre_remap_uma,
+            (backing_va, total as u64),
             (regular_va, ALLOCATION_GRANULARITY as u64),
         ]
     );
@@ -3906,11 +3961,15 @@ fn xbox_mem_physical_exact_sparse_intervals_preserve_zero_copy_neighbors() {
         S_OK
     );
 
-    // 2. Bind multiple small views on pages 1..3 of THAT SAME `MEM_PHYSICAL` reservation
-    //    (including views sharing the SAME 4 KiB page): they MUST coalesce into ONE clipped
-    //    zero-copy slab `[arena_va + 64 KiB .. arena_va + 256 KiB)` with ZERO GuestVaSync
-    //    fallbacks and NEVER pinning page 0!
+    // 2. Bind multiple small views on pages 0..3 of `arena_va` (ALL mapped through
+    //    `UpdatePageMappingsX` to `backing_va`): ALL of them coalesce into ONE zero-copy slab
+    //    on `backing_va` (NEVER importing or pinning `arena_va`), with ZERO GuestVaSync fallbacks!
     let views = [
+        D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: (arena_va + 0x40) as u64,
+            size_in_bytes: 112,
+            stride_in_bytes: 16,
+        },
         D3D12_VERTEX_BUFFER_VIEW {
             buffer_location: (arena_va + ALLOCATION_GRANULARITY + 0x00) as u64,
             size_in_bytes: 112,
@@ -3935,21 +3994,54 @@ fn xbox_mem_physical_exact_sparse_intervals_preserve_zero_copy_neighbors() {
     }
     assert_eq!(
         spy_host.imports.lock().unwrap().as_slice(),
-        &[(
-            arena_va + ALLOCATION_GRANULARITY,
-            (3 * ALLOCATION_GRANULARITY) as u64
-        )]
+        &[(backing_va, (PAGES * ALLOCATION_GRANULARITY) as u64)]
     );
     assert_eq!(
         spy_host
             .created_buffers
             .load(std::sync::atomic::Ordering::Relaxed),
         0,
-        "non-remapped pages of the same MEM_PHYSICAL reservation must use 0 GuestVaSync fallbacks"
+        "contiguous sparse arena views must coalesce on backing_va with 0 GuestVaSync fallbacks"
     );
+    // Page 0 (`backing[4]`) and page 1 (`backing[1]`) resolve directly to their backing offsets.
+    let (p0_buf, p0_off, _) = dev
+        .state
+        .buffer_addrs
+        .resolve((arena_va + 0x40) as u64)
+        .unwrap();
+    let (p1_buf, p1_off, _) = dev
+        .state
+        .buffer_addrs
+        .resolve((arena_va + ALLOCATION_GRANULARITY + 0x100) as u64)
+        .unwrap();
+    assert_eq!(p0_buf, p1_buf);
+    assert_eq!(p0_off, (4 * ALLOCATION_GRANULARITY + 0x40) as u64);
+    assert_eq!(p1_off, (ALLOCATION_GRANULARITY + 0x100) as u64);
 
-    // 3. Subsequent `UpdatePageMappingsX` unmapping page 0 succeeds with S_OK (0 overlapping_pin)
-    //    AND does NOT evict the non-overlapping `[page 1..4)` slab (`wait_idle` NOT called)!
+    // 3. A span straddling the non-contiguous boundary between page 0 (`backing[4]`) and page 1
+    //    (`backing[1]`) falls back cleanly to transient-pinned `GuestVaSync` without pinning
+    //    `arena_va`, so subsequent `UpdatePageMappingsX` unmaps succeed with ZERO `overlapping_pin`
+    //    and ZERO `wait_idle()`!
+    let straddle_view = D3D12_VERTEX_BUFFER_VIEW {
+        buffer_location: (arena_va + ALLOCATION_GRANULARITY - 0x40) as u64,
+        size_in_bytes: 0x80,
+        stride_in_bytes: 16,
+    };
+    unsafe {
+        let xvt = &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &straddle_view);
+    }
+    assert_eq!(
+        spy_host
+            .created_buffers
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "non-contiguous multi-page span must fall back cleanly to transient-pinned GuestVaSync"
+    );
+    assert_eq!(spy_host.imports.lock().unwrap().len(), 1);
+
+    // 4. Unmapping page 0 and page 2 succeeds with S_OK (0 overlapping_pin) AND ZERO `wait_idle()`
+    //    because `backing_va` owns the sole slab!
     let unmap_p0 = [D3D12XboxPageMappingRange {
         op: XBOX_PAGE_MAPPING_OP_UNMAP,
         phys_page_index: 0,
@@ -3972,8 +4064,7 @@ fn xbox_mem_physical_exact_sparse_intervals_preserve_zero_copy_neighbors() {
         spy_host
             .wait_idle_calls
             .load(std::sync::atomic::Ordering::Relaxed),
-        waits_before,
-        "remapping page 0 must not evict the cleanly clipped [page 1..4) slab"
+        waits_before
     );
     assert!(
         dev.state
@@ -3982,9 +4073,6 @@ fn xbox_mem_physical_exact_sparse_intervals_preserve_zero_copy_neighbors() {
             .is_some()
     );
 
-    // 4. A new `UpdatePageMappingsX` targeting page 2 evicts the overlapping `[page 1..4)` slab
-    //    cleanly (`S_OK`, 0 `overlapping_pin`), after which page 1 re-imports clipped to
-    //    `[page 1 .. page 2)`!
     let unmap_p2 = [D3D12XboxPageMappingRange {
         op: XBOX_PAGE_MAPPING_OP_UNMAP,
         phys_page_index: 0,
@@ -4004,31 +4092,88 @@ fn xbox_mem_physical_exact_sparse_intervals_preserve_zero_copy_neighbors() {
         spy_host
             .wait_idle_calls
             .load(std::sync::atomic::Ordering::Relaxed),
-        waits_before + 1
+        waits_before,
+        "unmapping aliased sparse pages must never trigger wait_idle() eviction"
     );
-    assert!(
+    // Page 2 is unmapped (`None`), while page 1 STILL resolves zero-copy to `backing[1]`!
+    assert_eq!(
         dev.state
             .buffer_addrs
-            .resolve((arena_va + ALLOCATION_GRANULARITY + 0x100) as u64)
-            .is_none()
+            .resolve((arena_va + 2 * ALLOCATION_GRANULARITY + 0x400) as u64),
+        None
     );
-    unsafe {
-        let xvt = &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl);
-        (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &views[0]);
-    }
     assert_eq!(
-        spy_host.imports.lock().unwrap().last().copied(),
+        dev.state
+            .buffer_addrs
+            .resolve((arena_va + ALLOCATION_GRANULARITY + 0x100) as u64),
         Some((
-            arena_va + ALLOCATION_GRANULARITY,
-            ALLOCATION_GRANULARITY as u64
+            p1_buf,
+            (ALLOCATION_GRANULARITY + 0x100) as u64,
+            ((PAGES - 1) * ALLOCATION_GRANULARITY - 0x100) as u64
         ))
     );
-    assert_eq!(
-        spy_host
-            .created_buffers
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0
+
+    // 5. Concurrent `UpdatePageMappingsX` remap loop vs `UmaAutoImporter` lookup loop:
+    //    never deadlocks and never triggers `overlapping_pin`!
+    let cl = unsafe { &*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList) };
+    let uma_for_thread = Arc::clone(
+        cl.state
+            .uma_importer
+            .as_ref()
+            .expect("Xbox command list must hold shared UmaAutoImporter"),
     );
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_r = Arc::clone(&stop_flag);
+    let target_va = (arena_va + 0x80) as u64;
+    let worker = std::thread::spawn(move || {
+        let mut ok_hits = 0usize;
+        while !stop_r.load(std::sync::atomic::Ordering::Acquire) {
+            if uma_for_thread
+                .resolve_or_auto_import_buffer(target_va, 256)
+                .is_ok()
+            {
+                ok_hits += 1;
+            }
+        }
+        ok_hits
+    });
+    for iter in 0..40u32 {
+        let pfn_idx = if iter % 2 == 0 { 0 } else { 4 };
+        let map_range = [D3D12XboxPageMappingRange {
+            op: XBOX_PAGE_MAPPING_OP_MAP,
+            phys_page_index: pfn_idx,
+            num_pages: 1,
+        }];
+        let map_region = [D3D12XboxPageMappingRegion {
+            va: arena_va as u64,
+            num_ranges: 1,
+            _pad: 0,
+            p_ranges: map_range.as_ptr(),
+        }];
+        assert_eq!(
+            unsafe {
+                slot31(
+                    queue_ptr,
+                    1,
+                    map_region.as_ptr(),
+                    backing_va as u64,
+                    PAGES as u32,
+                    0,
+                )
+            },
+            S_OK,
+            "concurrent UpdatePageMappingsX Map must never hit overlapping_pin (iter {iter})"
+        );
+        if iter % 5 == 0 {
+            assert_eq!(
+                unsafe { slot31(queue_ptr, 1, region_unmap_p0.as_ptr(), 0, 0, 0) },
+                S_OK,
+                "concurrent UpdatePageMappingsX Unmap must never hit overlapping_pin (iter {iter})"
+            );
+        }
+    }
+    stop_flag.store(true, std::sync::atomic::Ordering::Release);
+    let _hits = worker.join().unwrap();
 
     unsafe {
         let cl_rel = (*(*(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl)))
