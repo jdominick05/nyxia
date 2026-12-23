@@ -37,6 +37,19 @@ use super::launch::{
     LaunchSessionTelemetry, PeImportDiagnostics, RuntimeState, frame_cap_to_u8, push_log,
 };
 
+/// Extract the raw `VkInstance` handle (`u64`) from a Gantry [`VkHost`] without adding a direct
+/// `ash` dependency to `nyxia-app`.
+pub(crate) fn extract_raw_vk_instance(vk_host: &VkHost) -> u64 {
+    let handle = vk_host.context().instance.handle();
+    assert_eq!(
+        std::mem::size_of_val(&handle),
+        std::mem::size_of::<u64>(),
+        "expected VkInstance handle to be 8 bytes"
+    );
+    // SAFETY: `handle` is an 8-byte `Copy` Vulkan dispatchable handle (`ash::vk::Instance`).
+    unsafe { std::ptr::addr_of!(handle).cast::<u64>().read_unaligned() }
+}
+
 const fn frame_cap_from_u8(v: u8) -> FrameCapMode {
     match v {
         0 => FrameCapMode::Uncapped,
@@ -284,6 +297,7 @@ pub(super) fn run_session_thread(
     telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
 ) {
     let _hle_trace_guard = SessionHleTraceGuard::new(trace_hle);
+    nyxia_d3d12::init_renderdoc_capture_hook();
     let logs_for_cache = Arc::clone(&logs);
     let logs_for_shader_cache = Arc::clone(&logs);
     let telemetry_for_pipeline = Arc::clone(&telemetry);
@@ -318,7 +332,7 @@ pub(super) fn run_session_thread(
             let requested_target = wiring_target
                 .as_ref()
                 .and_then(|slot| *slot.lock().unwrap_or_else(|p| p.into_inner()));
-            let vk_ctx = match requested_target {
+            let (vk_ctx, active_hwnd) = match requested_target {
                 #[cfg(windows)]
                 Some(target) => {
                     match GantryContext::new(
@@ -326,7 +340,7 @@ pub(super) fn run_session_thread(
                         device,
                         Some(target.to_gantry_window_target()),
                     ) {
-                        Ok(ctx) => ctx,
+                        Ok(ctx) => (ctx, target.hwnd),
                         Err(err) => {
                             push_log(
                                 &logs_for_cache,
@@ -341,8 +355,9 @@ pub(super) fn run_session_thread(
                                 *slot.lock().unwrap_or_else(|p| p.into_inner()) =
                                     Some(NativePresentStatus::FallbackCreateFailed);
                             }
-                            GantryContext::new(validation, device, None)
-                                .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?
+                            let fallback_ctx = GantryContext::new(validation, device, None)
+                                .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
+                            (fallback_ctx, 0)
                         }
                     }
                 }
@@ -355,11 +370,15 @@ pub(super) fn run_session_thread(
                         *slot.lock().unwrap_or_else(|p| p.into_inner()) =
                             Some(NativePresentStatus::FallbackNoWindowTarget);
                     }
-                    GantryContext::new(validation, device, None)
-                        .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?
+                    let fallback_ctx = GantryContext::new(validation, device, None)
+                        .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
+                    (fallback_ctx, 0)
                 }
-                None => GantryContext::new(validation, device, None)
-                    .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?,
+                None => {
+                    let ctx = GantryContext::new(validation, device, None)
+                        .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
+                    (ctx, 0)
+                }
             };
             if let Some(cache_path) = pipeline_cache_path {
                 let (initial_bytes, load_outcome, load_warn) =
@@ -370,6 +389,10 @@ pub(super) fn run_session_thread(
                 let vk_host = Arc::new(
                     VkHost::with_pipeline_cache(vk_ctx, &initial_bytes)
                         .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
+                );
+                let renderdoc_target_guard = nyxia_d3d12::register_renderdoc_vulkan_target(
+                    extract_raw_vk_instance(&vk_host),
+                    active_hwnd,
                 );
                 let cache_init_status = vk_host.pipeline_cache_init_status();
                 let cache_summary =
@@ -391,11 +414,19 @@ pub(super) fn run_session_thread(
                         push_log(&logs_for_saver, format!("Pipeline cache warning: {msg}"));
                     },
                 );
-                Ok((vk_host as Arc<dyn HostGpu>, Some(saver)))
+                Ok((
+                    vk_host as Arc<dyn HostGpu>,
+                    Some(saver),
+                    Some(renderdoc_target_guard),
+                ))
             } else {
                 let vk_host = Arc::new(
                     VkHost::new(vk_ctx)
                         .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
+                );
+                let renderdoc_target_guard = nyxia_d3d12::register_renderdoc_vulkan_target(
+                    extract_raw_vk_instance(&vk_host),
+                    active_hwnd,
                 );
                 let cache_init_status = vk_host.pipeline_cache_init_status();
                 if cache_init_status.was_replaced_with_empty() {
@@ -413,7 +444,11 @@ pub(super) fn run_session_thread(
                     }
                     push_log(&logs_for_cache, diag);
                 }
-                Ok((vk_host as Arc<dyn HostGpu>, None))
+                Ok((
+                    vk_host as Arc<dyn HostGpu>,
+                    None,
+                    Some(renderdoc_target_guard),
+                ))
             }
         },
         shader_cache,
@@ -452,7 +487,7 @@ pub(super) fn run_session_with_host(
     run_session_thread_with_init_and_shader_cache(
         title_path,
         None,
-        move || Ok((raw_host, None)),
+        move || Ok((raw_host, None, None)),
         None,
         None,
         None,
@@ -490,7 +525,11 @@ fn run_session_thread_with_init_and_shader_cache<F>(
     cache_savers: Arc<CacheSaverSlots>,
     telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
 ) where
-    F: FnOnce() -> Result<(Arc<dyn HostGpu>, Option<PipelineCacheSaver>)>,
+    F: FnOnce() -> Result<(
+        Arc<dyn HostGpu>,
+        Option<PipelineCacheSaver>,
+        Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
+    )>,
 {
     let baseline = validation_errors();
     let res = run_session_inner(
@@ -599,7 +638,11 @@ fn run_session_inner<F>(
     telemetry: &Arc<Mutex<LaunchSessionTelemetry>>,
 ) -> Result<()>
 where
-    F: FnOnce() -> Result<(Arc<dyn HostGpu>, Option<PipelineCacheSaver>)>,
+    F: FnOnce() -> Result<(
+        Arc<dyn HostGpu>,
+        Option<PipelineCacheSaver>,
+        Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
+    )>,
 {
     let is_homebrew = title_path.is_none();
     let _temp_guard: Option<TempDir>;
@@ -659,7 +702,7 @@ where
     nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk);
 
     push_log(logs, "Initializing GPU host...");
-    let (raw_host, pipeline_cache_saver) = init_host()?;
+    let (raw_host, pipeline_cache_saver, renderdoc_target_guard) = init_host()?;
     telemetry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -677,6 +720,7 @@ where
     let native_attached = native_wiring.as_ref().map(|w| Arc::clone(&w.attached_flag));
     let mut session_host_guard = SessionHostShutdownGuard {
         host: Some(Arc::clone(&session_host)),
+        renderdoc_target_guard,
         slot: Arc::clone(session_host_slot),
         frame_sink: Some(Arc::clone(frame_sink)),
         native_attached,

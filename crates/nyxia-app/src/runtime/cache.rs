@@ -212,6 +212,7 @@ impl CacheSaverSlots {
 
 pub(super) struct SessionHostShutdownGuard {
     pub(super) host: Option<Arc<SessionHostGpu>>,
+    pub(super) renderdoc_target_guard: Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
     pub(super) slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
     pub(super) frame_sink: Option<Arc<FrameSink>>,
     pub(super) native_attached: Option<Arc<AtomicBool>>,
@@ -222,6 +223,9 @@ pub(super) struct SessionHostShutdownGuard {
 
 impl SessionHostShutdownGuard {
     pub(super) fn shutdown_now(&mut self, quiesce: bool) {
+        // Clear any registered RenderDoc Vulkan target strictly BEFORE tearing down the presenter
+        // or dropping `VkHost` so no capture call can dereference a destroyed `VkInstance`.
+        drop(self.renderdoc_target_guard.take());
         // Detach and drop any attached NativeSwapchainPresenter BEFORE revoking SessionHostGpu
         // so `destroy_swapchain` executes against a live host instead of becoming a no-op.
         if let Some(sink) = &self.frame_sink {
@@ -506,6 +510,7 @@ mod tests {
         let slot1 = Arc::new(Mutex::new(Some(Arc::clone(&session_with_pipeline))));
         let mut guard1 = SessionHostShutdownGuard {
             host: Some(Arc::clone(&session_with_pipeline)),
+            renderdoc_target_guard: None,
             slot: Arc::clone(&slot1),
             frame_sink: None,
             native_attached: None,
@@ -527,6 +532,7 @@ mod tests {
         let slot2 = Arc::new(Mutex::new(Some(Arc::clone(&session_without_pipeline))));
         let mut guard2 = SessionHostShutdownGuard {
             host: Some(Arc::clone(&session_without_pipeline)),
+            renderdoc_target_guard: None,
             slot: Arc::clone(&slot2),
             frame_sink: None,
             native_attached: None,

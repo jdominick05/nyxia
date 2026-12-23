@@ -84,6 +84,7 @@ pub(super) fn append_thread_summary(out: &mut String, summary: &nyxia_hle::handl
 
 pub(super) struct SessionHostShutdownGuard {
     pub(super) host: Option<Arc<SessionHostGpu>>,
+    pub(super) renderdoc_target_guard: Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
     pub(super) pipeline_cache_saver: Option<PipelineCacheSaver>,
     pub(super) shader_cache_saver: Option<ShaderCacheSaver>,
     pub(super) shader_cache_out: Option<Arc<std::sync::Mutex<Option<ShaderCacheSummary>>>>,
@@ -92,6 +93,9 @@ pub(super) struct SessionHostShutdownGuard {
 
 impl SessionHostShutdownGuard {
     pub(super) fn shutdown_now(&mut self, quiesce: bool) {
+        // Clear any registered RenderDoc Vulkan target strictly BEFORE shutting down or dropping
+        // `VkHost` so no capture call can dereference a destroyed `VkInstance`.
+        drop(self.renderdoc_target_guard.take());
         if let Some(host) = self.host.take() {
             if self.pipeline_cache_saver.is_some() {
                 host.shutdown_and_release_resources(quiesce);
@@ -657,6 +661,7 @@ mod tests {
 
         let mut guard = SessionHostShutdownGuard {
             host: Some(Arc::clone(&host)),
+            renderdoc_target_guard: None,
             pipeline_cache_saver: Some(pipeline_saver),
             shader_cache_saver: Some(shader_saver),
             shader_cache_out: Some(Arc::clone(&shader_out)),
