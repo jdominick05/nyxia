@@ -1,6 +1,7 @@
 //! Command-list recording state, segments, replay log, and lazy root flushing.
 
 use crate::heap::{CpuDescriptorSlot, HeapEntry};
+use crate::host_handle::{OwnedComputePipeline, OwnedDescriptorHeap, OwnedRootSignature};
 use crate::pipeline::{GraphicsPipelineTemplate, UnavailablePsoInfo};
 use crate::resource::{ResourceInner, XboxTextureGuestBacking, is_committed_readable_guest_range};
 use crate::root_sig::RootParamMeta;
@@ -279,7 +280,7 @@ pub(super) fn ensure_table_ranges_written(
     heap: &HeapEntry,
     ranges: &[DescriptorRange],
 ) -> GpuResult<()> {
-    let Some(host_heap) = heap.host_heap else {
+    let Some(host_heap) = heap.host_heap_id() else {
         return Ok(());
     };
     let null_desc = match heap.desc.ty {
@@ -503,7 +504,7 @@ impl PhaseRootState {
             }) =
                 pso_params.and_then(|ps| ps.get(param as usize))
                 && let (Some(host_heap), Some(first_range)) =
-                    (bound.heap.host_heap, bound.ranges.first())
+                    (bound.heap.host_heap_id(), bound.ranges.first())
                 && let Some(adapted) = super::roots::build_table_descriptor_ranges(
                     host_heap,
                     bound.heap.desc.ty,
@@ -876,7 +877,7 @@ pub(super) struct Recording {
     pub(super) bound_dsv: Option<TextureViewId>,
     pub(super) compute_root: PhaseRootState,
     pub(super) graphics_root: PhaseRootState,
-    pub(super) compute_pso: Option<ComputePipelineId>,
+    pub(super) compute_pso: Option<Arc<OwnedComputePipeline>>,
     /// Workgroup dimensions (`LocalSize` / resolved `LocalSizeId`) of `compute_pso`, or `[1, 1, 1]`.
     pub(super) compute_workgroup_size: [u32; 3],
     /// Whether `compute_pso`'s `"main"` entry converts unrooted addresses to `PhysicalStorageBuffer`.
@@ -896,7 +897,16 @@ pub(super) struct Recording {
     pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,
     pub(super) topology: Option<PrimitiveTopology>,
     pub(super) raw_topology: D3D_PRIMITIVE_TOPOLOGY,
-    pub(super) descriptor_heaps: Vec<DescriptorHeapId>,
+    pub(super) descriptor_heaps: Vec<Arc<OwnedDescriptorHeap>>,
+    /// Every compute pipeline bound on this command list since creation/`Reset`.
+    pub(super) retained_compute_pipelines: Vec<Arc<OwnedComputePipeline>>,
+    /// Every graphics pipeline template bound on this command list since creation/`Reset`.
+    pub(super) retained_graphics_pipelines: Vec<Arc<GraphicsPipelineTemplate>>,
+    /// Every descriptor heap bound on this command list since creation/`Reset`.
+    pub(super) retained_descriptor_heaps: Vec<Arc<OwnedDescriptorHeap>>,
+    /// Every effective root signature referenced by bound PSOs since creation/`Reset`.
+    /// Declared after pipeline/heap retention so pipelines drop before root signatures.
+    pub(super) retained_root_signatures: Vec<Arc<OwnedRootSignature>>,
     pub(super) viewports: Vec<Viewport>,
     pub(super) scissors: Vec<ScissorRect>,
     pub(super) stencil_ref: Option<u32>,
@@ -929,6 +939,50 @@ pub(super) struct Recording {
 }
 
 impl Recording {
+    pub(super) fn descriptor_heap_ids(&self) -> Vec<DescriptorHeapId> {
+        self.descriptor_heaps.iter().map(|h| h.id()).collect()
+    }
+
+    pub(super) fn retain_compute_pipeline(&mut self, pipeline: &Arc<OwnedComputePipeline>) {
+        if !self
+            .retained_compute_pipelines
+            .iter()
+            .any(|cur| Arc::ptr_eq(cur, pipeline))
+        {
+            self.retained_compute_pipelines.push(Arc::clone(pipeline));
+        }
+    }
+
+    pub(super) fn retain_graphics_pipeline(&mut self, tmpl: &Arc<GraphicsPipelineTemplate>) {
+        if !self
+            .retained_graphics_pipelines
+            .iter()
+            .any(|cur| Arc::ptr_eq(cur, tmpl))
+        {
+            self.retained_graphics_pipelines.push(Arc::clone(tmpl));
+        }
+    }
+
+    pub(super) fn retain_descriptor_heap(&mut self, heap: &Arc<OwnedDescriptorHeap>) {
+        if !self
+            .retained_descriptor_heaps
+            .iter()
+            .any(|cur| Arc::ptr_eq(cur, heap))
+        {
+            self.retained_descriptor_heaps.push(Arc::clone(heap));
+        }
+    }
+
+    pub(super) fn retain_root_signature(&mut self, rs: &Arc<OwnedRootSignature>) {
+        if !self
+            .retained_root_signatures
+            .iter()
+            .any(|cur| Arc::ptr_eq(cur, rs))
+        {
+            self.retained_root_signatures.push(Arc::clone(rs));
+        }
+    }
+
     pub(super) fn active_segment(&self) -> Option<&Segment> {
         self.segments.last()
     }
@@ -1047,13 +1101,13 @@ impl Recording {
             Ok(pipe_id) => {
                 if self.bound_graphics_variant != Some(pipe_id) {
                     let r = host.bind_graphics_pipeline(cmd, pipe_id);
-                    self.record_op_for(
-                        "SetPipelineState",
-                        r,
-                        ReplayOp::BindGraphicsPipeline(pipe_id),
-                    );
-                    self.bound_graphics_variant = Some(pipe_id);
-                    self.graphics_root.dirty = true;
+                    if r.is_ok() {
+                        self.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
+                        self.bound_graphics_variant = Some(pipe_id);
+                        self.graphics_root.dirty = true;
+                    } else {
+                        self.record_err_for("SetPipelineState", r);
+                    }
                 }
             }
             Err(e) => self.record_err_for("SetPipelineState", Err(e)),
@@ -1127,9 +1181,9 @@ impl Recording {
                 });
                 // Replay retained state onto the newly created segment.
                 if !self.descriptor_heaps.is_empty() && host.features().descriptor_heap_roots {
-                    let r = host.set_descriptor_heaps(id, &self.descriptor_heaps);
+                    let heaps = self.descriptor_heap_ids();
+                    let r = host.set_descriptor_heaps(id, &heaps);
                     if r.is_ok() {
-                        let heaps = self.descriptor_heaps.clone();
                         self.push_replay_op(ReplayOp::SetDescriptorHeaps(heaps));
                     } else {
                         self.record_err_for("SetDescriptorHeaps", r);
@@ -1137,9 +1191,10 @@ impl Recording {
                 }
                 match wanted {
                     CommandListKind::Compute => {
-                        if let Some(pso) = self.compute_pso {
-                            let r = host.bind_compute_pipeline(id, pso);
-                            self.record_op(r, ReplayOp::BindComputePipeline(pso));
+                        if let Some(pso) = self.compute_pso.as_ref() {
+                            let pso_id = pso.id();
+                            let r = host.bind_compute_pipeline(id, pso_id);
+                            self.record_op(r, ReplayOp::BindComputePipeline(pso_id));
                         }
                         self.compute_root.dirty = true;
                     }

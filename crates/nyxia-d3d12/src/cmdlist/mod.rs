@@ -24,6 +24,7 @@ use crate::enhanced_barriers::D3D12_BARRIER_TYPE_TEXTURE;
 #[cfg(test)]
 use crate::heap::CpuDescriptorSlot;
 use crate::heap::{DescriptorRegistry, HeapEntry};
+use crate::host_handle::DeferredHostHandleReaper;
 #[cfg(test)]
 use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState};
 use crate::resource::{DualDepthUavRegistry, ResourceInner};
@@ -183,6 +184,8 @@ pub struct CommandListState {
     inline_header_scratch: [AtomicU64; 256],
     /// Host GPU handle.
     pub host: Arc<dyn HostGpu>,
+    /// Device-scoped deferred reaper for host root signatures, pipelines, and descriptor heaps.
+    pub(crate) deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
     /// Descriptor registry.
     pub descriptors: Arc<DescriptorRegistry>,
     /// Buffer VA registry.
@@ -674,6 +677,26 @@ pub fn new_command_list(
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
+    new_command_list_with_reaper(
+        host,
+        descriptors,
+        buffer_addrs,
+        Arc::new(DeferredHostHandleReaper::new_detached()),
+        list_type,
+        initial_pso,
+    )
+}
+
+/// Create a new desktop `ID3D12GraphicsCommandList` sharing the device's
+/// [`DeferredHostHandleReaper`].
+pub fn new_command_list_with_reaper(
+    host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    initial_pso: *mut c_void,
+) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
     new_command_list_with_vtbl(
         &CMDLIST_VTBL,
         host,
@@ -681,6 +704,7 @@ pub fn new_command_list(
         buffer_addrs,
         Arc::new(RwLock::new(HashMap::new())),
         None,
+        deferred_host_handle_reaper,
         list_type,
         initial_pso,
         false,
@@ -745,6 +769,33 @@ pub fn new_xbox_command_list_with_uma_and_allocator(
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
+    new_xbox_command_list_with_uma_allocator_and_reaper(
+        host,
+        descriptors,
+        buffer_addrs,
+        dual_depth_uav_textures,
+        uma_importer,
+        resource_allocator,
+        Arc::new(DeferredHostHandleReaper::new_detached()),
+        list_type,
+        initial_pso,
+    )
+}
+
+/// Create a new Xbox-origin `ID3D12GraphicsCommandList` sharing the device's
+/// [`DeferredHostHandleReaper`].
+#[allow(clippy::too_many_arguments)]
+pub fn new_xbox_command_list_with_uma_allocator_and_reaper(
+    host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
+    uma_importer: Option<Arc<UmaAutoImporter>>,
+    resource_allocator: Option<Arc<dyn crate::exports::GuestResourceAllocator>>,
+    deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    initial_pso: *mut c_void,
+) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
     // SAFETY: `ID3D12XboxGraphicsCommandListVtbl` and `ID3D12GraphicsCommandListVtbl` are both
     // `#[repr(C)]` structs of exactly 256 non-null `extern "win64"` function pointers (verified by
     // compile-time assertions above). `ComObject::new` stores the pointer (or copies 256 `usize`
@@ -764,6 +815,7 @@ pub fn new_xbox_command_list_with_uma_and_allocator(
         dual_depth_uav_textures,
         uma_importer,
         resource_allocator,
+        deferred_host_handle_reaper,
         list_type,
         initial_pso,
         true,
@@ -778,6 +830,7 @@ fn new_command_list_with_vtbl(
     buffer_addrs: Arc<BufferAddressRegistry>,
     dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
     uma_importer: Option<Arc<UmaAutoImporter>>,
+    deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
     is_xbox: bool,
@@ -790,6 +843,7 @@ fn new_command_list_with_vtbl(
         dual_depth_uav_textures,
         uma_importer,
         None,
+        deferred_host_handle_reaper,
         list_type,
         initial_pso,
         is_xbox,
@@ -805,6 +859,7 @@ fn new_command_list_with_vtbl_and_allocator(
     dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
     uma_importer: Option<Arc<UmaAutoImporter>>,
     resource_allocator: Option<Arc<dyn crate::exports::GuestResourceAllocator>>,
+    deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
     is_xbox: bool,
@@ -858,6 +913,10 @@ fn new_command_list_with_vtbl_and_allocator(
         topology: None,
         raw_topology: 0,
         descriptor_heaps: Vec::new(),
+        retained_compute_pipelines: Vec::new(),
+        retained_graphics_pipelines: Vec::new(),
+        retained_descriptor_heaps: Vec::new(),
+        retained_root_signatures: Vec::new(),
         viewports: Vec::new(),
         scissors: Vec::new(),
         stencil_ref: None,
@@ -879,6 +938,7 @@ fn new_command_list_with_vtbl_and_allocator(
         CommandListState {
             inline_header_scratch: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
+            deferred_host_handle_reaper,
             descriptors,
             buffer_addrs,
             dual_depth_uav_textures,
@@ -1113,6 +1173,10 @@ unsafe fn cmd_reset_inner(
             rec.topology = None;
             rec.raw_topology = 0;
             rec.descriptor_heaps.clear();
+            rec.retained_compute_pipelines.clear();
+            rec.retained_graphics_pipelines.clear();
+            rec.retained_descriptor_heaps.clear();
+            rec.retained_root_signatures.clear();
             rec.viewports.clear();
             rec.scissors.clear();
             rec.stencil_ref = None;

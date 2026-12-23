@@ -474,7 +474,15 @@ fn make_gfx_pso(
 ) -> (ComPtr<ID3D12PipelineState>, GraphicsPipelineId) {
     let pipe_id = host.alloc_gfx_id();
     let mut variants = HashMap::new();
-    variants.insert(PrimitiveTopology::TriangleList, pipe_id);
+    variants.insert(
+        PrimitiveTopology::TriangleList,
+        Arc::new(
+            nyxia_d3d12::host_handle::OwnedGraphicsPipeline::new_detached(
+                Arc::clone(host) as Arc<dyn HostGpu>,
+                pipe_id,
+            ),
+        ),
+    );
     let tmpl = GraphicsPipelineTemplate {
         root_signature: rs_id,
         vs_words: Arc::new(Vec::new()),
@@ -489,8 +497,8 @@ fn make_gfx_pso(
         base_topology: PrimitiveTopology::TriangleList,
         vertex_subgroup_size: Mutex::new(None),
         fragment_subgroup_size: None,
-        augmented_root_signature: None,
         variants: Mutex::new(variants),
+        owned_root_signature: None,
     };
     (
         new_graphics_pipeline(Arc::clone(host) as Arc<dyn HostGpu>, tmpl),
@@ -817,7 +825,6 @@ fn dispatch_with_valid_compute_pso_flushes_staged_root_table_and_succeeds() {
         host.take_events(),
         vec![
             HostEvent::CreateCmdList(CommandListKind::Compute),
-            HostEvent::BindCs(cs_id),
             HostEvent::BindCs(cs_id),
             HostEvent::SetDescriptorTable {
                 has_pipeline: true,

@@ -965,36 +965,82 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
     match &pso.state.kind {
         PipelineKind::Compute(id) => {
             let id = *id;
+            if rec.closed {
+                return;
+            }
+            if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Compute) {
+                let r = obj.state.host.bind_compute_pipeline(cmd, id);
+                if r.is_err() {
+                    rec.record_err_for("SetPipelineState", r);
+                    return;
+                }
+                rec.push_replay_op(ReplayOp::BindComputePipeline(id));
+            }
             rec.unavailable_compute_pso = None;
             rec.compute_root.pso_params = pso.state.root_params.clone();
             rec.compute_workgroup_size = pso.state.workgroup_size;
             rec.compute_pso_uses_unrooted_bda = pso.state.uses_unrooted_bda;
             rec.compute_pso_uses_unbounded_psb_bitcast = pso.state.uses_unbounded_psb_bitcast;
-            if rec.compute_pso != Some(id) {
-                rec.compute_pso = Some(id);
+            let changed = rec.compute_pso.as_ref().map(|p| p.id()) != Some(id);
+            if changed {
+                rec.compute_pso = pso.state.owned_compute_pipeline.clone();
                 rec.compute_root.dirty = true;
             }
-            if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Compute) {
-                let r = obj.state.host.bind_compute_pipeline(cmd, id);
-                rec.record_op_for("SetPipelineState", r, ReplayOp::BindComputePipeline(id));
+            if let Some(owned) = pso.state.owned_compute_pipeline.as_ref() {
+                rec.retain_compute_pipeline(owned);
+            }
+            if let Some(rs_owner) = pso.state.owned_root_signature.as_ref() {
+                rec.retain_root_signature(rs_owner);
             }
         }
         PipelineKind::Graphics(tmpl) => {
+            if rec.closed {
+                return;
+            }
+            let pso_changed = !rec
+                .graphics_pso
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, tmpl));
+            if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
+            {
+                let wanted_topo = rec.topology.unwrap_or(tmpl.base_topology);
+                let pipe_id = match tmpl.get_or_create_owned(
+                    &obj.state.host,
+                    &obj.state.deferred_host_handle_reaper,
+                    wanted_topo,
+                ) {
+                    Ok(owned) => owned.id(),
+                    Err(e) => {
+                        rec.record_err_for("SetPipelineState", Err(e));
+                        return;
+                    }
+                };
+                let variant_changed = rec.bound_graphics_variant != Some(pipe_id);
+                if pso_changed || variant_changed {
+                    let r = obj.state.host.bind_graphics_pipeline(cmd, pipe_id);
+                    if r.is_err() {
+                        rec.record_err_for("SetPipelineState", r);
+                        return;
+                    }
+                    rec.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
+                    rec.bound_graphics_variant = Some(pipe_id);
+                    rec.graphics_root.dirty = true;
+                }
+            } else if pso_changed {
+                // Deferred bind (no active segment yet, e.g. segment creation failed):
+                // clear cached variant so the next segment rebinds this template.
+                rec.bound_graphics_variant = None;
+            }
             rec.unavailable_graphics_pso = None;
             rec.graphics_root.pso_params = pso.state.root_params.clone();
             rec.graphics_pso_uses_unrooted_bda = pso.state.uses_unrooted_bda;
             rec.graphics_pso_uses_unbounded_psb_bitcast = pso.state.uses_unbounded_psb_bitcast;
-            let changed = !rec
-                .graphics_pso
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, tmpl));
-            if changed {
+            if pso_changed {
                 rec.graphics_pso = Some(Arc::clone(tmpl));
-                rec.bound_graphics_variant = None;
             }
-            if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
-            {
-                rec.ensure_graphics_variant(&*obj.state.host, cmd);
+            rec.retain_graphics_pipeline(tmpl);
+            if let Some(rs_owner) = pso.state.owned_root_signature.as_ref() {
+                rec.retain_root_signature(rs_owner);
             }
         }
         PipelineKind::Unavailable(info) => match info.stage {

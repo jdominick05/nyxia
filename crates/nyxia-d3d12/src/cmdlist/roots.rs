@@ -59,6 +59,7 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
         return;
     }
     let mut ids = Vec::with_capacity(num_heaps as usize);
+    let mut owned_heaps = Vec::with_capacity(num_heaps as usize);
     let mut saw_cbv_srv_uav = false;
     let mut saw_sampler = false;
     for index in 0..num_heaps as usize {
@@ -73,7 +74,7 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
             crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, ids.len() as u32);
             return;
         }
-        let Some(host_heap) = entry.host_heap else {
+        let Some(host_heap) = entry.host_heap.as_ref() else {
             crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, ids.len() as u32);
             return;
         };
@@ -84,7 +85,8 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
                     return;
                 }
                 saw_cbv_srv_uav = true;
-                ids.push(host_heap);
+                ids.push(host_heap.id());
+                owned_heaps.push(Arc::clone(host_heap));
             }
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => {
                 if saw_sampler {
@@ -92,7 +94,8 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
                     return;
                 }
                 saw_sampler = true;
-                ids.push(host_heap);
+                ids.push(host_heap.id());
+                owned_heaps.push(Arc::clone(host_heap));
             }
             _ => {
                 crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, ids.len() as u32);
@@ -106,7 +109,10 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.descriptor_heaps = ids.clone();
+    rec.descriptor_heaps = owned_heaps.clone();
+    for heap in &owned_heaps {
+        rec.retain_descriptor_heap(heap);
+    }
     if let Some(seg) = rec.active_segment() {
         if obj.state.host.set_descriptor_heaps(seg.id, &ids).is_ok() {
             rec.push_replay_op(ReplayOp::SetDescriptorHeaps(ids));
@@ -239,7 +245,7 @@ pub(super) fn record_root_table(
     let Some(heap) = obj.state.descriptors.get(heap_id) else {
         return;
     };
-    let Some(host_heap) = heap.host_heap else {
+    let Some(host_heap) = heap.host_heap_id() else {
         return;
     };
     let shader_visible = heap.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0;

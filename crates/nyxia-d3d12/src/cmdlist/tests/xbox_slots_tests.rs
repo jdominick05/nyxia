@@ -1893,7 +1893,7 @@ fn xbox_direct_graphics_unrooted_bda_guard_and_desktop_unaffected() {
             Arc::clone(&dyn_host),
             GraphicsPipelineTemplate {
                 root_signature: rs_id,
-                augmented_root_signature: None,
+                owned_root_signature: None,
                 vs_words: Arc::new(make_stage_spv(0, vs_bad)),
                 ps_words: Arc::new(make_stage_spv(4, ps_bad)),
                 vertices: Vec::new(),
@@ -2265,7 +2265,7 @@ fn xbox_unbounded_psb_bitcast_guard_skips_xbox_and_preserves_desktop() {
         Arc::clone(&dyn_host),
         GraphicsPipelineTemplate {
             root_signature: rs_id,
-            augmented_root_signature: None,
+            owned_root_signature: None,
             vs_words: Arc::new(make_rooted_bitcast_stage_spv(0, true)),
             ps_words: Arc::new(make_rooted_bitcast_stage_spv(4, false)),
             vertices: Vec::new(),

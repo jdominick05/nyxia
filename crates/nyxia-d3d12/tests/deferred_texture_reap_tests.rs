@@ -51,7 +51,7 @@ use nyxia_d3d12::com::{
 use nyxia_d3d12::device::{ID3D12Device, create_device};
 use nyxia_d3d12::fence::ID3D12Fence;
 use nyxia_d3d12::heap::{DESCRIPTOR_HANDLE_INCREMENT, ID3D12DescriptorHeap};
-use nyxia_d3d12::pipeline::new_compute_pipeline;
+use nyxia_d3d12::pipeline::new_compute_pipeline_with_reaper;
 use nyxia_d3d12::queue::ID3D12CommandQueue;
 use nyxia_d3d12::resource::{DeferredTextureReaper, ID3D12Resource, ResourceHandle};
 use nyxia_d3d12::root_sig::{RootParamMeta, new_root_signature};
@@ -763,8 +763,14 @@ fn heap_gpu_handle(heap: *mut c_void, index: usize) -> D3D12_GPU_DESCRIPTOR_HAND
 
 fn create_bindless_compute_rs_and_psos(
     host: &Arc<dyn HostGpu>,
+    dev_ptr: *mut c_void,
     range_count: u32,
 ) -> (*mut c_void, *mut c_void, *mut c_void) {
+    let reaper = Arc::clone(
+        &unsafe { &*(dev_ptr as *const ID3D12Device) }
+            .state
+            .deferred_host_handle_reaper,
+    );
     let ranges = [TableRange {
         kind: DescriptorKind::ShaderResourceView,
         count: range_count,
@@ -798,7 +804,8 @@ fn create_bindless_compute_rs_and_psos(
                 ),
             ))
             .expect("create compute pipeline");
-        new_compute_pipeline(Arc::clone(host), pso_id).into_raw() as *mut c_void
+        new_compute_pipeline_with_reaper(Arc::clone(host), pso_id, Arc::clone(&reaper)).into_raw()
+            as *mut c_void
     };
     let pso1 = make_pso();
     let pso2 = make_pso();
@@ -845,7 +852,7 @@ fn test_host_reproduces_bindless_invalid_handle_on_premature_texture_destroy() {
     let dvt = unsafe { &*dev.vtbl };
 
     let (alloc, cl) = create_allocator_and_list(dev_ptr);
-    let (rs, pso1, pso2) = create_bindless_compute_rs_and_psos(&host_dyn, 4);
+    let (rs, pso1, pso2) = create_bindless_compute_rs_and_psos(&host_dyn, dev_ptr, 4);
     let tex = create_committed_texture(
         dev_ptr,
         DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -923,7 +930,7 @@ fn dropping_texture_in_bindless_range_does_not_poison_set_pso_dispatch_or_close(
     let queue = create_queue(dev_ptr);
     let (alloc1, cl1) = create_allocator_and_list(dev_ptr);
     let (alloc2, cl2) = create_allocator_and_list(dev_ptr);
-    let (rs, pso1, pso2) = create_bindless_compute_rs_and_psos(&host_dyn, 4);
+    let (rs, pso1, pso2) = create_bindless_compute_rs_and_psos(&host_dyn, dev_ptr, 4);
 
     let tex_a = create_committed_texture(
         dev_ptr,
@@ -1615,7 +1622,7 @@ fn live_threshold_drain_scrubs_bindless_descriptors_and_xbox_tokens_without_inva
     let queue = create_queue(dev_ptr);
     let (alloc1, cl1) = create_allocator_and_list(dev_ptr);
     let (alloc2, cl2) = create_allocator_and_list(dev_ptr);
-    let (rs, pso1, pso2) = create_bindless_compute_rs_and_psos(&host_dyn, 4);
+    let (rs, pso1, pso2) = create_bindless_compute_rs_and_psos(&host_dyn, dev_ptr, 4);
 
     let tex_a = create_committed_texture(
         dev_ptr,
@@ -1843,7 +1850,7 @@ fn committed_create_retries_after_drain_live_on_guest_allocator_oom() {
 
     let queue = create_queue(dev_ptr);
     let (alloc, cl) = create_allocator_and_list(dev_ptr);
-    let (rs, pso1, pso2) = create_bindless_compute_rs_and_psos(&host_dyn, 2);
+    let (rs, pso1, pso2) = create_bindless_compute_rs_and_psos(&host_dyn, dev_ptr, 2);
     let sv_heap = create_descriptor_heap(
         dev_ptr,
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,

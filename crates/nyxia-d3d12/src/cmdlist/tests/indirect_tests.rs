@@ -620,7 +620,7 @@ fn make_mock_graphics_pso(
     let spv = [0x0723_0203u32, 0x0001_0300, 0, 1, 0];
     let tmpl = GraphicsPipelineTemplate {
         root_signature: root_sig,
-        augmented_root_signature: None,
+        owned_root_signature: None,
         vs_words: Arc::new(spv.to_vec()),
         ps_words: Arc::new(spv.to_vec()),
         vertices: Vec::new(),
@@ -4132,7 +4132,7 @@ fn xbox_execute_indirect_unrooted_bda_guard_compute_graphics_and_desktop_unaffec
             Arc::clone(&host),
             GraphicsPipelineTemplate {
                 root_signature: rs_id,
-                augmented_root_signature: None,
+                owned_root_signature: None,
                 vs_words: Arc::new(make_stage_spv(0, unrooted)),
                 ps_words: Arc::new(make_stage_spv(4, false)),
                 vertices: Vec::new(),
@@ -4628,7 +4628,7 @@ fn xbox_indirect_skips_unbounded_psb_bitcast_with_distinct_counter_and_passes_de
         Arc::clone(&host),
         GraphicsPipelineTemplate {
             root_signature: rs_id,
-            augmented_root_signature: None,
+            owned_root_signature: None,
             vs_words: Arc::new(make_rooted_bitcast_stage(0)),
             ps_words: Arc::new(vec![0x0723_0203, 0x0001_0600, 0, 1, 0]),
             vertices: Vec::new(),

@@ -300,6 +300,7 @@ where
         Arc::clone(&dev.state.host),
         Arc::clone(&dev.state.descriptors),
         Arc::clone(&dev.state.deferred_view_reaper),
+        Arc::clone(&dev.state.deferred_host_handle_reaper),
         d,
         host_heap,
         cpu_backing,
@@ -1783,7 +1784,7 @@ pub(super) fn write_shader_descriptor_with_uav_subresource(
     if slot >= heap.desc.num_descriptors {
         return false;
     }
-    let Some(host_heap) = heap.host_heap else {
+    let Some(host_heap) = heap.host_heap_id() else {
         return false;
     };
     let is_xbox = state.device_origin == DeviceOrigin::Xbox;
@@ -2060,9 +2061,10 @@ fn copy_host_descriptor_chunks(
         return false;
     }
     for chunk in chunks {
-        let (Some(dst_heap), Some(src_heap)) =
-            (chunk.dst_entry.host_heap, chunk.src_entry.host_heap)
-        else {
+        let (Some(dst_heap), Some(src_heap)) = (
+            chunk.dst_entry.host_heap_id(),
+            chunk.src_entry.host_heap_id(),
+        ) else {
             return false;
         };
         copies.push(DescriptorCopy::new(
@@ -2094,7 +2096,7 @@ fn copy_host_descriptor_chunks(
         let Some(src_slice) = snapshot.get(cursor..slice_end) else {
             return false;
         };
-        if let Some(dst_heap) = chunk.dst_entry.host_heap {
+        if let Some(dst_heap) = chunk.dst_entry.host_heap_id() {
             host.descriptors_written(DescriptorRange::new(dst_heap, chunk.dst_slot, chunk.count));
         }
         let start = chunk.dst_slot as usize;
@@ -2532,7 +2534,7 @@ unsafe fn sampler2_inner(
             return;
         }
     }
-    let Some(host_heap) = heap.host_heap else {
+    let Some(host_heap) = heap.host_heap_id() else {
         trace.status = "skipped-invalid-handle";
         return;
     };

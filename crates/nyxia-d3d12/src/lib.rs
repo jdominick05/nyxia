@@ -33,6 +33,7 @@ pub mod enhanced_barriers;
 pub mod exports;
 pub mod fence;
 pub mod heap;
+pub mod host_handle;
 pub mod native_present;
 pub mod nobc_fssm;
 pub mod pipeline;

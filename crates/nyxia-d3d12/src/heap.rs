@@ -554,8 +554,11 @@ pub struct UavTextureSubresource {
 pub struct HeapEntry {
     /// Heap description.
     pub desc: D3D12_DESCRIPTOR_HEAP_DESC,
-    /// Optional Gantry `HostGpu` descriptor heap (for `CBV_SRV_UAV` and `SAMPLER`).
-    pub host_heap: Option<DescriptorHeapId>,
+    /// Optional Gantry `HostGpu` descriptor heap (for `CBV_SRV_UAV` and `SAMPLER`),
+    /// wrapped in [`crate::host_handle::OwnedDescriptorHeap`] so retaining `Arc<HeapEntry>`
+    /// keeps the host heap alive until the last reference drops and retires to the
+    /// device-scoped [`crate::host_handle::DeferredHostHandleReaper`].
+    pub host_heap: Option<Arc<crate::host_handle::OwnedDescriptorHeap>>,
     /// CPU-side slot mirror (used for RTV/DSV and descriptor validation).
     pub slots: RwLock<Vec<CpuDescriptorSlot>>,
     /// Sparse per-slot subresource metadata for `TEXTURE2D` / `TEXTURE2DARRAY` UAV views.
@@ -568,6 +571,13 @@ pub struct HeapEntry {
 }
 
 impl HeapEntry {
+    /// Return the underlying host [`DescriptorHeapId`], if this heap has host backing.
+    #[inline]
+    #[must_use]
+    pub fn host_heap_id(&self) -> Option<DescriptorHeapId> {
+        self.host_heap.as_ref().map(|h| h.id())
+    }
+
     /// Record or clear subresource metadata for a UAV descriptor slot.
     pub fn set_uav_subresource(&self, slot: u32, sub: Option<UavTextureSubresource>) {
         let mut map = self
@@ -1023,7 +1033,7 @@ impl DescriptorRegistry {
         if count == 0 {
             return;
         }
-        let Some(host_heap) = entry.host_heap else {
+        let Some(host_heap) = entry.host_heap_id() else {
             return;
         };
         let Some(null_desc) = null_descriptor_for_heap(entry.desc.ty) else {
@@ -1428,7 +1438,7 @@ impl DescriptorRegistry {
                 HeapCpuBacking::Owned(storage) => Some(storage),
                 HeapCpuBacking::Placed(_) => None,
             };
-            if let Some(host_heap) = entry.host_heap {
+            if let Some(host_heap) = entry.host_heap_id() {
                 let mut i = 0usize;
                 while i < matching.len() {
                     let run_start = matching[i];
@@ -1895,9 +1905,10 @@ impl Drop for DescriptorHeapState {
             self.deferred_view_reaper
                 .retire_or_drain_on_heap_drop(&*self.host, &views);
         }
-        if let Some(host_heap) = self.entry.host_heap {
-            self.host.destroy_descriptor_heap(host_heap);
-        }
+        // `self.entry.host_heap` holds `Option<Arc<OwnedDescriptorHeap>>`; dropping
+        // the last reference across this COM object and any command lists retires
+        // the host descriptor heap into `DeferredHostHandleReaper` instead of
+        // destroying it synchronously here.
     }
 }
 
@@ -2047,6 +2058,7 @@ pub(crate) fn new_descriptor_heap(
         host,
         registry,
         Arc::new(DeferredTextureViewReaper::new_detached()),
+        Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached()),
         desc,
         host_heap,
         cpu_backing,
@@ -2060,15 +2072,23 @@ pub(crate) fn new_descriptor_heap_with_last_synced(
     host: Arc<dyn HostGpu>,
     registry: Arc<DescriptorRegistry>,
     deferred_view_reaper: Arc<DeferredTextureViewReaper>,
+    deferred_host_handle_reaper: Arc<crate::host_handle::DeferredHostHandleReaper>,
     desc: D3D12_DESCRIPTOR_HEAP_DESC,
     host_heap: Option<DescriptorHeapId>,
     cpu_backing: HeapCpuBacking,
     slots: Vec<CpuDescriptorSlot>,
     last_synced: Vec<u64>,
 ) -> Result<ComPtr<ID3D12DescriptorHeap>, RegistryInsertError> {
+    let owned_host_heap = host_heap.map(|id| {
+        Arc::new(crate::host_handle::OwnedDescriptorHeap::new(
+            Arc::clone(&host),
+            id,
+            deferred_host_handle_reaper,
+        ))
+    });
     let entry = Arc::new(HeapEntry {
         desc,
-        host_heap,
+        host_heap: owned_host_heap.clone(),
         slots: RwLock::new(slots),
         uav_subresources: RwLock::new(HashMap::new()),
         last_synced: Mutex::new(last_synced),
@@ -2078,8 +2098,8 @@ pub(crate) fn new_descriptor_heap_with_last_synced(
     let heap_id = match registry.try_insert(Arc::clone(&entry)) {
         Ok(id) => id,
         Err(error) => {
-            if let Some(host_heap) = host_heap {
-                host.destroy_descriptor_heap(host_heap);
+            if let Some(owned) = owned_host_heap {
+                owned.destroy_immediately_on_drop();
             }
             return Err(error);
         }

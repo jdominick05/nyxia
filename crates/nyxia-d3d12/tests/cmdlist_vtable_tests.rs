@@ -1584,7 +1584,12 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
         let mut variants = std::collections::HashMap::new();
         variants.insert(
             PrimitiveTopology::TriangleList,
-            GraphicsPipelineId::new(9002, 1),
+            Arc::new(
+                nyxia_d3d12::host_handle::OwnedGraphicsPipeline::new_detached(
+                    Arc::clone(&host) as Arc<dyn HostGpu>,
+                    GraphicsPipelineId::new(9002, 1),
+                ),
+            ),
         );
         let tmpl = nyxia_d3d12::pipeline::GraphicsPipelineTemplate {
             root_signature: RootSignatureId::new(1, 1),
@@ -1600,8 +1605,8 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: std::sync::Mutex::new(None),
             fragment_subgroup_size: None,
-            augmented_root_signature: None,
             variants: std::sync::Mutex::new(variants),
+            owned_root_signature: None,
         };
         nyxia_d3d12::pipeline::new_graphics_pipeline(Arc::clone(&host) as Arc<dyn HostGpu>, tmpl)
     };
@@ -3031,7 +3036,12 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
             let mut variants = std::collections::HashMap::new();
             variants.insert(
                 PrimitiveTopology::TriangleList,
-                GraphicsPipelineId::new(9101, 1),
+                Arc::new(
+                    nyxia_d3d12::host_handle::OwnedGraphicsPipeline::new_detached(
+                        Arc::clone(&host_impl) as Arc<dyn HostGpu>,
+                        GraphicsPipelineId::new(9101, 1),
+                    ),
+                ),
             );
             let tmpl = nyxia_d3d12::pipeline::GraphicsPipelineTemplate {
                 root_signature: RootSignatureId::new(1, 1),
@@ -3047,8 +3057,8 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
                 base_topology: PrimitiveTopology::TriangleList,
                 vertex_subgroup_size: std::sync::Mutex::new(None),
                 fragment_subgroup_size: None,
-                augmented_root_signature: None,
                 variants: std::sync::Mutex::new(variants),
+                owned_root_signature: None,
             };
             nyxia_d3d12::pipeline::new_graphics_pipeline(
                 Arc::clone(&host_impl) as Arc<dyn HostGpu>,
@@ -3313,7 +3323,12 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
         let mut variants = std::collections::HashMap::new();
         variants.insert(
             PrimitiveTopology::TriangleList,
-            GraphicsPipelineId::new(9102, 1),
+            Arc::new(
+                nyxia_d3d12::host_handle::OwnedGraphicsPipeline::new_detached(
+                    Arc::clone(&host_impl) as Arc<dyn HostGpu>,
+                    GraphicsPipelineId::new(9102, 1),
+                ),
+            ),
         );
         let tmpl = nyxia_d3d12::pipeline::GraphicsPipelineTemplate {
             root_signature: RootSignatureId::new(1, 1),
@@ -3329,8 +3344,8 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: std::sync::Mutex::new(None),
             fragment_subgroup_size: None,
-            augmented_root_signature: None,
             variants: std::sync::Mutex::new(variants),
+            owned_root_signature: None,
         };
         nyxia_d3d12::pipeline::new_graphics_pipeline(
             Arc::clone(&host_impl) as Arc<dyn HostGpu>,
@@ -3845,7 +3860,15 @@ fn make_test_gfx_pso(
     let pipe_id = host.alloc_gfx_pipe_id();
     host.register_gfx_expect(pipe_id, is_a);
     let mut variants = std::collections::HashMap::new();
-    variants.insert(PrimitiveTopology::TriangleList, pipe_id);
+    variants.insert(
+        PrimitiveTopology::TriangleList,
+        Arc::new(
+            nyxia_d3d12::host_handle::OwnedGraphicsPipeline::new_detached(
+                Arc::clone(&host) as Arc<dyn HostGpu>,
+                pipe_id,
+            ),
+        ),
+    );
     let tmpl = nyxia_d3d12::pipeline::GraphicsPipelineTemplate {
         root_signature: rs_id,
         vs_words: Arc::new(Vec::new()),
@@ -3860,8 +3883,8 @@ fn make_test_gfx_pso(
         base_topology: PrimitiveTopology::TriangleList,
         vertex_subgroup_size: std::sync::Mutex::new(None),
         fragment_subgroup_size: None,
-        augmented_root_signature: None,
         variants: std::sync::Mutex::new(variants),
+        owned_root_signature: None,
     };
     let host_dyn: Arc<dyn HostGpu> = host;
     (
