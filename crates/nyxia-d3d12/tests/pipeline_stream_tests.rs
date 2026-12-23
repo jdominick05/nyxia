@@ -69,8 +69,9 @@ use nyxia_d3d12::types::{
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH, D3D12_RASTERIZER_DESC,
     D3D12_RENDER_TARGET_BLEND_DESC, D3D12_RT_FORMAT_ARRAY, D3D12_SHADER_BYTECODE,
-    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-    DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC,
 };
 use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
@@ -239,6 +240,7 @@ struct RecordedGraphics {
 
 struct RecordingHost {
     inner: MockHost,
+    features: Features,
     compute_count: Mutex<usize>,
     graphics: Mutex<Vec<RecordedGraphics>>,
     fail_create: Mutex<Option<GpuError>>,
@@ -246,8 +248,20 @@ struct RecordingHost {
 
 impl RecordingHost {
     fn new() -> Self {
+        let features = *MockHost::new().features();
+        Self::with_features(features)
+    }
+
+    fn with_depth_bounds() -> Self {
+        let mut features = *MockHost::new().features();
+        features.depth_bounds = true;
+        Self::with_features(features)
+    }
+
+    fn with_features(features: Features) -> Self {
         Self {
             inner: MockHost::new(),
+            features,
             compute_count: Mutex::new(0),
             graphics: Mutex::new(Vec::new()),
             fail_create: Mutex::new(None),
@@ -275,7 +289,7 @@ impl HostGpu for RecordingHost {
         self.inner.device_info()
     }
     fn features(&self) -> &Features {
-        self.inner.features()
+        &self.features
     }
     fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
         self.inner.create_descriptor_heap(desc)
@@ -606,7 +620,14 @@ fn with_device<R>(
     xbox: bool,
     f: impl FnOnce(Arc<RecordingHost>, *mut c_void, Slot47Fn, *mut c_void, *mut c_void) -> R,
 ) -> R {
-    let host = Arc::new(RecordingHost::new());
+    with_device_host(Arc::new(RecordingHost::new()), xbox, f)
+}
+
+fn with_device_host<R>(
+    host: Arc<RecordingHost>,
+    xbox: bool,
+    f: impl FnOnce(Arc<RecordingHost>, *mut c_void, Slot47Fn, *mut c_void, *mut c_void) -> R,
+) -> R {
     let ctx = D3D12RuntimeContext::new(host.clone(), Arc::new(FrameSink::new()), None);
     let _guard = ctx.enter();
     let mut dev_ptr: *mut c_void = std::ptr::null_mut();
@@ -1454,7 +1475,11 @@ fn validation_and_error_matrix() {
                 ..Default::default()
             },
         );
-        expect_hr(ds1_bounds, E_NOTIMPL, "DEPTH_STENCIL1 with depth bounds");
+        expect_hr(
+            ds1_bounds,
+            E_NOTIMPL,
+            "DEPTH_STENCIL1 with depth bounds and no DSV",
+        );
         for cut in [1u32, 2u32] {
             let mut b = StreamBuilder::new();
             b.push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, cut);
@@ -1599,5 +1624,434 @@ fn slot47_emits_bounded_trace_and_pso_diag_when_enabled() {
     assert!(
         stderr.contains("stage=vertex") && stderr.contains("stage=pixel"),
         "missing vertex/pixel pso diag lines in stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn slot47_depth_only_stream_accepts_absent_or_empty_ps_and_rejects_invalid_combos() {
+    with_device(false, |host, dev_ptr, f47, _cs_rs, gfx_rs| {
+        let before = snapshot_gpu_execution_milestones();
+
+        // 1. Absent PS + valid DSV (D32_FLOAT) + 0 RTs -> S_OK.
+        let mut depth_only = StreamBuilder::new();
+        depth_only
+            .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs)
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+                bytecode(TRI_VS_DXIL),
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                DXGI_FORMAT_D32_FLOAT,
+            );
+        let d_depth_only = depth_only.desc();
+        let mut pso: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { f47(dev_ptr, &d_depth_only, &IID_ID3D12PIPELINE_STATE, &mut pso) },
+            S_OK
+        );
+        assert!(!pso.is_null());
+        unsafe { com_release(pso) };
+
+        // 2. Empty PS bytecode (null+0 and non-null+0) with valid DSV behaves as absent -> S_OK.
+        for empty_ps in [
+            D3D12_SHADER_BYTECODE {
+                shader_bytecode: std::ptr::null(),
+                byte_length: 0,
+            },
+            D3D12_SHADER_BYTECODE {
+                shader_bytecode: TRI_PS_DXIL.as_ptr() as *const c_void,
+                byte_length: 0,
+            },
+        ] {
+            let mut b = StreamBuilder::new();
+            b.push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs)
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+                    bytecode(TRI_VS_DXIL),
+                )
+                .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, empty_ps)
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                    DXGI_FORMAT_D32_FLOAT,
+                );
+            let d = b.desc();
+            let mut out: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { f47(dev_ptr, &d, &IID_ID3D12PIPELINE_STATE, &mut out) },
+                S_OK
+            );
+            assert!(!out.is_null());
+            unsafe { com_release(out) };
+        }
+
+        let recorded = host.graphics();
+        assert_eq!(recorded.len(), 3);
+        for rec in &recorded {
+            assert_eq!(rec.depth_format, Some(Format::D32Float));
+            assert!(rec.render_targets.is_empty());
+            assert!(!rec.depth.depth_bounds_test);
+        }
+
+        // 3. Absent PS without DSV -> E_INVALIDARG (missing_ps).
+        let mut no_dsv = StreamBuilder::new();
+        no_dsv
+            .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs)
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+                bytecode(TRI_VS_DXIL),
+            );
+        let d_no_dsv = no_dsv.desc();
+        let mut out: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { f47(dev_ptr, &d_no_dsv, &IID_ID3D12PIPELINE_STATE, &mut out) },
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+
+        // 4. Absent PS with non-depth DSV -> E_INVALIDARG (missing_ps).
+        let mut bad_dsv = StreamBuilder::new();
+        bad_dsv
+            .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs)
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+                bytecode(TRI_VS_DXIL),
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+            );
+        let d_bad_dsv = bad_dsv.desc();
+        assert_eq!(
+            unsafe { f47(dev_ptr, &d_bad_dsv, &IID_ID3D12PIPELINE_STATE, &mut out) },
+            E_INVALIDARG
+        );
+
+        // 5. Absent PS with valid DSV but num_render_targets > 0 -> E_INVALIDARG (missing_ps).
+        let rts = D3D12_RT_FORMAT_ARRAY {
+            rt_formats: [
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_FORMAT_UNKNOWN,
+            ],
+            num_render_targets: 1,
+        };
+        let mut with_rt = StreamBuilder::new();
+        with_rt
+            .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs)
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+                bytecode(TRI_VS_DXIL),
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                DXGI_FORMAT_D32_FLOAT,
+            )
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+                rts,
+            );
+        let d_with_rt = with_rt.desc();
+        assert_eq!(
+            unsafe { f47(dev_ptr, &d_with_rt, &IID_ID3D12PIPELINE_STATE, &mut out) },
+            E_INVALIDARG
+        );
+
+        let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert!(delta.successful_graphics_psos >= 3);
+        assert!(delta.pso_stream_rejects_missing_ps >= 3);
+        assert!(
+            delta.pso_stream_rejects >= delta.pso_stream_rejects_missing_ps,
+            "total rejects ({}) must cover missing_ps rejects ({})",
+            delta.pso_stream_rejects,
+            delta.pso_stream_rejects_missing_ps
+        );
+    });
+}
+
+#[test]
+fn slot47_depth_stencil1_depth_bounds_gating_and_forwarding() {
+    let ds1_enabled = D3D12_DEPTH_STENCIL_DESC1 {
+        depth_enable: 1,
+        depth_write_mask: 1,
+        depth_func: 2, // LESS
+        depth_bounds_test_enable: 1,
+        ..Default::default()
+    };
+
+    // Capable host: succeeds with DSV both before and after DEPTH_STENCIL1.
+    with_device_host(
+        Arc::new(RecordingHost::with_depth_bounds()),
+        false,
+        |host, dev_ptr, f47, _cs_rs, gfx_rs| {
+            let before = snapshot_gpu_execution_milestones();
+
+            // DSV after DS1 (tests deferred gate after full stream parse).
+            let mut ds1_before_dsv = StreamBuilder::new();
+            ds1_before_dsv
+                .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs)
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+                    bytecode(TRI_VS_DXIL),
+                )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+                    ds1_enabled,
+                )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                    DXGI_FORMAT_D32_FLOAT,
+                );
+            let d1 = ds1_before_dsv.desc();
+            let mut pso1: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { f47(dev_ptr, &d1, &IID_ID3D12PIPELINE_STATE, &mut pso1) },
+                S_OK
+            );
+            assert!(!pso1.is_null());
+            unsafe { com_release(pso1) };
+
+            // DSV before DS1 with explicit PS.
+            let mut dsv_before_ds1 = StreamBuilder::new();
+            dsv_before_ds1
+                .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs)
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+                    bytecode(TRI_VS_DXIL),
+                )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+                    bytecode(TRI_PS_DXIL),
+                )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                    DXGI_FORMAT_D24_UNORM_S8_UINT,
+                )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+                    ds1_enabled,
+                );
+            let d2 = dsv_before_ds1.desc();
+            let mut pso2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { f47(dev_ptr, &d2, &IID_ID3D12PIPELINE_STATE, &mut pso2) },
+                S_OK
+            );
+            assert!(!pso2.is_null());
+            unsafe { com_release(pso2) };
+
+            let recorded = host.graphics();
+            assert_eq!(recorded.len(), 2);
+            assert!(recorded[0].depth.depth_bounds_test);
+            assert_eq!(recorded[0].depth_format, Some(Format::D32Float));
+            assert!(recorded[1].depth.depth_bounds_test);
+            assert_eq!(recorded[1].depth_format, Some(Format::D24UnormS8Uint));
+
+            // Capable host but no DSV -> E_NOTIMPL.
+            let mut no_dsv = StreamBuilder::new();
+            no_dsv
+                .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs)
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+                    bytecode(TRI_VS_DXIL),
+                )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+                    bytecode(TRI_PS_DXIL),
+                )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+                    ds1_enabled,
+                );
+            let d3 = no_dsv.desc();
+            let mut pso3: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { f47(dev_ptr, &d3, &IID_ID3D12PIPELINE_STATE, &mut pso3) },
+                E_NOTIMPL
+            );
+
+            // Capable host but non-depth DSV -> E_NOTIMPL.
+            let mut color_dsv = StreamBuilder::new();
+            color_dsv
+                .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs)
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+                    bytecode(TRI_VS_DXIL),
+                )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+                    bytecode(TRI_PS_DXIL),
+                )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+                    ds1_enabled,
+                )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                );
+            let d4 = color_dsv.desc();
+            assert_eq!(
+                unsafe { f47(dev_ptr, &d4, &IID_ID3D12PIPELINE_STATE, &mut pso3) },
+                E_NOTIMPL
+            );
+
+            let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+            assert!(delta.pso_stream_rejects_depth_bounds >= 2);
+            assert!(
+                delta.pso_stream_rejects >= delta.pso_stream_rejects_depth_bounds,
+                "total rejects ({}) must cover depth_bounds rejects ({})",
+                delta.pso_stream_rejects,
+                delta.pso_stream_rejects_depth_bounds
+            );
+        },
+    );
+
+    // Incapable host (features.depth_bounds == false): E_NOTIMPL on BOTH Windows and Xbox origins.
+    for xbox in [false, true] {
+        with_device(xbox, |_host, dev_ptr, f47, _cs_rs, gfx_rs| {
+            let before = snapshot_gpu_execution_milestones();
+            let mut b = StreamBuilder::new();
+            b.push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs)
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+                    bytecode(TRI_VS_DXIL),
+                )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+                    bytecode(TRI_PS_DXIL),
+                )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+                    ds1_enabled,
+                )
+                .push_subobject(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                    DXGI_FORMAT_D32_FLOAT,
+                );
+            let d = b.desc();
+            let mut pso: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { f47(dev_ptr, &d, &IID_ID3D12PIPELINE_STATE, &mut pso) },
+                E_NOTIMPL,
+                "xbox={xbox}"
+            );
+            assert!(pso.is_null());
+            let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+            assert!(delta.pso_stream_rejects_depth_bounds >= 1);
+            assert!(delta.pso_stream_rejects >= delta.pso_stream_rejects_depth_bounds);
+        });
+    }
+}
+
+#[test]
+fn vk_slot47_depth_only_and_depth_bounds_pass_validation() {
+    use gantry_host::context::{Context, validation_errors};
+    use gantry_host::vkhost::VkHost;
+
+    let Ok(ctx) = Context::new(true, None, None) else {
+        return;
+    };
+    let Ok(vk_host) = VkHost::new(ctx) else {
+        return;
+    };
+    let host_supports_depth_bounds = vk_host.features().depth_bounds;
+    let host: Arc<dyn HostGpu> = Arc::new(vk_host);
+    let baseline_errors = validation_errors();
+
+    let runtime = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None);
+    let _guard = runtime.enter();
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_create_device(
+                std::ptr::null_mut(),
+                0xB000,
+                &IID_ID3D12DEVICE11,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let f47: Slot47Fn = slot_fn!(dev_ptr, 47usize, Slot47Fn);
+    let gfx_rs = create_root_sig(
+        dev_ptr,
+        vec![RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        }],
+    );
+
+    // 1. Depth-only stream (absent PS, synthesized empty fragment SPIR-V, D32_FLOAT, 0 RTs).
+    let mut depth_only = StreamBuilder::new();
+    depth_only
+        .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs)
+        .push_subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+            bytecode(TRI_VS_DXIL),
+        )
+        .push_subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+            DXGI_FORMAT_D32_FLOAT,
+        );
+    let d_depth_only = depth_only.desc();
+    let mut pso: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { f47(dev_ptr, &d_depth_only, &IID_ID3D12PIPELINE_STATE, &mut pso) },
+        S_OK
+    );
+    assert!(!pso.is_null());
+    unsafe { com_release(pso) };
+
+    // 2. Depth-only + DEPTH_STENCIL1 with depth_bounds_test_enable = 1.
+    let mut ds1_stream = StreamBuilder::new();
+    ds1_stream
+        .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs)
+        .push_subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+            bytecode(TRI_VS_DXIL),
+        )
+        .push_subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+            D3D12_DEPTH_STENCIL_DESC1 {
+                depth_enable: 1,
+                depth_write_mask: 1,
+                depth_func: 2,
+                depth_bounds_test_enable: 1,
+                ..Default::default()
+            },
+        )
+        .push_subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+            DXGI_FORMAT_D32_FLOAT,
+        );
+    let d_ds1 = ds1_stream.desc();
+    let mut pso_ds1: *mut c_void = std::ptr::null_mut();
+    let expected_hr = if host_supports_depth_bounds {
+        S_OK
+    } else {
+        E_NOTIMPL
+    };
+    assert_eq!(
+        unsafe { f47(dev_ptr, &d_ds1, &IID_ID3D12PIPELINE_STATE, &mut pso_ds1) },
+        expected_hr
+    );
+    if !pso_ds1.is_null() {
+        unsafe { com_release(pso_ds1) };
+    }
+
+    unsafe {
+        com_release(gfx_rs);
+        com_release(dev_ptr);
+    }
+    assert_eq!(
+        validation_errors(),
+        baseline_errors,
+        "Vulkan validation errors emitted for synthesized depth-only / depth-bounds PSO"
     );
 }

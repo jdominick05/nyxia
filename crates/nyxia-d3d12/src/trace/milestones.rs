@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::{d3d12_trace_enabled, take_saturating_trace_budget};
 
-/// Thread-safe atomic counters for the 22 GPU execution milestones.
+/// Thread-safe atomic counters for the 26 GPU execution milestones.
 ///
 /// Always active (independent of `NYXIA_TRACE_D3D12`) so `--probe-summary-json` reports accurate
 /// counts without requiring trace stderr output.
@@ -39,6 +39,10 @@ pub struct GpuExecutionMilestones {
     pub inline_va_draws_skipped: AtomicU64,
     pub unbounded_psb_bitcast_dispatches_skipped: AtomicU64,
     pub unbounded_psb_bitcast_draws_skipped: AtomicU64,
+    pub pso_stream_rejects: AtomicU64,
+    pub pso_stream_rejects_mesh_stage: AtomicU64,
+    pub pso_stream_rejects_depth_bounds: AtomicU64,
+    pub pso_stream_rejects_missing_ps: AtomicU64,
 }
 
 /// Plain-data snapshot of [`GpuExecutionMilestones`].
@@ -69,6 +73,10 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub inline_va_draws_skipped: u64,
     pub unbounded_psb_bitcast_dispatches_skipped: u64,
     pub unbounded_psb_bitcast_draws_skipped: u64,
+    pub pso_stream_rejects: u64,
+    pub pso_stream_rejects_mesh_stage: u64,
+    pub pso_stream_rejects_depth_bounds: u64,
+    pub pso_stream_rejects_missing_ps: u64,
 }
 
 impl GpuExecutionMilestonesSnapshot {
@@ -149,6 +157,18 @@ impl GpuExecutionMilestonesSnapshot {
             unbounded_psb_bitcast_draws_skipped: self
                 .unbounded_psb_bitcast_draws_skipped
                 .saturating_sub(baseline.unbounded_psb_bitcast_draws_skipped),
+            pso_stream_rejects: self
+                .pso_stream_rejects
+                .saturating_sub(baseline.pso_stream_rejects),
+            pso_stream_rejects_mesh_stage: self
+                .pso_stream_rejects_mesh_stage
+                .saturating_sub(baseline.pso_stream_rejects_mesh_stage),
+            pso_stream_rejects_depth_bounds: self
+                .pso_stream_rejects_depth_bounds
+                .saturating_sub(baseline.pso_stream_rejects_depth_bounds),
+            pso_stream_rejects_missing_ps: self
+                .pso_stream_rejects_missing_ps
+                .saturating_sub(baseline.pso_stream_rejects_missing_ps),
         }
     }
 }
@@ -180,10 +200,14 @@ impl GpuExecutionMilestones {
             inline_va_draws_skipped: AtomicU64::new(0),
             unbounded_psb_bitcast_dispatches_skipped: AtomicU64::new(0),
             unbounded_psb_bitcast_draws_skipped: AtomicU64::new(0),
+            pso_stream_rejects: AtomicU64::new(0),
+            pso_stream_rejects_mesh_stage: AtomicU64::new(0),
+            pso_stream_rejects_depth_bounds: AtomicU64::new(0),
+            pso_stream_rejects_missing_ps: AtomicU64::new(0),
         }
     }
 
-    /// Capture a plain-data snapshot of all 22 counters.
+    /// Capture a plain-data snapshot of all 26 counters.
     #[must_use]
     pub fn snapshot(&self) -> GpuExecutionMilestonesSnapshot {
         GpuExecutionMilestonesSnapshot {
@@ -217,10 +241,20 @@ impl GpuExecutionMilestones {
             unbounded_psb_bitcast_draws_skipped: self
                 .unbounded_psb_bitcast_draws_skipped
                 .load(Ordering::Acquire),
+            pso_stream_rejects: self.pso_stream_rejects.load(Ordering::Acquire),
+            pso_stream_rejects_mesh_stage: self
+                .pso_stream_rejects_mesh_stage
+                .load(Ordering::Acquire),
+            pso_stream_rejects_depth_bounds: self
+                .pso_stream_rejects_depth_bounds
+                .load(Ordering::Acquire),
+            pso_stream_rejects_missing_ps: self
+                .pso_stream_rejects_missing_ps
+                .load(Ordering::Acquire),
         }
     }
 
-    /// Reset all 22 counters to zero.
+    /// Reset all 26 counters to zero.
     pub fn reset(&self) {
         self.successful_compute_psos.store(0, Ordering::Release);
         self.successful_graphics_psos.store(0, Ordering::Release);
@@ -249,6 +283,13 @@ impl GpuExecutionMilestones {
         self.unbounded_psb_bitcast_dispatches_skipped
             .store(0, Ordering::Release);
         self.unbounded_psb_bitcast_draws_skipped
+            .store(0, Ordering::Release);
+        self.pso_stream_rejects.store(0, Ordering::Release);
+        self.pso_stream_rejects_mesh_stage
+            .store(0, Ordering::Release);
+        self.pso_stream_rejects_depth_bounds
+            .store(0, Ordering::Release);
+        self.pso_stream_rejects_missing_ps
             .store(0, Ordering::Release);
     }
 }
@@ -447,6 +488,53 @@ pub fn record_unbounded_psb_bitcast_draw_skipped() {
     GPU_MILESTONES
         .unbounded_psb_bitcast_draws_skipped
         .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `pso_stream_reject` counters on a specific [`GpuExecutionMilestones`] instance.
+pub(crate) fn record_pso_stream_reject_into(
+    milestones: &GpuExecutionMilestones,
+    reason: &str,
+    subobject_type: Option<u32>,
+) {
+    use crate::types::{
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+    };
+
+    milestones
+        .pso_stream_rejects
+        .fetch_add(1, Ordering::Relaxed);
+    if reason == "unsupported_shader_stage"
+        && matches!(
+            subobject_type,
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS)
+        )
+    {
+        milestones
+            .pso_stream_rejects_mesh_stage
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    match reason {
+        "unsupported_depth_bounds" => {
+            milestones
+                .pso_stream_rejects_depth_bounds
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        "missing_ps" => {
+            milestones
+                .pso_stream_rejects_missing_ps
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+}
+
+/// Increment always-on `CreatePipelineState` stream rejection counters.
+///
+/// Keys mesh-stage rejections on `AS`/`MS` subobject discriminants (`24`/`25`) paired with
+/// `unsupported_shader_stage` rather than the reason token alone, because
+/// `unsupported_shader_stage` also covers non-empty `DS`/`HS`/`GS` subobjects.
+pub fn record_pso_stream_reject(reason: &str, subobject_type: Option<u32>) {
+    record_pso_stream_reject_into(&GPU_MILESTONES, reason, subobject_type);
 }
 
 fn add_live_and_peak(live: &AtomicU64, peak: &AtomicU64, bytes: u64) {

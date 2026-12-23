@@ -1035,6 +1035,13 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
         .fetch_add(21, Ordering::Relaxed);
     m.unbounded_psb_bitcast_draws_skipped
         .fetch_add(22, Ordering::Relaxed);
+    m.pso_stream_rejects.fetch_add(23, Ordering::Relaxed);
+    m.pso_stream_rejects_mesh_stage
+        .fetch_add(24, Ordering::Relaxed);
+    m.pso_stream_rejects_depth_bounds
+        .fetch_add(25, Ordering::Relaxed);
+    m.pso_stream_rejects_missing_ps
+        .fetch_add(26, Ordering::Relaxed);
 
     let base = m.snapshot();
     assert_eq!(base.total_successful_psos(), 3);
@@ -1060,6 +1067,10 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
     assert_eq!(base.inline_va_draws_skipped, 20);
     assert_eq!(base.unbounded_psb_bitcast_dispatches_skipped, 21);
     assert_eq!(base.unbounded_psb_bitcast_draws_skipped, 22);
+    assert_eq!(base.pso_stream_rejects, 23);
+    assert_eq!(base.pso_stream_rejects_mesh_stage, 24);
+    assert_eq!(base.pso_stream_rejects_depth_bounds, 25);
+    assert_eq!(base.pso_stream_rejects_missing_ps, 26);
 
     m.successful_compute_psos.fetch_add(10, Ordering::Relaxed);
     m.successful_graphics_psos.fetch_add(20, Ordering::Relaxed);
@@ -1090,6 +1101,13 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
         .fetch_add(210, Ordering::Relaxed);
     m.unbounded_psb_bitcast_draws_skipped
         .fetch_add(220, Ordering::Relaxed);
+    m.pso_stream_rejects.fetch_add(230, Ordering::Relaxed);
+    m.pso_stream_rejects_mesh_stage
+        .fetch_add(240, Ordering::Relaxed);
+    m.pso_stream_rejects_depth_bounds
+        .fetch_add(250, Ordering::Relaxed);
+    m.pso_stream_rejects_missing_ps
+        .fetch_add(260, Ordering::Relaxed);
 
     let delta = m.snapshot().saturating_sub(base);
     assert_eq!(
@@ -1117,6 +1135,10 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
             inline_va_draws_skipped: 200,
             unbounded_psb_bitcast_dispatches_skipped: 210,
             unbounded_psb_bitcast_draws_skipped: 220,
+            pso_stream_rejects: 230,
+            pso_stream_rejects_mesh_stage: 240,
+            pso_stream_rejects_depth_bounds: 250,
+            pso_stream_rejects_missing_ps: 260,
         }
     );
     assert_eq!(delta.total_successful_psos(), 30);
@@ -3219,6 +3241,58 @@ fn srv_x_inline_meta_and_frame_graph_traces_format_and_cap() {
         ResourceState::Common,
         ResourceState::CopyDest,
     );
+}
+
+#[test]
+fn pso_stream_reject_counters_increment_always_and_key_mesh_on_subobj_24_25() {
+    // 1. Exact classification check on an isolated counter set (zero parallel-test interference).
+    let local = GpuExecutionMilestones::new();
+    // DS/HS/GS must NOT increment the mesh-stage counter despite sharing `unsupported_shader_stage`.
+    for ty in [3u32, 4, 5] {
+        record_pso_stream_reject_into(&local, "unsupported_shader_stage", Some(ty));
+    }
+    // AS (24) and MS (25) with `unsupported_shader_stage` increment both total and mesh-stage.
+    for ty in [24u32, 25] {
+        record_pso_stream_reject_into(&local, "unsupported_shader_stage", Some(ty));
+    }
+    // Non-shader-stage error on subobject 24/25 (e.g. null ptr with nonzero len) increments total only.
+    record_pso_stream_reject_into(&local, "invalid_desc", Some(24));
+    record_pso_stream_reject_into(&local, "invalid_desc", Some(25));
+    // Depth bounds and missing PS.
+    record_pso_stream_reject_into(&local, "unsupported_depth_bounds", Some(21));
+    record_pso_stream_reject_into(&local, "missing_ps", None);
+    record_pso_stream_reject_into(&local, "missing_ps", None);
+
+    let snap = local.snapshot();
+    assert_eq!(snap.pso_stream_rejects, 10);
+    assert_eq!(snap.pso_stream_rejects_mesh_stage, 2);
+    assert_eq!(snap.pso_stream_rejects_depth_bounds, 1);
+    assert_eq!(snap.pso_stream_rejects_missing_ps, 2);
+
+    // 2. End-to-end check that `trace_pso_stream_reject` increments the global counters even with
+    //    `NYXIA_TRACE_D3D12` disabled (delta-based for parallel test safety).
+    let base = snapshot_gpu_execution_milestones();
+    let make =
+        |reason: &'static str, subobject_type: Option<u32>, hr: HRESULT| PsoStreamRejectDetail {
+            slot: 47,
+            reason,
+            subobject_type,
+            mask: 0,
+            ds1_bounds: false,
+            ib_cut: 0,
+            rts_count: 0,
+            rejected_topo: None,
+            hr,
+        };
+    trace_pso_stream_reject(&make("unsupported_shader_stage", Some(25), E_NOTIMPL));
+    trace_pso_stream_reject(&make("unsupported_depth_bounds", Some(21), E_NOTIMPL));
+    trace_pso_stream_reject(&make("missing_ps", None, E_INVALIDARG));
+
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(base);
+    assert!(delta.pso_stream_rejects >= 3);
+    assert!(delta.pso_stream_rejects_mesh_stage >= 1);
+    assert!(delta.pso_stream_rejects_depth_bounds >= 1);
+    assert!(delta.pso_stream_rejects_missing_ps >= 1);
 }
 
 #[test]
