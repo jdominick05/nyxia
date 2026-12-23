@@ -324,6 +324,9 @@ unsafe fn xbox_create_command_queue_x_inner(
         Some(Arc::clone(&dev.state.uma_importer)),
         dev.state.virtual_allocation_query.clone(),
     );
+    queue
+        .state
+        .set_frame_pacer(Some(Arc::clone(&dev.state.frame_pacer)));
     return_com_interface(queue, riid_ptr, ppv_queue)
 }
 
@@ -390,6 +393,9 @@ unsafe fn xbox_set_frame_interval_x_inner(
     dev.state
         .xbox_frame_latency
         .store(max_frame_latency, Ordering::Relaxed);
+    dev.state
+        .frame_pacer
+        .configure(period_us, max_frame_latency);
     S_OK
 }
 
@@ -421,7 +427,7 @@ pub(super) unsafe extern "win64" fn dev_xbox_schedule_frame_event_x(
 unsafe fn xbox_schedule_frame_event_x_inner(
     this: *mut c_void,
     event: u32,
-    _delay_us: u32,
+    delay_us: u32,
     h_event: usize,
     _flags: u32,
 ) -> HRESULT {
@@ -436,12 +442,13 @@ unsafe fn xbox_schedule_frame_event_x_inner(
     if dev.state.device_origin != DeviceOrigin::Xbox {
         return E_INVALIDARG;
     }
-    // `h_event` is opaque caller state and is never dereferenced or signalled.
-    let _ = h_event;
     let _ = event;
     dev.state
         .xbox_frame_event_count
         .fetch_add(1, Ordering::Relaxed);
+    dev.state
+        .frame_pacer
+        .schedule_frame_event(delay_us, h_event);
     S_OK
 }
 
@@ -449,6 +456,7 @@ unsafe fn xbox_schedule_frame_event_x_inner(
 const XBOX_WAIT_FRAME_EVENT_X_TRACE_CAP: u32 = 8;
 
 /// Allocate the next monotonically increasing non-zero frame pipeline token.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn allocate_frame_pipeline_token(counter: &AtomicU64) -> u64 {
     loop {
         let next = counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -515,7 +523,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_wait_frame_event_x(
     let token_out_present = p_out_token != 0;
     // SAFETY: Caller follows the Win64 `XboxDeviceExtensionFn` ABI; `p_out_token` is only
     // written after checking non-null and 8-byte alignment.
-    let (hr, token) = unsafe { xbox_wait_frame_event_x_inner(this, p_out_token) };
+    let (hr, token) = unsafe { xbox_wait_frame_event_x_inner(this, timeout_u32, p_out_token) };
     trace_xbox_wait_frame_event_x(
         event_u32,
         timeout_u32,
@@ -530,6 +538,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_wait_frame_event_x(
 
 unsafe fn xbox_wait_frame_event_x_inner(
     this: *mut c_void,
+    timeout_ms: u32,
     p_out_token: usize,
 ) -> (HRESULT, Option<u64>) {
     if !is_active_device(this) {
@@ -542,11 +551,18 @@ unsafe fn xbox_wait_frame_event_x_inner(
     if dev.state.device_origin != DeviceOrigin::Xbox {
         return (E_NOTIMPL, None);
     }
+    if p_out_token != 0 && !p_out_token.is_multiple_of(align_of::<u64>()) {
+        return (E_INVALIDARG, None);
+    }
+    let outcome = dev
+        .state
+        .frame_pacer
+        .wait_frame_event_opt_token(timeout_ms, p_out_token != 0);
     let token = if p_out_token != 0 {
-        if !p_out_token.is_multiple_of(align_of::<u64>()) {
-            return (E_INVALIDARG, None);
-        }
-        let allocated = allocate_frame_pipeline_token(&dev.state.frame_pipeline_token);
+        let allocated = outcome.token;
+        dev.state
+            .frame_pipeline_token
+            .fetch_max(allocated, Ordering::Relaxed);
         // SAFETY: `p_out_token` is non-null and 8-byte aligned; caller owns the output slot.
         unsafe {
             *(p_out_token as *mut u64) = allocated;

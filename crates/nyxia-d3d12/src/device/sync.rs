@@ -72,6 +72,7 @@ pub(super) unsafe extern "win64" fn dev_create_command_queue(
         Some(Arc::clone(&dev.state.uma_importer)),
         dev.state.virtual_allocation_query.clone(),
     );
+    q.state.set_frame_pacer(Some(Arc::clone(&dev.state.frame_pacer)));
     return_com_interface(q, riid, pp_command_queue)
 }
 }

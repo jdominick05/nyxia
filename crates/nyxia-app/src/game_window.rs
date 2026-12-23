@@ -1150,7 +1150,11 @@ pub fn show_launch_viewports(
                             });
                         });
                     }
-                    _ if should_show_startup_screen(&runtime_state, first_nonblack_seen) => {
+                    _ if should_show_startup_screen(
+                        &runtime_state,
+                        first_nonblack_seen,
+                        win.session.captures_first_nonblack(),
+                    ) => {
                         let (gfx_psos, comp_psos) = res_stats.map_or_else(
                             || {
                                 let m = snapshot_gpu_execution_milestones()
@@ -1370,6 +1374,7 @@ pub fn show_launch_viewports(
             let gate = evaluate_native_present_gate(&ReadbackGateInputs {
                 has_native_presenter: win.session.has_native_presenter(),
                 native_enabled_in_config: env.game_window_cfg.native_vulkan_present,
+                capture_first_nonblack: win.session.captures_first_nonblack(),
                 first_nonblack_seen,
                 runtime_is_running_or_starting: matches!(
                     runtime_state,
@@ -1685,8 +1690,10 @@ fn sync_upscaler_settings(
 pub(crate) fn should_show_startup_screen(
     runtime_state: &RuntimeState,
     first_nonblack_seen: bool,
+    capture_first_nonblack: bool,
 ) -> bool {
-    !first_nonblack_seen
+    capture_first_nonblack
+        && !first_nonblack_seen
         && matches!(
             runtime_state,
             RuntimeState::Starting | RuntimeState::Running { .. }
@@ -1708,14 +1715,21 @@ mod tests {
         let running = RuntimeState::Running {
             adapter_name: "Test GPU".to_string(),
         };
-        assert!(should_show_startup_screen(&starting, false));
-        assert!(should_show_startup_screen(&running, false));
-        assert!(!should_show_startup_screen(&starting, true));
-        assert!(!should_show_startup_screen(&running, true));
-        assert!(!should_show_startup_screen(&RuntimeState::Stopped, false));
+        assert!(should_show_startup_screen(&starting, false, true));
+        assert!(should_show_startup_screen(&running, false, true));
+        assert!(!should_show_startup_screen(&starting, true, true));
+        assert!(!should_show_startup_screen(&running, true, true));
+        assert!(!should_show_startup_screen(&starting, false, false));
+        assert!(!should_show_startup_screen(&running, false, false));
+        assert!(!should_show_startup_screen(
+            &RuntimeState::Stopped,
+            false,
+            true
+        ));
         assert!(!should_show_startup_screen(
             &RuntimeState::Failed("boom".to_string()),
-            false
+            false,
+            true
         ));
     }
 

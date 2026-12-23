@@ -2406,6 +2406,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             xbox_frame_latency: AtomicU32::new(0),
             xbox_frame_event_count: AtomicU32::new(0),
             frame_pipeline_token: AtomicU64::new(0),
+            frame_pacer: Arc::new(crate::frame_pacer::FramePacer::new(None)),
             xbox_virtual_mappings: Mutex::new(Vec::new()),
             uma_importer,
             backing_alias_resolver: None,

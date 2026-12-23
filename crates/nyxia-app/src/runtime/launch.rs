@@ -8,7 +8,7 @@ use crate::boot_summary::{BootFaultSummary, PipelineCacheSummary, ShaderCacheSum
 use crate::native_surface::{NativePresentStatus, NativeWindowTarget};
 use crate::pipeline_cache::resolve_gui_cache_paths;
 use nyxia_d3d12::{FrameSink, NativeSwapchainPresenter, SessionHostGpu};
-use nyxia_os::{AudioPlaybackStream, RingBufferAudio, VirtualInput};
+use nyxia_os::{AudioPlaybackStream, HighResTimerGuard, RingBufferAudio, VirtualInput};
 
 use crate::bench::{BENCH_DISPLAY_TITLE, BenchSessionSettings, run_bench_session_thread};
 use crate::demo3d::{Demo3dSettings, run_3d_session_thread};
@@ -89,8 +89,10 @@ pub struct LaunchSession {
     pub(super) native_presenter_attached: Arc<AtomicBool>,
     pub(super) native_present_fallback: Arc<Mutex<Option<NativePresentStatus>>>,
     pub(super) native_teardown_done: Arc<AtomicBool>,
+    pub(super) capture_first_nonblack: bool,
     pub(super) stop_initiated: AtomicBool,
     pub(super) session_started_at: Instant,
+    pub(super) high_res_timer: Option<HighResTimerGuard>,
     pub(super) audio_stream: Option<AudioPlaybackStream>,
     pub(super) join_handle: Option<JoinHandle<()>>,
 }
@@ -119,6 +121,7 @@ impl LaunchSession {
             shader_cache_enabled,
             None,
             native_window,
+            false,
             false,
         )
     }
@@ -187,8 +190,10 @@ impl LaunchSession {
                 NativePresentStatus::FallbackNoWindowTarget,
             ))),
             native_teardown_done: Arc::new(AtomicBool::new(false)),
+            capture_first_nonblack: true,
             stop_initiated: AtomicBool::new(false),
             session_started_at: Instant::now(),
+            high_res_timer: Some(HighResTimerGuard::acquire()),
             audio_stream: None,
             join_handle: Some(handle),
         }
@@ -272,8 +277,10 @@ impl LaunchSession {
                 NativePresentStatus::FallbackNoWindowTarget,
             ))),
             native_teardown_done: Arc::new(AtomicBool::new(false)),
+            capture_first_nonblack: true,
             stop_initiated: AtomicBool::new(false),
             session_started_at: Instant::now(),
+            high_res_timer: Some(HighResTimerGuard::acquire()),
             audio_stream,
             join_handle: Some(handle),
         }
@@ -295,6 +302,7 @@ impl LaunchSession {
         save_dir_override: Option<PathBuf>,
         native_window: Option<NativeWindowTarget>,
         trace_hle: bool,
+        capture_first_nonblack: bool,
     ) -> Self {
         Self::spawn_session(
             title_name,
@@ -309,6 +317,7 @@ impl LaunchSession {
             save_dir_override,
             native_window,
             trace_hle,
+            capture_first_nonblack,
         )
     }
 
@@ -439,6 +448,12 @@ impl LaunchSession {
         self.cache_savers.last_shader_checkpoint()
     }
 
+    /// Return `true` if this session armed one-shot first-nonblack startup readback capture.
+    #[must_use]
+    pub fn captures_first_nonblack(&self) -> bool {
+        self.capture_first_nonblack
+    }
+
     /// Return `true` while a GPU-resident [`NativeSwapchainPresenter`] is attached.
     #[must_use]
     pub fn has_native_presenter(&self) -> bool {
@@ -530,6 +545,7 @@ impl LaunchSession {
         save_dir_override: Option<PathBuf>,
         native_window: Option<NativeWindowTarget>,
         trace_hle: bool,
+        capture_first_nonblack: bool,
     ) -> Self {
         let save_dir = if title_path.is_some() {
             crate::save_storage::resolve_save_dir(save_dir_override.as_deref(), true)
@@ -554,9 +570,11 @@ impl LaunchSession {
             shader_cache_override,
         );
         let frame_sink = Arc::new(FrameSink::new());
-        // Latch the first non-black frame before the guest thread starts presenting so
-        // `advance_without_readback` can never bypass the one-shot startup latch.
-        frame_sink.enable_first_nonblack_frame_capture();
+        // Latch the first non-black frame only when requested (frame dump / diagnostic probe)
+        // so normal native GUI launches show immediately without a startup readback drain.
+        if capture_first_nonblack {
+            frame_sink.enable_first_nonblack_frame_capture();
+        }
         let input_target = Arc::new(Mutex::new(None));
         let logs = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(Mutex::new(RuntimeState::Starting));
@@ -644,8 +662,10 @@ impl LaunchSession {
             native_presenter_attached,
             native_present_fallback,
             native_teardown_done,
+            capture_first_nonblack,
             stop_initiated: AtomicBool::new(false),
             session_started_at: Instant::now(),
+            high_res_timer: Some(HighResTimerGuard::acquire()),
             audio_stream: None,
             join_handle: Some(handle),
         }
@@ -692,6 +712,7 @@ impl LaunchSession {
             .unwrap_or_else(|p| p.into_inner())
             .take();
         let audio_stream = self.audio_stream.take();
+        let high_res_timer = self.high_res_timer.take();
         let join_handle = self.join_handle.take();
         let cache_savers = Arc::clone(&self.cache_savers);
         let telemetry = Arc::clone(&self.telemetry);
@@ -743,6 +764,7 @@ impl LaunchSession {
                     cache_savers.flush(Some(&telemetry));
                     drop(teardown_guard);
                     drop(audio_stream);
+                    drop(high_res_timer);
                     if let Some(handle) = join_handle {
                         let _ = handle.join();
                     }

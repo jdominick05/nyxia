@@ -106,10 +106,20 @@ impl TitleWindowSession {
     ) -> Self {
         session.set_audio_volume(cfg.audio_volume);
         session.set_audio_muted(cfg.audio_muted);
-        let readback_guard = Some(session.frame_sink.acquire_continuous_readback());
-        let initial_status = session
-            .native_present_fallback()
-            .unwrap_or(NativePresentStatus::ReadbackStartup);
+        let capture_first_nonblack = session.captures_first_nonblack();
+        let readback_guard = if native_surface.is_some() && !capture_first_nonblack {
+            None
+        } else {
+            Some(session.frame_sink.acquire_continuous_readback())
+        };
+        let initial_status =
+            session
+                .native_present_fallback()
+                .unwrap_or(if capture_first_nonblack {
+                    NativePresentStatus::ReadbackStartup
+                } else {
+                    NativePresentStatus::Active
+                });
         Self {
             session_id,
             viewport_id: ViewportId::from_hash_of(("nyxia_title_viewport", session_id)),

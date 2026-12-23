@@ -40,7 +40,7 @@ use gantry_host_api::swapchain::{
     PresentMode, PresentResult, SurfaceTarget, SwapchainDesc, SwapchainInfo,
 };
 use gantry_host_api::{
-    CommandListId, DescriptorHeapId, GpuError, GpuResult, GraphicsPipelineId, HostGpu,
+    CommandListId, DescriptorHeapId, FenceId, GpuError, GpuResult, GraphicsPipelineId, HostGpu,
     RootSignatureId, SwapchainId, TextureId, TextureViewId,
 };
 
@@ -650,11 +650,209 @@ impl BlitPipelineState {
     }
 }
 
+const PRESENTER_CMD_RING_SLOTS: usize = 3;
+
+struct PresenterCmdSlot {
+    cmd_list: CommandListId,
+    fence: FenceId,
+    submit_value: u64,
+}
+
+impl PresenterCmdSlot {
+    fn create(host: &Arc<dyn HostGpu>) -> GpuResult<Self> {
+        let cmd_list = host.create_command_list(CommandListKind::Graphics)?;
+        let fence = match host.create_fence(0) {
+            Ok(f) => f,
+            Err(err) => {
+                host.destroy_command_list(cmd_list);
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            cmd_list,
+            fence,
+            submit_value: 0,
+        })
+    }
+
+    fn is_retired(&self, host: &Arc<dyn HostGpu>) -> bool {
+        self.submit_value == 0
+            || host
+                .fence_value(self.fence)
+                .is_ok_and(|v| v >= self.submit_value)
+    }
+
+    fn is_overflow_reapable(&self, host: &Arc<dyn HostGpu>) -> bool {
+        self.submit_value == 0
+            || match host.fence_value(self.fence) {
+                Ok(v) => v >= self.submit_value,
+                Err(GpuError::InvalidHandle | GpuError::DeviceLost) => true,
+                Err(_) => false,
+            }
+    }
+
+    fn destroy(self, host: &Arc<dyn HostGpu>) {
+        host.destroy_command_list(self.cmd_list);
+        host.destroy_fence(self.fence);
+    }
+}
+
+enum AcquiredCmdSlot {
+    Ring {
+        index: usize,
+        cmd_list: CommandListId,
+        fence: FenceId,
+        signal_value: u64,
+    },
+    Overflow {
+        slot: PresenterCmdSlot,
+        signal_value: u64,
+    },
+}
+
+impl AcquiredCmdSlot {
+    fn cmd_list(&self) -> CommandListId {
+        match self {
+            Self::Ring { cmd_list, .. } => *cmd_list,
+            Self::Overflow { slot, .. } => slot.cmd_list,
+        }
+    }
+
+    fn fence(&self) -> FenceId {
+        match self {
+            Self::Ring { fence, .. } => *fence,
+            Self::Overflow { slot, .. } => slot.fence,
+        }
+    }
+
+    fn signal_value(&self) -> u64 {
+        match self {
+            Self::Ring { signal_value, .. } | Self::Overflow { signal_value, .. } => *signal_value,
+        }
+    }
+}
+
+struct PresenterCmdRing {
+    slots: Vec<PresenterCmdSlot>,
+    next_idx: usize,
+    fence_seq: u64,
+    overflow: Vec<PresenterCmdSlot>,
+}
+
+impl PresenterCmdRing {
+    fn new(host: &Arc<dyn HostGpu>) -> GpuResult<Self> {
+        let mut slots = Vec::with_capacity(PRESENTER_CMD_RING_SLOTS);
+        for _ in 0..PRESENTER_CMD_RING_SLOTS {
+            match PresenterCmdSlot::create(host) {
+                Ok(slot) => slots.push(slot),
+                Err(err) => {
+                    for s in slots.drain(..) {
+                        s.destroy(host);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(Self {
+            slots,
+            next_idx: 0,
+            fence_seq: 0,
+            overflow: Vec::new(),
+        })
+    }
+
+    fn next_signal_value(&mut self) -> u64 {
+        loop {
+            self.fence_seq = self.fence_seq.wrapping_add(1);
+            if self.fence_seq != 0 {
+                return self.fence_seq;
+            }
+        }
+    }
+
+    fn reap_overflow(&mut self, host: &Arc<dyn HostGpu>) {
+        let mut i = 0;
+        while i < self.overflow.len() {
+            if self.overflow[i].is_overflow_reapable(host) {
+                let retired = self.overflow.swap_remove(i);
+                retired.destroy(host);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn acquire(&mut self, host: &Arc<dyn HostGpu>) -> GpuResult<AcquiredCmdSlot> {
+        self.reap_overflow(host);
+        let len = self.slots.len();
+        for offset in 0..len {
+            let idx = (self.next_idx + offset) % len;
+            if self.slots[idx].is_retired(host) {
+                self.next_idx = (idx + 1) % len;
+                let signal_value = self.next_signal_value();
+                let slot = &self.slots[idx];
+                return Ok(AcquiredCmdSlot::Ring {
+                    index: idx,
+                    cmd_list: slot.cmd_list,
+                    fence: slot.fence,
+                    signal_value,
+                });
+            }
+        }
+        let fresh = PresenterCmdSlot::create(host)?;
+        let signal_value = self.next_signal_value();
+        Ok(AcquiredCmdSlot::Overflow {
+            slot: fresh,
+            signal_value,
+        })
+    }
+
+    fn commit(&mut self, acquired: AcquiredCmdSlot) {
+        match acquired {
+            AcquiredCmdSlot::Ring {
+                index,
+                signal_value,
+                ..
+            } => {
+                self.slots[index].submit_value = signal_value;
+            }
+            AcquiredCmdSlot::Overflow {
+                mut slot,
+                signal_value,
+            } => {
+                slot.submit_value = signal_value;
+                self.overflow.push(slot);
+            }
+        }
+    }
+
+    fn abort(&mut self, host: &Arc<dyn HostGpu>, acquired: AcquiredCmdSlot) {
+        match acquired {
+            AcquiredCmdSlot::Ring { cmd_list, .. } => {
+                let _ = host.reset_command_list(cmd_list);
+            }
+            AcquiredCmdSlot::Overflow { slot, .. } => {
+                let _ = host.reset_command_list(slot.cmd_list);
+                slot.destroy(host);
+            }
+        }
+    }
+
+    fn destroy_all(&mut self, host: &Arc<dyn HostGpu>) {
+        for s in self.overflow.drain(..) {
+            s.destroy(host);
+        }
+        for s in self.slots.drain(..) {
+            s.destroy(host);
+        }
+    }
+}
+
 struct PresenterInner {
     swapchain: SwapchainId,
     info: SwapchainInfo,
     last_nonzero_extent: (u32, u32),
-    cmd_list: CommandListId,
+    cmd_ring: PresenterCmdRing,
     swapchain_views: Vec<(TextureId, TextureViewId)>,
     blit: Option<BlitPipelineState>,
     needs_resize: bool,
@@ -709,8 +907,8 @@ impl NativeSwapchainPresenter {
                 return Err(err);
             }
         };
-        let cmd_list = match host.create_command_list(CommandListKind::Graphics) {
-            Ok(cmd) => cmd,
+        let cmd_ring = match PresenterCmdRing::new(&host) {
+            Ok(ring) => ring,
             Err(err) => {
                 host.destroy_swapchain(swapchain);
                 return Err(err);
@@ -723,7 +921,7 @@ impl NativeSwapchainPresenter {
                 swapchain,
                 info,
                 last_nonzero_extent: (info.width.max(width), info.height.max(height)),
-                cmd_list,
+                cmd_ring,
                 swapchain_views: Vec::new(),
                 blit: None,
                 needs_resize: false,
@@ -876,9 +1074,22 @@ impl NativeSwapchainPresenter {
             && src_desc.usage.copy_source
             && dst_desc.usage.copy_dest;
 
+        let acquired_slot = match inner.cmd_ring.acquire(&self.host) {
+            Ok(slot) => slot,
+            Err(err) => {
+                inner.needs_resize = true;
+                return Err(err);
+            }
+        };
+        let cmd_list = acquired_slot.cmd_list();
+        let fence = acquired_slot.fence();
+        let signal_value = acquired_slot.signal_value();
+
         let record_result = if use_direct_copy {
             self.record_and_submit_direct_copy(
-                inner.cmd_list,
+                cmd_list,
+                fence,
+                signal_value,
                 src_tex,
                 src_w,
                 src_h,
@@ -888,6 +1099,9 @@ impl NativeSwapchainPresenter {
         } else {
             self.record_and_submit_blit(
                 &mut inner,
+                cmd_list,
+                fence,
+                signal_value,
                 src_tex,
                 src_w,
                 src_h,
@@ -902,10 +1116,11 @@ impl NativeSwapchainPresenter {
         };
 
         if let Err(err) = record_result {
-            let _ = self.host.reset_command_list(inner.cmd_list);
+            inner.cmd_ring.abort(&self.host, acquired_slot);
             inner.needs_resize = true;
             return Err(err);
         }
+        inner.cmd_ring.commit(acquired_slot);
 
         let present_res = match self.host.present(inner.swapchain, acquired) {
             Ok(res) => res,
@@ -968,9 +1183,12 @@ impl NativeSwapchainPresenter {
         Ok(view)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_and_submit_direct_copy(
         &self,
         cmd: CommandListId,
+        fence: FenceId,
+        signal_value: u64,
         src_tex: TextureId,
         width: u32,
         height: u32,
@@ -1026,7 +1244,8 @@ impl NativeSwapchainPresenter {
         self.host.copy_texture(cmd, &copy)?;
         self.host.barriers(cmd, &post)?;
         self.host.end_command_list(cmd)?;
-        self.host.submit(&SubmitDesc::new(&[cmd]))?;
+        self.host
+            .submit(&SubmitDesc::new(&[cmd]).signalling(fence, signal_value))?;
         Ok(())
     }
 
@@ -1265,6 +1484,9 @@ impl NativeSwapchainPresenter {
     fn record_and_submit_blit(
         &self,
         inner: &mut PresenterInner,
+        cmd: CommandListId,
+        fence: FenceId,
+        signal_value: u64,
         src_tex: TextureId,
         src_w: u32,
         src_h: u32,
@@ -1291,7 +1513,6 @@ impl NativeSwapchainPresenter {
             ));
         }
 
-        let cmd = inner.cmd_list;
         let blit = inner
             .blit
             .as_mut()
@@ -1442,7 +1663,8 @@ impl NativeSwapchainPresenter {
         ));
         self.host.barriers(cmd, &post)?;
         self.host.end_command_list(cmd)?;
-        self.host.submit(&SubmitDesc::new(&[cmd]))?;
+        self.host
+            .submit(&SubmitDesc::new(&[cmd]).signalling(fence, signal_value))?;
 
         if let Some(ref mut blit) = inner.blit {
             if let Some(ref mut st) = blit.staging {
@@ -1463,7 +1685,7 @@ impl Drop for NativeSwapchainPresenter {
         if let Some(blit) = inner.blit.take() {
             blit.destroy(&self.host);
         }
-        self.host.destroy_command_list(inner.cmd_list);
+        inner.cmd_ring.destroy_all(&self.host);
         self.host.destroy_swapchain(inner.swapchain);
     }
 }
@@ -1499,8 +1721,10 @@ mod tests {
         live_root_sigs: AtomicU32,
         live_heaps: AtomicU32,
         live_cmd_lists: AtomicU32,
+        live_fences: AtomicU32,
         live_textures: AtomicU32,
         live_swapchains: AtomicU32,
+        manual_fences: Mutex<Option<HashMap<FenceId, u64>>>,
         next_acquire_out_of_date: AtomicBool,
         next_present_out_of_date: AtomicBool,
         next_present_suboptimal: AtomicBool,
@@ -1550,8 +1774,10 @@ mod tests {
                 live_root_sigs: AtomicU32::new(0),
                 live_heaps: AtomicU32::new(0),
                 live_cmd_lists: AtomicU32::new(0),
+                live_fences: AtomicU32::new(0),
                 live_textures: AtomicU32::new(0),
                 live_swapchains: AtomicU32::new(0),
+                manual_fences: Mutex::new(None),
                 next_acquire_out_of_date: AtomicBool::new(false),
                 next_present_out_of_date: AtomicBool::new(false),
                 next_present_suboptimal: AtomicBool::new(false),
@@ -1876,12 +2102,39 @@ mod tests {
             self.mock.dispatch(list, args)
         }
         fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
-            self.mock.create_fence(initial_value)
+            let id = self.mock.create_fence(initial_value)?;
+            self.live_fences.fetch_add(1, Ordering::AcqRel);
+            if let Some(map) = self
+                .manual_fences
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                map.insert(id, initial_value);
+            }
+            Ok(id)
         }
         fn destroy_fence(&self, fence: FenceId) {
+            if let Some(map) = self
+                .manual_fences
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                map.remove(&fence);
+            }
+            self.live_fences.fetch_sub(1, Ordering::AcqRel);
             self.mock.destroy_fence(fence);
         }
         fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            if let Some(map) = self
+                .manual_fences
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+            {
+                return Ok(*map.get(&fence).unwrap_or(&0));
+            }
             self.mock.fence_value(fence)
         }
         fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
@@ -2867,5 +3120,53 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presenter_cmd_ring_is_retirement_gated_with_overflow_fallback() {
+        let manual = StubSwapchainHost::new(true);
+        *manual.manual_fences.lock().unwrap() = Some(HashMap::new());
+        let host: Arc<dyn HostGpu> = Arc::clone(&manual) as Arc<dyn HostGpu>;
+        let mut ring = PresenterCmdRing::new(&host).expect("create 3-slot presenter ring");
+        assert_eq!(manual.live_cmd_lists.load(Ordering::Acquire), 3);
+        assert_eq!(manual.live_fences.load(Ordering::Acquire), 3);
+
+        // Acquire and submit all 3 ring slots without completing their fences.
+        let mut submitted_cmds = Vec::new();
+        let mut submitted_fences = Vec::new();
+        for i in 0..3 {
+            let slot = ring.acquire(&host).expect("acquire ring slot");
+            assert!(matches!(slot, AcquiredCmdSlot::Ring { index, .. } if index == i));
+            submitted_cmds.push(slot.cmd_list());
+            submitted_fences.push((slot.fence(), slot.signal_value()));
+            ring.commit(slot);
+        }
+
+        // 4th acquire while all 3 fences are incomplete falls back to a fresh overflow slot.
+        let overflow = ring.acquire(&host).expect("acquire overflow slot");
+        assert!(matches!(overflow, AcquiredCmdSlot::Overflow { .. }));
+        assert!(!submitted_cmds.contains(&overflow.cmd_list()));
+        let ov_fence = (overflow.fence(), overflow.signal_value());
+        ring.commit(overflow);
+        assert_eq!(manual.live_cmd_lists.load(Ordering::Acquire), 4);
+        assert_eq!(ring.overflow.len(), 1);
+
+        // Retiring slot 1 + overflow reuses slot 1 and reaps the overflow slot.
+        {
+            let mut mf = manual.manual_fences.lock().unwrap();
+            let map = mf.as_mut().unwrap();
+            map.insert(submitted_fences[1].0, submitted_fences[1].1);
+            map.insert(ov_fence.0, ov_fence.1);
+        }
+        let reused = ring.acquire(&host).expect("reuse retired ring slot");
+        assert!(matches!(reused, AcquiredCmdSlot::Ring { index: 1, .. }));
+        assert_eq!(reused.cmd_list(), submitted_cmds[1]);
+        assert_eq!(ring.overflow.len(), 0);
+        assert_eq!(manual.live_cmd_lists.load(Ordering::Acquire), 3);
+        ring.commit(reused);
+
+        ring.destroy_all(&host);
+        assert_eq!(manual.live_cmd_lists.load(Ordering::Acquire), 0);
+        assert_eq!(manual.live_fences.load(Ordering::Acquire), 0);
     }
 }

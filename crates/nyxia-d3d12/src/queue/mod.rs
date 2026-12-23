@@ -463,6 +463,8 @@ pub struct CommandQueueState {
     ///
     /// Lock ordering: always acquired after `timeline` (never before).
     chunk_chain_fence: Mutex<Option<ChunkChainFence>>,
+    /// Optional shared console frame pacer updated on `PresentX`.
+    frame_pacer: Mutex<Option<Arc<crate::frame_pacer::FramePacer>>>,
     /// Registered COM object pointer cleared from `ACTIVE_QUEUES` on drop.
     com_this: AtomicUsize,
 }
@@ -696,6 +698,22 @@ impl CommandQueueState {
             return per_queue;
         }
         D3D12RuntimeContext::current().map(|ctx| Arc::clone(&ctx.frame_sink))
+    }
+
+    /// Attach or clear the shared device [`crate::frame_pacer::FramePacer`].
+    pub(crate) fn set_frame_pacer(&self, pacer: Option<Arc<crate::frame_pacer::FramePacer>>) {
+        *self.frame_pacer.lock().unwrap_or_else(|p| p.into_inner()) = pacer;
+    }
+
+    pub(super) fn notify_present_x_completed(&self, token: u64) {
+        let pacer = self
+            .frame_pacer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(pacer) = pacer {
+            pacer.record_present(token);
+        }
     }
 
     /// Attach or clear a per-queue [`XboxVirtualMemoryMapper`].
@@ -1192,6 +1210,7 @@ pub(crate) fn new_command_queue_for_device(
             timeline: Mutex::new(None),
             has_timeline: AtomicBool::new(false),
             chunk_chain_fence: Mutex::new(None),
+            frame_pacer: Mutex::new(None),
             com_this: AtomicUsize::new(0),
         },
     );

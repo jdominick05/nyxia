@@ -10,8 +10,8 @@
 
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -395,6 +395,188 @@ const _: () = {
     assert!(align_of::<FenceLiveMirror>() >= 64);
 };
 
+struct PendingFenceWait {
+    host: Arc<dyn HostGpu>,
+    id: FenceId,
+    value: u64,
+    event_addr: usize,
+    signaler: FenceEventSignaler,
+    mirror: Option<Arc<FenceLiveMirror>>,
+}
+
+struct FenceWaiterState {
+    entries: Vec<PendingFenceWait>,
+    shutdown: bool,
+}
+
+/// Persistent single-thread waiter servicing `ID3D12Fence::SetEventOnCompletion`
+/// without spawning an OS thread per wait and without head-of-line blocking.
+pub(crate) struct FenceWaiter {
+    state: Arc<Mutex<FenceWaiterState>>,
+    cv: Arc<Condvar>,
+    spawned_threads: Arc<AtomicUsize>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl FenceWaiter {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(FenceWaiterState {
+                entries: Vec::new(),
+                shutdown: false,
+            })),
+            cv: Arc::new(Condvar::new()),
+            spawned_threads: Arc::new(AtomicUsize::new(0)),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn enqueue(&self, entry: PendingFenceWait) {
+        self.ensure_started();
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return;
+            }
+            guard.entries.push(entry);
+        }
+        self.cv.notify_all();
+    }
+
+    fn notify(&self) {
+        let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+
+    fn ensure_started(&self) {
+        if self.spawned_threads.load(Ordering::Acquire) > 0 {
+            return;
+        }
+        let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let cv = Arc::clone(&self.cv);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("nyxia-fence-waiter".to_string())
+            .spawn(move || fence_waiter_loop(state, cv))
+        {
+            self.spawned_threads.fetch_add(1, Ordering::Release);
+            *slot = Some(handle);
+        }
+    }
+
+    #[cfg(test)]
+    fn spawned_thread_count(&self) -> usize {
+        self.spawned_threads.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn pending_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+}
+
+impl Drop for FenceWaiter {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            self.cv.notify_all();
+        }
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn fence_waiter_loop(state: Arc<Mutex<FenceWaiterState>>, cv: Arc<Condvar>) {
+    const POLL_INTERVAL: Duration = Duration::from_micros(500);
+    let mut batch = Vec::new();
+    let mut still_pending = Vec::new();
+    let mut ready = Vec::new();
+
+    loop {
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.entries.is_empty() && !guard.shutdown {
+                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            if guard.shutdown {
+                break;
+            }
+            std::mem::swap(&mut batch, &mut guard.entries);
+        }
+
+        still_pending.clear();
+        ready.clear();
+
+        for entry in batch.drain(..) {
+            if entry
+                .mirror
+                .as_ref()
+                .is_some_and(|m| m.shutdown.load(Ordering::Acquire))
+            {
+                continue;
+            }
+            let cached = entry
+                .mirror
+                .as_ref()
+                .map_or(0, |m| m.completed.0.load(Ordering::Acquire));
+            if cached >= entry.value {
+                ready.push(entry);
+                continue;
+            }
+            match entry.host.fence_value(entry.id) {
+                Ok(gpu) => {
+                    if let Some(m) = &entry.mirror {
+                        m.completed.0.fetch_max(gpu, Ordering::Release);
+                    }
+                    if gpu >= entry.value {
+                        ready.push(entry);
+                    } else {
+                        still_pending.push(entry);
+                    }
+                }
+                Err(GpuError::InvalidHandle | GpuError::DeviceLost) => {
+                    // Drop entries for destroyed/lost fences so they cannot stall other waiters.
+                }
+                Err(_) => {
+                    still_pending.push(entry);
+                }
+            }
+        }
+
+        for entry in ready.drain(..) {
+            crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&entry.host);
+            (entry.signaler)(entry.event_addr as *mut c_void);
+        }
+
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !still_pending.is_empty() {
+            guard.entries.append(&mut still_pending);
+        }
+        if guard.shutdown {
+            break;
+        }
+        if !guard.entries.is_empty() {
+            let _ = cv
+                .wait_timeout(guard, POLL_INTERVAL)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn default_fence_waiter() -> &'static FenceWaiter {
+    static WAITER: OnceLock<FenceWaiter> = OnceLock::new();
+    WAITER.get_or_init(FenceWaiter::new)
+}
+
 /// Inner state of `ID3D12Fence` / `ID3D12Fence1`.
 pub struct FenceState {
     /// Host GPU handle.
@@ -424,6 +606,7 @@ impl FenceState {
     pub fn record_cpu_signal(&self, value: u64) {
         self.cpu_value.fetch_max(value, Ordering::AcqRel);
         self.mirror.completed.0.fetch_max(value, Ordering::Release);
+        default_fence_waiter().notify();
     }
 
     /// Record a GPU timeline signal target and wake the watcher thread if the mirror is exposed.
@@ -448,6 +631,7 @@ impl FenceState {
                 .unwrap_or_else(|e| e.into_inner());
             self.mirror.wake_cv.notify_all();
         }
+        default_fence_waiter().notify();
     }
 
     fn ensure_watcher_started(&self) {
@@ -535,6 +719,7 @@ impl Drop for FenceState {
             );
         }
         self.mirror.shutdown.store(true, Ordering::Release);
+        default_fence_waiter().notify();
         {
             let _guard = self
                 .mirror
@@ -677,14 +862,13 @@ unsafe extern "win64" fn fence_set_event_on_completion(
     }
     if !h_event.is_null() {
         if let Some(signaler) = obj.state.event_signaler.clone() {
-            let host = Arc::clone(&obj.state.host);
-            let id = obj.state.id;
-            let event_addr = h_event as usize;
-            std::thread::spawn(move || {
-                if host.wait_fence(id, value, None).is_ok() {
-                    crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&host);
-                    signaler(event_addr as *mut c_void);
-                }
+            default_fence_waiter().enqueue(PendingFenceWait {
+                host: Arc::clone(&obj.state.host),
+                id: obj.state.id,
+                value,
+                event_addr: h_event as usize,
+                signaler,
+                mirror: Some(Arc::clone(&obj.state.mirror)),
             });
             return S_OK;
         }
@@ -1053,5 +1237,120 @@ mod tests {
             });
         }
         assert_eq!(drop_lines.len(), 2);
+    }
+
+    fn signal_mock_fence(host: &Arc<dyn HostGpu>, fence: FenceId, value: u64) {
+        let cmd = host
+            .create_command_list(gantry_host_api::command::CommandListKind::Copy)
+            .expect("create empty copy cmdlist");
+        host.begin_command_list(cmd).expect("begin");
+        host.end_command_list(cmd).expect("end");
+        host.submit(&gantry_host_api::command::SubmitDesc::new(&[cmd]).signalling(fence, value))
+            .expect("signal mock fence");
+        host.destroy_command_list(cmd);
+    }
+
+    #[test]
+    fn persistent_fence_waiter_reuses_single_thread_across_1000_waits() {
+        use gantry_host_api::mock::MockHost;
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let fence = host.create_fence(0).expect("create mock fence");
+        let waiter = FenceWaiter::new();
+        let signaled = Arc::new(AtomicUsize::new(0));
+        let sig_c = Arc::clone(&signaled);
+        let signaler: FenceEventSignaler = Arc::new(move |_| {
+            sig_c.fetch_add(1, Ordering::AcqRel);
+        });
+
+        for i in 1..=1_000u64 {
+            waiter.enqueue(PendingFenceWait {
+                host: Arc::clone(&host),
+                id: fence,
+                value: i,
+                event_addr: i as usize,
+                signaler: Arc::clone(&signaler),
+                mirror: None,
+            });
+        }
+        assert!(waiter.spawned_thread_count() <= 1);
+        signal_mock_fence(&host, fence, 1_000);
+        waiter.notify();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while signaled.load(Ordering::Acquire) < 1_000 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(signaled.load(Ordering::Acquire), 1_000);
+        assert_eq!(waiter.spawned_thread_count(), 1);
+        assert_eq!(waiter.pending_count(), 0);
+
+        drop(waiter);
+        host.destroy_fence(fence);
+    }
+
+    #[test]
+    fn persistent_fence_waiter_out_of_order_completion_never_starves() {
+        use gantry_host_api::mock::MockHost;
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let slow_fence = host.create_fence(0).expect("slow fence");
+        let fast_fence = host.create_fence(0).expect("fast fence");
+        let waiter = FenceWaiter::new();
+        let events = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let ev_c = Arc::clone(&events);
+        let signaler: FenceEventSignaler = Arc::new(move |h| {
+            ev_c.lock().unwrap().push(h as usize);
+        });
+        let slow_mirror = Arc::new(FenceLiveMirror {
+            completed: AlignedCompletedValue(AtomicU64::new(0)),
+            pending_gpu_target: AtomicU64::new(0),
+            mirror_exposed: AtomicBool::new(false),
+            watcher_started: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            wake_lock: Mutex::new(()),
+            wake_cv: Condvar::new(),
+        });
+
+        // Enqueue early uncompleted wait first, then fast wait second.
+        waiter.enqueue(PendingFenceWait {
+            host: Arc::clone(&host),
+            id: slow_fence,
+            value: 999,
+            event_addr: 0x1001,
+            signaler: Arc::clone(&signaler),
+            mirror: Some(Arc::clone(&slow_mirror)),
+        });
+        waiter.enqueue(PendingFenceWait {
+            host: Arc::clone(&host),
+            id: fast_fence,
+            value: 1,
+            event_addr: 0x2002,
+            signaler: Arc::clone(&signaler),
+            mirror: None,
+        });
+
+        signal_mock_fence(&host, fast_fence, 1);
+        waiter.notify();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while events.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*events.lock().unwrap(), vec![0x2002]);
+
+        // Destroying slow fence's mirror drops its queued wait cleanly.
+        slow_mirror.shutdown.store(true, Ordering::Release);
+        waiter.notify();
+        let drop_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while waiter.pending_count() > 0 && std::time::Instant::now() < drop_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(waiter.pending_count(), 0);
+        assert_eq!(waiter.spawned_thread_count(), 1);
+
+        drop(waiter);
+        host.destroy_fence(fast_fence);
+        host.destroy_fence(slow_fence);
     }
 }

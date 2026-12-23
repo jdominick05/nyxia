@@ -919,6 +919,12 @@ impl KernelContext {
         &self.audio
     }
 
+    /// Access the shared monotonic [`HostClock`].
+    #[must_use]
+    pub const fn clock(&self) -> &Arc<dyn HostClock> {
+        &self.clock
+    }
+
     /// Access the mounted [`TitleVfs`].
     #[must_use]
     pub const fn vfs(&self) -> &Arc<dyn TitleVfs> {

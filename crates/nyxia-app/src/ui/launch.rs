@@ -175,7 +175,11 @@ impl NyxiaApp {
             sharpness: self.config.upscaler_sharpness,
             frame_cap: self.config.frame_cap_mode,
         }));
-        let session = LaunchSession::start_bench(Some(self.config.selected_device), true, settings);
+        let session = LaunchSession::start_bench(
+            Some(self.config.selected_device),
+            self.config.vulkan_validation,
+            settings,
+        );
         self.title_windows.push(TitleWindowSession::new(
             id,
             LaunchTarget::Bench,
@@ -216,13 +220,14 @@ impl NyxiaApp {
             entry.path.clone(),
             None,
             Some(self.config.selected_device),
-            true,
+            self.config.vulkan_validation,
             self.config.frame_cap_mode,
             self.pipeline_cache_path.clone(),
             self.shader_cache_path.clone(),
             self.config.shader_cache_enabled,
             self.save_dir_path.clone(),
             native_target,
+            false,
             false,
         );
         self.title_windows.push(TitleWindowSession::new(
@@ -291,6 +296,7 @@ impl NyxiaApp {
         let native_target = native_surface
             .as_ref()
             .map(NativePresentationSurface::target);
+        let capture_first_nonblack = req.dump_first_nonblack_frame.is_some();
         let session = LaunchSession::start_title(
             entry.display_name.clone(),
             entry.path.clone(),
@@ -304,6 +310,7 @@ impl NyxiaApp {
             self.save_dir_path.clone(),
             native_target,
             req.trace_hle,
+            capture_first_nonblack,
         );
         let mut win = TitleWindowSession::new(
             id,
