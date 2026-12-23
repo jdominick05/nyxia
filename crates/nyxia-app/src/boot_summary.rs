@@ -522,6 +522,9 @@ pub(crate) fn dstorage_telemetry_delta(
     let mut bcpack_requests = [0u64; nyxia_hle::dstorage::DSTORAGE_BCPACK_MODE_COUNT];
     let mut bcpack_dst_bytes = [0u64; nyxia_hle::dstorage::DSTORAGE_BCPACK_MODE_COUNT];
     let mut bcpack_dst_phys_requests = [0u64; nyxia_hle::dstorage::DSTORAGE_BCPACK_MODE_COUNT];
+    let mut bcpack_completed = [0u64; nyxia_hle::dstorage::DSTORAGE_BCPACK_MODE_COUNT];
+    let mut bcpack_failed = [0u64; nyxia_hle::dstorage::DSTORAGE_BCPACK_MODE_COUNT];
+    let mut bcpack_missing_tables = [0u64; nyxia_hle::dstorage::DSTORAGE_BCPACK_MODE_COUNT];
     let mut any_delta_bcpack = false;
     for mode in 1..nyxia_hle::dstorage::DSTORAGE_BCPACK_MODE_COUNT {
         bcpack_requests[mode] =
@@ -530,9 +533,17 @@ pub(crate) fn dstorage_telemetry_delta(
             after.bcpack_dst_bytes[mode].saturating_sub(before.bcpack_dst_bytes[mode]);
         bcpack_dst_phys_requests[mode] = after.bcpack_dst_phys_requests[mode]
             .saturating_sub(before.bcpack_dst_phys_requests[mode]);
+        bcpack_completed[mode] =
+            after.bcpack_completed[mode].saturating_sub(before.bcpack_completed[mode]);
+        bcpack_failed[mode] = after.bcpack_failed[mode].saturating_sub(before.bcpack_failed[mode]);
+        bcpack_missing_tables[mode] =
+            after.bcpack_missing_tables[mode].saturating_sub(before.bcpack_missing_tables[mode]);
         if bcpack_requests[mode] > 0
             || bcpack_dst_bytes[mode] > 0
             || bcpack_dst_phys_requests[mode] > 0
+            || bcpack_completed[mode] > 0
+            || bcpack_failed[mode] > 0
+            || bcpack_missing_tables[mode] > 0
         {
             any_delta_bcpack = true;
         }
@@ -554,6 +565,9 @@ pub(crate) fn dstorage_telemetry_delta(
         bcpack_requests,
         bcpack_dst_bytes,
         bcpack_dst_phys_requests,
+        bcpack_completed,
+        bcpack_failed,
+        bcpack_missing_tables,
         bcpack_distinct_dst_count: after
             .bcpack_distinct_dst_count
             .saturating_sub(before.bcpack_distinct_dst_count),

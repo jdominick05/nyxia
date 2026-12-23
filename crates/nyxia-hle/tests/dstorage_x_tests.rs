@@ -2101,7 +2101,7 @@ fn dstorage_xbox_request_failed_trace_and_separate_bcpack_budget() {
             .iter()
             .filter(|line| {
                 line.contains("IDStorageQueueX::RequestFailed(")
-                    && line.contains("reason=bcpack_unsupported")
+                    && line.contains("reason=bcpack_missing_tables")
             })
             .collect();
         let dst_pfn_lines: Vec<&String> = entries

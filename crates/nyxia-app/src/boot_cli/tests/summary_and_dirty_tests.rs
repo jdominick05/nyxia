@@ -828,6 +828,7 @@ fn wave67_telemetry_json_roundtrip_includes_all_fields_and_seven_execute_indirec
         bcpack_dst_phys_requests: [0; DSTORAGE_BCPACK_MODE_COUNT],
         bcpack_distinct_dst_count: 9,
         distinct_dst_saturated: true,
+        ..DStorageTelemetrySnapshot::default()
     };
     after_ds.bcpack_requests[2] = 5;
     after_ds.bcpack_dst_bytes[2] = 16_384;

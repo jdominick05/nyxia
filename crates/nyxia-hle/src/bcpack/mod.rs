@@ -16,11 +16,11 @@
 //!   [`decompress_bc3`], [`decompress_bc4`], [`decompress_bc5`]), `BC6H` ([`Bc6hTables`],
 //!   [`decompress_bc6h`]), and `BC7` ([`Bc7Tables`], [`decompress_bc7`]).
 //!
-//! DirectStorage (`dstorage.rs`) request wiring and runtime table loading are tracked as a
-//! separate follow-up slice. Callers with runtime tables can invoke the per-mode helpers or
-//! [`decompress_with_tables`]; [`decompress`] preserves the `BC1`-only convenience entry point
-//! and fails closed with [`BcPackError::UnsupportedMode`] for non-`BC1` modes or
-//! [`BcPackError::MissingTables`] when `BC1` tables are omitted.
+//! DirectStorage (`dstorage.rs`) request wiring uses [`BcPackTableSet`] (loaded from per-mode
+//! versioned binary files via [`loader::load_dir`]) and [`decompress_with_tables`]; [`decompress`]
+//! preserves the `BC1`-only convenience entry point and fails closed with
+//! [`BcPackError::UnsupportedMode`] for non-`BC1` modes or [`BcPackError::MissingTables`] when
+//! `BC1` tables are omitted.
 //!
 //! # Clean-Room Provenance & Legal Notice
 //!
@@ -55,12 +55,13 @@ pub mod bc7;
 pub mod bcn;
 mod common;
 pub mod lanes;
+pub mod loader;
 pub mod model;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_modes;
+pub(crate) mod tests_modes;
 
 pub use bc1::{BC1_HISTORY_LEN, BC1_QUADRANT_TABLE_LEN, Bc1Tables};
 pub use bc6h::{Bc6hState, Bc6hTables};
@@ -68,6 +69,7 @@ pub use bc7::{Bc7Control, Bc7State, Bc7Tables};
 pub use bcn::{BcnState, BcnTables};
 pub use common::DICTIONARY_LEN;
 pub use lanes::{DecodedLanes, FragmentHeader, decode_lanes, decode_lanes_with_params};
+pub use loader::{BcPackTableLoadError, BcPackTableSet};
 pub use model::{NUM_MODELS, PROB_SCALE, ProbabilityTable, RANS_LOWER_BOUND, table};
 
 /// Number of output bytes represented by one BCPack coding unit (one symbol per lane).

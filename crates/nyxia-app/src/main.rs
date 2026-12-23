@@ -207,11 +207,40 @@ struct Cli {
     fail_on_regression: bool,
 }
 
+const BCPACK_TABLES_DIR_ENV: &str = "NYXIA_BCPACK_TABLES_DIR";
+
+/// Loads optional runtime BCPack reconstruction tables from `NYXIA_BCPACK_TABLES_DIR`.
+///
+/// Fails closed (clearing installed tables and logging a privacy-safe diagnostic without the
+/// host path) on load or validation error, without aborting launch.
+fn install_bcpack_tables_from_env() {
+    let Some(dir) = std::env::var_os(BCPACK_TABLES_DIR_ENV) else {
+        return;
+    };
+    if dir.is_empty() {
+        return;
+    }
+    match nyxia_hle::bcpack::loader::load_dir(std::path::Path::new(&dir)) {
+        Ok(tables) => {
+            let loaded = tables.loaded_count();
+            nyxia_hle::dstorage::set_bcpack_tables(Some(std::sync::Arc::new(tables)));
+            eprintln!("nyxia: loaded {loaded} BCPack runtime table(s)");
+        }
+        Err(err) => {
+            nyxia_hle::dstorage::set_bcpack_tables(None);
+            eprintln!(
+                "nyxia: failed to load BCPack runtime tables ({BCPACK_TABLES_DIR_ENV}): {err}"
+            );
+        }
+    }
+}
+
 fn main() -> Result<()> {
     attach_parent_console_if_cli();
     let cli = Cli::parse();
     validate_cli(&cli)?;
     let d3d12_trace_enabled = boot_summary::apply_d3d12_trace_env(cli.trace_d3d12);
+    install_bcpack_tables_from_env();
 
     if cli.smoke {
         return smoke::run_smoke(cli.device, cli.validation);

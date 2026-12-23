@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use nyxia_vfs::{TitleVfs, VfsFileHandle};
 
+use crate::bcpack::{BcPackError, BcPackMode, BcPackTableSet, BcPackTables};
 use crate::exports::ExportRegistry;
 use crate::gamecore::{
     PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, read_physical_pages, validate_physical_pages,
@@ -880,6 +881,26 @@ impl DStorageRequestResult {
     }
 }
 
+static BCPACK_TABLES: Mutex<Option<Arc<BcPackTableSet>>> = Mutex::new(None);
+
+/// Installs (or clears when `None`) the process-wide runtime BCPack reconstruction tables.
+///
+/// Each enqueued Xbox DirectStorage request clones the current `Arc<BcPackTableSet>` at
+/// enqueue time, so concurrent reloads never alter in-flight request semantics.
+pub fn set_bcpack_tables(tables: Option<Arc<BcPackTableSet>>) {
+    let mut guard = BCPACK_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = tables;
+}
+
+/// Returns a cloned handle to the currently installed runtime BCPack tables, if any.
+#[must_use]
+pub fn bcpack_tables() -> Option<Arc<BcPackTableSet>> {
+    BCPACK_TABLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 struct QueuedRequestXbox {
     req: DStorageRequestXbox,
     dst_pages: Option<Vec<u64>>,
@@ -887,6 +908,7 @@ struct QueuedRequestXbox {
     src_pages: Option<Vec<u64>>,
     src_page_offset: usize,
     enqueue_error: Option<DStorageRequestResult>,
+    bcpack_tables: Option<Arc<BcPackTableSet>>,
 }
 
 /// Number of 4-bit Xbox DirectStorage `BcpackMode` slots (`0..=15`, with `0` = none).
@@ -930,6 +952,14 @@ pub struct DStorageTelemetrySnapshot {
     pub bcpack_dst_bytes: [u64; DSTORAGE_BCPACK_MODE_COUNT],
     /// Number of physical-page-destination Xbox requests per 4-bit `BcpackMode`.
     pub bcpack_dst_phys_requests: [u64; DSTORAGE_BCPACK_MODE_COUNT],
+    /// Number of Xbox BCPack requests that decompressed and wrote output with `S_OK` per mode.
+    pub bcpack_completed: [u64; DSTORAGE_BCPACK_MODE_COUNT],
+    /// Number of Xbox BCPack requests that failed validation, decompression, or write-back per
+    /// mode (excluding `bcpack_missing_tables`).
+    pub bcpack_failed: [u64; DSTORAGE_BCPACK_MODE_COUNT],
+    /// Number of Xbox BCPack requests rejected with `E_NOTIMPL` due to missing runtime tables
+    /// per mode.
+    pub bcpack_missing_tables: [u64; DSTORAGE_BCPACK_MODE_COUNT],
     /// Count of distinct BCPack destination virtual pages / first PFNs observed across all
     /// non-zero BCPack modes (bounded by [`DSTORAGE_BCPACK_DISTINCT_DST_CAP`]).
     pub bcpack_distinct_dst_count: u64,
@@ -952,6 +982,12 @@ static TELEMETRY_BCPACK_REQUESTS: [AtomicU64; DSTORAGE_BCPACK_MODE_COUNT] =
 static TELEMETRY_BCPACK_DST_BYTES: [AtomicU64; DSTORAGE_BCPACK_MODE_COUNT] =
     [const { AtomicU64::new(0) }; DSTORAGE_BCPACK_MODE_COUNT];
 static TELEMETRY_BCPACK_DST_PHYS_REQUESTS: [AtomicU64; DSTORAGE_BCPACK_MODE_COUNT] =
+    [const { AtomicU64::new(0) }; DSTORAGE_BCPACK_MODE_COUNT];
+static TELEMETRY_BCPACK_COMPLETED: [AtomicU64; DSTORAGE_BCPACK_MODE_COUNT] =
+    [const { AtomicU64::new(0) }; DSTORAGE_BCPACK_MODE_COUNT];
+static TELEMETRY_BCPACK_FAILED: [AtomicU64; DSTORAGE_BCPACK_MODE_COUNT] =
+    [const { AtomicU64::new(0) }; DSTORAGE_BCPACK_MODE_COUNT];
+static TELEMETRY_BCPACK_MISSING_TABLES: [AtomicU64; DSTORAGE_BCPACK_MODE_COUNT] =
     [const { AtomicU64::new(0) }; DSTORAGE_BCPACK_MODE_COUNT];
 static TELEMETRY_BCPACK_DST_SATURATED: AtomicBool = AtomicBool::new(false);
 static TELEMETRY_BCPACK_DISTINCT_DST: OnceLock<Mutex<DistinctDstTracker>> = OnceLock::new();
@@ -1065,17 +1101,37 @@ fn record_bcpack_enqueue(req: &DStorageRequestXbox) {
     }
 }
 
+fn record_bcpack_outcome(mode_raw: u8, res: &DStorageRequestResult) {
+    let mode = mode_raw as usize;
+    if mode == 0 || mode >= DSTORAGE_BCPACK_MODE_COUNT {
+        return;
+    }
+    if res.hr == S_OK {
+        TELEMETRY_BCPACK_COMPLETED[mode].fetch_add(1, Ordering::Relaxed);
+    } else if res.reason == "bcpack_missing_tables" {
+        TELEMETRY_BCPACK_MISSING_TABLES[mode].fetch_add(1, Ordering::Relaxed);
+    } else {
+        TELEMETRY_BCPACK_FAILED[mode].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Capture a process-wide snapshot of DirectStorage completion and BCPack telemetry counters.
 #[must_use]
 pub fn dstorage_telemetry_snapshot() -> DStorageTelemetrySnapshot {
     let mut bcpack_requests = [0u64; DSTORAGE_BCPACK_MODE_COUNT];
     let mut bcpack_dst_bytes = [0u64; DSTORAGE_BCPACK_MODE_COUNT];
     let mut bcpack_dst_phys_requests = [0u64; DSTORAGE_BCPACK_MODE_COUNT];
+    let mut bcpack_completed = [0u64; DSTORAGE_BCPACK_MODE_COUNT];
+    let mut bcpack_failed = [0u64; DSTORAGE_BCPACK_MODE_COUNT];
+    let mut bcpack_missing_tables = [0u64; DSTORAGE_BCPACK_MODE_COUNT];
     for mode in 0..DSTORAGE_BCPACK_MODE_COUNT {
         bcpack_requests[mode] = TELEMETRY_BCPACK_REQUESTS[mode].load(Ordering::Relaxed);
         bcpack_dst_bytes[mode] = TELEMETRY_BCPACK_DST_BYTES[mode].load(Ordering::Relaxed);
         bcpack_dst_phys_requests[mode] =
             TELEMETRY_BCPACK_DST_PHYS_REQUESTS[mode].load(Ordering::Relaxed);
+        bcpack_completed[mode] = TELEMETRY_BCPACK_COMPLETED[mode].load(Ordering::Relaxed);
+        bcpack_failed[mode] = TELEMETRY_BCPACK_FAILED[mode].load(Ordering::Relaxed);
+        bcpack_missing_tables[mode] = TELEMETRY_BCPACK_MISSING_TABLES[mode].load(Ordering::Relaxed);
     }
     let (bcpack_distinct_dst_count, distinct_dst_saturated) =
         if let Some(tracker) = TELEMETRY_BCPACK_DISTINCT_DST.get() {
@@ -1097,6 +1153,9 @@ pub fn dstorage_telemetry_snapshot() -> DStorageTelemetrySnapshot {
         bcpack_requests,
         bcpack_dst_bytes,
         bcpack_dst_phys_requests,
+        bcpack_completed,
+        bcpack_failed,
+        bcpack_missing_tables,
         bcpack_distinct_dst_count,
         distinct_dst_saturated,
     }
@@ -1135,7 +1194,10 @@ pub fn format_dstorage_telemetry_summary(snap: &DStorageTelemetrySnapshot) -> St
     let mut first = true;
     for mode in 1..DSTORAGE_BCPACK_MODE_COUNT {
         let reqs = snap.bcpack_requests[mode];
-        if reqs == 0 {
+        let ok = snap.bcpack_completed[mode];
+        let fail = snap.bcpack_failed[mode];
+        let missing = snap.bcpack_missing_tables[mode];
+        if reqs == 0 && ok == 0 && fail == 0 && missing == 0 {
             continue;
         }
         if !first {
@@ -1144,7 +1206,7 @@ pub fn format_dstorage_telemetry_summary(snap: &DStorageTelemetrySnapshot) -> St
         first = false;
         let _ = write!(
             out,
-            "m{mode}:{reqs}/{}B/phys={}",
+            "m{mode}:{reqs}/{}B/phys={}/ok={ok}/fail={fail}/no_tbl={missing}",
             snap.bcpack_dst_bytes[mode], snap.bcpack_dst_phys_requests[mode]
         );
     }
@@ -2167,7 +2229,7 @@ unsafe extern "win64" fn queue_enqueue_request_xbox(
     let mut src_page_offset = 0usize;
     let mut enqueue_error = None;
 
-    if opts.bcpack_mode() == 0 && opts.swizzle_mode() == 0 {
+    if opts.swizzle_mode() == 0 {
         let dst_len = req.destination_size as usize;
         let src_len = req.source_size as usize;
         if dst_len > MAX_DSTORAGE_REQUEST_BYTES || src_len > MAX_DSTORAGE_REQUEST_BYTES {
@@ -2240,6 +2302,11 @@ unsafe extern "win64" fn queue_enqueue_request_xbox(
             req.cancellation_tag
         ));
     }
+    let queued_bcpack_tables = if opts.bcpack_mode() != 0 {
+        bcpack_tables()
+    } else {
+        None
+    };
     let accepted = {
         let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
         if obj.closed.load(Ordering::Acquire) {
@@ -2252,6 +2319,7 @@ unsafe extern "win64" fn queue_enqueue_request_xbox(
                 src_pages,
                 src_page_offset,
                 enqueue_error,
+                bcpack_tables: queued_bcpack_tables,
             }));
             true
         }
@@ -2554,18 +2622,163 @@ fn refresh_physical_pages_at_submit(
     }
 }
 
+fn read_request_source_xbox(
+    queued: &QueuedRequestXbox,
+    src_is_phys: bool,
+    src_len: usize,
+) -> Result<std::borrow::Cow<'_, [u8]>, DStorageRequestResult> {
+    let req = &queued.req;
+    let opts = req.options;
+    if src_is_phys {
+        let Some(src_pfns) = queued.src_pages.as_deref() else {
+            return Err(DStorageRequestResult::err(
+                E_POINTER,
+                "null_src_page_array",
+                0,
+            ));
+        };
+        let mut buf = vec![0u8; src_len];
+        if let Err(err) = read_physical_pages(src_pfns, queued.src_page_offset, &mut buf) {
+            return Err(map_physical_io_error(err, false));
+        }
+        return Ok(std::borrow::Cow::Owned(buf));
+    }
+    match opts.source_type() {
+        0 => {
+            // SAFETY: `source.file` is active when `source_type == 0` and `!src_is_phys`.
+            let src = unsafe { req.source.file };
+            let mut buf = vec![0u8; src_len];
+            let read_res = read_file_into_xbox(src, &mut buf);
+            if read_res.hr != S_OK {
+                return Err(read_res);
+            }
+            Ok(std::borrow::Cow::Owned(buf))
+        }
+        1 => {
+            // SAFETY: `source.source` is active when `source_type == 1` and `!src_is_phys`.
+            let src_ptr = unsafe { req.source.source };
+            if src_len > 0 && src_ptr.is_null() {
+                return Err(DStorageRequestResult::err(
+                    E_POINTER,
+                    "null_src_ptr",
+                    src_len as u64,
+                ));
+            }
+            if src_len == 0 {
+                Ok(std::borrow::Cow::Borrowed(&[]))
+            } else {
+                // SAFETY: `src_ptr` is non-null and readable for `src_len` bytes.
+                Ok(std::borrow::Cow::Borrowed(unsafe {
+                    std::slice::from_raw_parts(src_ptr as *const u8, src_len)
+                }))
+            }
+        }
+        _ => Err(DStorageRequestResult::err(
+            E_INVALIDARG,
+            "invalid_source_type",
+            u64::from(opts.source_type()),
+        )),
+    }
+}
+
+fn execute_bcpack_request_xbox(
+    queued: &QueuedRequestXbox,
+    mode: BcPackMode,
+    tables: &BcPackTables<'_>,
+    dst_is_phys: bool,
+    src_is_phys: bool,
+    dst_len: usize,
+    src_len: usize,
+) -> DStorageRequestResult {
+    let req = &queued.req;
+    let dst_ptr = if dst_is_phys {
+        std::ptr::null_mut()
+    } else {
+        // SAFETY: `destination.destination` is active when `!dst_is_phys`.
+        let ptr = unsafe { req.destination.destination };
+        if ptr.is_null() {
+            return DStorageRequestResult::err(E_POINTER, "null_dst_ptr", 0);
+        }
+        ptr
+    };
+    let src_bytes = match read_request_source_xbox(queued, src_is_phys, src_len) {
+        Ok(b) => b,
+        Err(err) => return err,
+    };
+    let mut decompressed = vec![0u8; dst_len];
+    match crate::bcpack::decompress_with_tables(mode, &src_bytes, &mut decompressed, tables) {
+        Ok(written) if written == dst_len => {}
+        Ok(_) => {
+            return DStorageRequestResult::err(E_FAIL, "bcpack_decompress_failed", src_len as u64);
+        }
+        Err(BcPackError::MissingTables) => {
+            return DStorageRequestResult::err(
+                E_NOTIMPL,
+                "bcpack_missing_tables",
+                u64::from(mode.as_raw()),
+            );
+        }
+        Err(BcPackError::UnsupportedMode(_)) => {
+            return DStorageRequestResult::err(
+                E_INVALIDARG,
+                "bcpack_invalid_mode",
+                u64::from(mode.as_raw()),
+            );
+        }
+        Err(
+            BcPackError::TruncatedInput
+            | BcPackError::InvalidHeader
+            | BcPackError::OutputTooSmall { .. }
+            | BcPackError::OutputSizeMismatch { .. }
+            | BcPackError::InvalidFinState
+            | BcPackError::CorruptStream,
+        ) => {
+            return DStorageRequestResult::err(E_FAIL, "bcpack_decompress_failed", src_len as u64);
+        }
+    }
+    if dst_is_phys {
+        let Some(dst_pfns) = queued.dst_pages.as_deref() else {
+            return DStorageRequestResult::err(E_POINTER, "null_dst_page_array", 0);
+        };
+        match write_physical_pages(dst_pfns, queued.dst_page_offset, &decompressed) {
+            Ok(()) => DStorageRequestResult::OK,
+            Err(err) => map_physical_io_error(err, true),
+        }
+    } else {
+        // SAFETY: `dst_ptr` was checked non-null and is writable for `dst_len` bytes.
+        let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
+        dst_slice.copy_from_slice(&decompressed);
+        DStorageRequestResult::OK
+    }
+}
+
 fn execute_request_xbox(queued: &mut QueuedRequestXbox) -> DStorageRequestResult {
     if let Some(err) = queued.enqueue_error {
         return err;
     }
     let opts = queued.req.options;
-    if opts.bcpack_mode() != 0 {
-        return DStorageRequestResult::err(
-            E_NOTIMPL,
-            "bcpack_unsupported",
-            u64::from(opts.bcpack_mode()),
-        );
-    }
+    let bcpack_mode_raw = opts.bcpack_mode();
+    let bcpack_mode = if bcpack_mode_raw != 0 {
+        if opts.zlib_decompress() || opts.swizzle_mode() != 0 {
+            return DStorageRequestResult::err(
+                E_INVALIDARG,
+                "bcpack_combined_unsupported",
+                u64::from(bcpack_mode_raw),
+            );
+        }
+        match BcPackMode::from_raw(bcpack_mode_raw as u8) {
+            Ok(BcPackMode::Bc2) | Err(_) => {
+                return DStorageRequestResult::err(
+                    E_INVALIDARG,
+                    "bcpack_invalid_mode",
+                    u64::from(bcpack_mode_raw),
+                );
+            }
+            Ok(mode) => Some(mode),
+        }
+    } else {
+        None
+    };
     if opts.swizzle_mode() != 0 {
         return DStorageRequestResult::err(
             E_NOTIMPL,
@@ -2588,13 +2801,26 @@ fn execute_request_xbox(queued: &mut QueuedRequestXbox) -> DStorageRequestResult
             DStorageRequestResult::err(E_INVALIDARG, "zero_dst_nonzero_src", src_len as u64)
         };
     }
-    if !opts.zlib_decompress() && src_len > dst_len {
+    if let Some(mode) = bcpack_mode
+        && queued
+            .bcpack_tables
+            .as_deref()
+            .and_then(|set| set.as_tables(mode))
+            .is_none()
+    {
+        return DStorageRequestResult::err(
+            E_NOTIMPL,
+            "bcpack_missing_tables",
+            u64::from(mode.as_raw()),
+        );
+    }
+    if !opts.zlib_decompress() && bcpack_mode.is_none() && src_len > dst_len {
         return DStorageRequestResult::err(E_INVALIDARG, "src_gt_dst", src_len as u64);
     }
 
     let dst_is_phys = opts.destination_is_physical_pages();
     let src_is_phys = opts.source_is_physical_pages();
-    let dst_io_len = if opts.zlib_decompress() {
+    let dst_io_len = if opts.zlib_decompress() || bcpack_mode.is_some() {
         dst_len
     } else {
         src_len
@@ -2619,6 +2845,32 @@ fn execute_request_xbox(queued: &mut QueuedRequestXbox) -> DStorageRequestResult
             src_len,
             src_len,
             &mut queued.src_pages,
+        );
+    }
+
+    if let Some(mode) = bcpack_mode {
+        let Some(table_set) = queued.bcpack_tables.as_deref() else {
+            return DStorageRequestResult::err(
+                E_NOTIMPL,
+                "bcpack_missing_tables",
+                u64::from(mode.as_raw()),
+            );
+        };
+        let Some(tables) = table_set.as_tables(mode) else {
+            return DStorageRequestResult::err(
+                E_NOTIMPL,
+                "bcpack_missing_tables",
+                u64::from(mode.as_raw()),
+            );
+        };
+        return execute_bcpack_request_xbox(
+            queued,
+            mode,
+            &tables,
+            dst_is_phys,
+            src_is_phys,
+            dst_len,
+            src_len,
         );
     }
 
@@ -2853,6 +3105,10 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
             }
             QueuedOp::RequestXbox(mut req) => {
                 let res = execute_request_xbox(&mut req);
+                let bcpack_mode = req.req.options.bcpack_mode();
+                if bcpack_mode != 0 {
+                    record_bcpack_outcome(bcpack_mode as u8, &res);
+                }
                 if res.hr == S_OK {
                     ok_count += 1;
                 } else {
@@ -2863,7 +3119,13 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                     if batch_hr == S_OK {
                         batch_hr = res.hr;
                     }
-                    let trace_cat = if res.reason == "bcpack_unsupported" {
+                    let trace_cat = if matches!(
+                        res.reason,
+                        "bcpack_missing_tables"
+                            | "bcpack_decompress_failed"
+                            | "bcpack_invalid_mode"
+                            | "bcpack_combined_unsupported"
+                    ) {
                         crate::trace::HleTraceCategory::DStorageBcpackFailure
                     } else {
                         crate::trace::HleTraceCategory::DStorageFailure
@@ -3377,6 +3639,7 @@ mod tests {
             src_pages: None,
             src_page_offset: 0,
             enqueue_error: None,
+            bcpack_tables: None,
         }
     }
 
@@ -3385,8 +3648,8 @@ mod tests {
         let src = [0x11u8; 64];
         let mut dst = [0u8; 64];
 
-        // BCPack unsupported (takes precedence over swizzle for separate trace budget).
-        let mut bcpack = dummy_mem_req(
+        // Combined BCPack + swizzle fails closed with E_INVALIDARG.
+        let mut bcpack_swizzle = dummy_mem_req(
             DStorageRequestOptionsXbox::new(1, false, 3, 2, false, false),
             dst.as_mut_ptr() as *mut c_void,
             dst.len() as u32,
@@ -3394,8 +3657,21 @@ mod tests {
             src.len() as u32,
         );
         assert_eq!(
-            execute_request_xbox(&mut bcpack),
-            DStorageRequestResult::err(E_NOTIMPL, "bcpack_unsupported", 3)
+            execute_request_xbox(&mut bcpack_swizzle),
+            DStorageRequestResult::err(E_INVALIDARG, "bcpack_combined_unsupported", 3)
+        );
+
+        // Missing BCPack runtime tables fail closed with E_NOTIMPL.
+        let mut bcpack_missing = dummy_mem_req(
+            DStorageRequestOptionsXbox::new(1, false, 3, 0, false, false),
+            dst.as_mut_ptr() as *mut c_void,
+            dst.len() as u32,
+            src.as_ptr() as *const c_void,
+            src.len() as u32,
+        );
+        assert_eq!(
+            execute_request_xbox(&mut bcpack_missing),
+            DStorageRequestResult::err(E_NOTIMPL, "bcpack_missing_tables", 3)
         );
 
         // Swizzle unsupported.
@@ -3556,6 +3832,7 @@ mod tests {
             src_pages: None,
             src_page_offset: 0,
             enqueue_error: None,
+            bcpack_tables: None,
         };
         assert_eq!(
             execute_request_xbox(&mut bad_dst_pfn),
@@ -3611,6 +3888,7 @@ mod tests {
             src_pages: None,
             src_page_offset: 0,
             enqueue_error: None,
+            bcpack_tables: None,
         };
         assert_eq!(
             execute_request_xbox(&mut closed_req),
@@ -3744,7 +4022,11 @@ mod tests {
             TELEMETRY_BCPACK_REQUESTS[mode].store(0, Ordering::Relaxed);
             TELEMETRY_BCPACK_DST_BYTES[mode].store(0, Ordering::Relaxed);
             TELEMETRY_BCPACK_DST_PHYS_REQUESTS[mode].store(0, Ordering::Relaxed);
+            TELEMETRY_BCPACK_COMPLETED[mode].store(0, Ordering::Relaxed);
+            TELEMETRY_BCPACK_FAILED[mode].store(0, Ordering::Relaxed);
+            TELEMETRY_BCPACK_MISSING_TABLES[mode].store(0, Ordering::Relaxed);
         }
+        set_bcpack_tables(None);
         TELEMETRY_BCPACK_DST_SATURATED.store(false, Ordering::Relaxed);
         if let Some(tracker) = TELEMETRY_BCPACK_DISTINCT_DST.get() {
             tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -4527,10 +4809,26 @@ mod tests {
             summary.contains("distinct_dst=4, saturated=false"),
             "{summary}"
         );
-        assert!(summary.contains("m1:3/7168B/phys=0"), "{summary}");
-        assert!(summary.contains("m3:2/12288B/phys=2"), "{summary}");
-        assert!(summary.contains("m8:1/512B/phys=1"), "{summary}");
-        assert!(summary.contains("m15:1/256B/phys=1"), "{summary}");
+        assert!(
+            summary.contains("m1:3/7168B/phys=0/ok=0/fail=0/no_tbl=3"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("m3:2/12288B/phys=2/ok=0/fail=0/no_tbl=2"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("m8:1/512B/phys=1/ok=0/fail=1/no_tbl=0"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("m15:1/256B/phys=1/ok=0/fail=1/no_tbl=0"),
+            "{summary}"
+        );
+        assert_eq!(snap.bcpack_missing_tables[1], 3);
+        assert_eq!(snap.bcpack_missing_tables[3], 2);
+        assert_eq!(snap.bcpack_failed[8], 1);
+        assert_eq!(snap.bcpack_failed[15], 1);
         // Privacy check: raw virtual addresses and PFNs must never appear in the summary.
         assert!(!summary.contains(&format!("{:x}", page0_ptr as usize)));
         assert!(!summary.contains(&format!("{:x}", pfn_a[0])));
@@ -4547,6 +4845,514 @@ mod tests {
             assert_eq!(file_release(file_ptr), 0);
         }
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    struct BcPackTablesGuard;
+    impl Drop for BcPackTablesGuard {
+        fn drop(&mut self) {
+            set_bcpack_tables(None);
+        }
+    }
+
+    struct BcPackFixtureCase {
+        mode: BcPackMode,
+        src: Vec<u8>,
+        expected: Vec<u8>,
+    }
+
+    fn build_synthetic_bcpack_fixture() -> (BcPackTableSet, Vec<BcPackFixtureCase>) {
+        use crate::bcpack::tests_modes::{
+            encode_chunk_from_lanes, synthetic_bc3_dict, synthetic_bc4_dict, synthetic_bc5_dict,
+            synthetic_bc7_controls, synthetic_pair_table, synthetic_quad_table, zig_u8,
+        };
+        use crate::bcpack::{
+            BC1_HISTORY_LEN, BC1_QUADRANT_TABLE_LEN, Bc1Tables, Bc6hState, Bc6hTables, Bc7Control,
+            Bc7State, Bc7Tables, BcnState, BcnTables, bc6h, bc7, bcn,
+        };
+
+        let bc1_quads: [u8; BC1_QUADRANT_TABLE_LEN] = std::array::from_fn(|i| i as u8);
+        let bc1 = Bc1Tables::new([None; BC1_HISTORY_LEN], bc1_quads).unwrap();
+        let mut bc1_lanes = vec![vec![0u8; 1]; 12];
+        bc1_lanes[2][0] = 2; // R0 delta = +1
+        bc1_lanes[8][0] = 5; // TL quadrant = 5
+        let bc1_src = encode_chunk_from_lanes(BcPackMode::Bc1, &bc1_lanes);
+        let bc1_exp = vec![0x00, 0x08, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00];
+
+        let bc3 = BcnTables::new(
+            BcPackMode::Bc3,
+            synthetic_pair_table(),
+            synthetic_quad_table(),
+            synthetic_bc3_dict(),
+        )
+        .unwrap();
+        let mut bc3_lanes = vec![vec![0u8; 2]; 12];
+        bc3_lanes[2][0] = zig_u8(3, 8);
+        let bc3_src = encode_chunk_from_lanes(BcPackMode::Bc3, &bc3_lanes);
+        let mut bc3_exp = vec![0u8; 16];
+        let mut bc3_state = BcnState::default();
+        bc3_state.ep[0] = 3;
+        bcn::pack_bcn(BcPackMode::Bc3, &bc3_state, &mut bc3_exp).unwrap();
+
+        let bc4 = BcnTables::new(
+            BcPackMode::Bc4,
+            synthetic_pair_table(),
+            [None; bcn::BCN_QUAD_TABLE_LEN],
+            synthetic_bc4_dict(),
+        )
+        .unwrap();
+        let mut bc4_lanes = vec![vec![0u8; 1]; 12];
+        bc4_lanes[2][0] = zig_u8(1, 8);
+        bc4_lanes[3][0] = zig_u8(-1, 8);
+        let bc4_src = encode_chunk_from_lanes(BcPackMode::Bc4, &bc4_lanes);
+        let mut bc4_exp = [0u8; 8];
+        bcn::pack_alpha(1, 255, &[0u8; 16], &mut bc4_exp);
+
+        let bc5 = BcnTables::new(
+            BcPackMode::Bc5,
+            synthetic_pair_table(),
+            [None; bcn::BCN_QUAD_TABLE_LEN],
+            synthetic_bc5_dict(),
+        )
+        .unwrap();
+        let mut bc5_lanes = vec![vec![0u8; 2]; 12];
+        bc5_lanes[2][0] = zig_u8(2, 8);
+        bc5_lanes[2][1] = zig_u8(4, 8);
+        let bc5_src = encode_chunk_from_lanes(BcPackMode::Bc5, &bc5_lanes);
+        let mut bc5_exp = vec![0u8; 16];
+        let mut bc5_state = BcnState::default();
+        bc5_state.ep[0] = 2;
+        bc5_state.ep[1] = 4;
+        bcn::pack_bcn(BcPackMode::Bc5, &bc5_state, &mut bc5_exp).unwrap();
+
+        let bc6h = Bc6hTables::empty();
+        let bc6h_lanes = vec![vec![0u8; 2]; 16];
+        let bc6h_src = encode_chunk_from_lanes(BcPackMode::Bc6h, &bc6h_lanes);
+        let bc6h_exp = bc6h::pack_bc6h(0, 0, &Bc6hState::default())
+            .unwrap()
+            .to_vec();
+
+        let bc7 = Bc7Tables::new(
+            synthetic_bc7_controls(),
+            [None; crate::bcpack::DICTIONARY_LEN],
+        )
+        .unwrap();
+        let bc7_lanes = vec![vec![0u8; 2]; 16];
+        let bc7_src = encode_chunk_from_lanes(BcPackMode::Bc7, &bc7_lanes);
+        let mut bc7_exp = [0u8; 16];
+        bc7::pack_bc7(
+            Bc7Control::default(),
+            &Bc7State {
+                subsets: 3,
+                ..Bc7State::default()
+            },
+            &mut bc7_exp,
+        )
+        .unwrap();
+
+        let set = BcPackTableSet {
+            bc1: Some(bc1),
+            bc3: Some(bc3),
+            bc4: Some(bc4),
+            bc5: Some(bc5),
+            bc6h: Some(bc6h),
+            bc7: Some(bc7),
+        };
+        let fixtures = vec![
+            BcPackFixtureCase {
+                mode: BcPackMode::Bc1,
+                src: bc1_src,
+                expected: bc1_exp,
+            },
+            BcPackFixtureCase {
+                mode: BcPackMode::Bc3,
+                src: bc3_src,
+                expected: bc3_exp,
+            },
+            BcPackFixtureCase {
+                mode: BcPackMode::Bc4,
+                src: bc4_src,
+                expected: bc4_exp.to_vec(),
+            },
+            BcPackFixtureCase {
+                mode: BcPackMode::Bc5,
+                src: bc5_src,
+                expected: bc5_exp,
+            },
+            BcPackFixtureCase {
+                mode: BcPackMode::Bc6h,
+                src: bc6h_src,
+                expected: bc6h_exp,
+            },
+            BcPackFixtureCase {
+                mode: BcPackMode::Bc7,
+                src: bc7_src,
+                expected: bc7_exp.to_vec(),
+            },
+        ];
+        (set, fixtures)
+    }
+
+    #[test]
+    fn queue_xbox_bcpack_decompresses_all_modes_virtual_and_physical() {
+        let _guard = lock_and_reset_telemetry_for_test();
+        let _tables_guard = BcPackTablesGuard;
+        let (table_set, fixtures) = build_synthetic_bcpack_fixture();
+        set_bcpack_tables(Some(Arc::new(table_set)));
+
+        let mut num_pages = 1u64;
+        let mut dst_pfn = [0u64; 1];
+        // SAFETY: valid writable stack pointers for one 64 KiB physical page.
+        assert_eq!(
+            unsafe {
+                crate::gamecore::win64_xmem_allocate_physical_pages(
+                    0,
+                    &mut num_pages,
+                    dst_pfn.as_mut_ptr(),
+                )
+            },
+            1
+        );
+        let dst_pfn_usize = [dst_pfn[0] as usize];
+
+        let queue = Box::into_raw(Box::new(DStorageQueueObject {
+            lp_vtbl: dstorage_queue_x2_vtbl() as *const IDStorageQueueX2Vtbl as *const c_void,
+            refcount: AtomicU32::new(1),
+            flavor: QueueFlavor::Xbox,
+            desc: DStorageQueueDesc {
+                source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
+                ..DStorageQueueDesc::default()
+            },
+            options: 0,
+            pending: Mutex::new(Vec::new()),
+            error_state: Mutex::new(QueueErrorState::default()),
+            closed: AtomicBool::new(false),
+        })) as *mut c_void;
+        let status = Box::into_raw(Box::new(DStorageStatusArrayObject {
+            lp_vtbl: dstorage_status_array_vtbl(),
+            refcount: AtomicU32::new(1),
+            entries: Mutex::new(vec![
+                StatusEntry {
+                    complete: false,
+                    hresult: S_OK,
+                };
+                16
+            ]),
+        })) as *mut c_void;
+
+        let mut slot = 0u32;
+        for BcPackFixtureCase {
+            mode,
+            src,
+            expected,
+        } in &fixtures
+        {
+            // Virtual destination.
+            let mut dst_virt = vec![0xCCu8; expected.len()];
+            let req_virt = DStorageRequestXbox {
+                options: DStorageRequestOptionsXbox::new(
+                    1,
+                    false,
+                    u32::from(mode.as_raw()),
+                    0,
+                    false,
+                    false,
+                ),
+                destination: DStorageRequestDestinationXbox {
+                    destination: dst_virt.as_mut_ptr() as *mut c_void,
+                },
+                destination_size: dst_virt.len() as u32,
+                source: DStorageRequestSourceXbox {
+                    source: src.as_ptr() as *const c_void,
+                },
+                source_size: src.len() as u32,
+                intermediate_size: 0,
+                cancellation_tag: 0,
+                name: std::ptr::null(),
+            };
+            // Physical destination.
+            let sentinel = vec![0xCCu8; expected.len()];
+            write_physical_pages(&[dst_pfn[0]], 0, &sentinel).unwrap();
+            let req_phys = DStorageRequestXbox {
+                options: DStorageRequestOptionsXbox::new(
+                    1,
+                    false,
+                    u32::from(mode.as_raw()),
+                    0,
+                    true,
+                    false,
+                ),
+                destination: DStorageRequestDestinationXbox {
+                    pages: DStorageRequestDestinationPagesXbox {
+                        destination_page_array: dst_pfn_usize.as_ptr(),
+                        destination_page_offset: 0,
+                    },
+                },
+                destination_size: expected.len() as u32,
+                source: DStorageRequestSourceXbox {
+                    source: src.as_ptr() as *const c_void,
+                },
+                source_size: src.len() as u32,
+                intermediate_size: 0,
+                cancellation_tag: 0,
+                name: std::ptr::null(),
+            };
+            // SAFETY: live queue, status array, and buffers valid across submit.
+            unsafe {
+                queue_enqueue_request_xbox(queue, &req_virt);
+                queue_enqueue_status(queue, status, slot);
+                slot += 1;
+                queue_enqueue_request_xbox(queue, &req_phys);
+                queue_enqueue_status(queue, status, slot);
+                slot += 1;
+                queue_submit(queue);
+                assert_eq!(status_get_hresult(status, slot - 2), S_OK, "{mode:?} virt");
+                assert_eq!(status_get_hresult(status, slot - 1), S_OK, "{mode:?} phys");
+            }
+            assert_eq!(&dst_virt, expected, "{mode:?} virtual output mismatch");
+            let mut phys_out = vec![0u8; expected.len()];
+            read_physical_pages(&[dst_pfn[0]], 0, &mut phys_out).unwrap();
+            assert_eq!(&phys_out, expected, "{mode:?} physical output mismatch");
+        }
+
+        // Verify enqueue-time Arc snapshot: clearing tables after enqueue must not break an
+        // already-queued BC1 request.
+        let BcPackFixtureCase {
+            mode: bc1_mode,
+            src: bc1_src,
+            expected: bc1_exp,
+        } = &fixtures[0];
+        let mut dst_inflight = vec![0xAAu8; bc1_exp.len()];
+        let req_inflight = DStorageRequestXbox {
+            options: DStorageRequestOptionsXbox::new(
+                1,
+                false,
+                u32::from(bc1_mode.as_raw()),
+                0,
+                false,
+                false,
+            ),
+            destination: DStorageRequestDestinationXbox {
+                destination: dst_inflight.as_mut_ptr() as *mut c_void,
+            },
+            destination_size: dst_inflight.len() as u32,
+            source: DStorageRequestSourceXbox {
+                source: bc1_src.as_ptr() as *const c_void,
+            },
+            source_size: bc1_src.len() as u32,
+            intermediate_size: 0,
+            cancellation_tag: 0,
+            name: std::ptr::null(),
+        };
+        // SAFETY: live objects and buffers.
+        unsafe {
+            queue_enqueue_request_xbox(queue, &req_inflight);
+            queue_enqueue_status(queue, status, slot);
+            set_bcpack_tables(None);
+            queue_submit(queue);
+            assert_eq!(status_get_hresult(status, slot), S_OK);
+        }
+        assert_eq!(&dst_inflight, bc1_exp);
+
+        let snap = dstorage_telemetry_snapshot();
+        assert_eq!(snap.bcpack_completed[BcPackMode::Bc1.as_raw() as usize], 3);
+        for mode in [
+            BcPackMode::Bc3,
+            BcPackMode::Bc4,
+            BcPackMode::Bc5,
+            BcPackMode::Bc6h,
+            BcPackMode::Bc7,
+        ] {
+            let idx = mode.as_raw() as usize;
+            assert_eq!(snap.bcpack_completed[idx], 2, "{mode:?}");
+            assert_eq!(snap.bcpack_failed[idx], 0, "{mode:?}");
+            assert_eq!(snap.bcpack_missing_tables[idx], 0, "{mode:?}");
+        }
+
+        // SAFETY: live test objects and physical page.
+        unsafe {
+            assert_eq!(queue_release(queue), 0);
+            assert_eq!(status_release(status), 0);
+            assert_eq!(
+                crate::gamecore::win64_xmem_free_physical_pages(1, dst_pfn.as_ptr()),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn queue_xbox_bcpack_fail_closed_cases_leave_destination_untouched() {
+        use crate::bcpack::tests_modes::encode_chunk_from_lanes;
+
+        let _guard = lock_and_reset_telemetry_for_test();
+        let _tables_guard = BcPackTablesGuard;
+        let (table_set, fixtures) = build_synthetic_bcpack_fixture();
+        let BcPackFixtureCase {
+            src: bc1_src,
+            expected: bc1_exp,
+            ..
+        } = &fixtures[0];
+
+        // Partial BC1 stream that references history slot 0 (which is None in `table_set`).
+        let mut hist_lanes = vec![vec![0u8; 1]; 12];
+        hist_lanes[0][0] = 2; // folded dist 1 -> history[0]
+        let bc1_hist_src = encode_chunk_from_lanes(BcPackMode::Bc1, &hist_lanes);
+
+        let mut corrupt_src = bc1_src.clone();
+        corrupt_src[0] ^= 0xFF;
+
+        let queue = Box::into_raw(Box::new(DStorageQueueObject {
+            lp_vtbl: dstorage_queue_x2_vtbl() as *const IDStorageQueueX2Vtbl as *const c_void,
+            refcount: AtomicU32::new(1),
+            flavor: QueueFlavor::Xbox,
+            desc: DStorageQueueDesc {
+                source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
+                ..DStorageQueueDesc::default()
+            },
+            options: 0,
+            pending: Mutex::new(Vec::new()),
+            error_state: Mutex::new(QueueErrorState::default()),
+            closed: AtomicBool::new(false),
+        })) as *mut c_void;
+        let status = Box::into_raw(Box::new(DStorageStatusArrayObject {
+            lp_vtbl: dstorage_status_array_vtbl(),
+            refcount: AtomicU32::new(1),
+            entries: Mutex::new(vec![
+                StatusEntry {
+                    complete: false,
+                    hresult: S_OK,
+                };
+                12
+            ]),
+        })) as *mut c_void;
+
+        // First submit with no tables installed: BC1 missing tables.
+        let mut dst_missing = vec![0xCCu8; bc1_exp.len()];
+        let req_missing = DStorageRequestXbox {
+            options: DStorageRequestOptionsXbox::new(1, false, 1, 0, false, false),
+            destination: DStorageRequestDestinationXbox {
+                destination: dst_missing.as_mut_ptr() as *mut c_void,
+            },
+            destination_size: dst_missing.len() as u32,
+            source: DStorageRequestSourceXbox {
+                source: bc1_src.as_ptr() as *const c_void,
+            },
+            source_size: bc1_src.len() as u32,
+            intermediate_size: 0,
+            cancellation_tag: 0,
+            name: std::ptr::null(),
+        };
+        // SAFETY: live queue, status, and buffers.
+        unsafe {
+            queue_enqueue_request_xbox(queue, &req_missing);
+            queue_enqueue_status(queue, status, 0);
+            queue_submit(queue);
+            assert_eq!(status_get_hresult(status, 0), E_NOTIMPL);
+        }
+        assert!(dst_missing.iter().all(|&b| b == 0xCC));
+
+        // Now install tables and submit remaining fail-closed cases.
+        set_bcpack_tables(Some(Arc::new(table_set)));
+        let cases: Vec<(DStorageRequestOptionsXbox, &[u8], usize, i32, &str)> = vec![
+            // Partial table missing referenced history slot -> E_NOTIMPL.
+            (
+                DStorageRequestOptionsXbox::new(1, false, 1, 0, false, false),
+                &bc1_hist_src,
+                8,
+                E_NOTIMPL,
+                "missing_history",
+            ),
+            // Corrupt stream -> E_FAIL.
+            (
+                DStorageRequestOptionsXbox::new(1, false, 1, 0, false, false),
+                &corrupt_src,
+                8,
+                E_FAIL,
+                "corrupt",
+            ),
+            // Wrong output size (16 instead of 8) -> E_FAIL.
+            (
+                DStorageRequestOptionsXbox::new(1, false, 1, 0, false, false),
+                bc1_src,
+                16,
+                E_FAIL,
+                "wrong_size",
+            ),
+            // Unsupported Bc2 -> E_INVALIDARG.
+            (
+                DStorageRequestOptionsXbox::new(1, false, 2, 0, false, false),
+                bc1_src,
+                16,
+                E_INVALIDARG,
+                "bc2",
+            ),
+            // Unknown mode 8 -> E_INVALIDARG.
+            (
+                DStorageRequestOptionsXbox::new(1, false, 8, 0, false, false),
+                bc1_src,
+                16,
+                E_INVALIDARG,
+                "unknown_mode",
+            ),
+            // Combined zlib + bcpack -> E_INVALIDARG.
+            (
+                DStorageRequestOptionsXbox::new(1, true, 1, 0, false, false),
+                bc1_src,
+                8,
+                E_INVALIDARG,
+                "zlib_bcpack",
+            ),
+            // Combined swizzle + bcpack -> E_INVALIDARG.
+            (
+                DStorageRequestOptionsXbox::new(1, false, 1, 3, false, false),
+                bc1_src,
+                8,
+                E_INVALIDARG,
+                "swizzle_bcpack",
+            ),
+        ];
+
+        for (i, (opts, src, dst_len, expected_hr, label)) in cases.iter().enumerate() {
+            let mut dst = vec![0xCCu8; *dst_len];
+            let req = DStorageRequestXbox {
+                options: *opts,
+                destination: DStorageRequestDestinationXbox {
+                    destination: dst.as_mut_ptr() as *mut c_void,
+                },
+                destination_size: *dst_len as u32,
+                source: DStorageRequestSourceXbox {
+                    source: src.as_ptr() as *const c_void,
+                },
+                source_size: src.len() as u32,
+                intermediate_size: 0,
+                cancellation_tag: 0,
+                name: std::ptr::null(),
+            };
+            let slot = (i + 1) as u32;
+            // SAFETY: live queue, status, and buffers.
+            unsafe {
+                queue_enqueue_request_xbox(queue, &req);
+                queue_enqueue_status(queue, status, slot);
+                queue_submit(queue);
+                assert_eq!(status_get_hresult(status, slot), *expected_hr, "{label}");
+            }
+            assert!(
+                dst.iter().all(|&b| b == 0xCC),
+                "{label} mutated destination on error"
+            );
+        }
+
+        let snap = dstorage_telemetry_snapshot();
+        assert_eq!(snap.bcpack_completed[1], 0);
+        assert_eq!(snap.bcpack_missing_tables[1], 2); // no tables + missing history
+        assert_eq!(snap.bcpack_failed[1], 4); // corrupt + wrong_size + zlib + swizzle
+        assert_eq!(snap.bcpack_failed[2], 1); // Bc2
+        assert_eq!(snap.bcpack_failed[8], 1); // unknown mode
+
+        // SAFETY: live test objects.
+        unsafe {
+            assert_eq!(queue_release(queue), 0);
+            assert_eq!(status_release(status), 0);
+        }
     }
 
     #[test]
