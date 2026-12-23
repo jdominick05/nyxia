@@ -16,7 +16,7 @@ use super::{BcPackError, BcPackMode, CODING_UNIT_BYTES, CodecParams, decompress,
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct SyntheticFragment {
+pub(super) struct SyntheticFragment {
     q: u8,
     width_reduction: u8,
     flush: bool,
@@ -25,7 +25,7 @@ struct SyntheticFragment {
 }
 
 impl SyntheticFragment {
-    fn flushed(q: u8, width_reduction: u8, symbols: Vec<u8>) -> Self {
+    pub(super) fn flushed(q: u8, width_reduction: u8, symbols: Vec<u8>) -> Self {
         Self {
             q,
             width_reduction,
@@ -102,7 +102,7 @@ fn prepend_header(
     out
 }
 
-fn encode_lane_fragments(base_width: u8, frags: &[SyntheticFragment]) -> Vec<u8> {
+pub(super) fn encode_lane_fragments(base_width: u8, frags: &[SyntheticFragment]) -> Vec<u8> {
     let mut out = Vec::new();
     for frag in frags {
         assert!(
@@ -186,7 +186,7 @@ fn encode_non_flushed_pair(
 
 /// Interleaves per-lane pre-encoded byte streams into one chunk byte stream using the
 /// deterministic scheduler's exact read order.
-fn interleave_lanes(
+pub(super) fn interleave_lanes(
     params: &CodecParams,
     lane_streams: &[Vec<u8>],
     target_units: usize,

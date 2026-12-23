@@ -11,14 +11,16 @@
 //!   round with lane-number priority, merge-round timing, zero-byte restoration, and
 //!   non-served-lane stall semantics) covering all six documented BCn entropy layouts:
 //!   `BC1`, `BC3`, `BC4`, `BC5`, `BC6H`, and `BC7`.
-//! - Runtime-table-backed `BC1` block reconstruction ([`Bc1Tables`], [`decompress_bc1`]).
+//! - Runtime-table-backed block reconstruction for all six documented BCn modes:
+//!   `BC1` ([`Bc1Tables`], [`decompress_bc1`]), `BC3`/`BC4`/`BC5` ([`BcnTables`],
+//!   [`decompress_bc3`], [`decompress_bc4`], [`decompress_bc5`]), `BC6H` ([`Bc6hTables`],
+//!   [`decompress_bc6h`]), and `BC7` ([`Bc7Tables`], [`decompress_bc7`]).
 //!
-//! DirectStorage (`dstorage.rs`) request wiring, runtime table loading, and block-reconstruction
-//! passes for `BC3`, `BC4`, `BC5`, `BC6H`, and `BC7` are tracked as a follow-up slice. Callers
-//! needing entropy lane symbols for those modes today can call [`decode_lanes`]; [`decompress`]
-//! returns [`BcPackError::UnsupportedMode`] for modes whose block reconstruction is not yet
-//! implemented and [`BcPackError::MissingTables`] when `BC1` reconstruction is invoked without
-//! runtime [`Bc1Tables`].
+//! DirectStorage (`dstorage.rs`) request wiring and runtime table loading are tracked as a
+//! separate follow-up slice. Callers with runtime tables can invoke the per-mode helpers or
+//! [`decompress_with_tables`]; [`decompress`] preserves the `BC1`-only convenience entry point
+//! and fails closed with [`BcPackError::UnsupportedMode`] for non-`BC1` modes or
+//! [`BcPackError::MissingTables`] when `BC1` tables are omitted.
 //!
 //! # Clean-Room Provenance & Legal Notice
 //!
@@ -35,21 +37,36 @@
 //!   revision `d2cb8f345f628b6dd28f9af31cd9070f80f178b3`) — parametric probability law,
 //!   deterministic multi-lane read scheduler, BCn lane widths, and BC1 delta/quadrant
 //!   reconstruction formulas.
+//! - Public MIT/Apache-2.0 `Ahmet-Dedeler/bcpack-rs` specification (`docs/BCPACK_SPEC.md`,
+//!   `docs/findings/bc345-bc7.md`, and `docs/findings/bc6h.md`, revision
+//!   `95da8ca0e27cba836b1d87df919f654d7476692a`) — `BC3`, `BC4`, `BC5`, `BC6H`, and `BC7`
+//!   lane ownership, reference resolution, and emitted-field-domain prediction rules.
+//! - Microsoft public Direct3D 11 `BC6H` and `BC7` format specifications — standard block bit
+//!   layouts, mode prefixes, partitions, and anchor tables.
 //!
-//! `BC1` block reconstruction consumes caller-supplied runtime [`Bc1Tables`] (255 pre-chunk
-//! virtual endpoint pairs and a 256-entry quadrant permutation); no learned constant tables are
-//! embedded here.
+//! All six block reconstructors consume caller-supplied runtime tables; no learned constant
+//! tables are embedded in this repository.
 
 #![forbid(unsafe_code)]
 
 pub mod bc1;
+pub mod bc6h;
+pub mod bc7;
+pub mod bcn;
+mod common;
 pub mod lanes;
 pub mod model;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_modes;
 
 pub use bc1::{BC1_HISTORY_LEN, BC1_QUADRANT_TABLE_LEN, Bc1Tables};
+pub use bc6h::{Bc6hState, Bc6hTables};
+pub use bc7::{Bc7Control, Bc7State, Bc7Tables};
+pub use bcn::{BcnState, BcnTables};
+pub use common::DICTIONARY_LEN;
 pub use lanes::{DecodedLanes, FragmentHeader, decode_lanes, decode_lanes_with_params};
 pub use model::{NUM_MODELS, PROB_SCALE, ProbabilityTable, RANS_LOWER_BOUND, table};
 
@@ -307,6 +324,47 @@ pub enum BcPackError {
     MissingTables,
 }
 
+/// Runtime table bundle dispatched by [`decompress_with_tables`].
+#[derive(Debug, Clone, Copy)]
+pub enum BcPackTables<'a> {
+    /// Runtime tables for `BC1` (`BcPackMode::Bc1`).
+    Bc1(&'a Bc1Tables),
+    /// Runtime tables for `BC3` (`BcPackMode::Bc3`).
+    Bc3(&'a BcnTables),
+    /// Runtime tables for `BC4` (`BcPackMode::Bc4`).
+    Bc4(&'a BcnTables),
+    /// Runtime tables for `BC5` (`BcPackMode::Bc5`).
+    Bc5(&'a BcnTables),
+    /// Runtime tables for `BC6H` (`BcPackMode::Bc6h`).
+    Bc6h(&'a Bc6hTables),
+    /// Runtime tables for `BC7` (`BcPackMode::Bc7`).
+    Bc7(&'a Bc7Tables),
+}
+
+fn validate_decompress_envelope(
+    mode: BcPackMode,
+    src: &[u8],
+    dst_len: usize,
+) -> Result<(), BcPackError> {
+    if src.is_empty() {
+        return Err(BcPackError::TruncatedInput);
+    }
+    let block_bytes = mode.block_bytes();
+    if dst_len < block_bytes {
+        return Err(BcPackError::OutputTooSmall {
+            expected: block_bytes,
+            actual: dst_len,
+        });
+    }
+    if !dst_len.is_multiple_of(block_bytes) {
+        return Err(BcPackError::OutputSizeMismatch {
+            expected: (dst_len / block_bytes) * block_bytes,
+            actual: dst_len,
+        });
+    }
+    Ok(())
+}
+
 /// Decodes a `BC1` BCPack chunk from `src` and reconstructs exact `BC1` blocks into `dst`.
 ///
 /// `dst.len()` MUST equal the exact uncompressed chunk byte size (a positive multiple of 8).
@@ -317,19 +375,103 @@ pub fn decompress_bc1(
     dst: &mut [u8],
     tables: &Bc1Tables,
 ) -> Result<usize, BcPackError> {
+    validate_decompress_envelope(BcPackMode::Bc1, src, dst.len())?;
     let lanes = decode_lanes(BcPackMode::Bc1, src, dst.len())?;
     bc1::reconstruct_bc1(&lanes, tables, dst)?;
     Ok(dst.len())
 }
 
-/// Top-level BCPack decompression entry point for DirectStorage integration.
+/// Decodes a `BC3` BCPack chunk from `src` and reconstructs exact `BC3` blocks into `dst`.
+pub fn decompress_bc3(
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &BcnTables,
+) -> Result<usize, BcPackError> {
+    validate_decompress_envelope(BcPackMode::Bc3, src, dst.len())?;
+    let lanes = decode_lanes(BcPackMode::Bc3, src, dst.len())?;
+    bcn::reconstruct_bc3(&lanes, tables, dst)?;
+    Ok(dst.len())
+}
+
+/// Decodes a `BC4` BCPack chunk from `src` and reconstructs exact `BC4` blocks into `dst`.
+pub fn decompress_bc4(
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &BcnTables,
+) -> Result<usize, BcPackError> {
+    validate_decompress_envelope(BcPackMode::Bc4, src, dst.len())?;
+    let lanes = decode_lanes(BcPackMode::Bc4, src, dst.len())?;
+    bcn::reconstruct_bc4(&lanes, tables, dst)?;
+    Ok(dst.len())
+}
+
+/// Decodes a `BC5` BCPack chunk from `src` and reconstructs exact `BC5` blocks into `dst`.
+pub fn decompress_bc5(
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &BcnTables,
+) -> Result<usize, BcPackError> {
+    validate_decompress_envelope(BcPackMode::Bc5, src, dst.len())?;
+    let lanes = decode_lanes(BcPackMode::Bc5, src, dst.len())?;
+    bcn::reconstruct_bc5(&lanes, tables, dst)?;
+    Ok(dst.len())
+}
+
+/// Decodes a `BC6H` BCPack chunk from `src` and reconstructs exact `BC6H` blocks into `dst`.
+pub fn decompress_bc6h(
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Bc6hTables,
+) -> Result<usize, BcPackError> {
+    validate_decompress_envelope(BcPackMode::Bc6h, src, dst.len())?;
+    let lanes = decode_lanes(BcPackMode::Bc6h, src, dst.len())?;
+    bc6h::reconstruct_bc6h(&lanes, tables, dst)?;
+    Ok(dst.len())
+}
+
+/// Decodes a `BC7` BCPack chunk from `src` and reconstructs exact `BC7` blocks into `dst`.
+pub fn decompress_bc7(
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Bc7Tables,
+) -> Result<usize, BcPackError> {
+    validate_decompress_envelope(BcPackMode::Bc7, src, dst.len())?;
+    let lanes = decode_lanes(BcPackMode::Bc7, src, dst.len())?;
+    bc7::reconstruct_bc7(&lanes, tables, dst)?;
+    Ok(dst.len())
+}
+
+/// Dispatches BCPack decompression across all six documented modes using caller-supplied
+/// runtime [`BcPackTables`].
+///
+/// Rejects [`BcPackMode::Bc2`] with [`BcPackError::UnsupportedMode`] and mode/table mismatches
+/// with [`BcPackError::MissingTables`].
+pub fn decompress_with_tables(
+    mode: BcPackMode,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &BcPackTables<'_>,
+) -> Result<usize, BcPackError> {
+    match (mode, tables) {
+        (BcPackMode::Bc1, BcPackTables::Bc1(t)) => decompress_bc1(src, dst, t),
+        (BcPackMode::Bc2, _) => Err(BcPackError::UnsupportedMode(mode.as_raw())),
+        (BcPackMode::Bc3, BcPackTables::Bc3(t)) => decompress_bc3(src, dst, t),
+        (BcPackMode::Bc4, BcPackTables::Bc4(t)) => decompress_bc4(src, dst, t),
+        (BcPackMode::Bc5, BcPackTables::Bc5(t)) => decompress_bc5(src, dst, t),
+        (BcPackMode::Bc6h, BcPackTables::Bc6h(t)) => decompress_bc6h(src, dst, t),
+        (BcPackMode::Bc7, BcPackTables::Bc7(t)) => decompress_bc7(src, dst, t),
+        _ => Err(BcPackError::MissingTables),
+    }
+}
+
+/// Top-level `BC1` convenience entry point preserved for backwards compatibility.
 ///
 /// Validates `mode`, `src`, and exact `dst.len()`. For [`BcPackMode::Bc1`], requires runtime
 /// `tables` and writes the exact reconstructed `BC1` blocks into `dst`, returning `Ok(dst.len())`.
 ///
-/// For `BC3`, `BC4`, `BC5`, `BC6H`, and `BC7`, block reconstruction is tracked as a follow-up
-/// slice so this function fails closed with [`BcPackError::UnsupportedMode`]; use
-/// [`decode_lanes`] to decode their entropy lanes directly.
+/// For `BC3`, `BC4`, `BC5`, `BC6H`, and `BC7`, use [`decompress_with_tables`] or the per-mode
+/// `decompress_bc*` helpers with caller-supplied runtime tables; this `BC1`-only helper fails
+/// closed with [`BcPackError::UnsupportedMode`].
 pub fn decompress(
     mode: BcPackMode,
     src: &[u8],
@@ -338,22 +480,7 @@ pub fn decompress(
 ) -> Result<usize, BcPackError> {
     match mode {
         BcPackMode::Bc1 => {
-            if src.is_empty() {
-                return Err(BcPackError::TruncatedInput);
-            }
-            let block_bytes = mode.block_bytes();
-            if dst.len() < block_bytes {
-                return Err(BcPackError::OutputTooSmall {
-                    expected: block_bytes,
-                    actual: dst.len(),
-                });
-            }
-            if !dst.len().is_multiple_of(block_bytes) {
-                return Err(BcPackError::OutputSizeMismatch {
-                    expected: (dst.len() / block_bytes) * block_bytes,
-                    actual: dst.len(),
-                });
-            }
+            validate_decompress_envelope(mode, src, dst.len())?;
             let Some(tables) = tables else {
                 return Err(BcPackError::MissingTables);
             };
