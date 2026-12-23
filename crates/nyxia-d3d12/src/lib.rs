@@ -91,7 +91,9 @@ pub use shader::{
 };
 pub use shader_disk_cache::{
     MAX_SHADER_CACHE_BYTES, MAX_SHADER_CACHE_UNCOMPRESSED_BYTES, SHADER_CACHE_FORMAT_VERSION,
-    SHADER_CACHE_HEADER_LEN, SHADER_CACHE_MAGIC, ShaderCacheHeaderInfo, ShaderDiskCacheLoadOutcome,
-    ShaderDiskCacheLoadStatus, ShaderDiskCacheSaveOutcome, inspect_shader_cache_header,
-    load_shader_cache_from_path, save_shader_cache_to_path, sibling_shader_cache_path,
+    SHADER_CACHE_HEADER_LEN, SHADER_CACHE_MAGIC, SHADER_CACHE_WAL_COMPACT_THRESHOLD_BYTES,
+    SHADER_CACHE_WAL_MAGIC, ShaderCacheHeaderInfo, ShaderDiskCacheLoadOutcome,
+    ShaderDiskCacheLoadStatus, ShaderDiskCacheSaveOutcome, checkpoint_shader_cache_to_path,
+    inspect_shader_cache_header, load_shader_cache_from_path, save_shader_cache_to_path,
+    sibling_shader_cache_path, sibling_shader_cache_wal_path,
 };

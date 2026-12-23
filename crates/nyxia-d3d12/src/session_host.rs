@@ -255,6 +255,7 @@ pub struct SessionHostGpu {
     session_token: HostToken,
     active_mappings: Mutex<HashMap<MappingKey, ActiveMapping>>,
     resources: Mutex<ResourceTracker>,
+    pipeline_creations: Arc<AtomicU64>,
 }
 
 impl SessionHostGpu {
@@ -275,7 +276,18 @@ impl SessionHostGpu {
             session_token,
             active_mappings: Mutex::new(HashMap::new()),
             resources: Mutex::new(ResourceTracker::default()),
+            pipeline_creations: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Return a shared counter incremented on every successful host pipeline creation.
+    ///
+    /// Used by persistent `VkPipelineCache` savers to skip redundant multi-GiB
+    /// `vkGetPipelineCacheData` serialization on clean exits where no new
+    /// pipelines were created since seeding.
+    #[must_use]
+    pub fn pipeline_creations_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.pipeline_creations)
     }
 
     /// Return a snapshot of live, peak, and cumulative host resource counters
@@ -700,6 +712,7 @@ impl HostGpu for SessionHostGpu {
         desc: &GraphicsPipelineDesc<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
         let id = self.require_inner()?.create_graphics_pipeline(desc)?;
+        self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
                 &mut t.graphics_pipelines,
@@ -728,6 +741,7 @@ impl HostGpu for SessionHostGpu {
         desc: &ComputePipelineDesc<'_>,
     ) -> GpuResult<ComputePipelineId> {
         let id = self.require_inner()?.create_compute_pipeline(desc)?;
+        self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
                 &mut t.compute_pipelines,
@@ -1046,6 +1060,7 @@ impl HostGpu for SessionHostGpu {
 
     fn create_mesh_pipeline(&self, desc: &MeshPipelineDesc<'_>) -> GpuResult<GraphicsPipelineId> {
         let id = self.require_inner()?.create_mesh_pipeline(desc)?;
+        self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
                 &mut t.graphics_pipelines,
@@ -1065,6 +1080,7 @@ impl HostGpu for SessionHostGpu {
         desc: &MeshPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
         let id = self.require_inner()?.create_mesh_pipeline_ex(desc)?;
+        self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
                 &mut t.graphics_pipelines,
@@ -1213,6 +1229,7 @@ impl HostGpu for SessionHostGpu {
         desc: &GraphicsPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
         let id = self.require_inner()?.create_graphics_pipeline_ex(desc)?;
+        self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
                 &mut t.graphics_pipelines,
