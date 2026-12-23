@@ -9,9 +9,10 @@ use crate::exports::{
 };
 use crate::heap::{ID3D12Heap, new_memory_heap};
 use crate::resource::{
-    GuestAllocation, ResourceHandle, XboxTextureGuestBacking, XboxTextureLayout,
-    XboxTextureStagingReaper, compute_xbox_texture_layout, new_reserved_resource_with_reaper,
-    new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_reaper,
+    DeferredTextureReaper, GuestAllocation, ResourceHandle, XboxTextureGuestBacking,
+    XboxTextureLayout, XboxTextureStagingReaper, compute_xbox_texture_layout,
+    new_reserved_resource_with_reaper, new_resource_with_guest_allocation_and_xbox_texture_backing,
+    new_resource_with_reaper,
 };
 use crate::trace::{
     CreateResourceFailureDiag, ResourceHeapDiag, ResourceInitialSpecDiag,
@@ -252,25 +253,40 @@ fn committed_buffer_import_eligible(
     address_u64 % alignment == 0 && footprint % alignment == 0
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_committed_buffer_with_guest(
     host: &Arc<dyn HostGpu>,
     allocator: Option<&Arc<dyn GuestResourceAllocator>>,
+    deferred_texture_reaper: &DeferredTextureReaper,
     active_host_imports: &crate::resource::ActiveHostImportRegistry,
     virtual_allocation_query: Option<&VirtualAllocationQueryCallback>,
     buf_desc: &BufferDesc,
     footprint: u64,
     attributes: u64,
 ) -> Result<(BufferId, Option<GuestAllocation>), CommittedBackingError> {
+    let create_host_buf = || match host.create_buffer(buf_desc) {
+        Ok(id) => Ok(id),
+        Err(GpuError::OutOfMemory) if deferred_texture_reaper.drain_live_for_oom(host.as_ref()) => {
+            host.create_buffer(buf_desc)
+        }
+        Err(err) => Err(err),
+    };
     let Some(allocator) = allocator else {
-        return host
-            .create_buffer(buf_desc)
+        return create_host_buf()
             .map(|id| (id, None))
             .map_err(CommittedBackingError::Host);
     };
     let size = usize::try_from(footprint).map_err(|_| CommittedBackingError::OutOfMemory)?;
-    match allocator.allocate(size, attributes) {
-        GuestAllocationOutcome::Skipped => host
-            .create_buffer(buf_desc)
+    let outcome = match allocator.allocate(size, attributes) {
+        GuestAllocationOutcome::Failed
+            if deferred_texture_reaper.drain_live_for_oom(host.as_ref()) =>
+        {
+            allocator.allocate(size, attributes)
+        }
+        other => other,
+    };
+    match outcome {
+        GuestAllocationOutcome::Skipped => create_host_buf()
             .map(|id| (id, None))
             .map_err(CommittedBackingError::Host),
         GuestAllocationOutcome::Failed => Err(CommittedBackingError::OutOfMemory),
@@ -302,11 +318,11 @@ pub(super) fn create_committed_buffer_with_guest(
                     Ok(id) => (Ok(id), Some(range_guard)),
                     Err(_) => {
                         drop(range_guard);
-                        (host.create_buffer(buf_desc), None)
+                        (create_host_buf(), None)
                     }
                 }
             } else {
-                (host.create_buffer(buf_desc), None)
+                (create_host_buf(), None)
             };
             match host_result {
                 Ok(buf_id) => {
@@ -461,13 +477,19 @@ pub(super) fn register_committed_xbox_texture_va(
 pub(super) fn create_committed_texture_with_guest(
     host: &Arc<dyn HostGpu>,
     allocator: Option<&Arc<dyn GuestResourceAllocator>>,
+    deferred_texture_reaper: &DeferredTextureReaper,
     tex_desc: &TextureDesc,
     footprint: u64,
     attributes: u64,
 ) -> Result<(TextureId, Option<GuestAllocation>), CommittedBackingError> {
-    let tex_id = host
-        .create_texture(tex_desc)
-        .map_err(CommittedBackingError::Host)?;
+    let tex_id = match host.create_texture(tex_desc) {
+        Ok(id) => id,
+        Err(GpuError::OutOfMemory) if deferred_texture_reaper.drain_live_for_oom(host.as_ref()) => {
+            host.create_texture(tex_desc)
+                .map_err(CommittedBackingError::Host)?
+        }
+        Err(err) => return Err(CommittedBackingError::Host(err)),
+    };
     let Some(allocator) = allocator else {
         return Ok((tex_id, None));
     };
@@ -475,7 +497,15 @@ pub(super) fn create_committed_texture_with_guest(
         host.destroy_texture(tex_id);
         return Err(CommittedBackingError::OutOfMemory);
     };
-    match allocator.allocate(size, attributes) {
+    let outcome = match allocator.allocate(size, attributes) {
+        GuestAllocationOutcome::Failed
+            if deferred_texture_reaper.drain_live_for_oom(host.as_ref()) =>
+        {
+            allocator.allocate(size, attributes)
+        }
+        other => other,
+    };
+    match outcome {
         GuestAllocationOutcome::Skipped => Ok((tex_id, None)),
         GuestAllocationOutcome::Failed => {
             host.destroy_texture(tex_id);
@@ -1054,6 +1084,7 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
             match create_committed_buffer_with_guest(
                 &dev.state.host,
                 allocator,
+                &dev.state.deferred_texture_reaper,
                 &dev.state.active_host_imports,
                 dev.state.virtual_allocation_query.as_ref(),
                 &buf_desc,
@@ -1094,6 +1125,7 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
             match create_committed_texture_with_guest(
                 &dev.state.host,
                 allocator,
+                &dev.state.deferred_texture_reaper,
                 &tex_desc,
                 footprint,
                 attributes,
@@ -1619,6 +1651,7 @@ unsafe fn create_committed_resource_public_inner(
         GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
             &dev.state.host,
             allocator,
+            &dev.state.deferred_texture_reaper,
             &dev.state.active_host_imports,
             dev.state.virtual_allocation_query.as_ref(),
             &buf_desc,
@@ -1658,6 +1691,7 @@ unsafe fn create_committed_resource_public_inner(
             match create_committed_texture_with_guest(
                 &dev.state.host,
                 allocator,
+                &dev.state.deferred_texture_reaper,
                 &tex_desc,
                 footprint,
                 attributes,

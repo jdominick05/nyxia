@@ -614,6 +614,9 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
     if device_origin == DeviceOrigin::Xbox {
         descriptors.set_memory_hooks(virtual_allocation_query.clone(), memory_pinner.clone());
     }
+    let deferred_texture_reaper = Arc::new(DeferredTextureReaper::with_descriptors(
+        Arc::downgrade(&descriptors),
+    ));
     let dev = ComObject::new(
         vtbl,
         DeviceState {
@@ -627,7 +630,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             xbox_inline_textures: Mutex::new(HashMap::new()),
             xbox_inline_texture_views: Mutex::new(Vec::new()),
             deferred_view_reaper: Arc::new(DeferredTextureViewReaper::new()),
-            deferred_texture_reaper: Arc::new(DeferredTextureReaper::new()),
+            deferred_texture_reaper,
             event_signaler,
             virtual_allocation_query,
             resource_allocator,

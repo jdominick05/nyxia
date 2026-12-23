@@ -36,7 +36,10 @@ pub use dual_depth_uav::{
     DirtyState, DualDepthUavRegistry, DualDepthUavState, DualPlaneCompanions, PlaneSync,
     SubresourceSync,
 };
-pub use reaper::DeferredTextureReaper;
+pub use reaper::{
+    DEFAULT_LIVE_RECLAIM_BYTES_WATERMARK, DEFAULT_LIVE_RECLAIM_COUNT_WATERMARK,
+    DeferredTextureReaper,
+};
 pub(crate) use reaper::{RetiredTexture, destroy_retired_texture, fail_closed_retired_texture};
 #[allow(unused_imports)]
 pub(crate) use upload::is_writable_page_protection;
@@ -1062,6 +1065,7 @@ impl Drop for ResourceInner {
                 }
                 let retired = RetiredTexture {
                     id,
+                    estimated_bytes: self.tracked_live_bytes,
                     companion_textures,
                     staging_buffer,
                     xbox_texture_backing,

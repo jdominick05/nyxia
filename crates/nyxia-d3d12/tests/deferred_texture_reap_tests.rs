@@ -1590,3 +1590,468 @@ fn reaper_drain_after_quiesce_is_idempotent_and_fence_sentinel_paths_run_cleanly
     drop(dev);
     assert_eq!(host.created_views().len(), host.destroyed_views().len());
 }
+
+#[test]
+fn live_threshold_drain_scrubs_bindless_descriptors_and_xbox_tokens_without_invalid_handle() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let host = Arc::new(GantryBindlessValidationHost::new(Arc::clone(&events)));
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+    let allocator = RecordingGuestAllocator::new(
+        [0x8100_0000usize, 0x8200_0000usize, 0x8300_0000usize],
+        Arc::clone(&events),
+    );
+    let dev_ptr = create_xbox_device_with_context(
+        Arc::clone(&host_dyn),
+        Some(Arc::clone(&allocator) as Arc<dyn GuestResourceAllocator>),
+        None,
+    );
+    let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+    let dvt = unsafe { &*dev.vtbl };
+    // Trigger automatic live reclaim once 2 retired textures accumulate.
+    dev.state
+        .deferred_texture_reaper
+        .set_live_reclaim_watermarks(0, 2);
+
+    let queue = create_queue(dev_ptr);
+    let (alloc1, cl1) = create_allocator_and_list(dev_ptr);
+    let (alloc2, cl2) = create_allocator_and_list(dev_ptr);
+    let (rs, pso1, pso2) = create_bindless_compute_rs_and_psos(&host_dyn, 4);
+
+    let tex_a = create_committed_texture(
+        dev_ptr,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let tex_b = create_committed_texture(
+        dev_ptr,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let tex_c = create_committed_texture(
+        dev_ptr,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let ResourceHandle::Texture { id: id_a, .. } = resource_obj(tex_a).state.inner.handle else {
+        panic!("expected texture");
+    };
+    let ResourceHandle::Texture { id: id_b, .. } = resource_obj(tex_b).state.inner.handle else {
+        panic!("expected texture");
+    };
+    let ResourceHandle::Texture { id: id_c, .. } = resource_obj(tex_c).state.inner.handle else {
+        panic!("expected texture");
+    };
+
+    let sv_heap = create_descriptor_heap(
+        dev_ptr,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    );
+    let staging_heap = create_descriptor_heap(
+        dev_ptr,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    );
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 0,
+        num_elements_or_mips: 1,
+        structure_byte_stride: 0,
+    };
+    unsafe {
+        (dvt.create_shader_resource_view)(dev_ptr, tex_a, &srv_desc, heap_cpu_handle(sv_heap, 0));
+        (dvt.create_shader_resource_view)(dev_ptr, tex_b, &srv_desc, heap_cpu_handle(sv_heap, 1));
+        (dvt.create_shader_resource_view)(dev_ptr, tex_c, &srv_desc, heap_cpu_handle(sv_heap, 2));
+        (dvt.create_shader_resource_view)(
+            dev_ptr,
+            tex_a,
+            &srv_desc,
+            heap_cpu_handle(staging_heap, 0),
+        );
+    }
+
+    // Snapshot the raw 32-byte Xbox CPU descriptor token for `tex_a` before reclamation, and also
+    // raw-copy it into `sv_heap[3]` like an Xbox title doing CPU memcpy into a bindless heap.
+    let saved_raw_token: [u64; 4] =
+        unsafe { std::ptr::read(heap_cpu_handle(staging_heap, 0).ptr as *const [u64; 4]) };
+    assert_ne!(saved_raw_token[0], 0, "Xbox SRV must emit opaque token");
+    unsafe {
+        std::ptr::write(
+            heap_cpu_handle(sv_heap, 3).ptr as *mut [u64; 4],
+            saved_raw_token,
+        );
+    }
+
+    // Open `cl1` and bind the 4-slot bindless range covering `tex_a`, `tex_b`, `tex_c`, and the
+    // raw-copied `tex_a` token in slot 3.
+    let cvt1 = unsafe { &*cmdlist_obj(cl1).vtbl };
+    let heaps = [sv_heap];
+    unsafe {
+        (cvt1.set_descriptor_heaps)(cl1, 1, heaps.as_ptr());
+        (cvt1.set_compute_root_signature)(cl1, rs);
+        (cvt1.set_compute_root_descriptor_table)(cl1, 0, heap_gpu_handle(sv_heap, 0));
+        (cvt1.set_pipeline_state)(cl1, pso1);
+        (cvt1.dispatch)(cl1, 1, 1, 1);
+    }
+
+    // Release `tex_a`: below count watermark (1 < 2), so no live drain yet.
+    assert_eq!(unsafe { com_release(tex_a) }, 0);
+    assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 1);
+    assert!(dev.state.deferred_texture_reaper.pending_bytes() > 0);
+    assert_eq!(host.wait_idle_calls(), 0);
+    assert!(host.destroyed_textures().is_empty());
+    assert!(allocator.frees().is_empty());
+
+    // Release `tex_b`: hits count watermark (2 >= 2), triggering automatic `drain_live`!
+    assert_eq!(unsafe { com_release(tex_b) }, 0);
+    assert_eq!(host.wait_idle_calls(), 1);
+    assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 0);
+    assert_eq!(dev.state.deferred_texture_reaper.pending_bytes(), 0);
+    let destroyed_now = host.destroyed_textures();
+    assert!(destroyed_now.contains(&id_a));
+    assert!(destroyed_now.contains(&id_b));
+    assert!(!destroyed_now.contains(&id_c));
+    assert_eq!(allocator.frees(), vec![0x8100_0000, 0x8200_0000]);
+
+    // Simulate a guest re-copying the stale saved raw Xbox token of destroyed `tex_a` into
+    // `sv_heap[3]` after live reclamation; token invalidation must prevent re-materialization!
+    unsafe {
+        std::ptr::write(
+            heap_cpu_handle(sv_heap, 3).ptr as *mut [u64; 4],
+            saved_raw_token,
+        );
+    }
+
+    // Already-open `cl1` must continue cleanly without `InvalidHandle`.
+    unsafe {
+        (cvt1.set_pipeline_state)(cl1, pso2);
+        (cvt1.dispatch)(cl1, 2, 1, 1);
+        assert_eq!((cvt1.close)(cl1), S_OK);
+    }
+    assert_eq!(cmdlist_obj(cl1).state.last_recorded_error_op(), None);
+    assert_eq!(cmdlist_obj(cl1).state.last_recorded_error_reason(), None);
+
+    // A brand-new command list `cl2` binding the same bindless range (including stale raw token in
+    // slot 3) must ALSO record, close, and submit cleanly with zero `InvalidHandle`.
+    let cvt2 = unsafe { &*cmdlist_obj(cl2).vtbl };
+    unsafe {
+        (cvt2.set_descriptor_heaps)(cl2, 1, heaps.as_ptr());
+        (cvt2.set_compute_root_signature)(cl2, rs);
+        (cvt2.set_compute_root_descriptor_table)(cl2, 0, heap_gpu_handle(sv_heap, 0));
+        (cvt2.set_pipeline_state)(cl2, pso2);
+        (cvt2.dispatch)(cl2, 3, 1, 1);
+        assert_eq!((cvt2.close)(cl2), S_OK);
+    }
+    assert_eq!(cmdlist_obj(cl2).state.last_recorded_error_op(), None);
+
+    let qvt = unsafe { &*queue_obj(queue).vtbl };
+    let lists = [cl1, cl2];
+    unsafe {
+        (qvt.execute_command_lists)(queue, 2, lists.as_ptr());
+    }
+    assert_eq!(host.dispatches_recorded().len(), 3);
+
+    // Verify `drain_live` kept the reaper OPEN: releasing `tex_c` retires it (1 < 2) without a
+    // second wait_idle until `DeviceState::drop`.
+    assert_eq!(unsafe { com_release(tex_c) }, 0);
+    assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 1);
+    assert_eq!(host.wait_idle_calls(), 1);
+    assert!(!host.destroyed_textures().contains(&id_c));
+
+    unsafe {
+        assert_eq!(com_release(cl1), 0);
+        assert_eq!(com_release(cl2), 0);
+        assert_eq!(com_release(alloc1), 0);
+        assert_eq!(com_release(alloc2), 0);
+        assert_eq!(com_release(queue), 0);
+        assert_eq!(com_release(pso1), 0);
+        assert_eq!(com_release(pso2), 0);
+        assert_eq!(com_release(rs), 0);
+        assert_eq!(com_release(sv_heap), 0);
+        assert_eq!(com_release(staging_heap), 0);
+        assert_eq!(com_release(dev_ptr), 0);
+    }
+    assert_eq!(host.wait_idle_calls(), 2);
+    assert!(host.destroyed_textures().contains(&id_c));
+    assert_eq!(
+        allocator.frees(),
+        vec![0x8100_0000, 0x8200_0000, 0x8300_0000]
+    );
+    assert!(host.live_textures().is_empty());
+}
+
+struct PoolLimitedGuestAllocator {
+    free_slots: Mutex<Vec<usize>>,
+    live_slots: Mutex<HashSet<usize>>,
+    alloc_calls: AtomicUsize,
+    free_calls: AtomicUsize,
+}
+
+impl PoolLimitedGuestAllocator {
+    fn new(slots: impl IntoIterator<Item = usize>) -> Arc<Self> {
+        let mut v: Vec<usize> = slots.into_iter().collect();
+        v.reverse();
+        Arc::new(Self {
+            free_slots: Mutex::new(v),
+            live_slots: Mutex::new(HashSet::new()),
+            alloc_calls: AtomicUsize::new(0),
+            free_calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl GuestResourceAllocator for PoolLimitedGuestAllocator {
+    fn allocate(&self, _size: usize, _attributes: u64) -> GuestAllocationOutcome {
+        self.alloc_calls.fetch_add(1, Ordering::AcqRel);
+        let Some(addr) = self.free_slots.lock().unwrap().pop() else {
+            return GuestAllocationOutcome::Failed;
+        };
+        assert!(self.live_slots.lock().unwrap().insert(addr));
+        GuestAllocationOutcome::Allocated(addr)
+    }
+
+    fn free(&self, address: usize, _attributes: u64) {
+        self.free_calls.fetch_add(1, Ordering::AcqRel);
+        assert!(self.live_slots.lock().unwrap().remove(&address));
+        self.free_slots.lock().unwrap().push(address);
+    }
+}
+
+#[test]
+fn committed_create_retries_after_drain_live_on_guest_allocator_oom() {
+    use nyxia_d3d12::com::E_OUTOFMEMORY;
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let host = Arc::new(GantryBindlessValidationHost::new(events));
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+    let pool = PoolLimitedGuestAllocator::new([0x9100_0000usize, 0x9200_0000usize]);
+
+    let dev_ptr = create_xbox_device_with_context(
+        Arc::clone(&host_dyn),
+        Some(Arc::clone(&pool) as Arc<dyn GuestResourceAllocator>),
+        None,
+    );
+    let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+    let dvt = unsafe { &*dev.vtbl };
+
+    let queue = create_queue(dev_ptr);
+    let (alloc, cl) = create_allocator_and_list(dev_ptr);
+    let (rs, pso1, pso2) = create_bindless_compute_rs_and_psos(&host_dyn, 2);
+    let sv_heap = create_descriptor_heap(
+        dev_ptr,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    );
+
+    // Fill both pool slots with T1 and T2 and bind their SRVs in an open bindless command list.
+    let t1 = create_committed_texture(
+        dev_ptr,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let t2 = create_committed_texture(
+        dev_ptr,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 0,
+        num_elements_or_mips: 1,
+        structure_byte_stride: 0,
+    };
+    unsafe {
+        (dvt.create_shader_resource_view)(dev_ptr, t1, &srv_desc, heap_cpu_handle(sv_heap, 0));
+        (dvt.create_shader_resource_view)(dev_ptr, t2, &srv_desc, heap_cpu_handle(sv_heap, 1));
+    }
+    let cvt = unsafe { &*cmdlist_obj(cl).vtbl };
+    let heaps = [sv_heap];
+    unsafe {
+        (cvt.set_descriptor_heaps)(cl, 1, heaps.as_ptr());
+        (cvt.set_compute_root_signature)(cl, rs);
+        (cvt.set_compute_root_descriptor_table)(cl, 0, heap_gpu_handle(sv_heap, 0));
+        (cvt.set_pipeline_state)(cl, pso1);
+        (cvt.dispatch)(cl, 1, 1, 1);
+    }
+
+    // Release T1: below the 256 MiB / 512 default watermark, so T1's guest VA is still retired.
+    assert_eq!(unsafe { com_release(t1) }, 0);
+    assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 1);
+    assert_eq!(pool.free_calls.load(Ordering::Acquire), 0);
+
+    // Creating T3 hits GuestAllocationOutcome::Failed on attempt 1 -> triggers drain_live_for_oom
+    // -> scrubs T1's descriptor, frees T1's pool slot, and succeeds on retry!
+    let t3 = create_committed_texture(
+        dev_ptr,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    assert_eq!(host.wait_idle_calls(), 1);
+    assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 0);
+    assert_eq!(pool.free_calls.load(Ordering::Acquire), 1);
+
+    // Open bindless command list `cl` stays 100% valid after OOM live reclaim.
+    unsafe {
+        (cvt.set_pipeline_state)(cl, pso2);
+        (cvt.dispatch)(cl, 2, 1, 1);
+        assert_eq!((cvt.close)(cl), S_OK);
+    }
+    assert_eq!(cmdlist_obj(cl).state.last_recorded_error_op(), None);
+    let qvt = unsafe { &*queue_obj(queue).vtbl };
+    let lists = [cl];
+    unsafe {
+        (qvt.execute_command_lists)(queue, 1, lists.as_ptr());
+    }
+    assert_eq!(host.dispatches_recorded().len(), 2);
+
+    // Release T2, then create a committed buffer B1: buffer path also drains retired textures on
+    // guest-allocator OOM and succeeds on retry.
+    assert_eq!(unsafe { com_release(t2) }, 0);
+    assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 1);
+    let hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+    let bdesc = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
+    let mut b1 = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_committed_resource)(
+                dev_ptr,
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &bdesc,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut b1,
+            )
+        },
+        S_OK
+    );
+    assert!(!b1.is_null());
+    assert_eq!(host.wait_idle_calls(), 2);
+    assert_eq!(pool.free_calls.load(Ordering::Acquire), 2);
+
+    // With both pool slots genuinely LIVE (pending_count == 0), creating T4 returns E_OUTOFMEMORY
+    // without issuing a redundant wait_idle().
+    let tdesc = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        16,
+        16,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    let mut t4 = std::ptr::null_mut();
+    let hr = unsafe {
+        (dvt.create_committed_resource)(
+            dev_ptr,
+            &hp,
+            D3D12_HEAP_FLAG_NONE,
+            &tdesc,
+            D3D12_RESOURCE_STATE_COMMON,
+            std::ptr::null(),
+            &IID_ID3D12RESOURCE,
+            &mut t4,
+        )
+    };
+    assert_eq!(hr, E_OUTOFMEMORY);
+    assert!(t4.is_null());
+    assert_eq!(host.wait_idle_calls(), 2);
+
+    unsafe {
+        assert_eq!(com_release(cl), 0);
+        assert_eq!(com_release(alloc), 0);
+        assert_eq!(com_release(queue), 0);
+        assert_eq!(com_release(pso1), 0);
+        assert_eq!(com_release(pso2), 0);
+        assert_eq!(com_release(rs), 0);
+        assert_eq!(com_release(sv_heap), 0);
+        assert_eq!(com_release(b1), 0);
+        assert_eq!(com_release(t3), 0);
+        assert_eq!(com_release(dev_ptr), 0);
+    }
+    assert!(pool.live_slots.lock().unwrap().is_empty());
+    assert!(host.live_textures().is_empty());
+}
+
+#[test]
+fn live_byte_watermark_reclaims_and_live_wait_idle_failure_fails_closed() {
+    // Part A: Byte watermark alone triggers automatic live reclaim.
+    {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(GantryBindlessValidationHost::new(events));
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let dev = create_device(Arc::clone(&host_dyn));
+        let dev_ptr = dev.as_void_ptr();
+        // 16x16 RGBA8 = 1024 bytes; set byte watermark to 1024 with count axis disabled (0).
+        dev.state
+            .deferred_texture_reaper
+            .set_live_reclaim_watermarks(1024, 0);
+
+        let tex = create_committed_texture(
+            dev_ptr,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        assert_eq!(unsafe { com_release(tex) }, 0);
+        assert_eq!(host.wait_idle_calls(), 1);
+        assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 0);
+        assert_eq!(dev.state.deferred_texture_reaper.pending_bytes(), 0);
+        assert_eq!(host.destroyed_textures().len(), 1);
+        drop(dev);
+        assert_eq!(host.wait_idle_calls(), 1);
+    }
+
+    // Part B: `drain_live` wait_idle failure fails closed, leaks guest alloc, and suppresses retries.
+    {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(GantryBindlessValidationHost::new(Arc::clone(&events)));
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let allocator =
+            RecordingGuestAllocator::new([0x9300_0000usize, 0x9400_0000usize], Arc::clone(&events));
+        let dev_ptr = create_xbox_device_with_context(
+            Arc::clone(&host_dyn),
+            Some(Arc::clone(&allocator) as Arc<dyn GuestResourceAllocator>),
+            None,
+        );
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        let t1 = create_committed_texture(
+            dev_ptr,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let t2 = create_committed_texture(
+            dev_ptr,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        assert_eq!(unsafe { com_release(t1) }, 0);
+        assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 1);
+
+        host.set_fail_wait_idle(true);
+        assert_eq!(dev.state.deferred_texture_reaper.drain_live(&*host_dyn), 0);
+        assert_eq!(host.wait_idle_calls(), 1);
+        assert!(host.destroyed_textures().is_empty());
+        assert!(allocator.frees().is_empty());
+
+        // Subsequent drops and device teardown stay fail-closed without retrying wait_idle.
+        assert_eq!(unsafe { com_release(t2) }, 0);
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+        assert_eq!(host.wait_idle_calls(), 1);
+        assert!(host.destroyed_textures().is_empty());
+        assert!(allocator.frees().is_empty());
+    }
+}

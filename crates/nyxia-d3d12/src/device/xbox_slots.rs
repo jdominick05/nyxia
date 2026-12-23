@@ -1358,6 +1358,10 @@ pub(super) unsafe fn xbox_create_shader_resource_view_x_inner(
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .push(view_id);
+            } else {
+                dev.state
+                    .deferred_texture_reaper
+                    .register_child_view(target_id, view_id);
             }
             emit_trace(
                 entry_is_depth,
@@ -1909,6 +1913,10 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .push(view_id);
+            } else {
+                dev.state
+                    .deferred_texture_reaper
+                    .register_child_view(target_id, view_id);
             }
             emit_trace(
                 entry_is_depth,
@@ -3012,6 +3020,7 @@ unsafe fn xbox_create_committed_resource3_inner(
         GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
             &dev.state.host,
             allocator,
+            &dev.state.deferred_texture_reaper,
             &dev.state.active_host_imports,
             dev.state.virtual_allocation_query.as_ref(),
             &buf_desc,
@@ -3052,6 +3061,7 @@ unsafe fn xbox_create_committed_resource3_inner(
             match create_committed_texture_with_guest(
                 &dev.state.host,
                 allocator,
+                &dev.state.deferred_texture_reaper,
                 &tex_desc,
                 footprint,
                 attributes,
