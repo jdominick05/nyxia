@@ -29,14 +29,19 @@ pub(crate) struct RetiredTexture {
     pub(crate) guest_allocation: Option<GuestAllocation>,
 }
 
-/// Destroy a single retired texture and its associated companion/staging/guest resources.
+/// Destroy the host GPU handles of a single retired texture and return any owned
+/// [`GuestAllocation`] that is safe to free once caller locks are dropped.
 ///
 /// Must be called only after the host GPU is quiescent (or for an unexposed/detached texture
 /// that was never shared with device descriptor heaps or command lists). Companion textures and
 /// dual-depth staging buffers are always destroyed unconditionally; if an attached
 /// [`XboxTextureGuestBacking`] fails its upload-fence wait, fails closed by skipping primary
-/// `destroy_texture(entry.id)` and intentionally leaking any associated [`GuestAllocation`].
-pub(crate) fn destroy_retired_texture(host: &dyn HostGpu, mut entry: RetiredTexture) {
+/// `destroy_texture(entry.id)` and intentionally leaking any associated [`GuestAllocation`]
+/// (returning `None`).
+fn destroy_retired_texture_host_resources(
+    host: &dyn HostGpu,
+    mut entry: RetiredTexture,
+) -> Option<GuestAllocation> {
     let can_destroy_texture = entry
         .xbox_texture_backing
         .take()
@@ -49,11 +54,25 @@ pub(crate) fn destroy_retired_texture(host: &dyn HostGpu, mut entry: RetiredText
     }
     if can_destroy_texture {
         host.destroy_texture(entry.id);
+        entry.guest_allocation.take()
+    } else {
         if let Some(allocation) = entry.guest_allocation.take() {
-            allocation.free();
+            std::mem::forget(allocation);
         }
-    } else if let Some(allocation) = entry.guest_allocation.take() {
-        std::mem::forget(allocation);
+        None
+    }
+}
+
+/// Destroy a single retired texture and its associated companion/staging/guest resources.
+///
+/// Must be called only after the host GPU is quiescent (or for an unexposed/detached texture
+/// that was never shared with device descriptor heaps or command lists). Companion textures and
+/// dual-depth staging buffers are always destroyed unconditionally; if an attached
+/// [`XboxTextureGuestBacking`] fails its upload-fence wait, fails closed by skipping primary
+/// `destroy_texture(entry.id)` and intentionally leaking any associated [`GuestAllocation`].
+pub(crate) fn destroy_retired_texture(host: &dyn HostGpu, entry: RetiredTexture) {
+    if let Some(allocation) = destroy_retired_texture_host_resources(host, entry) {
+        allocation.free();
     }
 }
 
@@ -261,31 +280,50 @@ impl DeferredTextureReaper {
     /// descriptor heaps and Xbox descriptor tokens, and destroy those retired textures + free
     /// their guest allocations while keeping this reaper **open** for future retirements.
     ///
+    /// Owned guest allocations are freed **after** dropping `drain_lock` so a title `XMemFree`
+    /// hook that re-enters D3D12 resource creation or release on the calling thread cannot
+    /// deadlock on `drain_lock`.
+    ///
     /// Returns the number of retired textures reclaimed by this call. Fails closed (marking
     /// quiescence failed, leaking guest allocations, and skipping destroys/scrubs) if
     /// [`HostGpu::wait_idle`] returns an error.
     pub fn drain_live(&self, host: &dyn HostGpu) -> usize {
-        let _drain_guard = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.drain_live_locked(host)
+        let (reclaimed, to_free) = {
+            let _drain_guard = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
+            self.drain_live_locked(host)
+        };
+        for allocation in to_free {
+            allocation.free();
+        }
+        reclaimed
     }
 
     /// Attempt to reclaim retired textures and guest allocations during an OOM retry path.
     ///
     /// Returns `true` if this call (or a concurrent in-flight `drain_live` that finished while
     /// this caller waited on `drain_lock`) successfully reclaimed at least one retired texture.
+    /// Owned guest allocations reclaimed by this call are freed after dropping `drain_lock` and
+    /// before returning so the caller's retry observes the released guest VAs without risking
+    /// re-entrant deadlock on `drain_lock`.
     pub(crate) fn drain_live_for_oom(&self, host: &dyn HostGpu) -> bool {
         let epoch_before = self.reclaim_epoch.load(Ordering::Acquire);
-        let _drain_guard = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let reclaimed = self.drain_live_locked(host);
-        let epoch_after = self.reclaim_epoch.load(Ordering::Acquire);
+        let (reclaimed, to_free, epoch_after) = {
+            let _drain_guard = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let (reclaimed, to_free) = self.drain_live_locked(host);
+            let epoch_after = self.reclaim_epoch.load(Ordering::Acquire);
+            (reclaimed, to_free, epoch_after)
+        };
+        for allocation in to_free {
+            allocation.free();
+        }
         reclaimed > 0 || epoch_after > epoch_before
     }
 
-    fn drain_live_locked(&self, host: &dyn HostGpu) -> usize {
+    fn drain_live_locked(&self, host: &dyn HostGpu) -> (usize, Vec<GuestAllocation>) {
         let (entries, dead_views) = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.quiesce_failed || inner.closed || inner.detached || inner.retired.is_empty() {
-                return 0;
+                return (0, Vec::new());
             }
             let entries = std::mem::take(&mut inner.retired);
             inner.retired_bytes = 0;
@@ -301,18 +339,21 @@ impl DeferredTextureReaper {
             for entry in entries {
                 fail_closed_retired_texture(entry);
             }
-            return 0;
+            return (0, Vec::new());
         }
         if !dead_views.is_empty()
             && let Some(descriptors) = self.descriptors.as_ref().and_then(Weak::upgrade)
         {
             let _ = descriptors.scrub_texture_views(host, &dead_views);
         }
+        let mut to_free = Vec::new();
         for entry in entries {
-            destroy_retired_texture(host, entry);
+            if let Some(allocation) = destroy_retired_texture_host_resources(host, entry) {
+                to_free.push(allocation);
+            }
         }
         self.reclaim_epoch.fetch_add(1, Ordering::AcqRel);
-        count
+        (count, to_free)
     }
 
     /// Take all pending retired textures for device teardown and mark this reaper closed.
@@ -908,5 +949,138 @@ mod tests {
         assert!(host.destroyed_buffers.lock().unwrap().contains(&staging_id));
         assert!(allocator.frees.lock().unwrap().is_empty());
         drop(guest);
+    }
+
+    #[test]
+    fn drain_live_and_oom_drop_drain_lock_before_guest_allocator_free() {
+        use std::sync::atomic::AtomicBool;
+
+        struct ReentrantAllocator {
+            host: Arc<dyn HostGpu>,
+            reaper: Arc<DeferredTextureReaper>,
+            nested_tex: Mutex<Option<TextureId>>,
+            reentered_empty_oom: AtomicBool,
+            reentered_live_reclaimed: AtomicU64,
+            frees: Mutex<Vec<usize>>,
+        }
+
+        impl GuestResourceAllocator for ReentrantAllocator {
+            fn allocate(&self, _size: usize, _attributes: u64) -> GuestAllocationOutcome {
+                GuestAllocationOutcome::Skipped
+            }
+
+            fn free(&self, address: usize, _attributes: u64) {
+                self.frees.lock().unwrap().push(address);
+                if let Some(nested_id) = self.nested_tex.lock().unwrap().take() {
+                    // Re-entering `drain_live_for_oom` on an empty queue must neither deadlock
+                    // on `drain_lock` nor report a spurious reclamation from the outer epoch.
+                    let empty_oom = self.reaper.drain_live_for_oom(&*self.host);
+                    self.reentered_empty_oom.store(empty_oom, Ordering::SeqCst);
+
+                    // Retiring and draining another texture from inside the `free()` hook must
+                    // also succeed without deadlocking on `drain_lock`.
+                    self.reaper.retire_or_drain_on_resource_drop(
+                        &*self.host,
+                        RetiredTexture {
+                            id: nested_id,
+                            estimated_bytes: 16,
+                            companion_textures: [None, None],
+                            staging_buffer: None,
+                            xbox_texture_backing: None,
+                            guest_allocation: None,
+                        },
+                    );
+                    let reclaimed = self.reaper.drain_live(&*self.host);
+                    self.reentered_live_reclaimed
+                        .store(reclaimed as u64, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let host = Arc::new(MockHost::new());
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let tex_desc = TextureDesc::texture_2d(
+            2,
+            2,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                ..TextureUsage::NONE
+            },
+        );
+        let tex_a = host.create_texture(&tex_desc).unwrap();
+        let tex_b = host.create_texture(&tex_desc).unwrap();
+        let tex_c = host.create_texture(&tex_desc).unwrap();
+        let tex_d = host.create_texture(&tex_desc).unwrap();
+
+        let reaper = Arc::new(DeferredTextureReaper::new());
+        reaper.set_live_reclaim_watermarks(0, 0);
+
+        // 1. Re-entrancy during `drain_live`.
+        let alloc_live = Arc::new(ReentrantAllocator {
+            host: Arc::clone(&host_dyn),
+            reaper: Arc::clone(&reaper),
+            nested_tex: Mutex::new(Some(tex_b)),
+            reentered_empty_oom: AtomicBool::new(true),
+            reentered_live_reclaimed: AtomicU64::new(0),
+            frees: Mutex::new(Vec::new()),
+        });
+        reaper.retire_or_drain_on_resource_drop(
+            &*host_dyn,
+            RetiredTexture {
+                id: tex_a,
+                estimated_bytes: 16,
+                companion_textures: [None, None],
+                staging_buffer: None,
+                xbox_texture_backing: None,
+                guest_allocation: Some(GuestAllocation::new(
+                    Arc::clone(&alloc_live) as Arc<dyn GuestResourceAllocator>,
+                    0x1000,
+                    0,
+                    false,
+                )),
+            },
+        );
+        assert_eq!(reaper.drain_live(&*host_dyn), 1);
+        assert_eq!(*alloc_live.frees.lock().unwrap(), vec![0x1000]);
+        assert!(!alloc_live.reentered_empty_oom.load(Ordering::SeqCst));
+        assert_eq!(
+            alloc_live.reentered_live_reclaimed.load(Ordering::SeqCst),
+            1
+        );
+        assert!(host.texture_desc(tex_a).is_err());
+        assert!(host.texture_desc(tex_b).is_err());
+
+        // 2. Re-entrancy during `drain_live_for_oom`.
+        let alloc_oom = Arc::new(ReentrantAllocator {
+            host: Arc::clone(&host_dyn),
+            reaper: Arc::clone(&reaper),
+            nested_tex: Mutex::new(Some(tex_d)),
+            reentered_empty_oom: AtomicBool::new(true),
+            reentered_live_reclaimed: AtomicU64::new(0),
+            frees: Mutex::new(Vec::new()),
+        });
+        reaper.retire_or_drain_on_resource_drop(
+            &*host_dyn,
+            RetiredTexture {
+                id: tex_c,
+                estimated_bytes: 16,
+                companion_textures: [None, None],
+                staging_buffer: None,
+                xbox_texture_backing: None,
+                guest_allocation: Some(GuestAllocation::new(
+                    Arc::clone(&alloc_oom) as Arc<dyn GuestResourceAllocator>,
+                    0x2000,
+                    0,
+                    false,
+                )),
+            },
+        );
+        assert!(reaper.drain_live_for_oom(&*host_dyn));
+        assert_eq!(*alloc_oom.frees.lock().unwrap(), vec![0x2000]);
+        assert!(!alloc_oom.reentered_empty_oom.load(Ordering::SeqCst));
+        assert_eq!(alloc_oom.reentered_live_reclaimed.load(Ordering::SeqCst), 1);
+        assert!(host.texture_desc(tex_c).is_err());
+        assert!(host.texture_desc(tex_d).is_err());
     }
 }
