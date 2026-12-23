@@ -3765,18 +3765,20 @@ mod uma_placed_sync_tests {
         assert_eq!(view2_desc.base_mip, 0);
         assert_eq!(view2_desc.mip_count, 1);
 
-        // Releasing the placed resource unregisters its VA before destroying the host texture.
+        // Releasing the placed resource unregisters its VA immediately and defers host texture
+        // destruction until DeviceState::drop quiesces the host.
         assert_eq!(unsafe { release_com(res_ptr) }, 0);
         assert!(dev.state.texture_addrs.resolve(GUEST_VA).is_none());
-        let tex_events = host.tex_events.lock().unwrap().clone();
-        assert!(tex_events.contains(&format!(
+        let expected_destroy = format!(
             "destroy_tex:{}:{}",
             placed_id.index(),
             placed_id.generation()
-        )));
+        );
+        assert!(!host.tex_events.lock().unwrap().contains(&expected_destroy));
 
         assert_eq!(unsafe { release_com(heap) }, 0);
         assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+        assert!(host.tex_events.lock().unwrap().contains(&expected_destroy));
     }
 
     #[test]

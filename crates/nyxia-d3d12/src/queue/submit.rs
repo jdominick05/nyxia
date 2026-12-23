@@ -543,6 +543,12 @@ pub(super) unsafe extern "win64" fn queue_signal(
     let Some(fence) = (unsafe { ID3D12Fence::from_raw(fence_ptr) }) else {
         return E_INVALIDARG;
     };
+    crate::fence::trace_fence_sentinel_signal(
+        "ID3D12CommandQueue::Signal",
+        fence.state.id,
+        value,
+        fence.state.is_mirror_exposed(),
+    );
     // Acquire a pooled copy command list to signal the timeline fence on the GPU queue,
     // ensuring all prior submissions have completed before the fence advances.
     let cmd = match obj.state.acquire_sync_cmdlist() {

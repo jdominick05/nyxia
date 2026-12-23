@@ -9,9 +9,10 @@ use crate::exports::{
 };
 use crate::heap::{ID3D12Heap, new_memory_heap};
 use crate::resource::{
-    GuestAllocation, ResourceHandle, XboxTextureGuestBacking, XboxTextureLayout,
-    XboxTextureStagingReaper, compute_xbox_texture_layout, new_reserved_resource, new_resource,
-    new_resource_with_guest_allocation_and_xbox_texture_backing,
+    DeferredTextureReaper, GuestAllocation, ResourceHandle, XboxTextureGuestBacking,
+    XboxTextureLayout, XboxTextureStagingReaper, compute_xbox_texture_layout,
+    new_reserved_resource_with_reaper, new_resource_with_guest_allocation_and_xbox_texture_backing,
+    new_resource_with_reaper,
 };
 use crate::trace::{
     CreateResourceFailureDiag, ResourceHeapDiag, ResourceInitialSpecDiag,
@@ -53,7 +54,7 @@ use std::sync::Arc;
 use super::descriptors::is_valid_node_mask;
 use super::{
     DEVICE_NODE_COUNT, DeviceOrigin, DeviceState, ID3D12Device, InlineTextureKey, TextureVaEntry,
-    format_support_for_dxgi, is_active_device, return_com_interface,
+    format_support_for_dxgi, is_active_device, return_com_interface, return_com_resource,
 };
 
 pub(super) enum GantryResourceDesc {
@@ -252,25 +253,40 @@ fn committed_buffer_import_eligible(
     address_u64 % alignment == 0 && footprint % alignment == 0
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_committed_buffer_with_guest(
     host: &Arc<dyn HostGpu>,
     allocator: Option<&Arc<dyn GuestResourceAllocator>>,
+    deferred_texture_reaper: &DeferredTextureReaper,
     active_host_imports: &crate::resource::ActiveHostImportRegistry,
     virtual_allocation_query: Option<&VirtualAllocationQueryCallback>,
     buf_desc: &BufferDesc,
     footprint: u64,
     attributes: u64,
 ) -> Result<(BufferId, Option<GuestAllocation>), CommittedBackingError> {
+    let create_host_buf = || match host.create_buffer(buf_desc) {
+        Ok(id) => Ok(id),
+        Err(GpuError::OutOfMemory) if deferred_texture_reaper.drain_live_for_oom(host.as_ref()) => {
+            host.create_buffer(buf_desc)
+        }
+        Err(err) => Err(err),
+    };
     let Some(allocator) = allocator else {
-        return host
-            .create_buffer(buf_desc)
+        return create_host_buf()
             .map(|id| (id, None))
             .map_err(CommittedBackingError::Host);
     };
     let size = usize::try_from(footprint).map_err(|_| CommittedBackingError::OutOfMemory)?;
-    match allocator.allocate(size, attributes) {
-        GuestAllocationOutcome::Skipped => host
-            .create_buffer(buf_desc)
+    let outcome = match allocator.allocate(size, attributes) {
+        GuestAllocationOutcome::Failed
+            if deferred_texture_reaper.drain_live_for_oom(host.as_ref()) =>
+        {
+            allocator.allocate(size, attributes)
+        }
+        other => other,
+    };
+    match outcome {
+        GuestAllocationOutcome::Skipped => create_host_buf()
             .map(|id| (id, None))
             .map_err(CommittedBackingError::Host),
         GuestAllocationOutcome::Failed => Err(CommittedBackingError::OutOfMemory),
@@ -302,11 +318,11 @@ pub(super) fn create_committed_buffer_with_guest(
                     Ok(id) => (Ok(id), Some(range_guard)),
                     Err(_) => {
                         drop(range_guard);
-                        (host.create_buffer(buf_desc), None)
+                        (create_host_buf(), None)
                     }
                 }
             } else {
-                (host.create_buffer(buf_desc), None)
+                (create_host_buf(), None)
             };
             match host_result {
                 Ok(buf_id) => {
@@ -461,13 +477,19 @@ pub(super) fn register_committed_xbox_texture_va(
 pub(super) fn create_committed_texture_with_guest(
     host: &Arc<dyn HostGpu>,
     allocator: Option<&Arc<dyn GuestResourceAllocator>>,
+    deferred_texture_reaper: &DeferredTextureReaper,
     tex_desc: &TextureDesc,
     footprint: u64,
     attributes: u64,
 ) -> Result<(TextureId, Option<GuestAllocation>), CommittedBackingError> {
-    let tex_id = host
-        .create_texture(tex_desc)
-        .map_err(CommittedBackingError::Host)?;
+    let tex_id = match host.create_texture(tex_desc) {
+        Ok(id) => id,
+        Err(GpuError::OutOfMemory) if deferred_texture_reaper.drain_live_for_oom(host.as_ref()) => {
+            host.create_texture(tex_desc)
+                .map_err(CommittedBackingError::Host)?
+        }
+        Err(err) => return Err(CommittedBackingError::Host(err)),
+    };
     let Some(allocator) = allocator else {
         return Ok((tex_id, None));
     };
@@ -475,7 +497,15 @@ pub(super) fn create_committed_texture_with_guest(
         host.destroy_texture(tex_id);
         return Err(CommittedBackingError::OutOfMemory);
     };
-    match allocator.allocate(size, attributes) {
+    let outcome = match allocator.allocate(size, attributes) {
+        GuestAllocationOutcome::Failed
+            if deferred_texture_reaper.drain_live_for_oom(host.as_ref()) =>
+        {
+            allocator.allocate(size, attributes)
+        }
+        other => other,
+    };
+    match outcome {
         GuestAllocationOutcome::Skipped => Ok((tex_id, None)),
         GuestAllocationOutcome::Failed => {
             host.destroy_texture(tex_id);
@@ -963,7 +993,7 @@ unsafe fn create_reserved_resource2_inner(
             )
         }
     };
-    let res = new_reserved_resource(
+    let res = new_reserved_resource_with_reaper(
         Arc::clone(&dev.state.host),
         handle,
         rd,
@@ -972,13 +1002,14 @@ unsafe fn create_reserved_resource2_inner(
         MemoryClass::Device,
         gpu_address,
         &dev.state.upload_tracker,
+        Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state.inner.set_tracked_texture_state(initial_tex_state);
     let riid_ptr: *const GUID = match trace.riid.as_ref() {
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    let hr = return_com_interface(res, riid_ptr, ppv_resource);
+    let hr = return_com_resource(res, riid_ptr, ppv_resource);
     if hr < 0 {
         return fail_resource_create(&mut diag, "com_qi_failed", hr);
     }
@@ -1053,6 +1084,7 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
             match create_committed_buffer_with_guest(
                 &dev.state.host,
                 allocator,
+                &dev.state.deferred_texture_reaper,
                 &dev.state.active_host_imports,
                 dev.state.virtual_allocation_query.as_ref(),
                 &buf_desc,
@@ -1093,6 +1125,7 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
             match create_committed_texture_with_guest(
                 &dev.state.host,
                 allocator,
+                &dev.state.deferred_texture_reaper,
                 &tex_desc,
                 footprint,
                 attributes,
@@ -1154,11 +1187,12 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
         guest_allocation,
         xbox_backing,
         on_drop,
+        Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state
         .inner
         .set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_interface(res, riid, pp_resource);
+    let hr = return_com_resource(res, riid, pp_resource);
     if hr == S_OK
         && let Some((addr, width, buf_id)) = buffer_registration
     {
@@ -1323,7 +1357,7 @@ pub(super) unsafe extern "win64" fn dev_create_placed_resource(
         }
     };
 
-    let res = new_resource(
+    let res = new_resource_with_reaper(
         Arc::clone(&dev.state.host),
         handle,
         rd,
@@ -1332,11 +1366,12 @@ pub(super) unsafe extern "win64" fn dev_create_placed_resource(
         memory_class,
         gpu_address,
         &dev.state.upload_tracker,
+        Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state
         .inner
         .set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_interface(res, riid, ppv_resource);
+    let hr = return_com_resource(res, riid, ppv_resource);
     if hr < 0 {
         return fail_resource_create(&mut diag, "com_qi_failed", hr);
     }
@@ -1616,6 +1651,7 @@ unsafe fn create_committed_resource_public_inner(
         GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
             &dev.state.host,
             allocator,
+            &dev.state.deferred_texture_reaper,
             &dev.state.active_host_imports,
             dev.state.virtual_allocation_query.as_ref(),
             &buf_desc,
@@ -1655,6 +1691,7 @@ unsafe fn create_committed_resource_public_inner(
             match create_committed_texture_with_guest(
                 &dev.state.host,
                 allocator,
+                &dev.state.deferred_texture_reaper,
                 &tex_desc,
                 footprint,
                 attributes,
@@ -1715,9 +1752,10 @@ unsafe fn create_committed_resource_public_inner(
         guest_allocation,
         xbox_backing,
         on_drop,
+        Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state.inner.set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_interface(res, riid_ptr, ppv_resource);
+    let hr = return_com_resource(res, riid_ptr, ppv_resource);
     if hr == S_OK
         && let Some((addr, size, buf_id)) = buffer_registration
     {
@@ -1982,7 +2020,7 @@ unsafe fn create_placed_resource_public_inner(
             )
         }
     };
-    let res = new_resource(
+    let res = new_resource_with_reaper(
         Arc::clone(&dev.state.host),
         handle,
         rd,
@@ -1991,9 +2029,10 @@ unsafe fn create_placed_resource_public_inner(
         heap.state.memory_class,
         gpu_address,
         &dev.state.upload_tracker,
+        Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state.inner.set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_interface(res, riid_ptr, ppv_resource);
+    let hr = return_com_resource(res, riid_ptr, ppv_resource);
     if hr == S_OK
         && let Some((addr, size, buf_id)) = buffer_registration
     {

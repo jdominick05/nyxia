@@ -22,7 +22,10 @@ use crate::exports::{GuestMemoryPinner, GuestResourceAllocator};
 use crate::fence::FenceEventSignaler;
 use crate::heap::{DeferredTextureViewReaper, DescriptorRegistry};
 use crate::pipeline::OwnedAugmentedRootSignature;
-use crate::resource::{DualDepthUavRegistry, UploadTracker, XboxTextureGuestBacking};
+use crate::resource::{
+    DeferredTextureReaper, DualDepthUavRegistry, ID3D12Resource, UploadTracker,
+    XboxTextureGuestBacking, destroy_retired_texture, fail_closed_retired_texture,
+};
 use crate::shader::{InlineStaticSampler, ShaderCache};
 use crate::trace::trace_device_slot;
 use crate::types::{
@@ -113,7 +116,7 @@ use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState};
 #[cfg(test)]
 use crate::placement::DescriptorPlacementExtension;
 #[cfg(test)]
-use crate::resource::{DualDepthUavState, ID3D12Resource, ResourceHandle, new_resource};
+use crate::resource::{DualDepthUavState, ResourceHandle, new_resource};
 #[cfg(test)]
 use crate::root_sig::{NyrsRootSignature, new_root_signature};
 #[cfg(test)]
@@ -369,6 +372,10 @@ pub struct DeviceState {
     /// Deferred destruction queue for previously-exposed RTV/DSV texture views overwritten or
     /// released while open or in-flight command lists may still reference them.
     pub deferred_view_reaper: Arc<DeferredTextureViewReaper>,
+    /// Deferred destruction queue for host textures (and their dual-depth companions, staging
+    /// buffers, and guest allocations) released while bindless descriptor heaps or open command
+    /// lists may still reference child views.
+    pub deferred_texture_reaper: Arc<DeferredTextureReaper>,
     /// Optional host event signaler for `ID3D12Fence::SetEventOnCompletion`.
     pub event_signaler: Option<FenceEventSignaler>,
     /// Optional guest virtual-allocation query for `ID3D12Device3::OpenExistingHeapFromAddress`.
@@ -428,6 +435,7 @@ impl Drop for DeviceState {
         // last referencing `GraphicsPipelineTemplate` drops.
         inline_root_sigs.clear();
         let deferred_views = self.deferred_view_reaper.take_for_device_drop();
+        let deferred_textures = self.deferred_texture_reaper.take_for_device_drop();
         let inline_views = self
             .xbox_inline_texture_views
             .get_mut()
@@ -436,7 +444,11 @@ impl Drop for DeviceState {
             .xbox_inline_textures
             .get_mut()
             .unwrap_or_else(|p| p.into_inner());
-        if !deferred_views.is_empty() || !inline_views.is_empty() || !inline_textures.is_empty() {
+        if !deferred_views.is_empty()
+            || !deferred_textures.is_empty()
+            || !inline_views.is_empty()
+            || !inline_textures.is_empty()
+        {
             if self.host.wait_idle().is_ok() {
                 for view in deferred_views {
                     self.host.destroy_texture_view(view);
@@ -452,8 +464,15 @@ impl Drop for DeviceState {
                         self.host.destroy_texture(entry.texture_id);
                     }
                 }
+                for entry in deferred_textures {
+                    destroy_retired_texture(&*self.host, entry);
+                }
             } else {
                 self.deferred_view_reaper.mark_quiesce_failed();
+                self.deferred_texture_reaper.mark_quiesce_failed();
+                for entry in deferred_textures {
+                    fail_closed_retired_texture(entry);
+                }
                 for (_, (_, backing)) in inline_textures.drain() {
                     if let Some(b) = backing.as_ref() {
                         b.mark_destroyed();
@@ -595,6 +614,9 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
     if device_origin == DeviceOrigin::Xbox {
         descriptors.set_memory_hooks(virtual_allocation_query.clone(), memory_pinner.clone());
     }
+    let deferred_texture_reaper = Arc::new(DeferredTextureReaper::with_descriptors(
+        Arc::downgrade(&descriptors),
+    ));
     let dev = ComObject::new(
         vtbl,
         DeviceState {
@@ -608,6 +630,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             xbox_inline_textures: Mutex::new(HashMap::new()),
             xbox_inline_texture_views: Mutex::new(Vec::new()),
             deferred_view_reaper: Arc::new(DeferredTextureViewReaper::new()),
+            deferred_texture_reaper,
             event_signaler,
             virtual_allocation_query,
             resource_allocator,
@@ -1063,6 +1086,31 @@ pub(super) fn return_com_interface<V: 'static, S: ComImpl>(
     } else {
         // SAFETY: `ppv` checked non-null by caller.
         unsafe { *ppv = ptr.into_raw() as *mut c_void };
+        S_OK
+    }
+}
+
+/// Return a freshly created `ID3D12Resource` COM interface, destroying unexposed texture
+/// resources immediately if `QueryInterface` fails before the handle is ever exposed.
+pub(super) fn return_com_resource(
+    res: ComPtr<ID3D12Resource>,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if !riid.is_null() {
+        // SAFETY: `res` is a valid `ID3D12Resource` COM object.
+        let hr = unsafe {
+            let vtbl = *(res.as_ptr() as *const *const crate::com::IUnknownVtbl);
+            ((*vtbl).query_interface)(res.as_void_ptr(), riid, ppv)
+        };
+        if hr < 0 {
+            res.state.inner.mark_unexposed_for_immediate_drop();
+        }
+        drop(res);
+        hr
+    } else {
+        // SAFETY: `ppv` checked non-null by caller.
+        unsafe { *ppv = res.into_raw() as *mut c_void };
         S_OK
     }
 }

@@ -850,6 +850,9 @@ pub(super) unsafe extern "win64" fn dev_create_shader_resource_view(
                             dev.state.host.destroy_texture_view(view_id);
                             "host_write_failed"
                         } else {
+                            dev.state
+                                .deferred_texture_reaper
+                                .register_child_view(target_id, view_id);
                             if let Some(dual) = dual {
                                 if backing == Some("depth") {
                                     dual.has_depth_srv.store(true, Ordering::Release);
@@ -1101,6 +1104,9 @@ pub(super) unsafe extern "win64" fn dev_create_unordered_access_view(
                             Descriptor::StorageTexture(view_id),
                             uav_sub,
                         ) {
+                            dev.state
+                                .deferred_texture_reaper
+                                .register_child_view(target_id, view_id);
                             if let Some(dual) = dual
                                 && let Some(aspect) = DualDepthUavState::storage_sync_aspect(
                                     dual.depth_format,
