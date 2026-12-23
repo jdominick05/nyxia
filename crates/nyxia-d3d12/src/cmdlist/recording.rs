@@ -873,6 +873,9 @@ pub(super) struct Recording {
     /// Whether `compute_pso`'s `"main"` entry converts unrooted addresses to `PhysicalStorageBuffer`.
     pub(super) compute_pso_uses_unrooted_bda: bool,
     pub(super) graphics_pso: Option<Arc<GraphicsPipelineTemplate>>,
+    /// Whether `graphics_pso`'s vertex or fragment `"main"` entry converts unrooted addresses to
+    /// `PhysicalStorageBuffer`.
+    pub(super) graphics_pso_uses_unrooted_bda: bool,
     pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
     pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,
     pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,
