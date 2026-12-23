@@ -1419,10 +1419,11 @@ fn xbox_slot_80_dispatch_x_flag_matrix_div_ceil_zero_axes_no_pso_and_replay() {
         cs_id,
         ComputeSpirvMeta {
             workgroup_size: [64, 8, 4],
-            uses_physical_storage_buffer: false,
+            uses_unrooted_bda: false,
         },
     );
 
+    let before_zero = snapshot_gpu_execution_milestones();
     unsafe {
         super::roots::cmd_set_compute_root_signature(cl_ptr, rs_com.as_void_ptr());
         cmd_set_pipeline_state(cl_ptr, pso_com.as_void_ptr());
@@ -1432,13 +1433,19 @@ fn xbox_slot_80_dispatch_x_flag_matrix_div_ceil_zero_axes_no_pso_and_replay() {
         // Thread dimensions converted via div_ceil when bit 0x20 is set (0x20 and 0x8020).
         slot80(cl_ptr, 45, 51, 96, 0x20);
         slot80(cl_ptr, 65, 16, 5, 0x8020);
-        // Zero axes stay zero (clean no-op without poisoning Close).
+        // Zero axes with THREAD_DIMENSIONS stay zero (rejected cleanly without poisoning Close,
+        // preserving attempted == succeeded + rejected + skipped).
         slot80(cl_ptr, 0, 64, 4, 0x20);
         slot80(cl_ptr, 64, 0, 4, 0x8020);
         slot80(cl_ptr, 64, 8, 0, 0x20);
         // Plain Dispatch is unaffected by workgroup_size.
         super::draws::cmd_dispatch(cl_ptr, 45, 51, 96);
     }
+    let after_zero = snapshot_gpu_execution_milestones().saturating_sub(before_zero);
+    assert!(
+        after_zero.compute_dispatches_rejected >= 3,
+        "zero-axis THREAD_DIMENSIONS calls must be accounted in compute_dispatches_rejected"
+    );
 
     let compute_cmd = cl
         .state
@@ -1487,7 +1494,7 @@ fn xbox_slot_80_dispatch_x_flag_matrix_div_ceil_zero_axes_no_pso_and_replay() {
         dyn_host.destroy_command_list(id);
     }
 
-    // Reset and ClearState clear compute_workgroup_size and compute_pso_uses_psb back to defaults.
+    // Reset and ClearState clear compute_workgroup_size and compute_pso_uses_unrooted_bda back to defaults.
     assert_eq!(
         unsafe { cmd_reset_inner(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
         S_OK
@@ -1495,7 +1502,7 @@ fn xbox_slot_80_dispatch_x_flag_matrix_div_ceil_zero_axes_no_pso_and_replay() {
     {
         let rec = cl.state.recording.lock().unwrap();
         assert_eq!(rec.compute_workgroup_size, [1, 1, 1]);
-        assert!(!rec.compute_pso_uses_psb);
+        assert!(!rec.compute_pso_uses_unrooted_bda);
     }
     unsafe {
         cmd_set_pipeline_state(cl_ptr, pso_com.as_void_ptr());
@@ -1508,8 +1515,24 @@ fn xbox_slot_80_dispatch_x_flag_matrix_div_ceil_zero_axes_no_pso_and_replay() {
     {
         let rec = cl.state.recording.lock().unwrap();
         assert_eq!(rec.compute_workgroup_size, [1, 1, 1]);
-        assert!(!rec.compute_pso_uses_psb);
+        assert!(!rec.compute_pso_uses_unrooted_bda);
     }
+
+    // Plain Dispatch(0, ..) and flag-less DispatchX(0, .., 0) still reach the host (preserving
+    // prior host zero-dispatch rejection, rejected milestone accounting, and E_FAIL on Close).
+    unsafe {
+        super::roots::cmd_set_compute_root_signature(cl_ptr, rs_com.as_void_ptr());
+        cmd_set_pipeline_state(cl_ptr, pso_com.as_void_ptr());
+    }
+    let before_plain_zero = snapshot_gpu_execution_milestones();
+    unsafe {
+        super::draws::cmd_dispatch(cl_ptr, 0, 1, 1);
+        slot80(cl_ptr, 0, 1, 1, 0);
+    }
+    let plain_zero_delta = snapshot_gpu_execution_milestones().saturating_sub(before_plain_zero);
+    assert!(plain_zero_delta.compute_dispatches_rejected >= 2);
+    assert_eq!(cl.state.last_recorded_error_op(), Some("Dispatch"));
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, E_FAIL);
 }
 
 #[test]
@@ -1583,7 +1606,7 @@ fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
         bda_cs_id,
         ComputeSpirvMeta {
             workgroup_size: [64, 1, 1],
-            uses_physical_storage_buffer: true,
+            uses_unrooted_bda: true,
         },
     );
     let non_bda_cs_id = dyn_host
@@ -1601,7 +1624,7 @@ fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
         non_bda_cs_id,
         ComputeSpirvMeta {
             workgroup_size: [64, 1, 1],
-            uses_physical_storage_buffer: false,
+            uses_unrooted_bda: false,
         },
     );
 

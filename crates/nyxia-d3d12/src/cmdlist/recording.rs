@@ -870,8 +870,8 @@ pub(super) struct Recording {
     pub(super) compute_pso: Option<ComputePipelineId>,
     /// Workgroup dimensions (`LocalSize` / resolved `LocalSizeId`) of `compute_pso`, or `[1, 1, 1]`.
     pub(super) compute_workgroup_size: [u32; 3],
-    /// Whether `compute_pso`'s SPIR-V declares a `PhysicalStorageBuffer` (`5349`) pointer type.
-    pub(super) compute_pso_uses_psb: bool,
+    /// Whether `compute_pso`'s `"main"` entry converts unrooted addresses to `PhysicalStorageBuffer`.
+    pub(super) compute_pso_uses_unrooted_bda: bool,
     pub(super) graphics_pso: Option<Arc<GraphicsPipelineTemplate>>,
     pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
     pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,

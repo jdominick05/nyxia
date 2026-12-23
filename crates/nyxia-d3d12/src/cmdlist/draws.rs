@@ -649,12 +649,16 @@ pub(super) unsafe fn cmd_dispatch_inner(
         Some(flags) => convert_dispatch_dimensions(x, y, z, flags, rec.compute_workgroup_size),
         None => (x, y, z),
     };
-    if gx == 0 || gy == 0 || gz == 0 {
+    if dispatch_x_flags.is_some_and(|f| (f & XBOX_DISPATCH_FLAG_THREAD_DIMENSIONS) != 0)
+        && (gx == 0 || gy == 0 || gz == 0)
+    {
+        crate::trace::record_compute_dispatch_rejected();
+        crate::trace::trace_cmdlist_dispatch_rejected("zero_dispatch_dimensions");
         return;
     }
     if !rec.inline_upload_blocks.is_empty()
         && rec.compute_root.tables.is_empty()
-        && rec.compute_pso_uses_psb
+        && rec.compute_pso_uses_unrooted_bda
     {
         crate::trace::record_inline_va_dispatch_skipped();
         crate::trace::trace_inline_va_dispatch_skipped(
@@ -909,7 +913,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.unavailable_compute_pso = None;
             rec.compute_root.pso_params = pso.state.root_params.clone();
             rec.compute_workgroup_size = pso.state.workgroup_size;
-            rec.compute_pso_uses_psb = pso.state.uses_physical_storage_buffer;
+            rec.compute_pso_uses_unrooted_bda = pso.state.uses_unrooted_bda;
             if rec.compute_pso != Some(id) {
                 rec.compute_pso = Some(id);
                 rec.compute_root.dirty = true;
@@ -940,7 +944,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 rec.unavailable_compute_pso = Some(*info);
                 rec.compute_pso = None;
                 rec.compute_workgroup_size = [1, 1, 1];
-                rec.compute_pso_uses_psb = false;
+                rec.compute_pso_uses_unrooted_bda = false;
                 rec.compute_root.pso_params = None;
             }
             PsoTraceStage::Vertex | PsoTraceStage::Pixel => {

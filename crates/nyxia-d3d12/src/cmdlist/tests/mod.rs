@@ -840,7 +840,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         graphics_root: PhaseRootState::default(),
         compute_pso: None,
         compute_workgroup_size: [1, 1, 1],
-        compute_pso_uses_psb: false,
+        compute_pso_uses_unrooted_bda: false,
         graphics_pso: None,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
