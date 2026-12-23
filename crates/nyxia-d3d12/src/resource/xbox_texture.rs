@@ -1619,11 +1619,6 @@ impl XboxTextureGuestBacking {
         undefined_indices
     }
 
-    fn invalidate_last_flushed(&self) {
-        let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
-        st.last_flushed = None;
-    }
-
     fn commit_uploaded_snapshots(
         &self,
         ticket: u64,
@@ -2410,30 +2405,14 @@ impl TextureUploadBatch {
         let host = Arc::clone(&live_entries[0].0.host);
         let reaper = Arc::clone(live_entries[0].0.backing.reaper());
 
-        let invalidate_all = |items: &[(PreparedTextureUpload, u64)]| {
-            for (item, _) in items {
-                item.backing.invalidate_last_flushed();
-            }
-        };
-
-        let Some(fence) = (match reaper.ensure_fence_and_reap(&host) {
-            Ok(f) => f,
-            Err(e) => {
-                invalidate_all(&live_entries);
-                return Err(e);
-            }
-        }) else {
+        // Commit-nothing on batch error: `PreparedTextureUpload` snapshots never mutated
+        // `last_flushed`, so preserving prior snapshots keeps zeroed subresources dirty for retry.
+        let Some(fence) = reaper.ensure_fence_and_reap(&host)? else {
             return Ok((0, 0, 0));
         };
 
         let (staging_id, staging_capacity) =
-            match reaper.acquire_staging_buffer(host.as_ref(), chunk_total) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    invalidate_all(&live_entries);
-                    return Err(e);
-                }
-            };
+            reaper.acquire_staging_buffer(host.as_ref(), chunk_total)?;
 
         let write_res = host
             .map_buffer(staging_id, 0, chunk_total)
@@ -2463,7 +2442,6 @@ impl TextureUploadBatch {
             });
         if let Err(e) = write_res {
             host.destroy_buffer(staging_id);
-            invalidate_all(&live_entries);
             return Err(e);
         }
 
@@ -2487,7 +2465,6 @@ impl TextureUploadBatch {
             Ok(c) => c,
             Err(e) => {
                 host.destroy_buffer(staging_id);
-                invalidate_all(&live_entries);
                 return Err(e);
             }
         };
@@ -2517,19 +2494,14 @@ impl TextureUploadBatch {
         if let Err(e) = rec_res {
             host.destroy_command_list(cmd);
             host.destroy_buffer(staging_id);
-            invalidate_all(&live_entries);
             return Err(e);
         }
 
-        let ticket =
-            match reaper.submit_staging(host.as_ref(), fence, cmd, staging_id, staging_capacity) {
-                Ok(Some(ticket)) => ticket,
-                Ok(None) => return Ok((0, 0, 0)),
-                Err(e) => {
-                    invalidate_all(&live_entries);
-                    return Err(e);
-                }
-            };
+        let Some(ticket) =
+            reaper.submit_staging(host.as_ref(), fence, cmd, staging_id, staging_capacity)?
+        else {
+            return Ok((0, 0, 0));
+        };
 
         let mut uploaded_count = 0u64;
         let mut total_bytes = 0u64;

@@ -393,7 +393,7 @@ impl DeferredTextureReaper {
                 (ready, dead_views, failed)
             };
             if !failed_entries.is_empty() {
-                for entry in failed_entries {
+                for entry in ready.into_iter().chain(failed_entries) {
                     fail_closed_retired_texture(entry);
                 }
                 return 0;

@@ -353,7 +353,7 @@ impl DeferredBufferReaper {
                 }
             }
             if !failed_entries.is_empty() {
-                for entry in failed_entries {
+                for entry in ready.into_iter().chain(failed_entries) {
                     fail_closed_retired_buffer(entry);
                 }
                 return 0;
@@ -1234,13 +1234,17 @@ mod tests {
         assert_eq!(host.submits.load(Ordering::Acquire), 1);
         assert!(b1.has_last_flushed() && b2.has_last_flushed() && b3.has_last_flushed());
 
-        // Fail batched submit -> ALL 3 textures have last_flushed invalidated!
+        // Fail batched submit -> commit-nothing: prior `last_flushed` snapshots stay intact (so
+        // zeroed subresources remain dirty) and the next flush retries all 3 in one submit!
         g1[0] = 10;
         g2[0] = 20;
         g3[0] = 30;
         host.fail_next_submit.store(true, Ordering::Release);
         assert!(tracker.flush_all_mapped().is_err());
-        assert!(!b1.has_last_flushed() && !b2.has_last_flushed() && !b3.has_last_flushed());
+        assert!(b1.has_last_flushed() && b2.has_last_flushed() && b3.has_last_flushed());
+        let submits_after_fail = host.submits.load(Ordering::Acquire);
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(host.submits.load(Ordering::Acquire), submits_after_fail + 1);
         drop((r1, r2, r3));
 
         // Byte budget defers excess background pending_tiled discovery without deferring mapped.

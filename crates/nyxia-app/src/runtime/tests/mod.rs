@@ -3503,8 +3503,8 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         spy_host
             .wait_idle_calls
             .load(std::sync::atomic::Ordering::Relaxed),
-        wait_before + 1,
-        "eviction of overlapping placed import + UMA slab must coalesce into a single wait_idle()"
+        wait_before,
+        "eviction of overlapping placed import + UMA slab must use timeline/bounded fence with zero wait_idle()"
     );
     assert_eq!(dev.state.buffer_addrs.resolve(gpu_va as u64), None);
     assert_eq!(
