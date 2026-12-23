@@ -425,7 +425,14 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
         inputs: io_inputs,
         interps: Vec::new(),
         exports: Vec::new(),
-        initialized_sgprs: init_sgprs,
+        // Only activate Gantry's `initialized_sgprs` OpUndef lowering/gate when
+        // at least one proven-scratch SGPR needs it so Wave32 `*_b64` dead upper
+        // halves below `init_sgprs` do not regress on unrelated shaders.
+        initialized_sgprs: if proven_scratch_sgprs.is_empty() {
+            None
+        } else {
+            init_sgprs
+        },
     };
 
     // Resolve compile-time inline GFX10 `SQ_IMG_SAMP` descriptors against the

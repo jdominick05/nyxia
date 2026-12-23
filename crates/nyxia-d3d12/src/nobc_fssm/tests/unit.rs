@@ -2232,9 +2232,10 @@ fn proven_scratch_sgpr_fixpoint_accepts_phi_scratch_and_rejects_uncovered() {
 
     // 1. Conditional phi scratch SGPR s37 (>= 16, local write, no direct read).
     let isa_phi = words_to_bytes(&[
-        0xBF85_0001,        // [0] s_cbranch_scc1 +1 -> [2]
-        s_mov_imm(37, 1),   // [1] s_mov_b32 s37, 1
-        s_add(38, 37, 129), // [2] s_add_u32 s38, s37, 1
+        0x7D88_0084,        // [0] v_cmp_gt_u32 vcc, 4, v0
+        0xBF88_0001,        // [1] s_cbranch_execz +1 -> [3]
+        s_mov_imm(37, 1),   // [2] s_mov_b32 s37, 1
+        s_add(38, 37, 129), // [3] s_add_u32 s38, s37, 1
         S_ENDPGM,
     ]);
     let dec_phi = gfx10::decode(&isa_phi).expect("decode sgpr phi");
@@ -2294,17 +2295,15 @@ fn proven_scratch_sgpr_fixpoint_accepts_phi_scratch_and_rejects_uncovered() {
         "root layout without proven_scratch_sgprs must fail closed"
     );
 
-    // Probe pinned Gantry 9b12a82 emitter behavior with `io.initialized_sgprs = Some(16)`:
-    // on 9b12a82, `decls.rs` does not yet emit `OpUndef` for `Reg::S(_)`, so this
-    // currently returns Err("phi argument is not defined" or similar). Upgrade to
-    // `expect("...")` once the companion Gantry `initialized_sgprs` PR is repinned.
+    // With Gantry repinned to 2ddc395 (`Io::initialized_sgprs` -> `OpUndef`),
+    // emitting the proven-scratch SGPR s37 (>= 16) succeeds and validates.
     let io_probe = Io {
         inputs: Vec::new(),
         interps: Vec::new(),
         exports: Vec::new(),
         initialized_sgprs: init,
     };
-    let emit_res = emit_compute_root_with(
+    let module = emit_compute_root_with(
         &prog_phi,
         &io_probe,
         &root_block,
@@ -2312,13 +2311,10 @@ fn proven_scratch_sgpr_fixpoint_accepts_phi_scratch_and_rejects_uncovered() {
         [1, 1, 1],
         0,
         EmitOptions::default(),
-    );
-    let emit_err = emit_res
-        .expect_err("pinned Gantry 9b12a82 does not yet lower Io::initialized_sgprs to OpUndef");
-    assert!(
-        emit_err.to_string().contains("not defined"),
-        "unexpected Gantry 9b12a82 error: {emit_err}"
-    );
+    )
+    .expect("Gantry 2ddc395 lowers Io::initialized_sgprs scratch SGPR s37 to OpUndef");
+    assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+    validate_spirv_if_available(&module.words);
 
     // 2. Same pattern on s15 (below initialized_sgprs=16) must NOT be proven scratch.
     let isa_low_s = words_to_bytes(&[

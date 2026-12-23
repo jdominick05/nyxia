@@ -7072,6 +7072,66 @@ fn compute_branch_phi_scratch_vgpr_compiles_and_validates() {
 }
 
 #[test]
+fn compute_branch_phi_scratch_sgpr_compiles_end_to_end_and_uncovered_fails_closed() {
+    use nyxia_d3d12::nobc_fssm::compile_nobc_fssm_to_spirv_with_options_meta;
+    use nyxia_d3d12::shader::ShaderCompileOptions;
+
+    let s_mov_imm = |dst: u32, imm: u32| -> u32 { 0xBE80_0300 | (dst << 16) | (128 + imm) };
+
+    // 1. Conditional branch where high scratch SGPR s37 (>= system_sgpr_end)
+    //    is written only in the taken branch and consumed after the merge via phi.
+    let isa_ok = [
+        0x7D88_0084,          // v_cmp_gt_u32 vcc, 4, v0
+        0xBF88_0001,          // s_cbranch_execz +1 -> skip s37 write
+        s_mov_imm(37, 7),     // s_mov_b32 s37, 7
+        sop2(0, 38, 37, 129), // s_add_u32 s38, s37, 1 (reads merged phi s37)
+        S_ENDPGM,
+    ];
+    let fssm_ok = build_compute_fssm_image(0x008A, 64, &isa_ok, &[]);
+    let dxil_ok = wrap_fssm_in_nobc_dxil(5, &fssm_ok);
+    let dxbc_ok = build_dxbc_container(&[(b"DXIL", &dxil_ok)]);
+    let container_ok = parse_dxbc_container(&dxbc_ok).expect("parse CS scratch SGPR DXBC");
+
+    let compiled = compile_nobc_fssm_to_spirv_with_options_meta(
+        &container_ok,
+        &dxil_ok,
+        ShaderStage::Compute,
+        None,
+        ShaderCompileOptions::default(),
+    )
+    .expect("compute shader with conditional-branch phi scratch s37 compiles end-to-end");
+    assert_eq!(compiled.words[0], SPIRV_MAGIC);
+    assert!(spirv_has_local_size(&compiled.words, 64, 1, 1));
+    assert_eq!(
+        validate_with_spirv_val(&compiled.words),
+        None,
+        "compute phi scratch s37 spirv-val"
+    );
+
+    // 2. Unconditional direct read of uncovered s37 must still fail closed.
+    let isa_bad = [
+        sop2(0, 38, 37, 129), // direct read of entry s37
+        s_mov_imm(37, 7),
+        S_ENDPGM,
+    ];
+    let fssm_bad = build_compute_fssm_image(0x008A, 64, &isa_bad, &[]);
+    let dxil_bad = wrap_fssm_in_nobc_dxil(5, &fssm_bad);
+    let dxbc_bad = build_dxbc_container(&[(b"DXIL", &dxil_bad)]);
+    let container_bad = parse_dxbc_container(&dxbc_bad).expect("parse CS direct uncovered DXBC");
+    assert!(
+        compile_nobc_fssm_to_spirv_with_options_meta(
+            &container_bad,
+            &dxil_bad,
+            ShaderStage::Compute,
+            None,
+            ShaderCompileOptions::default(),
+        )
+        .is_err(),
+        "unconditional direct read of uncovered s37 must fail closed"
+    );
+}
+
+#[test]
 fn wave32_saveexec_b64_ignores_dead_high_half_and_fails_closed_on_live_scc() {
     let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
     let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
