@@ -1086,7 +1086,10 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         (Some(c), Some(bytes)) => match c.param_widths {
             Some(pw) => pw,
             None => match crate::dxbc::infer_dxbc_param_widths(bytes, ShaderStage::Fragment) {
-                Ok(pw) => pw,
+                Ok(pw) => {
+                    c.memoize_param_widths(pw);
+                    pw
+                }
                 Err(err) => {
                     let (_, error) = classify_shader_bridge_error(&err);
                     return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, error);
@@ -1190,7 +1193,11 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     let vs_effective_pw = match vs_compiled.param_widths {
         Some(pw) => pw,
         None => match crate::dxbc::infer_dxbc_param_widths(vs_bytes, ShaderStage::Vertex) {
-            Ok(vs_own) => ps_for_vs_pw.map_or(vs_own, |paired| paired.merge(vs_own)),
+            Ok(vs_own) => {
+                let effective = ps_for_vs_pw.map_or(vs_own, |paired| paired.merge(vs_own));
+                vs_compiled.memoize_param_widths(effective);
+                effective
+            }
             Err(err) => {
                 let (_, error) = classify_shader_bridge_error(&err);
                 return xbox_unavailable_or_fail(dev, PsoTraceStage::Vertex, ordinal, error);
@@ -3446,12 +3453,13 @@ mod tests {
                 .expect("depth-only PSO with compr VS succeeds");
         assert!(matches!(pso_depth.state.kind, PipelineKind::Graphics(_)));
 
-        // Case E: Disk-cache reload simulation (`param_widths: None` under default key)
-        // still triggers infer_dxbc_param_widths fallback and pairs VS/PS identically.
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&ps_split_dxbc);
-        hasher.update(&nyrs.encode());
-        let ps_key = (*hasher.finalize().as_bytes(), 1u8);
+        // Case E: Disk-cache reload simulation (`param_widths` unpopulated under default keys)
+        // runs `infer_dxbc_param_widths` at most once per unique shader across 100 PSOs
+        // and pairs VS/PS identically.
+        let mut ps_hasher = blake3::Hasher::new();
+        ps_hasher.update(&ps_split_dxbc);
+        nyrs.hash_into(&mut ps_hasher);
+        let ps_key = (*ps_hasher.finalize().as_bytes(), 1u8);
         let ps_initial = dev
             .state
             .shader_cache
@@ -3463,21 +3471,50 @@ mod tests {
                 0,
             )
             .expect("prime ps");
-        let reloaded_cache = crate::shader::ShaderCache::from_loaded_entries(
-            std::iter::once((
-                ps_key,
-                crate::shader::CachedShaderEntry::Compiled {
-                    words: ps_initial.words,
-                    required_subgroup_size: ps_initial.required_subgroup_size,
-                    inline_static_samplers: ps_initial.inline_static_samplers,
-                    param_widths: None,
+        let ps_pw_initial = ps_initial.param_widths.expect("ps initial param_widths");
+        let mut vs_hasher = blake3::Hasher::new();
+        vs_hasher.update(&vs_split_dxbc);
+        nyrs.hash_into(&mut vs_hasher);
+        if ps_pw_initial.has_half() {
+            vs_hasher.update(b"NYXIPW\0\x01");
+            vs_hasher.update(&ps_pw_initial.present_mask.to_le_bytes());
+            vs_hasher.update(&ps_pw_initial.rows);
+        }
+        let vs_key = (*vs_hasher.finalize().as_bytes(), 0u8);
+        let vs_initial = dev
+            .state
+            .shader_cache
+            .get_or_compile_with_root_options_and_budget(
+                &vs_split_dxbc,
+                ShaderStage::Vertex,
+                Some(&nyrs),
+                ShaderCompileOptions {
+                    param_widths: ps_pw_initial.has_half().then_some(ps_pw_initial),
+                    ..ShaderCompileOptions::default()
                 },
-            ))
-            .collect(),
-            1,
-            0,
-            0,
+                0,
+            )
+            .expect("prime vs");
+        let mut reloaded_map = std::collections::HashMap::new();
+        reloaded_map.insert(
+            ps_key,
+            crate::shader::CachedShaderEntry::Compiled {
+                words: ps_initial.words,
+                required_subgroup_size: ps_initial.required_subgroup_size,
+                inline_static_samplers: ps_initial.inline_static_samplers,
+                param_widths: crate::shader::CachedShaderEntry::new_param_widths_slot(None),
+            },
         );
+        reloaded_map.insert(
+            vs_key,
+            crate::shader::CachedShaderEntry::Compiled {
+                words: vs_initial.words,
+                required_subgroup_size: vs_initial.required_subgroup_size,
+                inline_static_samplers: vs_initial.inline_static_samplers,
+                param_widths: crate::shader::CachedShaderEntry::new_param_widths_slot(None),
+            },
+        );
+        let reloaded_cache = crate::shader::ShaderCache::from_loaded_entries(reloaded_map, 2, 0, 0);
         let reloaded_dev = crate::device::create_device_with_callbacks_and_origin_and_shader_cache(
             Arc::new(MockHost::new()),
             None,
@@ -3504,16 +3541,26 @@ mod tests {
             },
             S_OK
         );
+        crate::dxbc::reset_infer_param_widths_calls();
         let desc_reloaded = make_gfx_desc(r_rs_ptr, &vs_split_dxbc, Some(&ps_split_dxbc), false);
-        let pso_reloaded = unsafe {
-            create_graphics_pipeline_state_object_with_budget(&reloaded_dev, &desc_reloaded, 0)
+        for i in 0..100 {
+            let pso_reloaded = unsafe {
+                create_graphics_pipeline_state_object_with_budget(&reloaded_dev, &desc_reloaded, 0)
+            }
+            .expect("reloaded v3 disk-cache PSO pairs cleanly");
+            if i == 0 {
+                let PipelineKind::Graphics(tmpl_r) = &pso_reloaded.state.kind else {
+                    panic!("expected graphics pipeline");
+                };
+                assert_eq!(collect_locs(&tmpl_r.vs_words, 3), vec![0, 1, 2]);
+                assert_eq!(collect_locs(&tmpl_r.ps_words, 1), vec![0, 2]);
+            }
         }
-        .expect("reloaded v3 disk-cache PSO pairs cleanly");
-        let PipelineKind::Graphics(tmpl_r) = &pso_reloaded.state.kind else {
-            panic!("expected graphics pipeline");
-        };
-        assert_eq!(collect_locs(&tmpl_r.vs_words, 3), vec![0, 1, 2]);
-        assert_eq!(collect_locs(&tmpl_r.ps_words, 1), vec![0, 2]);
+        assert_eq!(
+            crate::dxbc::infer_param_widths_calls(),
+            2,
+            "expected at most 1 infer_dxbc_param_widths call per unique VS/PS across 100 PSOs"
+        );
 
         unsafe {
             let rs_vt = &*(*(rs_ptr as *const ID3D12RootSignature)).vtbl;

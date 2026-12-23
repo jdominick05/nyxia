@@ -845,6 +845,21 @@ pub fn compile_dxbc_to_spirv_with_root_meta(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static INFER_DXBC_PARAM_WIDTHS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_infer_param_widths_calls() {
+    INFER_DXBC_PARAM_WIDTHS_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn infer_param_widths_calls() -> usize {
+    INFER_DXBC_PARAM_WIDTHS_CALLS.with(std::cell::Cell::get)
+}
+
 /// Infer the canonical [`crate::shader::ParamWidthsSpec`] for a DXBC shader
 /// container carrying an `NOBC`/`FSSM` payload without running IR build or
 /// SPIR-V emission. Non-`NOBC` containers return `ParamWidthsSpec::default()`.
@@ -852,6 +867,9 @@ pub(crate) fn infer_dxbc_param_widths(
     bytes: &[u8],
     expected_stage: ShaderStage,
 ) -> Result<crate::shader::ParamWidthsSpec, ShaderBridgeError> {
+    #[cfg(test)]
+    INFER_DXBC_PARAM_WIDTHS_CALLS.with(|c| c.set(c.get() + 1));
+
     if bytes.len() < 4 || bytes[..4] != DXBC_MAGIC {
         return Ok(crate::shader::ParamWidthsSpec::default());
     }

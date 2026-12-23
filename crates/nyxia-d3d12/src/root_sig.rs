@@ -140,13 +140,12 @@ pub(crate) fn coalesce_host_table_ranges(ranges: &[TableRange]) -> Vec<TableRang
 }
 
 impl NyrsRootSignature {
-    /// Encode this root signature into a `NYRS` byte blob suitable for
-    /// `ID3D12Device::CreateRootSignature`.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&NYRS_MAGIC);
-        out.extend_from_slice(&NYRS_VERSION.to_le_bytes());
-        out.extend_from_slice(&(self.parameters.len() as u32).to_le_bytes());
+    /// Stream the exact `NYRS` wire encoding of this root signature into `emit`
+    /// without heap allocation.
+    fn write_encoded(&self, mut emit: impl FnMut(&[u8])) {
+        emit(&NYRS_MAGIC);
+        emit(&NYRS_VERSION.to_le_bytes());
+        emit(&(self.parameters.len() as u32).to_le_bytes());
         for p in &self.parameters {
             match p {
                 RootParamMeta::Constants {
@@ -154,44 +153,44 @@ impl NyrsRootSignature {
                     register_space,
                     dword_count,
                 } => {
-                    out.push(0);
-                    out.extend_from_slice(&shader_register.to_le_bytes());
-                    out.extend_from_slice(&register_space.to_le_bytes());
-                    out.extend_from_slice(&dword_count.to_le_bytes());
+                    emit(&[0]);
+                    emit(&shader_register.to_le_bytes());
+                    emit(&register_space.to_le_bytes());
+                    emit(&dword_count.to_le_bytes());
                 }
                 RootParamMeta::Cbv {
                     shader_register,
                     register_space,
                 } => {
-                    out.push(1);
-                    out.extend_from_slice(&shader_register.to_le_bytes());
-                    out.extend_from_slice(&register_space.to_le_bytes());
+                    emit(&[1]);
+                    emit(&shader_register.to_le_bytes());
+                    emit(&register_space.to_le_bytes());
                 }
                 RootParamMeta::Srv {
                     shader_register,
                     register_space,
                 } => {
-                    out.push(2);
-                    out.extend_from_slice(&shader_register.to_le_bytes());
-                    out.extend_from_slice(&register_space.to_le_bytes());
+                    emit(&[2]);
+                    emit(&shader_register.to_le_bytes());
+                    emit(&register_space.to_le_bytes());
                 }
                 RootParamMeta::Uav {
                     shader_register,
                     register_space,
                 } => {
-                    out.push(3);
-                    out.extend_from_slice(&shader_register.to_le_bytes());
-                    out.extend_from_slice(&register_space.to_le_bytes());
+                    emit(&[3]);
+                    emit(&shader_register.to_le_bytes());
+                    emit(&register_space.to_le_bytes());
                 }
                 RootParamMeta::Table {
                     shader_register,
                     register_space,
                     ranges,
                 } => {
-                    out.push(4);
-                    out.extend_from_slice(&shader_register.to_le_bytes());
-                    out.extend_from_slice(&register_space.to_le_bytes());
-                    out.extend_from_slice(&(ranges.len() as u32).to_le_bytes());
+                    emit(&[4]);
+                    emit(&shader_register.to_le_bytes());
+                    emit(&register_space.to_le_bytes());
+                    emit(&(ranges.len() as u32).to_le_bytes());
                     for r in ranges {
                         let kind_byte: u8 = match r.kind {
                             DescriptorKind::ConstantBufferView => 0,
@@ -200,28 +199,28 @@ impl NyrsRootSignature {
                             DescriptorKind::Sampler => 3,
                             _ => 1,
                         };
-                        out.push(kind_byte);
-                        out.extend_from_slice(&r.count.to_le_bytes());
+                        emit(&[kind_byte]);
+                        emit(&r.count.to_le_bytes());
                     }
                 }
                 RootParamMeta::ResourceHeap => {
-                    out.push(5);
-                    out.extend_from_slice(&0u32.to_le_bytes());
-                    out.extend_from_slice(&0u32.to_le_bytes());
+                    emit(&[5]);
+                    emit(&0u32.to_le_bytes());
+                    emit(&0u32.to_le_bytes());
                 }
                 RootParamMeta::SamplerHeap => {
-                    out.push(6);
-                    out.extend_from_slice(&0u32.to_le_bytes());
-                    out.extend_from_slice(&0u32.to_le_bytes());
+                    emit(&[6]);
+                    emit(&0u32.to_le_bytes());
+                    emit(&0u32.to_le_bytes());
                 }
             }
         }
-        out.extend_from_slice(&(self.static_samplers.len() as u32).to_le_bytes());
+        emit(&(self.static_samplers.len() as u32).to_le_bytes());
         for s in &self.static_samplers {
-            out.extend_from_slice(&s.shader_register.to_le_bytes());
-            out.extend_from_slice(&s.register_space.to_le_bytes());
-            out.push(u8::from(matches!(s.desc.filter, Filter::Linear)));
-            out.push(u8::from(matches!(s.desc.mip_filter, Filter::Linear)));
+            emit(&s.shader_register.to_le_bytes());
+            emit(&s.register_space.to_le_bytes());
+            emit(&[u8::from(matches!(s.desc.filter, Filter::Linear))]);
+            emit(&[u8::from(matches!(s.desc.mip_filter, Filter::Linear))]);
             let enc_addr = |a: AddressMode| match a {
                 AddressMode::Wrap => 0u8,
                 AddressMode::Mirror => 1,
@@ -229,11 +228,13 @@ impl NyrsRootSignature {
                 AddressMode::Border => 3,
                 AddressMode::MirrorOnce => 4,
             };
-            out.push(enc_addr(s.desc.address_u));
-            out.push(enc_addr(s.desc.address_v));
-            out.push(enc_addr(s.desc.address_w));
-            out.extend_from_slice(&s.desc.mip_lod_bias.to_le_bytes());
-            out.extend_from_slice(&s.desc.max_anisotropy.to_le_bytes());
+            emit(&[
+                enc_addr(s.desc.address_u),
+                enc_addr(s.desc.address_v),
+                enc_addr(s.desc.address_w),
+            ]);
+            emit(&s.desc.mip_lod_bias.to_le_bytes());
+            emit(&s.desc.max_anisotropy.to_le_bytes());
             let cmp = match s.desc.compare {
                 None => 0u8,
                 Some(CompareOp::Never) => 1,
@@ -245,17 +246,32 @@ impl NyrsRootSignature {
                 Some(CompareOp::GreaterEqual) => 7,
                 Some(CompareOp::Always) => 8,
             };
-            out.push(cmp);
-            out.extend_from_slice(&s.desc.min_lod.to_le_bytes());
-            out.extend_from_slice(&s.desc.max_lod.to_le_bytes());
+            emit(&[cmp]);
+            emit(&s.desc.min_lod.to_le_bytes());
+            emit(&s.desc.max_lod.to_le_bytes());
             let bc = match s.desc.border_color {
                 BorderColor::TransparentBlack => 0u8,
                 BorderColor::OpaqueBlack => 1,
                 BorderColor::OpaqueWhite => 2,
             };
-            out.push(bc);
+            emit(&[bc]);
         }
+    }
+
+    /// Encode this root signature into a `NYRS` byte blob suitable for
+    /// `ID3D12Device::CreateRootSignature`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write_encoded(|bytes| out.extend_from_slice(bytes));
         out
+    }
+
+    /// Stream the exact `NYRS` wire encoding of this root signature directly into
+    /// a BLAKE3 hasher without heap allocation.
+    pub fn hash_into(&self, hasher: &mut blake3::Hasher) {
+        self.write_encoded(|bytes| {
+            hasher.update(bytes);
+        });
     }
 
     fn encode_with_meta(&self, meta: &NyrsDeserMeta) -> Vec<u8> {
@@ -2413,5 +2429,130 @@ mod tests {
             panic!("expected table");
         };
         assert_eq!(orig_b.len(), 88);
+    }
+
+    #[test]
+    fn hash_into_matches_encode_blake3_and_distinguishes_signatures() {
+        let signatures = [
+            NyrsRootSignature::default(),
+            NyrsRootSignature {
+                parameters: vec![RootParamMeta::Constants {
+                    shader_register: 0,
+                    register_space: 1,
+                    dword_count: 8,
+                }],
+                static_samplers: Vec::new(),
+            },
+            NyrsRootSignature {
+                parameters: vec![
+                    RootParamMeta::Constants {
+                        shader_register: 0,
+                        register_space: 0,
+                        dword_count: 4,
+                    },
+                    RootParamMeta::Cbv {
+                        shader_register: 1,
+                        register_space: 2,
+                    },
+                    RootParamMeta::Srv {
+                        shader_register: 2,
+                        register_space: 3,
+                    },
+                    RootParamMeta::Uav {
+                        shader_register: 3,
+                        register_space: 4,
+                    },
+                    RootParamMeta::Table {
+                        shader_register: 4,
+                        register_space: 5,
+                        ranges: vec![
+                            TableRange::new(DescriptorKind::ConstantBufferView, 2),
+                            TableRange::new(DescriptorKind::ShaderResourceView, 4),
+                            TableRange::new(DescriptorKind::UnorderedAccessView, 3),
+                            TableRange::new(DescriptorKind::Sampler, 1),
+                        ],
+                    },
+                    RootParamMeta::ResourceHeap,
+                    RootParamMeta::SamplerHeap,
+                ],
+                static_samplers: vec![
+                    StaticSampler {
+                        shader_register: 0,
+                        register_space: 0,
+                        desc: SamplerDesc {
+                            filter: Filter::Linear,
+                            mip_filter: Filter::Nearest,
+                            address_u: AddressMode::Mirror,
+                            address_v: AddressMode::Clamp,
+                            address_w: AddressMode::Border,
+                            mip_lod_bias: -0.5,
+                            max_anisotropy: 8,
+                            compare: Some(CompareOp::LessEqual),
+                            min_lod: 1.0,
+                            max_lod: 12.0,
+                            border_color: BorderColor::OpaqueWhite,
+                        },
+                    },
+                    StaticSampler {
+                        shader_register: 1,
+                        register_space: 2,
+                        desc: SamplerDesc {
+                            filter: Filter::Nearest,
+                            mip_filter: Filter::Linear,
+                            address_u: AddressMode::Wrap,
+                            address_v: AddressMode::MirrorOnce,
+                            address_w: AddressMode::Wrap,
+                            mip_lod_bias: 0.25,
+                            max_anisotropy: 1,
+                            compare: None,
+                            min_lod: 0.0,
+                            max_lod: 4.0,
+                            border_color: BorderColor::OpaqueBlack,
+                        },
+                    },
+                ],
+            },
+            NyrsRootSignature {
+                parameters: vec![RootParamMeta::ResourceHeap],
+                static_samplers: Vec::new(),
+            },
+            NyrsRootSignature {
+                parameters: vec![RootParamMeta::SamplerHeap],
+                static_samplers: Vec::new(),
+            },
+        ];
+
+        let mut digests = HashSet::new();
+        for rs in &signatures {
+            let mut hasher_stream = blake3::Hasher::new();
+            rs.hash_into(&mut hasher_stream);
+            let stream_digest = *hasher_stream.finalize().as_bytes();
+
+            let mut hasher_encode = blake3::Hasher::new();
+            hasher_encode.update(&rs.encode());
+            let encode_digest = *hasher_encode.finalize().as_bytes();
+
+            assert_eq!(stream_digest, encode_digest);
+            assert!(
+                digests.insert(stream_digest),
+                "expected distinct root signature digests"
+            );
+        }
+
+        // Mutating a public field immediately updates the streamed digest (no stale cache).
+        let mut mutated = signatures[2].clone();
+        mutated.parameters.push(RootParamMeta::Cbv {
+            shader_register: 9,
+            register_space: 0,
+        });
+        let mut hasher_stream = blake3::Hasher::new();
+        mutated.hash_into(&mut hasher_stream);
+        let mut hasher_encode = blake3::Hasher::new();
+        hasher_encode.update(&mutated.encode());
+        assert_eq!(
+            hasher_stream.finalize().as_bytes(),
+            hasher_encode.finalize().as_bytes()
+        );
+        assert!(!digests.contains(hasher_stream.finalize().as_bytes()));
     }
 }

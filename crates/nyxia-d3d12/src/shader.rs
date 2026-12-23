@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use gantry_host_api::descriptor::{
     AddressMode, CompareOp, Filter, SamplerBorder, SamplerDescEx, SamplerReduction,
@@ -1069,6 +1069,9 @@ impl CachedGfx10Error {
     }
 }
 
+/// Shared lazy slot holding a compiled entry's effective [`ParamWidthsSpec`].
+pub(crate) type ParamWidthsSlot = Arc<OnceLock<ParamWidthsSpec>>;
+
 /// Entry stored inside [`ShaderCache`] (positive compiled module or deterministic rejection).
 #[derive(Clone)]
 pub(crate) enum CachedShaderEntry {
@@ -1076,7 +1079,7 @@ pub(crate) enum CachedShaderEntry {
         words: Arc<Vec<u32>>,
         required_subgroup_size: Option<u32>,
         inline_static_samplers: Arc<Vec<InlineStaticSampler>>,
-        param_widths: Option<ParamWidthsSpec>,
+        param_widths: ParamWidthsSlot,
     },
     ExceededBudget {
         word_count: usize,
@@ -1090,6 +1093,14 @@ pub(crate) enum CachedShaderEntry {
 }
 
 impl CachedShaderEntry {
+    pub(crate) fn new_param_widths_slot(initial: Option<ParamWidthsSpec>) -> ParamWidthsSlot {
+        let slot = OnceLock::new();
+        if let Some(pw) = initial {
+            let _ = slot.set(pw);
+        }
+        Arc::new(slot)
+    }
+
     pub(crate) fn from_disk_failure(kind: CachedShaderErrorKind, message: String) -> Self {
         Self::Failed {
             kind,
@@ -1189,18 +1200,343 @@ pub struct ShaderCompileResult {
     /// Deduplicated inline constant `SQ_IMG_SAMP` descriptors lowered via `StaticSamplerSite`.
     pub inline_static_samplers: Arc<Vec<InlineStaticSampler>>,
     /// Effective [`ParamWidthsSpec`] used during emission, when known.
-    /// `None` indicates an entry reloaded from a v3 disk cache without this metadata.
+    /// `None` indicates an entry reloaded from a v3 disk cache without this metadata yet.
     pub param_widths: Option<ParamWidthsSpec>,
-    /// `true` if returned from the in-memory BLAKE3 cache; `false` if freshly compiled.
+    /// Shared memoization slot backed by the cache entry's `OnceLock`.
+    pub(crate) param_widths_slot: Option<ParamWidthsSlot>,
+    /// `true` if returned from the in-memory BLAKE3 cache or coalesced from an in-flight leader;
+    /// `false` if freshly compiled by this call.
     pub cache_hit: bool,
     /// When `Some(word_count)`, the module exceeded the requested host SPIR-V word budget
     /// (`words` is intentionally empty to avoid retaining or allocating oversized modules).
     pub exceeded_budget_words: Option<usize>,
 }
 
+impl ShaderCompileResult {
+    /// Store `spec` into the backing cache entry's shared memoization slot (first writer wins).
+    pub(crate) fn memoize_param_widths(&self, spec: ParamWidthsSpec) {
+        if let Some(slot) = &self.param_widths_slot {
+            let _ = slot.set(spec);
+        }
+    }
+}
+
+/// Key for single-flight coalescing. Includes `max_words` so a waiter with a larger
+/// budget (or `0` = unlimited) never reuses a leader result discarded as `ExceededBudget`.
+type InFlightKey = (ShaderCacheKey, usize);
+
+enum InFlightOutcome {
+    Pending,
+    Compiled {
+        words: Arc<Vec<u32>>,
+        required_subgroup_size: Option<u32>,
+        inline_static_samplers: Arc<Vec<InlineStaticSampler>>,
+        param_widths_slot: ParamWidthsSlot,
+    },
+    ExceededBudget {
+        word_count: usize,
+        required_subgroup_size: Option<u32>,
+        inline_static_samplers: Arc<Vec<InlineStaticSampler>>,
+        param_widths: Option<ParamWidthsSpec>,
+    },
+    Failed {
+        kind: CachedShaderErrorKind,
+        static_label: Option<&'static str>,
+        gfx10_error: Option<CachedGfx10Error>,
+    },
+    Panicked,
+}
+
+struct InFlightSlot {
+    outcome: Mutex<InFlightOutcome>,
+    ready: Condvar,
+}
+
+impl InFlightSlot {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(InFlightOutcome::Pending),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn resolve(&self, outcome: InFlightOutcome) {
+        let mut guard = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = outcome;
+        drop(guard);
+        self.ready.notify_all();
+    }
+
+    fn wait(&self) -> Result<ShaderCompileResult, ShaderBridgeError> {
+        let mut guard = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match &*guard {
+                InFlightOutcome::Pending => {
+                    guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                InFlightOutcome::Compiled {
+                    words,
+                    required_subgroup_size,
+                    inline_static_samplers,
+                    param_widths_slot,
+                } => {
+                    return Ok(ShaderCompileResult {
+                        words: Arc::clone(words),
+                        required_subgroup_size: *required_subgroup_size,
+                        inline_static_samplers: Arc::clone(inline_static_samplers),
+                        param_widths: param_widths_slot.get().copied(),
+                        param_widths_slot: Some(Arc::clone(param_widths_slot)),
+                        cache_hit: true,
+                        exceeded_budget_words: None,
+                    });
+                }
+                InFlightOutcome::ExceededBudget {
+                    word_count,
+                    required_subgroup_size,
+                    inline_static_samplers,
+                    param_widths,
+                } => {
+                    return Ok(ShaderCompileResult {
+                        words: Arc::new(Vec::new()),
+                        required_subgroup_size: *required_subgroup_size,
+                        inline_static_samplers: Arc::clone(inline_static_samplers),
+                        param_widths: *param_widths,
+                        param_widths_slot: None,
+                        cache_hit: true,
+                        exceeded_budget_words: Some(*word_count),
+                    });
+                }
+                InFlightOutcome::Failed {
+                    kind,
+                    static_label,
+                    gfx10_error,
+                } => {
+                    return Err(CachedShaderEntry::reconstruct_error(
+                        *kind,
+                        *static_label,
+                        gfx10_error.as_ref(),
+                    ));
+                }
+                InFlightOutcome::Panicked => {
+                    return Err(ShaderBridgeError::Malformed("shader compilation panicked"));
+                }
+            }
+        }
+    }
+}
+
+enum CacheLookup {
+    Hit(Result<ShaderCompileResult, ShaderBridgeError>),
+    Wait(Arc<InFlightSlot>),
+    Lead(Arc<InFlightSlot>),
+}
+
+struct LeaderGuard<'a> {
+    cache: &'a ShaderCache,
+    key: ShaderCacheKey,
+    in_flight_key: InFlightKey,
+    slot: Arc<InFlightSlot>,
+    finished: bool,
+}
+
+impl LeaderGuard<'_> {
+    fn finish_compiled(mut self, compiled: CompiledSpirv) -> ShaderCompileResult {
+        self.finished = true;
+        let param_widths_slot = CachedShaderEntry::new_param_widths_slot(compiled.param_widths);
+        let new_entry = CachedShaderEntry::Compiled {
+            words: Arc::new(compiled.words),
+            required_subgroup_size: compiled.required_subgroup_size,
+            inline_static_samplers: Arc::new(compiled.inline_static_samplers),
+            param_widths: param_widths_slot,
+        };
+        let (words, required_subgroup_size, inline_static_samplers, slot_ref) = {
+            // Lock order: `in_flight` -> `modules`. Publish into `modules` BEFORE
+            // removing from `in_flight` and waking waiters.
+            let mut in_flight = self
+                .cache
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .cache
+                .modules
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&self.key)
+                .is_none_or(|e| matches!(e, CachedShaderEntry::ExceededBudget { .. }))
+            {
+                guard.insert(self.key, new_entry.clone());
+                self.cache.dirty_gen.fetch_add(1, Ordering::AcqRel);
+            }
+            let out = match guard.get(&self.key) {
+                Some(CachedShaderEntry::Compiled {
+                    words,
+                    required_subgroup_size,
+                    inline_static_samplers,
+                    param_widths,
+                }) => (
+                    Arc::clone(words),
+                    *required_subgroup_size,
+                    Arc::clone(inline_static_samplers),
+                    Arc::clone(param_widths),
+                ),
+                _ => match new_entry {
+                    CachedShaderEntry::Compiled {
+                        words,
+                        required_subgroup_size,
+                        inline_static_samplers,
+                        param_widths,
+                    } => (
+                        words,
+                        required_subgroup_size,
+                        inline_static_samplers,
+                        param_widths,
+                    ),
+                    _ => unreachable!(),
+                },
+            };
+            drop(guard);
+            in_flight.remove(&self.in_flight_key);
+            out
+        };
+        self.slot.resolve(InFlightOutcome::Compiled {
+            words: Arc::clone(&words),
+            required_subgroup_size,
+            inline_static_samplers: Arc::clone(&inline_static_samplers),
+            param_widths_slot: Arc::clone(&slot_ref),
+        });
+        ShaderCompileResult {
+            words,
+            required_subgroup_size,
+            inline_static_samplers,
+            param_widths: slot_ref.get().copied(),
+            param_widths_slot: Some(slot_ref),
+            cache_hit: false,
+            exceeded_budget_words: None,
+        }
+    }
+
+    fn finish_exceeded_budget(
+        mut self,
+        word_count: usize,
+        required_subgroup_size: Option<u32>,
+        inline_static_samplers: Vec<InlineStaticSampler>,
+        param_widths: Option<ParamWidthsSpec>,
+    ) -> ShaderCompileResult {
+        self.finished = true;
+        let inline_static_samplers = Arc::new(inline_static_samplers);
+        {
+            // Lock order: `in_flight` -> `modules`.
+            let mut in_flight = self
+                .cache
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .cache
+                .modules
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let should_store = match guard.get(&self.key) {
+                None => true,
+                Some(CachedShaderEntry::ExceededBudget { word_count: prev }) => *prev != word_count,
+                Some(CachedShaderEntry::Compiled { .. } | CachedShaderEntry::Failed { .. }) => {
+                    false
+                }
+            };
+            if should_store {
+                guard.insert(self.key, CachedShaderEntry::ExceededBudget { word_count });
+                self.cache.dirty_gen.fetch_add(1, Ordering::AcqRel);
+            }
+            drop(guard);
+            in_flight.remove(&self.in_flight_key);
+        }
+        self.slot.resolve(InFlightOutcome::ExceededBudget {
+            word_count,
+            required_subgroup_size,
+            inline_static_samplers: Arc::clone(&inline_static_samplers),
+            param_widths,
+        });
+        ShaderCompileResult {
+            words: Arc::new(Vec::new()),
+            required_subgroup_size,
+            inline_static_samplers,
+            param_widths,
+            param_widths_slot: None,
+            cache_hit: false,
+            exceeded_budget_words: Some(word_count),
+        }
+    }
+
+    fn finish_err(mut self, err: ShaderBridgeError) -> ShaderBridgeError {
+        self.finished = true;
+        let entry = CachedShaderEntry::from_bridge_error(&err);
+        let outcome = match &entry {
+            CachedShaderEntry::Failed {
+                kind,
+                static_label,
+                gfx10_error,
+                ..
+            } => InFlightOutcome::Failed {
+                kind: *kind,
+                static_label: *static_label,
+                gfx10_error: gfx10_error.clone(),
+            },
+            _ => unreachable!(),
+        };
+        {
+            // Lock order: `in_flight` -> `modules`.
+            let mut in_flight = self
+                .cache
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .cache
+                .modules
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&self.key)
+                .is_none_or(|existing| matches!(existing, CachedShaderEntry::ExceededBudget { .. }))
+            {
+                guard.insert(self.key, entry);
+                self.cache.dirty_gen.fetch_add(1, Ordering::AcqRel);
+            }
+            drop(guard);
+            in_flight.remove(&self.in_flight_key);
+        }
+        self.slot.resolve(outcome);
+        err
+    }
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            // Leader unwound with a panic: clean up in-flight slot without caching
+            // anything and wake all waiting threads cleanly.
+            {
+                let mut in_flight = self
+                    .cache
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                in_flight.remove(&self.in_flight_key);
+            }
+            self.slot.resolve(InFlightOutcome::Panicked);
+        }
+    }
+}
+
 /// In-memory BLAKE3-keyed cache of compiled SPIR-V modules and deterministic rejections.
+///
+/// Lock ordering invariant: `self.in_flight` is always acquired before `self.modules`.
+/// Neither lock is held while running shader translation or waiting on `InFlightSlot::outcome`.
 pub struct ShaderCache {
     modules: RwLock<HashMap<ShaderCacheKey, CachedShaderEntry>>,
+    in_flight: Mutex<HashMap<InFlightKey, Arc<InFlightSlot>>>,
     hits: AtomicU64,
     misses: AtomicU64,
     negative_hits: AtomicU64,
@@ -1223,6 +1559,7 @@ impl ShaderCache {
     pub fn new() -> Self {
         Self {
             modules: RwLock::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             negative_hits: AtomicU64::new(0),
@@ -1243,6 +1580,7 @@ impl ShaderCache {
     ) -> Self {
         Self {
             modules: RwLock::new(map),
+            in_flight: Mutex::new(HashMap::new()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             negative_hits: AtomicU64::new(0),
@@ -1387,6 +1725,109 @@ impl ShaderCache {
         options: ShaderCompileOptions,
         max_words: usize,
     ) -> Result<ShaderCompileResult, ShaderBridgeError> {
+        self.get_or_compile_with_translator(
+            bytes,
+            expected_stage,
+            root_sig,
+            options,
+            max_words,
+            |norm_options| {
+                compile_shader_blob_with_root_options_meta(
+                    bytes,
+                    expected_stage,
+                    root_sig,
+                    norm_options,
+                )
+            },
+        )
+    }
+
+    fn lookup_cached_entry(
+        &self,
+        guard: &HashMap<ShaderCacheKey, CachedShaderEntry>,
+        key: &ShaderCacheKey,
+        max_words: usize,
+    ) -> Option<Result<ShaderCompileResult, ShaderBridgeError>> {
+        let cached = guard.get(key)?;
+        match cached {
+            CachedShaderEntry::Compiled {
+                words,
+                required_subgroup_size,
+                inline_static_samplers,
+                param_widths,
+            } => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                let word_count = words.len();
+                let pw_val = param_widths.get().copied();
+                let pw_slot = Some(Arc::clone(param_widths));
+                if crate::device::exceeds_host_spirv_word_budget(word_count, max_words) {
+                    self.budget_hits.fetch_add(1, Ordering::Relaxed);
+                    return Some(Ok(ShaderCompileResult {
+                        words: Arc::new(Vec::new()),
+                        required_subgroup_size: *required_subgroup_size,
+                        inline_static_samplers: Arc::clone(inline_static_samplers),
+                        param_widths: pw_val,
+                        param_widths_slot: pw_slot,
+                        cache_hit: true,
+                        exceeded_budget_words: Some(word_count),
+                    }));
+                }
+                Some(Ok(ShaderCompileResult {
+                    words: Arc::clone(words),
+                    required_subgroup_size: *required_subgroup_size,
+                    inline_static_samplers: Arc::clone(inline_static_samplers),
+                    param_widths: pw_val,
+                    param_widths_slot: pw_slot,
+                    cache_hit: true,
+                    exceeded_budget_words: None,
+                }))
+            }
+            CachedShaderEntry::ExceededBudget { word_count } => {
+                if crate::device::exceeds_host_spirv_word_budget(*word_count, max_words) {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    self.budget_hits.fetch_add(1, Ordering::Relaxed);
+                    return Some(Ok(ShaderCompileResult {
+                        words: Arc::new(Vec::new()),
+                        required_subgroup_size: None,
+                        inline_static_samplers: Arc::new(Vec::new()),
+                        param_widths: None,
+                        param_widths_slot: None,
+                        cache_hit: true,
+                        exceeded_budget_words: Some(*word_count),
+                    }));
+                }
+                // Budget was raised or disabled (`max_words == 0`); treat as miss and recompile.
+                None
+            }
+            CachedShaderEntry::Failed {
+                kind,
+                static_label,
+                gfx10_error,
+                ..
+            } => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                self.negative_hits.fetch_add(1, Ordering::Relaxed);
+                Some(Err(CachedShaderEntry::reconstruct_error(
+                    *kind,
+                    *static_label,
+                    gfx10_error.as_ref(),
+                )))
+            }
+        }
+    }
+
+    pub(crate) fn get_or_compile_with_translator<F>(
+        &self,
+        bytes: &[u8],
+        expected_stage: ShaderStage,
+        root_sig: Option<&crate::root_sig::NyrsRootSignature>,
+        options: ShaderCompileOptions,
+        max_words: usize,
+        translate: F,
+    ) -> Result<ShaderCompileResult, ShaderBridgeError>
+    where
+        F: FnOnce(ShaderCompileOptions) -> Result<CompiledSpirv, ShaderBridgeError>,
+    {
         if bytes.len() < 4 {
             return Err(ShaderBridgeError::Malformed(
                 "shader blob shorter than 4 bytes",
@@ -1413,7 +1854,7 @@ impl ShaderCache {
         hasher.update(bytes);
         if bytes[..4] == crate::dxbc::DXBC_MAGIC {
             if let Some(rs) = root_sig {
-                hasher.update(&rs.encode());
+                rs.hash_into(&mut hasher);
             }
             if norm_options.force_sampler_table || norm_options.inline_sampler_base_offset.is_some()
             {
@@ -1437,164 +1878,64 @@ impl ShaderCache {
         }
         let digest: [u8; 32] = *hasher.finalize().as_bytes();
         let key = (digest, stage_key(expected_stage));
+        let in_flight_key = (key, max_words);
+
+        // Fast path: cache hit without touching the in-flight mutex.
         {
             let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(cached) = guard.get(&key) {
-                match cached {
-                    CachedShaderEntry::Compiled {
-                        words,
-                        required_subgroup_size,
-                        inline_static_samplers,
-                        param_widths,
-                    } => {
-                        self.hits.fetch_add(1, Ordering::Relaxed);
-                        let word_count = words.len();
-                        if crate::device::exceeds_host_spirv_word_budget(word_count, max_words) {
-                            self.budget_hits.fetch_add(1, Ordering::Relaxed);
-                            return Ok(ShaderCompileResult {
-                                words: Arc::new(Vec::new()),
-                                required_subgroup_size: *required_subgroup_size,
-                                inline_static_samplers: Arc::clone(inline_static_samplers),
-                                param_widths: *param_widths,
-                                cache_hit: true,
-                                exceeded_budget_words: Some(word_count),
-                            });
-                        }
-                        return Ok(ShaderCompileResult {
-                            words: Arc::clone(words),
-                            required_subgroup_size: *required_subgroup_size,
-                            inline_static_samplers: Arc::clone(inline_static_samplers),
-                            param_widths: *param_widths,
-                            cache_hit: true,
-                            exceeded_budget_words: None,
-                        });
-                    }
-                    CachedShaderEntry::ExceededBudget { word_count } => {
-                        if crate::device::exceeds_host_spirv_word_budget(*word_count, max_words) {
-                            self.hits.fetch_add(1, Ordering::Relaxed);
-                            self.budget_hits.fetch_add(1, Ordering::Relaxed);
-                            return Ok(ShaderCompileResult {
-                                words: Arc::new(Vec::new()),
-                                required_subgroup_size: None,
-                                inline_static_samplers: Arc::new(Vec::new()),
-                                param_widths: None,
-                                cache_hit: true,
-                                exceeded_budget_words: Some(*word_count),
-                            });
-                        }
-                        // Budget was raised or disabled (`max_words == 0`); treat as miss and recompile.
-                    }
-                    CachedShaderEntry::Failed {
-                        kind,
-                        static_label,
-                        gfx10_error,
-                        ..
-                    } => {
-                        self.hits.fetch_add(1, Ordering::Relaxed);
-                        self.negative_hits.fetch_add(1, Ordering::Relaxed);
-                        return Err(CachedShaderEntry::reconstruct_error(
-                            *kind,
-                            *static_label,
-                            gfx10_error.as_ref(),
-                        ));
-                    }
-                }
+            if let Some(result) = self.lookup_cached_entry(&guard, &key, max_words) {
+                return result;
             }
         }
 
-        let compiled = match compile_shader_blob_with_root_options_meta(
-            bytes,
-            expected_stage,
-            root_sig,
-            norm_options,
-        ) {
-            Ok(compiled) => compiled,
-            Err(err) => {
-                let entry = CachedShaderEntry::from_bridge_error(&err);
-                let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
-                if guard.get(&key).is_none_or(|existing| {
-                    matches!(existing, CachedShaderEntry::ExceededBudget { .. })
-                }) {
-                    guard.insert(key, entry);
-                    self.dirty_gen.fetch_add(1, Ordering::AcqRel);
+        // Single-flight miss path. Lock order: `in_flight` -> `modules`.
+        let lookup = {
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(result) = self.lookup_cached_entry(&guard, &key, max_words) {
+                CacheLookup::Hit(result)
+            } else {
+                drop(guard);
+                if let Some(slot) = in_flight.get(&in_flight_key).cloned() {
+                    CacheLookup::Wait(slot)
+                } else {
+                    let slot = Arc::new(InFlightSlot::new());
+                    in_flight.insert(in_flight_key, Arc::clone(&slot));
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    CacheLookup::Lead(slot)
                 }
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                return Err(err);
             }
         };
-        let word_count = compiled.words.len();
-        let exceeds_budget = crate::device::exceeds_host_spirv_word_budget(word_count, max_words);
-        if exceeds_budget {
-            drop(compiled.words);
-            let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
-            let should_store = match guard.get(&key) {
-                None => true,
-                Some(CachedShaderEntry::ExceededBudget { word_count: prev }) => *prev != word_count,
-                Some(CachedShaderEntry::Compiled { .. } | CachedShaderEntry::Failed { .. }) => {
-                    false
+
+        match lookup {
+            CacheLookup::Hit(result) => result,
+            CacheLookup::Wait(slot) => slot.wait(),
+            CacheLookup::Lead(slot) => {
+                let guard = LeaderGuard {
+                    cache: self,
+                    key,
+                    in_flight_key,
+                    slot,
+                    finished: false,
+                };
+                match translate(norm_options) {
+                    Ok(compiled) => {
+                        let word_count = compiled.words.len();
+                        if crate::device::exceeds_host_spirv_word_budget(word_count, max_words) {
+                            drop(compiled.words);
+                            Ok(guard.finish_exceeded_budget(
+                                word_count,
+                                compiled.required_subgroup_size,
+                                compiled.inline_static_samplers,
+                                compiled.param_widths,
+                            ))
+                        } else {
+                            Ok(guard.finish_compiled(compiled))
+                        }
+                    }
+                    Err(err) => Err(guard.finish_err(err)),
                 }
-            };
-            if should_store {
-                guard.insert(key, CachedShaderEntry::ExceededBudget { word_count });
-                self.dirty_gen.fetch_add(1, Ordering::AcqRel);
             }
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return Ok(ShaderCompileResult {
-                words: Arc::new(Vec::new()),
-                required_subgroup_size: compiled.required_subgroup_size,
-                inline_static_samplers: Arc::new(compiled.inline_static_samplers),
-                param_widths: compiled.param_widths,
-                cache_hit: false,
-                exceeded_budget_words: Some(word_count),
-            });
-        }
-        let cached = CachedShaderEntry::Compiled {
-            words: Arc::new(compiled.words),
-            required_subgroup_size: compiled.required_subgroup_size,
-            inline_static_samplers: Arc::new(compiled.inline_static_samplers),
-            param_widths: compiled.param_widths,
-        };
-        let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
-        let replaced = match guard.get(&key) {
-            None | Some(CachedShaderEntry::ExceededBudget { .. }) => {
-                guard.insert(key, cached.clone());
-                self.dirty_gen.fetch_add(1, Ordering::AcqRel);
-                true
-            }
-            Some(CachedShaderEntry::Compiled { .. } | CachedShaderEntry::Failed { .. }) => false,
-        };
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        let _ = replaced;
-        match guard.get(&key) {
-            Some(CachedShaderEntry::Compiled {
-                words,
-                required_subgroup_size,
-                inline_static_samplers,
-                param_widths,
-            }) => Ok(ShaderCompileResult {
-                words: Arc::clone(words),
-                required_subgroup_size: *required_subgroup_size,
-                inline_static_samplers: Arc::clone(inline_static_samplers),
-                param_widths: *param_widths,
-                cache_hit: false,
-                exceeded_budget_words: None,
-            }),
-            _ => match cached {
-                CachedShaderEntry::Compiled {
-                    words,
-                    required_subgroup_size,
-                    inline_static_samplers,
-                    param_widths,
-                } => Ok(ShaderCompileResult {
-                    words,
-                    required_subgroup_size,
-                    inline_static_samplers,
-                    param_widths,
-                    cache_hit: false,
-                    exceeded_budget_words: None,
-                }),
-                _ => unreachable!(),
-            },
         }
     }
 
@@ -1894,5 +2235,311 @@ mod tests {
             decode_sq_img_samp([0, 0, 0, 3u32 << 30], false).border,
             SamplerBorder::TransparentBlack
         );
+    }
+
+    #[test]
+    fn single_flight_coalesces_eight_racing_threads_to_one_translation() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::Duration;
+
+        let cache = Arc::new(ShaderCache::new());
+        let translations = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let blob = synthetic_spirv_bytes();
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&cache);
+            let t = Arc::clone(&translations);
+            let b = Arc::clone(&barrier);
+            let blob = blob.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                c.get_or_compile_with_translator(
+                    &blob,
+                    ShaderStage::Compute,
+                    None,
+                    ShaderCompileOptions::default(),
+                    0,
+                    |_| {
+                        t.fetch_add(1, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(40));
+                        Ok(CompiledSpirv::without_subgroup_size(vec![
+                            SPIRV_MAGIC,
+                            0x0001_0600,
+                            0,
+                            1,
+                            0,
+                        ]))
+                    },
+                )
+                .expect("coalesced compile succeeds")
+            }));
+        }
+
+        let mut leader_count = 0usize;
+        let mut waiter_count = 0usize;
+        let mut first_ptr = None;
+        for h in handles {
+            let res = h.join().unwrap();
+            if res.cache_hit {
+                waiter_count += 1;
+            } else {
+                leader_count += 1;
+            }
+            let ptr = Arc::as_ptr(&res.words);
+            match first_ptr {
+                None => first_ptr = Some(ptr),
+                Some(p) => assert_eq!(ptr, p, "all threads must share the same Arc"),
+            }
+            assert_eq!(res.words.len(), 5);
+            assert_eq!(res.exceeded_budget_words, None);
+        }
+
+        assert_eq!(translations.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(leader_count, 1);
+        assert_eq!(waiter_count, 7);
+        assert_eq!(cache.len(), 1);
+
+        // Follow-up call hits cache directly.
+        let hit = cache
+            .get_or_compile_with_translator(
+                &blob,
+                ShaderStage::Compute,
+                None,
+                ShaderCompileOptions::default(),
+                0,
+                |_| unreachable!("must hit cache"),
+            )
+            .expect("cache hit");
+        assert!(hit.cache_hit);
+        assert_eq!(Arc::as_ptr(&hit.words), first_ptr.unwrap());
+    }
+
+    #[test]
+    fn single_flight_fans_out_failures_and_caches_negative_entry() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::Duration;
+
+        let cache = Arc::new(ShaderCache::new());
+        let translations = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let bad_blob = vec![0xDE, 0xAD, 0xBE, 0xEF];
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&cache);
+            let t = Arc::clone(&translations);
+            let b = Arc::clone(&barrier);
+            let blob = bad_blob.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                c.get_or_compile_with_translator(
+                    &blob,
+                    ShaderStage::Fragment,
+                    None,
+                    ShaderCompileOptions::default(),
+                    0,
+                    |_| {
+                        t.fetch_add(1, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(30));
+                        Err(ShaderBridgeError::Unsupported("synthetic boom"))
+                    },
+                )
+            }));
+        }
+
+        for h in handles {
+            let res = h.join().unwrap();
+            assert!(matches!(
+                res,
+                Err(ShaderBridgeError::Unsupported("synthetic boom"))
+            ));
+        }
+
+        assert_eq!(translations.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.len(), 1);
+
+        let neg_hit = cache.get_or_compile_with_translator(
+            &bad_blob,
+            ShaderStage::Fragment,
+            None,
+            ShaderCompileOptions::default(),
+            0,
+            |_| unreachable!("must hit negative cache"),
+        );
+        assert!(matches!(
+            neg_hit,
+            Err(ShaderBridgeError::Unsupported("synthetic boom"))
+        ));
+        assert_eq!(cache.negative_hits(), 1);
+    }
+
+    #[test]
+    fn single_flight_leader_panic_unblocks_waiters_without_poisoning_cache() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let cache = Arc::new(ShaderCache::new());
+        let blob = synthetic_spirv_bytes();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (go_panic_tx, go_panic_rx) = mpsc::channel();
+
+        let c_leader = Arc::clone(&cache);
+        let b_leader = blob.clone();
+        let leader = thread::spawn(move || {
+            c_leader.get_or_compile_with_translator(
+                &b_leader,
+                ShaderStage::Vertex,
+                None,
+                ShaderCompileOptions::default(),
+                0,
+                |_| {
+                    entered_tx.send(()).unwrap();
+                    go_panic_rx.recv().unwrap();
+                    panic!("simulated translator panic");
+                },
+            )
+        });
+
+        entered_rx.recv().unwrap();
+        let c_waiter = Arc::clone(&cache);
+        let b_waiter = blob.clone();
+        let waiter = thread::spawn(move || {
+            c_waiter.get_or_compile_with_translator(
+                &b_waiter,
+                ShaderStage::Vertex,
+                None,
+                ShaderCompileOptions::default(),
+                0,
+                |_| unreachable!("waiter must coalesce on leader slot"),
+            )
+        });
+
+        thread::sleep(Duration::from_millis(25));
+        go_panic_tx.send(()).unwrap();
+
+        assert!(leader.join().is_err());
+        let waiter_res = waiter.join().unwrap();
+        assert!(matches!(
+            waiter_res,
+            Err(ShaderBridgeError::Malformed("shader compilation panicked"))
+        ));
+        assert!(cache.is_empty());
+
+        // Subsequent call retries cleanly.
+        let ok = cache
+            .get_or_compile_with_translator(
+                &blob,
+                ShaderStage::Vertex,
+                None,
+                ShaderCompileOptions::default(),
+                0,
+                |_| {
+                    Ok(CompiledSpirv::without_subgroup_size(vec![
+                        SPIRV_MAGIC,
+                        0x0001_0600,
+                        0,
+                        1,
+                        0,
+                    ]))
+                },
+            )
+            .expect("retry after panic succeeds");
+        assert!(!ok.cache_hit);
+        assert_eq!(ok.words.len(), 5);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn single_flight_separates_different_max_words_budgets() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        let cache = Arc::new(ShaderCache::new());
+        let blob = synthetic_spirv_bytes(); // 5 words
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        // Thread A starts with a tight budget (max_words = 4) and blocks inside translate.
+        let c_small = Arc::clone(&cache);
+        let b_small = blob.clone();
+        let t_small = thread::spawn(move || {
+            c_small
+                .get_or_compile_with_translator(
+                    &b_small,
+                    ShaderStage::Compute,
+                    None,
+                    ShaderCompileOptions::default(),
+                    4,
+                    |_| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(CompiledSpirv::without_subgroup_size(vec![
+                            SPIRV_MAGIC,
+                            0x0001_0600,
+                            0,
+                            1,
+                            0,
+                        ]))
+                    },
+                )
+                .expect("small budget completes")
+        });
+
+        entered_rx.recv().unwrap();
+
+        // Thread B has a larger budget (max_words = 5) and MUST NOT block on Thread A's
+        // in-flight slot (which will discard its result as ExceededBudget).
+        let large_res = cache
+            .get_or_compile_with_translator(
+                &blob,
+                ShaderStage::Compute,
+                None,
+                ShaderCompileOptions::default(),
+                5,
+                |_| {
+                    Ok(CompiledSpirv::without_subgroup_size(vec![
+                        SPIRV_MAGIC,
+                        0x0001_0600,
+                        0,
+                        1,
+                        0,
+                    ]))
+                },
+            )
+            .expect("larger budget compiles independently");
+        assert!(!large_res.cache_hit);
+        assert_eq!(large_res.exceeded_budget_words, None);
+        assert_eq!(large_res.words.len(), 5);
+
+        // Let Thread A finish; it returns ExceededBudget to itself but MUST NOT overwrite
+        // the Compiled entry stored by Thread B.
+        release_tx.send(()).unwrap();
+        let small_res = t_small.join().unwrap();
+        assert!(!small_res.cache_hit);
+        assert!(small_res.words.is_empty());
+        assert_eq!(small_res.exceeded_budget_words, Some(5));
+
+        let hit = cache
+            .get_or_compile_with_translator(
+                &blob,
+                ShaderStage::Compute,
+                None,
+                ShaderCompileOptions::default(),
+                5,
+                |_| unreachable!("Compiled entry must not be overwritten by ExceededBudget"),
+            )
+            .expect("compiled entry retained");
+        assert!(hit.cache_hit);
+        assert_eq!(hit.words.len(), 5);
+        assert_eq!(hit.exceeded_budget_words, None);
     }
 }
