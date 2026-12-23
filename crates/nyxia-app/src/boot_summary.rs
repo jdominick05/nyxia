@@ -176,9 +176,12 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// Number of compute dispatches (including indirect dispatches) cleanly skipped under an unavailable PSO.
     #[serde(default)]
     pub(crate) unavailable_pso_dispatches_skipped: u64,
-    /// Number of BDA compute dispatches cleanly skipped by the inline-upload raw-VA guard.
+    /// Number of unrooted-BDA compute dispatches cleanly skipped by the Xbox guard.
     #[serde(default)]
     pub(crate) inline_va_dispatches_skipped: u64,
+    /// Number of unrooted-BDA graphics draws cleanly skipped by the Xbox guard.
+    #[serde(default)]
+    pub(crate) inline_va_draws_skipped: u64,
 }
 
 /// Live, peak, and cumulative lifecycle counters for a single host resource kind.
@@ -1546,6 +1549,7 @@ mod tests {
                     "draw_calls_rejected",
                     "execute_indirect_calls",
                     "inline_va_dispatches_skipped",
+                    "inline_va_draws_skipped",
                     "presented_frames",
                     "render_target_clears",
                     "successful_compute_psos",
@@ -1741,6 +1745,7 @@ mod tests {
             unavailable_pso_draws_skipped: 17,
             unavailable_pso_dispatches_skipped: 18,
             inline_va_dispatches_skipped: 19,
+            inline_va_draws_skipped: 20,
         };
         let rich_json = render_boot_summary_json(&rich).unwrap();
         let rich_decoded: BootProbeSummary = serde_json::from_str(&rich_json).unwrap();

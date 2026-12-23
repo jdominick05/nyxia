@@ -287,14 +287,14 @@ pub struct ComputeSpirvMeta {
     pub workgroup_size: [u32; 3],
     /// `true` when the `"main"` `GLCompute` entry point (directly or via helper functions)
     /// converts an unrooted address — one not anchored to a host-translated `PushConstant`
-    /// `uvec4`/`uvec2` root descriptor, table, or heap — to a `PhysicalStorageBuffer` (`5349`)
-    /// pointer via `OpConvertUToPtr` or `OpBitcast`.
+    /// `uvec4`/`uvec2` root descriptor, table, heap, or 1-hop descriptor-table/heap V# load — to
+    /// a `PhysicalStorageBuffer` (`5349`) pointer via `OpConvertUToPtr` or `OpBitcast`.
     ///
     /// Distinguishes shaders performing raw-guest-VA / second-order BDA dereferences (e.g.
-    /// `global_load_*` / `xbox.global_load_*` using addresses loaded from inline CBV memory or
+    /// `global_load_*` / `xbox.global_load_*` using addresses loaded from guest buffer memory or
     /// `u32` root constants) from non-BDA shaders whose translators declare unused
-    /// `PhysicalStorageBuffer` pointer types or dereference only host-translated root
-    /// descriptors.
+    /// `PhysicalStorageBuffer` pointer types or dereference host-translated root descriptors and
+    /// 1-hop descriptor-table/heap entries.
     pub uses_unrooted_bda: bool,
 }
 
@@ -360,40 +360,107 @@ fn resolve_local_size_id(
     Some(out)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RootTier {
+    Unrooted = 0,
+    Buffer = 1,
+    Table = 2,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AddrOrigin {
     /// Optimistic lattice top used during fixed-point iteration over loops/Phis.
     top: bool,
-    /// Anchored to a host-translated `PushConstant` `uvec4`/`uvec2` root base.
-    rooted: bool,
-    /// Bit `i` is set when anchored to `OpFunctionParameter` `i` (`i < 32`) of the current function.
-    param_mask: u32,
+    /// Concrete host-root tier independent of function parameters (`Unrooted < Buffer < Table`).
+    tier: RootTier,
+    /// Bit `i`: if caller passes `Table` for param `i`, this value is at least `Table`.
+    table_from_table: u32,
+    /// Bit `i`: if caller passes `>= Buffer` for param `i`, this value is at least `Buffer`.
+    buf_from_buf: u32,
+    /// Bit `i`: if caller passes `Table` for param `i`, this value is at least `Buffer`
+    /// (e.g. a 1-hop `OpLoad` from a `PhysicalStorageBuffer` pointer derived from param `i`).
+    buf_from_table: u32,
 }
 
 impl AddrOrigin {
     const UNROOTED: Self = Self {
         top: false,
-        rooted: false,
-        param_mask: 0,
+        tier: RootTier::Unrooted,
+        table_from_table: 0,
+        buf_from_buf: 0,
+        buf_from_table: 0,
     };
-    const ROOTED: Self = Self {
+    const BUFFER_ROOTED: Self = Self {
         top: false,
-        rooted: true,
-        param_mask: 0,
+        tier: RootTier::Buffer,
+        table_from_table: 0,
+        buf_from_buf: 0,
+        buf_from_table: 0,
+    };
+    const TABLE_ROOTED: Self = Self {
+        top: false,
+        tier: RootTier::Table,
+        table_from_table: 0,
+        buf_from_buf: 0,
+        buf_from_table: 0,
     };
     const TOP: Self = Self {
         top: true,
-        rooted: true,
-        param_mask: u32::MAX,
+        tier: RootTier::Table,
+        table_from_table: u32::MAX,
+        buf_from_buf: u32::MAX,
+        buf_from_table: u32::MAX,
     };
+
+    #[inline]
+    const fn from_tier(tier: RootTier) -> Self {
+        match tier {
+            RootTier::Unrooted => Self::UNROOTED,
+            RootTier::Buffer => Self::BUFFER_ROOTED,
+            RootTier::Table => Self::TABLE_ROOTED,
+        }
+    }
+
+    #[inline]
+    const fn canonical(
+        tier: RootTier,
+        table_from_table: u32,
+        buf_from_buf: u32,
+        buf_from_table: u32,
+    ) -> Self {
+        match tier {
+            RootTier::Table => Self::TABLE_ROOTED,
+            RootTier::Buffer => Self {
+                top: false,
+                tier: RootTier::Buffer,
+                table_from_table,
+                buf_from_buf: 0,
+                buf_from_table: 0,
+            },
+            RootTier::Unrooted => {
+                let b_b = buf_from_buf | table_from_table;
+                let b_t = buf_from_table | b_b;
+                Self {
+                    top: false,
+                    tier: RootTier::Unrooted,
+                    table_from_table,
+                    buf_from_buf: b_b,
+                    buf_from_table: b_t,
+                }
+            }
+        }
+    }
 
     #[inline]
     const fn param(idx: usize) -> Self {
         if idx < 32 {
+            let bit = 1u32 << idx;
             Self {
                 top: false,
-                rooted: false,
-                param_mask: 1u32 << idx,
+                tier: RootTier::Unrooted,
+                table_from_table: bit,
+                buf_from_buf: bit,
+                buf_from_table: bit,
             }
         } else {
             Self::UNROOTED
@@ -405,11 +472,17 @@ impl AddrOrigin {
         if self.top || other.top {
             return Self::TOP;
         }
-        Self {
-            top: false,
-            rooted: self.rooted || other.rooted,
-            param_mask: self.param_mask | other.param_mask,
-        }
+        let tier = if (self.tier as u8) >= (other.tier as u8) {
+            self.tier
+        } else {
+            other.tier
+        };
+        Self::canonical(
+            tier,
+            self.table_from_table | other.table_from_table,
+            self.buf_from_buf | other.buf_from_buf,
+            self.buf_from_table | other.buf_from_table,
+        )
     }
 
     #[inline]
@@ -420,11 +493,92 @@ impl AddrOrigin {
         if other.top {
             return self;
         }
-        Self {
-            top: false,
-            rooted: self.rooted && other.rooted,
-            param_mask: self.param_mask & other.param_mask,
+        let tier = if (self.tier as u8) <= (other.tier as u8) {
+            self.tier
+        } else {
+            other.tier
+        };
+        let a_tt = if matches!(self.tier, RootTier::Table) {
+            u32::MAX
+        } else {
+            self.table_from_table
+        };
+        let b_tt = if matches!(other.tier, RootTier::Table) {
+            u32::MAX
+        } else {
+            other.table_from_table
+        };
+        let a_bb = if matches!(self.tier, RootTier::Unrooted) {
+            self.buf_from_buf
+        } else {
+            u32::MAX
+        };
+        let b_bb = if matches!(other.tier, RootTier::Unrooted) {
+            other.buf_from_buf
+        } else {
+            u32::MAX
+        };
+        let a_bt = if matches!(self.tier, RootTier::Unrooted) {
+            self.buf_from_table
+        } else {
+            u32::MAX
+        };
+        let b_bt = if matches!(other.tier, RootTier::Unrooted) {
+            other.buf_from_table
+        } else {
+            u32::MAX
+        };
+        Self::canonical(tier, a_tt & b_tt, a_bb & b_bb, a_bt & b_bt)
+    }
+
+    /// 1-hop `OpLoad` from a `PhysicalStorageBuffer` pointer with provenance `self`:
+    /// `Table -> Buffer`, `Buffer -> Unrooted`, `Unrooted -> Unrooted`, and `param(Table) -> Buffer`.
+    #[inline]
+    const fn demote_load(self) -> Self {
+        if self.top {
+            return Self::TOP;
         }
+        match self.tier {
+            RootTier::Table => Self::BUFFER_ROOTED,
+            RootTier::Buffer | RootTier::Unrooted => {
+                Self::canonical(RootTier::Unrooted, 0, 0, self.table_from_table)
+            }
+        }
+    }
+
+    /// Instantiate a callee's return provenance with caller argument provenances.
+    fn instantiate(self, arg_origins: &[Self]) -> Self {
+        if self.top {
+            return Self::TOP;
+        }
+        let mut out = Self::from_tier(self.tier);
+        let mut tt = self.table_from_table;
+        while tt != 0 {
+            let bit = tt.trailing_zeros() as usize;
+            tt &= tt - 1;
+            if let Some(&ao) = arg_origins.get(bit) {
+                out = out.union(ao);
+            }
+        }
+        if matches!(self.tier, RootTier::Unrooted) {
+            let mut bb = self.buf_from_buf & !self.table_from_table;
+            while bb != 0 {
+                let bit = bb.trailing_zeros() as usize;
+                bb &= bb - 1;
+                if let Some(&ao) = arg_origins.get(bit) {
+                    out = out.union(ao.intersect(Self::BUFFER_ROOTED));
+                }
+            }
+            let mut bt = self.buf_from_table & !self.buf_from_buf;
+            while bt != 0 {
+                let bit = bt.trailing_zeros() as usize;
+                bt &= bt - 1;
+                if let Some(&ao) = arg_origins.get(bit) {
+                    out = out.union(ao.demote_load());
+                }
+            }
+        }
+        out
     }
 }
 
@@ -443,17 +597,55 @@ impl SpirvFuncInst {
 
 struct SpirvFunc {
     id: u32,
-    params: Vec<u32>,
+    /// `(type_id, param_id)` pairs from `OpFunctionParameter`.
+    params: Vec<(u32, u32)>,
     insts: Vec<SpirvFuncInst>,
 }
 
-/// Interprocedural SSA provenance check over SPIR-V functions determining whether `main_entry_id`
-/// (directly or through helper `OpFunctionCall`s) converts any unrooted address to a
-/// `PhysicalStorageBuffer` pointer type (`OpConvertUToPtr` or `OpBitcast`).
+/// Map `RootParamMeta` entries to `PushConstant` `RootBlock` member indices that hold
+/// `RootParamMeta::ResourceHeap` or `RootParamMeta::SamplerHeap` (`uvec4`, `TableRooted`).
+///
+/// Mirrors Gantry's `RootBlock::members()` layout:
+/// - `Constants { dword_count }` -> `dword_count` `u32` members
+/// - `Cbv` / `Srv` / `Uav` / `ResourceHeap` / `SamplerHeap` -> 1 `uvec4` member
+/// - `Table { ranges }` -> `coalesce_host_table_ranges(ranges).len()` `uvec2` members
+/// - Optional trailing static sampler table -> 1 `uvec2` member (always `TableRooted` by type)
+fn collect_heap_uvec4_members(
+    root_params: Option<&[RootParamMeta]>,
+) -> std::collections::HashSet<usize> {
+    let mut heap_members = std::collections::HashSet::new();
+    let Some(params) = root_params else {
+        return heap_members;
+    };
+    let mut cursor: usize = 0;
+    for param in params {
+        match param {
+            RootParamMeta::Constants { dword_count, .. } => {
+                cursor = cursor.saturating_add(*dword_count as usize);
+            }
+            RootParamMeta::Cbv { .. } | RootParamMeta::Srv { .. } | RootParamMeta::Uav { .. } => {
+                cursor = cursor.saturating_add(1);
+            }
+            RootParamMeta::ResourceHeap | RootParamMeta::SamplerHeap => {
+                heap_members.insert(cursor);
+                cursor = cursor.saturating_add(1);
+            }
+            RootParamMeta::Table { ranges, .. } => {
+                let host_ranges = crate::root_sig::coalesce_host_table_ranges(ranges);
+                cursor = cursor.saturating_add(host_ranges.len());
+            }
+        }
+    }
+    heap_members
+}
+
+/// Interprocedural 2-tier SSA provenance check over SPIR-V functions determining whether any
+/// target entry point in `entry_ids` (directly or through helper `OpFunctionCall`s) converts an
+/// unrooted address to a `PhysicalStorageBuffer` pointer type (`OpConvertUToPtr` or `OpBitcast`).
 #[allow(clippy::too_many_arguments)]
-fn detect_unrooted_bda_in_entry(
+fn detect_unrooted_bda_in_entries(
     words: &[u32],
-    main_entry_id: u32,
+    entry_ids: &[u32],
     funcs: &[SpirvFunc],
     int32_types: &HashMap<u32, u32>,
     vec_types: &HashMap<u32, (u32, u32)>,
@@ -462,6 +654,8 @@ fn detect_unrooted_bda_in_entry(
     pc_vars: &HashMap<u32, u32>,
     const_u32_words: &HashMap<u32, (u32, u32)>,
     const_ids: &std::collections::HashSet<u32>,
+    const_zero_ids: &std::collections::HashSet<u32>,
+    root_params: Option<&[RootParamMeta]>,
 ) -> bool {
     const OP_FUNCTION_CALL: u32 = 57;
     const OP_VARIABLE: u32 = 59;
@@ -469,12 +663,15 @@ fn detect_unrooted_bda_in_entry(
     const OP_STORE: u32 = 62;
     const OP_ACCESS_CHAIN: u32 = 65;
     const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_PTR_ACCESS_CHAIN: u32 = 67;
+    const OP_IN_BOUNDS_PTR_ACCESS_CHAIN: u32 = 70;
     const OP_VECTOR_SHUFFLE: u32 = 79;
     const OP_COMPOSITE_CONSTRUCT: u32 = 80;
     const OP_COMPOSITE_EXTRACT: u32 = 81;
     const OP_COPY_OBJECT: u32 = 83;
     const OP_U_CONVERT: u32 = 113;
     const OP_S_CONVERT: u32 = 114;
+    const OP_CONVERT_PTR_TO_U: u32 = 117;
     const OP_CONVERT_U_TO_PTR: u32 = 120;
     const OP_BITCAST: u32 = 124;
     const OP_I_ADD: u32 = 128;
@@ -488,16 +685,29 @@ fn detect_unrooted_bda_in_entry(
     const OP_BITWISE_OR: u32 = 197;
     const OP_BITWISE_AND: u32 = 199;
     const OP_PHI: u32 = 245;
+    const OP_RETURN_VALUE: u32 = 254;
     const STORAGE_CLASS_FUNCTION: u32 = 7;
 
-    if psb_ptr_types.is_empty() || funcs.is_empty() {
+    if psb_ptr_types.is_empty() || funcs.is_empty() || entry_ids.is_empty() {
         return false;
     }
 
-    let is_root_addr_vec = |ty_id: u32| -> bool {
-        vec_types.get(&ty_id).is_some_and(|&(elem, count)| {
-            int32_types.contains_key(&elem) && (count == 2 || count == 4)
-        })
+    let heap_uvec4_members = collect_heap_uvec4_members(root_params);
+
+    let pc_member_tier = |member_idx: u32, member_ty: u32| -> Option<RootTier> {
+        let &(elem, count) = vec_types.get(&member_ty)?;
+        if !int32_types.contains_key(&elem) {
+            return None;
+        }
+        match count {
+            2 => Some(RootTier::Table),
+            4 => Some(if heap_uvec4_members.contains(&(member_idx as usize)) {
+                RootTier::Table
+            } else {
+                RootTier::Buffer
+            }),
+            _ => None,
+        }
     };
     let const_u32_val = |id: u32| -> Option<u32> {
         let &(ty, raw) = const_u32_words.get(&id)?;
@@ -505,331 +715,597 @@ fn detect_unrooted_bda_in_entry(
         Some(raw)
     };
 
-    // Per-function local summary computed once, then propagated across `OpFunctionCall`s:
-    // - `direct_unrooted`: function performs a direct unrooted PSB conversion.
-    // - `direct_param_sinks`: each mask requires at least one parameter in the mask to be rooted.
-    // - `calls`: `(callee_id, arg_origins)` for interprocedural call propagation.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct ParamSink {
+        /// Satisfied if any parameter in this mask is `>= Buffer` (`Buffer` or `Table`).
+        req_buf_mask: u32,
+        /// Satisfied if any parameter in this mask is `Table`.
+        req_table_mask: u32,
+    }
+
+    // Per-function summary computed to fixed-point over return origins, then propagated across
+    // `OpFunctionCall` sinks:
+    // - `unrooted`: function performs a direct unrooted PSB conversion.
+    // - `param_sinks`: each sink requires caller arguments satisfying `req_buf_mask` or `req_table_mask`.
+    // - `calls`: `(callee_id, arg_origins)` for interprocedural sink propagation.
+    #[derive(Default)]
     struct FuncSummary {
         unrooted: bool,
-        param_sinks: Vec<u32>,
+        param_sinks: Vec<ParamSink>,
         calls: Vec<(u32, Vec<AddrOrigin>)>,
     }
 
-    let mut summaries: Vec<FuncSummary> = Vec::with_capacity(funcs.len());
     let mut fn_index: HashMap<u32, usize> = HashMap::with_capacity(funcs.len());
-
     for (idx, func) in funcs.iter().enumerate() {
         fn_index.insert(func.id, idx);
+    }
 
-        let mut origins: HashMap<u32, AddrOrigin> = HashMap::new();
-        let mut val_types: HashMap<u32, u32> = HashMap::new();
-        let mut carry_struct_vals: std::collections::HashSet<u32> =
-            std::collections::HashSet::new();
-        let mut pc_rooted_ptrs: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        let mut pc_rooted_vec_ptrs: std::collections::HashSet<u32> =
-            std::collections::HashSet::new();
-        let mut local_vars: HashMap<u32, Option<u32>> = HashMap::new(); // var_id -> optional init
-        let mut local_stores: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut func_return_origins: Vec<AddrOrigin> = vec![AddrOrigin::UNROOTED; funcs.len()];
+    let mut summaries: Vec<FuncSummary> =
+        (0..funcs.len()).map(|_| FuncSummary::default()).collect();
 
-        for (p_idx, &p_id) in func.params.iter().enumerate() {
-            origins.insert(p_id, AddrOrigin::param(p_idx));
-        }
+    let origin_of = |origins: &HashMap<u32, AddrOrigin>, id: u32| -> AddrOrigin {
+        origins.get(&id).copied().unwrap_or(AddrOrigin::UNROOTED)
+    };
 
-        // First scan: classify PushConstant access chains, local Function vars/stores, and Phis.
-        for inst in &func.insts {
-            let ops = inst.ops(words);
-            match inst.opcode {
-                OP_VARIABLE => {
-                    if ops.len() >= 3 && ops[2] == STORAGE_CLASS_FUNCTION {
-                        let init = ops.get(3).copied();
-                        local_vars.insert(ops[1], init);
-                    }
+    // Bounded outer fixed-point over helper return provenances (e.g. `guarded_load` /
+    // `smem_heap_load_dword` returning a 1-hop load from a `TableRooted` address parameter).
+    let max_return_iters = funcs.len().min(16) + 2;
+    for _ in 0..max_return_iters {
+        let mut return_changed = false;
+
+        for (idx, func) in funcs.iter().enumerate() {
+            let mut origins: HashMap<u32, AddrOrigin> = HashMap::new();
+            let mut psb_ptr_origins: HashMap<u32, AddrOrigin> = HashMap::new();
+            let mut psb_ptr_vals: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            let mut val_types: HashMap<u32, u32> = HashMap::new();
+            let mut carry_struct_vals: std::collections::HashSet<u32> =
+                std::collections::HashSet::new();
+            let mut pc_ptr_tiers: HashMap<u32, RootTier> = HashMap::new();
+            let mut pc_vec_ptr_tiers: HashMap<u32, RootTier> = HashMap::new();
+            let mut local_vars: HashMap<u32, Option<u32>> = HashMap::new();
+            let mut local_stores: HashMap<u32, Vec<u32>> = HashMap::new();
+
+            for (p_idx, &(p_ty, p_id)) in func.params.iter().enumerate() {
+                val_types.insert(p_id, p_ty);
+                let origin = AddrOrigin::param(p_idx);
+                if psb_ptr_types.contains(&p_ty) {
+                    psb_ptr_vals.insert(p_id);
+                    psb_ptr_origins.insert(p_id, origin);
+                } else {
+                    origins.insert(p_id, origin);
                 }
-                OP_STORE => {
-                    if ops.len() >= 2 && local_vars.contains_key(&ops[0]) {
-                        local_stores.entry(ops[0]).or_default().push(ops[1]);
-                    }
-                }
-                OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN => {
-                    if ops.len() >= 4 {
-                        let res_id = ops[1];
-                        let base = ops[2];
-                        val_types.insert(res_id, ops[0]);
-                        if let Some(&st_ty) = pc_vars.get(&base)
-                            && let Some(member_idx) = const_u32_val(ops[3])
-                            && let Some(&member_ty) = struct_members
-                                .get(&st_ty)
-                                .and_then(|m| m.get(member_idx as usize))
-                            && is_root_addr_vec(member_ty)
-                        {
-                            if ops.len() == 4 {
-                                pc_rooted_ptrs.insert(res_id);
-                                pc_rooted_vec_ptrs.insert(res_id);
-                            } else if ops.len() == 5
-                                && const_u32_val(ops[4]).is_some_and(|lane| lane <= 1)
-                            {
-                                pc_rooted_ptrs.insert(res_id);
-                            }
-                        } else if pc_rooted_vec_ptrs.contains(&base)
-                            && ops.len() == 4
-                            && const_u32_val(ops[3]).is_some_and(|lane| lane <= 1)
-                        {
-                            pc_rooted_ptrs.insert(res_id);
-                        }
-                    }
-                }
-                OP_PHI => {
-                    if ops.len() >= 4 {
-                        val_types.insert(ops[1], ops[0]);
-                        origins.insert(ops[1], AddrOrigin::TOP);
-                    }
-                }
-                OP_LOAD
-                | OP_COPY_OBJECT
-                | OP_U_CONVERT
-                | OP_S_CONVERT
-                | OP_BITCAST
-                | OP_I_ADD
-                | OP_I_SUB
-                | OP_I_ADD_CARRY
-                | OP_I_SUB_BORROW
-                | OP_SELECT
-                | OP_SHIFT_LEFT_LOGICAL
-                | OP_SHIFT_RIGHT_LOGICAL
-                | OP_SHIFT_RIGHT_ARITHMETIC
-                | OP_BITWISE_AND
-                | OP_BITWISE_OR
-                | OP_COMPOSITE_CONSTRUCT
-                | OP_COMPOSITE_EXTRACT
-                | OP_VECTOR_SHUFFLE => {
-                    if ops.len() >= 2 {
-                        val_types.insert(ops[1], ops[0]);
-                        if !(inst.opcode == OP_BITCAST && psb_ptr_types.contains(&ops[0])) {
-                            origins.insert(ops[1], AddrOrigin::TOP);
-                        }
-                    }
-                    if matches!(inst.opcode, OP_I_ADD_CARRY | OP_I_SUB_BORROW) && ops.len() >= 2 {
-                        carry_struct_vals.insert(ops[1]);
-                    }
-                }
-                OP_FUNCTION_CALL => {
-                    if ops.len() >= 2 {
-                        val_types.insert(ops[1], ops[0]);
-                    }
-                }
-                _ => {}
             }
-        }
 
-        let origin_of = |origins: &HashMap<u32, AddrOrigin>, id: u32| -> AddrOrigin {
-            origins.get(&id).copied().unwrap_or(AddrOrigin::UNROOTED)
-        };
-
-        // Fixed-point provenance propagation inside the function (bounded iterations).
-        for _ in 0..16 {
-            let mut changed = false;
+            // First scan: classify PushConstant access chains, PSB pointer values, local Function
+            // vars/stores, and initialize tracked SSA values to lattice TOP.
             for inst in &func.insts {
                 let ops = inst.ops(words);
-                let next: Option<(u32, AddrOrigin)> = match inst.opcode {
-                    OP_LOAD if ops.len() >= 3 => {
-                        let ptr = ops[2];
-                        let o = if pc_rooted_ptrs.contains(&ptr) {
-                            AddrOrigin::ROOTED
-                        } else if let Some(&init_opt) = local_vars.get(&ptr) {
-                            let stores = local_stores.get(&ptr);
-                            let mut acc: Option<AddrOrigin> =
-                                init_opt.map(|init| origin_of(&origins, init));
-                            if let Some(vals) = stores {
-                                for &v in vals {
-                                    let vo = origin_of(&origins, v);
+                match inst.opcode {
+                    OP_VARIABLE => {
+                        if ops.len() >= 3 && ops[2] == STORAGE_CLASS_FUNCTION {
+                            let init = ops.get(3).copied();
+                            local_vars.insert(ops[1], init);
+                        }
+                    }
+                    OP_STORE => {
+                        if ops.len() >= 2 && local_vars.contains_key(&ops[0]) {
+                            local_stores.entry(ops[0]).or_default().push(ops[1]);
+                        }
+                    }
+                    OP_ACCESS_CHAIN
+                    | OP_IN_BOUNDS_ACCESS_CHAIN
+                    | OP_PTR_ACCESS_CHAIN
+                    | OP_IN_BOUNDS_PTR_ACCESS_CHAIN => {
+                        if ops.len() >= 3 {
+                            let res_ty = ops[0];
+                            let res_id = ops[1];
+                            let base = ops[2];
+                            val_types.insert(res_id, res_ty);
+                            if psb_ptr_types.contains(&res_ty) {
+                                psb_ptr_vals.insert(res_id);
+                                psb_ptr_origins.insert(res_id, AddrOrigin::TOP);
+                            } else if matches!(
+                                inst.opcode,
+                                OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN
+                            ) && ops.len() >= 4
+                            {
+                                if let Some(&st_ty) = pc_vars.get(&base)
+                                    && let Some(member_idx) = const_u32_val(ops[3])
+                                    && let Some(&member_ty) = struct_members
+                                        .get(&st_ty)
+                                        .and_then(|m| m.get(member_idx as usize))
+                                    && let Some(tier) = pc_member_tier(member_idx, member_ty)
+                                {
+                                    if ops.len() == 4 {
+                                        pc_ptr_tiers.insert(res_id, tier);
+                                        pc_vec_ptr_tiers.insert(res_id, tier);
+                                    } else if ops.len() == 5
+                                        && const_u32_val(ops[4]).is_some_and(|lane| lane <= 1)
+                                    {
+                                        pc_ptr_tiers.insert(res_id, tier);
+                                    }
+                                } else if let Some(&tier) = pc_vec_ptr_tiers.get(&base)
+                                    && ops.len() == 4
+                                    && const_u32_val(ops[3]).is_some_and(|lane| lane <= 1)
+                                {
+                                    pc_ptr_tiers.insert(res_id, tier);
+                                }
+                            }
+                        }
+                    }
+                    OP_CONVERT_U_TO_PTR => {
+                        if ops.len() == 3 {
+                            val_types.insert(ops[1], ops[0]);
+                            if psb_ptr_types.contains(&ops[0]) {
+                                psb_ptr_vals.insert(ops[1]);
+                                psb_ptr_origins.insert(ops[1], AddrOrigin::TOP);
+                            }
+                        }
+                    }
+                    OP_PHI => {
+                        if ops.len() >= 4 {
+                            val_types.insert(ops[1], ops[0]);
+                            if psb_ptr_types.contains(&ops[0]) {
+                                psb_ptr_vals.insert(ops[1]);
+                                psb_ptr_origins.insert(ops[1], AddrOrigin::TOP);
+                            } else {
+                                origins.insert(ops[1], AddrOrigin::TOP);
+                            }
+                        }
+                    }
+                    OP_LOAD
+                    | OP_COPY_OBJECT
+                    | OP_U_CONVERT
+                    | OP_S_CONVERT
+                    | OP_CONVERT_PTR_TO_U
+                    | OP_BITCAST
+                    | OP_I_ADD
+                    | OP_I_SUB
+                    | OP_I_ADD_CARRY
+                    | OP_I_SUB_BORROW
+                    | OP_SELECT
+                    | OP_SHIFT_LEFT_LOGICAL
+                    | OP_SHIFT_RIGHT_LOGICAL
+                    | OP_SHIFT_RIGHT_ARITHMETIC
+                    | OP_BITWISE_AND
+                    | OP_BITWISE_OR
+                    | OP_COMPOSITE_CONSTRUCT
+                    | OP_COMPOSITE_EXTRACT
+                    | OP_VECTOR_SHUFFLE
+                    | OP_FUNCTION_CALL => {
+                        if ops.len() >= 2 {
+                            let res_ty = ops[0];
+                            let res_id = ops[1];
+                            val_types.insert(res_id, res_ty);
+                            if inst.opcode == OP_COPY_OBJECT && ops.len() == 3 {
+                                if let Some(&tier) = pc_ptr_tiers.get(&ops[2]) {
+                                    pc_ptr_tiers.insert(res_id, tier);
+                                }
+                                if let Some(&tier) = pc_vec_ptr_tiers.get(&ops[2]) {
+                                    pc_vec_ptr_tiers.insert(res_id, tier);
+                                }
+                            }
+                            if psb_ptr_types.contains(&res_ty) {
+                                psb_ptr_vals.insert(res_id);
+                                psb_ptr_origins.insert(res_id, AddrOrigin::TOP);
+                            } else {
+                                origins.insert(res_id, AddrOrigin::TOP);
+                            }
+                        }
+                        if matches!(inst.opcode, OP_I_ADD_CARRY | OP_I_SUB_BORROW) && ops.len() >= 2
+                        {
+                            carry_struct_vals.insert(ops[1]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Fixed-point provenance propagation inside the function (bounded iterations).
+            for _ in 0..16 {
+                let mut changed = false;
+                for inst in &func.insts {
+                    let ops = inst.ops(words);
+                    let mut next_val: Option<(u32, AddrOrigin)> = None;
+                    let mut next_psb: Option<(u32, AddrOrigin)> = None;
+
+                    match inst.opcode {
+                        OP_LOAD if ops.len() >= 3 => {
+                            let ptr = ops[2];
+                            let o = if let Some(&tier) = pc_ptr_tiers.get(&ptr) {
+                                AddrOrigin::from_tier(tier)
+                            } else if let Some(&init_opt) = local_vars.get(&ptr) {
+                                let stores = local_stores.get(&ptr);
+                                let mut acc: Option<AddrOrigin> = None;
+                                if let Some(init) = init_opt
+                                    && !const_zero_ids.contains(&init)
+                                {
+                                    acc = Some(origin_of(&origins, init));
+                                }
+                                if let Some(vals) = stores {
+                                    for &v in vals {
+                                        if const_zero_ids.contains(&v) {
+                                            continue;
+                                        }
+                                        let vo = origin_of(&origins, v);
+                                        acc = Some(match acc {
+                                            Some(cur) => cur.intersect(vo),
+                                            None => vo,
+                                        });
+                                    }
+                                }
+                                acc.unwrap_or(AddrOrigin::UNROOTED)
+                            } else if psb_ptr_vals.contains(&ptr) {
+                                origin_of(&psb_ptr_origins, ptr).demote_load()
+                            } else {
+                                AddrOrigin::UNROOTED
+                            };
+                            if psb_ptr_types.contains(&ops[0]) {
+                                next_psb = Some((ops[1], o));
+                            } else {
+                                next_val = Some((ops[1], o));
+                            }
+                        }
+                        OP_CONVERT_U_TO_PTR
+                            if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) =>
+                        {
+                            next_psb = Some((ops[1], origin_of(&origins, ops[2])));
+                        }
+                        OP_CONVERT_PTR_TO_U if ops.len() == 3 => {
+                            let o = if psb_ptr_vals.contains(&ops[2]) {
+                                origin_of(&psb_ptr_origins, ops[2])
+                            } else {
+                                origin_of(&origins, ops[2])
+                            };
+                            next_val = Some((ops[1], o));
+                        }
+                        OP_ACCESS_CHAIN
+                        | OP_IN_BOUNDS_ACCESS_CHAIN
+                        | OP_PTR_ACCESS_CHAIN
+                        | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+                            if ops.len() >= 3 && psb_ptr_types.contains(&ops[0]) =>
+                        {
+                            next_psb = Some((ops[1], origin_of(&psb_ptr_origins, ops[2])));
+                        }
+                        OP_COPY_OBJECT if ops.len() == 3 => {
+                            if psb_ptr_types.contains(&ops[0]) {
+                                next_psb = Some((ops[1], origin_of(&psb_ptr_origins, ops[2])));
+                            } else {
+                                next_val = Some((ops[1], origin_of(&origins, ops[2])));
+                            }
+                        }
+                        OP_U_CONVERT | OP_S_CONVERT if ops.len() == 3 => {
+                            next_val = Some((ops[1], origin_of(&origins, ops[2])));
+                        }
+                        OP_BITCAST if ops.len() == 3 => {
+                            let src_is_vec4 = val_types
+                                .get(&ops[2])
+                                .and_then(|ty| vec_types.get(ty))
+                                .is_some_and(|&(_, count)| count == 4);
+                            let dst_is_vec4 =
+                                vec_types.get(&ops[0]).is_some_and(|&(_, count)| count == 4);
+                            let src_o = if src_is_vec4 && !dst_is_vec4 {
+                                // Reinterpreting a 4-lane vector (whose lanes 2..=3 hold unrooted
+                                // metadata) into a non-vec4 shape breaks the `lane <= 1` guard in
+                                // `OpCompositeExtract` / `OpVectorShuffle` (e.g. `uvec4 -> u64vec2`
+                                // lane 1). Fail closed to `UNROOTED`.
+                                AddrOrigin::UNROOTED
+                            } else if psb_ptr_vals.contains(&ops[2]) {
+                                origin_of(&psb_ptr_origins, ops[2])
+                            } else {
+                                origin_of(&origins, ops[2])
+                            };
+                            if psb_ptr_types.contains(&ops[0]) {
+                                next_psb = Some((ops[1], src_o));
+                            } else {
+                                next_val = Some((ops[1], src_o));
+                            }
+                        }
+                        OP_SHIFT_LEFT_LOGICAL
+                        | OP_SHIFT_RIGHT_LOGICAL
+                        | OP_SHIFT_RIGHT_ARITHMETIC
+                            if ops.len() == 4 =>
+                        {
+                            next_val = Some((ops[1], origin_of(&origins, ops[2])));
+                        }
+                        OP_I_ADD | OP_I_SUB | OP_I_ADD_CARRY | OP_I_SUB_BORROW
+                            if ops.len() == 4 =>
+                        {
+                            let o = origin_of(&origins, ops[2]).union(origin_of(&origins, ops[3]));
+                            next_val = Some((ops[1], o));
+                        }
+                        OP_BITWISE_AND | OP_BITWISE_OR if ops.len() == 4 => {
+                            let a = ops[2];
+                            let b = ops[3];
+                            let o = if const_ids.contains(&b) {
+                                origin_of(&origins, a)
+                            } else if const_ids.contains(&a) {
+                                origin_of(&origins, b)
+                            } else {
+                                origin_of(&origins, a).intersect(origin_of(&origins, b))
+                            };
+                            next_val = Some((ops[1], o));
+                        }
+                        OP_COMPOSITE_EXTRACT if ops.len() >= 4 => {
+                            let comp = ops[2];
+                            let idx0 = ops[3];
+                            let o = if carry_struct_vals.contains(&comp) {
+                                if idx0 == 0 {
+                                    origin_of(&origins, comp)
+                                } else {
+                                    AddrOrigin::UNROOTED
+                                }
+                            } else if val_types
+                                .get(&comp)
+                                .and_then(|ty| vec_types.get(ty))
+                                .is_some_and(|&(_, count)| count == 4)
+                            {
+                                if idx0 <= 1 {
+                                    origin_of(&origins, comp)
+                                } else {
+                                    AddrOrigin::UNROOTED
+                                }
+                            } else {
+                                origin_of(&origins, comp)
+                            };
+                            next_val = Some((ops[1], o));
+                        }
+                        OP_VECTOR_SHUFFLE if ops.len() >= 5 => {
+                            let v1 = ops[2];
+                            let v2 = ops[3];
+                            let v1_len = val_types
+                                .get(&v1)
+                                .and_then(|ty| vec_types.get(ty))
+                                .map(|&(_, n)| n)
+                                .unwrap_or(0);
+                            let v2_is_vec4 = val_types
+                                .get(&v2)
+                                .and_then(|ty| vec_types.get(ty))
+                                .is_some_and(|&(_, n)| n == 4);
+                            let mut acc: Option<AddrOrigin> = None;
+                            for &sel in &ops[4..] {
+                                let lane_o = if sel < v1_len {
+                                    if v1_len == 4 && sel > 1 {
+                                        AddrOrigin::UNROOTED
+                                    } else {
+                                        origin_of(&origins, v1)
+                                    }
+                                } else if v1_len > 0 && sel != u32::MAX {
+                                    let lane = sel - v1_len;
+                                    if v2_is_vec4 && lane > 1 {
+                                        AddrOrigin::UNROOTED
+                                    } else {
+                                        origin_of(&origins, v2)
+                                    }
+                                } else {
+                                    AddrOrigin::UNROOTED
+                                };
+                                acc = Some(match acc {
+                                    Some(cur) => cur.intersect(lane_o),
+                                    None => lane_o,
+                                });
+                            }
+                            next_val = Some((ops[1], acc.unwrap_or(AddrOrigin::UNROOTED)));
+                        }
+                        OP_COMPOSITE_CONSTRUCT if ops.len() >= 3 => {
+                            let is_vec4_scalars = ops.len() == 6
+                                && vec_types.get(&ops[0]).is_some_and(|&(_, count)| count == 4);
+                            let elems = if is_vec4_scalars {
+                                &ops[2..4]
+                            } else {
+                                &ops[2..]
+                            };
+                            let mut acc = origin_of(&origins, elems[0]);
+                            for &elem in &elems[1..] {
+                                acc = acc.intersect(origin_of(&origins, elem));
+                            }
+                            next_val = Some((ops[1], acc));
+                        }
+                        OP_SELECT if ops.len() == 5 => {
+                            let a = ops[3];
+                            let b = ops[4];
+                            let is_psb = psb_ptr_types.contains(&ops[0]);
+                            let map = if is_psb { &psb_ptr_origins } else { &origins };
+                            let a_zero = const_zero_ids.contains(&a);
+                            let b_zero = const_zero_ids.contains(&b);
+                            let o = match (a_zero, b_zero) {
+                                (true, true) => AddrOrigin::UNROOTED,
+                                (true, false) => origin_of(map, b),
+                                (false, true) => origin_of(map, a),
+                                (false, false) => origin_of(map, a).intersect(origin_of(map, b)),
+                            };
+                            if is_psb {
+                                next_psb = Some((ops[1], o));
+                            } else {
+                                next_val = Some((ops[1], o));
+                            }
+                        }
+                        OP_PHI if ops.len() >= 4 => {
+                            let is_psb = psb_ptr_types.contains(&ops[0]);
+                            let map = if is_psb { &psb_ptr_origins } else { &origins };
+                            let mut acc: Option<AddrOrigin> = None;
+                            let mut i = 2;
+                            while i + 1 < ops.len() {
+                                let val_id = ops[i];
+                                if !const_zero_ids.contains(&val_id) {
+                                    let vo = origin_of(map, val_id);
                                     acc = Some(match acc {
                                         Some(cur) => cur.intersect(vo),
                                         None => vo,
                                     });
                                 }
+                                i += 2;
                             }
-                            acc.unwrap_or(AddrOrigin::UNROOTED)
-                        } else {
-                            AddrOrigin::UNROOTED
-                        };
-                        Some((ops[1], o))
-                    }
-                    OP_COPY_OBJECT | OP_U_CONVERT | OP_S_CONVERT if ops.len() == 3 => {
-                        Some((ops[1], origin_of(&origins, ops[2])))
-                    }
-                    OP_BITCAST if ops.len() == 3 && !psb_ptr_types.contains(&ops[0]) => {
-                        Some((ops[1], origin_of(&origins, ops[2])))
-                    }
-                    OP_SHIFT_LEFT_LOGICAL | OP_SHIFT_RIGHT_LOGICAL | OP_SHIFT_RIGHT_ARITHMETIC
-                        if ops.len() == 4 =>
-                    {
-                        Some((ops[1], origin_of(&origins, ops[2])))
-                    }
-                    OP_I_ADD | OP_I_SUB | OP_I_ADD_CARRY | OP_I_SUB_BORROW if ops.len() == 4 => {
-                        let o = origin_of(&origins, ops[2]).union(origin_of(&origins, ops[3]));
-                        Some((ops[1], o))
-                    }
-                    OP_BITWISE_AND | OP_BITWISE_OR if ops.len() == 4 => {
-                        let a = ops[2];
-                        let b = ops[3];
-                        let o = if const_ids.contains(&b) {
-                            origin_of(&origins, a)
-                        } else if const_ids.contains(&a) {
-                            origin_of(&origins, b)
-                        } else {
-                            origin_of(&origins, a).intersect(origin_of(&origins, b))
-                        };
-                        Some((ops[1], o))
-                    }
-                    OP_COMPOSITE_EXTRACT if ops.len() >= 4 => {
-                        let comp = ops[2];
-                        let idx0 = ops[3];
-                        let o = if carry_struct_vals.contains(&comp) {
-                            if idx0 == 0 {
-                                origin_of(&origins, comp)
+                            let o = acc.unwrap_or(AddrOrigin::UNROOTED);
+                            if is_psb {
+                                next_psb = Some((ops[1], o));
                             } else {
-                                AddrOrigin::UNROOTED
+                                next_val = Some((ops[1], o));
                             }
-                        } else if val_types
-                            .get(&comp)
-                            .and_then(|ty| vec_types.get(ty))
-                            .is_some_and(|&(_, count)| count == 4)
-                        {
-                            if idx0 <= 1 {
-                                origin_of(&origins, comp)
-                            } else {
-                                AddrOrigin::UNROOTED
-                            }
-                        } else {
-                            origin_of(&origins, comp)
-                        };
-                        Some((ops[1], o))
-                    }
-                    OP_VECTOR_SHUFFLE if ops.len() >= 5 => {
-                        let v1 = ops[2];
-                        let v2 = ops[3];
-                        let v1_len = val_types
-                            .get(&v1)
-                            .and_then(|ty| vec_types.get(ty))
-                            .map(|&(_, n)| n)
-                            .unwrap_or(0);
-                        let v2_is_vec4 = val_types
-                            .get(&v2)
-                            .and_then(|ty| vec_types.get(ty))
-                            .is_some_and(|&(_, n)| n == 4);
-                        let mut acc: Option<AddrOrigin> = None;
-                        for &sel in &ops[4..] {
-                            let lane_o = if sel < v1_len {
-                                if v1_len == 4 && sel > 1 {
+                        }
+                        OP_FUNCTION_CALL if ops.len() >= 3 => {
+                            let callee = ops[2];
+                            let o = if let Some(&c_idx) = fn_index.get(&callee) {
+                                let callee_ret = func_return_origins[c_idx];
+                                if callee_ret == AddrOrigin::UNROOTED {
                                     AddrOrigin::UNROOTED
                                 } else {
-                                    origin_of(&origins, v1)
-                                }
-                            } else if v1_len > 0 && sel != u32::MAX {
-                                let lane = sel - v1_len;
-                                if v2_is_vec4 && lane > 1 {
-                                    AddrOrigin::UNROOTED
-                                } else {
-                                    origin_of(&origins, v2)
+                                    let arg_origins: Vec<AddrOrigin> = ops[3..]
+                                        .iter()
+                                        .map(|&a| {
+                                            if psb_ptr_vals.contains(&a) {
+                                                origin_of(&psb_ptr_origins, a)
+                                            } else {
+                                                origin_of(&origins, a)
+                                            }
+                                        })
+                                        .collect();
+                                    callee_ret.instantiate(&arg_origins)
                                 }
                             } else {
                                 AddrOrigin::UNROOTED
                             };
-                            acc = Some(match acc {
-                                Some(cur) => cur.intersect(lane_o),
-                                None => lane_o,
+                            if psb_ptr_types.contains(&ops[0]) {
+                                next_psb = Some((ops[1], o));
+                            } else {
+                                next_val = Some((ops[1], o));
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    if let Some((res_id, new_origin)) = next_val
+                        && origins.get(&res_id).copied() != Some(new_origin)
+                    {
+                        origins.insert(res_id, new_origin);
+                        changed = true;
+                    }
+                    if let Some((res_id, new_origin)) = next_psb
+                        && psb_ptr_origins.get(&res_id).copied() != Some(new_origin)
+                    {
+                        psb_ptr_origins.insert(res_id, new_origin);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+
+            // Clamp any unreachable self-referential values still at TOP back to UNROOTED.
+            for origin in origins.values_mut() {
+                if origin.top {
+                    *origin = AddrOrigin::UNROOTED;
+                }
+            }
+            for origin in psb_ptr_origins.values_mut() {
+                if origin.top {
+                    *origin = AddrOrigin::UNROOTED;
+                }
+            }
+
+            // Collect direct PSB conversion sites, outgoing function calls, and return provenance.
+            let mut unrooted = false;
+            let mut param_sinks: Vec<ParamSink> = Vec::new();
+            let mut calls: Vec<(u32, Vec<AddrOrigin>)> = Vec::new();
+            let mut ret_acc: Option<AddrOrigin> = None;
+
+            for inst in &func.insts {
+                let ops = inst.ops(words);
+                match inst.opcode {
+                    OP_CONVERT_U_TO_PTR if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) => {
+                        let addr_origin = origin_of(&origins, ops[2]);
+                        if addr_origin.tier == RootTier::Unrooted {
+                            if addr_origin.buf_from_buf == 0 && addr_origin.buf_from_table == 0 {
+                                unrooted = true;
+                            } else {
+                                let sink = ParamSink {
+                                    req_buf_mask: addr_origin.buf_from_buf,
+                                    req_table_mask: addr_origin.buf_from_table,
+                                };
+                                if !param_sinks.contains(&sink) {
+                                    param_sinks.push(sink);
+                                }
+                            }
+                        }
+                    }
+                    OP_BITCAST
+                        if ops.len() == 3
+                            && psb_ptr_types.contains(&ops[0])
+                            && !psb_ptr_vals.contains(&ops[2]) =>
+                    {
+                        let addr_origin = origin_of(&origins, ops[2]);
+                        if addr_origin.tier == RootTier::Unrooted {
+                            if addr_origin.buf_from_buf == 0 && addr_origin.buf_from_table == 0 {
+                                unrooted = true;
+                            } else {
+                                let sink = ParamSink {
+                                    req_buf_mask: addr_origin.buf_from_buf,
+                                    req_table_mask: addr_origin.buf_from_table,
+                                };
+                                if !param_sinks.contains(&sink) {
+                                    param_sinks.push(sink);
+                                }
+                            }
+                        }
+                    }
+                    OP_FUNCTION_CALL if ops.len() >= 3 => {
+                        let callee = ops[2];
+                        let arg_origins: Vec<AddrOrigin> = ops[3..]
+                            .iter()
+                            .map(|&a| {
+                                if psb_ptr_vals.contains(&a) {
+                                    origin_of(&psb_ptr_origins, a)
+                                } else {
+                                    origin_of(&origins, a)
+                                }
+                            })
+                            .collect();
+                        calls.push((callee, arg_origins));
+                    }
+                    OP_RETURN_VALUE if ops.len() == 1 => {
+                        let ret_id = ops[0];
+                        if !const_zero_ids.contains(&ret_id) {
+                            let ro = if psb_ptr_vals.contains(&ret_id) {
+                                origin_of(&psb_ptr_origins, ret_id)
+                            } else {
+                                origin_of(&origins, ret_id)
+                            };
+                            ret_acc = Some(match ret_acc {
+                                Some(cur) => cur.intersect(ro),
+                                None => ro,
                             });
                         }
-                        Some((ops[1], acc.unwrap_or(AddrOrigin::UNROOTED)))
                     }
-                    OP_COMPOSITE_CONSTRUCT if ops.len() >= 3 => {
-                        let mut acc = origin_of(&origins, ops[2]);
-                        for &elem in &ops[3..] {
-                            acc = acc.intersect(origin_of(&origins, elem));
-                        }
-                        Some((ops[1], acc))
-                    }
-                    OP_SELECT if ops.len() == 5 => {
-                        let o = origin_of(&origins, ops[3]).intersect(origin_of(&origins, ops[4]));
-                        Some((ops[1], o))
-                    }
-                    OP_PHI if ops.len() >= 4 => {
-                        let mut acc: Option<AddrOrigin> = None;
-                        let mut i = 2;
-                        while i + 1 < ops.len() {
-                            let vo = origin_of(&origins, ops[i]);
-                            acc = Some(match acc {
-                                Some(cur) => cur.intersect(vo),
-                                None => vo,
-                            });
-                            i += 2;
-                        }
-                        Some((ops[1], acc.unwrap_or(AddrOrigin::UNROOTED)))
-                    }
-                    _ => None,
-                };
-                if let Some((res_id, new_origin)) = next
-                    && origins.get(&res_id).copied() != Some(new_origin)
-                {
-                    origins.insert(res_id, new_origin);
-                    changed = true;
+                    _ => {}
                 }
             }
-            if !changed {
-                break;
+
+            let new_ret = ret_acc.unwrap_or(AddrOrigin::UNROOTED);
+            if func_return_origins[idx] != new_ret {
+                func_return_origins[idx] = new_ret;
+                return_changed = true;
             }
+            summaries[idx] = FuncSummary {
+                unrooted,
+                param_sinks,
+                calls,
+            };
         }
 
-        // Clamp any unreachable self-referential values still at TOP back to UNROOTED.
-        for origin in origins.values_mut() {
-            if origin.top {
-                *origin = AddrOrigin::UNROOTED;
-            }
+        if !return_changed {
+            break;
         }
-
-        // Collect direct PSB conversion sites and outgoing function calls.
-        let mut unrooted = false;
-        let mut param_sinks: Vec<u32> = Vec::new();
-        let mut calls: Vec<(u32, Vec<AddrOrigin>)> = Vec::new();
-        for inst in &func.insts {
-            let ops = inst.ops(words);
-            match inst.opcode {
-                OP_CONVERT_U_TO_PTR | OP_BITCAST
-                    if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) =>
-                {
-                    let addr_origin = origin_of(&origins, ops[2]);
-                    if !addr_origin.rooted {
-                        if addr_origin.param_mask == 0 {
-                            unrooted = true;
-                        } else if !param_sinks.contains(&addr_origin.param_mask) {
-                            param_sinks.push(addr_origin.param_mask);
-                        }
-                    }
-                }
-                OP_FUNCTION_CALL if ops.len() >= 3 => {
-                    let callee = ops[2];
-                    let arg_origins: Vec<AddrOrigin> =
-                        ops[3..].iter().map(|&a| origin_of(&origins, a)).collect();
-                    calls.push((callee, arg_origins));
-                }
-                _ => {}
-            }
-        }
-
-        summaries.push(FuncSummary {
-            unrooted,
-            param_sinks,
-            calls,
-        });
     }
 
-    // Interprocedural propagation across helper `OpFunctionCall`s (bounded fixed-point).
+    // Interprocedural sink propagation across helper `OpFunctionCall`s (bounded fixed-point).
     let max_iters = summaries.len().min(64) + 1;
     for _ in 0..max_iters {
         let mut changed = false;
         for idx in 0..summaries.len() {
             let mut new_unrooted = summaries[idx].unrooted;
-            let mut add_sinks: Vec<u32> = Vec::new();
+            let mut add_sinks: Vec<ParamSink> = Vec::new();
             for (callee_id, arg_origins) in &summaries[idx].calls {
                 let Some(&c_idx) = fn_index.get(callee_id) else {
                     continue;
@@ -837,9 +1313,9 @@ fn detect_unrooted_bda_in_entry(
                 if summaries[c_idx].unrooted {
                     new_unrooted = true;
                 }
-                for &req_mask in &summaries[c_idx].param_sinks {
+                for &sink in &summaries[c_idx].param_sinks {
                     let mut combined = AddrOrigin::UNROOTED;
-                    let mut m = req_mask;
+                    let mut m = sink.req_buf_mask;
                     while m != 0 {
                         let bit = m.trailing_zeros() as usize;
                         m &= m - 1;
@@ -847,13 +1323,27 @@ fn detect_unrooted_bda_in_entry(
                             combined = combined.union(ao);
                         }
                     }
-                    if !combined.rooted {
-                        if combined.param_mask == 0 {
+                    let mut t = sink.req_table_mask & !sink.req_buf_mask;
+                    while t != 0 {
+                        let bit = t.trailing_zeros() as usize;
+                        t &= t - 1;
+                        if let Some(&ao) = arg_origins.get(bit) {
+                            combined = combined.union(ao.demote_load());
+                        }
+                    }
+                    if combined.tier == RootTier::Unrooted {
+                        if combined.buf_from_buf == 0 && combined.buf_from_table == 0 {
                             new_unrooted = true;
-                        } else if !summaries[idx].param_sinks.contains(&combined.param_mask)
-                            && !add_sinks.contains(&combined.param_mask)
-                        {
-                            add_sinks.push(combined.param_mask);
+                        } else {
+                            let propagated = ParamSink {
+                                req_buf_mask: combined.buf_from_buf,
+                                req_table_mask: combined.buf_from_table,
+                            };
+                            if !summaries[idx].param_sinks.contains(&propagated)
+                                && !add_sinks.contains(&propagated)
+                            {
+                                add_sinks.push(propagated);
+                            }
                         }
                     }
                 }
@@ -872,20 +1362,29 @@ fn detect_unrooted_bda_in_entry(
         }
     }
 
-    fn_index
-        .get(&main_entry_id)
-        .is_some_and(|&idx| summaries[idx].unrooted)
+    entry_ids.iter().any(|entry_id| {
+        fn_index
+            .get(entry_id)
+            .is_some_and(|&idx| summaries[idx].unrooted)
+    })
 }
 
-/// Scan compiled compute SPIR-V `words` for the `"main"` `GLCompute` entry point's
-/// workgroup size (`OpExecutionMode LocalSize` or constant-resolved
-/// `OpExecutionModeId LocalSizeId`) and whether it performs unrooted
-/// `PhysicalStorageBuffer` (`5349`) BDA pointer conversions.
-///
-/// Fails closed to [`ComputeSpirvMeta::default`] (`workgroup_size = [1, 1, 1]`,
-/// `uses_unrooted_bda = false`) on malformed or truncated SPIR-V.
-#[must_use]
-pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
+struct ParsedSpirvModule {
+    main_entries: Vec<(u32, u32)>, // (exec_model, entry_id)
+    local_sizes: Vec<(u32, [u32; 3])>,
+    local_size_ids: Vec<(u32, [u32; 3])>,
+    int32_types: HashMap<u32, u32>,
+    vec_types: HashMap<u32, (u32, u32)>,
+    struct_members: HashMap<u32, Vec<u32>>,
+    psb_ptr_types: std::collections::HashSet<u32>,
+    pc_vars: HashMap<u32, u32>,
+    const_u32_words: HashMap<u32, (u32, u32)>,
+    const_ids: std::collections::HashSet<u32>,
+    const_zero_ids: std::collections::HashSet<u32>,
+    funcs: Vec<SpirvFunc>,
+}
+
+fn parse_spirv_module_for_meta(words: &[u32]) -> Option<ParsedSpirvModule> {
     const SPIRV_MAGIC: u32 = 0x0723_0203;
     const SPIRV_HEADER_WORDS: usize = 5;
     const OP_ENTRY_POINT: u32 = 15;
@@ -910,18 +1409,17 @@ pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
     const OP_FUNCTION_END: u32 = 56;
     const OP_VARIABLE: u32 = 59;
     const OP_EXECUTION_MODE_ID: u32 = 331;
-    const EXEC_MODEL_GL_COMPUTE: u32 = 5;
     const EXEC_MODE_LOCAL_SIZE: u32 = 17;
     const EXEC_MODE_LOCAL_SIZE_ID: u32 = 38;
     const STORAGE_CLASS_PUSH_CONSTANT: u32 = 9;
     const STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 
     if words.len() < SPIRV_HEADER_WORDS || words[0] != SPIRV_MAGIC {
-        return ComputeSpirvMeta::default();
+        return None;
     }
 
     let mut in_functions = false;
-    let mut main_entry_id: Option<u32> = None;
+    let mut main_entries: Vec<(u32, u32)> = Vec::new();
     let mut local_sizes: Vec<(u32, [u32; 3])> = Vec::new();
     let mut local_size_ids: Vec<(u32, [u32; 3])> = Vec::new();
     let mut int32_types: HashMap<u32, u32> = HashMap::new();
@@ -932,6 +1430,7 @@ pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
     let mut pc_vars: HashMap<u32, u32> = HashMap::new();
     let mut const_u32_words: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut const_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut const_zero_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut funcs: Vec<SpirvFunc> = Vec::new();
     let mut cur_func: Option<SpirvFunc> = None;
 
@@ -940,16 +1439,14 @@ pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
         let header = words[at];
         let wc = (header >> 16) as usize;
         let opcode = header & 0xFFFF;
-        let Some(end) = at.checked_add(wc) else {
-            return ComputeSpirvMeta::default();
-        };
+        let end = at.checked_add(wc)?;
         if wc == 0 || end > words.len() {
-            return ComputeSpirvMeta::default();
+            return None;
         }
         let ops = &words[at + 1..end];
         if opcode == OP_FUNCTION {
             if cur_func.is_some() || ops.len() < 4 {
-                return ComputeSpirvMeta::default();
+                return None;
             }
             in_functions = true;
             cur_func = Some(SpirvFunc {
@@ -958,16 +1455,14 @@ pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
                 insts: Vec::new(),
             });
         } else if opcode == OP_FUNCTION_END {
-            let Some(f) = cur_func.take() else {
-                return ComputeSpirvMeta::default();
-            };
+            let f = cur_func.take()?;
             funcs.push(f);
         } else if let Some(ref mut f) = cur_func {
             if opcode == OP_FUNCTION_PARAMETER {
                 if ops.len() < 2 {
-                    return ComputeSpirvMeta::default();
+                    return None;
                 }
-                f.params.push(ops[1]);
+                f.params.push((ops[0], ops[1]));
             } else {
                 f.insts.push(SpirvFuncInst {
                     opcode,
@@ -979,33 +1474,31 @@ pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
             match opcode {
                 OP_ENTRY_POINT => {
                     if ops.len() < 3 {
-                        return ComputeSpirvMeta::default();
+                        return None;
                     }
-                    let Some(is_main) = spirv_literal_string_eq(&ops[2..], "main") else {
-                        return ComputeSpirvMeta::default();
-                    };
-                    if ops[0] == EXEC_MODEL_GL_COMPUTE && is_main && main_entry_id.is_none() {
-                        main_entry_id = Some(ops[1]);
+                    let is_main = spirv_literal_string_eq(&ops[2..], "main")?;
+                    if is_main {
+                        main_entries.push((ops[0], ops[1]));
                     }
                 }
                 OP_EXECUTION_MODE => {
                     if ops.len() < 2 {
-                        return ComputeSpirvMeta::default();
+                        return None;
                     }
                     if ops[1] == EXEC_MODE_LOCAL_SIZE {
                         if ops.len() != 5 {
-                            return ComputeSpirvMeta::default();
+                            return None;
                         }
                         local_sizes.push((ops[0], [ops[2], ops[3], ops[4]]));
                     }
                 }
                 OP_EXECUTION_MODE_ID => {
                     if ops.len() < 2 {
-                        return ComputeSpirvMeta::default();
+                        return None;
                     }
                     if ops[1] == EXEC_MODE_LOCAL_SIZE_ID {
                         if ops.len() != 5 {
-                            return ComputeSpirvMeta::default();
+                            return None;
                         }
                         local_size_ids.push((ops[0], [ops[2], ops[3], ops[4]]));
                     }
@@ -1042,6 +1535,9 @@ pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
                     if ops.len() >= 2 {
                         const_ids.insert(ops[1]);
                     }
+                    if ops.len() >= 3 && ops[2..].iter().all(|&w| w == 0) {
+                        const_zero_ids.insert(ops[1]);
+                    }
                     if ops.len() == 3 {
                         const_u32_words.insert(ops[1], (ops[0], ops[2]));
                     }
@@ -1049,14 +1545,22 @@ pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
                 OP_CONSTANT_NULL => {
                     if ops.len() == 2 {
                         const_ids.insert(ops[1]);
+                        const_zero_ids.insert(ops[1]);
                         if int32_types.contains_key(&ops[0]) {
                             const_u32_words.insert(ops[1], (ops[0], 0));
                         }
                     }
                 }
+                OP_CONSTANT_COMPOSITE => {
+                    if ops.len() >= 2 {
+                        const_ids.insert(ops[1]);
+                    }
+                    if ops.len() >= 3 && ops[2..].iter().all(|id| const_zero_ids.contains(id)) {
+                        const_zero_ids.insert(ops[1]);
+                    }
+                }
                 OP_CONSTANT_TRUE
                 | OP_CONSTANT_FALSE
-                | OP_CONSTANT_COMPOSITE
                 | OP_SPEC_CONSTANT_TRUE
                 | OP_SPEC_CONSTANT_FALSE
                 | OP_SPEC_CONSTANT
@@ -1082,14 +1586,69 @@ pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
     }
 
     if cur_func.is_some() {
-        return ComputeSpirvMeta::default();
+        return None;
     }
 
+    Some(ParsedSpirvModule {
+        main_entries,
+        local_sizes,
+        local_size_ids,
+        int32_types,
+        vec_types,
+        struct_members,
+        psb_ptr_types,
+        pc_vars,
+        const_u32_words,
+        const_ids,
+        const_zero_ids,
+        funcs,
+    })
+}
+
+/// Scan compiled compute SPIR-V `words` for the `"main"` `GLCompute` entry point's
+/// workgroup size (`OpExecutionMode LocalSize` or constant-resolved
+/// `OpExecutionModeId LocalSizeId`) and whether it performs unrooted
+/// `PhysicalStorageBuffer` (`5349`) BDA pointer conversions.
+///
+/// Forwards to [`parse_compute_spirv_meta_with_roots`] with `root_params = None` (treating every
+/// `PushConstant` `uvec4` member as `BufferRooted` and every `uvec2` member as `TableRooted`).
+/// Fails closed to [`ComputeSpirvMeta::default`] (`workgroup_size = [1, 1, 1]`,
+/// `uses_unrooted_bda = false`) on malformed or truncated SPIR-V.
+#[must_use]
+pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
+    parse_compute_spirv_meta_with_roots(words, None)
+}
+
+/// Scan compiled compute SPIR-V `words` with optional root-signature parameter metadata so
+/// `RootParamMeta::ResourceHeap` and `RootParamMeta::SamplerHeap` `uvec4` `PushConstant` members
+/// are classified as `TableRooted` while root descriptors (`Cbv`/`Srv`/`Uav`) stay `BufferRooted`.
+///
+/// Fails closed to [`ComputeSpirvMeta::default`] on malformed or truncated SPIR-V.
+#[must_use]
+pub fn parse_compute_spirv_meta_with_roots(
+    words: &[u32],
+    root_params: Option<&[RootParamMeta]>,
+) -> ComputeSpirvMeta {
+    const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+
+    let Some(parsed) = parse_spirv_module_for_meta(words) else {
+        return ComputeSpirvMeta::default();
+    };
+
+    let main_entry_id = parsed
+        .main_entries
+        .iter()
+        .find_map(|&(model, id)| (model == EXEC_MODEL_GL_COMPUTE).then_some(id));
+
     let workgroup_size = if let Some(entry_id) = main_entry_id {
-        if let Some(&(_, dims)) = local_sizes.iter().find(|&&(id, _)| id == entry_id) {
+        if let Some(&(_, dims)) = parsed.local_sizes.iter().find(|&&(id, _)| id == entry_id) {
             sanitize_workgroup_size(dims)
-        } else if let Some(&(_, id_dims)) = local_size_ids.iter().find(|&&(id, _)| id == entry_id) {
-            resolve_local_size_id(id_dims, &int32_types, &const_u32_words)
+        } else if let Some(&(_, id_dims)) = parsed
+            .local_size_ids
+            .iter()
+            .find(|&&(id, _)| id == entry_id)
+        {
+            resolve_local_size_id(id_dims, &parsed.int32_types, &parsed.const_u32_words)
                 .map(sanitize_workgroup_size)
                 .unwrap_or([1, 1, 1])
         } else {
@@ -1100,17 +1659,19 @@ pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
     };
 
     let uses_unrooted_bda = main_entry_id.is_some_and(|entry_id| {
-        detect_unrooted_bda_in_entry(
+        detect_unrooted_bda_in_entries(
             words,
-            entry_id,
-            &funcs,
-            &int32_types,
-            &vec_types,
-            &struct_members,
-            &psb_ptr_types,
-            &pc_vars,
-            &const_u32_words,
-            &const_ids,
+            &[entry_id],
+            &parsed.funcs,
+            &parsed.int32_types,
+            &parsed.vec_types,
+            &parsed.struct_members,
+            &parsed.psb_ptr_types,
+            &parsed.pc_vars,
+            &parsed.const_u32_words,
+            &parsed.const_ids,
+            &parsed.const_zero_ids,
+            root_params,
         )
     });
 
@@ -1118,6 +1679,52 @@ pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
         workgroup_size,
         uses_unrooted_bda,
     }
+}
+
+/// Scan compiled SPIR-V `words` across `Vertex` (`0`), `Fragment` (`4`), and `GLCompute` (`5`)
+/// `"main"` entry points to determine whether any entry converts an unrooted address to a
+/// `PhysicalStorageBuffer` (`5349`) pointer.
+///
+/// Uses 2-tier host-rooted provenance with optional `root_params` so 1-hop loads from `uvec2`
+/// descriptor tables and `ResourceHeap`/`SamplerHeap` `uvec4` roots are classified as
+/// `BufferRooted`, while 2-hop buffer pointer chases, root constants, and constants remain
+/// `Unrooted`. Fails closed to `false` on malformed or truncated SPIR-V.
+#[must_use]
+pub fn parse_spirv_unrooted_bda(words: &[u32], root_params: Option<&[RootParamMeta]>) -> bool {
+    const EXEC_MODEL_VERTEX: u32 = 0;
+    const EXEC_MODEL_FRAGMENT: u32 = 4;
+    const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+
+    let Some(parsed) = parse_spirv_module_for_meta(words) else {
+        return false;
+    };
+
+    let entry_ids: Vec<u32> = parsed
+        .main_entries
+        .iter()
+        .filter_map(|&(model, id)| {
+            matches!(
+                model,
+                EXEC_MODEL_VERTEX | EXEC_MODEL_FRAGMENT | EXEC_MODEL_GL_COMPUTE
+            )
+            .then_some(id)
+        })
+        .collect();
+
+    detect_unrooted_bda_in_entries(
+        words,
+        &entry_ids,
+        &parsed.funcs,
+        &parsed.int32_types,
+        &parsed.vec_types,
+        &parsed.struct_members,
+        &parsed.psb_ptr_types,
+        &parsed.pc_vars,
+        &parsed.const_u32_words,
+        &parsed.const_ids,
+        &parsed.const_zero_ids,
+        root_params,
+    )
 }
 
 /// Inner state of `ID3D12PipelineState`.
@@ -1139,7 +1746,8 @@ pub struct PipelineState {
     pub(crate) root_params: Option<Arc<Vec<RootParamMeta>>>,
     /// Compute workgroup size (`LocalSize` / resolved `LocalSizeId`), defaulting to `[1, 1, 1]`.
     pub(crate) workgroup_size: [u32; 3],
-    /// Whether the compute pipeline converts unrooted addresses to `PhysicalStorageBuffer` (`5349`).
+    /// Whether the pipeline (compute, vertex, or fragment stage) converts unrooted addresses to
+    /// `PhysicalStorageBuffer` (`5349`).
     pub(crate) uses_unrooted_bda: bool,
 }
 
@@ -1258,6 +1866,8 @@ pub fn new_graphics_pipeline(
     host: Arc<dyn HostGpu>,
     template: GraphicsPipelineTemplate,
 ) -> ComPtr<ID3D12PipelineState> {
+    let uses_unrooted_bda = parse_spirv_unrooted_bda(&template.vs_words, None)
+        || parse_spirv_unrooted_bda(&template.ps_words, None);
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
@@ -1266,7 +1876,7 @@ pub fn new_graphics_pipeline(
             kind: PipelineKind::Graphics(Arc::new(template)),
             root_params: None,
             workgroup_size: [1, 1, 1],
-            uses_unrooted_bda: false,
+            uses_unrooted_bda,
         },
     )
 }
@@ -1278,6 +1888,8 @@ pub fn new_graphics_pipeline_with_root_params(
     template: GraphicsPipelineTemplate,
     root_params: Vec<RootParamMeta>,
 ) -> ComPtr<ID3D12PipelineState> {
+    let uses_unrooted_bda = parse_spirv_unrooted_bda(&template.vs_words, Some(&root_params))
+        || parse_spirv_unrooted_bda(&template.ps_words, Some(&root_params));
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
@@ -1286,7 +1898,7 @@ pub fn new_graphics_pipeline_with_root_params(
             kind: PipelineKind::Graphics(Arc::new(template)),
             root_params: Some(Arc::new(root_params)),
             workgroup_size: [1, 1, 1],
-            uses_unrooted_bda: false,
+            uses_unrooted_bda,
         },
     )
 }
@@ -2631,5 +3243,481 @@ mod tests {
             parse_compute_spirv_meta(&unterminated_name),
             ComputeSpirvMeta::default()
         );
+    }
+
+    #[test]
+    fn two_tier_descriptor_table_1hop_vs_2hop_inline_and_guarded_load_helper() {
+        // A. 1-hop inline uvec2 descriptor-table V# load (`uvec2 -> OpConvertUToPtr -> OpLoad` ->
+        //    `pack_u64 + offset -> OpConvertUToPtr -> OpLoad`) is BufferRooted -> SAFE (`false`).
+        let table_1hop_inline = spv_module(&[
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),      // %2 = u32
+            spv_inst(21, &[3, 64, 0]),      // %3 = u64
+            spv_inst(23, &[4, 2, 2]),       // %4 = uvec2 (descriptor table root)
+            spv_inst(30, &[5, 4]),          // %5 = struct { uvec2 table0 }
+            spv_inst(32, &[6, 9, 5]),       // %6 = ptr PushConstant struct
+            spv_inst(32, &[7, 9, 4]),       // %7 = ptr PushConstant uvec2
+            spv_inst(32, &[8, 5349, 2]),    // %8 = ptr PhysicalStorageBuffer u32
+            spv_inst(43, &[2, 10, 0]),      // %10 = 0u32
+            spv_inst(43, &[2, 11, 32]),     // %11 = 32u32
+            spv_inst(43, &[2, 12, 0xFFFF]), // %12 = 0xFFFF
+            spv_inst(43, &[3, 13, 4, 0]),   // %13 = 4u64
+            spv_inst(59, &[6, 20, 9]),      // %20 = PushConstant var
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[7, 40, 20, 10]), // OpAccessChain -> member 0 (uvec2 -> TableRooted)
+            spv_inst(61, &[4, 41, 40]),     // OpLoad uvec2 (TableRooted)
+            spv_inst(81, &[2, 42, 41, 0]),  // table_lo (TableRooted)
+            spv_inst(81, &[2, 43, 41, 1]),  // table_hi (TableRooted)
+            spv_inst(113, &[3, 44, 42]),
+            spv_inst(113, &[3, 45, 43]),
+            spv_inst(196, &[3, 46, 45, 11]),
+            spv_inst(197, &[3, 47, 46, 44]), // table_va (TableRooted)
+            spv_inst(120, &[8, 48, 47]),     // OpConvertUToPtr(table_va) -> SAFE
+            spv_inst(61, &[2, 49, 48, 2, 4]), // vsharp_lo = *table_va (BufferRooted)
+            spv_inst(128, &[3, 50, 47, 13]), // table_va + 4 (TableRooted)
+            spv_inst(120, &[8, 51, 50]),     // OpConvertUToPtr(table_va + 4) -> SAFE
+            spv_inst(61, &[2, 52, 51, 2, 4]), // vsharp_hi = *(table_va + 4) (BufferRooted)
+            spv_inst(199, &[2, 53, 52, 12]), // vsharp_hi & 0xFFFF (BufferRooted)
+            spv_inst(113, &[3, 54, 49]),
+            spv_inst(113, &[3, 55, 53]),
+            spv_inst(196, &[3, 56, 55, 11]),
+            spv_inst(197, &[3, 57, 56, 54]),  // buf_va (BufferRooted)
+            spv_inst(128, &[3, 58, 57, 13]),  // buf_va + 4 (BufferRooted)
+            spv_inst(120, &[8, 59, 58]),      // OpConvertUToPtr(buf_va + 4) -> SAFE!
+            spv_inst(61, &[2, 60, 59, 2, 4]), // guest buffer payload (Unrooted, used as data)
+            spv_inst(56, &[]),
+        ]);
+        assert!(!parse_compute_spirv_meta(&table_1hop_inline).uses_unrooted_bda);
+
+        // B. 1-hop uvec2 descriptor-table V# load through outlined `guarded_load(u64, bool)` helper
+        //    matching `gfx10-spv` (`OpConvertUToPtr` -> `OpLoad` -> `OpPhi(loaded, 0)` ->
+        //    `OpReturnValue`), defined AFTER `main` to verify outer fixed-point convergence.
+        let table_1hop_helper = spv_module(&[
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),    // u32
+            spv_inst(21, &[3, 64, 0]),    // u64
+            spv_inst(23, &[4, 2, 2]),     // uvec2
+            spv_inst(30, &[5, 4]),        // struct { uvec2 table0 }
+            spv_inst(32, &[6, 9, 5]),     // ptr PushConstant struct
+            spv_inst(32, &[7, 9, 4]),     // ptr PushConstant uvec2
+            spv_inst(32, &[8, 5349, 2]),  // ptr PSB u32
+            spv_inst(43, &[2, 10, 0]),    // 0u32 (zero fallback in OpPhi!)
+            spv_inst(43, &[2, 11, 32]),   // 32u32
+            spv_inst(43, &[3, 12, 4, 0]), // 4u64
+            spv_inst(41, &[9, 13]),       // true (bool)
+            spv_inst(59, &[6, 20, 9]),    // PushConstant var
+            // main %1 calls helper %30 (defined below main)
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[7, 40, 20, 10]),
+            spv_inst(61, &[4, 41, 40]),
+            spv_inst(81, &[2, 42, 41, 0]),
+            spv_inst(81, &[2, 43, 41, 1]),
+            spv_inst(113, &[3, 44, 42]),
+            spv_inst(113, &[3, 45, 43]),
+            spv_inst(196, &[3, 46, 45, 11]),
+            spv_inst(197, &[3, 47, 46, 44]), // table_va (TableRooted)
+            spv_inst(57, &[2, 48, 30, 47, 13]), // v_lo = guarded_load(table_va, true) -> BufferRooted
+            spv_inst(128, &[3, 49, 47, 12]),
+            spv_inst(57, &[2, 50, 30, 49, 13]), // v_hi = guarded_load(table_va+4, true) -> BufferRooted
+            spv_inst(113, &[3, 51, 48]),
+            spv_inst(113, &[3, 52, 50]),
+            spv_inst(196, &[3, 53, 52, 11]),
+            spv_inst(197, &[3, 54, 53, 51]), // buf_va (BufferRooted)
+            spv_inst(57, &[2, 55, 30, 54, 13]), // data = guarded_load(buf_va, true) -> SAFE!
+            spv_inst(56, &[]),
+            // helper %30 = guarded_load(u64 addr %31, bool allowed %32) -> u32
+            spv_inst(54, &[2, 30, 0, 99]),
+            spv_inst(55, &[3, 31]),
+            spv_inst(55, &[9, 32]),
+            spv_inst(120, &[8, 33, 31]),               // OpConvertUToPtr
+            spv_inst(61, &[2, 34, 33, 2, 4]),          // OpLoad
+            spv_inst(245, &[2, 35, 34, 100, 10, 101]), // OpPhi(loaded, load_blk, 0u32, out_blk)
+            spv_inst(254, &[35]),                      // OpReturnValue %35
+            spv_inst(56, &[]),
+        ]);
+        assert!(!parse_compute_spirv_meta(&table_1hop_helper).uses_unrooted_bda);
+
+        // C. 2-hop pointer chase through a uvec2 descriptor-table buffer:
+        //    `uvec2 -> V# -> buffer OpLoad -> OpConvertUToPtr` MUST be UNROOTED (`true`)!
+        let table_2hop_chase = spv_module(&[
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),
+            spv_inst(21, &[3, 64, 0]),
+            spv_inst(23, &[4, 2, 2]),
+            spv_inst(30, &[5, 4]),
+            spv_inst(32, &[6, 9, 5]),
+            spv_inst(32, &[7, 9, 4]),
+            spv_inst(32, &[8, 5349, 2]),
+            spv_inst(43, &[2, 10, 0]),
+            spv_inst(43, &[2, 11, 32]),
+            spv_inst(43, &[3, 12, 4, 0]),
+            spv_inst(41, &[9, 13]),
+            spv_inst(59, &[6, 20, 9]),
+            // helper %30 = guarded_load(u64 addr %31, bool allowed %32) -> u32
+            spv_inst(54, &[2, 30, 0, 99]),
+            spv_inst(55, &[3, 31]),
+            spv_inst(55, &[9, 32]),
+            spv_inst(120, &[8, 33, 31]),
+            spv_inst(61, &[2, 34, 33, 2, 4]),
+            spv_inst(245, &[2, 35, 34, 100, 10, 101]),
+            spv_inst(254, &[35]),
+            spv_inst(56, &[]),
+            // main %1: 1-hop table -> V# (BufferRooted), 2-hop buffer -> raw_va (Unrooted),
+            //          3rd deref of raw_va -> UNROOTED!
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[7, 40, 20, 10]),
+            spv_inst(61, &[4, 41, 40]),
+            spv_inst(81, &[2, 42, 41, 0]),
+            spv_inst(81, &[2, 43, 41, 1]),
+            spv_inst(113, &[3, 44, 42]),
+            spv_inst(113, &[3, 45, 43]),
+            spv_inst(196, &[3, 46, 45, 11]),
+            spv_inst(197, &[3, 47, 46, 44]), // table_va (TableRooted)
+            spv_inst(57, &[2, 48, 30, 47, 13]), // v_lo (BufferRooted)
+            spv_inst(128, &[3, 49, 47, 12]),
+            spv_inst(57, &[2, 50, 30, 49, 13]), // v_hi (BufferRooted)
+            spv_inst(113, &[3, 51, 48]),
+            spv_inst(113, &[3, 52, 50]),
+            spv_inst(196, &[3, 53, 52, 11]),
+            spv_inst(197, &[3, 54, 53, 51]), // buf_va (BufferRooted)
+            spv_inst(57, &[2, 55, 30, 54, 13]), // guest_va_lo (Unrooted!)
+            spv_inst(128, &[3, 56, 54, 12]),
+            spv_inst(57, &[2, 57, 30, 56, 13]), // guest_va_hi (Unrooted!)
+            spv_inst(113, &[3, 58, 55]),
+            spv_inst(113, &[3, 59, 57]),
+            spv_inst(196, &[3, 60, 59, 11]),
+            spv_inst(197, &[3, 61, 60, 58]), // chased guest VA (Unrooted!)
+            spv_inst(57, &[2, 62, 30, 61, 13]), // deref chased VA -> UNROOTED!
+            spv_inst(56, &[]),
+        ]);
+        assert!(parse_compute_spirv_meta(&table_2hop_chase).uses_unrooted_bda);
+
+        // D. DXIL-style uvec2 table -> OpBitcast PSB uvec4 -> OpLoad uvec4 -> extract lanes 0,1 ->
+        //    OpCompositeConstruct uvec2 -> OpBitcast PSB u32 -> OpLoad -> SAFE (`false`).
+        let dxil_table_vsharp = spv_module(&[
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),   // u32
+            spv_inst(23, &[3, 2, 2]),    // uvec2
+            spv_inst(23, &[4, 2, 4]),    // uvec4
+            spv_inst(30, &[5, 3]),       // struct { uvec2 table0 }
+            spv_inst(32, &[6, 9, 5]),    // ptr PushConstant struct
+            spv_inst(32, &[7, 9, 3]),    // ptr PushConstant uvec2
+            spv_inst(32, &[8, 5349, 4]), // ptr PSB uvec4
+            spv_inst(32, &[9, 5349, 2]), // ptr PSB u32
+            spv_inst(43, &[2, 10, 0]),
+            spv_inst(43, &[2, 11, 0xFFFF]),
+            spv_inst(59, &[6, 20, 9]),
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[7, 40, 20, 10]),
+            spv_inst(61, &[3, 41, 40]),  // uvec2 table base (TableRooted)
+            spv_inst(124, &[8, 42, 41]), // OpBitcast -> PSB uvec4* (TableRooted)
+            spv_inst(61, &[4, 43, 42, 2, 16]), // OpLoad uvec4 V# (BufferRooted)
+            spv_inst(81, &[2, 44, 43, 0]), // lo (BufferRooted)
+            spv_inst(81, &[2, 45, 43, 1]), // hi (BufferRooted)
+            spv_inst(199, &[2, 46, 45, 11]), // hi & 0xFFFF (BufferRooted)
+            spv_inst(80, &[3, 47, 44, 46]), // uvec2(lo, hi) (BufferRooted)
+            spv_inst(124, &[9, 48, 47]), // OpBitcast -> PSB u32* (SAFE!)
+            spv_inst(61, &[2, 49, 48, 2, 4]),
+            spv_inst(56, &[]),
+        ]);
+        assert!(!parse_compute_spirv_meta(&dxil_table_vsharp).uses_unrooted_bda);
+    }
+
+    #[test]
+    fn two_tier_resource_heap_vs_root_descriptor_and_root_block_member_mapping() {
+        use gantry_host_api::descriptor::DescriptorKind;
+        use gantry_host_api::pipeline::TableRange;
+
+        // Mixed RootBlock matching Gantry's `RootBlock::members()` layout:
+        //   param 0: Constants(2)       -> members 0, 1 (u32, u32)
+        //   param 1: Cbv                -> member 2     (uvec4 -> BufferRooted)
+        //   param 2: Table([SRV, CBV])  -> member 3     (uvec2 -> TableRooted, coalesced to 1 range)
+        //   param 3: ResourceHeap       -> member 4     (uvec4 -> TableRooted)
+        //   param 4: SamplerHeap        -> member 5     (uvec4 -> TableRooted)
+        let root_params = vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+            RootParamMeta::Cbv {
+                shader_register: 1,
+                register_space: 0,
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![
+                    TableRange::new(DescriptorKind::ShaderResourceView, 4),
+                    TableRange::new(DescriptorKind::ConstantBufferView, 2),
+                ],
+            },
+            RootParamMeta::ResourceHeap,
+            RootParamMeta::SamplerHeap,
+        ];
+
+        // Helper builder: 1-hop load from uvec4 `PushConstant` member `member_idx` via an
+        // `smem_heap_load_dword`-style helper (`OpSelect(ok, loaded, 0)`), then dereference the
+        // loaded address (optional `second_hop` does a 2nd load and dereferences THAT).
+        let build_uvec4_member_shader = |model: u32, member_idx: u32, second_hop: bool| {
+            let mut insts = vec![
+                spv_entry(model, 1, "main", &[20]),
+                spv_inst(21, &[2, 32, 0]),            // u32
+                spv_inst(21, &[3, 64, 0]),            // u64
+                spv_inst(23, &[4, 2, 2]),             // uvec2
+                spv_inst(23, &[5, 2, 4]),             // uvec4
+                spv_inst(30, &[6, 2, 2, 5, 4, 5, 5]), // struct { u32, u32, uvec4, uvec2, uvec4, uvec4 }
+                spv_inst(32, &[7, 9, 6]),             // ptr PushConstant struct
+                spv_inst(32, &[8, 9, 5]),             // ptr PushConstant uvec4
+                spv_inst(32, &[9, 5349, 2]),          // ptr PSB u32
+                spv_inst(43, &[2, 10, 0]),            // 0u32
+                spv_inst(43, &[2, 11, 32]),           // 32u32
+                spv_inst(43, &[2, 12, member_idx]),   // target uvec4 member index
+                spv_inst(43, &[3, 13, 4, 0]),         // 4u64
+                spv_inst(41, &[14, 15]),              // bool true
+                spv_inst(59, &[7, 20, 9]),            // PushConstant var
+                // Helper %30: smem_heap_load_dword(u64 base %31, u64 step %32, bool ok %33) -> u32
+                spv_inst(54, &[2, 30, 0, 99]),
+                spv_inst(55, &[3, 31]),
+                spv_inst(55, &[3, 32]),
+                spv_inst(55, &[14, 33]),
+                spv_inst(128, &[3, 34, 31, 32]), // target = base + step
+                spv_inst(169, &[3, 35, 33, 34, 31]), // addr = select(ok, target, base)
+                spv_inst(120, &[9, 36, 35]),     // OpConvertUToPtr
+                spv_inst(61, &[2, 37, 36, 2, 4]), // loaded = *addr
+                spv_inst(169, &[2, 38, 33, 37, 10]), // res = select(ok, loaded, 0u32)
+                spv_inst(254, &[38]),            // OpReturnValue
+                spv_inst(56, &[]),
+                // main %1
+                spv_inst(54, &[98, 1, 0, 97]),
+                spv_inst(65, &[8, 40, 20, 12]), // OpAccessChain -> member `member_idx` (uvec4)
+                spv_inst(61, &[5, 41, 40]),     // OpLoad uvec4
+                spv_inst(81, &[2, 42, 41, 0]),  // lo
+                spv_inst(81, &[2, 43, 41, 1]),  // hi
+                spv_inst(113, &[3, 44, 42]),
+                spv_inst(113, &[3, 45, 43]),
+                spv_inst(196, &[3, 46, 45, 11]),
+                spv_inst(197, &[3, 47, 46, 44]),        // base_va
+                spv_inst(57, &[2, 48, 30, 47, 13, 15]), // d_lo = heap_load(base_va, 4, true)
+                spv_inst(57, &[2, 49, 30, 47, 13, 15]), // d_hi = heap_load(base_va, 4, true)
+                spv_inst(113, &[3, 50, 48]),
+                spv_inst(113, &[3, 51, 49]),
+                spv_inst(196, &[3, 52, 51, 11]),
+                spv_inst(197, &[3, 53, 52, 50]),        // hop1_va
+                spv_inst(57, &[2, 54, 30, 53, 13, 15]), // deref hop1_va
+            ];
+            if second_hop {
+                insts.extend([
+                    spv_inst(57, &[2, 55, 30, 53, 13, 15]), // hop2_hi
+                    spv_inst(113, &[3, 56, 54]),
+                    spv_inst(113, &[3, 57, 55]),
+                    spv_inst(196, &[3, 58, 57, 11]),
+                    spv_inst(197, &[3, 59, 58, 56]), // hop2_va (Unrooted!)
+                    spv_inst(57, &[2, 60, 30, 59, 13, 15]), // deref hop2_va -> UNROOTED!
+                ]);
+            }
+            insts.push(spv_inst(56, &[]));
+            spv_module(&insts)
+        };
+
+        // ResourceHeap (member 4): 1-hop is rooted when root_params provided, unrooted when None.
+        let res_heap_1hop = build_uvec4_member_shader(5, 4, false);
+        assert!(
+            !parse_compute_spirv_meta_with_roots(&res_heap_1hop, Some(&root_params))
+                .uses_unrooted_bda
+        );
+        assert!(parse_compute_spirv_meta(&res_heap_1hop).uses_unrooted_bda);
+
+        // SamplerHeap (member 5): 1-hop is rooted when root_params provided.
+        let samp_heap_1hop = build_uvec4_member_shader(5, 5, false);
+        assert!(
+            !parse_compute_spirv_meta_with_roots(&samp_heap_1hop, Some(&root_params))
+                .uses_unrooted_bda
+        );
+
+        // ResourceHeap (member 4) 2-hop pointer chase MUST still be unrooted!
+        let res_heap_2hop = build_uvec4_member_shader(5, 4, true);
+        assert!(
+            parse_compute_spirv_meta_with_roots(&res_heap_2hop, Some(&root_params))
+                .uses_unrooted_bda
+        );
+
+        // Root CBV (member 2): 1-hop load into OpConvertUToPtr MUST remain unrooted!
+        let root_cbv_1hop = build_uvec4_member_shader(5, 2, false);
+        assert!(
+            parse_compute_spirv_meta_with_roots(&root_cbv_1hop, Some(&root_params))
+                .uses_unrooted_bda
+        );
+
+        // Root SRV / UAV at member 2 behave identically to CBV (BufferRooted, 1-hop -> unrooted).
+        for desc_param in [
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ] {
+            let mut alt_params = root_params.clone();
+            alt_params[1] = desc_param;
+            assert!(
+                parse_compute_spirv_meta_with_roots(&root_cbv_1hop, Some(&alt_params))
+                    .uses_unrooted_bda
+            );
+        }
+
+        // Vertex (0) and Fragment (4) entry points via `parse_spirv_unrooted_bda` and graphics PSOs.
+        let vs_res_heap_1hop = build_uvec4_member_shader(0, 4, false);
+        let ps_res_heap_1hop = build_uvec4_member_shader(4, 4, false);
+        let vs_cbv_1hop_unrooted = build_uvec4_member_shader(0, 2, false);
+        let ps_cbv_1hop_unrooted = build_uvec4_member_shader(4, 2, false);
+
+        assert!(!parse_spirv_unrooted_bda(
+            &vs_res_heap_1hop,
+            Some(&root_params)
+        ));
+        assert!(!parse_spirv_unrooted_bda(
+            &ps_res_heap_1hop,
+            Some(&root_params)
+        ));
+        assert!(parse_spirv_unrooted_bda(&vs_res_heap_1hop, None));
+        assert!(parse_spirv_unrooted_bda(&ps_res_heap_1hop, None));
+        assert!(parse_spirv_unrooted_bda(
+            &vs_cbv_1hop_unrooted,
+            Some(&root_params)
+        ));
+        assert!(parse_spirv_unrooted_bda(
+            &ps_cbv_1hop_unrooted,
+            Some(&root_params)
+        ));
+        assert!(!parse_spirv_unrooted_bda(&[], Some(&root_params)));
+
+        // Verify `new_graphics_pipeline` and `new_graphics_pipeline_with_root_params` wire
+        // `uses_unrooted_bda` from both VS and PS.
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let make_tmpl = |vs: &[u32], ps: &[u32]| GraphicsPipelineTemplate {
+            root_signature: rs_id,
+            augmented_root_signature: None,
+            vs_words: Arc::new(vs.to_vec()),
+            ps_words: Arc::new(ps.to_vec()),
+            vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
+            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: Mutex::new(None),
+            fragment_subgroup_size: None,
+            variants: Mutex::new(HashMap::new()),
+        };
+
+        // Both stages rooted with ResourceHeap root_params -> false; without root_params -> true.
+        let gfx_rooted = new_graphics_pipeline_with_root_params(
+            Arc::clone(&host),
+            make_tmpl(&vs_res_heap_1hop, &ps_res_heap_1hop),
+            root_params.clone(),
+        );
+        assert!(!gfx_rooted.state.uses_unrooted_bda);
+
+        let gfx_no_roots = new_graphics_pipeline(
+            Arc::clone(&host),
+            make_tmpl(&vs_res_heap_1hop, &ps_res_heap_1hop),
+        );
+        assert!(gfx_no_roots.state.uses_unrooted_bda);
+
+        // VS unrooted + PS rooted -> true.
+        let gfx_vs_bad = new_graphics_pipeline_with_root_params(
+            Arc::clone(&host),
+            make_tmpl(&vs_cbv_1hop_unrooted, &ps_res_heap_1hop),
+            root_params.clone(),
+        );
+        assert!(gfx_vs_bad.state.uses_unrooted_bda);
+
+        // VS rooted + PS unrooted -> true.
+        let gfx_ps_bad = new_graphics_pipeline_with_root_params(
+            Arc::clone(&host),
+            make_tmpl(&vs_res_heap_1hop, &ps_cbv_1hop_unrooted),
+            root_params,
+        );
+        assert!(gfx_ps_bad.state.uses_unrooted_bda);
+    }
+
+    #[test]
+    fn width_changing_vec4_bitcast_cannot_escape_lane_guard() {
+        // Construct uvec4(rooted_lo, rooted_hi, unrooted_lo, unrooted_hi), bitcast uvec4 -> u64vec2,
+        // extract lane 1 (= lanes 2..=3, unrooted!), and convert to PSB pointer -> MUST be unrooted!
+        let vec4_to_vec2u64_escape = spv_module(&[
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),    // u32
+            spv_inst(21, &[3, 64, 0]),    // u64
+            spv_inst(23, &[4, 2, 4]),     // uvec4
+            spv_inst(23, &[5, 3, 2]),     // u64vec2
+            spv_inst(30, &[6, 4, 2, 2]),  // struct { uvec4 root_cbv, u32 c0, u32 c1 }
+            spv_inst(32, &[7, 9, 6]),     // ptr PushConstant struct
+            spv_inst(32, &[8, 9, 4]),     // ptr PushConstant uvec4
+            spv_inst(32, &[9, 9, 2]),     // ptr PushConstant u32
+            spv_inst(32, &[10, 5349, 2]), // ptr PSB u32
+            spv_inst(43, &[2, 11, 0]),    // member 0 (uvec4)
+            spv_inst(43, &[2, 12, 1]),    // member 1 (u32 c0)
+            spv_inst(43, &[2, 13, 2]),    // member 2 (u32 c1)
+            spv_inst(59, &[7, 20, 9]),    // PushConstant var
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[8, 30, 20, 11]),
+            spv_inst(61, &[4, 31, 30]),    // rooted uvec4
+            spv_inst(81, &[2, 32, 31, 0]), // rooted lo
+            spv_inst(81, &[2, 33, 31, 1]), // rooted hi
+            spv_inst(65, &[9, 34, 20, 12]),
+            spv_inst(61, &[2, 35, 34]), // unrooted c0
+            spv_inst(65, &[9, 36, 20, 13]),
+            spv_inst(61, &[2, 37, 36]),             // unrooted c1
+            spv_inst(80, &[4, 38, 32, 33, 35, 37]), // uvec4(rooted_lo, rooted_hi, c0, c1)
+            spv_inst(124, &[5, 39, 38]),            // OpBitcast uvec4 -> u64vec2 (width-changing!)
+            spv_inst(81, &[3, 40, 39, 1]),          // lane 1 = (c0, c1) (UNROOTED!)
+            spv_inst(120, &[10, 41, 40]),           // OpConvertUToPtr -> MUST flag unrooted!
+            spv_inst(61, &[2, 42, 41, 2, 4]),
+            spv_inst(56, &[]),
+        ]);
+        assert!(parse_compute_spirv_meta(&vec4_to_vec2u64_escape).uses_unrooted_bda);
+
+        // Same-lane-count bitcast (uvec4 -> ivec4) preserves lane 0..=1 rooting and still rejects
+        // lane 2..=3.
+        let uvec4_to_ivec4_lanes01 = spv_module(&[
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),    // u32
+            spv_inst(21, &[3, 32, 1]),    // i32
+            spv_inst(23, &[4, 2, 4]),     // uvec4
+            spv_inst(23, &[5, 3, 4]),     // ivec4
+            spv_inst(23, &[6, 3, 2]),     // ivec2
+            spv_inst(30, &[7, 4]),        // struct { uvec4 root_cbv }
+            spv_inst(32, &[8, 9, 7]),     // ptr PushConstant struct
+            spv_inst(32, &[9, 9, 4]),     // ptr PushConstant uvec4
+            spv_inst(32, &[10, 5349, 2]), // ptr PSB u32
+            spv_inst(43, &[2, 11, 0]),
+            spv_inst(59, &[8, 20, 9]),
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[9, 30, 20, 11]),
+            spv_inst(61, &[4, 31, 30]),
+            spv_inst(124, &[5, 32, 31]), // OpBitcast uvec4 -> ivec4 (still vec4)
+            spv_inst(81, &[3, 33, 32, 0]), // lane 0 (BufferRooted)
+            spv_inst(81, &[3, 34, 32, 1]), // lane 1 (BufferRooted)
+            spv_inst(80, &[6, 35, 33, 34]),
+            spv_inst(124, &[10, 36, 35]), // OpBitcast ivec2 -> PSB u32* (SAFE!)
+            spv_inst(61, &[2, 37, 36, 2, 4]),
+            spv_inst(56, &[]),
+        ]);
+        assert!(!parse_compute_spirv_meta(&uvec4_to_ivec4_lanes01).uses_unrooted_bda);
     }
 }

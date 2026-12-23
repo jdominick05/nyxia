@@ -1746,6 +1746,7 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             unavailable_pso_draws_skipped: 0,
             unavailable_pso_dispatches_skipped: 0,
             inline_va_dispatches_skipped: 0,
+            inline_va_draws_skipped: 0,
         }
     );
 

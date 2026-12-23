@@ -16,10 +16,12 @@ use crate::resource::{ID3D12Resource, ResourceHandle, ResourceInner, is_active_r
 use crate::trace::{
     ExecuteIndirectActionKind, classify_host_pipeline_error, d3d12_trace_enabled,
     record_execute_indirect_call, record_execute_indirect_recorded,
-    record_execute_indirect_rejected, record_unavailable_pso_dispatch_skipped,
+    record_execute_indirect_rejected, record_inline_va_dispatch_skipped,
+    record_inline_va_draw_skipped, record_unavailable_pso_dispatch_skipped,
     record_unavailable_pso_draw_skipped, trace_cmdlist_execute_indirect,
     trace_cmdlist_execute_indirect_recorded, trace_cmdlist_execute_indirect_rejected,
-    trace_cmdlist_execute_indirect_xbox_ext, trace_unavailable_pso_skipped,
+    trace_cmdlist_execute_indirect_xbox_ext, trace_inline_va_dispatch_skipped,
+    trace_inline_va_draw_skipped, trace_unavailable_pso_skipped,
 };
 use crate::types::{
     D3D12_INDEX_BUFFER_VIEW, D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
@@ -266,6 +268,24 @@ fn execute_single_arg_graphics(
         );
         return;
     }
+    if obj.state.is_xbox && rec.graphics_pso_uses_unrooted_bda {
+        let op = match terminal {
+            IndirectArgumentDesc::Draw => "indirect_draw",
+            IndirectArgumentDesc::DrawIndexed => "indirect_draw_indexed",
+            IndirectArgumentDesc::DispatchMesh => "indirect_dispatch_mesh",
+            _ => "indirect_draw",
+        };
+        record_inline_va_draw_skipped();
+        trace_inline_va_draw_skipped(
+            op,
+            max_command_count,
+            0,
+            u32::try_from(rec.inline_upload_blocks.len()).unwrap_or(u32::MAX),
+            u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
+            u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
+        );
+        return;
+    }
     let Some(cmd) = rec.ensure_pass_open(host) else {
         reject_indirect(
             action_kind,
@@ -398,6 +418,18 @@ fn execute_single_arg_dispatch(
             "no_compute_pipeline",
             max_command_count,
             has_count_buffer,
+        );
+        return;
+    }
+    if obj.state.is_xbox && rec.compute_pso_uses_unrooted_bda {
+        record_inline_va_dispatch_skipped();
+        trace_inline_va_dispatch_skipped(
+            max_command_count,
+            0,
+            0,
+            u32::try_from(rec.inline_upload_blocks.len()).unwrap_or(u32::MAX),
+            u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
+            u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
         );
         return;
     }
@@ -653,6 +685,18 @@ fn execute_multi_arg_cpu_expanded(
                 reject_indirect(action_kind, "no_compute_pipeline", max_command_count, false);
                 return;
             }
+            if obj.state.is_xbox && rec.compute_pso_uses_unrooted_bda {
+                record_inline_va_dispatch_skipped();
+                trace_inline_va_dispatch_skipped(
+                    max_command_count,
+                    0,
+                    0,
+                    u32::try_from(rec.inline_upload_blocks.len()).unwrap_or(u32::MAX),
+                    u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
+                    u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
+                );
+                return;
+            }
         } else {
             if let Some(info) = rec.unavailable_graphics_pso {
                 record_unavailable_pso_draw_skipped();
@@ -670,6 +714,24 @@ fn execute_multi_arg_cpu_expanded(
                     "no_graphics_pipeline",
                     max_command_count,
                     false,
+                );
+                return;
+            }
+            if obj.state.is_xbox && rec.graphics_pso_uses_unrooted_bda {
+                let op = match terminal {
+                    IndirectArgumentDesc::Draw => "indirect_draw",
+                    IndirectArgumentDesc::DrawIndexed => "indirect_draw_indexed",
+                    IndirectArgumentDesc::DispatchMesh => "indirect_dispatch_mesh",
+                    _ => "indirect_draw",
+                };
+                record_inline_va_draw_skipped();
+                trace_inline_va_draw_skipped(
+                    op,
+                    max_command_count,
+                    0,
+                    u32::try_from(rec.inline_upload_blocks.len()).unwrap_or(u32::MAX),
+                    u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
+                    u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
                 );
                 return;
             }

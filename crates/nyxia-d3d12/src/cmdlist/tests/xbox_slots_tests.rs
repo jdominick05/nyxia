@@ -1537,6 +1537,9 @@ fn xbox_slot_80_dispatch_x_flag_matrix_div_ceil_zero_axes_no_pso_and_replay() {
 
 #[test]
 fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     use crate::heap::{
         CpuDescriptorSlot, HeapCpuBacking, encode_gpu_handle, new_descriptor_heap,
         try_alloc_descriptor_heap_storage,
@@ -1670,67 +1673,68 @@ fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
 
     let before_milestones = snapshot_gpu_execution_milestones();
 
-    // Case 1: BDA dispatch BEFORE slot 148 executes normally (even with empty descriptor tables).
+    // Case 1: Unrooted-BDA compute PSO on Xbox skips even BEFORE slot 148 (empty inline blocks).
     unsafe {
         super::roots::cmd_set_compute_root_signature(cl_ptr, rs_com.as_void_ptr());
         cmd_set_pipeline_state(cl_ptr, bda_pso.as_void_ptr());
         super::roots::cmd_set_compute_root_constant_buffer_view(cl_ptr, 0, regular_va);
         slot80(cl_ptr, 128, 1, 1, 0x8020);
     }
-    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
-    assert_eq!(
-        host.captured_dispatches.lock().unwrap()[0].1,
-        DispatchArgs::new(2, 1, 1)
+    assert!(
+        host.captured_dispatches.lock().unwrap().is_empty(),
+        "unrooted-BDA compute dispatch on Xbox must skip even with empty inline_upload_blocks"
     );
-    assert_eq!(host.root_descriptor_calls.lock().unwrap().len(), 1);
+    assert!(
+        host.root_descriptor_calls.lock().unwrap().is_empty(),
+        "guard must skip before flush_compute_root"
+    );
     assert_eq!(
         snapshot_gpu_execution_milestones()
             .saturating_sub(before_milestones)
             .inline_va_dispatches_skipped,
-        0
+        1
     );
 
     // Case 2: Allocate slot-148 inline upload block, bind as root CBV with empty tables,
-    // dispatch BDA pipeline via both DispatchX and plain Dispatch -> BOTH cleanly skipped.
+    // dispatch unrooted-BDA pipeline via both DispatchX and plain Dispatch -> BOTH cleanly skipped.
     let inline_ptr = unsafe { slot148(cl_ptr, 128, 256) };
     assert!(!inline_ptr.is_null());
-    let root_descs_before_skip = host.root_descriptor_calls.lock().unwrap().len();
     unsafe {
         super::roots::cmd_set_compute_root_constant_buffer_view(cl_ptr, 0, inline_ptr as u64);
         slot80(cl_ptr, 192, 1, 1, 0x8020);
         super::draws::cmd_dispatch(cl_ptr, 3, 1, 1);
     }
-    assert_eq!(
-        host.captured_dispatches.lock().unwrap().len(),
-        1,
-        "guarded BDA dispatches after slot 148 must not reach HostGpu::dispatch"
+    assert!(
+        host.captured_dispatches.lock().unwrap().is_empty(),
+        "guarded unrooted-BDA dispatches after slot 148 must not reach HostGpu::dispatch"
     );
-    assert_eq!(
-        host.root_descriptor_calls.lock().unwrap().len(),
-        root_descs_before_skip,
+    assert!(
+        host.root_descriptor_calls.lock().unwrap().is_empty(),
         "guard must skip before flush_compute_root so no root descriptor ops are emitted"
     );
     assert_eq!(
         snapshot_gpu_execution_milestones()
             .saturating_sub(before_milestones)
             .inline_va_dispatches_skipped,
-        2
+        3
     );
     assert!(cl.state.last_recorded_error_op().is_none());
 
-    // Case 3: Non-BDA compute pipeline after slot 148 with empty tables still executes (#697 contract).
+    // Case 3: Rooted compute pipeline (`uses_unrooted_bda == false`, e.g. 1-hop descriptor-table
+    // shader) after slot 148 with empty tables still executes (#697 contract).
     unsafe {
         cmd_set_pipeline_state(cl_ptr, non_bda_pso.as_void_ptr());
         super::roots::cmd_set_compute_root_constant_buffer_view(cl_ptr, 0, inline_ptr as u64);
         slot80(cl_ptr, 256, 1, 1, 0x20);
     }
-    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 2);
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
     assert_eq!(
-        host.captured_dispatches.lock().unwrap()[1].1,
+        host.captured_dispatches.lock().unwrap()[0].1,
         DispatchArgs::new(4, 1, 1)
     );
 
-    // Case 4: BDA compute pipeline after slot 148 WITH a bound descriptor table executes normally.
+    // Case 4: Unrooted-BDA compute pipeline WITH a bound descriptor table MUST STILL BE SKIPPED
+    // on Xbox, while a rooted descriptor-table compute pipeline dispatches normally.
     let heaps = [heap_com.as_void_ptr()];
     unsafe {
         super::roots::cmd_set_descriptor_heaps(cl_ptr, 1, heaps.as_ptr());
@@ -1738,20 +1742,22 @@ fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
         super::roots::cmd_set_compute_root_constant_buffer_view(cl_ptr, 0, inline_ptr as u64);
         super::roots::cmd_set_compute_root_descriptor_table(cl_ptr, 1, heap_gpu_handle);
         slot80(cl_ptr, 320, 1, 1, 0x20);
+        cmd_set_pipeline_state(cl_ptr, non_bda_pso.as_void_ptr());
+        slot80(cl_ptr, 320, 1, 1, 0x20);
     }
-    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 3);
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 2);
     assert_eq!(
-        host.captured_dispatches.lock().unwrap()[2].1,
+        host.captured_dispatches.lock().unwrap()[1].1,
         DispatchArgs::new(5, 1, 1)
     );
     assert_eq!(
         snapshot_gpu_execution_milestones()
             .saturating_sub(before_milestones)
             .inline_va_dispatches_skipped,
-        2
+        4
     );
 
-    // Close is not poisoned and resubmission replays only the 3 executed dispatches.
+    // Close is not poisoned and resubmission replays only the 2 rooted dispatches.
     assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
     let replayed = cl
         .state
@@ -1769,17 +1775,13 @@ fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
         .collect();
     assert_eq!(
         replayed_dispatches,
-        vec![
-            DispatchArgs::new(2, 1, 1),
-            DispatchArgs::new(4, 1, 1),
-            DispatchArgs::new(5, 1, 1),
-        ]
+        vec![DispatchArgs::new(4, 1, 1), DispatchArgs::new(5, 1, 1)]
     );
     for id in replayed {
         dyn_host.destroy_command_list(id);
     }
 
-    // Case 5: After Reset drains inline_upload_blocks, BDA dispatch with empty tables executes again.
+    // Case 5: After Reset clears inline_upload_blocks, Xbox STILL skips unrooted-BDA compute PSO.
     assert_eq!(
         unsafe { cmd_reset_inner(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
         S_OK
@@ -1791,15 +1793,181 @@ fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
         super::roots::cmd_set_compute_root_constant_buffer_view(cl_ptr, 0, regular_va);
         slot80(cl_ptr, 64, 1, 1, 0x20);
     }
-    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
+    assert!(host.captured_dispatches.lock().unwrap().is_empty());
     assert_eq!(
-        host.captured_dispatches.lock().unwrap()[0].1,
-        DispatchArgs::new(1, 1, 1)
+        snapshot_gpu_execution_milestones()
+            .saturating_sub(before_milestones)
+            .inline_va_dispatches_skipped,
+        5
     );
     assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
 
-    // Case 6: Separate command list without slot-148 blocks is unaffected.
-    let cl2 = new_xbox_command_list(
+    // Case 6: Non-Xbox desktop command list is completely unaffected by the Xbox guard.
+    let desktop_cl = new_command_list(
+        Arc::clone(&dyn_host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("desktop direct cmdlist");
+    let desktop_ptr = desktop_cl.as_void_ptr();
+    host.captured_dispatches.lock().unwrap().clear();
+    unsafe {
+        super::roots::cmd_set_compute_root_signature(desktop_ptr, rs_com.as_void_ptr());
+        cmd_set_pipeline_state(desktop_ptr, bda_pso.as_void_ptr());
+        super::roots::cmd_set_compute_root_constant_buffer_view(desktop_ptr, 0, regular_va);
+        super::draws::cmd_dispatch(desktop_ptr, 2, 1, 1);
+    }
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
+    assert_eq!(
+        host.captured_dispatches.lock().unwrap()[0].1,
+        DispatchArgs::new(2, 1, 1)
+    );
+    assert_eq!(
+        snapshot_gpu_execution_milestones()
+            .saturating_sub(before_milestones)
+            .inline_va_dispatches_skipped,
+        5
+    );
+    assert_eq!(unsafe { cmd_close(desktop_ptr) }, S_OK);
+
+    buffer_addrs.remove_by_id(regular_buf);
+    dyn_host.destroy_buffer(regular_buf);
+}
+
+#[test]
+fn xbox_direct_graphics_unrooted_bda_guard_and_desktop_unaffected() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    use crate::pipeline::{GraphicsPipelineTemplate, new_graphics_pipeline};
+    use crate::types::{
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D12_INDEX_BUFFER_VIEW, DXGI_FORMAT_R16_UINT,
+    };
+    use gantry_host_api::pipeline::{
+        DepthState, PrimitiveTopology, RasterState, RenderTargetState,
+    };
+
+    fn spv_inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(operands.len() + 1);
+        out.push((((operands.len() + 1) as u32) << 16) | (opcode & 0xFFFF));
+        out.extend_from_slice(operands);
+        out
+    }
+
+    fn make_stage_spv(model: u32, unrooted: bool) -> Vec<u32> {
+        let mut w = vec![0x0723_0203, 0x0001_0600, 0, 32, 0];
+        w.extend(spv_inst(15, &[model, 1, u32::from_le_bytes(*b"main"), 0]));
+        w.extend(spv_inst(19, &[4]));
+        w.extend(spv_inst(33, &[5, 4]));
+        w.extend(spv_inst(21, &[2, 32, 0]));
+        w.extend(spv_inst(21, &[6, 64, 0]));
+        w.extend(spv_inst(32, &[3, 5349, 2]));
+        w.extend(spv_inst(43, &[6, 7, 0x1000, 0]));
+        w.extend(spv_inst(54, &[4, 1, 0, 5]));
+        w.extend(spv_inst(248, &[8]));
+        if unrooted {
+            w.extend(spv_inst(120, &[3, 9, 7]));
+            w.extend(spv_inst(61, &[2, 10, 9, 2, 4]));
+        }
+        w.extend(spv_inst(253, &[]));
+        w.extend(spv_inst(56, &[]));
+        w
+    }
+
+    let host = Arc::new(ReplayTestHost::new());
+    let dyn_host: Arc<dyn HostGpu> = host.clone();
+    let descriptors = Arc::new(DescriptorRegistry::default());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let rs_id = dyn_host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("empty root sig");
+    let rs_com = new_root_signature(Arc::clone(&dyn_host), rs_id, Vec::new(), Vec::new());
+
+    let make_gfx_pso = |vs_bad: bool, ps_bad: bool| {
+        new_graphics_pipeline(
+            Arc::clone(&dyn_host),
+            GraphicsPipelineTemplate {
+                root_signature: rs_id,
+                augmented_root_signature: None,
+                vs_words: Arc::new(make_stage_spv(0, vs_bad)),
+                ps_words: Arc::new(make_stage_spv(4, ps_bad)),
+                vertices: Vec::new(),
+                per_instance_slots: Vec::new(),
+                render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+                depth_format: None,
+                depth: DepthState::default(),
+                raster: RasterState::default(),
+                sample_count: 1,
+                base_topology: PrimitiveTopology::TriangleList,
+                vertex_subgroup_size: Mutex::new(None),
+                fragment_subgroup_size: None,
+                variants: Mutex::new(HashMap::new()),
+            },
+        )
+    };
+
+    let unrooted_gfx_pso = make_gfx_pso(false, true);
+    assert!(unrooted_gfx_pso.state.uses_unrooted_bda);
+    let rooted_gfx_pso = make_gfx_pso(false, false);
+    assert!(!rooted_gfx_pso.state.uses_unrooted_bda);
+    let unavail_gfx_pso = new_unavailable_pipeline(
+        Arc::clone(&dyn_host),
+        UnavailablePsoInfo {
+            stage: PsoTraceStage::Pixel,
+            ordinal: Some(1),
+            reason: "gfx10_spv_error",
+        },
+    );
+
+    let rtv_tex = dyn_host
+        .create_texture(&TextureDesc::texture_2d(
+            64,
+            64,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                render_target: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .expect("rtv tex");
+    let rtv_view = dyn_host
+        .create_texture_view(&TextureViewDesc {
+            texture: rtv_tex,
+            format: Format::R8G8B8A8Unorm,
+            dimension: TextureViewDimension::D2,
+            aspect: TextureAspect::Color,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        })
+        .expect("rtv view");
+
+    let ib_buf = dyn_host
+        .create_buffer(
+            &BufferDesc::new(
+                64,
+                BufferUsage {
+                    index: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("index buf");
+    let ib_va = 0x0000_0020_0000_0000u64;
+    buffer_addrs.insert(ib_va, 64, ib_buf);
+    let ibv = D3D12_INDEX_BUFFER_VIEW {
+        buffer_location: ib_va,
+        size_in_bytes: 12,
+        format: DXGI_FORMAT_R16_UINT,
+    };
+
+    // Xbox command list: direct DrawInstanced & DrawIndexedInstanced skip under unrooted PSO,
+    // without opening a render pass or poisoning Close, while rooted PSO draws normally.
+    let xbox_cl = new_xbox_command_list(
         Arc::clone(&dyn_host),
         Arc::clone(&descriptors),
         Arc::clone(&buffer_addrs),
@@ -1807,22 +1975,204 @@ fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
         D3D12_COMMAND_LIST_TYPE_DIRECT,
         std::ptr::null_mut(),
     )
-    .expect("xbox direct cmdlist 2");
-    let cl2_ptr = cl2.as_void_ptr();
-    host.captured_dispatches.lock().unwrap().clear();
-    unsafe {
-        super::roots::cmd_set_compute_root_signature(cl2_ptr, rs_com.as_void_ptr());
-        cmd_set_pipeline_state(cl2_ptr, bda_pso.as_void_ptr());
-        super::roots::cmd_set_compute_root_constant_buffer_view(cl2_ptr, 0, regular_va);
-        slot80(cl2_ptr, 128, 1, 1, 0x20);
-    }
-    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
-    assert_eq!(
-        host.captured_dispatches.lock().unwrap()[0].1,
-        DispatchArgs::new(2, 1, 1)
-    );
-    assert_eq!(unsafe { cmd_close(cl2_ptr) }, S_OK);
+    .expect("xbox direct cmdlist");
+    let xbox_ptr = xbox_cl.as_void_ptr();
+    xbox_cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .bound_rtvs
+        .push(rtv_view);
 
-    buffer_addrs.remove_by_id(regular_buf);
-    dyn_host.destroy_buffer(regular_buf);
+    let before = snapshot_gpu_execution_milestones();
+    unsafe {
+        super::roots::cmd_set_graphics_root_signature(xbox_ptr, rs_com.as_void_ptr());
+        super::draws::cmd_ia_set_primitive_topology(xbox_ptr, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        super::draws::cmd_ia_set_index_buffer(xbox_ptr, &ibv);
+        cmd_set_pipeline_state(xbox_ptr, unrooted_gfx_pso.as_void_ptr());
+        assert!(
+            xbox_cl
+                .state
+                .recording
+                .lock()
+                .unwrap()
+                .graphics_pso_uses_unrooted_bda
+        );
+        cmd_draw_instanced(xbox_ptr, 3, 1, 0, 0);
+        super::draws::cmd_draw_indexed_instanced(xbox_ptr, 6, 1, 0, 0, 0);
+    }
+    let seg_id = xbox_cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .active_segment()
+        .unwrap()
+        .id;
+    let ops_after_skip = host
+        .ops
+        .lock()
+        .unwrap()
+        .get(&seg_id)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !ops_after_skip.contains(&"begin_render_pass")
+            && !ops_after_skip.contains(&"draw")
+            && !ops_after_skip.contains(&"draw_indexed"),
+        "guarded Xbox draws must skip before ensure_pass_open: {ops_after_skip:?}"
+    );
+    assert_eq!(
+        snapshot_gpu_execution_milestones()
+            .saturating_sub(before)
+            .inline_va_draws_skipped,
+        2
+    );
+
+    // Switching to rooted graphics PSO draws normally.
+    unsafe {
+        cmd_set_pipeline_state(xbox_ptr, rooted_gfx_pso.as_void_ptr());
+        assert!(
+            !xbox_cl
+                .state
+                .recording
+                .lock()
+                .unwrap()
+                .graphics_pso_uses_unrooted_bda
+        );
+        cmd_draw_instanced(xbox_ptr, 3, 1, 0, 0);
+        super::draws::cmd_draw_indexed_instanced(xbox_ptr, 6, 1, 0, 0, 0);
+    }
+    let ops_after_rooted = host
+        .ops
+        .lock()
+        .unwrap()
+        .get(&seg_id)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        ops_after_rooted.iter().filter(|&&op| op == "draw").count(),
+        1
+    );
+    assert_eq!(
+        ops_after_rooted
+            .iter()
+            .filter(|&&op| op == "draw_indexed")
+            .count(),
+        1
+    );
+    assert_eq!(unsafe { cmd_close(xbox_ptr) }, S_OK);
+    assert!(xbox_cl.state.last_recorded_error_op().is_none());
+
+    // Unavailable graphics PSO, Reset, and ClearState all clear `graphics_pso_uses_unrooted_bda`.
+    assert_eq!(
+        unsafe {
+            cmd_reset_inner(
+                xbox_ptr,
+                std::ptr::null_mut(),
+                unrooted_gfx_pso.as_void_ptr(),
+            )
+        },
+        S_OK
+    );
+    assert!(
+        xbox_cl
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .graphics_pso_uses_unrooted_bda
+    );
+    unsafe { cmd_set_pipeline_state(xbox_ptr, unavail_gfx_pso.as_void_ptr()) };
+    assert!(
+        !xbox_cl
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .graphics_pso_uses_unrooted_bda
+    );
+    unsafe { cmd_set_pipeline_state(xbox_ptr, unrooted_gfx_pso.as_void_ptr()) };
+    unsafe { cmd_clear_state(xbox_ptr, std::ptr::null_mut()) };
+    assert!(
+        !xbox_cl
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .graphics_pso_uses_unrooted_bda
+    );
+    unsafe { cmd_set_pipeline_state(xbox_ptr, unrooted_gfx_pso.as_void_ptr()) };
+    assert_eq!(
+        unsafe { cmd_reset_inner(xbox_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    assert!(
+        !xbox_cl
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .graphics_pso_uses_unrooted_bda
+    );
+
+    // Non-Xbox desktop command list is completely unaffected and draws normally even under
+    // `unrooted_gfx_pso`.
+    let desktop_cl = new_command_list(
+        Arc::clone(&dyn_host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("desktop direct cmdlist");
+    let desktop_ptr = desktop_cl.as_void_ptr();
+    desktop_cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .bound_rtvs
+        .push(rtv_view);
+    unsafe {
+        super::roots::cmd_set_graphics_root_signature(desktop_ptr, rs_com.as_void_ptr());
+        super::draws::cmd_ia_set_primitive_topology(
+            desktop_ptr,
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        );
+        super::draws::cmd_ia_set_index_buffer(desktop_ptr, &ibv);
+        cmd_set_pipeline_state(desktop_ptr, unrooted_gfx_pso.as_void_ptr());
+        cmd_draw_instanced(desktop_ptr, 3, 1, 0, 0);
+        super::draws::cmd_draw_indexed_instanced(desktop_ptr, 6, 1, 0, 0, 0);
+    }
+    let d_seg = desktop_cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .active_segment()
+        .unwrap()
+        .id;
+    let d_ops = host
+        .ops
+        .lock()
+        .unwrap()
+        .get(&d_seg)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(d_ops.iter().filter(|&&op| op == "draw").count(), 1);
+    assert_eq!(d_ops.iter().filter(|&&op| op == "draw_indexed").count(), 1);
+    assert_eq!(
+        snapshot_gpu_execution_milestones()
+            .saturating_sub(before)
+            .inline_va_draws_skipped,
+        2
+    );
+    assert_eq!(unsafe { cmd_close(desktop_ptr) }, S_OK);
+
+    buffer_addrs.remove_by_id(ib_buf);
+    dyn_host.destroy_buffer(ib_buf);
+    dyn_host.destroy_texture_view(rtv_view);
+    dyn_host.destroy_texture(rtv_tex);
 }

@@ -4039,3 +4039,492 @@ fn vk_execute_indirect_xbox_ext_0x69_writes_expected_uav_output() {
     let errs = validation_errors().saturating_sub(baseline);
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+#[test]
+fn xbox_execute_indirect_unrooted_bda_guard_compute_graphics_and_desktop_unaffected() {
+    use crate::cmdlist::draws::{cmd_ia_set_primitive_topology, cmd_set_pipeline_state};
+    use crate::cmdlist::indirect::cmd_execute_indirect;
+    use crate::cmdlist::roots::{cmd_set_compute_root_signature, cmd_set_graphics_root_signature};
+    use crate::cmdlist::{cmd_close, cmd_reset_inner};
+    use crate::pipeline::{ComputeSpirvMeta, new_compute_pipeline_with_meta};
+    use crate::root_sig::new_root_signature;
+    use crate::trace::snapshot_gpu_execution_milestones;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _telemetry_guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    fn spv_inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(operands.len() + 1);
+        out.push((((operands.len() + 1) as u32) << 16) | (opcode & 0xFFFF));
+        out.extend_from_slice(operands);
+        out
+    }
+
+    fn make_stage_spv(model: u32, unrooted: bool) -> Vec<u32> {
+        let mut w = vec![0x0723_0203, 0x0001_0600, 0, 32, 0];
+        w.extend(spv_inst(15, &[model, 1, u32::from_le_bytes(*b"main"), 0]));
+        w.extend(spv_inst(19, &[4]));
+        w.extend(spv_inst(33, &[5, 4]));
+        w.extend(spv_inst(21, &[2, 32, 0]));
+        w.extend(spv_inst(21, &[6, 64, 0]));
+        w.extend(spv_inst(32, &[3, 5349, 2]));
+        w.extend(spv_inst(43, &[6, 7, 0x1000, 0]));
+        w.extend(spv_inst(54, &[4, 1, 0, 5]));
+        w.extend(spv_inst(248, &[8]));
+        if unrooted {
+            w.extend(spv_inst(120, &[3, 9, 7]));
+            w.extend(spv_inst(61, &[2, 10, 9, 2, 4]));
+        }
+        w.extend(spv_inst(253, &[]));
+        w.extend(spv_inst(56, &[]));
+        w
+    }
+
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let descriptors = Arc::new(DescriptorRegistry::default());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let tracker = UploadTracker::default();
+
+    let rs_meta = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 1,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let rs_id = rs_meta.create_on_host(&*host).expect("rs");
+    let rs_com = new_root_signature(
+        Arc::clone(&host),
+        rs_id,
+        rs_meta.parameters,
+        rs_meta.static_samplers,
+    );
+
+    let unrooted_cs_id = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            gantry_host_api::pipeline::ShaderDesc::new(
+                ShaderStage::Compute,
+                gantry_host_api::pipeline::ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .expect("unrooted cs");
+    let unrooted_cs_pso = new_compute_pipeline_with_meta(
+        Arc::clone(&host),
+        unrooted_cs_id,
+        ComputeSpirvMeta {
+            workgroup_size: [64, 1, 1],
+            uses_unrooted_bda: true,
+        },
+    );
+    let rooted_cs_pso = make_mock_compute_pso(&host, rs_id);
+
+    let make_gfx_pso = |unrooted: bool| {
+        new_graphics_pipeline(
+            Arc::clone(&host),
+            GraphicsPipelineTemplate {
+                root_signature: rs_id,
+                augmented_root_signature: None,
+                vs_words: Arc::new(make_stage_spv(0, unrooted)),
+                ps_words: Arc::new(make_stage_spv(4, false)),
+                vertices: Vec::new(),
+                per_instance_slots: Vec::new(),
+                render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
+                    gantry_host_api::resource::Format::R8G8B8A8Unorm,
+                )],
+                depth_format: None,
+                depth: Default::default(),
+                raster: Default::default(),
+                sample_count: 1,
+                base_topology: PrimitiveTopology::TriangleList,
+                vertex_subgroup_size: Mutex::new(None),
+                fragment_subgroup_size: None,
+                variants: Mutex::new(std::collections::HashMap::new()),
+            },
+        )
+    };
+    let unrooted_gfx_pso = make_gfx_pso(true);
+    assert!(unrooted_gfx_pso.state.uses_unrooted_bda);
+    let rooted_gfx_pso = make_gfx_pso(false);
+    assert!(!rooted_gfx_pso.state.uses_unrooted_bda);
+
+    let rtv_tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            32,
+            32,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            gantry_host_api::resource::TextureUsage {
+                render_target: true,
+                ..gantry_host_api::resource::TextureUsage::NONE
+            },
+        ))
+        .expect("rtv tex");
+    let rtv_view = host
+        .create_texture_view(&TextureViewDesc {
+            texture: rtv_tex,
+            format: gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            dimension: gantry_host_api::resource::TextureViewDimension::D2,
+            aspect: gantry_host_api::resource::TextureAspect::Color,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        })
+        .expect("rtv view");
+
+    // Host-visible argument buffer carrying valid non-zero dispatch/draw/multi-arg payloads.
+    let arg_buf_id = host
+        .create_buffer(
+            &BufferDesc::new(
+                256,
+                BufferUsage {
+                    indirect: true,
+                    shader_read: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("arg buf");
+    {
+        let mut mapped = host.map_buffer(arg_buf_id, 0, 256).expect("map arg");
+        let words: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        mapped.write(0, &bytes).expect("write arg");
+        host.unmap_buffer(mapped);
+    }
+    let arg_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(arg_buf_id),
+        D3D12_RESOURCE_DESC {
+            dimension: crate::types::D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width: 256,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: crate::types::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: 0,
+        },
+        D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        },
+        0,
+        MemoryClass::Upload,
+        0,
+        &tracker,
+    );
+
+    let sig_dev = create_device(Arc::clone(&host));
+    let sig_dispatch = new_command_signature(
+        sig_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 12,
+            node_mask: 0,
+            arguments: vec![IndirectArgumentDesc::Dispatch],
+            root_signature: None,
+        },
+    );
+    let sig_xbox_ext = new_command_signature(
+        sig_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 12,
+            node_mask: 0,
+            arguments: vec![IndirectArgumentDesc::XboxExtAction {
+                ty: D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
+                byte_size: 12,
+            }],
+            root_signature: None,
+        },
+    );
+    let sig_draw = new_command_signature(
+        sig_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 16,
+            node_mask: 0,
+            arguments: vec![IndirectArgumentDesc::Draw],
+            root_signature: None,
+        },
+    );
+    let sig_draw_indexed = new_command_signature(
+        sig_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 20,
+            node_mask: 0,
+            arguments: vec![IndirectArgumentDesc::DrawIndexed],
+            root_signature: None,
+        },
+    );
+    let sig_multi_compute = new_command_signature(
+        sig_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 16,
+            node_mask: 0,
+            arguments: vec![
+                IndirectArgumentDesc::Constant {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 0,
+                    num_32bit_values_to_set: 1,
+                },
+                IndirectArgumentDesc::Dispatch,
+            ],
+            root_signature: Some(rs_com.clone()),
+        },
+    );
+    let sig_multi_mesh = new_command_signature(
+        sig_dev,
+        ValidatedCommandSignature {
+            byte_stride: 16,
+            node_mask: 0,
+            arguments: vec![
+                IndirectArgumentDesc::Constant {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 0,
+                    num_32bit_values_to_set: 1,
+                },
+                IndirectArgumentDesc::DispatchMesh,
+            ],
+            root_signature: Some(rs_com.clone()),
+        },
+    );
+
+    // 1. Xbox command list: single-arg Dispatch, XboxExt(0x69), multi-arg compute, single-arg
+    //    Draw/DrawIndexed, and multi-arg DispatchMesh all skip cleanly when `uses_unrooted_bda`.
+    let xbox_cl = new_xbox_command_list(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cl");
+    let xbox_ptr = xbox_cl.as_void_ptr();
+    xbox_cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .bound_rtvs
+        .push(rtv_view);
+
+    let before = snapshot_gpu_execution_milestones();
+    unsafe {
+        cmd_set_compute_root_signature(xbox_ptr, rs_com.as_void_ptr());
+        cmd_set_graphics_root_signature(xbox_ptr, rs_com.as_void_ptr());
+        cmd_ia_set_primitive_topology(xbox_ptr, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        cmd_set_pipeline_state(xbox_ptr, unrooted_cs_pso.as_void_ptr());
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_dispatch.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_xbox_ext.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_multi_compute.as_void_ptr(),
+            2,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+
+        cmd_set_pipeline_state(xbox_ptr, unrooted_gfx_pso.as_void_ptr());
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_draw.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_draw_indexed.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_multi_mesh.as_void_ptr(),
+            2,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    assert!(
+        host_impl.take_calls().is_empty(),
+        "guarded Xbox indirect dispatches/draws must not emit any host calls or root constant writes"
+    );
+    let delta_skip = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(delta_skip.inline_va_dispatches_skipped, 3);
+    assert_eq!(delta_skip.inline_va_draws_skipped, 3);
+    assert!(xbox_cl.state.last_recorded_error_op().is_none());
+
+    // 2. Switching to rooted compute & graphics PSOs records all indirect calls normally on Xbox.
+    unsafe {
+        cmd_set_pipeline_state(xbox_ptr, rooted_cs_pso.as_void_ptr());
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_dispatch.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_xbox_ext.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        cmd_set_pipeline_state(xbox_ptr, rooted_gfx_pso.as_void_ptr());
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_draw.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_draw_indexed.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    let rooted_calls = host_impl.take_calls();
+    assert_eq!(
+        rooted_calls
+            .iter()
+            .filter(|c| matches!(c, RecordedIndirectCall::DispatchIndirect(..)))
+            .count(),
+        2
+    );
+    assert_eq!(
+        rooted_calls
+            .iter()
+            .filter(|c| matches!(c, RecordedIndirectCall::DrawIndirect(..)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        rooted_calls
+            .iter()
+            .filter(|c| matches!(c, RecordedIndirectCall::DrawIndexedIndirect(..)))
+            .count(),
+        1
+    );
+    assert_eq!(unsafe { cmd_close(xbox_ptr) }, S_OK);
+    assert_eq!(
+        unsafe { cmd_reset_inner(xbox_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+
+    // 3. Non-Xbox desktop command list is completely unaffected even under unrooted PSOs.
+    let desktop_cl = new_command_list(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("desktop cl");
+    let desktop_ptr = desktop_cl.as_void_ptr();
+    desktop_cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .bound_rtvs
+        .push(rtv_view);
+    unsafe {
+        cmd_set_compute_root_signature(desktop_ptr, rs_com.as_void_ptr());
+        cmd_set_graphics_root_signature(desktop_ptr, rs_com.as_void_ptr());
+        cmd_ia_set_primitive_topology(desktop_ptr, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmd_set_pipeline_state(desktop_ptr, unrooted_cs_pso.as_void_ptr());
+        cmd_execute_indirect(
+            desktop_ptr,
+            sig_dispatch.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        cmd_set_pipeline_state(desktop_ptr, unrooted_gfx_pso.as_void_ptr());
+        cmd_execute_indirect(
+            desktop_ptr,
+            sig_draw.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    let desktop_calls = host_impl.take_calls();
+    assert_eq!(
+        desktop_calls
+            .iter()
+            .filter(|c| matches!(c, RecordedIndirectCall::DispatchIndirect(..)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        desktop_calls
+            .iter()
+            .filter(|c| matches!(c, RecordedIndirectCall::DrawIndirect(..)))
+            .count(),
+        1
+    );
+    let delta_after_desktop = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(delta_after_desktop.inline_va_dispatches_skipped, 3);
+    assert_eq!(delta_after_desktop.inline_va_draws_skipped, 3);
+    assert_eq!(unsafe { cmd_close(desktop_ptr) }, S_OK);
+
+    host.destroy_texture_view(rtv_view);
+    host.destroy_texture(rtv_tex);
+}

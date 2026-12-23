@@ -842,6 +842,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         compute_workgroup_size: [1, 1, 1],
         compute_pso_uses_unrooted_bda: false,
         graphics_pso: None,
+        graphics_pso_uses_unrooted_bda: false,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
         bound_graphics_variant: None,

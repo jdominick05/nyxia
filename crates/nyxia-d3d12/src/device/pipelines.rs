@@ -4,7 +4,8 @@ use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESU
 use crate::pipeline::{
     GraphicsPipelineTemplate, ID3D12PipelineState, OwnedAugmentedRootSignature, UnavailablePsoInfo,
     create_host_graphics_pipeline, new_compute_pipeline_with_root_params_and_meta,
-    new_graphics_pipeline_with_root_params, new_unavailable_pipeline, parse_compute_spirv_meta,
+    new_graphics_pipeline_with_root_params, new_unavailable_pipeline,
+    parse_compute_spirv_meta_with_roots,
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::{InlineStaticSampler, ShaderCompileOptions};
@@ -419,7 +420,8 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
             ok_count,
         });
     }
-    let compute_meta = parse_compute_spirv_meta(&compiled.words);
+    let compute_meta =
+        parse_compute_spirv_meta_with_roots(&compiled.words, Some(&rs_meta.parameters));
     Ok(new_compute_pipeline_with_root_params_and_meta(
         Arc::clone(&dev.state.host),
         id,

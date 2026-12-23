@@ -1030,6 +1030,7 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
         .fetch_add(18, Ordering::Relaxed);
     m.inline_va_dispatches_skipped
         .fetch_add(19, Ordering::Relaxed);
+    m.inline_va_draws_skipped.fetch_add(20, Ordering::Relaxed);
 
     let base = m.snapshot();
     assert_eq!(base.total_successful_psos(), 3);
@@ -1052,6 +1053,7 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
     assert_eq!(base.unavailable_pso_draws_skipped, 17);
     assert_eq!(base.unavailable_pso_dispatches_skipped, 18);
     assert_eq!(base.inline_va_dispatches_skipped, 19);
+    assert_eq!(base.inline_va_draws_skipped, 20);
 
     m.successful_compute_psos.fetch_add(10, Ordering::Relaxed);
     m.successful_graphics_psos.fetch_add(20, Ordering::Relaxed);
@@ -1077,6 +1079,7 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
         .fetch_add(180, Ordering::Relaxed);
     m.inline_va_dispatches_skipped
         .fetch_add(190, Ordering::Relaxed);
+    m.inline_va_draws_skipped.fetch_add(200, Ordering::Relaxed);
 
     let delta = m.snapshot().saturating_sub(base);
     assert_eq!(
@@ -1101,6 +1104,7 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
             unavailable_pso_draws_skipped: 170,
             unavailable_pso_dispatches_skipped: 180,
             inline_va_dispatches_skipped: 190,
+            inline_va_draws_skipped: 200,
         }
     );
     assert_eq!(delta.total_successful_psos(), 30);
@@ -1209,6 +1213,41 @@ fn inline_va_dispatch_skipped_trace_formats_cleanly_and_caps_at_32() {
         emitted
             .iter()
             .all(|line| !line.contains(" 0x") && !line.contains("=0x"))
+    );
+}
+
+#[test]
+fn inline_va_draw_skipped_trace_formats_cleanly_and_caps_at_32() {
+    assert_eq!(
+        format_inline_va_draw_skipped_trace("draw", 36, 2, 0, 1, 3),
+        "[nyxia-d3d12] inline_va_draw_skipped op=draw count=36 instances=2 inline_blocks=0 root_descs=1 root_consts=3"
+    );
+    assert_eq!(
+        format_inline_va_draw_skipped_trace("indirect_draw_indexed", 8, 0, 1, 2, 0),
+        "[nyxia-d3d12] inline_va_draw_skipped op=indirect_draw_indexed count=8 instances=0 inline_blocks=1 root_descs=2 root_consts=0"
+    );
+
+    let budget = AtomicU32::new(0);
+    let mut emitted = Vec::new();
+    for i in 1..=(INLINE_VA_DRAW_SKIPPED_TRACE_CAP + 10) {
+        let _ = emit_inline_va_draw_skipped_with(
+            &budget,
+            INLINE_VA_DRAW_SKIPPED_TRACE_CAP,
+            "draw_indexed",
+            i,
+            1,
+            0,
+            1,
+            0,
+            |line| emitted.push(line),
+        );
+    }
+    assert_eq!(emitted.len(), INLINE_VA_DRAW_SKIPPED_TRACE_CAP as usize);
+    assert_eq!(emitted.len(), 32);
+    assert!(
+        emitted
+            .iter()
+            .all(|line| !line.contains(" 0x") && !line.contains("=0x") && !line.contains("0x"))
     );
 }
 

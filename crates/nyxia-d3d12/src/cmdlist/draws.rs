@@ -339,6 +339,18 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "no_graphics_pipeline");
         return;
     }
+    if obj.state.is_xbox && rec.graphics_pso_uses_unrooted_bda {
+        crate::trace::record_inline_va_draw_skipped();
+        crate::trace::trace_inline_va_draw_skipped(
+            "draw",
+            vertex_count_per_instance,
+            instance_count,
+            u32::try_from(rec.inline_upload_blocks.len()).unwrap_or(u32::MAX),
+            u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
+            u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
+        );
+        return;
+    }
     let Some(cmd) = rec.ensure_pass_open(&*obj.state.host) else {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "ensure_pass_open_failed");
@@ -469,6 +481,18 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
     if rec.graphics_pso.is_none() {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", "no_graphics_pipeline");
+        return;
+    }
+    if obj.state.is_xbox && rec.graphics_pso_uses_unrooted_bda {
+        crate::trace::record_inline_va_draw_skipped();
+        crate::trace::trace_inline_va_draw_skipped(
+            "draw_indexed",
+            index_count_per_instance,
+            instance_count,
+            u32::try_from(rec.inline_upload_blocks.len()).unwrap_or(u32::MAX),
+            u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
+            u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
+        );
         return;
     }
     let Some(cmd) = rec.ensure_pass_open(&*obj.state.host) else {
@@ -656,10 +680,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
         crate::trace::trace_cmdlist_dispatch_rejected("zero_dispatch_dimensions");
         return;
     }
-    if !rec.inline_upload_blocks.is_empty()
-        && rec.compute_root.tables.is_empty()
-        && rec.compute_pso_uses_unrooted_bda
-    {
+    if obj.state.is_xbox && rec.compute_pso_uses_unrooted_bda {
         crate::trace::record_inline_va_dispatch_skipped();
         crate::trace::trace_inline_va_dispatch_skipped(
             gx,
@@ -926,6 +947,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
         PipelineKind::Graphics(tmpl) => {
             rec.unavailable_graphics_pso = None;
             rec.graphics_root.pso_params = pso.state.root_params.clone();
+            rec.graphics_pso_uses_unrooted_bda = pso.state.uses_unrooted_bda;
             let changed = !rec
                 .graphics_pso
                 .as_ref()
@@ -950,6 +972,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             PsoTraceStage::Vertex | PsoTraceStage::Pixel => {
                 rec.unavailable_graphics_pso = Some(*info);
                 rec.graphics_pso = None;
+                rec.graphics_pso_uses_unrooted_bda = false;
                 rec.graphics_root.pso_params = None;
                 rec.bound_graphics_variant = None;
             }

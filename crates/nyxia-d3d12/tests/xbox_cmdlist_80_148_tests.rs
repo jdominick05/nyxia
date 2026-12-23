@@ -69,6 +69,8 @@ type CreateCmdListXFn = nyxia_guest_fn_ptr!(
 type ResetXFn =
     nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT);
 
+static MILESTONE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 struct Slot80_148TestHost {
     inner: MockHost,
     import_align: Option<u64>,
@@ -869,6 +871,9 @@ fn encode_spv_inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
 
 #[test]
 fn xbox_create_compute_pso_parses_spirv_local_size_and_psb_for_dispatch_x_and_guard() {
+    let _milestone_guard = MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let host_impl = Arc::new(Slot80_148TestHost::new(None));
     let host: Arc<dyn HostGpu> = host_impl.clone();
     let ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
@@ -1056,20 +1061,22 @@ fn xbox_create_compute_pso_parses_spirv_local_size_and_psb_for_dispatch_x_and_gu
 
     unsafe {
         (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
-        // Pre-slot-148 BDA dispatch with THREAD_DIMENSIONS (0x8020): (96, 5, 1) / [64, 4, 1] -> (2, 2, 1).
+        // Unrooted-BDA compute PSO on Xbox is guarded even before slot 148 (empty inline blocks).
         (xvt.set_pipeline_state)(cl_ptr, bda_pso_ptr);
         (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 0, regular_va);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 96, 5, 1, 0x8020);
 
-        // Slot-148 allocation + BDA dispatch with empty tables -> cleanly guarded and counted.
+        // Slot-148 allocation + unrooted-BDA dispatch -> also cleanly guarded and counted.
         let inline_cbv = (xvt.xbox_discovery.inline_upload_alloc)(cl_ptr, 128, 256);
         assert!(!inline_cbv.is_null());
         (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 0, inline_cbv as u64);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 128, 4, 1, 0x20);
 
-        // Non-BDA compute PSO with LocalSizeId [32, 2, 1] still executes after slot 148:
-        // (65, 3, 1) / [32, 2, 1] -> (3, 2, 1).
+        // Non-BDA compute PSO with LocalSizeId [32, 2, 1] executes both with regular CBV and
+        // after slot 148: (64, 4, 1) / [32, 2, 1] -> (2, 2, 1), (65, 3, 1) -> (3, 2, 1).
         (xvt.set_pipeline_state)(cl_ptr, non_bda_pso_ptr);
+        (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 0, regular_va);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 64, 4, 1, 0x8020);
         (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 0, inline_cbv as u64);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 65, 3, 1, 0x20);
 
@@ -1080,7 +1087,7 @@ fn xbox_create_compute_pso_parses_spirv_local_size_and_psb_for_dispatch_x_and_gu
     assert!(cl.state.last_recorded_error_op().is_none());
 
     let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
-    assert_eq!(delta.inline_va_dispatches_skipped, 1);
+    assert_eq!(delta.inline_va_dispatches_skipped, 2);
 
     let expected = vec![DispatchArgs::new(2, 2, 1), DispatchArgs::new(3, 2, 1)];
     assert_eq!(*host_impl.dispatches.lock().unwrap(), expected);
@@ -1299,6 +1306,9 @@ fn build_nyxs_second_order_inline_cbv_bda_compute() -> Vec<u8> {
 
 #[test]
 fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
+    let _milestone_guard = MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let host_impl = Arc::new(Slot80_148TestHost::new(None));
     let host: Arc<dyn HostGpu> = host_impl.clone();
     let ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
@@ -1440,7 +1450,8 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
         (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 1, uav_va);
         (xvt.set_compute_root_unordered_access_view)(cl_ptr, 2, uav_va);
 
-        // Pre-slot-148: even the second-order BDA shader executes normally.
+        // Pre-slot-148: genuine second-order unrooted-BDA shader is guarded on Xbox even before
+        // slot 148 now that 2-tier provenance removes descriptor-table false positives.
         (xvt.set_pipeline_state)(cl_ptr, nyxs_cbv_bda_pso);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 64, 1, 1, 0x8020);
 
@@ -1464,7 +1475,7 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 130, 1, 1, 0x20);
 
         // 4 & 5. Real `gfx10-spv` BDA shaders (both root-constant raw VA and second-order inline
-        // CBV raw VA) MUST be cleanly guarded after slot 148 with empty tables!
+        // CBV raw VA) MUST be cleanly guarded!
         (xvt.set_pipeline_state)(cl_ptr, nyxs_rc_bda_pso);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 64, 1, 1, 0x8020);
 
@@ -1477,13 +1488,12 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
 
     let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
     assert_eq!(
-        delta.inline_va_dispatches_skipped, 2,
-        "only the two genuine unrooted-BDA shaders must be skipped"
+        delta.inline_va_dispatches_skipped, 3,
+        "all three genuine unrooted-BDA dispatches must be skipped on Xbox"
     );
     assert_eq!(
         *host_impl.dispatches.lock().unwrap(),
         vec![
-            DispatchArgs::new(1, 1, 1), // pre-slot-148 BDA
             DispatchArgs::new(3, 2, 1), // post-slot-148 DXIL non-BDA
             DispatchArgs::new(2, 2, 1), // post-slot-148 SM5-DXBC non-BDA
             DispatchArgs::new(3, 1, 1), // post-slot-148 gfx10-spv non-BDA
@@ -1504,6 +1514,247 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
         ] {
             (pso_vtbl.unknown.release)(p);
         }
+        let rs_vtbl = &*(*rs_ptr.cast::<nyxia_d3d12::root_sig::ID3D12RootSignature>()).vtbl;
+        (rs_vtbl.unknown.release)(rs_ptr);
+        (xvt.unknown.release)(cl_ptr);
+        (dev_vtbl.unknown.release)(dev_ptr);
+    }
+}
+
+fn encode_s_load_dwordx4(sdata: u32, sbase: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xF400_0000u32 | (0x02 << 18) | ((sdata & 0x7F) << 6) | ((sbase >> 1) & 0x3F);
+    let w1 = (0x7Du32 << 25) | (offset & 0x001F_FFFF);
+    [w0, w1]
+}
+
+fn build_nyxs_descriptor_table_1hop_compute() -> Vec<u8> {
+    // Clean-room GFX10 compute shader: loads a 4-dword V# from uvec2 descriptor table s[2:3]
+    // (1-hop -> BufferRooted), reads a dword from that buffer, and writes to root UAV s[8:11].
+    let mut words = Vec::new();
+    words.extend(encode_s_load_dwordx4(12, 2, 0)); // s_load_dwordx4 s[12:15], s[2:3], 0x0
+    words.push(0x3404_0082); // v_lshlrev_b32 v2, 2, v0
+    words.extend(encode_mubuf(0x0C, 1, 2, 12, 0, true)); // buffer_load_dword v1, v2, s[12:15] offen
+    words.extend(encode_mubuf(0x1C, 1, 2, 8, 0, true)); // buffer_store_dword v1, v2, s[8:11] offen
+    words.push(0xBF81_0000); // s_endpgm
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    NyxsShaderPackage {
+        stage: ShaderStage::Compute,
+        workgroup: [64, 1, 1],
+        code,
+        inputs: vec![NyxsInput {
+            is_sgpr: false,
+            reg: 0,
+            kind: NyxsInputKind::ThreadIdInGroup(0),
+        }],
+        exports: Vec::new(),
+        root_shapes: vec![NyxsRootShape::Table(1), NyxsRootShape::Descriptor],
+        sgpr_bindings: vec![
+            (2, NyxsSgprBinding::TableLo { field: 0, range: 0 }),
+            (3, NyxsSgprBinding::TableHi { field: 0, range: 0 }),
+            (8, NyxsSgprBinding::Descriptor { field: 1, dword: 0 }),
+            (9, NyxsSgprBinding::Descriptor { field: 1, dword: 1 }),
+            (10, NyxsSgprBinding::Descriptor { field: 1, dword: 2 }),
+            (11, NyxsSgprBinding::Descriptor { field: 1, dword: 3 }),
+        ],
+        initialized_sgprs: None,
+        lds_dwords: 0,
+        wave64: false,
+        has_static_samplers: false,
+    }
+    .encode()
+}
+
+fn build_nyxs_descriptor_table_2hop_pointer_chase_compute() -> Vec<u8> {
+    // Clean-room GFX10 compute shader: loads a 4-dword V# from uvec2 descriptor table s[2:3]
+    // (1-hop -> BufferRooted), loads a raw 64-bit guest VA out of that buffer (2-hop -> Unrooted),
+    // and dereferences it via `global_load_dword`.
+    let mut words = Vec::new();
+    words.extend(encode_s_load_dwordx4(12, 2, 0)); // s_load_dwordx4 s[12:15], s[2:3], 0x0
+    words.push(0x3408_0082); // v_lshlrev_b32 v4, 2, v0
+    words.extend(encode_mubuf(0x0C, 1, 4, 12, 0, true)); // buffer_load_dword v1, v4, s[12:15] offen offset:0
+    words.extend(encode_mubuf(0x0C, 2, 4, 12, 4, true)); // buffer_load_dword v2, v4, s[12:15] offen offset:4
+    words.extend_from_slice(&[0xDC30_8000, 0x037D_0001]); // global_load_dword v3, v[1:2], off
+    words.extend(encode_mubuf(0x1C, 3, 4, 8, 0, true)); // buffer_store_dword v3, v4, s[8:11] offen
+    words.push(0xBF81_0000); // s_endpgm
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    NyxsShaderPackage {
+        stage: ShaderStage::Compute,
+        workgroup: [64, 1, 1],
+        code,
+        inputs: vec![NyxsInput {
+            is_sgpr: false,
+            reg: 0,
+            kind: NyxsInputKind::ThreadIdInGroup(0),
+        }],
+        exports: Vec::new(),
+        root_shapes: vec![NyxsRootShape::Table(1), NyxsRootShape::Descriptor],
+        sgpr_bindings: vec![
+            (2, NyxsSgprBinding::TableLo { field: 0, range: 0 }),
+            (3, NyxsSgprBinding::TableHi { field: 0, range: 0 }),
+            (8, NyxsSgprBinding::Descriptor { field: 1, dword: 0 }),
+            (9, NyxsSgprBinding::Descriptor { field: 1, dword: 1 }),
+            (10, NyxsSgprBinding::Descriptor { field: 1, dword: 2 }),
+            (11, NyxsSgprBinding::Descriptor { field: 1, dword: 3 }),
+        ],
+        initialized_sgprs: None,
+        lds_dwords: 0,
+        wave64: false,
+        has_static_samplers: false,
+    }
+    .encode()
+}
+
+#[test]
+fn xbox_real_gfx10_spv_distinguishes_descriptor_table_1hop_vs_2hop_chase() {
+    let _milestone_guard = MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    use gantry_host_api::descriptor::DescriptorKind;
+    use gantry_host_api::pipeline::TableRange;
+
+    let host_impl = Arc::new(Slot80_148TestHost::new(None));
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
+    let _guard = ctx.enter();
+
+    let dev_riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &dev_riid,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let dev = unsafe { &*dev_ptr.cast::<ID3D12Device>() };
+    let dev_vtbl = unsafe { &*dev.vtbl };
+
+    let rs_blob = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ],
+        static_samplers: Vec::new(),
+    }
+    .encode();
+    let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_root_signature)(
+                dev_ptr,
+                0,
+                rs_blob.as_ptr().cast(),
+                rs_blob.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            )
+        },
+        S_OK
+    );
+
+    let create_pso = |bytecode: &[u8]| -> *mut c_void {
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: bytecode.as_ptr().cast(),
+                byte_length: bytecode.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dev_vtbl.create_compute_pipeline_state)(
+                    dev_ptr,
+                    &desc,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut pso_ptr,
+                )
+            },
+            S_OK
+        );
+        pso_ptr
+    };
+
+    let table_1hop_bytes = build_nyxs_descriptor_table_1hop_compute();
+    let table_1hop_pso = create_pso(&table_1hop_bytes);
+    let table_2hop_bytes = build_nyxs_descriptor_table_2hop_pointer_chase_compute();
+    let table_2hop_pso = create_pso(&table_2hop_bytes);
+
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let xvt = unsafe { &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+
+    let uav_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                4096,
+                BufferUsage {
+                    unordered_access: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("uav buf");
+    let uav_va = 0x0000_0050_0000_0000u64;
+    dev.state.buffer_addrs.insert(uav_va, 4096, uav_buf);
+
+    let before = snapshot_gpu_execution_milestones();
+    unsafe {
+        (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 1, uav_va);
+
+        // 1-hop descriptor-table V# compute shader MUST execute on Xbox (not false-positived).
+        (xvt.set_pipeline_state)(cl_ptr, table_1hop_pso);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 128, 1, 1, 0x20);
+
+        // 2-hop pointer-chasing shader through the same descriptor table MUST be skipped on Xbox.
+        (xvt.set_pipeline_state)(cl_ptr, table_2hop_pso);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 64, 1, 1, 0x20);
+    }
+    assert_eq!(unsafe { (xvt.close)(cl_ptr) }, S_OK);
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(delta.inline_va_dispatches_skipped, 1);
+    assert_eq!(
+        *host_impl.dispatches.lock().unwrap(),
+        vec![DispatchArgs::new(2, 1, 1)]
+    );
+
+    dev.state.buffer_addrs.remove_by_id(uav_buf);
+    host.destroy_buffer(uav_buf);
+    unsafe {
+        let pso_vtbl =
+            &*(*table_1hop_pso.cast::<nyxia_d3d12::pipeline::ID3D12PipelineState>()).vtbl;
+        (pso_vtbl.unknown.release)(table_1hop_pso);
+        (pso_vtbl.unknown.release)(table_2hop_pso);
         let rs_vtbl = &*(*rs_ptr.cast::<nyxia_d3d12::root_sig::ID3D12RootSignature>()).vtbl;
         (rs_vtbl.unknown.release)(rs_ptr);
         (xvt.unknown.release)(cl_ptr);
