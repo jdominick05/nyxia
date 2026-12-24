@@ -118,9 +118,19 @@ fn corrupt_files_are_rejected() {
     );
 
     let mut bad_version = good.clone();
-    bad_version[8..12].copy_from_slice(&2u32.to_le_bytes());
+    bad_version[8..12].copy_from_slice(&(USAGE_FORMAT_VERSION + 1).to_le_bytes());
     assert_eq!(
         decode_usage_file(&reseal(bad_version)),
+        Err(UsageFormatError::VersionMismatch)
+    );
+
+    // A version-1 journal (compute entries keyed by translated SPIR-V) is orphaned, not
+    // misread: it fails closed so no stale compute identity can ever match a raw-bytecode key.
+    assert_eq!(USAGE_FORMAT_VERSION, 2);
+    let mut v1_file = good.clone();
+    v1_file[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        decode_usage_file(&reseal(v1_file)),
         Err(UsageFormatError::VersionMismatch)
     );
 
@@ -917,7 +927,7 @@ fn drain_order(pool: &PipelinePrewarmPool) -> Vec<String> {
                 format!("gfx:{}:{}", t.ps_words[1], topology_code(topology))
             }
             PrewarmTarget::Mesh(t) => format!("mesh:{}", t.ms_words[1]),
-            PrewarmTarget::Compute(t) => format!("compute:{}", t.cs_words[1]),
+            PrewarmTarget::Compute(t) => format!("compute:{}", t.cs_words().expect("resolved")[1]),
         });
     }
     order

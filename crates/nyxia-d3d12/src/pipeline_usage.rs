@@ -10,14 +10,27 @@
 //! # Identity
 //!
 //! A [`PipelineUsageKey`] is a domain-separated BLAKE3-256 digest of everything that determines
-//! the host pipelines a canonical template can create (translated SPIR-V digests, fixed-function
-//! state, subgroup sizes) plus a *content* digest of the effective root signature, never the
-//! session-local `RootSignatureId` handle. Two launches that build the same pipeline over the
+//! the host pipelines a canonical template can create plus a *content* digest of the root
+//! signature, never the session-local `RootSignatureId` handle. Graphics and mesh digests still
+//! hash translated SPIR-V digests, fixed-function state and subgroup sizes (and the effective,
+//! post-augmentation root signature); compute digests hash the **raw guest bytecode** BLAKE3
+//! digest plus the base root signature, so a compute PSO is identifiable before it is translated
+//! (#783, deferred translation). Two launches that build the same pipeline over the
 //! same root-signature layout therefore agree on the key even though the handle numbers differ.
 //! Graphics pipelines add a one-byte variant discriminator (the primitive topology that was
 //! actually bound) so each topology variant is ranked on its own; mesh and compute use variant `0`.
 //!
-//! # File format (v1)
+//! # Versioning
+//!
+//! File version 2 orphans every version-1 journal (the load fails closed to an empty journal and
+//! lazy compilation) because compute identity moved from translated-SPIR-V to raw-bytecode keys.
+//! Digest domains are versioned per pipeline family: compute moved to `v2` and graphics/mesh stay
+//! on `v1` until their own raw-key stages (#783 stages 2 and 3) land, each of which bumps only its
+//! own domain string. Entries of a family whose domain changed simply never match a live
+//! template and age out after [`PRUNE_UNBOUND_SESSIONS`] unbound sessions, so no further file
+//! version bump is needed for later stages.
+//!
+//! # File format (v2)
 //!
 //! ```text
 //! header   32 B  magic "NYXPUSG1" | version u32 | session u32 | entry_count u32 | 12 B reserved
@@ -62,7 +75,7 @@ use crate::shader::InlineStaticSampler;
 /// File magic of the usage journal.
 pub const USAGE_MAGIC: [u8; 8] = *b"NYXPUSG1";
 /// Current usage journal format version.
-pub const USAGE_FORMAT_VERSION: u32 = 1;
+pub const USAGE_FORMAT_VERSION: u32 = 2;
 /// Header length in bytes.
 pub const USAGE_HEADER_LEN: usize = 32;
 /// Fixed record length in bytes.
@@ -154,7 +167,7 @@ impl UsageStage {
         match self {
             Self::Graphics => "nyxia pipeline usage v1 graphics",
             Self::Mesh => "nyxia pipeline usage v1 mesh",
-            Self::Compute => "nyxia pipeline usage v1 compute",
+            Self::Compute => "nyxia pipeline usage v2 compute",
         }
     }
 }

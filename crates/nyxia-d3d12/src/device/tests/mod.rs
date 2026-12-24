@@ -2418,7 +2418,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             uma_importer,
             backing_alias_resolver: None,
             active_host_imports,
-            inline_sampler_root_sigs: Mutex::new(HashMap::new()),
+            inline_sampler_root_sigs: Arc::new(Mutex::new(HashMap::new())),
             graphics_pso_registry: crate::graphics_pso_registry::GraphicsPsoRegistry::default(),
             mesh_pso_registry: crate::canonical_registry::CanonicalRegistry::default(),
             compute_pso_registry: crate::canonical_registry::CanonicalRegistry::default(),
@@ -2432,6 +2432,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             ),
             prewarm_mesh: std::sync::atomic::AtomicBool::new(false),
             eager_pipelines: std::sync::atomic::AtomicBool::new(false),
+            eager_translation: std::sync::atomic::AtomicBool::new(false),
             usage_journal: std::sync::OnceLock::new(),
             com_this: AtomicUsize::new(0),
         }
