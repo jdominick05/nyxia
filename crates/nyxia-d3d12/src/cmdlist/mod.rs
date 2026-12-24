@@ -152,6 +152,32 @@ fn is_active_cmdlist(this: *const c_void) -> bool {
         .unwrap_or_else(|p| p.into_inner())
         .contains(&key)
 }
+
+/// Replay `ops` onto the fresh one-shot host command list `id` (`begin` .. `end`).
+///
+/// When `injector` is present it observes every op: pass-boundary samples are emitted
+/// immediately before `BeginRenderPass` and immediately after `EndRenderPass` replay, never
+/// between them. With `None` the host sees exactly the recorded op stream.
+pub(crate) fn replay_ops_with_boundary(
+    host: &dyn HostGpu,
+    id: CommandListId,
+    ops: &[ReplayOp],
+    injector: &mut Option<crate::frame_inspect::BoundaryInjector>,
+) -> GpuResult<()> {
+    host.begin_command_list(id)?;
+    for op in ops {
+        if let Some(inj) = injector.as_mut() {
+            inj.before_replay(id, op)?;
+        }
+        op.replay(host, id)?;
+        if let Some(inj) = injector.as_mut() {
+            inj.after_replay(id, op)?;
+        }
+    }
+    host.end_command_list(id)?;
+    Ok(())
+}
+
 /// Read-only diagnostic snapshot of tracked Xbox command-list extension slot 131/132 state.
 ///
 /// Mirrors only decoded, bounded scalar state observed on live console command-list calls. It
@@ -442,6 +468,26 @@ impl CommandListState {
     /// returned handle via [`HostGpu::destroy_command_list`] immediately after submitting them
     /// (or if the batch is aborted prior to submission).
     pub fn materialize_replay_segments(&self) -> GpuResult<Vec<CommandListId>> {
+        self.materialize_replay_segments_impl(false)
+            .map(|(ids, _)| ids)
+    }
+
+    /// [`Self::materialize_replay_segments`] for the queue submit path: while a watched frame
+    /// capture is active it additionally injects pass-boundary pre/post patch copies around every
+    /// replayed render pass and returns the frame-inspector group token to bind at harvest.
+    ///
+    /// With no watch list configured (or no active capture) the replayed op stream is identical to
+    /// [`Self::materialize_replay_segments`] and the token is `None`.
+    pub(crate) fn materialize_replay_segments_for_submit(
+        &self,
+    ) -> GpuResult<(Vec<CommandListId>, Option<u64>)> {
+        self.materialize_replay_segments_impl(true)
+    }
+
+    fn materialize_replay_segments_impl(
+        &self,
+        inject_boundary_samples: bool,
+    ) -> GpuResult<(Vec<CommandListId>, Option<u64>)> {
         let (snapshot, total_ops, empty): (Vec<(CommandListKind, Vec<ReplayOp>)>, usize, bool) = {
             let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
             if !guard.closed {
@@ -466,6 +512,11 @@ impl CommandListState {
             }
         };
         let host = &*self.host;
+        let mut injector = if inject_boundary_samples {
+            crate::frame_inspect::begin_boundary_injection(&self.host)
+        } else {
+            None
+        };
         let mut created: Vec<CommandListId> = Vec::with_capacity(snapshot.len());
         for (kind, ops) in snapshot {
             let id = match host.create_command_list(kind) {
@@ -482,14 +533,7 @@ impl CommandListState {
                     return Err(e);
                 }
             };
-            let replay_res = (|| -> GpuResult<()> {
-                host.begin_command_list(id)?;
-                for op in &ops {
-                    op.replay(host, id)?;
-                }
-                host.end_command_list(id)?;
-                Ok(())
-            })();
+            let replay_res = replay_ops_with_boundary(host, id, &ops, &mut injector);
             if let Err(e) = replay_res {
                 host.destroy_command_list(id);
                 for prev in created {
@@ -505,7 +549,7 @@ impl CommandListState {
             created.push(id);
         }
         trace_cmdlist_resubmit(total_ops, empty, "ok");
-        Ok(created)
+        Ok((created, injector.map(|i| i.finish())))
     }
 
     /// Return a read-only snapshot of tracked Xbox extension slot 131/132 state.

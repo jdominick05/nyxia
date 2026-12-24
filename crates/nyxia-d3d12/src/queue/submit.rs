@@ -231,7 +231,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         Vec<gantry_host_api::CommandListId>,
     )> = Vec::new();
     let mut any_resubmitted = false;
-    let destroy_pending_replays = |pending: Vec<(
+    // Frame-inspector pass-boundary sample groups per validated list (aligned with
+    // `validated_lists`); any group still pending when this function returns without having been
+    // harvested (failed materialize/submit) is discarded together with its staging buffers.
+    let mut boundary_groups: Vec<Option<u64>> = Vec::with_capacity(slice.len());
+    let mut boundary_guard =
+        crate::frame_inspect::PendingBoundaryGuard::new(Arc::clone(&obj.state.host));    let destroy_pending_replays = |pending: Vec<(
         &ID3D12GraphicsCommandList,
         Vec<gantry_host_api::CommandListId>,
     )>| {
@@ -258,12 +263,21 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             return;
         };
         let dup_in_batch = validated_lists.iter().any(|prev| std::ptr::eq(*prev, cl));
-        let needs_replay = resubmitted || dup_in_batch;
-        any_resubmitted |= needs_replay;
+        let needs_resubmit_replay = resubmitted || dup_in_batch;
+        // Watched frame captures replay every list so the inspector can inject pass-boundary
+        // copies (`NYXIA_FRAME_INSPECT_WATCH_TEX_IDS`); a no-op when the watch list is empty.
+        let needs_replay = needs_resubmit_replay
+            || (crate::frame_inspect::is_capturing()
+                && crate::frame_inspect::has_watched_textures());
+        any_resubmitted |= needs_resubmit_replay;
         validated_lists.push(cl);
         if needs_replay {
-            match cl.state.materialize_replay_segments() {
-                Ok(replay_ids) => {
+            match cl.state.materialize_replay_segments_for_submit() {
+                Ok((replay_ids, boundary_group)) => {
+                    boundary_groups.push(boundary_group);
+                    if let Some(group) = boundary_group {
+                        boundary_guard.push(group);
+                    }
                     if !replay_ids.is_empty() {
                         ids.extend(replay_ids.iter().copied());
                         pending_replays.push((cl, replay_ids));
@@ -286,6 +300,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 }
             }
         } else {
+            boundary_groups.push(None);
             ids.extend(segs);
         }
     }
@@ -476,20 +491,22 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 Ok(()) => {
                     tl.next_ticket = tl.next_ticket.saturating_add(1);
                     tl.reaper.record_submitted(ticket);
-                    for (cl, has_scratch) in validated_lists
+                    for (list_idx, (cl, has_scratch)) in validated_lists
                         .iter()
                         .zip(has_scratch_flags.iter().copied())
+                        .enumerate()
                     {
                         cl.state.apply_xbox_texture_state_transitions();
                         cl.state.apply_texture_state_transitions();
                         if crate::frame_inspect::is_capturing() {
                             let (ops, skips, heaps) = cl.state.snapshot_for_frame_inspect();
-                            crate::frame_inspect::harvest_submitted_command_list(
+                            crate::frame_inspect::harvest_submitted_command_list_with_boundary(
                                 &obj.state.host,
                                 &ops,
                                 &skips,
-                            &heaps,
-                        );
+                                &heaps,
+                                boundary_groups.get(list_idx).copied().flatten(),
+                            );
                         }
                         if has_scratch {
                             cl.state
@@ -571,17 +588,18 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 // Advance Xbox placed texture tracked states only after the submission is
                 // accepted by the host, in batch order, so unsubmitted/reset/failed command lists
                 // never corrupt the state observed by `Unmap` or `flush_all_mapped`.
-                for cl in &validated_lists {
+                for (list_idx, cl) in validated_lists.iter().enumerate() {
                     cl.state.apply_xbox_texture_state_transitions();
                     cl.state.apply_texture_state_transitions();
                     if crate::frame_inspect::is_capturing() {
                         let (ops, skips, heaps) = cl.state.snapshot_for_frame_inspect();
-                        crate::frame_inspect::harvest_submitted_command_list(
+                        crate::frame_inspect::harvest_submitted_command_list_with_boundary(
                             &obj.state.host,
                             &ops,
                             &skips,
-                        &heaps,
-                    );
+                            &heaps,
+                            boundary_groups.get(list_idx).copied().flatten(),
+                        );
                     }
                     if crate::trace::d3d12_trace_enabled()
                         && let Some(weak) = cl.state.last_drawn_rtv0()
