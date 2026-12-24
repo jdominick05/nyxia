@@ -9494,3 +9494,322 @@ fn xbox_deferred_compute_bda_and_psb_guards_use_resolved_metadata() {
     }
     assert_eq!(host.captured_dispatches.lock().unwrap().len(), 2);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Deferred mesh SPIR-V translation (#783 Option A, stage 2). Xbox-origin mesh PSOs keep the raw
+// guest mesh/pixel bytecode and translate inside the single-flight leader at first bind or
+// prewarm.
+// ---------------------------------------------------------------------------------------------
+
+/// A pending (untranslated) mesh PSO over `ms_bytes` and an optional `ps_bytes`, backed by
+/// `cache` and an empty root signature `rs_id`, exactly as `CreatePipelineState` builds it on an
+/// Xbox-origin device (one `R8G8B8A8_UNORM` render target).
+fn pending_mesh_pso(
+    host: &Arc<dyn HostGpu>,
+    cache: &Arc<crate::shader::ShaderCache>,
+    rs_id: gantry_host_api::RootSignatureId,
+    ms_bytes: &[u8],
+    ps_bytes: Option<&[u8]>,
+    max_spirv_words: usize,
+) -> ComPtr<crate::pipeline::ID3D12PipelineState> {
+    use crate::compute_translation::raw_bytecode_digest;
+    use crate::mesh_compute_templates::MeshPipelineState;
+    use crate::mesh_translation::{MeshMaterializerContext, PendingMeshTranslation};
+    use crate::pipeline::{MeshPipelineTemplate, new_mesh_pipeline_with_shared_template};
+    let rs_meta = crate::root_sig::NyrsRootSignature {
+        parameters: Vec::new(),
+        static_samplers: Vec::new(),
+    };
+    let render_targets = vec![gantry_host_api::pipeline::RenderTargetState::new(
+        Format::R8G8B8A8Unorm,
+    )];
+    let pending = PendingMeshTranslation {
+        ms_bytes: Arc::from(ms_bytes),
+        ps_bytes: ps_bytes.map(Arc::from),
+        rs_meta: rs_meta.clone(),
+        render_targets: render_targets.clone(),
+        ctx: MeshMaterializerContext {
+            shader_cache: Arc::clone(cache),
+            host: Arc::clone(host),
+            reaper: Arc::new(DeferredHostHandleReaper::new_detached()),
+            inline_sampler_root_sigs: Arc::new(Mutex::new(HashMap::new())),
+        },
+    };
+    new_mesh_pipeline_with_shared_template(
+        Arc::clone(host),
+        Arc::new(MeshPipelineTemplate::new_pending(
+            rs_id,
+            None,
+            pending,
+            raw_bytecode_digest(ms_bytes),
+            ps_bytes.map(raw_bytecode_digest),
+            MeshPipelineState {
+                render_targets,
+                depth_format: None,
+                depth: gantry_host_api::pipeline::DepthState::default(),
+                raster: gantry_host_api::pipeline::RasterState::default(),
+                sample_count: 1,
+            },
+            max_spirv_words,
+            None,
+            None,
+        )),
+        rs_meta.parameters,
+    )
+}
+
+fn mesh_template_of_pso(
+    pso: &crate::pipeline::ID3D12PipelineState,
+) -> Arc<crate::pipeline::MeshPipelineTemplate> {
+    match &pso.state.kind {
+        crate::pipeline::PipelineKind::Mesh(t) => Arc::clone(t),
+        _ => panic!("expected mesh pipeline"),
+    }
+}
+
+#[test]
+fn xbox_deferred_mesh_translation_failures_latch_skip_cleanly_and_recover() {
+    use crate::trace::{classify_shader_bridge_error, snapshot_gpu_execution_milestones};
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let cache = Arc::new(crate::shader::ShaderCache::new());
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+
+    let good_ms = spirv_bytes(&[0x0723_0203, 0x0001_0600, 1, 1, 0]);
+    let good_ps = spirv_bytes(&[0x0723_0203, 0x0001_0600, 9, 1, 0]);
+    // Not a shader at all: deterministic bridge failure on either stage.
+    let malformed = b"this is not a shader blob".to_vec();
+    // Valid modules, but larger (6 words) than the 5-word budget they are checked against.
+    let big = spirv_bytes(&[0x0723_0203, 0x0001_0600, 2, 1, 0, 0x0001_0000]);
+
+    let expected_malformed = |stage| {
+        crate::shader::ShaderCache::new()
+            .get_or_compile_with_root_info_and_budget(&malformed, stage, None, 0)
+            .err()
+            .map(|e| classify_shader_bridge_error(&e).1)
+            .expect("malformed shader must not translate")
+    };
+    let budget = crate::compute_translation::COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR;
+
+    let good = pending_mesh_pso(&host_dyn, &cache, rs_id, &good_ms, Some(&good_ps), 5);
+    let bad_ms = pending_mesh_pso(&host_dyn, &cache, rs_id, &malformed, Some(&good_ps), 5);
+    let bad_ps = pending_mesh_pso(&host_dyn, &cache, rs_id, &good_ms, Some(&malformed), 5);
+    let over_ms = pending_mesh_pso(&host_dyn, &cache, rs_id, &big, Some(&good_ps), 5);
+    let over_ps = pending_mesh_pso(&host_dyn, &cache, rs_id, &good_ms, Some(&big), 5);
+    let good_t = mesh_template_of_pso(&good);
+    // Creating pending templates translated nothing.
+    assert_eq!(cache.stats().misses, 0);
+    assert!(good_t.is_translation_pending() && good_t.retains_raw_bytecode());
+
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        true,
+    );
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr()) };
+    assert_eq!(host.mesh_create_calls.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        cl.state.recording.lock().unwrap().graphics_pso,
+        Some(BoundGraphicsPso::Mesh(_))
+    ));
+    assert_eq!(
+        cache.stats().misses,
+        2,
+        "only the bound pair was translated"
+    );
+    assert!(good_t.resolved().is_some());
+    assert!(!good_t.is_translation_pending());
+    assert!(
+        !good_t.retains_raw_bytecode(),
+        "raw bytecode is released once resolved"
+    );
+
+    let before = snapshot_gpu_execution_milestones();
+    for (bad, reason) in [
+        (
+            &bad_ms,
+            expected_malformed(gantry_host_api::pipeline::ShaderStage::Mesh),
+        ),
+        (
+            &bad_ps,
+            expected_malformed(gantry_host_api::pipeline::ShaderStage::Fragment),
+        ),
+        (&over_ms, budget),
+        (&over_ps, budget),
+    ] {
+        let tmpl = mesh_template_of_pso(bad);
+        let mut after_first = None;
+        for round in 0..3 {
+            unsafe {
+                cmd_set_pipeline_state(cl.as_void_ptr(), bad.as_void_ptr());
+                cmd_draw_instanced(cl.as_void_ptr(), 3, 1, 0, 0);
+            }
+            {
+                let rec = cl.state.recording.lock().unwrap();
+                let info = rec.unavailable_graphics_pso.expect("unavailable PSO bound");
+                assert_eq!(info.stage, crate::trace::PsoTraceStage::Mesh);
+                assert_eq!(info.reason, reason);
+                assert!(rec.graphics_pso.is_none(), "stale binding dropped");
+                assert!(rec.bound_graphics_variant.is_none());
+                assert!(rec.graphics_root.pso_params.is_none());
+                assert!(rec.last_error.is_none(), "Xbox parity: no Close poisoning");
+            }
+            if round == 0 {
+                after_first = Some(cache.stats());
+            }
+        }
+        // The deterministic failure is latched in the template: re-binds never reach the shader
+        // cache again, the PSO never materializes a host pipeline, and the raw guest bytecode
+        // is released.
+        let s0 = after_first.unwrap();
+        let s1 = cache.stats();
+        assert_eq!((s1.hits, s1.misses), (s0.hits, s0.misses), "latched");
+        assert!(!tmpl.is_materialized());
+        assert!(tmpl.resolved().is_none());
+        assert!(!tmpl.is_translation_pending(), "a latched failure is final");
+        assert!(!tmpl.retains_raw_bytecode());
+    }
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(delta.unavailable_pso_draws_skipped >= 12);
+    assert!(delta.pso.deferred_create_errors >= 4);
+    assert_eq!(
+        host.mesh_create_calls.load(Ordering::Relaxed),
+        1,
+        "no host pipeline for failed translations"
+    );
+    assert_eq!(replay_draw_op_count(&host, &cl), 0, "draws skipped cleanly");
+
+    // A subsequent valid mesh PSO on the same list binds normally and Close stays S_OK.
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr()) };
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(rec.unavailable_graphics_pso.is_none());
+        assert!(matches!(rec.graphics_pso, Some(BoundGraphicsPso::Mesh(_))));
+    }
+    assert_eq!(cl.state.last_recorded_error_op(), None);
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+
+    // Windows-origin lists stay fail-closed: the latched translation failure poisons Close.
+    let win = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        false,
+    );
+    unsafe { cmd_set_pipeline_state(win.as_void_ptr(), bad_ms.as_void_ptr()) };
+    assert_eq!(win.state.last_recorded_error_op(), Some("SetPipelineState"));
+    assert_eq!(unsafe { cmd_close(win.as_void_ptr()) }, E_FAIL);
+}
+
+#[test]
+fn xbox_deferred_mesh_transient_host_failure_retries_without_retranslating() {
+    let host = Arc::new(ReplayTestHost::new());
+    host.pipeline_failure_transient
+        .store(true, Ordering::Relaxed);
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let cache = Arc::new(crate::shader::ShaderCache::new());
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let pso = pending_mesh_pso(
+        &host_dyn,
+        &cache,
+        rs_id,
+        &spirv_bytes(&[0x0723_0203, 0x0001_0600, 5, 1, 0]),
+        Some(&spirv_bytes(&[0x0723_0203, 0x0001_0600, 6, 1, 0])),
+        0,
+    );
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        true,
+    );
+
+    host.fail_mesh_pipeline.store(true, Ordering::Relaxed);
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+    let info = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .unavailable_graphics_pso
+        .expect("a transient failure also degrades on Xbox");
+    assert_eq!(info.reason, "out_of_memory");
+    assert_eq!(cache.stats().misses, 2);
+    // Not memoized: the next bind retries the host, but the translation result is kept.
+    let hits_after_first = cache.stats().hits;
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+    assert_eq!(host.mesh_create_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(cache.stats().misses, 2, "translated once, host retried");
+    assert_eq!(
+        cache.stats().hits,
+        hits_after_first,
+        "resolved state reused, not re-fetched"
+    );
+
+    host.fail_mesh_pipeline.store(false, Ordering::Relaxed);
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+    assert_eq!(host.mesh_create_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(cache.stats().misses, 2);
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(rec.unavailable_graphics_pso.is_none());
+        assert!(matches!(rec.graphics_pso, Some(BoundGraphicsPso::Mesh(_))));
+    }
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+}
+
+#[test]
+fn xbox_deferred_mesh_bda_and_psb_guards_use_resolved_metadata() {
+    use crate::pipeline::tests::{
+        clean_compute_spirv_for_tests, unrooted_bda_compute_spirv_for_tests,
+    };
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let cache = Arc::new(crate::shader::ShaderCache::new());
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let clean_ms = spirv_bytes(&clean_compute_spirv_for_tests());
+    let bda = spirv_bytes(&unrooted_bda_compute_spirv_for_tests());
+    // A guard-relevant module in either stage must flip the flags.
+    let clean = pending_mesh_pso(&host_dyn, &cache, rs_id, &clean_ms, Some(&clean_ms), 0);
+    let bda_ps = pending_mesh_pso(&host_dyn, &cache, rs_id, &clean_ms, Some(&bda), 0);
+    let bda_ms = pending_mesh_pso(&host_dyn, &cache, rs_id, &bda, Some(&clean_ms), 0);
+    // The COM objects carry only construction-time placeholders for a deferred PSO ...
+    for pso in [&clean, &bda_ps, &bda_ms] {
+        assert!(!pso.state.uses_unrooted_bda && !pso.state.uses_unbounded_psb_bitcast);
+        assert_eq!(pso.state.graphics_guard_flags(), (false, false));
+    }
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        true,
+    );
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), clean.as_void_ptr()) };
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(matches!(rec.graphics_pso, Some(BoundGraphicsPso::Mesh(_))));
+        assert!(!rec.graphics_pso_uses_unrooted_bda);
+        assert!(!rec.graphics_pso_uses_unbounded_psb_bitcast);
+    }
+    // ... but binding resolves the real flags atomically with the host pipeline, so the
+    // unrooted-BDA / unbounded-PSB guards are enforced for the freshly bound mesh PSO.
+    for pso in [&bda_ps, &bda_ms] {
+        unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(matches!(rec.graphics_pso, Some(BoundGraphicsPso::Mesh(_))));
+        assert!(rec.graphics_pso_uses_unrooted_bda);
+        assert!(rec.graphics_pso_uses_unbounded_psb_bitcast);
+        assert_eq!(pso.state.graphics_guard_flags(), (true, true));
+    }
+    // Rebinding the clean PSO clears them again (no stale flags from the previous binding).
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), clean.as_void_ptr()) };
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(!rec.graphics_pso_uses_unrooted_bda);
+        assert!(!rec.graphics_pso_uses_unbounded_psb_bitcast);
+    }
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+}

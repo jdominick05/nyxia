@@ -81,12 +81,14 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use vtable::{DEVICE_VTBL, XBOX_DEVICE_VTBL};
 
-pub(crate) use pipelines::exceeds_host_spirv_word_budget;
 pub use pipelines::{
     DEFAULT_MAX_HOST_SPIRV_WORDS, max_host_spirv_words, parse_max_host_spirv_words,
 };
 #[allow(unused_imports)]
 pub(crate) use pipelines::{dev_create_pipeline_state, sanitize_d3d12_depth_state};
+pub(crate) use pipelines::{
+    exceeds_host_spirv_word_budget, peek_paired_ps_param_widths, synthesize_empty_fragment_spirv,
+};
 pub(crate) use sync::dev_xbox_get_resource_allocation_info1;
 pub use vtable::{
     ID3D12DeviceSlot62Fn, ID3D12DeviceSlot73Fn, ID3D12DeviceSlot78Fn, ID3D12DeviceSlot79Fn,

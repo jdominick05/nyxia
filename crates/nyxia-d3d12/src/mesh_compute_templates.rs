@@ -3,8 +3,9 @@
 //! These mirror [`GraphicsPipelineTemplate`](crate::pipeline::GraphicsPipelineTemplate): the
 //! `Create*PipelineState` call interns the template in the device's canonical registry, but the
 //! host Vulkan pipeline is only created when something first needs it. Mesh templates are
-//! translated and validated eagerly at create (Option B); compute templates on Xbox-origin devices
-//! additionally defer SPIR-V translation itself until that same first need (#783 Option A, see
+//! translated and validated eagerly at create on Windows-origin devices; on Xbox-origin devices,
+//! mesh and compute templates additionally defer SPIR-V translation itself until that same first
+//! need (#783 Option A, see `MeshPipelineTemplate::resolve` and
 //! `ComputePipelineTemplate::resolve`):
 //!
 //! * a demand bind or draw (`SetPipelineState`), which waits for and shares one compile, or
@@ -38,8 +39,10 @@ use crate::graphics_pso_registry::spirv_digest;
 use crate::host_handle::{
     DeferredHostHandleReaper, OwnedComputePipeline, OwnedGraphicsPipeline, OwnedRootSignature,
 };
+use crate::mesh_translation::{PendingMeshTranslation, ResolvedMesh, translate_mesh};
 use crate::pipeline::{
-    ComputeSpirvMeta, MaterializeKind, create_host_mesh_pipeline, note_fresh_deferred_failure,
+    ComputeSpirvMeta, GraphicsSpirvMeta, MaterializeKind, create_host_mesh_pipeline,
+    note_fresh_deferred_failure,
 };
 use crate::pipeline_flight::{FlightRole, SingleFlightMap, is_deterministic_pipeline_error};
 use crate::pipeline_usage::{UsageDigestBuilder, UsageStage, UsageTracker, note_usage_event};
@@ -65,66 +68,103 @@ fn record_demand_stall<T>(
 // Mesh
 // ---------------------------------------------------------------------------------------------
 
-/// Everything that determines the host pipeline a mesh template can materialize.
+/// Everything that determines the host pipeline a mesh template can materialize, expressed
+/// **pre-translation** (#783 Option A): the base (guest-visible) root signature identity, the
+/// BLAKE3 digests of the raw guest mesh and optional pixel bytecode (the same digest family
+/// `ShaderCache` keys on), the fixed-function state and the SPIR-V word budget the translation
+/// is checked against.
+///
+/// The budget is part of the in-session canonical key so a template that latched a
+/// budget-exceeded failure is never shared with a create that runs under a larger budget. It is
+/// deliberately **not** part of the cross-session [`usage_digest`](Self::usage_digest): raising
+/// `NYXIA_MAX_SPIRV_WORDS` must not orphan the persisted usage history. Translated state (SPIR-V
+/// digests, subgroup sizes, augmented root signature) is a function of these inputs and lives in
+/// the resolved template state instead.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct MeshPsoCanonicalKey {
     root_signature: RootSignatureId,
-    ms_digest: [u8; 32],
-    ps_digest: [u8; 32],
+    ms_raw_digest: [u8; 32],
+    /// `None` for depth-only mesh pipelines whose fragment stage is synthesized.
+    ps_raw_digest: Option<[u8; 32]>,
     render_targets: Vec<RenderTargetState>,
     depth_format: Option<Format>,
     depth: DepthState,
     raster: RasterState,
     sample_count: u32,
-    ms_subgroup_size: Option<u32>,
-    ps_subgroup_size: Option<u32>,
+    max_spirv_words: usize,
 }
 
 impl MeshPsoCanonicalKey {
-    /// Build the canonical key for a fully constructed (not yet shared) template.
+    /// Key for raw guest shaders that have not been translated (or even copied) yet.
     #[must_use]
-    pub(crate) fn from_template(t: &MeshPipelineTemplate) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        root_signature: RootSignatureId,
+        ms_raw_digest: [u8; 32],
+        ps_raw_digest: Option<[u8; 32]>,
+        render_targets: Vec<RenderTargetState>,
+        depth_format: Option<Format>,
+        depth: DepthState,
+        raster: RasterState,
+        sample_count: u32,
+        max_spirv_words: usize,
+    ) -> Self {
         Self {
-            root_signature: t.root_signature,
-            ms_digest: spirv_digest(&t.ms_words),
-            ps_digest: spirv_digest(&t.ps_words),
-            render_targets: t.render_targets.clone(),
-            depth_format: t.depth_format,
-            depth: t.depth,
-            raster: t.raster,
-            sample_count: t.sample_count,
-            ms_subgroup_size: t.ms_subgroup_size,
-            ps_subgroup_size: t.ps_subgroup_size,
-        }
-    }
-
-    /// Cross-session-stable usage digest: every field except the session-local
-    /// `RootSignatureId` handle, which is replaced by the root signature's content digest.
-    #[must_use]
-    pub(crate) fn usage_digest(&self, rs_content_digest: &[u8; 32]) -> [u8; 32] {
-        let Self {
-            root_signature: _,
-            ms_digest,
-            ps_digest,
+            root_signature,
+            ms_raw_digest,
+            ps_raw_digest,
             render_targets,
             depth_format,
             depth,
             raster,
             sample_count,
-            ms_subgroup_size,
-            ps_subgroup_size,
+            max_spirv_words,
+        }
+    }
+
+    /// Build the canonical key for a fully constructed (not yet shared) template.
+    #[must_use]
+    pub(crate) fn from_template(t: &MeshPipelineTemplate) -> Self {
+        Self {
+            root_signature: t.base_root_signature,
+            ms_raw_digest: t.ms_raw_digest,
+            ps_raw_digest: t.ps_raw_digest,
+            render_targets: t.render_targets.clone(),
+            depth_format: t.depth_format,
+            depth: t.depth,
+            raster: t.raster,
+            sample_count: t.sample_count,
+            max_spirv_words: t.max_spirv_words,
+        }
+    }
+
+    /// Cross-session-stable usage digest: every field except the session-local
+    /// `RootSignatureId` handle (replaced by the base root signature's content digest) and the
+    /// session-configurable SPIR-V word budget.
+    #[must_use]
+    pub(crate) fn usage_digest(&self, rs_content_digest: &[u8; 32]) -> [u8; 32] {
+        let Self {
+            root_signature: _,
+            ms_raw_digest,
+            ps_raw_digest,
+            render_targets,
+            depth_format,
+            depth,
+            raster,
+            sample_count,
+            max_spirv_words: _,
         } = self;
         let mut b = UsageDigestBuilder::new(UsageStage::Mesh);
+        // An absent pixel shader hashes as an empty field, which no 32-byte digest can collide
+        // with because every field is length-prefixed.
         b.field("root_signature", rs_content_digest)
-            .field("ms", ms_digest)
-            .field("ps", ps_digest)
+            .field("ms_raw", ms_raw_digest)
+            .field("ps_raw", ps_raw_digest.as_ref().map_or(&[][..], |d| &d[..]))
             .debug_field("render_targets", render_targets)
             .debug_field("depth_format", depth_format)
             .debug_field("depth", depth)
             .debug_field("raster", raster)
-            .debug_field("sample_count", sample_count)
-            .debug_field("ms_subgroup_size", ms_subgroup_size)
-            .debug_field("ps_subgroup_size", ps_subgroup_size);
+            .debug_field("sample_count", sample_count);
         b.finish()
     }
 }
@@ -132,21 +172,53 @@ impl MeshPsoCanonicalKey {
 /// Registry drop guard stored inside a canonically registered [`MeshPipelineTemplate`].
 pub(crate) type MeshPsoRegistryGuard = RegistryGuard<MeshPsoCanonicalKey, MeshPipelineTemplate>;
 
+/// Fixed-function state and identity digests a mesh template is created from (everything
+/// except the shaders themselves and the root signature).
+#[derive(Clone, Debug)]
+pub(crate) struct MeshPipelineState {
+    /// Render target states.
+    pub(crate) render_targets: Vec<RenderTargetState>,
+    /// Optional depth format.
+    pub(crate) depth_format: Option<Format>,
+    /// Depth/stencil state (including `depth_bounds_test`).
+    pub(crate) depth: DepthState,
+    /// Rasterizer state.
+    pub(crate) raster: RasterState,
+    /// Sample count.
+    pub(crate) sample_count: u32,
+}
+
 /// Deferred mesh-only pipeline state (`MS` + `PS`, no vertex stage or IA).
 ///
-/// Retains every host-creation input so the host pipeline can be created lazily, exactly once,
-/// on first demand bind or prewarm. Field declaration order guarantees `flight` drops (retiring
-/// the host `GraphicsPipelineId`) before `owned_root_signature` drops (retiring the effective
-/// host `RootSignatureId`).
+/// A template is created either *pending* (raw guest bytecode retained, nothing translated yet;
+/// Xbox-origin default) or *born resolved* (translated words supplied, or an already created
+/// host pipeline wrapped). Translation resolves single-flight through `Self::resolve`, the host
+/// pipeline materializes single-flight through `Self::materialize_owned`, and the latter
+/// resolves first, so translation (including its latched deterministic failures) always
+/// completes before anything can bind.
+///
+/// Field declaration order guarantees `flight` drops (retiring the host `GraphicsPipelineId`)
+/// before `resolve_flight` (retiring an augmented effective host `RootSignatureId`) and before
+/// the base `owned_root_signature`.
 pub struct MeshPipelineTemplate {
     /// Per-template single-flight cache holding the materialized host pipeline (key `()`).
     flight: SingleFlightMap<(), Arc<OwnedGraphicsPipeline>>,
-    /// Effective (post-augmentation) host root signature.
-    pub root_signature: RootSignatureId,
-    /// Compiled mesh shader SPIR-V words.
-    pub ms_words: Arc<Vec<u32>>,
-    /// Compiled (render-target adapted) fragment shader SPIR-V words.
-    pub ps_words: Arc<Vec<u32>>,
+    /// Single-flight translation result: effective root signature, SPIR-V words and metadata.
+    resolve_flight: SingleFlightMap<(), Arc<ResolvedMesh>>,
+    /// Pending translation inputs (the owned raw guest bytecode); `None` for born-resolved
+    /// templates and released once translation succeeded or latched a deterministic failure.
+    pending: Mutex<Option<Arc<PendingMeshTranslation>>>,
+    /// Base (guest-visible, pre-augmentation) root signature; part of the canonical key.
+    base_root_signature: RootSignatureId,
+    /// BLAKE3 digest of the raw guest mesh-shader bytecode (born-resolved templates use the
+    /// digest of their SPIR-V words as a stand-in identity).
+    ms_raw_digest: [u8; 32],
+    /// BLAKE3 digest of the raw guest pixel-shader bytecode, if one was supplied.
+    ps_raw_digest: Option<[u8; 32]>,
+    /// SPIR-V word budget the translation is checked against (`0` = unlimited).
+    max_spirv_words: usize,
+    /// Frame-inspector PSO ordinal used to correlate translation diagnostics.
+    ordinal: Option<u64>,
     /// Render target states.
     pub render_targets: Vec<RenderTargetState>,
     /// Optional depth format.
@@ -157,10 +229,6 @@ pub struct MeshPipelineTemplate {
     pub raster: RasterState,
     /// Sample count.
     pub sample_count: u32,
-    /// Required subgroup size for the mesh stage, if any.
-    pub ms_subgroup_size: Option<u32>,
-    /// Required subgroup size for the fragment stage, if any.
-    pub ps_subgroup_size: Option<u32>,
     /// Pending frame-inspector metadata, consumed by the first materialization.
     inspect_meta: Mutex<Option<PsoInspectMeta>>,
     /// Set on the first bind of this canonical template (feeds `pso_bound_unique_mesh`).
@@ -169,13 +237,14 @@ pub struct MeshPipelineTemplate {
     registry_guard: Option<MeshPsoRegistryGuard>,
     /// Persistent usage-history identity (canonical templates created with a journal attached).
     usage: Option<UsageTracker>,
-    /// Shared ownership of the effective root signature (`base` or augmented with inline static
-    /// samplers), dropping strictly after `flight`.
+    /// Owner supplied at construction: the base root signature for a pending template, the
+    /// effective one for a born-resolved template. Dropping strictly after `flight`.
     pub owned_root_signature: Option<Arc<OwnedRootSignature>>,
 }
 
 impl MeshPipelineTemplate {
-    /// Create an unmaterialized template from the post-translation host-creation inputs.
+    /// Create an unmaterialized, born-resolved template from post-translation host-creation
+    /// inputs (synthetic callers and tests; the guest `Create*` path uses `Self::new_pending`).
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -192,23 +261,83 @@ impl MeshPipelineTemplate {
         inspect_meta: Option<PsoInspectMeta>,
         owned_root_signature: Option<Arc<OwnedRootSignature>>,
     ) -> Self {
-        Self {
-            flight: SingleFlightMap::new(),
+        let ms_raw_digest = spirv_digest(&ms_words);
+        let ps_raw_digest = Some(spirv_digest(&ps_words));
+        let resolved = Arc::new(ResolvedMesh {
             root_signature,
+            owned_root_signature: owned_root_signature.clone(),
             ms_words,
             ps_words,
+            ms_subgroup_size,
+            ps_subgroup_size,
+            meta: None,
+            ms_cache_hit: false,
+            ps_cache_hit: false,
+            ms_duration_us: None,
+            ps_duration_us: None,
+        });
+        Self {
+            flight: SingleFlightMap::new(),
+            resolve_flight: SingleFlightMap::from_ready(std::iter::once(((), resolved)).collect()),
+            pending: Mutex::new(None),
+            base_root_signature: root_signature,
+            ms_raw_digest,
+            ps_raw_digest,
+            max_spirv_words: 0,
+            ordinal: None,
             render_targets,
             depth_format,
             depth,
             raster,
             sample_count,
-            ms_subgroup_size,
-            ps_subgroup_size,
             inspect_meta: Mutex::new(inspect_meta),
             bound: AtomicBool::new(false),
             registry_guard: None,
             usage: None,
             owned_root_signature,
+        }
+    }
+
+    /// Create a *pending* template: the raw guest bytecode is retained and nothing is translated
+    /// until `Self::resolve` runs (at first demand bind, on a prewarm worker, or immediately
+    /// when translation is eager).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_pending(
+        base_root_signature: RootSignatureId,
+        base_owner: Option<Arc<OwnedRootSignature>>,
+        pending: PendingMeshTranslation,
+        ms_raw_digest: [u8; 32],
+        ps_raw_digest: Option<[u8; 32]>,
+        state: MeshPipelineState,
+        max_spirv_words: usize,
+        ordinal: Option<u64>,
+        inspect_meta: Option<PsoInspectMeta>,
+    ) -> Self {
+        debug_assert_eq!(ms_raw_digest, raw_bytecode_digest(&pending.ms_bytes));
+        debug_assert_eq!(
+            ps_raw_digest,
+            pending.ps_bytes.as_deref().map(raw_bytecode_digest)
+        );
+        Self {
+            flight: SingleFlightMap::new(),
+            resolve_flight: SingleFlightMap::new(),
+            pending: Mutex::new(Some(Arc::new(pending))),
+            base_root_signature,
+            ms_raw_digest,
+            ps_raw_digest,
+            max_spirv_words,
+            ordinal,
+            render_targets: state.render_targets,
+            depth_format: state.depth_format,
+            depth: state.depth,
+            raster: state.raster,
+            sample_count: state.sample_count,
+            inspect_meta: Mutex::new(inspect_meta),
+            bound: AtomicBool::new(false),
+            registry_guard: None,
+            usage: None,
+            owned_root_signature: base_owner,
         }
     }
 
@@ -253,7 +382,7 @@ impl MeshPipelineTemplate {
     }
 
     /// [`Self::intern`], additionally attaching a persistent usage identity to a newly
-    /// registered canonical template when a journal is supplied and the effective root signature
+    /// registered canonical template when a journal is supplied and the base root signature
     /// carries a content digest.
     pub(crate) fn intern_with_usage(
         self,
@@ -281,7 +410,8 @@ impl MeshPipelineTemplate {
         self.usage.as_ref()
     }
 
-    /// Content digest of the effective root signature, when its owner carries one.
+    /// Content digest of the root signature owner supplied at construction (the base root
+    /// signature for pending templates), when it carries one.
     #[must_use]
     pub(crate) fn root_signature_content_digest(&self) -> Option<[u8; 32]> {
         self.owned_root_signature
@@ -293,6 +423,52 @@ impl MeshPipelineTemplate {
         if let Some(tracker) = self.usage.as_ref() {
             note_usage_event(tracker, 0, kind, role);
         }
+    }
+
+    /// Whether translation has not run yet (nothing resolved and no latched failure).
+    #[must_use]
+    pub fn is_translation_pending(&self) -> bool {
+        self.resolve_flight.len() == 0 && self.resolve_flight.failed(&()).is_none()
+    }
+
+    /// The resolved translation state, if translation already succeeded (never triggers one).
+    #[must_use]
+    pub fn resolved(&self) -> Option<Arc<ResolvedMesh>> {
+        self.resolve_flight.get(&())
+    }
+
+    /// SPIR-V-derived BDA/PSB guard flags of the translated modules, when this template
+    /// translated its own shaders. `None` before translation and for templates wrapping
+    /// caller-supplied words or pre-created host pipelines (the COM object carries those).
+    #[must_use]
+    pub fn resolved_meta(&self) -> Option<GraphicsSpirvMeta> {
+        self.resolved().and_then(|r| r.meta)
+    }
+
+    /// Compiled mesh-shader SPIR-V words, once resolved.
+    #[must_use]
+    pub fn ms_words(&self) -> Option<Arc<Vec<u32>>> {
+        self.resolved().map(|r| Arc::clone(&r.ms_words))
+    }
+
+    /// Compiled (adapted or synthesized) fragment-shader SPIR-V words, once resolved.
+    #[must_use]
+    pub fn ps_words(&self) -> Option<Arc<Vec<u32>>> {
+        self.resolved().map(|r| Arc::clone(&r.ps_words))
+    }
+
+    /// Effective (possibly inline-sampler augmented) host root signature, once resolved.
+    #[must_use]
+    pub fn effective_root_signature(&self) -> Option<RootSignatureId> {
+        self.resolved().map(|r| r.root_signature)
+    }
+
+    /// Owner of the effective root signature (augmented or base), once resolved.
+    #[must_use]
+    pub(crate) fn effective_root_signature_owner(&self) -> Option<Arc<OwnedRootSignature>> {
+        self.resolved()
+            .and_then(|r| r.owned_root_signature.clone())
+            .or_else(|| self.owned_root_signature.clone())
     }
 
     /// Whether the host pipeline has been materialized.
@@ -316,12 +492,74 @@ impl MeshPipelineTemplate {
             .is_some()
     }
 
+    /// Whether the owned raw guest bytecode is still retained (pending, or a transient failure
+    /// left it for a retry).
+    #[cfg(test)]
+    pub(crate) fn retains_raw_bytecode(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+
     /// Mark this canonical template as bound at least once (only the first call feeds the
     /// `pso_bound_unique_mesh` counter).
     pub fn note_bound(&self) {
         if !self.bound.swap(true, Ordering::Relaxed) {
             crate::trace::record_pso_bound_unique(PsoStageKind::Mesh);
         }
+    }
+
+    /// Resolve (translate) this template single-flight.
+    ///
+    /// The leader runs the shared translate + budget + inline-sampler augmentation + metadata
+    /// sequence ([`translate_mesh`]) with no lock held. Deterministic failures (shader bridge
+    /// errors, SPIR-V budget exceeded) latch in the flight map and replay in O(1); transient
+    /// host failures (for example an augmented root-signature `OutOfMemory`) stay retryable
+    /// without re-reading anything but the retained bytecode.
+    pub(crate) fn resolve(
+        &self,
+        kind: MaterializeKind,
+    ) -> GpuResult<(Arc<ResolvedMesh>, FlightRole)> {
+        if let Some(err) = self.resolve_flight.failed(&()) {
+            return Err(err);
+        }
+        self.resolve_flight.get_or_materialize((), || {
+            // Born-resolved templates are pre-seeded; a pending template has inputs until its
+            // translation succeeded or latched a deterministic failure.
+            let pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let Some(pending) = pending else {
+                return Err(GpuError::InvalidHandle);
+            };
+            let result = translate_mesh(
+                &pending,
+                self.base_root_signature,
+                self.owned_root_signature.as_ref(),
+                self.max_spirv_words,
+                self.ordinal,
+            )
+            .map(Arc::new)
+            .inspect_err(|err| {
+                note_fresh_deferred_failure(kind, PsoTraceStage::Mesh, err);
+            });
+            // The raw bytecode is only needed for retries: release it as soon as the outcome is
+            // final so a resolved or permanently failed template does not retain the guest blob.
+            if result
+                .as_ref()
+                .err()
+                .is_none_or(is_deterministic_pipeline_error)
+            {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+            }
+            result
+        })
     }
 
     /// Resolve or lazily create the host pipeline id, owning any new pipeline through
@@ -361,19 +599,20 @@ impl MeshPipelineTemplate {
         reaper: &Arc<DeferredHostHandleReaper>,
         kind: MaterializeKind,
     ) -> GpuResult<(Arc<OwnedGraphicsPipeline>, FlightRole)> {
-        let (owner_host, owner_reaper) = match self.owned_root_signature.as_ref() {
-            Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
-            None => (host, reaper),
-        };
-        self.materialize(host.as_ref(), owner_host, owner_reaper, kind)
+        self.materialize(host.as_ref(), host, reaper, kind)
     }
 
-    /// Materialize through the single-flight cache; no lock is held across the host create.
+    /// Materialize through the single-flight cache; no lock is held across the translation or
+    /// the host create. `fallback_host` / `fallback_reaper` own the new pipeline only when no
+    /// root-signature owner exists.
+    ///
+    /// Translation runs first, inside the same demand-stall measurement, so a deferred
+    /// template's first bind records an honest stall that includes translation.
     fn materialize(
         &self,
         host: &dyn HostGpu,
-        owner_host: &Arc<dyn HostGpu>,
-        owner_reaper: &Arc<DeferredHostHandleReaper>,
+        fallback_host: &Arc<dyn HostGpu>,
+        fallback_reaper: &Arc<DeferredHostHandleReaper>,
         kind: MaterializeKind,
     ) -> GpuResult<(Arc<OwnedGraphicsPipeline>, FlightRole)> {
         // A latched deterministic failure replays in O(1): no stall sample, counter or trace.
@@ -382,9 +621,20 @@ impl MeshPipelineTemplate {
         }
         let started = Instant::now();
         let result = self.flight.get_or_materialize((), || {
-            let id = self.create_host_pipeline(host).inspect_err(|err| {
-                note_fresh_deferred_failure(kind, PsoTraceStage::Mesh, err);
-            })?;
+            let (resolved, _) = self.resolve(kind)?;
+            let (owner_host, owner_reaper) = match resolved
+                .owned_root_signature
+                .as_ref()
+                .or(self.owned_root_signature.as_ref())
+            {
+                Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
+                None => (fallback_host, fallback_reaper),
+            };
+            let id = self
+                .create_host_pipeline(host, &resolved)
+                .inspect_err(|err| {
+                    note_fresh_deferred_failure(kind, PsoTraceStage::Mesh, err);
+                })?;
             let meta = self
                 .inspect_meta
                 .lock()
@@ -407,14 +657,22 @@ impl MeshPipelineTemplate {
     }
 
     /// Create the host pipeline (never called with any lock held).
-    fn create_host_pipeline(&self, host: &dyn HostGpu) -> GpuResult<GraphicsPipelineId> {
+    fn create_host_pipeline(
+        &self,
+        host: &dyn HostGpu,
+        resolved: &ResolvedMesh,
+    ) -> GpuResult<GraphicsPipelineId> {
         let desc = MeshPipelineDesc {
-            root_signature: self.root_signature,
+            root_signature: resolved.root_signature,
             task: None,
-            mesh: ShaderDesc::new(ShaderStage::Mesh, ShaderCode::Spirv(&self.ms_words), "main"),
+            mesh: ShaderDesc::new(
+                ShaderStage::Mesh,
+                ShaderCode::Spirv(&resolved.ms_words),
+                "main",
+            ),
             fragment: ShaderDesc::new(
                 ShaderStage::Fragment,
-                ShaderCode::Spirv(&self.ps_words),
+                ShaderCode::Spirv(&resolved.ps_words),
                 "main",
             ),
             render_targets: &self.render_targets,
@@ -423,7 +681,12 @@ impl MeshPipelineTemplate {
             raster: self.raster,
             sample_count: self.sample_count,
         };
-        create_host_mesh_pipeline(host, &desc, self.ms_subgroup_size, self.ps_subgroup_size)
+        create_host_mesh_pipeline(
+            host,
+            &desc,
+            resolved.ms_subgroup_size,
+            resolved.ps_subgroup_size,
+        )
     }
 }
 
@@ -1194,11 +1457,12 @@ pub(crate) mod tests {
             Arc::ptr_eq(&a, &b),
             "identical canonical state shares a template"
         );
-        // A different mesh shader, subgroup size or fixed-function state is a different pipeline.
+        // A different mesh shader, sample count or fixed-function state is a different pipeline
+        // (subgroup sizes are translated state, not identity).
         let (c, c_new) = fx.mesh(2).intern(&registry);
         assert!(c_new && !Arc::ptr_eq(&a, &c));
         let mut sg = fx.mesh(1);
-        sg.ms_subgroup_size = Some(64);
+        sg.sample_count = 4;
         let (d, d_new) = sg.intern(&registry);
         assert!(d_new && !Arc::ptr_eq(&a, &d));
         let mut bounds = fx.mesh(1);
