@@ -898,6 +898,14 @@ impl HostGpu for PipelineTestHost {
     }
 }
 
+/// These tests assert create-time host behavior (host call counts, create-time failures and the
+/// Xbox unavailable fallback), which the default deferred mode moves to first bind.
+fn set_eager_pipelines(dev_ptr: *mut c_void) {
+    // SAFETY: `dev_ptr` is a live `ID3D12Device` COM pointer owned by the caller.
+    let dev = unsafe { &*(dev_ptr as *const nyxia_d3d12::device::ID3D12Device) };
+    dev.state.set_eager_pipelines(true);
+}
+
 fn with_xbox_pipeline_device<R>(
     host: &Arc<PipelineTestHost>,
     f: impl FnOnce(*mut c_void, &Arc<D3D12RuntimeContext>) -> R,
@@ -906,6 +914,7 @@ fn with_xbox_pipeline_device<R>(
     let ctx = make_ctx(host_dyn);
     let _guard = ctx.enter();
     let dev_ptr = create_xbox_device_ptr(&ctx);
+    set_eager_pipelines(dev_ptr);
     let result = f(dev_ptr, &ctx);
     // SAFETY: `dev_ptr` is a live device pointer released once.
     assert_eq!(unsafe { com_release(dev_ptr) }, 0);
@@ -920,6 +929,7 @@ fn with_windows_pipeline_device<R>(
     let ctx = make_ctx(host_dyn);
     let _guard = ctx.enter();
     let dev_ptr = create_windows_device_ptr(&ctx);
+    set_eager_pipelines(dev_ptr);
     let result = f(dev_ptr, &ctx);
     // SAFETY: `dev_ptr` is a live device pointer released once.
     assert_eq!(unsafe { com_release(dev_ptr) }, 0);
@@ -1155,7 +1165,7 @@ fn xbox_slot62_observed_shape_success_com_qi_lifetime_and_host_call() {
         // Pipeline object is the compute kind and starts with refcount 1.
         let pso = unsafe { &*(out as *const ID3D12PipelineState) };
         match &pso.state.kind {
-            PipelineKind::Compute(id) => assert_eq!(*id, created_id),
+            PipelineKind::Compute(t) => assert_eq!(t.materialized_id(), Some(created_id)),
             _ => panic!("slot 62 must return a compute pipeline"),
         }
         assert_eq!(pso_ref_count(out), 1);

@@ -903,7 +903,7 @@ pub(super) struct Recording {
     /// Every graphics pipeline template bound on this command list since creation/`Reset`.
     pub(super) retained_graphics_pipelines: Vec<Arc<GraphicsPipelineTemplate>>,
     /// Every mesh pipeline bound on this command list since creation/`Reset`.
-    pub(super) retained_mesh_pipelines: Vec<Arc<crate::pipeline::MeshPipelineState>>,
+    pub(super) retained_mesh_pipelines: Vec<Arc<crate::pipeline::MeshPipelineTemplate>>,
     /// Every descriptor heap bound on this command list since creation/`Reset`.
     pub(super) retained_descriptor_heaps: Vec<Arc<OwnedDescriptorHeap>>,
     /// Every effective root signature referenced by bound PSOs since creation/`Reset`.
@@ -949,7 +949,7 @@ pub(super) struct Recording {
 #[derive(Clone)]
 pub(super) enum BoundGraphicsPso {
     Vertex(Arc<GraphicsPipelineTemplate>),
-    Mesh(Arc<crate::pipeline::MeshPipelineState>),
+    Mesh(Arc<crate::pipeline::MeshPipelineTemplate>),
 }
 
 impl BoundGraphicsPso {
@@ -990,7 +990,10 @@ impl Recording {
         }
     }
 
-    pub(super) fn retain_mesh_pipeline(&mut self, pso: &Arc<crate::pipeline::MeshPipelineState>) {
+    pub(super) fn retain_mesh_pipeline(
+        &mut self,
+        pso: &Arc<crate::pipeline::MeshPipelineTemplate>,
+    ) {
         if !self
             .retained_mesh_pipelines
             .iter()
@@ -1203,15 +1206,29 @@ impl Recording {
                 }
             }
             BoundGraphicsPso::Mesh(mesh) => {
-                let pipe_id = mesh.owned_pipeline.id();
-                if self.bound_graphics_variant != Some(pipe_id) {
-                    let r = host.bind_graphics_pipeline(cmd, pipe_id);
-                    if r.is_ok() {
-                        self.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
-                        self.bound_graphics_variant = Some(pipe_id);
-                        self.graphics_root.dirty = true;
-                    } else {
-                        self.record_err_for("SetPipelineState", r);
+                // Already materialized at `SetPipelineState`; a hit here never compiles. Should
+                // it ever have to (no host handle yet), the single-flight leader still takes no
+                // recording lock, so waiting here cannot deadlock.
+                match mesh.get_or_create(host) {
+                    Ok(pipe_id) => {
+                        mesh.note_bound();
+                        if self.bound_graphics_variant != Some(pipe_id) {
+                            let r = host.bind_graphics_pipeline(cmd, pipe_id);
+                            if r.is_ok() {
+                                self.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
+                                self.bound_graphics_variant = Some(pipe_id);
+                                self.graphics_root.dirty = true;
+                            } else {
+                                self.record_err_for("SetPipelineState", r);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        crate::trace::record_pso_deferred_create_error();
+                        self.record_err_for("SetPipelineState", Err(e));
+                        self.graphics_pso = None;
+                        self.bound_graphics_variant = None;
+                        return false;
                     }
                 }
             }

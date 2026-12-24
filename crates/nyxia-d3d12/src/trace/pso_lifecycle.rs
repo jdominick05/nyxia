@@ -15,9 +15,9 @@
 //!   host call), whether it ran eagerly at `Create*` time or on demand at first bind.
 //! * `pso_created_total_*`: successful guest `Create*PipelineState` calls that returned a live
 //!   (non-`Unavailable`) PSO object. Independent of host materialization.
-//! * `pso_unique_canonical_*`: distinct canonical pipeline templates created. For graphics this is
-//!   the number of canonical-registry misses; mesh and compute do not deduplicate yet, so it
-//!   currently equals `pso_created_total_*` for those stages.
+//! * `pso_unique_canonical_*`: distinct canonical pipeline templates created, i.e. the number of
+//!   canonical-registry misses. Graphics, mesh and compute all deduplicate identical translated
+//!   PSOs, so this is at most `pso_created_total_*`.
 //! * `pso_materialized_*`: host pipeline objects actually created (a graphics template that is
 //!   bound with two topologies materializes twice).
 //! * `pso_bound_unique_*`: distinct canonical templates bound at least once.
@@ -25,6 +25,11 @@
 //!   the caller-observed stall (`count`, `us_total`, `us_max`, and a log2 microsecond histogram).
 //! * `pso_deferred_create_errors`: deferred host materialization failures latched as command-list
 //!   recording errors at bind time.
+//! * `pso_prewarm_*`: background prewarm pool accounting. `enqueued` jobs were accepted into the
+//!   bounded queue, `completed` jobs led a host compile, `deduped_or_already_ready` jobs found the
+//!   pipeline already materialized (or being compiled by a demand bind) and so coalesced into
+//!   one compile, `dropped` jobs were refused because the bounded queue was full (or shut down),
+//!   and `failed` jobs hit a host compile error (a later demand bind retries and latches it).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -113,6 +118,11 @@ pub struct PsoLifecycleCounters {
     demand_compile_us_max: AtomicU64,
     demand_compile_hist: [AtomicU64; PSO_DEMAND_COMPILE_HIST_BUCKETS],
     deferred_create_errors: AtomicU64,
+    prewarm_enqueued: AtomicU64,
+    prewarm_completed: AtomicU64,
+    prewarm_deduped_or_already_ready: AtomicU64,
+    prewarm_dropped: AtomicU64,
+    prewarm_failed: AtomicU64,
 }
 
 /// Plain-data snapshot of [`PsoLifecycleCounters`]. Per-stage arrays are indexed
@@ -141,6 +151,16 @@ pub struct PsoLifecycleSnapshot {
     pub demand_compile_hist: [u64; PSO_DEMAND_COMPILE_HIST_BUCKETS],
     /// Deferred host materialization failures latched as recording errors.
     pub deferred_create_errors: u64,
+    /// Prewarm jobs accepted into the bounded background queue.
+    pub prewarm_enqueued: u64,
+    /// Prewarm jobs that led a host pipeline compile.
+    pub prewarm_completed: u64,
+    /// Prewarm requests that found the pipeline already materialized or in flight.
+    pub prewarm_deduped_or_already_ready: u64,
+    /// Prewarm requests dropped because the bounded queue was full or shut down.
+    pub prewarm_dropped: u64,
+    /// Prewarm jobs whose host compile failed.
+    pub prewarm_failed: u64,
 }
 
 const fn sub3(a: [u64; 3], b: [u64; 3]) -> [u64; 3] {
@@ -191,6 +211,19 @@ impl PsoLifecycleSnapshot {
             deferred_create_errors: self
                 .deferred_create_errors
                 .saturating_sub(baseline.deferred_create_errors),
+            prewarm_enqueued: self
+                .prewarm_enqueued
+                .saturating_sub(baseline.prewarm_enqueued),
+            prewarm_completed: self
+                .prewarm_completed
+                .saturating_sub(baseline.prewarm_completed),
+            prewarm_deduped_or_already_ready: self
+                .prewarm_deduped_or_already_ready
+                .saturating_sub(baseline.prewarm_deduped_or_already_ready),
+            prewarm_dropped: self
+                .prewarm_dropped
+                .saturating_sub(baseline.prewarm_dropped),
+            prewarm_failed: self.prewarm_failed.saturating_sub(baseline.prewarm_failed),
         }
     }
 }
@@ -215,6 +248,11 @@ impl PsoLifecycleCounters {
             demand_compile_us_max: AtomicU64::new(0),
             demand_compile_hist: [const { AtomicU64::new(0) }; PSO_DEMAND_COMPILE_HIST_BUCKETS],
             deferred_create_errors: AtomicU64::new(0),
+            prewarm_enqueued: AtomicU64::new(0),
+            prewarm_completed: AtomicU64::new(0),
+            prewarm_deduped_or_already_ready: AtomicU64::new(0),
+            prewarm_dropped: AtomicU64::new(0),
+            prewarm_failed: AtomicU64::new(0),
         }
     }
 
@@ -262,6 +300,32 @@ impl PsoLifecycleCounters {
         self.deferred_create_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one prewarm job accepted into the bounded queue.
+    pub fn add_prewarm_enqueued(&self) {
+        self.prewarm_enqueued.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one prewarm job that led a host pipeline compile.
+    pub fn add_prewarm_completed(&self) {
+        self.prewarm_completed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one prewarm request that found the pipeline already ready or in flight.
+    pub fn add_prewarm_deduped_or_already_ready(&self) {
+        self.prewarm_deduped_or_already_ready
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one prewarm request dropped by the bounded queue.
+    pub fn add_prewarm_dropped(&self) {
+        self.prewarm_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one prewarm job whose host compile failed.
+    pub fn add_prewarm_failed(&self) {
+        self.prewarm_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Capture a plain-data snapshot.
     #[must_use]
     pub fn snapshot(&self) -> PsoLifecycleSnapshot {
@@ -279,6 +343,13 @@ impl PsoLifecycleCounters {
                 self.demand_compile_hist[i].load(Ordering::Acquire)
             }),
             deferred_create_errors: self.deferred_create_errors.load(Ordering::Acquire),
+            prewarm_enqueued: self.prewarm_enqueued.load(Ordering::Acquire),
+            prewarm_completed: self.prewarm_completed.load(Ordering::Acquire),
+            prewarm_deduped_or_already_ready: self
+                .prewarm_deduped_or_already_ready
+                .load(Ordering::Acquire),
+            prewarm_dropped: self.prewarm_dropped.load(Ordering::Acquire),
+            prewarm_failed: self.prewarm_failed.load(Ordering::Acquire),
         }
     }
 
@@ -303,6 +374,12 @@ impl PsoLifecycleCounters {
             c.store(0, Ordering::Release);
         }
         self.deferred_create_errors.store(0, Ordering::Release);
+        self.prewarm_enqueued.store(0, Ordering::Release);
+        self.prewarm_completed.store(0, Ordering::Release);
+        self.prewarm_deduped_or_already_ready
+            .store(0, Ordering::Release);
+        self.prewarm_dropped.store(0, Ordering::Release);
+        self.prewarm_failed.store(0, Ordering::Release);
     }
 }
 
@@ -353,6 +430,34 @@ pub fn record_pso_demand_compile(us: u64) {
 /// Count one deferred materialization failure on the process-global counters.
 pub fn record_pso_deferred_create_error() {
     gpu_execution_milestones().pso.add_deferred_create_error();
+}
+
+/// Count one prewarm job accepted into the bounded queue on the process-global counters.
+pub fn record_pso_prewarm_enqueued() {
+    gpu_execution_milestones().pso.add_prewarm_enqueued();
+}
+
+/// Count one prewarm job that led a host compile on the process-global counters.
+pub fn record_pso_prewarm_completed() {
+    gpu_execution_milestones().pso.add_prewarm_completed();
+}
+
+/// Count one prewarm request that found the pipeline already ready (or in flight) on the
+/// process-global counters.
+pub fn record_pso_prewarm_deduped_or_already_ready() {
+    gpu_execution_milestones()
+        .pso
+        .add_prewarm_deduped_or_already_ready();
+}
+
+/// Count one prewarm request dropped by the bounded queue on the process-global counters.
+pub fn record_pso_prewarm_dropped() {
+    gpu_execution_milestones().pso.add_prewarm_dropped();
+}
+
+/// Count one failed prewarm compile on the process-global counters.
+pub fn record_pso_prewarm_failed() {
+    gpu_execution_milestones().pso.add_prewarm_failed();
 }
 
 /// Which timer a [`PsoPhaseTimer`] feeds.

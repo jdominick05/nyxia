@@ -2383,6 +2383,8 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             )
             .with_active_host_imports(Arc::clone(&active_host_imports)),
         );
+        let deferred_host_handle_reaper = Arc::new(DeferredHostHandleReaper::new());
+        let prewarm_host = Arc::clone(&host);
         DeviceState {
             host,
             shader_cache: Arc::new(ShaderCache::new()),
@@ -2397,7 +2399,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             deferred_texture_reaper: Arc::new(DeferredTextureReaper::new()),
             device_timeline: Arc::new(crate::resource::DeviceTimeline::new()),
             deferred_buffer_reaper: Arc::new(crate::resource::DeferredBufferReaper::new_detached()),
-            deferred_host_handle_reaper: Arc::new(DeferredHostHandleReaper::new()),
+            deferred_host_handle_reaper: Arc::clone(&deferred_host_handle_reaper),
             root_sig_owners: Arc::new(Mutex::new(HashMap::new())),
             event_signaler: None,
             virtual_allocation_query: query,
@@ -2416,6 +2418,17 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             active_host_imports,
             inline_sampler_root_sigs: Mutex::new(HashMap::new()),
             graphics_pso_registry: crate::graphics_pso_registry::GraphicsPsoRegistry::default(),
+            mesh_pso_registry: crate::canonical_registry::CanonicalRegistry::default(),
+            compute_pso_registry: crate::canonical_registry::CanonicalRegistry::default(),
+            prewarm: crate::pipeline_prewarm::PipelinePrewarmPool::new(
+                prewarm_host,
+                Arc::clone(&deferred_host_handle_reaper),
+                crate::pipeline_prewarm::PrewarmConfig {
+                    threads: 1,
+                    queue_capacity: 8,
+                },
+            ),
+            prewarm_mesh: std::sync::atomic::AtomicBool::new(false),
             eager_pipelines: std::sync::atomic::AtomicBool::new(false),
             com_this: AtomicUsize::new(0),
         }
@@ -2890,6 +2903,8 @@ fn compute_pso_propagates_wave64_required_subgroup_size_and_none_for_lane_local(
     });
     let dyn_host: Arc<dyn HostGpu> = host.clone();
     let dev = create_device(Arc::clone(&dyn_host));
+    // Eager mode: this test asserts the create-time host calls (subgroup size propagation).
+    dev.state.set_eager_pipelines(true);
     let rs_id = dyn_host
         .create_root_signature(&RootSignatureDesc::new(&[]))
         .expect("root sig");
@@ -2942,7 +2957,9 @@ fn compute_pso_propagates_wave64_required_subgroup_size_and_none_for_lane_local(
     assert_eq!(create(&lane_local_dxbc), S_OK, "lane-local PSO create");
 
     let recorded = host.recorded.lock().unwrap_or_else(|p| p.into_inner());
-    assert_eq!(recorded.as_slice(), &[Some(64), Some(64), None]);
+    // The second identical Wave64 create hits the canonical registry (shared template), so only
+    // two distinct host pipelines are created.
+    assert_eq!(recorded.as_slice(), &[Some(64), None]);
 }
 
 #[test]
