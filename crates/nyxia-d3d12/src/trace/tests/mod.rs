@@ -964,7 +964,7 @@ fn classify_shader_and_host_errors_emit_static_tokens() {
         .expect_err("truncated code triggers gfx10-spv error");
     let (cat, token) = classify_shader_bridge_error(&ShaderBridgeError::Gfx10Spv(spv_err));
     assert_eq!(cat, PsoFailureCategory::Gfx10SpvError);
-    assert_eq!(token, "gfx10_spv_error");
+    assert_eq!(token, "code size is not a multiple of 4");
 
     assert_eq!(
         classify_host_pipeline_error(&GpuError::Unsupported("no_tess")),
@@ -3835,4 +3835,45 @@ fn pso_deferred_create_error_trace_formats_and_dedups_by_stage_and_reason() {
         });
     }
     assert_eq!(cap_emitted, MAX_PSO_DEFERRED_CREATE_ERR_TRACE_SIGS);
+}
+
+#[test]
+fn classify_gfx10_spv_errors_return_exact_static_labels_without_offsets() {
+    use crate::shader::ShaderBridgeError;
+
+    const SENTINEL_OFFSET: usize = 0xDEAD_BEEF;
+    let cases: [(gfx10_spv::ShaderError, &str); 4] = [
+        (gfx10_spv::ShaderError::NotDxbc, "not a DXBC container"),
+        (
+            gfx10_spv::ShaderError::Malformed("bad container table"),
+            "bad container table",
+        ),
+        (
+            gfx10_spv::ShaderError::Isa {
+                offset: SENTINEL_OFFSET,
+                reason: "truncated instruction",
+            },
+            "truncated instruction",
+        ),
+        (
+            gfx10_spv::ShaderError::Unsupported {
+                offset: SENTINEL_OFFSET,
+                what: "image atomics",
+            },
+            "image atomics",
+        ),
+    ];
+    for (inner, expected) in cases {
+        assert_eq!(gfx10_shader_error_label(&inner), expected);
+        let (cat, label) = classify_shader_bridge_error(&ShaderBridgeError::Gfx10Spv(inner));
+        assert_eq!(cat, PsoFailureCategory::Gfx10SpvError);
+        assert_eq!(label, expected);
+        let lowered = label.to_ascii_lowercase();
+        assert!(!lowered.contains("deadbeef"), "offset leaked: {label}");
+        assert!(!lowered.contains("0x"), "hex leaked: {label}");
+        assert!(
+            !label.contains(&SENTINEL_OFFSET.to_string()),
+            "decimal offset leaked: {label}"
+        );
+    }
 }
