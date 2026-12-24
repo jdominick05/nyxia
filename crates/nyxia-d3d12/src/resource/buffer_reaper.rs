@@ -7,6 +7,7 @@
 //! allocations non-blockingly once all recorded tickets complete (using bounded `wait_fence`
 //! under watermark/OOM pressure, reserving `wait_idle()` strictly for device teardown).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -32,10 +33,19 @@ pub(crate) const DEFAULT_TIMELINE_RECLAIM_TIMEOUT: Duration = Duration::from_sec
 /// Snapshot of monotonic submission tickets across all active device queues at retirement time.
 pub(crate) type TimelineTicketSnapshot = Vec<(Weak<ScratchBufferReaper>, u64)>;
 
-/// Tracks monotonic submission tickets across all live command queues belonging to one device.
+#[derive(Default)]
+struct RecordingEpochs {
+    current: u64,
+    active: BTreeMap<u64, usize>,
+    in_flight: Vec<(u64, Weak<ScratchBufferReaper>, u64)>,
+}
+
+/// Tracks monotonic submission tickets and active recording/unsubmitted command-list epochs
+/// across all live command queues belonging to one device.
 #[derive(Default)]
 pub struct DeviceTimeline {
     queues: Mutex<Vec<Weak<ScratchBufferReaper>>>,
+    epochs: Mutex<RecordingEpochs>,
     any_queue_failed: AtomicBool,
 }
 
@@ -83,6 +93,206 @@ impl DeviceTimeline {
     #[inline]
     pub(crate) fn any_queue_failed(&self) -> bool {
         self.any_queue_failed.load(Ordering::Acquire)
+    }
+
+    /// Pin a new monotonic recording epoch for a command list starting host recording.
+    ///
+    /// The returned epoch must be released on `Reset`/`Drop` via [`Self::release_recording_epoch`]
+    /// or transitioned to its submitted queue ticket via [`Self::transition_epoch_to_submitted`].
+    pub(crate) fn pin_recording_epoch(&self) -> u64 {
+        let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+        epochs.current = epochs.current.saturating_add(1);
+        let epoch = epochs.current;
+        *epochs.active.entry(epoch).or_insert(0) += 1;
+        epoch
+    }
+
+    /// Release an active recording epoch without submitting (e.g. `Reset` or `Drop`).
+    pub(crate) fn release_recording_epoch(&self, epoch: u64) {
+        let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = epochs.active.get_mut(&epoch) {
+            if *count <= 1 {
+                epochs.active.remove(&epoch);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    /// Atomically release an active recording `epoch` and associate it with `(reaper, ticket)` so
+    /// any resource retired while the command list was open/unsubmitted remains protected until
+    /// `ticket` completes on the GPU.
+    ///
+    /// Callers must call `reaper.record_submitted(ticket)` before this method.
+    pub(crate) fn transition_epoch_to_submitted(
+        &self,
+        epoch: u64,
+        reaper: &Arc<ScratchBufferReaper>,
+        ticket: u64,
+    ) {
+        let to_prune: Vec<(u64, Weak<ScratchBufferReaper>, u64)> = {
+            let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(count) = epochs.active.get_mut(&epoch) {
+                if *count <= 1 {
+                    epochs.active.remove(&epoch);
+                } else {
+                    *count -= 1;
+                }
+            }
+            epochs
+                .in_flight
+                .retain(|(_, weak, _)| weak.strong_count() > 0);
+            let snapshot = epochs.in_flight.clone();
+            if ticket > 0 {
+                epochs
+                    .in_flight
+                    .push((epoch, Arc::downgrade(reaper), ticket));
+            }
+            snapshot
+        };
+        if to_prune.is_empty() {
+            return;
+        }
+        let mut completed: Vec<(u64, u64)> = Vec::new();
+        for (e, weak, t) in to_prune {
+            let Some(r) = weak.upgrade() else {
+                continue;
+            };
+            if matches!(r.is_ticket_completed(t), Ok(true)) {
+                completed.push((e, t));
+            }
+        }
+        if !completed.is_empty() {
+            let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+            epochs.in_flight.retain(|(e, weak, t)| {
+                weak.strong_count() > 0 && !completed.iter().any(|(ce, ct)| *ce == *e && *ct == *t)
+            });
+        }
+    }
+
+    /// Return the current monotonic recording epoch counter.
+    ///
+    /// When retiring a resource, callers must read `current_epoch()` **before**
+    /// [`Self::snapshot_tickets`] so any command list that was active during retirement is either
+    /// still in `active` or already recorded in `in_flight` with its queue ticket.
+    pub(crate) fn current_epoch(&self) -> u64 {
+        self.epochs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .current
+    }
+
+    /// Return `true` if any open or closed-unsubmitted command list still holds an active pin
+    /// at or before `retire_epoch`.
+    pub(crate) fn is_epoch_active_pinned(&self, retire_epoch: u64) -> bool {
+        if retire_epoch == 0 {
+            return false;
+        }
+        let epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+        epochs
+            .active
+            .first_key_value()
+            .is_some_and(|(&min_active, _)| min_active <= retire_epoch)
+    }
+
+    /// Non-blockingly check whether every command list active at or before `retire_epoch` has
+    /// been reset/dropped or submitted with a completed GPU ticket.
+    pub(crate) fn epoch_completed(&self, retire_epoch: u64) -> Result<bool, ()> {
+        if self.any_queue_failed() {
+            return Err(());
+        }
+        if retire_epoch == 0 {
+            return Ok(true);
+        }
+        let to_check: Vec<(u64, Weak<ScratchBufferReaper>, u64)> = {
+            let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+            if epochs
+                .active
+                .first_key_value()
+                .is_some_and(|(&min_active, _)| min_active <= retire_epoch)
+            {
+                return Ok(false);
+            }
+            epochs
+                .in_flight
+                .retain(|(_, weak, _)| weak.strong_count() > 0);
+            epochs
+                .in_flight
+                .iter()
+                .filter(|(epoch, _, _)| *epoch <= retire_epoch)
+                .cloned()
+                .collect()
+        };
+        let mut completed: Vec<(u64, u64)> = Vec::new();
+        for (epoch, weak, ticket) in to_check {
+            let Some(reaper) = weak.upgrade() else {
+                if self.any_queue_failed() {
+                    return Err(());
+                }
+                continue;
+            };
+            if !reaper.is_ticket_completed(ticket)? {
+                return Ok(false);
+            }
+            completed.push((epoch, ticket));
+        }
+        if !completed.is_empty() {
+            let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+            epochs.in_flight.retain(|(e, weak, t)| {
+                weak.strong_count() > 0 && !completed.iter().any(|(ce, ct)| *ce == *e && *ct == *t)
+            });
+        }
+        Ok(true)
+    }
+
+    /// Wait with a bounded timeout for any already-submitted epochs at or before `retire_epoch`
+    /// to complete.
+    ///
+    /// Callers must skip entries where [`Self::is_epoch_active_pinned`] is `true` before calling
+    /// this method.
+    pub(crate) fn wait_epoch_submitted_bounded(
+        &self,
+        retire_epoch: u64,
+        timeout: Duration,
+    ) -> Result<(), ()> {
+        if self.any_queue_failed() {
+            return Err(());
+        }
+        if retire_epoch == 0 {
+            return Ok(());
+        }
+        let to_wait: Vec<(u64, Weak<ScratchBufferReaper>, u64)> = {
+            let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+            epochs
+                .in_flight
+                .retain(|(_, weak, _)| weak.strong_count() > 0);
+            epochs
+                .in_flight
+                .iter()
+                .filter(|(epoch, _, _)| *epoch <= retire_epoch)
+                .cloned()
+                .collect()
+        };
+        let deadline = Instant::now() + timeout;
+        let mut completed: Vec<(u64, u64)> = Vec::new();
+        for (epoch, weak, ticket) in to_wait {
+            let Some(reaper) = weak.upgrade() else {
+                if self.any_queue_failed() {
+                    return Err(());
+                }
+                continue;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            reaper.wait_for_ticket_bounded(ticket, remaining)?;
+            completed.push((epoch, ticket));
+        }
+        if !completed.is_empty() {
+            let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+            epochs.in_flight.retain(|(e, weak, t)| {
+                weak.strong_count() > 0 && !completed.iter().any(|(ce, ct)| *ce == *e && *ct == *t)
+            });
+        }
+        Ok(())
     }
 
     /// Snapshot `(queue_reaper, last_submitted_ticket)` across all live queues with at least one
@@ -166,6 +376,7 @@ pub(crate) struct RetiredBuffer {
     pub(crate) range_guard: Option<HostImportRangeGuard>,
     pub(crate) guest_allocation: Option<GuestAllocation>,
     pub(crate) tickets: TimelineTicketSnapshot,
+    pub(crate) retire_epoch: u64,
 }
 
 /// Destroy a single retired buffer and return any owned [`GuestAllocation`] safe to free outside
@@ -333,7 +544,12 @@ impl DeferredBufferReaper {
                 }
                 let mut i = 0;
                 while i < inner.retired.len() {
-                    match timeline.tickets_completed(&inner.retired[i].tickets) {
+                    let tickets_res = timeline.tickets_completed(&inner.retired[i].tickets);
+                    let completed_res = match tickets_res {
+                        Ok(true) => timeline.epoch_completed(inner.retired[i].retire_epoch),
+                        other => other,
+                    };
+                    match completed_res {
                         Ok(true) => {
                             let entry = inner.retired.swap_remove(i);
                             inner.retired_bytes =
@@ -388,8 +604,27 @@ impl DeferredBufferReaper {
                 {
                     return 0;
                 }
-                inner.retired_bytes = 0;
-                std::mem::take(&mut inner.retired)
+                if let Some(ref timeline) = self.timeline {
+                    let mut unpinned = Vec::new();
+                    let mut i = 0;
+                    while i < inner.retired.len() {
+                        if timeline.is_epoch_active_pinned(inner.retired[i].retire_epoch) {
+                            i += 1;
+                        } else {
+                            let entry = inner.retired.swap_remove(i);
+                            inner.retired_bytes =
+                                inner.retired_bytes.saturating_sub(entry.estimated_bytes);
+                            unpinned.push(entry);
+                        }
+                    }
+                    if unpinned.is_empty() {
+                        return 0;
+                    }
+                    unpinned
+                } else {
+                    inner.retired_bytes = 0;
+                    std::mem::take(&mut inner.retired)
+                }
             };
             let ok = if let Some(ref timeline) = self.timeline {
                 let mut all_ok = true;
@@ -397,6 +632,12 @@ impl DeferredBufferReaper {
                     if timeline
                         .wait_tickets_bounded(&entry.tickets, DEFAULT_TIMELINE_RECLAIM_TIMEOUT)
                         .is_err()
+                        || timeline
+                            .wait_epoch_submitted_bounded(
+                                entry.retire_epoch,
+                                DEFAULT_TIMELINE_RECLAIM_TIMEOUT,
+                            )
+                            .is_err()
                     {
                         all_ok = false;
                         break;
@@ -451,6 +692,9 @@ impl DeferredBufferReaper {
             },
         }
         if let Some(ref timeline) = self.timeline {
+            // Read `current_epoch()` BEFORE `snapshot_tickets()` so any command list active during
+            // retirement is either still in `active` or already transitioned to `in_flight`.
+            entry.retire_epoch = timeline.current_epoch();
             entry.tickets = timeline.snapshot_tickets();
         }
         let action = {
@@ -1530,6 +1774,7 @@ mod tests {
                             false,
                         )),
                         tickets: Vec::new(),
+                        retire_epoch: 0,
                     },
                 );
                 assert_eq!(buf_reaper.pending_count(), 0);
@@ -1550,6 +1795,7 @@ mod tests {
                             false,
                         )),
                         tickets: Vec::new(),
+                        retire_epoch: 0,
                     },
                 );
             }
@@ -1574,6 +1820,7 @@ mod tests {
                         false,
                     )),
                     tickets: Vec::new(),
+                    retire_epoch: 0,
                 },
             );
             expected_bufs += 1;
@@ -1585,5 +1832,57 @@ mod tests {
         assert_eq!(pins_dropped.load(Ordering::Acquire), expected_bufs);
         assert_eq!(allocs_freed.load(Ordering::Acquire), expected_bufs * 2);
         assert_eq!(host.wait_idles.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn transition_epoch_to_submitted_prunes_completed_entries_without_retirements() {
+        let host = Arc::new(CountingHost::new());
+        host.hold_fence_at_override.store(true, Ordering::Release);
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let fence = host.create_fence(0).unwrap();
+        let timeline = Arc::new(DeviceTimeline::new());
+        let reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&host_dyn), fence));
+        timeline.register_queue(&reaper);
+
+        // First two submissions remain in flight while fence is at 0.
+        let e1 = timeline.pin_recording_epoch();
+        reaper.record_submitted(1);
+        timeline.transition_epoch_to_submitted(e1, &reaper, 1);
+
+        let e2 = timeline.pin_recording_epoch();
+        reaper.record_submitted(2);
+        timeline.transition_epoch_to_submitted(e2, &reaper, 2);
+        assert_eq!(timeline.epochs.lock().unwrap().in_flight.len(), 2);
+
+        // Advance fence past ticket 1; transitioning e3 must opportunistically prune e1 while
+        // keeping uncompleted e2 and newly submitted e3.
+        host.advance_fence(fence, 1);
+        let e3 = timeline.pin_recording_epoch();
+        reaper.record_submitted(3);
+        timeline.transition_epoch_to_submitted(e3, &reaper, 3);
+        let remaining: Vec<u64> = timeline
+            .epochs
+            .lock()
+            .unwrap()
+            .in_flight
+            .iter()
+            .map(|(e, _, _)| *e)
+            .collect();
+        assert_eq!(remaining, vec![e2, e3]);
+
+        // Advance fence past tickets 2 and 3; transitioning e4 prunes both e2 and e3.
+        host.advance_fence(fence, 3);
+        let e4 = timeline.pin_recording_epoch();
+        reaper.record_submitted(4);
+        timeline.transition_epoch_to_submitted(e4, &reaper, 4);
+        let remaining: Vec<u64> = timeline
+            .epochs
+            .lock()
+            .unwrap()
+            .in_flight
+            .iter()
+            .map(|(e, _, _)| *e)
+            .collect();
+        assert_eq!(remaining, vec![e4]);
     }
 }

@@ -1284,8 +1284,7 @@ pub(super) unsafe extern "win64" fn cmd_resource_barrier(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         rec.end_pass_if_active(&*obj.state.host);
-        if let Some(seg) = rec.active_segment() {
-            let cmd = seg.id;
+        if let Some(cmd) = rec.active_segment_id_pinned() {
             emit_barriers_with_tex_transitions(
                 &*obj.state.host,
                 &mut rec,
@@ -1304,10 +1303,9 @@ pub(super) unsafe extern "win64" fn cmd_resource_barrier(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(seg) = rec.active_segment() else {
+    let Some(cmd) = rec.active_segment_id_pinned() else {
         return;
     };
-    let cmd = seg.id;
 
     for b in slice {
         match b.ty {
@@ -1994,8 +1992,7 @@ pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             rec.end_pass_if_active(&*obj.state.host);
-            if let Some(seg) = rec.active_segment() {
-                let cmd = seg.id;
+            if let Some(cmd) = rec.active_segment_id_pinned() {
                 emit_barriers_with_tex_transitions(
                     &*obj.state.host,
                     &mut rec,
@@ -2023,10 +2020,9 @@ pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(seg) = rec.active_segment() else {
+    let Some(cmd) = rec.active_segment_id_pinned() else {
         return S_OK;
     };
-    let cmd = seg.id;
 
     for g in groups {
         match g.ty {

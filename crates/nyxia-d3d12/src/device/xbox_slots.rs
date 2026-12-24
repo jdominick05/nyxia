@@ -1,6 +1,6 @@
 //! Xbox-origin extended device slots and `ID3D12DeviceX` handlers.
 
-use crate::cmdlist::new_xbox_command_list_with_uma;
+use crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline;
 use crate::com::{
     E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GUID, HRESULT,
     IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST, IID_ID3D12GRAPHICS_COMMAND_LIST, S_FALSE, S_OK,
@@ -220,12 +220,15 @@ unsafe fn xbox_create_command_list_x_inner(
         Some(unsafe { std::ptr::read_unaligned(riid) })
     };
     trace.riid = riid_copy;
-    let Ok(command_list) = new_xbox_command_list_with_uma(
+    let Ok(command_list) = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
         Arc::clone(&dev.state.host),
         Arc::clone(&dev.state.descriptors),
         Arc::clone(&dev.state.buffer_addrs),
         Arc::clone(&dev.state.dual_depth_uav_textures),
         Some(Arc::clone(&dev.state.uma_importer)),
+        dev.state.resource_allocator.clone(),
+        Arc::clone(&dev.state.deferred_host_handle_reaper),
+        Some(Arc::clone(&dev.state.device_timeline)),
         ty,
         initial_state,
     ) else {
@@ -1353,6 +1356,11 @@ pub(super) unsafe fn xbox_create_shader_resource_view_x_inner(
                 return S_OK;
             }
         };
+        if !is_inline {
+            dev.state
+                .deferred_texture_reaper
+                .register_child_view(target_id, view_id);
+        }
         if write_shader_descriptor(
             &dev.state,
             &resolved.entry,
@@ -1375,10 +1383,6 @@ pub(super) unsafe fn xbox_create_shader_resource_view_x_inner(
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .push(view_id);
-            } else {
-                dev.state
-                    .deferred_texture_reaper
-                    .register_child_view(target_id, view_id);
             }
             crate::frame_inspect::register_shader_view_if_enabled(
                 &dev.state.host,
@@ -1922,6 +1926,11 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                 return;
             }
         };
+        if !is_inline {
+            dev.state
+                .deferred_texture_reaper
+                .register_child_view(target_id, view_id);
+        }
         if write_shader_descriptor_with_uav_subresource(
             &dev.state,
             &resolved.entry,
@@ -1941,10 +1950,6 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .push(view_id);
-            } else {
-                dev.state
-                    .deferred_texture_reaper
-                    .register_child_view(target_id, view_id);
             }
             crate::frame_inspect::register_shader_view_if_enabled(
                 &dev.state.host,

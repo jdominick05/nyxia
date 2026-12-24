@@ -113,8 +113,8 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
     for heap in &owned_heaps {
         rec.retain_descriptor_heap(heap);
     }
-    if let Some(seg) = rec.active_segment() {
-        if obj.state.host.set_descriptor_heaps(seg.id, &ids).is_ok() {
+    if let Some(cmd) = rec.active_segment_id_pinned() {
+        if obj.state.host.set_descriptor_heaps(cmd, &ids).is_ok() {
             rec.push_replay_op(ReplayOp::SetDescriptorHeaps(ids));
         }
     }

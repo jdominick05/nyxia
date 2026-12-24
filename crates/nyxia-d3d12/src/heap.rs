@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use gantry_host_api::descriptor::{
     AddressMode, BorderColor, BufferView, CompareOp, Descriptor, DescriptorRange, Filter,
@@ -884,9 +884,14 @@ pub struct ResolvedCpuDescriptor {
 
 /// Device-owned registry mapping numeric heap IDs to [`HeapEntry`] records and owning the
 /// Xbox-origin immutable CPU descriptor token table.
+///
+/// Lock ordering: `scrub_gate` -> `heaps` -> `all_cbv_srv_uav_heaps` (leaf) / `tokens` ->
+/// per-heap `slots` -> `uav_subresources` / `last_synced`.
 pub struct DescriptorRegistry {
     next_id: AtomicU32,
+    scrub_gate: RwLock<()>,
     heaps: RwLock<HashMap<u32, Arc<HeapEntry>>>,
+    all_cbv_srv_uav_heaps: Mutex<Vec<Weak<HeapEntry>>>,
     tokens: RwLock<DescriptorTokenTable>,
     placed_range_query: RwLock<Option<VirtualAllocationQueryCallback>>,
     memory_pinner: RwLock<Option<Arc<dyn GuestMemoryPinner>>>,
@@ -932,11 +937,22 @@ impl DescriptorRegistry {
     pub fn new() -> Self {
         Self {
             next_id: AtomicU32::new(1),
+            scrub_gate: RwLock::new(()),
             heaps: RwLock::new(HashMap::new()),
+            all_cbv_srv_uav_heaps: Mutex::new(Vec::new()),
             tokens: RwLock::new(DescriptorTokenTable::new()),
             placed_range_query: RwLock::new(None),
             memory_pinner: RwLock::new(None),
         }
+    }
+
+    /// Acquire the shared read side of the outermost descriptor scrub gate so descriptor writes,
+    /// syncs, and copies cannot race with [`Self::scrub_texture_views`].
+    ///
+    /// Callers must never nest two `scrub_gate` read guards on the same thread (to avoid
+    /// write-preferring RWLock starvation on Windows SRWLock).
+    pub(crate) fn lock_scrub_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.scrub_gate.read().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Install guest virtual-memory query/pin callbacks used to validate `Placed` descriptor
@@ -1143,9 +1159,10 @@ impl DescriptorRegistry {
     ///
     /// Lock ordering: `placed_range_query`/`memory_pinner` (discover and pin all readable
     /// subranges BEFORE locking `last_synced`) -> `last_synced` (pure memory leaf scan) ->
-    /// drop pins -> `tokens` (resolve) -> `slots` -> `uav_subresources` / `last_synced` (commit).
+    /// drop pins -> `scrub_gate` (read) -> `tokens` (resolve) -> `slots` ->
+    /// `uav_subresources` / `last_synced` (commit).
     /// No `heaps` lock is held across scanning or host calls, and no guest callback runs under
-    /// `last_synced`.
+    /// `last_synced` or `scrub_gate`.
     pub(crate) fn sync_heap_range(
         &self,
         host: &dyn HostGpu,
@@ -1313,28 +1330,29 @@ impl DescriptorRegistry {
         if changed.is_empty() && cleared.is_empty() {
             return;
         }
-        let resolved: Vec<ResolvedMirrorEntry> = {
-            let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
-            changed
-                .into_iter()
-                .filter_map(|c| {
-                    let rec = table.resolve(c.token_id, c.generation, entry.desc.ty)?;
-                    Some(ResolvedMirrorEntry {
-                        slot: c.slot,
-                        prev_w1: c.prev_w1,
-                        packed_w1: c.packed_w1,
-                        desc: rec.desc,
-                        uav_subresource: rec.uav_subresource,
-                    })
-                })
-                .collect()
-        };
-        if resolved.is_empty() && cleared.is_empty() {
-            return;
-        }
         let mut mirrored_count = 0u64;
         let mut cleared_count = 0u64;
         {
+            let _scrub_guard = self.lock_scrub_read();
+            let resolved: Vec<ResolvedMirrorEntry> = {
+                let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
+                changed
+                    .into_iter()
+                    .filter_map(|c| {
+                        let rec = table.resolve(c.token_id, c.generation, entry.desc.ty)?;
+                        Some(ResolvedMirrorEntry {
+                            slot: c.slot,
+                            prev_w1: c.prev_w1,
+                            packed_w1: c.packed_w1,
+                            desc: rec.desc,
+                            uav_subresource: rec.uav_subresource,
+                        })
+                    })
+                    .collect()
+            };
+            if resolved.is_empty() && cleared.is_empty() {
+                return;
+            }
             let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
             let mut run_descs: Vec<Descriptor> = Vec::new();
             let mut idx = 0usize;
@@ -1530,14 +1548,17 @@ impl DescriptorRegistry {
         covered_watched
     }
 
-    /// Scrub every live `CBV_SRV_UAV` descriptor slot and Xbox descriptor token referencing any
-    /// [`TextureViewId`] in `dead_views`, replacing host heap entries with the null resource
-    /// descriptor before their parent texture is destroyed during live reclamation.
+    /// Scrub every live `CBV_SRV_UAV` descriptor slot (including heaps detached from `heaps`
+    /// while still referenced by a command list's `BoundTable`) and Xbox descriptor token
+    /// referencing any [`TextureViewId`] in `dead_views`, replacing host heap entries with the
+    /// null resource descriptor before their parent texture is destroyed during live reclamation.
     ///
-    /// Preserves strict lock ordering (`heaps` snapshot+drop -> `tokens` write+drop -> per-heap
-    /// `slots` -> `uav_subresources` / `last_synced`). Owned CPU backing cells are zeroed under
-    /// `slots` atomically; guest-owned `Placed` RAM is never mutated because invalidating the
-    /// token table prevents [`Self::sync_heap_range`] from ever re-materializing a dead view.
+    /// Preserves strict lock ordering (`scrub_gate` write -> `heaps` snapshot+drop ->
+    /// `all_cbv_srv_uav_heaps` upgrade+prune+drop -> `tokens` write+drop -> per-heap `slots` ->
+    /// `uav_subresources` / `last_synced`). Owned CPU backing cells are zeroed under `slots`
+    /// atomically; guest-owned `Placed` RAM is never mutated, while `last_synced` is cleared for
+    /// both `Owned` and `Placed` heaps and token invalidation prevents [`Self::sync_heap_range`]
+    /// from ever re-materializing a dead view.
     pub(crate) fn scrub_texture_views(
         &self,
         host: &dyn HostGpu,
@@ -1546,14 +1567,34 @@ impl DescriptorRegistry {
         if dead_views.is_empty() {
             return 0;
         }
-        let snapshot: Vec<Arc<HeapEntry>> = {
+        let _scrub_guard = self.scrub_gate.write().unwrap_or_else(|p| p.into_inner());
+        let mut seen_ptrs = HashSet::new();
+        let mut snapshot: Vec<Arc<HeapEntry>> = {
             let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
             heaps
                 .values()
                 .filter(|entry| entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                .cloned()
+                .map(|entry| {
+                    seen_ptrs.insert(Arc::as_ptr(entry) as usize);
+                    Arc::clone(entry)
+                })
                 .collect()
         };
+        {
+            let mut all_heaps = self
+                .all_cbv_srv_uav_heaps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            all_heaps.retain(|weak| {
+                let Some(entry) = weak.upgrade() else {
+                    return false;
+                };
+                if seen_ptrs.insert(Arc::as_ptr(&entry) as usize) {
+                    snapshot.push(entry);
+                }
+                true
+            });
+        }
         {
             let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
             table.invalidate_texture_views(dead_views);
@@ -1613,12 +1654,12 @@ impl DescriptorRegistry {
                             *target = CpuDescriptorSlot::Shader(null_desc);
                         }
                         entry.set_uav_subresource(s, None);
-                        if let Some(storage) = owned_storage {
-                            if let Some(cell) = storage.get(s as usize) {
-                                cell.write_words([0; 4]);
-                            }
-                            entry.set_last_synced_word(s, 0);
+                        if let Some(storage) = owned_storage
+                            && let Some(cell) = storage.get(s as usize)
+                        {
+                            cell.write_words([0; 4]);
                         }
+                        entry.set_last_synced_word(s, 0);
                         scrubbed_total += 1;
                     }
                     i += run_len as usize;
@@ -1629,12 +1670,12 @@ impl DescriptorRegistry {
                         *target = CpuDescriptorSlot::Empty;
                     }
                     entry.set_uav_subresource(s, None);
-                    if let Some(storage) = owned_storage {
-                        if let Some(cell) = storage.get(s as usize) {
-                            cell.write_words([0; 4]);
-                        }
-                        entry.set_last_synced_word(s, 0);
+                    if let Some(storage) = owned_storage
+                        && let Some(cell) = storage.get(s as usize)
+                    {
+                        cell.write_words([0; 4]);
                     }
+                    entry.set_last_synced_word(s, 0);
                     scrubbed_total += 1;
                 }
             }
@@ -1703,6 +1744,14 @@ impl DescriptorRegistry {
                 Err(next) => cur = next,
             }
         };
+        if entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+            let mut all_heaps = self
+                .all_cbv_srv_uav_heaps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            all_heaps.retain(|weak| weak.strong_count() > 0);
+            all_heaps.push(Arc::downgrade(&entry));
+        }
         heaps.insert(id, entry);
         Ok(id)
     }
@@ -3406,5 +3455,579 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
+        use gantry_host_api::command::{
+            Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+            DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants,
+            RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+        };
+        use gantry_host_api::descriptor::{DescriptorCopy, DescriptorHeapDesc};
+        use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+        use gantry_host_api::mock::MockHost;
+        use gantry_host_api::pipeline::{
+            ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc,
+        };
+        use gantry_host_api::resource::{
+            BufferDesc, GpuAddress, MappedRange, TextureDesc, TextureUsage, TextureViewDesc,
+        };
+        use gantry_host_api::swapchain::{
+            AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo,
+        };
+        use gantry_host_api::{
+            BufferId, CommandListId, ComputePipelineId, FenceId, GpuResult, GraphicsPipelineId,
+            RootSignatureId, SwapchainId,
+        };
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct GateWriteHost {
+            inner: MockHost,
+            pause_on_view: Mutex<Option<TextureViewId>>,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+            writes: Mutex<Vec<(DescriptorHeapId, u32, Vec<Descriptor>)>>,
+        }
+
+        impl GateWriteHost {
+            fn new() -> Self {
+                Self {
+                    inner: MockHost::new(),
+                    pause_on_view: Mutex::new(None),
+                    entered_tx: Mutex::new(None),
+                    release_rx: Mutex::new(None),
+                    writes: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl HostGpu for GateWriteHost {
+            fn adapter_info(&self) -> &AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, buffer: BufferId) {
+                self.inner.destroy_buffer(buffer);
+            }
+            fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(buffer)
+            }
+            fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+                self.inner.buffer_address(buffer)
+            }
+            fn map_buffer(
+                &self,
+                buffer: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<MappedRange<'_>> {
+                self.inner.map_buffer(buffer, offset, size)
+            }
+            fn unmap_buffer(&self, range: MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, texture: TextureId) {
+                self.inner.destroy_texture(texture);
+            }
+            fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+                self.inner.texture_desc(texture)
+            }
+            fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, view: TextureViewId) {
+                self.inner.destroy_texture_view(view);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(heap);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                first_slot: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                let should_pause = self.pause_on_view.lock().unwrap().is_some_and(|v| {
+                    descriptors
+                        .iter()
+                        .any(|d| matches!(*d, Descriptor::Texture(id) if id == v))
+                });
+                if should_pause {
+                    let _ = self.pause_on_view.lock().unwrap().take();
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .push((heap, first_slot, descriptors.to_vec()));
+                self.inner.write_descriptors(heap, first_slot, descriptors)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, signature: RootSignatureId) {
+                self.inner.destroy_root_signature(signature);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(pipeline);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(pipeline);
+            }
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.inner.destroy_command_list(list);
+            }
+            fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+            fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+            fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+            fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.inner.barriers(list, barriers)
+            }
+            fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+            fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(list, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer_to_texture(list, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(list, copy)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, viewports)
+            }
+            fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scissors)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, pipeline)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, pipeline)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                rc: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, rc)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                rd: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, rd)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first, views)
+            }
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+            fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+            fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+            fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+            fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(initial_value)
+            }
+            fn destroy_fence(&self, fence: FenceId) {
+                self.inner.destroy_fence(fence);
+            }
+            fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(fence)
+            }
+            fn wait_fence(
+                &self,
+                fence: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(fence, value, timeout_ns)
+            }
+            fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(desc)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, swapchain: SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+            fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+            fn acquire_next_image(
+                &self,
+                swapchain: SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+            fn present(
+                &self,
+                swapchain: SwapchainId,
+                image: AcquiredImage,
+            ) -> GpuResult<PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+            fn resize_swapchain(
+                &self,
+                swapchain: SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+        }
+
+        let null_desc = Descriptor::Buffer(BufferView::raw(0, 0));
+        let tex_desc = TextureDesc::texture_2d(
+            2,
+            2,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                ..TextureUsage::NONE
+            },
+        );
+
+        for is_placed in [false, true] {
+            let host = Arc::new(GateWriteHost::new());
+            let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+            let registry = Arc::new(DescriptorRegistry::new());
+            let tex = host.create_texture(&tex_desc).unwrap();
+            let view = host
+                .create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+                .unwrap();
+            let token_words = registry
+                .intern_xbox_token(
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    Descriptor::Texture(view),
+                    None,
+                )
+                .expect("token");
+
+            #[repr(C, align(32))]
+            struct AlignedTokens([u64; 16]);
+
+            let placed_buf = if is_placed {
+                let mut mem = Box::new(AlignedTokens([0u64; 16]));
+                mem.0[0] = token_words[0];
+                mem.0[1] = token_words[1];
+                mem.0[2] = token_words[2];
+                mem.0[3] = token_words[3];
+                let addr = mem.0.as_ptr() as usize;
+                let byte_len = std::mem::size_of::<AlignedTokens>();
+                registry.set_memory_hooks(
+                    Some(Arc::new(move |query_addr| {
+                        (query_addr >= addr && query_addr < addr + byte_len).then_some(
+                            crate::exports::GuestVirtualAllocation {
+                                allocation_base: addr,
+                                allocation_size: byte_len,
+                                region_base: addr,
+                                region_size: byte_len,
+                                committed: true,
+                                protection: 0x04,
+                                is_physical: false,
+                            },
+                        )
+                    })),
+                    None,
+                );
+                Some((mem, addr, byte_len))
+            } else {
+                None
+            };
+
+            let host_heap = host
+                .create_descriptor_heap(&DescriptorHeapDesc {
+                    kind: gantry_host_api::descriptor::DescriptorKind::ShaderResourceView,
+                    count: 4,
+                    shader_visible: true,
+                })
+                .unwrap();
+            let entry = if let Some((_, addr, byte_len)) = placed_buf.as_ref() {
+                Arc::new(HeapEntry {
+                    desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        num_descriptors: 4,
+                        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        node_mask: 0,
+                    },
+                    host_heap: Some(Arc::new(
+                        crate::host_handle::OwnedDescriptorHeap::new_detached(
+                            Arc::clone(&host_dyn),
+                            host_heap,
+                        ),
+                    )),
+                    slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
+                    uav_subresources: RwLock::new(HashMap::new()),
+                    last_synced: Mutex::new(vec![0u64; 4]),
+                    cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
+                        address: *addr,
+                        byte_len: *byte_len,
+                    }),
+                    com_ptr: AtomicUsize::new(0),
+                })
+            } else {
+                let (storage, slots) = try_alloc_descriptor_heap_storage(4).unwrap();
+                storage.first().unwrap().write_words(token_words);
+                Arc::new(HeapEntry {
+                    desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        num_descriptors: 4,
+                        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        node_mask: 0,
+                    },
+                    host_heap: Some(Arc::new(
+                        crate::host_handle::OwnedDescriptorHeap::new_detached(
+                            Arc::clone(&host_dyn),
+                            host_heap,
+                        ),
+                    )),
+                    slots: RwLock::new(slots),
+                    uav_subresources: RwLock::new(HashMap::new()),
+                    last_synced: Mutex::new(vec![0u64; 4]),
+                    cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
+                    com_ptr: AtomicUsize::new(0),
+                })
+            };
+            registry.insert(Arc::clone(&entry)).expect("insert");
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            *host.pause_on_view.lock().unwrap() = Some(view);
+            *host.entered_tx.lock().unwrap() = Some(entered_tx);
+            *host.release_rx.lock().unwrap() = Some(release_rx);
+
+            let reg_sync = Arc::clone(&registry);
+            let host_sync = Arc::clone(&host_dyn);
+            let entry_sync = Arc::clone(&entry);
+            let sync_thread = std::thread::spawn(move || {
+                reg_sync.sync_heap_range(&*host_sync, &entry_sync, 0, 1, "test_sync");
+            });
+
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("sync_heap_range entered write_descriptors");
+
+            let scrub_done = Arc::new(AtomicBool::new(false));
+            let scrub_done_bg = Arc::clone(&scrub_done);
+            let reg_scrub = Arc::clone(&registry);
+            let host_scrub = Arc::clone(&host_dyn);
+            let dead = HashSet::from([view]);
+            let scrub_thread = std::thread::spawn(move || {
+                let n = reg_scrub.scrub_texture_views(&*host_scrub, &dead);
+                scrub_done_bg.store(true, Ordering::Release);
+                n
+            });
+
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !scrub_done.load(Ordering::Acquire),
+                "scrub_texture_views must block while sync_heap_range holds scrub_gate.read (placed={is_placed})"
+            );
+
+            release_tx.send(()).unwrap();
+            sync_thread.join().unwrap();
+            let scrubbed = scrub_thread.join().unwrap();
+            assert_eq!(scrubbed, 1, "placed={is_placed}");
+            assert_eq!(
+                entry.slots.read().unwrap()[0],
+                CpuDescriptorSlot::Shader(null_desc),
+                "placed={is_placed}"
+            );
+            assert_eq!(
+                entry.last_synced.lock().unwrap()[0],
+                0,
+                "placed={is_placed}"
+            );
+
+            // Last host write for slot 0 must be null_desc, never the dead view.
+            let writes_before = host.writes.lock().unwrap().len();
+            assert_eq!(
+                host.writes.lock().unwrap().last().unwrap().2,
+                vec![null_desc],
+                "placed={is_placed}"
+            );
+
+            // Re-running sync_heap_range (even with the dead token still present in Placed RAM)
+            // must never re-write the dead TextureViewId.
+            registry.sync_heap_range(&*host_dyn, &entry, 0, 1, "test_resync");
+            assert_eq!(host.writes.lock().unwrap().len(), writes_before);
+            assert_eq!(
+                entry.slots.read().unwrap()[0],
+                CpuDescriptorSlot::Shader(null_desc),
+                "placed={is_placed}"
+            );
+            drop(placed_buf);
+        }
+    }
+
+    #[test]
+    fn scrub_texture_views_covers_detached_cbv_srv_uav_heap_and_prunes_dead_weak() {
+        use gantry_host_api::mock::MockHost;
+        use gantry_host_api::resource::{TextureDesc, TextureUsage, TextureViewDesc};
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let registry = DescriptorRegistry::new();
+        let tex = host
+            .create_texture(&TextureDesc::texture_2d(
+                2,
+                2,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let view = host
+            .create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+            .unwrap();
+
+        let entry = new_test_heap_entry(&host, 4);
+        let id = registry.insert(Arc::clone(&entry)).expect("insert");
+        entry.slots.write().unwrap()[0] = CpuDescriptorSlot::Shader(Descriptor::Texture(view));
+        registry.remove(id);
+        assert!(registry.get(id).is_none());
+
+        let dead = HashSet::from([view]);
+        assert_eq!(registry.scrub_texture_views(&*host, &dead), 1);
+        assert_eq!(
+            entry.slots.read().unwrap()[0],
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0, 0)))
+        );
+
+        drop(entry);
+        let replacement = new_test_heap_entry(&host, 4);
+        let _ = registry.insert(replacement).expect("insert replacement");
+        assert_eq!(registry.all_cbv_srv_uav_heaps.lock().unwrap().len(), 1);
     }
 }

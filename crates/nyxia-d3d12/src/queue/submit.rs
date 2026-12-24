@@ -491,6 +491,10 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 Ok(()) => {
                     tl.next_ticket = tl.next_ticket.saturating_add(1);
                     tl.reaper.record_submitted(ticket);
+                    for cl in &validated_lists {
+                        cl.state
+                            .transition_recording_epoch_to_submitted(&tl.reaper, ticket);
+                    }
                     for (list_idx, (cl, has_scratch)) in validated_lists
                         .iter()
                         .zip(has_scratch_flags.iter().copied())

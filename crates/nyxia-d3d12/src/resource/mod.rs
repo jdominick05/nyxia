@@ -1063,6 +1063,7 @@ impl Drop for ResourceInner {
                             range_guard: Some(backing.range_guard),
                             guest_allocation: None,
                             tickets: Vec::new(),
+                            retire_epoch: 0,
                         };
                         self.deferred_buffer_reaper
                             .retire_or_drain_on_resource_drop(self.host.as_ref(), retired);
@@ -1078,6 +1079,7 @@ impl Drop for ResourceInner {
                         range_guard: self.external_host_import_range.take(),
                         guest_allocation: self.guest_allocation.take(),
                         tickets: Vec::new(),
+                        retire_epoch: 0,
                     };
                     self.deferred_buffer_reaper
                         .retire_or_drain_on_resource_drop(self.host.as_ref(), retired);
@@ -1128,6 +1130,7 @@ impl Drop for ResourceInner {
                     xbox_texture_backing,
                     guest_allocation: self.guest_allocation.take(),
                     tickets: Vec::new(),
+                    retire_epoch: 0,
                 };
                 if self.skip_deferred_texture_reap.load(Ordering::Acquire) {
                     destroy_retired_texture(self.host.as_ref(), retired);

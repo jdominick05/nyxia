@@ -269,6 +269,18 @@ impl CommandListState {
         guard.submitted_since_reset = true;
     }
 
+    /// Transition any active recording epoch pin held by this command list to the submitted queue
+    /// `(reaper, ticket)` so resources retired while this list was open/unsubmitted remain
+    /// protected until `ticket` completes.
+    pub(crate) fn transition_recording_epoch_to_submitted(
+        &self,
+        reaper: &Arc<crate::queue::ScratchBufferReaper>,
+        ticket: u64,
+    ) {
+        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.transition_recording_epoch_to_submitted(reaper, ticket);
+    }
+
     /// Return whether this command list split one or more `Compute` segments after reaching
     /// [`COMPUTE_SEGMENT_MAX_DISPATCHES`].
     pub(crate) fn has_split_compute_segments(&self) -> bool {
@@ -654,6 +666,7 @@ impl Drop for CommandListState {
             guard.pending_uma_copies.clear();
             guard.pending_query_resolves.clear();
             guard.bound_table_ranges.clear();
+            guard.release_recording_epoch();
             (
                 segs,
                 pending,
@@ -785,6 +798,28 @@ pub fn new_command_list_with_reaper(
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
+    new_command_list_with_reaper_and_timeline(
+        host,
+        descriptors,
+        buffer_addrs,
+        deferred_host_handle_reaper,
+        None,
+        list_type,
+        initial_pso,
+    )
+}
+
+/// Create a new desktop `ID3D12GraphicsCommandList` sharing the device's
+/// [`DeferredHostHandleReaper`] and [`crate::resource::DeviceTimeline`].
+pub(crate) fn new_command_list_with_reaper_and_timeline(
+    host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
+    device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    initial_pso: *mut c_void,
+) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
     new_command_list_with_vtbl(
         &CMDLIST_VTBL,
         host,
@@ -793,6 +828,7 @@ pub fn new_command_list_with_reaper(
         Arc::new(RwLock::new(HashMap::new())),
         None,
         deferred_host_handle_reaper,
+        device_timeline,
         list_type,
         initial_pso,
         false,
@@ -884,6 +920,35 @@ pub fn new_xbox_command_list_with_uma_allocator_and_reaper(
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
+    new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        host,
+        descriptors,
+        buffer_addrs,
+        dual_depth_uav_textures,
+        uma_importer,
+        resource_allocator,
+        deferred_host_handle_reaper,
+        None,
+        list_type,
+        initial_pso,
+    )
+}
+
+/// Create a new Xbox-origin `ID3D12GraphicsCommandList` sharing the device's
+/// [`DeferredHostHandleReaper`] and [`crate::resource::DeviceTimeline`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+    host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
+    uma_importer: Option<Arc<UmaAutoImporter>>,
+    resource_allocator: Option<Arc<dyn crate::exports::GuestResourceAllocator>>,
+    deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
+    device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    initial_pso: *mut c_void,
+) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
     // SAFETY: `ID3D12XboxGraphicsCommandListVtbl` and `ID3D12GraphicsCommandListVtbl` are both
     // `#[repr(C)]` structs of exactly 256 non-null `extern "win64"` function pointers (verified by
     // compile-time assertions above). `ComObject::new` stores the pointer (or copies 256 `usize`
@@ -904,6 +969,7 @@ pub fn new_xbox_command_list_with_uma_allocator_and_reaper(
         uma_importer,
         resource_allocator,
         deferred_host_handle_reaper,
+        device_timeline,
         list_type,
         initial_pso,
         true,
@@ -919,6 +985,7 @@ fn new_command_list_with_vtbl(
     dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
     uma_importer: Option<Arc<UmaAutoImporter>>,
     deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
+    device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
     is_xbox: bool,
@@ -932,6 +999,7 @@ fn new_command_list_with_vtbl(
         uma_importer,
         None,
         deferred_host_handle_reaper,
+        device_timeline,
         list_type,
         initial_pso,
         is_xbox,
@@ -948,6 +1016,7 @@ fn new_command_list_with_vtbl_and_allocator(
     uma_importer: Option<Arc<UmaAutoImporter>>,
     resource_allocator: Option<Arc<dyn crate::exports::GuestResourceAllocator>>,
     deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
+    device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
     is_xbox: bool,
@@ -982,6 +1051,8 @@ fn new_command_list_with_vtbl_and_allocator(
         closed: false,
         submitted_since_reset: false,
         in_pass: false,
+        device_timeline,
+        recording_epoch: None,
         bound_rtvs: Vec::new(),
         bound_rtv0_dims: None,
         bound_rtv0_tex_id: None,
@@ -1238,6 +1309,7 @@ unsafe fn cmd_reset_inner(
         rec.pending_uma_copies.clear();
         rec.pending_query_resolves.clear();
         rec.bound_table_ranges.clear();
+        rec.release_recording_epoch();
         let begin_err = obj.state.host.begin_command_list(seg_id).is_err();
         if !begin_err {
             rec.has_split_compute_segments = false;

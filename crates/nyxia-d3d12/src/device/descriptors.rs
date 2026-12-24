@@ -985,6 +985,9 @@ pub(super) unsafe extern "win64" fn dev_create_shader_resource_view(
                 };
                 match dev.state.host.create_texture_view(&view_desc) {
                     Ok(view_id) => {
+                        dev.state
+                            .deferred_texture_reaper
+                            .register_child_view(target_id, view_id);
                         if !write_shader_descriptor(
                             &dev.state,
                             &resolved.entry,
@@ -994,9 +997,6 @@ pub(super) unsafe extern "win64" fn dev_create_shader_resource_view(
                             dev.state.host.destroy_texture_view(view_id);
                             "host_write_failed"
                         } else {
-                            dev.state
-                                .deferred_texture_reaper
-                                .register_child_view(target_id, view_id);
                             crate::frame_inspect::register_shader_view_if_enabled(
                                 &dev.state.host,
                                 view_id,
@@ -1226,6 +1226,9 @@ pub(super) unsafe extern "win64" fn dev_create_unordered_access_view(
                 }
                 match dev.state.host.create_texture_view(&view_desc) {
                     Ok(view_id) => {
+                        dev.state
+                            .deferred_texture_reaper
+                            .register_child_view(target_id, view_id);
                         if write_shader_descriptor_with_uav_subresource(
                             &dev.state,
                             &resolved.entry,
@@ -1233,9 +1236,6 @@ pub(super) unsafe extern "win64" fn dev_create_unordered_access_view(
                             Descriptor::StorageTexture(view_id),
                             uav_sub,
                         ) {
-                            dev.state
-                                .deferred_texture_reaper
-                                .register_child_view(target_id, view_id);
                             crate::frame_inspect::register_shader_view_if_enabled(
                                 &dev.state.host,
                                 view_id,
@@ -1795,6 +1795,9 @@ pub(super) fn write_shader_descriptor_with_uav_subresource(
         return false;
     };
     let is_xbox = state.device_origin == DeviceOrigin::Xbox;
+    // Hold the shared scrub gate across token interning, host write, and mirror commit so a
+    // concurrent `scrub_texture_views` cannot invalidate/scrub a view mid-write.
+    let _scrub_guard = state.descriptors.lock_scrub_read();
     // Intern token BEFORE locking `heap.slots` to preserve strict lock order (`tokens` alone).
     let token_words = is_xbox
         .then(|| {
@@ -1847,12 +1850,12 @@ struct DescriptorCopyRange {
     count: u32,
 }
 
-struct DescriptorCopyChunk {
-    dst_entry: Arc<HeapEntry>,
-    dst_slot: u32,
-    src_entry: Arc<HeapEntry>,
-    src_slot: u32,
-    count: u32,
+pub(super) struct DescriptorCopyChunk {
+    pub(super) dst_entry: Arc<HeapEntry>,
+    pub(super) dst_slot: u32,
+    pub(super) src_entry: Arc<HeapEntry>,
+    pub(super) src_slot: u32,
+    pub(super) count: u32,
 }
 
 struct PreparedDescriptorWrite {
@@ -2032,7 +2035,7 @@ fn snapshot_copy_sources(
     Some(snapshot)
 }
 
-fn copy_host_descriptor_chunks(
+pub(super) fn copy_host_descriptor_chunks(
     host: &dyn HostGpu,
     descriptors: &DescriptorRegistry,
     device_origin: DeviceOrigin,
@@ -2079,6 +2082,9 @@ fn copy_host_descriptor_chunks(
             DescriptorRange::new(src_heap, chunk.src_slot, chunk.count),
         ));
     }
+    // Hold the shared scrub gate AFTER `sync_heap_range` completes (never nesting two read locks
+    // on the same thread) across source snapshot, host copy, and destination mirror/token commit.
+    let _scrub_guard = descriptors.lock_scrub_read();
     let Some(snapshot) = snapshot_copy_sources(chunks, total) else {
         return false;
     };

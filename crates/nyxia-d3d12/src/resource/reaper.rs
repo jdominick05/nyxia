@@ -31,6 +31,7 @@ pub(crate) struct RetiredTexture {
     pub(crate) xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
     pub(crate) guest_allocation: Option<GuestAllocation>,
     pub(crate) tickets: TimelineTicketSnapshot,
+    pub(crate) retire_epoch: u64,
 }
 
 /// Destroy the host GPU handles of a single retired texture and return any owned
@@ -365,7 +366,12 @@ impl DeferredTextureReaper {
                 let mut failed = Vec::new();
                 let mut i = 0;
                 while i < inner.retired.len() {
-                    match timeline.tickets_completed(&inner.retired[i].tickets) {
+                    let tickets_res = timeline.tickets_completed(&inner.retired[i].tickets);
+                    let completed_res = match tickets_res {
+                        Ok(true) => timeline.epoch_completed(inner.retired[i].retire_epoch),
+                        other => other,
+                    };
+                    match completed_res {
                         Ok(true) => {
                             let entry = inner.retired.swap_remove(i);
                             inner.retired_bytes =
@@ -428,12 +434,33 @@ impl DeferredTextureReaper {
             if inner.quiesce_failed || inner.closed || inner.detached || inner.retired.is_empty() {
                 return (0, Vec::new());
             }
-            let entries = std::mem::take(&mut inner.retired);
-            inner.retired_bytes = 0;
+            let entries = if let Some(ref timeline) = self.timeline {
+                let mut unpinned = Vec::new();
+                let mut i = 0;
+                while i < inner.retired.len() {
+                    if timeline.is_epoch_active_pinned(inner.retired[i].retire_epoch) {
+                        i += 1;
+                    } else {
+                        let entry = inner.retired.swap_remove(i);
+                        inner.retired_bytes =
+                            inner.retired_bytes.saturating_sub(entry.estimated_bytes);
+                        inner.seen.remove(&entry.id);
+                        unpinned.push(entry);
+                    }
+                }
+                if unpinned.is_empty() {
+                    return (0, Vec::new());
+                }
+                unpinned
+            } else {
+                let entries = std::mem::take(&mut inner.retired);
+                inner.retired_bytes = 0;
+                for entry in &entries {
+                    inner.seen.remove(&entry.id);
+                }
+                entries
+            };
             let dead_views = inner.take_dead_views_for_entries(&entries);
-            for entry in &entries {
-                inner.seen.remove(&entry.id);
-            }
             (entries, dead_views)
         };
         let count = entries.len();
@@ -442,6 +469,12 @@ impl DeferredTextureReaper {
                 timeline
                     .wait_tickets_bounded(&entry.tickets, DEFAULT_TIMELINE_RECLAIM_TIMEOUT)
                     .is_ok()
+                    && timeline
+                        .wait_epoch_submitted_bounded(
+                            entry.retire_epoch,
+                            DEFAULT_TIMELINE_RECLAIM_TIMEOUT,
+                        )
+                        .is_ok()
             })
         } else {
             host.wait_idle().is_ok()
@@ -548,6 +581,9 @@ impl DeferredTextureReaper {
             },
         }
         if let Some(ref timeline) = self.timeline {
+            // Read `current_epoch()` BEFORE `snapshot_tickets()` so any command list active during
+            // retirement is either still in `active` or already transitioned to `in_flight`.
+            entry.retire_epoch = timeline.current_epoch();
             entry.tickets = timeline.snapshot_tickets();
         }
         let action = {
@@ -1071,6 +1107,7 @@ mod tests {
             xbox_texture_backing: Some(backing),
             guest_allocation: Some(allocation),
             tickets: Vec::new(),
+            retire_epoch: 0,
         };
         destroy_retired_texture(&*host_dyn, entry);
 
@@ -1123,6 +1160,7 @@ mod tests {
                             xbox_texture_backing: None,
                             guest_allocation: None,
                             tickets: Vec::new(),
+                            retire_epoch: 0,
                         },
                     );
                     let reclaimed = self.reaper.drain_live(&*self.host);
@@ -1175,6 +1213,7 @@ mod tests {
                     false,
                 )),
                 tickets: Vec::new(),
+                retire_epoch: 0,
             },
         );
         assert_eq!(reaper.drain_live(&*host_dyn), 1);
@@ -1211,6 +1250,7 @@ mod tests {
                     false,
                 )),
                 tickets: Vec::new(),
+                retire_epoch: 0,
             },
         );
         assert!(reaper.drain_live_for_oom(&*host_dyn));
