@@ -6586,6 +6586,30 @@ fn fssm_spv_err_diag_child_runner() {
 #[test]
 fn fssm_spv_err_diag_trace_emits_deduped_sanitized_lines() {
     let exe = std::env::current_exe().expect("current test executable");
+
+    // When tracing is disabled, zero fssm_spv_err_diag lines are emitted.
+    let disabled_out = Command::new(&exe)
+        .args([
+            "--exact",
+            "fssm_spv_err_diag_child_runner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FSSM_SPV_ERR_CHILD_ENV, "1")
+        .env_remove("NYXIA_TRACE_D3D12")
+        .output()
+        .expect("spawn disabled child test");
+    let disabled_stderr = String::from_utf8_lossy(&disabled_out.stderr).into_owned();
+    assert!(
+        disabled_out.status.success(),
+        "disabled child failed:\nstdout:\n{}\nstderr:\n{disabled_stderr}",
+        String::from_utf8_lossy(&disabled_out.stdout),
+    );
+    assert!(
+        !disabled_stderr.contains("[nyxia-d3d12] fssm_spv_err_diag"),
+        "disabled path emitted fssm_spv_err_diag:\n{disabled_stderr}"
+    );
+
     let out = Command::new(exe)
         .args([
             "--exact",
@@ -6620,13 +6644,15 @@ fn fssm_spv_err_diag_trace_emits_deduped_sanitized_lines() {
     }
     assert!(
         err_lines[0].contains("stage=fragment phase=ir_build err=GFX10 code at 0x0: s_movrels_b32 is not supported hdr={")
-            && err_lines[0].contains(" err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] sig_sample="),
+            && err_lines[0].contains(" err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] err_inst=s_movrels_b32(s0<-s1) sig_sample="),
         "unexpected ir_build line: {}",
         err_lines[0]
     );
     assert!(
         err_lines[1].contains("stage=fragment phase=decode err=GFX10 code at 0x0:")
-            && !err_lines[1].contains(" err_op="),
+            && !err_lines[1].contains(" err_op=")
+            && !err_lines[1].contains(" err_inst=")
+            && !err_lines[1].contains(" cfg="),
         "unexpected decode line: {}",
         err_lines[1]
     );
@@ -7384,7 +7410,7 @@ fn fssm_compute_spv_err_diag_trace_emits_w64_probe_and_no_isa_dwords() {
         err_lines[0].contains("stage=compute phase=ir_build ")
             && err_lines[0].contains("local=[64,1,1] rsrc2=0x0000008a w64_ir=err(")
             && err_lines[0].contains(
-                " err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] sig_sample="
+                " err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] err_inst=s_movrels_b32(s0<-s1) sig_sample="
             ),
         "unexpected compute ir_build line: {}",
         err_lines[0]

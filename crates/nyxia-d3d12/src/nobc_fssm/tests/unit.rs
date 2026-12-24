@@ -4344,6 +4344,7 @@ fn extract_spv_err_op_window_center_and_boundary_edges() {
     // Middle + interior byte of 8-byte exp instruction (center 5): [1..=9] -> 9 entries.
     let w5 = extract_spv_err_op_window_from_decoded(&decoded, exp_off + 4).unwrap();
     assert_eq!(w5.err_op, format!("exp@0x{exp_off:x}"));
+    assert_eq!(w5.center_inst.offset, exp_off);
     let w5_items: Vec<&str> = w5.err_win.split(',').collect();
     assert_eq!(w5_items.len(), 9);
     assert_eq!(w5_items[4], w5.err_op);
@@ -4352,6 +4353,7 @@ fn extract_spv_err_op_window_center_and_boundary_edges() {
     let last_off = decoded[11].offset;
     let w11 = extract_spv_err_op_window(&isa, Some(last_off)).unwrap();
     assert_eq!(w11.err_op, format!("s_endpgm@0x{last_off:x}"));
+    assert_eq!(w11.center_inst.offset, last_off);
     let w11_items: Vec<&str> = w11.err_win.split(',').collect();
     assert_eq!(w11_items.len(), 5);
     assert_eq!(*w11_items.last().unwrap(), w11.err_op);
@@ -4359,6 +4361,271 @@ fn extract_spv_err_op_window_center_and_boundary_edges() {
     // Out-of-bounds offset and None yield None.
     assert!(extract_spv_err_op_window(&isa, Some(isa.len() + 4)).is_none());
     assert!(extract_spv_err_op_window(&isa, None).is_none());
+}
+
+#[test]
+fn is_cfg_structurizer_refusal_matches_structured_errors() {
+    for what in [
+        "selection merge does not nest",
+        "selection merge is shared",
+        "selection merge is a loop exit",
+        "selection merge is a loop header",
+        "selection merge is a loop merge",
+        "selection merge is a ladder step",
+        "selection in a loop header",
+        "unstructured acyclic selection",
+        "unstructured control flow",
+        "unreachable block",
+        "indirect branch",
+        "two edges from one block",
+        "loop exit dispatch does not nest",
+        "loop exit successor is shared",
+        "loop exit from one block to several successors",
+        "loop exit not dominated by its header",
+        "loop exit owned by a nested loop",
+        "loop without one exit",
+        "loop continue from nested loop",
+        "irreducible control flow",
+        "switch target mismatch",
+    ] {
+        assert!(
+            is_cfg_structurizer_refusal(&gfx10_spv::ShaderError::Unsupported {
+                offset: 0x10,
+                what
+            }),
+            "expected CFG refusal match for {what:?}"
+        );
+    }
+
+    for err in [
+        gfx10_spv::ShaderError::Unsupported {
+            offset: 0x0,
+            what: "s_movrels_b32",
+        },
+        gfx10_spv::ShaderError::Unsupported {
+            offset: 0x4,
+            what: "pc pointer read as data",
+        },
+        gfx10_spv::ShaderError::Isa {
+            offset: 0x8,
+            reason: "selection merge does not nest",
+        },
+        gfx10_spv::ShaderError::NotDxbc,
+        gfx10_spv::ShaderError::Malformed("selection merge"),
+    ] {
+        assert!(
+            !is_cfg_structurizer_refusal(&err),
+            "did not expect CFG refusal match for {err:?}"
+        );
+    }
+}
+
+#[test]
+fn format_fssm_spv_err_cfg_summary_diamond_loop_and_caps() {
+    let mk_block = |offset: usize, preds: Vec<usize>, exit: ir::Exit| ir::Block {
+        offset,
+        preds,
+        phis: Vec::new(),
+        insts: Vec::new(),
+        exit,
+    };
+
+    // Synthetic diamond + multi-exit loop + duplicate-offset block copy:
+    // b0@0x0 -> 1,2 (diamond header)
+    // b1@0x10 -> 3 (then arm)
+    // b2@0x20 -> 3 (else arm)
+    // b3@0x30 -> 4,6 (loop header)
+    // b4@0x40 -> 3,5 (loop body: backedge or exit)
+    // b5@0x50 -> ind (second exit path)
+    // b6@0x60 -> end
+    // b7@0x30 -> 4,6 (copy sharing offset 0x30 — `*` must stay on first match b3)
+    let program = ir::Program {
+        wave64: false,
+        vgprs: 0,
+        code: Vec::new(),
+        code_intervals: Vec::new(),
+        blocks: vec![
+            mk_block(
+                0x0,
+                vec![],
+                ir::Exit::Branch {
+                    taken: 1,
+                    not_taken: 2,
+                },
+            ),
+            mk_block(0x10, vec![0], ir::Exit::Jump(3)),
+            mk_block(0x20, vec![0], ir::Exit::Jump(3)),
+            mk_block(
+                0x30,
+                vec![1, 2, 4],
+                ir::Exit::Branch {
+                    taken: 4,
+                    not_taken: 6,
+                },
+            ),
+            mk_block(
+                0x40,
+                vec![3, 7],
+                ir::Exit::Branch {
+                    taken: 3,
+                    not_taken: 5,
+                },
+            ),
+            mk_block(0x50, vec![4], ir::Exit::Indirect),
+            mk_block(0x60, vec![3, 7], ir::Exit::End),
+            mk_block(
+                0x30,
+                vec![],
+                ir::Exit::Branch {
+                    taken: 4,
+                    not_taken: 6,
+                },
+            ),
+        ],
+        inputs: Vec::new(),
+    };
+
+    let summary = format_fssm_spv_err_cfg_summary(&program, Some(0x30));
+    assert_eq!(
+        summary,
+        "blocks=8 err_b=3 [b0@0x0p0->1,2; b1@0x10p1->3; b2@0x20p1->3; *b3@0x30p3->4,6; b4@0x40p2->3,5; b5@0x50p1->ind; b6@0x60p2->end; b7@0x30p0->4,6]"
+    );
+    assert!(!summary.contains('/') && !summary.contains('\\') && !summary.contains('\n'));
+
+    // Missing/unmatched offset yields err_b=none and no `*` marker.
+    let unmatched = format_fssm_spv_err_cfg_summary(&program, Some(0xDEAD));
+    assert!(unmatched.starts_with("blocks=8 err_b=none ["));
+    assert!(!unmatched.contains('*'));
+
+    // Instruction-interior offset resolves to the owning block.
+    let mut inst_prog = program.clone();
+    let inst_bytes: Vec<u8> = [S_NOP_0, S_NOP_0, S_ENDPGM]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let decoded_insts = gfx10::decode(&inst_bytes).expect("decode");
+    assert_eq!(decoded_insts[1].offset, 4);
+    inst_prog.blocks[1].insts.push(ir::Inst {
+        machine: decoded_insts[1].clone(),
+        fields: decoded_insts[1].fields(false),
+        reads: Vec::new(),
+        writes: Vec::new(),
+    });
+    let interior = format_fssm_spv_err_cfg_summary(&inst_prog, Some(4));
+    assert!(interior.contains("err_b=1 "));
+    assert!(interior.contains("*b1@0x10p1->3"));
+
+    // Large CFG hits deterministic 96-block and 1500-char caps.
+    let mut big_blocks = Vec::new();
+    for i in 0..140usize {
+        let exit = if i + 1 < 140 {
+            ir::Exit::Branch {
+                taken: i + 1,
+                not_taken: (i + 2).min(139),
+            }
+        } else {
+            ir::Exit::End
+        };
+        let preds = if i == 0 { vec![] } else { vec![i - 1] };
+        big_blocks.push(mk_block(i * 0x10, preds, exit));
+    }
+    let big_program = ir::Program {
+        wave64: false,
+        vgprs: 0,
+        code: Vec::new(),
+        code_intervals: Vec::new(),
+        blocks: big_blocks,
+        inputs: Vec::new(),
+    };
+    let big_summary = format_fssm_spv_err_cfg_summary(&big_program, Some(0x20));
+    assert!(big_summary.len() <= 1500, "len={}", big_summary.len());
+    assert!(big_summary.starts_with("blocks=140 err_b=2 ["));
+    assert!(big_summary.contains("...(+"));
+    assert!(big_summary.ends_with(']'));
+    assert!(
+        !big_summary.contains("b96@"),
+        "must cap at 96 blocks: {big_summary}"
+    );
+    assert!(
+        !big_summary.contains('/') && !big_summary.contains('\\') && !big_summary.contains('\n')
+    );
+    // Repeat call is strictly deterministic.
+    assert_eq!(
+        big_summary,
+        format_fssm_spv_err_cfg_summary(&big_program, Some(0x20))
+    );
+
+    // Tight char cap truncates cleanly within bound.
+    let tight = format_fssm_spv_err_cfg_summary_with_caps(&big_program, Some(0), 96, 80);
+    assert!(tight.len() <= 80, "tight len={}: {tight}", tight.len());
+    assert!(tight.contains("...(+"));
+    assert!(tight.ends_with(']'));
+}
+
+#[test]
+fn format_inst_operand_summary_covers_scalar_mask_valu_literal_and_attr() {
+    let decode_words = |words: &[u32]| {
+        let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+        gfx10::decode(&bytes).expect("decode")
+    };
+    let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+    let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+    };
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let vintrp = |op: u32, vdst: u32, attr: u32, chan: u32, vsrc: u32| {
+        0xC800_0000 | (vdst << 18) | (op << 16) | (attr << 10) | (chan << 8) | vsrc
+    };
+    let words = [
+        sop1(0x03, 0, 1),        // s_mov_b32 s0, s1
+        sop1(0x03, 106, 128),    // s_mov_b32 vcc_lo, 0
+        sop1(0x03, 126, 255),    // s_mov_b32 exec_lo, lit(0x12345678)
+        0x1234_5678u32,          // literal payload
+        sop1(0x03, 124, 129),    // s_mov_b32 m0, 1
+        sop1(0x04, 106, 126),    // s_mov_b64 vcc, exec
+        vop1(0x02, 4, 256 + 7),  // v_readfirstlane_b32 s4, v7
+        sop2(0x15, 106, 126, 2), // s_andn2_b64 vcc, exec, s[2:3]
+        vintrp(0, 8, 1, 2, 0),   // v_interp_p1_f32 v8, v0, attr1.z
+        S_ENDPGM,
+    ];
+    let decoded = decode_words(&words);
+    assert_eq!(
+        format_inst_operand_summary(&decoded[0], false),
+        "s_mov_b32(s0<-s1)"
+    );
+    assert_eq!(
+        format_inst_operand_summary(&decoded[1], false),
+        "s_mov_b32(vcc_lo<-const(0))"
+    );
+    assert_eq!(
+        format_inst_operand_summary(&decoded[2], false),
+        "s_mov_b32(exec_lo<-lit(0x12345678))"
+    );
+    assert_eq!(
+        format_inst_operand_summary(&decoded[3], false),
+        "s_mov_b32(m0<-const(1))"
+    );
+    assert_eq!(
+        format_inst_operand_summary(&decoded[4], true),
+        "s_mov_b64(vcc<-exec)"
+    );
+    assert_eq!(
+        format_inst_operand_summary(&decoded[5], false),
+        "v_readfirstlane_b32(s4<-v7)"
+    );
+    assert_eq!(
+        format_inst_operand_summary(&decoded[6], true),
+        "s_andn2_b64(vcc<-exec,s[2:3])"
+    );
+    assert_eq!(
+        format_inst_operand_summary(&decoded[7], false),
+        "v_interp_p1_f32(v8<-v0,attr1.z)"
+    );
+    for inst in &decoded {
+        let s = format_inst_operand_summary(inst, true);
+        assert!(s.len() <= 160, "operand summary exceeded cap: {s}");
+        assert!(!s.contains('/') && !s.contains('\\') && !s.contains('\n'));
+    }
 }
 
 #[test]
