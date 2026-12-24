@@ -10,9 +10,9 @@ All code in `crates/nyxia-vfs`, `crates/nyxia-pack`, `crates/nyxia-os`, `crates/
 
 | Crate | Source | Revision | License | Scope |
 |---|---|---|---|---|
-| `gfx10-spv` | `https://github.com/jdominick05/gantry` | `b4c8780` | MIT | GFX10.3 machine code to SPIR-V 1.6 compiler (`nyxia-d3d12`, `nyxia-app`) |
-| `gantry-host-api` | `https://github.com/jdominick05/gantry` | `b4c8780` | MIT | Neutral `HostGpu` trait surface (`nyxia-d3d12`, `nyxia-app`) |
-| `gantry-host` | `https://github.com/jdominick05/gantry` | `b4c8780` | MIT | Vulkan 1.3 `VkHost` implementation (`nyxia-app`, `nyxia-d3d12` dev-dependencies) |
+| `gfx10-spv` | `https://github.com/jdominick05/gantry` | `1bc5ba1` | MIT | GFX10.3 machine code to SPIR-V 1.6 compiler (`nyxia-d3d12`, `nyxia-app`) |
+| `gantry-host-api` | `https://github.com/jdominick05/gantry` | `1bc5ba1` | MIT | Neutral `HostGpu` trait surface (`nyxia-d3d12`, `nyxia-app`) |
+| `gantry-host` | `https://github.com/jdominick05/gantry` | `1bc5ba1` | MIT | Vulkan 1.3 `VkHost` implementation (`nyxia-app`, `nyxia-d3d12` dev-dependencies) |
 
 ## Tooling
 
