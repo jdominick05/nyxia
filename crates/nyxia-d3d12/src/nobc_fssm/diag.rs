@@ -921,6 +921,7 @@ pub(super) fn is_cfg_structurizer_refusal(err: &gfx10_spv::ShaderError) -> bool 
             | "unstructured acyclic selection"
             | "unstructured control flow"
             | "unreachable block"
+            | "block that never reaches an end"
             | "indirect branch"
             | "two edges from one block"
             | "loop exit dispatch does not nest"
