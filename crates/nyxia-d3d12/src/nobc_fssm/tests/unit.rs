@@ -4508,3 +4508,910 @@ fn fssm_exp_target_diag_trace_enabled_dedups_and_disabled_emits_nothing() {
         assert!(line.contains("hdr_100_160=[0x00000000,0x00000000,0x00000000,0x00000000]"));
     }
 }
+
+#[test]
+fn non_valu_load_scratch_vgprs_prove_and_negative_cases_fail_closed() {
+    use crate::dxbc::parse_dxbc_container;
+    use crate::shader::SPIRV_MAGIC;
+
+    let vop2 =
+        |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+    let exp_mrt0_done = |v0: u32, v1: u32, v2: u32, v3: u32| {
+        [
+            0xF800_0000 | (1 << 11) | (0 << 4) | 0xF,
+            (v3 << 24) | (v2 << 16) | (v1 << 8) | v0,
+        ]
+    };
+    // MUBUF: op in [24:18], offen bit 12; w1: vaddr[7:0], vdata[15:8], srsrc(>>2)[20:16], soffset[31:24].
+    let mubuf = |op: u32, vdata: u32, vaddr: u32, srsrc: u32, soff: u32, offen: bool, glc: bool| {
+        let w0 = 0xE000_0000 | (op << 18) | (u32::from(glc) << 14) | (u32::from(offen) << 12);
+        let w1 = (soff << 24) | ((srsrc / 4) << 16) | (vdata << 8) | vaddr;
+        [w0, w1]
+    };
+    // GLOBAL: seg=2 in [15:14], op in [24:18], glc bit 16.
+    let global_mem = |op: u32, vdst: u32, vaddr: u32, vdata: u32, saddr: u32, glc: bool| {
+        let w0 = 0xDC00_0000 | (2 << 14) | (op << 18) | (u32::from(glc) << 16);
+        let w1 = (vdst << 24) | (saddr << 16) | (vdata << 8) | vaddr;
+        [w0, w1]
+    };
+    // MIMG: op in [24:18], dmask[11:8], dim[5:3], r128 bit 15, glc bit 13.
+    let mimg = |op: u32,
+                vdata: u32,
+                vaddr: u32,
+                srsrc: u32,
+                ssamp: u32,
+                dmask: u32,
+                dim: u32,
+                glc: bool| {
+        let w0 = 0xF000_0000 | (op << 18) | (dmask << 8) | (dim << 3) | (u32::from(glc) << 13);
+        let w1 = ((ssamp / 4) << 21) | ((srsrc / 4) << 16) | (vdata << 8) | vaddr;
+        [w0, w1]
+    };
+    // DS: op in [25:18]; w1: vdst[31:24], data0[15:8], addr[7:0].
+    let ds = |op: u32, vdst: u32, vaddr: u32, vdata0: u32| {
+        let w0 = 0xD800_0000 | (op << 18);
+        let w1 = (vdst << 24) | (vdata0 << 8) | vaddr;
+        [w0, w1]
+    };
+    let vintrp = |op: u32, vdst: u32, attr: u32, chan: u32, vsrc: u32| {
+        0xC800_0000 | (vdst << 18) | (op << 16) | (attr << 10) | (chan << 8) | vsrc
+    };
+
+    let unpacked_frag = UnpackedFssm {
+        stage: Some(ShaderStage::Fragment),
+        xbch_version: XBCH_VERSION,
+        fssm_version: FSSM_VERSION,
+        body_len: 0,
+        section_count: 0,
+        code_off: 0,
+        code_size: 0,
+        code_end: 0,
+        user_data: Vec::new(),
+        table1: Vec::new(),
+        raw: Vec::new(),
+        isa: Vec::new(),
+    };
+    let unpacked_vert = UnpackedFssm {
+        stage: Some(ShaderStage::Vertex),
+        ..unpacked_frag.clone()
+    };
+    let covered_all = [true; FIRST_SPECIAL_SGPR as usize];
+
+    let (dxbc_frag, _) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &[S_ENDPGM],
+        &[("SV_Position", 1, 3, 0, 0x1, 0x1)],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_frag = parse_dxbc_container(&dxbc_frag).expect("parse frag container");
+    let (dxbc_vert, _) = build_synthetic_nobc_dxbc(
+        ShaderStage::Vertex,
+        &[S_ENDPGM],
+        &[("SV_VertexID", 0, 1, 0, 0x1, 0x1)],
+        &[("SV_Position", 1, 3, 0, 0xF, 0xF)],
+    );
+    let container_vert = parse_dxbc_container(&dxbc_vert).expect("parse vert container");
+
+    // 1. Positive: Fragment and Vertex scratch VGPR v8 (>= hw_vgprs) conditionally
+    //    initialized by each non-VALU load encoding and read via phi.
+    let load_cases: [(&str, [u32; 2]); 4] = [
+        ("buffer_load_dword", mubuf(0x0C, 8, 2, 0, 128, true, false)),
+        ("global_load_dword", global_mem(0x0C, 8, 2, 0, 0, false)),
+        ("image_sample", mimg(0x20, 8, 2, 0, 8, 0x1, 0, false)),
+        ("ds_read_b32", ds(0x36, 8, 2, 0)),
+    ];
+    for (label, load_inst) in load_cases {
+        // Fragment: v2 is SV_Position.x (hw_vgprs = 3), v8 is scratch.
+        let mut frag_words = vec![0xBF88_0002]; // s_cbranch_execz +2 -> exp
+        frag_words.extend_from_slice(&load_inst);
+        frag_words.extend_from_slice(&exp_mrt0_done(8, 2, 2, 2));
+        frag_words.push(S_ENDPGM);
+        let frag_bytes = words_to_bytes(&frag_words);
+        let dec = gfx10::decode(&frag_bytes).unwrap_or_else(|e| panic!("decode frag {label}: {e}"));
+        let prog =
+            ir::build(&frag_bytes, false, 256).unwrap_or_else(|e| panic!("ir frag {label}: {e}"));
+        let reads = collect_real_source_reads_inner(
+            &prog,
+            &dec,
+            frag_bytes.len(),
+            ShaderStage::Fragment,
+            &[],
+            &covered_all,
+        );
+        assert!(
+            reads.vgprs.contains(&8),
+            "{label} frag phi should include entry v8 in real_vgpr_reads"
+        );
+        let (inputs, hw) = derive_stage_inputs_with_hw_vgprs(
+            &prog,
+            &container_frag,
+            ShaderStage::Fragment,
+            &reads.vgprs,
+            &reads.sgprs,
+            None,
+            &unpacked_frag,
+        )
+        .unwrap_or_else(|e| panic!("frag {label} should prove v8 scratch: {e:?}"));
+        assert_eq!(hw, Some(3), "frag {label} hw_vgprs");
+        assert_eq!(
+            inputs.iter().map(|(_, i)| *i).collect::<Vec<_>>(),
+            vec![Input::Position(0)],
+            "frag {label} io_inputs"
+        );
+
+        // Verify the low-VGPR negative case (writing v1 < hw_vgprs=3) fails closed.
+        let low_load = match label {
+            "buffer_load_dword" => mubuf(0x0C, 1, 2, 0, 128, true, false),
+            "global_load_dword" => global_mem(0x0C, 1, 2, 0, 0, false),
+            "image_sample" => mimg(0x20, 1, 2, 0, 8, 0x1, 0, false),
+            "ds_read_b32" => ds(0x36, 1, 2, 0),
+            _ => unreachable!(),
+        };
+        let mut low_words = vec![0xBF88_0002];
+        low_words.extend_from_slice(&low_load);
+        low_words.extend_from_slice(&exp_mrt0_done(1, 2, 2, 2));
+        low_words.push(S_ENDPGM);
+        let low_bytes = words_to_bytes(&low_words);
+        let low_dec = gfx10::decode(&low_bytes).expect("decode frag low");
+        let low_prog = ir::build(&low_bytes, false, 256).expect("ir frag low");
+        let low_reads = collect_real_source_reads_inner(
+            &low_prog,
+            &low_dec,
+            low_bytes.len(),
+            ShaderStage::Fragment,
+            &[],
+            &covered_all,
+        );
+        assert!(
+            matches!(
+                derive_stage_inputs_with_hw_vgprs(
+                    &low_prog,
+                    &container_frag,
+                    ShaderStage::Fragment,
+                    &low_reads.vgprs,
+                    &low_reads.sgprs,
+                    None,
+                    &unpacked_frag,
+                ),
+                Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM fragment VGPR input mapping unavailable"
+                ))
+            ),
+            "frag low VGPR v1 via {label} must fail closed"
+        );
+    }
+
+    // Vertex: v0 is SV_VertexID (hw_vgprs = 4), v8 is scratch via buffer_load/global_load/image_sample/ds_read.
+    let vert_cases: [(&str, [u32; 2]); 4] = [
+        ("buffer_load_dword", mubuf(0x0C, 8, 0, 0, 128, true, false)),
+        ("global_load_dword", global_mem(0x0C, 8, 0, 0, 0, false)),
+        ("image_sample", mimg(0x20, 8, 0, 0, 8, 0x1, 0, false)),
+        ("ds_read_b32", ds(0x36, 8, 0, 0)),
+    ];
+    for (label, load_inst) in vert_cases {
+        let mut vert_words = vec![0xBF88_0002];
+        vert_words.extend_from_slice(&load_inst);
+        vert_words.extend_from_slice(&[
+            0xF800_0000 | (1 << 11) | (12 << 4) | 0xF,
+            (8 << 24) | (8 << 16) | (8 << 8) | 0,
+        ]);
+        vert_words.push(S_ENDPGM);
+        let vert_bytes = words_to_bytes(&vert_words);
+        let dec = gfx10::decode(&vert_bytes).expect("decode vert");
+        let prog = ir::build(&vert_bytes, false, 256).expect("ir vert");
+        let reads = collect_real_source_reads_inner(
+            &prog,
+            &dec,
+            vert_bytes.len(),
+            ShaderStage::Vertex,
+            &[],
+            &covered_all,
+        );
+        let (inputs, hw) = derive_stage_inputs_with_hw_vgprs(
+            &prog,
+            &container_vert,
+            ShaderStage::Vertex,
+            &reads.vgprs,
+            &reads.sgprs,
+            None,
+            &unpacked_vert,
+        )
+        .unwrap_or_else(|e| panic!("vert {label} should prove v8 scratch: {e:?}"));
+        assert_eq!(hw, Some(4), "vert {label} hw_vgprs");
+        assert_eq!(
+            inputs.iter().map(|(_, i)| *i).collect::<Vec<_>>(),
+            vec![Input::VertexId],
+            "vert {label} io_inputs"
+        );
+    }
+
+    // 2. Full end-to-end compile + SPIR-V validation for conditional v_interp_p1_f32
+    //    and image_sample scratch VGPRs.
+    let mut isa_vintrp_scratch = vec![
+        0xBF88_0001,           // s_cbranch_execz +1 -> exp
+        vintrp(0, 8, 0, 0, 0), // v_interp_p1_f32 v8, v0, attr0.x
+    ];
+    isa_vintrp_scratch.extend_from_slice(&exp_mrt0_done(8, 8, 8, 8));
+    isa_vintrp_scratch.push(S_ENDPGM);
+    isa_vintrp_scratch.push(S_CODE_END);
+    let (dxbc_vi, dxil_vi) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &isa_vintrp_scratch,
+        &[("TEXCOORD", 0, 3, 0, 0x1, 0x1)],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_vi = parse_dxbc_container(&dxbc_vi).expect("parse FS vintrp scratch");
+    let spv_vi = compile_nobc_fssm_to_spirv(&container_vi, &dxil_vi, ShaderStage::Fragment, None)
+        .expect("FS conditional v_interp_p1_f32 scratch v8 should compile");
+    assert_eq!(spv_vi[0], SPIRV_MAGIC);
+    validate_spirv_if_available(&spv_vi);
+
+    // 3. Full end-to-end compile for Fragment conditional image_sample scratch v8..v11
+    //    with bound SRV/sampler user-data table.
+    let mut isa_img_scratch = vec![
+        0xBF88_0002, // s_cbranch_execz +2 -> exp
+    ];
+    isa_img_scratch.extend_from_slice(&mimg(0x20, 8, 2, 0, 8, 0xF, 1, false));
+    isa_img_scratch.extend_from_slice(&exp_mrt0_done(8, 9, 10, 11));
+    isa_img_scratch.push(S_ENDPGM);
+    isa_img_scratch.push(S_CODE_END);
+    let img_isa = words_to_bytes(&isa_img_scratch);
+    let img_code_off = FSSM_USER_DATA_HEADER_BYTES;
+    let img_code_end = img_code_off + img_isa.len();
+    let mut img_fssm = vec![0u8; img_code_end];
+    img_fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    img_fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    img_fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+    img_fssm[0xC0..0xC4].copy_from_slice(&(img_code_off as u32).to_le_bytes());
+    img_fssm[0xC8..0xCC].copy_from_slice(&(img_isa.len() as u32).to_le_bytes());
+    img_fssm[0xE8..0xEC].copy_from_slice(&(img_code_end as u32).to_le_bytes());
+    img_fssm[img_code_off..img_code_end].copy_from_slice(&img_isa);
+    // Attach minimal user-data entries covering s[0:7] (param 0) and s[8:11] (param 1).
+    let ud_off = img_fssm.len();
+    for (param, count, root_off, sgpr) in [(0u32, 8u32, 0u32, 0u32), (1u32, 4u32, 8u32, 8u32)] {
+        for word in [param, count, root_off, sgpr, 0u32] {
+            img_fssm.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    let body_len = (img_fssm.len() - 16) as u32;
+    img_fssm[0x08..0x0C].copy_from_slice(&body_len.to_le_bytes());
+    img_fssm[0xF0..0xF4].copy_from_slice(&(ud_off as u32).to_le_bytes());
+    img_fssm[0xFC..0x100].copy_from_slice(&2u32.to_le_bytes());
+    let (dxbc_img, dxil_img) = {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write as _;
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&img_fssm).expect("zlib write");
+        let compressed = enc.finish().expect("zlib finish");
+        let mut xbch = vec![0u8; XBCH_HEADER_BYTES + compressed.len()];
+        xbch[0x00..0x04].copy_from_slice(&XBCH_MAGIC);
+        xbch[0x04..0x08].copy_from_slice(&XBCH_VERSION.to_le_bytes());
+        xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+        xbch[0x10..0x14].copy_from_slice(&(img_fssm.len() as u32).to_le_bytes());
+        xbch[XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+        let total_dxil_len = 24 + NOBC_MAGIC.len() + xbch.len();
+        let mut dxil = Vec::with_capacity(total_dxil_len);
+        dxil.extend_from_slice(&(6u32 << 4).to_le_bytes());
+        dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+        dxil.extend_from_slice(b"DXIL");
+        dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        dxil.extend_from_slice(&16u32.to_le_bytes());
+        dxil.extend_from_slice(&(NOBC_MAGIC.len() as u32).to_le_bytes());
+        dxil.extend_from_slice(&NOBC_MAGIC);
+        dxil.extend_from_slice(&xbch);
+
+        let chunks: [(&[u8; 4], Vec<u8>); 3] = [
+            (
+                b"ISG1",
+                build_synthetic_sig_chunk(&[("SV_Position", 1, 3, 0, 0xF, 0x3)]),
+            ),
+            (
+                b"OSG1",
+                build_synthetic_sig_chunk(&[("SV_Target", 0, 3, 0, 0xF, 0xF)]),
+            ),
+            (b"DXIL", dxil.clone()),
+        ];
+        let header_len = 32 + 4 * chunks.len();
+        let mut body = Vec::new();
+        let mut offsets = Vec::new();
+        for (fourcc, payload) in &chunks {
+            offsets.push((header_len + body.len()) as u32);
+            body.extend_from_slice(*fourcc);
+            body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            body.extend_from_slice(payload);
+        }
+        let mut dxbc = Vec::with_capacity(header_len + body.len());
+        dxbc.extend_from_slice(b"DXBC");
+        dxbc.extend_from_slice(&[0u8; 16]);
+        dxbc.extend_from_slice(&1u32.to_le_bytes());
+        dxbc.extend_from_slice(&((header_len + body.len()) as u32).to_le_bytes());
+        dxbc.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        for off in offsets {
+            dxbc.extend_from_slice(&off.to_le_bytes());
+        }
+        dxbc.extend_from_slice(&body);
+        (dxbc, dxil)
+    };
+    let container_img = parse_dxbc_container(&dxbc_img).expect("parse FS img scratch");
+    let spv_img =
+        compile_nobc_fssm_to_spirv(&container_img, &dxil_img, ShaderStage::Fragment, None)
+            .expect("FS conditional image_sample scratch v8..v11 should compile");
+    assert_eq!(spv_img[0], SPIRV_MAGIC);
+    validate_spirv_if_available(&spv_img);
+
+    // 4. Negative: store/atomic data reads, overlapping address reads, and
+    //    implicit accumulator reads on unmapped v8 MUST fail closed.
+    let bad_non_valu_cases: [(&str, [u32; 2]); 9] = [
+        ("buffer_store_dword", mubuf(0x1C, 8, 2, 0, 128, true, false)),
+        (
+            "buffer_atomic_add_glc",
+            mubuf(0x32, 8, 2, 0, 128, true, true),
+        ),
+        ("global_store_dword", global_mem(0x1C, 0, 2, 8, 0, false)),
+        ("global_atomic_add_glc", global_mem(0x32, 8, 2, 8, 0, true)),
+        (
+            "global_load_addr_overlap",
+            global_mem(0x0C, 8, 8, 0, 0, false),
+        ),
+        ("image_store", mimg(0x08, 8, 2, 0, 8, 0x1, 0, false)),
+        ("image_atomic_add_glc", mimg(0x11, 8, 2, 0, 8, 0x1, 0, true)),
+        ("ds_write_b32", ds(0x0D, 0, 2, 8)),
+        ("ds_read_addr_overlap", ds(0x36, 8, 8, 0)),
+    ];
+    for (label, bad_inst) in bad_non_valu_cases {
+        let mut words = vec![0xBF88_0002];
+        words.extend_from_slice(&bad_inst);
+        words.extend_from_slice(&exp_mrt0_done(2, 2, 2, 2));
+        words.push(S_ENDPGM);
+        let bytes = words_to_bytes(&words);
+        let dec = gfx10::decode(&bytes).unwrap_or_else(|e| panic!("decode bad {label}: {e}"));
+        let prog = ir::build(&bytes, false, 256).unwrap_or_else(|e| panic!("ir bad {label}: {e}"));
+        let reads = collect_real_source_reads_inner(
+            &prog,
+            &dec,
+            bytes.len(),
+            ShaderStage::Fragment,
+            &[],
+            &covered_all,
+        );
+        assert!(
+            matches!(
+                derive_stage_inputs_with_hw_vgprs(
+                    &prog,
+                    &container_frag,
+                    ShaderStage::Fragment,
+                    &reads.vgprs,
+                    &reads.sgprs,
+                    None,
+                    &unpacked_frag,
+                ),
+                Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM fragment VGPR input mapping unavailable"
+                ))
+            ),
+            "bad case {label} must fail closed"
+        );
+    }
+
+    // Implicit VALU accumulator (v_fmac_f32 v8, v2, v2) and v_interp_p2_f32 accumulator
+    // reading entry v8 directly must fail closed via `inst_reads_vgpr_as_real_source`.
+    for (label, acc_inst) in [
+        ("v_fmac_f32", vop2(0x2B, 8, 256 + 2, 2)),
+        ("v_interp_p2_f32", vintrp(1, 8, 0, 0, 1)),
+    ] {
+        let mut words = vec![acc_inst];
+        words.extend_from_slice(&exp_mrt0_done(8, 2, 2, 2));
+        words.push(S_ENDPGM);
+        let bytes = words_to_bytes(&words);
+        let prog = ir::build(&bytes, false, 256).unwrap_or_else(|e| panic!("ir acc {label}: {e}"));
+        let mut forced_reads = BTreeSet::new();
+        forced_reads.insert(2u8);
+        forced_reads.insert(8u8);
+        assert!(
+            matches!(
+                derive_stage_inputs_with_hw_vgprs(
+                    &prog,
+                    &container_frag,
+                    ShaderStage::Fragment,
+                    &forced_reads,
+                    &BTreeSet::new(),
+                    None,
+                    &unpacked_frag,
+                ),
+                Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM fragment VGPR input mapping unavailable"
+                ))
+            ),
+            "accumulator {label} reading entry v8 must fail closed"
+        );
+    }
+}
+
+#[test]
+fn fragment_sv_position_base_offset_and_mask_expansion_respect_front_face() {
+    use crate::dxbc::parse_dxbc_container;
+    use crate::shader::SPIRV_MAGIC;
+
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let vintrp = |op: u32, vdst: u32, attr: u32, chan: u32, vsrc: u32| {
+        0xC800_0000 | (vdst << 18) | (op << 16) | (attr << 10) | (chan << 8) | vsrc
+    };
+    let exp_mrt0_done = |v0: u32, v1: u32, v2: u32, v3: u32| {
+        [
+            0xF800_0000 | (1 << 11) | (0 << 4) | 0xF,
+            (v3 << 24) | (v2 << 16) | (v1 << 8) | v0,
+        ]
+    };
+    let has_builtin = |spv: &[u32], builtin: u32| -> bool {
+        let mut idx = 5;
+        while idx < spv.len() {
+            let wc = (spv[idx] >> 16) as usize;
+            let op = spv[idx] & 0xFFFF;
+            let ops = &spv[idx + 1..idx + wc];
+            if op == 71 && ops.len() >= 3 && ops[1] == 11 && ops[2] == builtin {
+                return true;
+            }
+            idx += wc;
+        }
+        false
+    };
+    let unpacked_frag = UnpackedFssm {
+        stage: Some(ShaderStage::Fragment),
+        xbch_version: XBCH_VERSION,
+        fssm_version: FSSM_VERSION,
+        body_len: 0,
+        section_count: 0,
+        code_off: 0,
+        code_size: 0,
+        code_end: 0,
+        user_data: Vec::new(),
+        table1: Vec::new(),
+        raw: Vec::new(),
+        isa: Vec::new(),
+    };
+    let covered = [false; FIRST_SPECIAL_SGPR as usize];
+
+    // 1. No barycentrics, SV_Position (mask=0xF, rw=0x7), reads ONLY v4 (.z):
+    //    must select base=2 and map v2..v4 -> Position(0..=2).
+    let mut isa_v4_only = Vec::new();
+    isa_v4_only.extend_from_slice(&exp_mrt0_done(4, 4, 4, 4));
+    isa_v4_only.push(S_ENDPGM);
+    isa_v4_only.push(S_CODE_END);
+    let (dxbc_v4, dxil_v4) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &isa_v4_only,
+        &[("SV_Position", 1, 3, 0, 0xF, 0x7)],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_v4 = parse_dxbc_container(&dxbc_v4).expect("parse v4 only");
+    let v4_bytes = words_to_bytes(&isa_v4_only[..isa_v4_only.len() - 1]);
+    let v4_dec = gfx10::decode(&v4_bytes).expect("decode v4 only");
+    let v4_prog = ir::build(&v4_bytes, false, 256).expect("ir v4 only");
+    let v4_reads = collect_real_source_reads_inner(
+        &v4_prog,
+        &v4_dec,
+        v4_bytes.len(),
+        ShaderStage::Fragment,
+        &[],
+        &covered,
+    );
+    let (v4_inputs, v4_hw) = derive_stage_inputs_with_hw_vgprs(
+        &v4_prog,
+        &container_v4,
+        ShaderStage::Fragment,
+        &v4_reads.vgprs,
+        &v4_reads.sgprs,
+        None,
+        &unpacked_frag,
+    )
+    .expect("derive v4 only");
+    assert_eq!(v4_hw, Some(5));
+    assert_eq!(
+        v4_inputs.iter().map(|(_, i)| *i).collect::<Vec<_>>(),
+        vec![Input::Position(2)]
+    );
+    let spv_v4 = compile_nobc_fssm_to_spirv(&container_v4, &dxil_v4, ShaderStage::Fragment, None)
+        .expect("FS rw=0x7 no-bary reading only v4 should compile");
+    assert_eq!(spv_v4[0], SPIRV_MAGIC);
+    assert!(has_builtin(&spv_v4, 15), "expected FragCoord");
+    validate_spirv_if_available(&spv_v4);
+
+    // 2. SV_Position (mask=0xF, rw=0x3), no SV_IsFrontFace, reading v4 (both
+    //    with and without barycentrics): expands pos_mask to 0xF and maps v4 -> Position(2).
+    for with_bary in [false, true] {
+        let mut isa_exp = Vec::new();
+        if with_bary {
+            isa_exp.push(vintrp(0, 6, 0, 0, 0));
+            isa_exp.push(vintrp(1, 6, 0, 0, 1));
+            isa_exp.extend_from_slice(&exp_mrt0_done(6, 4, 4, 4));
+        } else {
+            isa_exp.extend_from_slice(&exp_mrt0_done(4, 4, 4, 4));
+        }
+        isa_exp.push(S_ENDPGM);
+        isa_exp.push(S_CODE_END);
+        let (dxbc_exp, dxil_exp) = build_synthetic_nobc_dxbc(
+            ShaderStage::Fragment,
+            &isa_exp,
+            &[("SV_Position", 1, 3, 0, 0xF, 0x3)],
+            &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+        );
+        let container_exp = parse_dxbc_container(&dxbc_exp).expect("parse expand");
+        let spv_exp =
+            compile_nobc_fssm_to_spirv(&container_exp, &dxil_exp, ShaderStage::Fragment, None)
+                .unwrap_or_else(|e| panic!("expand with_bary={with_bary} should compile: {e:?}"));
+        assert_eq!(spv_exp[0], SPIRV_MAGIC);
+        assert!(has_builtin(&spv_exp, 15), "expected FragCoord");
+        validate_spirv_if_available(&spv_exp);
+    }
+
+    // 3. SV_Position (mask=0xF, rw=0x7) + SV_IsFrontFace (rw=0x1):
+    //    read_write_mask keeps governing packing so v2..v4 -> Position(0..=2) and v5 -> FrontFace.
+    let mut isa_ff = vec![vop1(1, 6, 256 + 4), vop1(1, 7, 256 + 5)];
+    isa_ff.extend_from_slice(&exp_mrt0_done(6, 7, 7, 7));
+    isa_ff.push(S_ENDPGM);
+    isa_ff.push(S_CODE_END);
+    let (dxbc_ff, dxil_ff) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &isa_ff,
+        &[
+            ("SV_Position", 1, 3, 0, 0xF, 0x7),
+            ("SV_IsFrontFace", 9, 1, 1, 0x1, 0x1),
+        ],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_ff = parse_dxbc_container(&dxbc_ff).expect("parse ff packing");
+    let ff_bytes = words_to_bytes(&isa_ff[..isa_ff.len() - 1]);
+    let ff_dec = gfx10::decode(&ff_bytes).expect("decode ff packing");
+    let ff_prog = ir::build(&ff_bytes, false, 256).expect("ir ff packing");
+    let ff_reads = collect_real_source_reads_inner(
+        &ff_prog,
+        &ff_dec,
+        ff_bytes.len(),
+        ShaderStage::Fragment,
+        &[],
+        &covered,
+    );
+    let (ff_inputs, ff_hw) = derive_stage_inputs_with_hw_vgprs(
+        &ff_prog,
+        &container_ff,
+        ShaderStage::Fragment,
+        &ff_reads.vgprs,
+        &ff_reads.sgprs,
+        None,
+        &unpacked_frag,
+    )
+    .expect("derive ff packing");
+    assert_eq!(ff_hw, Some(6));
+    assert_eq!(
+        ff_inputs.iter().map(|(_, i)| *i).collect::<Vec<_>>(),
+        vec![Input::Position(2), Input::FrontFace]
+    );
+    let spv_ff = compile_nobc_fssm_to_spirv(&container_ff, &dxil_ff, ShaderStage::Fragment, None)
+        .expect("FS rw=0x7 + SV_IsFrontFace should compile");
+    assert!(has_builtin(&spv_ff, 15), "expected FragCoord");
+    assert!(has_builtin(&spv_ff, 17), "expected FrontFacing");
+    validate_spirv_if_available(&spv_ff);
+
+    // 4. Negative: SV_Position (mask=0xF, rw=0x3) + SV_IsFrontFace must NOT expand to cover v5.
+    let mut isa_ff_oob = Vec::new();
+    isa_ff_oob.extend_from_slice(&exp_mrt0_done(5, 5, 5, 5));
+    isa_ff_oob.push(S_ENDPGM);
+    isa_ff_oob.push(S_CODE_END);
+    let (dxbc_ff_oob, dxil_ff_oob) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &isa_ff_oob,
+        &[
+            ("SV_Position", 1, 3, 0, 0xF, 0x3),
+            ("SV_IsFrontFace", 9, 1, 1, 0x1, 0x1),
+        ],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_ff_oob = parse_dxbc_container(&dxbc_ff_oob).expect("parse ff oob");
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&container_ff_oob, &dxil_ff_oob, ShaderStage::Fragment, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM fragment VGPR input mapping unavailable"
+        ))
+    ));
+}
+
+#[test]
+fn fragment_copied_barycentric_resolves_emits_entry_and_rejects_bad_defs() {
+    use crate::dxbc::parse_dxbc_container;
+    use crate::shader::SPIRV_MAGIC;
+
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let vop2 =
+        |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+    let vintrp = |op: u32, vdst: u32, attr: u32, chan: u32, vsrc: u32| {
+        0xC800_0000 | (vdst << 18) | (op << 16) | (attr << 10) | (chan << 8) | vsrc
+    };
+    let exp_mrt0_done = |v0: u32, v1: u32, v2: u32, v3: u32| {
+        [
+            0xF800_0000 | (1 << 11) | (0 << 4) | 0xF,
+            (v3 << 24) | (v2 << 16) | (v1 << 8) | v0,
+        ]
+    };
+    let unpacked_frag = UnpackedFssm {
+        stage: Some(ShaderStage::Fragment),
+        xbch_version: XBCH_VERSION,
+        fssm_version: FSSM_VERSION,
+        body_len: 0,
+        section_count: 0,
+        code_off: 0,
+        code_size: 0,
+        code_end: 0,
+        user_data: Vec::new(),
+        table1: Vec::new(),
+        raw: Vec::new(),
+        isa: Vec::new(),
+    };
+    let (dxbc_empty, _) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &[S_ENDPGM],
+        &[],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_empty = parse_dxbc_container(&dxbc_empty).expect("parse empty FS");
+    let (dxbc_pos, _) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &[S_ENDPGM],
+        &[("SV_Position", 1, 3, 0, 0xF, 0x3)],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_pos = parse_dxbc_container(&dxbc_pos).expect("parse pos FS");
+
+    // 1. Plain copy v_mov_b32 v14, v1 feeding v_interp_p2_f32 compiles cleanly
+    //    and emits BOTH entry barycentrics even when real_vgpr_reads omits them.
+    let mut isa_copy = vec![
+        vop1(1, 14, 256 + 1),  // v_mov_b32 v14, v1
+        vintrp(0, 4, 0, 0, 0), // v_interp_p1_f32 v4, v0, attr0.x
+        vintrp(1, 4, 0, 0, 14),
+    ];
+    isa_copy.extend_from_slice(&exp_mrt0_done(4, 4, 4, 4));
+    isa_copy.push(S_ENDPGM);
+    isa_copy.push(S_CODE_END);
+
+    let (dxbc_copy, dxil_copy) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &isa_copy,
+        &[("SV_Position", 1, 3, 0, 0xF, 0x3)],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_copy = parse_dxbc_container(&dxbc_copy).expect("parse copied bary");
+    let spv_copy =
+        compile_nobc_fssm_to_spirv(&container_copy, &dxil_copy, ShaderStage::Fragment, None)
+            .expect("copied barycentric shader should compile");
+    assert_eq!(spv_copy[0], SPIRV_MAGIC);
+    validate_spirv_if_available(&spv_copy);
+
+    let copy_bytes = words_to_bytes(&isa_copy[..isa_copy.len() - 1]);
+    let copy_prog = ir::build(&copy_bytes, false, 256).expect("ir copied bary");
+    let (copy_inputs, copy_hw) = derive_stage_inputs_with_hw_vgprs(
+        &copy_prog,
+        &container_pos,
+        ShaderStage::Fragment,
+        &BTreeSet::new(), // deliberately omit v0/v1
+        &BTreeSet::new(),
+        None,
+        &unpacked_frag,
+    )
+    .expect("resolved entry barycentrics must emit even if absent from real_vgpr_reads");
+    assert_eq!(copy_hw, Some(2));
+    assert!(copy_inputs.iter().any(|(_, i)| matches!(
+        i,
+        Input::Barycentric {
+            kind: Barycentric::PerspectiveCenter,
+            index: 0
+        }
+    )));
+    assert!(copy_inputs.iter().any(|(_, i)| matches!(
+        i,
+        Input::Barycentric {
+            kind: Barycentric::PerspectiveCenter,
+            index: 1
+        }
+    )));
+
+    // 2. f16 Valu forms with copied v0 and v1 resolve and emit both entry barycentrics.
+    let isa_f16_copy = words_to_bytes(&[
+        vop1(1, 14, 256 + 0), // v_mov_b32 v14, v0
+        vop1(1, 15, 256 + 1), // v_mov_b32 v15, v1
+        0xD742_0004,
+        0 | ((256 + 14) << 9), // v_interp_p1ll_f16 v4, v14, attr0.x
+        0xD75A_0004,
+        0 | ((256 + 15) << 9) | ((256 + 4) << 18), // v_interp_p2_f16 v4, v15, attr0.x, v4
+        0xF800_080F,
+        0x0404_0404,
+        S_ENDPGM,
+    ]);
+    let f16_prog = ir::build(&isa_f16_copy, false, 256).expect("ir f16 copy");
+    let (f16_inputs, f16_hw) = derive_stage_inputs_with_hw_vgprs(
+        &f16_prog,
+        &container_empty,
+        ShaderStage::Fragment,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        None,
+        &unpacked_frag,
+    )
+    .expect("f16 copied barycentrics should resolve");
+    assert_eq!(f16_hw, Some(2));
+    assert_eq!(f16_inputs.len(), 2);
+
+    // 3. Single-origin phi (both branches copy v1 into v14) resolves to v1.
+    let mut isa_single_phi = vec![
+        0xBF88_0002,           // s_cbranch_execz +2 -> else
+        vop1(1, 14, 256 + 1),  // then: v14 = v1
+        0xBF82_0001,           // s_branch +1 -> merge
+        vop1(1, 14, 256 + 1),  // else: v14 = v1
+        vintrp(0, 4, 0, 0, 0), // merge: p1 v0
+        vintrp(1, 4, 0, 0, 14),
+    ];
+    isa_single_phi.extend_from_slice(&exp_mrt0_done(4, 4, 4, 4));
+    isa_single_phi.push(S_ENDPGM);
+    isa_single_phi.push(S_CODE_END);
+    let (dxbc_sp, dxil_sp) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &isa_single_phi,
+        &[],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_sp = parse_dxbc_container(&dxbc_sp).expect("parse single-origin phi");
+    let spv_sp = compile_nobc_fssm_to_spirv(&container_sp, &dxil_sp, ShaderStage::Fragment, None)
+        .expect("single-origin phi barycentric copy should compile");
+    assert_eq!(spv_sp[0], SPIRV_MAGIC);
+    validate_spirv_if_available(&spv_sp);
+
+    // 4. Loop-carried invariant copy phi (v14 copied from v1 before loop) resolves to v1.
+    let mut isa_loop_phi = vec![
+        vop1(1, 14, 256 + 1),   // [0] v_mov_b32 v14, v1
+        vintrp(0, 4, 0, 0, 0),  // [1] loop: v_interp_p1_f32 v4, v0, attr0.x
+        vintrp(1, 4, 0, 0, 14), // [2] v_interp_p2_f32 v4, v14, attr0.x
+        0xBF89_FFFD,            // [3] s_cbranch_execnz -3 -> [1]
+    ];
+    isa_loop_phi.extend_from_slice(&exp_mrt0_done(4, 4, 4, 4));
+    isa_loop_phi.push(S_ENDPGM);
+    isa_loop_phi.push(S_CODE_END);
+    let loop_bytes = words_to_bytes(&isa_loop_phi[..isa_loop_phi.len() - 1]);
+    let loop_prog = ir::build(&loop_bytes, false, 256).expect("ir loop phi copy");
+    let (loop_inputs, loop_hw) = derive_stage_inputs_with_hw_vgprs(
+        &loop_prog,
+        &container_empty,
+        ShaderStage::Fragment,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        None,
+        &unpacked_frag,
+    )
+    .expect("loop-carried invariant copy phi should resolve to v1");
+    assert_eq!(loop_hw, Some(2));
+    assert_eq!(loop_inputs.len(), 2);
+
+    // 5. Negative cases: ambiguous multi-origin phi, non-copy ALU op, modified
+    //    v_mov_b32 (-v1), constant mov, and non-(v0, v1) entry all fail closed.
+    let neg_cases: [(&str, Vec<u32>); 6] = [
+        (
+            "ambiguous_multi_origin_phi",
+            vec![
+                0xBF88_0002,
+                vop1(1, 14, 256 + 0), // then: v14 = v0
+                0xBF82_0001,
+                vop1(1, 14, 256 + 1), // else: v14 = v1
+                vintrp(0, 4, 0, 0, 0),
+                vintrp(1, 4, 0, 0, 14),
+            ],
+        ),
+        (
+            "non_copy_alu",
+            vec![
+                vop2(0x03, 14, 256 + 1, 0), // v_add_f32 v14, v1, v0
+                vintrp(0, 4, 0, 0, 0),
+                vintrp(1, 4, 0, 0, 14),
+            ],
+        ),
+        (
+            "negated_mov_e64",
+            vec![
+                0xD501_000E, // v_mov_b32_e64 v14, -v1
+                0x2000_0101,
+                vintrp(0, 4, 0, 0, 0),
+                vintrp(1, 4, 0, 0, 14),
+            ],
+        ),
+        (
+            "const_mov",
+            vec![
+                vop1(1, 14, 0xF2), // v_mov_b32 v14, 1.0
+                vintrp(0, 4, 0, 0, 0),
+                vintrp(1, 4, 0, 0, 14),
+            ],
+        ),
+        (
+            "non_v0_v1_entry",
+            vec![
+                vop1(1, 14, 256 + 2), // v_mov_b32 v14, v2
+                vintrp(0, 4, 0, 0, 0),
+                vintrp(1, 4, 0, 0, 14),
+            ],
+        ),
+        (
+            "swapped_bary_i",
+            vec![
+                vop1(1, 14, 256 + 1), // v_mov_b32 v14, v1 fed into p1!
+                vintrp(0, 4, 0, 0, 14),
+            ],
+        ),
+    ];
+    for (label, mut words) in neg_cases {
+        words.extend_from_slice(&exp_mrt0_done(4, 4, 4, 4));
+        words.push(S_ENDPGM);
+        let bytes = words_to_bytes(&words);
+        let dec = gfx10::decode(&bytes).unwrap_or_else(|e| panic!("decode neg {label}: {e}"));
+        let prog = ir::build(&bytes, false, 256).unwrap_or_else(|e| panic!("ir neg {label}: {e}"));
+        let reads = collect_real_source_reads_inner(
+            &prog,
+            &dec,
+            bytes.len(),
+            ShaderStage::Fragment,
+            &[],
+            &[false; FIRST_SPECIAL_SGPR as usize],
+        );
+        assert!(
+            matches!(
+                derive_stage_inputs_with_hw_vgprs(
+                    &prog,
+                    &container_empty,
+                    ShaderStage::Fragment,
+                    &reads.vgprs,
+                    &reads.sgprs,
+                    None,
+                    &unpacked_frag,
+                ),
+                Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM fragment barycentric VGPR layout unexpected"
+                ))
+            ),
+            "neg case {label} must fail closed with unexpected barycentric layout"
+        );
+    }
+
+    // 6. Pure cyclic phi (synthetic IR: v14_a = phi(v14_b), v14_b = phi(v14_a)) fails closed.
+    let base_bytes = words_to_bytes(&[vintrp(1, 4, 0, 0, 14), S_ENDPGM]);
+    let mut cyc_prog = ir::build(&base_bytes, false, 256).expect("ir base for pure cycle");
+    let v14_a = Value(9001);
+    let v14_b = Value(9002);
+    cyc_prog.inputs.retain(|&(r, _)| r != Reg::V(14));
+    cyc_prog.blocks[0].insts[0].reads = cyc_prog.blocks[0].insts[0]
+        .reads
+        .iter()
+        .map(|&(r, v)| if r == Reg::V(14) { (r, v14_a) } else { (r, v) })
+        .collect();
+    cyc_prog.blocks[0].phis.push(ir::Phi {
+        reg: Reg::V(14),
+        value: v14_a,
+        args: vec![v14_b],
+    });
+    cyc_prog.blocks[0].phis.push(ir::Phi {
+        reg: Reg::V(14),
+        value: v14_b,
+        args: vec![v14_a],
+    });
+    assert!(matches!(
+        derive_stage_inputs_with_hw_vgprs(
+            &cyc_prog,
+            &container_empty,
+            ShaderStage::Fragment,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            None,
+            &unpacked_frag,
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM fragment barycentric VGPR layout unexpected"
+        ))
+    ));
+}

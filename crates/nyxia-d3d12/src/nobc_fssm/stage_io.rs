@@ -56,6 +56,236 @@ pub(super) fn derive_stage_inputs(
     .map(|(inputs, _)| inputs)
 }
 
+fn operand_contains_vgpr(op: Operand, target: u8) -> bool {
+    matches!(
+        op,
+        Operand::Vector { reg, dwords }
+            if target >= reg && target < reg.saturating_add(dwords)
+    )
+}
+
+fn indexed_operand_contains_vgpr(op: Operand, vgprs: u16, target: u8) -> bool {
+    matches!(
+        op,
+        Operand::Vector { reg, .. }
+            if u16::from(target) >= u16::from(reg) && u16::from(target) < vgprs
+    )
+}
+
+/// Mirror `collect_real_source_reads` (and `gfx10_spv::ir::operand_reads`,
+/// which is `pub(crate)` upstream) across all `Fields` variants for VGPR
+/// source operands.
+///
+/// Preserves store/atomic data operands, address/index operands, implicit
+/// accumulator destinations (`v_fmac_*`, `v_pk_fmac_*`, `v_mac_*`,
+/// `v_dot*c_*`, `v_writelane_b32`, `v_interp_p2_f32`), and SDWA preserving
+/// writes (`dst_unused == 2`) as real reads so uninitialized destination reads
+/// continue to fail closed.
+fn inst_reads_vgpr_as_real_source(inst: &ir::Inst, vgprs: u16, target: u8) -> bool {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Valu(v) => {
+            let (src_indexed, dst_indexed) = match name {
+                "v_movrels_b32" => (true, false),
+                "v_movreld_b32" => (false, true),
+                "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32" => (true, true),
+                _ => (false, false),
+            };
+            if v.src.iter().enumerate().any(|(i, &op)| {
+                if i == 0 && src_indexed {
+                    indexed_operand_contains_vgpr(op, vgprs, target)
+                } else {
+                    operand_contains_vgpr(op, target)
+                }
+            }) {
+                return true;
+            }
+            if name == "v_movrels_b32" && target == 0 {
+                return true;
+            }
+            if let Some(d) = v.dst {
+                if name == "v_swap_b32" && operand_contains_vgpr(d, target) {
+                    return true;
+                }
+                if dst_indexed && indexed_operand_contains_vgpr(d, vgprs, target) {
+                    return true;
+                }
+                let is_implicit_dst_read = name.starts_with("v_fmac_")
+                    || name.starts_with("v_pk_fmac_")
+                    || name.starts_with("v_mac_")
+                    || matches!(
+                        name,
+                        "v_dot2c_f32_f16" | "v_dot4c_i32_i8" | "v_writelane_b32"
+                    )
+                    || v.sdwa.is_some_and(|s| s.dst_unused == 2);
+                if is_implicit_dst_read && operand_contains_vgpr(d, target) {
+                    return true;
+                }
+            }
+            false
+        }
+        Fields::Vintrp { dst, src, .. } => {
+            operand_contains_vgpr(*src, target)
+                || (name == "v_interp_p2_f32" && operand_contains_vgpr(*dst, target))
+        }
+        Fields::Buffer {
+            data,
+            addr,
+            rsrc,
+            soffset,
+            offen,
+            idxen,
+            ..
+        } => {
+            ((*offen || *idxen) && operand_contains_vgpr(*addr, target))
+                || operand_contains_vgpr(*rsrc, target)
+                || operand_contains_vgpr(*soffset, target)
+                || (data.is_some_and(|op| operand_contains_vgpr(op, target))
+                    && (name.contains("_store_") || name.contains("_atomic_")))
+        }
+        Fields::Image {
+            data,
+            addr,
+            rsrc,
+            sampler,
+            ..
+        } => {
+            ((name.contains("_store") || name.contains("_atomic_"))
+                && operand_contains_vgpr(*data, target))
+                || addr.iter().any(|&op| operand_contains_vgpr(op, target))
+                || operand_contains_vgpr(*rsrc, target)
+                || sampler.is_some_and(|op| operand_contains_vgpr(op, target))
+        }
+        Fields::Flat {
+            addr, data, saddr, ..
+        } => {
+            addr.is_some_and(|op| operand_contains_vgpr(op, target))
+                || data.is_some_and(|op| operand_contains_vgpr(op, target))
+                || saddr.is_some_and(|op| operand_contains_vgpr(op, target))
+        }
+        Fields::Ds { addr, data, .. } => {
+            addr.is_some_and(|op| operand_contains_vgpr(op, target))
+                || data.iter().any(|&op| operand_contains_vgpr(op, target))
+        }
+        Fields::Exp { src, .. } => src
+            .iter()
+            .flatten()
+            .any(|&op| operand_contains_vgpr(op, target)),
+        Fields::Smem {
+            data,
+            base,
+            soffset,
+            ..
+        } => {
+            operand_contains_vgpr(*base, target)
+                || operand_contains_vgpr(*soffset, target)
+                || (name.contains("_store_")
+                    && data.is_some_and(|op| operand_contains_vgpr(op, target)))
+        }
+        Fields::Sop { dst, src, .. } => {
+            src.iter().any(|&op| operand_contains_vgpr(op, target))
+                || (dst.is_some_and(|op| operand_contains_vgpr(op, target))
+                    && (name.starts_with("s_bitset")
+                        || name.starts_with("s_cmov")
+                        || matches!(name, "s_addk_i32" | "s_mulk_i32")))
+        }
+        Fields::Sopp { .. } => false,
+    }
+}
+
+enum BaryDef<'a> {
+    Copy(Value),
+    Phi(&'a [Value]),
+}
+
+fn plain_vgpr_mov_copy(inst: &ir::Inst) -> Option<(Value, Value)> {
+    if inst.name() != "v_mov_b32" {
+        return None;
+    }
+    let Fields::Valu(v) = &inst.fields else {
+        return None;
+    };
+    if v.neg != 0
+        || v.abs != 0
+        || v.neg_hi != 0
+        || v.opsel != 0
+        || v.opsel_hi != 0
+        || v.clamp
+        || v.omod != 0
+        || v.sdwa.is_some()
+        || v.dpp.is_some()
+    {
+        return None;
+    }
+    let Some(Operand::Vector {
+        reg: dst_reg,
+        dwords: 1,
+    }) = v.dst
+    else {
+        return None;
+    };
+    let [
+        Operand::Vector {
+            reg: src_reg,
+            dwords: 1,
+        },
+    ] = v.src.as_slice()
+    else {
+        return None;
+    };
+    let dst_val = inst.write(Reg::V(dst_reg))?;
+    let src_val = inst.read(Reg::V(*src_reg))?;
+    Some((dst_val, src_val))
+}
+
+/// Trace a barycentric operand SSA `Value` back through plain `v_mov_b32`
+/// copies and single-origin phis (with cycle guard) to its unique entry VGPR.
+fn resolve_bary_entry_vgpr(
+    start: Value,
+    entry_vgprs: &HashMap<Value, u8>,
+    defs: &HashMap<Value, BaryDef<'_>>,
+) -> Option<u8> {
+    fn walk(
+        val: Value,
+        entry_vgprs: &HashMap<Value, u8>,
+        defs: &HashMap<Value, BaryDef<'_>>,
+        visited: &mut HashSet<Value>,
+    ) -> Result<Option<u8>, ()> {
+        if let Some(&entry_r) = entry_vgprs.get(&val) {
+            return Ok(Some(entry_r));
+        }
+        if !visited.insert(val) {
+            return Ok(None);
+        }
+        match defs.get(&val) {
+            Some(BaryDef::Copy(src)) => walk(*src, entry_vgprs, defs, visited),
+            Some(BaryDef::Phi(args)) => {
+                if args.is_empty() {
+                    return Err(());
+                }
+                let mut found: Option<u8> = None;
+                for &arg in *args {
+                    if let Some(r) = walk(arg, entry_vgprs, defs, visited)? {
+                        match found {
+                            None => found = Some(r),
+                            Some(prev) if prev == r => {}
+                            Some(_) => return Err(()),
+                        }
+                    }
+                }
+                Ok(found)
+            }
+            None => Err(()),
+        }
+    }
+
+    let mut visited = HashSet::new();
+    match walk(start, entry_vgprs, defs, &mut visited) {
+        Ok(Some(r)) => Some(r),
+        _ => None,
+    }
+}
+
 /// Prove unmapped entry VGPRs at or above `hardware_vgprs` as uninitialized
 /// scratch registers.
 ///
@@ -208,8 +438,9 @@ fn compute_proven_scratch_vgprs(
                     continue;
                 };
                 // Ignore inactive-lane preserved destination old values on
-                // non-swap, non-indexed VALU writes when the register is not
-                // also read as a source operand (matching `collect_real_source_reads`).
+                // masked loads and non-swap, non-indexed writes when the VGPR
+                // is written by `inst` and is not a real source operand.
+                let is_written = inst.writes.iter().any(|&(wreg, _)| wreg == Reg::V(entry_r));
                 let is_inactive_lane_dst_old_val = !matches!(
                     name,
                     "v_swap_b32"
@@ -217,26 +448,9 @@ fn compute_proven_scratch_vgprs(
                         | "v_movrelsd_b32"
                         | "v_movrelsd_2_b32"
                         | "v_swaprel_b32"
-                ) && match &inst.fields {
-                    Fields::Valu(v) => {
-                        let in_dst = matches!(
-                            v.dst,
-                            Some(Operand::Vector { reg: d, dwords })
-                                if rreg == Reg::V(entry_r)
-                                    && entry_r >= d
-                                    && entry_r < d.saturating_add(dwords)
-                        );
-                        let in_src = v.src.iter().any(|op| {
-                            matches!(
-                                *op,
-                                Operand::Vector { reg: s, dwords }
-                                    if entry_r >= s && entry_r < s.saturating_add(dwords)
-                            )
-                        });
-                        in_dst && !in_src
-                    }
-                    _ => false,
-                };
+                ) && rreg == Reg::V(entry_r)
+                    && is_written
+                    && !inst_reads_vgpr_as_real_source(inst, program.vgprs, entry_r);
                 if is_inactive_lane_dst_old_val {
                     continue;
                 }
@@ -399,44 +613,100 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
             }
         }
         ShaderStage::Fragment => {
+            let mut entry_vgprs: HashMap<Value, u8> = HashMap::new();
+            for &(reg, val) in &program.inputs {
+                if let Reg::V(r) = reg {
+                    entry_vgprs.insert(val, r);
+                }
+            }
+            let mut bary_defs: HashMap<Value, BaryDef<'_>> = HashMap::new();
+            for block in &program.blocks {
+                for phi in &block.phis {
+                    if matches!(phi.reg, Reg::V(_)) {
+                        bary_defs.insert(phi.value, BaryDef::Phi(&phi.args));
+                    }
+                }
+                for inst in &block.insts {
+                    if let Some((dst_val, src_val)) = plain_vgpr_mov_copy(inst) {
+                        bary_defs.insert(dst_val, BaryDef::Copy(src_val));
+                    }
+                }
+            }
+
             let mut bary_i = BTreeSet::new();
             let mut bary_j = BTreeSet::new();
             for block in &program.blocks {
                 for inst in &block.insts {
                     let name = inst.name();
-                    match &inst.fields {
+                    let (is_i, src_reg) = match &inst.fields {
                         Fields::Vintrp {
                             src: Operand::Vector { reg, .. },
                             ..
                         } => match name {
-                            "v_interp_p1_f32" => {
-                                bary_i.insert(*reg);
-                            }
-                            "v_interp_p2_f32" => {
-                                bary_j.insert(*reg);
-                            }
-                            _ => {}
+                            "v_interp_p1_f32" => (true, *reg),
+                            "v_interp_p2_f32" => (false, *reg),
+                            _ => continue,
                         },
                         Fields::Valu(v) => match name {
-                            "v_interp_p1ll_f16" | "v_interp_p1lv_f16" => {
-                                if let Some(Operand::Vector { reg, .. }) = v.src.get(1) {
-                                    bary_i.insert(*reg);
-                                }
-                            }
-                            "v_interp_p2_f16" => {
-                                if let Some(Operand::Vector { reg, .. }) = v.src.get(1) {
-                                    bary_j.insert(*reg);
-                                }
-                            }
-                            _ => {}
+                            "v_interp_p1ll_f16" | "v_interp_p1lv_f16" => match v.src.get(1) {
+                                Some(Operand::Vector { reg, .. }) => (true, *reg),
+                                _ => continue,
+                            },
+                            "v_interp_p2_f16" => match v.src.get(1) {
+                                Some(Operand::Vector { reg, .. }) => (false, *reg),
+                                _ => continue,
+                            },
+                            _ => continue,
                         },
-                        _ => {}
+                        _ => continue,
+                    };
+                    let resolved = inst
+                        .read(Reg::V(src_reg))
+                        .and_then(|val| resolve_bary_entry_vgpr(val, &entry_vgprs, &bary_defs));
+                    let Some(entry_reg) = resolved else {
+                        let empty_mapped = HashMap::new();
+                        maybe_emit_fssm_vgpr_diag(
+                            stage,
+                            "fragment_bary_unexpected",
+                            real_vgpr_reads,
+                            &container.inputs,
+                            unpacked,
+                            program,
+                            &empty_mapped,
+                            None,
+                            Some((&bary_i, &bary_j)),
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM fragment barycentric VGPR layout unexpected",
+                        ));
+                    };
+                    if is_i {
+                        bary_i.insert(entry_reg);
+                    } else {
+                        bary_j.insert(entry_reg);
                     }
                 }
             }
             if bary_i.len() > 1 || bary_j.len() > 1 {
                 return Err(ShaderBridgeError::Unsupported(
                     "NOBC FSSM multiple barycentric pairs require SPI_PS_INPUT_ADDR",
+                ));
+            }
+            if !bary_i.iter().all(|&r| r == 0) || !bary_j.iter().all(|&r| r == 1) {
+                let empty_mapped = HashMap::new();
+                maybe_emit_fssm_vgpr_diag(
+                    stage,
+                    "fragment_bary_unexpected",
+                    real_vgpr_reads,
+                    &container.inputs,
+                    unpacked,
+                    program,
+                    &empty_mapped,
+                    None,
+                    Some((&bary_i, &bary_j)),
+                );
+                return Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM fragment barycentric VGPR layout unexpected",
                 ));
             }
             // Stage 1 assumption: without decoded `SPI_PS_INPUT_ADDR` metadata from
@@ -564,11 +834,45 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                     // barycentric pair (v0, v1). Even when no `v_interp_p1`/`p2`
                     // barycentrics are present, `SPI_PS_INPUT_ENA` still reserves
                     // `(v0, v1)` for `PERSP_CENTER`, placing system values at
-                    // `v2..` when `(v0, v1)` are unread and `v2` is read.
+                    // `v2..` when `(v0, v1)` are unread and any slot in
+                    // `2..(2 + sv_slot_count)` is read.
+                    //
+                    // Derive effective `pos_mask` before `sv_slot_count`: prefer
+                    // `read_write_mask` when non-zero (and keep it authoritative
+                    // whenever `SV_IsFrontFace` is present so `FrontFace` lands
+                    // at the exact next VGPR); when `SV_IsFrontFace` is absent
+                    // and a read lands beyond `read_write_mask` within
+                    // `el.mask & 0xF`, expand to `el.mask & 0xF`.
+                    let base_pos_mask = sv_position.map_or(0u8, |el| {
+                        if el.read_write_mask != 0 {
+                            el.read_write_mask & 0xF
+                        } else {
+                            el.mask & 0xF
+                        }
+                    });
+                    let full_pos_mask = sv_position.map_or(0u8, |el| el.mask & 0xF);
+                    let assume_base_2 = !mapped_vgprs.is_empty()
+                        || (!real_vgpr_reads.contains(&0) && !real_vgpr_reads.contains(&1));
+                    let base_slot_base = if assume_base_2 { 2u8 } else { 0u8 };
+                    let base_pos_slots = base_pos_mask.count_ones() as u8;
+                    let full_pos_slots = full_pos_mask.count_ones() as u8;
+                    let pos_mask = if sv_front_face.is_none()
+                        && full_pos_slots > base_pos_slots
+                        && (base_slot_base.saturating_add(base_pos_slots)
+                            ..base_slot_base.saturating_add(full_pos_slots))
+                            .any(|r| real_vgpr_reads.contains(&r))
+                    {
+                        full_pos_mask
+                    } else {
+                        base_pos_mask
+                    };
+                    let sv_slot_count =
+                        pos_mask.count_ones() as u8 + u8::from(sv_front_face.is_some());
                     let mut next_vgpr = if mapped_vgprs.is_empty() {
                         if !real_vgpr_reads.contains(&0)
                             && !real_vgpr_reads.contains(&1)
-                            && real_vgpr_reads.contains(&2)
+                            && (2u8..2u8.saturating_add(sv_slot_count))
+                                .any(|r| real_vgpr_reads.contains(&r))
                         {
                             2u8
                         } else {
@@ -577,15 +881,7 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                     } else {
                         2u8
                     };
-                    if let Some(el) = sv_position {
-                        // Prefer `read_write_mask` (components actually read in ISG1/ISGN)
-                        // when non-zero; fall back to `mask` only when `read_write_mask == 0`
-                        // so minimal synthetic signatures still work.
-                        let pos_mask = if el.read_write_mask != 0 {
-                            el.read_write_mask & 0xF
-                        } else {
-                            el.mask & 0xF
-                        };
+                    if sv_position.is_some() {
                         for ch in 0u8..4 {
                             if (pos_mask & (1 << ch)) != 0 {
                                 mapped_vgprs.insert(next_vgpr, Input::Position(ch));
@@ -608,9 +904,12 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
             let proven_scratch =
                 compute_proven_scratch_vgprs(program, real_vgpr_reads, &mapped_vgprs, hw_vgprs);
 
+            let mut emitted_vgprs = HashSet::new();
             for &reg in real_vgpr_reads {
                 if let Some(&input) = mapped_vgprs.get(&reg) {
-                    if let Some(val) = find_input(Reg::V(reg)) {
+                    if emitted_vgprs.insert(reg)
+                        && let Some(val) = find_input(Reg::V(reg))
+                    {
                         io_inputs.push((val, input));
                     }
                     continue;
@@ -632,6 +931,17 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                 return Err(ShaderBridgeError::Unsupported(
                     "NOBC FSSM fragment VGPR input mapping unavailable",
                 ));
+            }
+            // Ensure resolved entry barycentric registers are always emitted in
+            // `io_inputs` even when `real_vgpr_reads` did not directly list them
+            // (e.g. reached solely via copies or single-origin phis).
+            for &reg in bary_i.iter().chain(bary_j.iter()) {
+                if emitted_vgprs.insert(reg)
+                    && let Some(&input) = mapped_vgprs.get(&reg)
+                    && let Some(val) = find_input(Reg::V(reg))
+                {
+                    io_inputs.push((val, input));
+                }
             }
         }
         ShaderStage::Mesh => {
