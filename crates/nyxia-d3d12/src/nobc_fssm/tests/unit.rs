@@ -4564,6 +4564,127 @@ fn format_fssm_spv_err_cfg_summary_diamond_loop_and_caps() {
 }
 
 #[test]
+fn format_fssm_spv_err_cfg_summary_centers_window_around_late_err_block() {
+    let mk_block = |offset: usize, preds: Vec<usize>, exit: ir::Exit| ir::Block {
+        offset,
+        preds,
+        phis: Vec::new(),
+        insts: Vec::new(),
+        exit,
+    };
+
+    let total = 200usize;
+    let mut blocks = Vec::with_capacity(total);
+    for i in 0..total {
+        let exit = if i + 1 < total {
+            ir::Exit::Branch {
+                taken: i + 1,
+                not_taken: (i + 2).min(total - 1),
+            }
+        } else {
+            ir::Exit::End
+        };
+        let preds = if i == 0 { vec![] } else { vec![i - 1] };
+        blocks.push(mk_block(i * 0x10, preds, exit));
+    }
+    let program = ir::Program {
+        wave64: false,
+        vgprs: 0,
+        code: Vec::new(),
+        code_intervals: Vec::new(),
+        blocks,
+        inputs: Vec::new(),
+    };
+
+    // 200-block CFG with err_b=140 centers around *b140@ within 1500 chars.
+    let centered = format_fssm_spv_err_cfg_summary(&program, Some(140 * 0x10));
+    assert!(centered.len() <= 1500, "len={}", centered.len());
+    assert!(
+        centered.starts_with("blocks=200 err_b=140 [...(+"),
+        "unexpected prefix: {centered}"
+    );
+    assert!(centered.ends_with(']'));
+    assert!(centered.contains("*b140@0x8c0p1->141,142"), "{centered}");
+    assert!(centered.contains("b139@0x8b0p1->140,141"), "{centered}");
+    assert!(centered.contains("b141@0x8d0p1->142,143"), "{centered}");
+    assert!(!centered.contains("b0@"), "{centered}");
+    assert!(centered.contains("; ...(+"), "{centered}");
+    assert!(
+        !centered.contains('/') && !centered.contains('\\') && !centered.contains('\n'),
+        "{centered}"
+    );
+    assert_eq!(
+        centered,
+        format_fssm_spv_err_cfg_summary(&program, Some(140 * 0x10))
+    );
+
+    // Tight max_chars where only *b140@ fits still preserves the failing block.
+    let exact_single = "blocks=200 err_b=140 [...(+140); *b140@0x8c0p1->141,142; ...(+59)]";
+    let tight_single = format_fssm_spv_err_cfg_summary_with_caps(
+        &program,
+        Some(140 * 0x10),
+        96,
+        exact_single.len(),
+    );
+    assert_eq!(tight_single, exact_single);
+    assert!(tight_single.len() <= exact_single.len());
+
+    // Ultra-tight max_chars that cannot fit a single entry falls back cleanly.
+    let ultra_tight = format_fssm_spv_err_cfg_summary_with_caps(&program, Some(140 * 0x10), 96, 40);
+    assert!(
+        ultra_tight.len() <= 40,
+        "len={}: {ultra_tight}",
+        ultra_tight.len()
+    );
+
+    // err_b at the very end fills remaining budget with predecessors and omits tail ellipsis.
+    let tail_err = format_fssm_spv_err_cfg_summary(&program, Some((total - 1) * 0x10));
+    assert!(tail_err.len() <= 1500, "len={}", tail_err.len());
+    assert!(
+        tail_err.starts_with("blocks=200 err_b=199 [...(+"),
+        "{tail_err}"
+    );
+    assert!(tail_err.contains("b198@0xc60p1->199,199"), "{tail_err}");
+    assert!(tail_err.ends_with("*b199@0xc70p1->end]"), "{tail_err}");
+    assert!(!tail_err.contains("; ...(+"), "{tail_err}");
+
+    // Block-cap-only centering allocates ~2/3 before and ~1/3 after err_b.
+    let block_capped =
+        format_fssm_spv_err_cfg_summary_with_caps(&program, Some(140 * 0x10), 10, 1500);
+    assert!(
+        block_capped.starts_with("blocks=200 err_b=140 [...(+134); "),
+        "{block_capped}"
+    );
+    assert!(block_capped.contains("b134@"), "{block_capped}");
+    assert!(!block_capped.contains("b133@"), "{block_capped}");
+    assert!(block_capped.contains("*b140@"), "{block_capped}");
+    assert!(block_capped.contains("b143@"), "{block_capped}");
+    assert!(!block_capped.contains("b144@"), "{block_capped}");
+    assert!(block_capped.ends_with("; ...(+56)]"), "{block_capped}");
+
+    // When the 0.. prefix already reaches err_b, start remains 0.
+    let early = format_fssm_spv_err_cfg_summary_with_caps(&program, Some(5 * 0x10), 10, 1500);
+    assert!(early.starts_with("blocks=200 err_b=5 [b0@"), "{early}");
+    assert!(early.contains("*b5@"), "{early}");
+    assert!(early.ends_with("; ...(+190)]"), "{early}");
+
+    // When max_chars (not max_blocks) omits err_b from the 0.. prefix, window centers on err_b.
+    let char_capped =
+        format_fssm_spv_err_cfg_summary_with_caps(&program, Some(140 * 0x10), 200, 250);
+    assert!(
+        char_capped.len() <= 250,
+        "len={}: {char_capped}",
+        char_capped.len()
+    );
+    assert!(
+        char_capped.starts_with("blocks=200 err_b=140 [...(+"),
+        "{char_capped}"
+    );
+    assert!(char_capped.contains("*b140@"), "{char_capped}");
+    assert!(!char_capped.contains("b0@"), "{char_capped}");
+}
+
+#[test]
 fn format_inst_operand_summary_covers_scalar_mask_valu_literal_and_attr() {
     let decode_words = |words: &[u32]| {
         let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
