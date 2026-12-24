@@ -4,7 +4,7 @@ Engineering and workflow guidance for Nyxia (`AGPL-3.0-or-later`).
 
 ## Clean-Room & License Wall
 
-Nyxia is strictly **clean-room `AGPL-3.0-or-later`**. It consumes the public MIT-licensed Gantry crates (`gfx10-spv`, `gantry-host-api`, `gantry-host`) at the pinned git revision in `Cargo.toml`/`Cargo.lock` (currently `265c022f88929e54e7525b60b3b2267696a2041e`) and public hardware/OS specifications only.
+Nyxia is strictly **clean-room `AGPL-3.0-or-later`**. It consumes the public MIT-licensed Gantry crates (`gfx10-spv`, `gantry-host-api`, `gantry-host`) at the pinned git revision in `Cargo.toml`/`Cargo.lock` (currently `d38c68f5d7ddfb14be8f523fdc1c0404f8b7e1c1`) and public hardware/OS specifications only.
 
 - **Never** copy source files, structs, shaders, captures, keys, or proprietary layouts from external emulators, private runtimes, or commercial titles.
 - **Never** commit game files, firmware, executables, GPU captures, or title names. Use synthetic fixtures and hand-assembled GFX10.3 machine words only.
