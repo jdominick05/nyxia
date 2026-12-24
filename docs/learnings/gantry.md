@@ -1,11 +1,11 @@
 # Pinned Gantry & `gfx10-spv` Learnings
 
-Verified against pinned Gantry rev `2ddc395eceaf19b03f05a4e64d7eaa66f0d3e6b0` (`Cargo.toml`/`Cargo.lock`). Re-verify entries whenever bumping the Gantry pin.
+Verified against pinned Gantry rev `be2aa204947fb78e18155d8e96235ad89799431d` (`Cargo.toml`/`Cargo.lock`). Re-verify entries whenever bumping the Gantry pin.
 
 ## Inspecting & Updating the Pin
 
 - **Gantry is not vendored here.** Run `cargo fetch --locked` first, then inspect `~/.cargo/git/checkouts/gantry-*/<rev>/`. To scope a bump, run `git log` / `git diff --stat <old>..<new>` inside the bare `~/.cargo/git/db/gantry-*/` repo — a targeted pin can silently carry unrelated `gfx10-spv` commits.
-- **Verify a pin against a release tag.** Annotated tags require dereferencing: `git ls-remote --tags https://github.com/jdominick05/gantry` and compare the `^{}` commit to `rev` in `Cargo.toml`/`Cargo.lock`. Note that `2ddc395eceaf19b03f05a4e64d7eaa66f0d3e6b0` sits ahead of `v0.1.0-alpha.2` (`d5e25580b0890fc720be26cd176360cddfbd6ab0`).
+- **Verify a pin against a release tag.** Annotated tags require dereferencing: `git ls-remote --tags https://github.com/jdominick05/gantry` and compare the `^{}` commit to `rev` in `Cargo.toml`/`Cargo.lock`. Note that `be2aa204947fb78e18155d8e96235ad89799431d` sits ahead of `v0.1.0-alpha.2` (`d5e25580b0890fc720be26cd176360cddfbd6ab0`).
 - **Missing upstream symbols locally.** `gfx10-spv` root-binding types (`SgprBinding`, `HeapBinding`, `TableLo`/`TableHi`/`TablePtr32`) live in `~/.cargo/git/checkouts/gantry-*/<rev>/crates/gfx10-spv/src/spirv/root.rs`. A repo-wide grep in Nyxia will not find them.
 
 ## `Context`, Validation & `Features`
@@ -32,7 +32,7 @@ Verified against pinned Gantry rev `2ddc395eceaf19b03f05a4e64d7eaa66f0d3e6b0` (`
 - **Depth-stencil initial states & `sampled` usage.** `VkHost` `texture_state` allows `ShaderResource` on depth-stencil textures only when `usage.sampled` is set, and picks `DepthReadSampled` vs `DepthRead` for `DepthStencilRead` based on `sampled`. `check_format_usage` requires the `SAMPLED_IMAGE` format feature whenever `sampled` is set.
 - **Root-table declaration vs bind.** `VkHost` `table()` rejects binds whose range count or counts differ from the declared signature, and `root_layout_of` allocates 2 push dwords per declared range (`vkhost/roots.rs`). Keep declared ranges and binds in lockstep.
 - **Graphics subgroup sizes.** `GraphicsPipelineDesc` has no subgroup-size field; use `GraphicsPipelineDescEx` (`create_graphics_pipeline_ex`, already forwarded by `SessionHostGpu`). Compute carries subgroup size directly on its desc.
-- **`VkPipelineCache` & `pipeline_metrics` are concrete-type only.** `VkHost::with_pipeline_cache`, `pipeline_cache_data`, and `pipeline_metrics` (`PipelineMetricsSnapshot`) are not on `HostGpu`, so `nyxia-app` retains an `Arc<VkHost>` past `SessionHostGpu` shutdown to seed/save cache bytes. `with_pipeline_cache` validates header vendor/device/UUID and swallows seeded-create errors (falling back to empty); `pipeline_cache_data` skips locking/idle-wait because the cache lacks `EXTERNALLY_SYNCHRONIZED`. `VkHost` also maintains bounded caches for `Module::scan` metadata and lease-guarded `VkShaderModule` handles (bypassing the cache for oversize modules or when leased entries fill the budget).
+- **`VkPipelineCache` & `pipeline_metrics` are concrete-type only.** `VkHost::with_pipeline_cache`, `pipeline_cache_data`, `pipeline_cache_dirty`, and `pipeline_metrics` (`PipelineMetricsSnapshot`) are not on `HostGpu`, so `nyxia-app` retains an `Arc<VkHost>` past `SessionHostGpu` shutdown to seed/save cache bytes and capture `VkPipelineCreationFeedback` metrics. `with_pipeline_cache` validates header vendor/device/UUID and swallows seeded-create errors (falling back to empty); `pipeline_cache_data` skips locking/idle-wait because the cache lacks `EXTERNALLY_SYNCHRONIZED` and clears the `pipeline_cache_dirty()` generation epoch captured before reading (so check `pipeline_cache_dirty()` *before* fetching). `VkHost` also maintains bounded BLAKE3 O(1) LRU caches for `Module::scan` metadata and lease-guarded `VkShaderModule` handles (bypassing the cache for oversize modules or when leased entries fill the budget), and shares `VkPipelineLayout`s across pipelines.
 
 ## `gfx10-spv` IR, Roots & Policy Gates
 

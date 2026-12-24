@@ -217,6 +217,7 @@ pub(crate) fn build_launch_probe_summary(
         dstorage,
         pipeline_cache: telemetry.pipeline_cache_summary.clone(),
         shader_cache: telemetry.shader_cache_summary.clone(),
+        vk_pipeline_feedback: None,
     }
 }
 
