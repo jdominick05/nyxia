@@ -24,6 +24,7 @@ use crate::graphics_pso_registry::GraphicsPsoRegistryGuard;
 use crate::host_handle::{
     DeferredHostHandleReaper, OwnedComputePipeline, OwnedGraphicsPipeline, OwnedRootSignature,
 };
+pub use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
 use crate::pipeline_flight::{FlightRole, SingleFlightMap};
 use crate::root_sig::RootParamMeta;
 use crate::trace::{
@@ -195,6 +196,9 @@ pub(crate) enum MaterializeKind {
     Eager,
     /// Lazy creation at bind or draw time.
     Demand,
+    /// Background prewarm job: same single-flight path as a demand bind, but no guest thread
+    /// waits on it, so it never records a stall.
+    Prewarm,
 }
 
 #[derive(Default)]
@@ -322,7 +326,7 @@ impl GraphicsPipelineTemplate {
             topology,
             MaterializeKind::Demand,
         )
-        .map(|owned| owned.id())
+        .map(|(owned, _)| owned.id())
     }
 
     /// Resolve or lazily compile an owning [`OwnedGraphicsPipeline`] for `topology`,
@@ -345,11 +349,29 @@ impl GraphicsPipelineTemplate {
         topology: PrimitiveTopology,
         kind: MaterializeKind,
     ) -> GpuResult<Arc<OwnedGraphicsPipeline>> {
+        self.materialize_owned_role(host, reaper, topology, kind)
+            .map(|(owned, _)| owned)
+    }
+
+    /// Like [`Self::materialize_owned`], also reporting how the call obtained the pipeline.
+    pub(crate) fn materialize_owned_role(
+        &self,
+        host: &Arc<dyn HostGpu>,
+        reaper: &Arc<DeferredHostHandleReaper>,
+        topology: PrimitiveTopology,
+        kind: MaterializeKind,
+    ) -> GpuResult<(Arc<OwnedGraphicsPipeline>, FlightRole)> {
         let (owner_host, owner_reaper) = match self.owned_root_signature.as_ref() {
             Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
             None => (host, reaper),
         };
         self.materialize(host.as_ref(), owner_host, owner_reaper, topology, kind)
+    }
+
+    /// Whether the `topology` variant already has a materialized host pipeline (never compiles).
+    #[must_use]
+    pub(crate) fn is_variant_materialized(&self, topology: PrimitiveTopology) -> bool {
+        self.variants.flights.get(&topology).is_some()
     }
 
     /// Mark this canonical template as bound at least once (first call only feeds the
@@ -372,7 +394,7 @@ impl GraphicsPipelineTemplate {
         owner_reaper: &Arc<DeferredHostHandleReaper>,
         topology: PrimitiveTopology,
         kind: MaterializeKind,
-    ) -> GpuResult<Arc<OwnedGraphicsPipeline>> {
+    ) -> GpuResult<(Arc<OwnedGraphicsPipeline>, FlightRole)> {
         let started = Instant::now();
         let result = self.variants.flights.get_or_materialize(topology, || {
             let created = self.create_variant(host, topology)?;
@@ -390,7 +412,7 @@ impl GraphicsPipelineTemplate {
                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             );
         }
-        result.map(|(owned, _)| owned)
+        result
     }
 
     /// Create the host pipeline for `topology` (never called with any lock held).
@@ -448,19 +470,6 @@ pub struct UnavailablePsoInfo {
     pub reason: &'static str,
 }
 
-/// Owned mesh-only pipeline state (`MS` + `PS`, no vertex stage or IA).
-///
-/// Field declaration order guarantees `owned_pipeline` drops (retiring the host
-/// `GraphicsPipelineId`) before `owned_root_signature` drops (retiring the
-/// effective host `RootSignatureId`).
-pub struct MeshPipelineState {
-    /// Owning host graphics pipeline handle for this mesh pipeline.
-    pub owned_pipeline: Arc<OwnedGraphicsPipeline>,
-    /// Shared ownership of the effective root signature (`base` or augmented with
-    /// inline static samplers), dropping strictly after `owned_pipeline`.
-    pub owned_root_signature: Option<Arc<OwnedRootSignature>>,
-}
-
 /// Create a host mesh pipeline, calling [`HostGpu::create_mesh_pipeline_ex`] when
 /// either stage requests an explicit subgroup size or any extended field differs
 /// from [`MeshPipelineDescEx::new`]'s defaults.
@@ -497,12 +506,12 @@ pub(crate) fn create_host_mesh_pipeline(
 /// Pipeline kind stored in [`PipelineState`].
 #[derive(Clone)]
 pub enum PipelineKind {
-    /// Compute pipeline.
-    Compute(ComputePipelineId),
+    /// Compute pipeline (deferred host creation behind a canonically shared template).
+    Compute(Arc<ComputePipelineTemplate>),
     /// Graphics pipeline (supports per-topology variants via `IASetPrimitiveTopology`).
     Graphics(Arc<GraphicsPipelineTemplate>),
     /// Mesh-only graphics pipeline (`MS` + `PS`, no vertex stage).
-    Mesh(Arc<MeshPipelineState>),
+    Mesh(Arc<MeshPipelineTemplate>),
     /// Observable Xbox-origin fallback when shader translation, SPIR-V word
     /// budget, or host pipeline creation failed.
     Unavailable(UnavailablePsoInfo),
@@ -3568,8 +3577,8 @@ pub fn parse_spirv_unbounded_psb_bitcast(words: &[u32]) -> bool {
 
 /// Inner state of `ID3D12PipelineState`.
 ///
-/// Field declaration order ensures pipeline handles (`kind` /
-/// `owned_compute_pipeline`) drop before `owned_root_signature`.
+/// Field declaration order ensures pipeline handles (`kind`) drop before
+/// `owned_root_signature`.
 #[repr(C, align(16))]
 pub struct PipelineState {
     /// 16-byte-aligned zeroed 32-byte inline header pad mapped to COM object offsets
@@ -3581,9 +3590,6 @@ pub struct PipelineState {
     pub host: Arc<dyn HostGpu>,
     /// Pipeline handle/template.
     pub kind: PipelineKind,
-    /// Shared RAII owner for compute pipelines (retired to `DeferredHostHandleReaper`
-    /// when the last `Arc` across this PSO and any command list drops).
-    pub(crate) owned_compute_pipeline: Option<Arc<OwnedComputePipeline>>,
     /// Shared RAII owner for the effective root signature (`base` or augmented with
     /// inline static samplers) kept alive for the lifetime of this PSO.
     pub(crate) owned_root_signature: Option<Arc<OwnedRootSignature>>,
@@ -3600,18 +3606,6 @@ pub struct PipelineState {
     /// Whether the pipeline (compute, vertex, or fragment stage) executes `OpBitcast` from a
     /// non-`PhysicalStorageBuffer` value directly to a `PhysicalStorageBuffer` (`5349`) pointer.
     pub(crate) uses_unbounded_psb_bitcast: bool,
-    /// Set on the first bind of this PSO object; feeds the `pso_bound_unique_*` counters for
-    /// mesh and compute PSOs (graphics counts per canonical template instead).
-    bound_once: AtomicBool,
-}
-
-impl PipelineState {
-    /// Record the first bind of this PSO object for `stage` (idempotent).
-    pub(crate) fn note_first_bind(&self, stage: PsoStageKind) {
-        if !self.bound_once.swap(true, Ordering::Relaxed) {
-            crate::trace::record_pso_bound_unique(stage);
-        }
-    }
 }
 
 impl Drop for PipelineState {
@@ -3676,10 +3670,11 @@ pub fn new_compute_pipeline_with_meta(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
-            bound_once: AtomicBool::new(false),
             host,
-            kind: PipelineKind::Compute(id),
-            owned_compute_pipeline: Some(owned_compute),
+            kind: PipelineKind::Compute(Arc::new(ComputePipelineTemplate::from_materialized(
+                owned_compute,
+                None,
+            ))),
             owned_root_signature: None,
             root_params: None,
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
@@ -3742,15 +3737,32 @@ pub(crate) fn new_compute_pipeline_with_owner(
     root_params: Vec<RootParamMeta>,
     meta: ComputeSpirvMeta,
 ) -> ComPtr<ID3D12PipelineState> {
-    let id = owned_compute.id();
+    let template = Arc::new(ComputePipelineTemplate::from_materialized(
+        owned_compute,
+        owned_root_signature,
+    ));
+    new_compute_pipeline_with_shared_template(host, template, root_params, meta)
+}
+
+/// Wrap a (possibly canonically shared) [`ComputePipelineTemplate`] together with its
+/// root-signature parameter metadata and parsed SPIR-V compute metadata in a **distinct**
+/// `ID3D12PipelineState` COM object.
+///
+/// Several COM objects may share one template, so guest `Release` only drops this object's
+/// strong reference; the template (and its host pipeline) lives until the last owner drops.
+pub(crate) fn new_compute_pipeline_with_shared_template(
+    host: Arc<dyn HostGpu>,
+    template: Arc<ComputePipelineTemplate>,
+    root_params: Vec<RootParamMeta>,
+    meta: ComputeSpirvMeta,
+) -> ComPtr<ID3D12PipelineState> {
+    let owned_root_signature = template.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
-            bound_once: AtomicBool::new(false),
             host,
-            kind: PipelineKind::Compute(id),
-            owned_compute_pipeline: Some(owned_compute),
+            kind: PipelineKind::Compute(template),
             owned_root_signature,
             root_params: Some(Arc::new(root_params)),
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
@@ -3775,10 +3787,8 @@ pub fn new_graphics_pipeline(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
-            bound_once: AtomicBool::new(false),
             host,
             kind: PipelineKind::Graphics(Arc::new(template)),
-            owned_compute_pipeline: None,
             owned_root_signature,
             root_params: None,
             workgroup_size: [1, 1, 1],
@@ -3818,10 +3828,8 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
-            bound_once: AtomicBool::new(false),
             host,
             kind: PipelineKind::Graphics(template),
-            owned_compute_pipeline: None,
             owned_root_signature,
             root_params: Some(Arc::new(root_params)),
             workgroup_size: [1, 1, 1],
@@ -3831,11 +3839,36 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
     )
 }
 
-/// Wrap a [`MeshPipelineState`] together with its root-signature parameter metadata and
+/// Wrap a [`MeshPipelineTemplate`] together with its root-signature parameter metadata and
 /// SPIR-V bytecode slices (for PSB/BDA provenance scanning) in an `ID3D12PipelineState`.
 pub fn new_mesh_pipeline_with_root_params(
     host: Arc<dyn HostGpu>,
-    mesh: MeshPipelineState,
+    mesh: MeshPipelineTemplate,
+    ms_words: &[u32],
+    ps_words: &[u32],
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
+    new_mesh_pipeline_from_shared_template(host, Arc::new(mesh), ms_words, ps_words, root_params)
+}
+
+/// Wrap a (possibly canonically shared) [`MeshPipelineTemplate`] in a **distinct**
+/// `ID3D12PipelineState` COM object, scanning the template's own SPIR-V words.
+///
+/// Several COM objects may share one template, so guest `Release` only drops this object's
+/// strong reference; the template (and its host pipeline) lives until the last owner drops.
+pub(crate) fn new_mesh_pipeline_with_shared_template(
+    host: Arc<dyn HostGpu>,
+    template: Arc<MeshPipelineTemplate>,
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
+    let ms_words = Arc::clone(&template.ms_words);
+    let ps_words = Arc::clone(&template.ps_words);
+    new_mesh_pipeline_from_shared_template(host, template, &ms_words, &ps_words, root_params)
+}
+
+fn new_mesh_pipeline_from_shared_template(
+    host: Arc<dyn HostGpu>,
+    mesh: Arc<MeshPipelineTemplate>,
     ms_words: &[u32],
     ps_words: &[u32],
     root_params: Vec<RootParamMeta>,
@@ -3850,10 +3883,8 @@ pub fn new_mesh_pipeline_with_root_params(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
-            bound_once: AtomicBool::new(false),
             host,
-            kind: PipelineKind::Mesh(Arc::new(mesh)),
-            owned_compute_pipeline: None,
+            kind: PipelineKind::Mesh(mesh),
             owned_root_signature,
             root_params: Some(Arc::new(root_params)),
             workgroup_size: [1, 1, 1],
@@ -3872,10 +3903,8 @@ pub fn new_unavailable_pipeline(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
-            bound_once: AtomicBool::new(false),
             host,
             kind: PipelineKind::Unavailable(info),
-            owned_compute_pipeline: None,
             owned_root_signature: None,
             root_params: None,
             workgroup_size: [1, 1, 1],
@@ -3951,7 +3980,7 @@ unsafe extern "win64" fn stub_get_cached_blob(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use gantry_host_api::command::{
         Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
@@ -3972,6 +4001,7 @@ mod tests {
         BufferId, CommandListId, DescriptorHeapId, FenceId, HeapId, SwapchainId, TextureId,
         TextureViewId,
     };
+    use std::sync::atomic::AtomicUsize;
 
     #[derive(Debug, PartialEq, Eq)]
     enum RecordedCreateCall {
@@ -3989,36 +4019,55 @@ mod tests {
 
     type CreateHook = Arc<dyn Fn(PrimitiveTopology) + Send + Sync>;
 
-    struct RecordingPipelineHost {
+    pub(crate) struct RecordingPipelineHost {
         inner: MockHost,
         calls: Mutex<Vec<RecordedCreateCall>>,
         fail_ex_with: Mutex<Option<ExPipelineRule>>,
         /// Invoked (with no host lock held) at the start of every plain graphics create.
         plain_create_hook: Mutex<Option<CreateHook>>,
         fail_plain: AtomicBool,
+        /// Number of `create_mesh_pipeline[_ex]` calls.
+        pub(crate) mesh_creates: AtomicUsize,
+        /// Marker word (second SPIR-V word) of every compute create, in call order.
+        pub(crate) compute_creates: Mutex<Vec<u32>>,
+        /// Invoked (with no host lock held) at the start of every mesh / compute create.
+        pub(crate) mesh_create_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        pub(crate) compute_create_hook: Mutex<Option<Arc<dyn Fn(u32) + Send + Sync>>>,
+        pub(crate) fail_mesh: AtomicBool,
+        pub(crate) fail_compute: AtomicBool,
     }
 
     impl RecordingPipelineHost {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 inner: MockHost::new(),
                 calls: Mutex::new(Vec::new()),
                 fail_ex_with: Mutex::new(None),
                 plain_create_hook: Mutex::new(None),
                 fail_plain: AtomicBool::new(false),
+                mesh_creates: AtomicUsize::new(0),
+                compute_creates: Mutex::new(Vec::new()),
+                mesh_create_hook: Mutex::new(None),
+                compute_create_hook: Mutex::new(None),
+                fail_mesh: AtomicBool::new(false),
+                fail_compute: AtomicBool::new(false),
             }
         }
 
         fn with_ex_rule(
             rule: impl Fn(&GraphicsPipelineDescEx<'_>) -> Option<GpuError> + Send + 'static,
         ) -> Self {
-            Self {
-                inner: MockHost::new(),
-                calls: Mutex::new(Vec::new()),
-                fail_ex_with: Mutex::new(Some(Box::new(rule))),
-                plain_create_hook: Mutex::new(None),
-                fail_plain: AtomicBool::new(false),
-            }
+            let host = Self::new();
+            *host.fail_ex_with.lock().unwrap() = Some(Box::new(rule));
+            host
+        }
+
+        pub(crate) fn mesh_create_count(&self) -> usize {
+            self.mesh_creates.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn compute_create_markers(&self) -> Vec<u32> {
+            self.compute_creates.lock().unwrap().clone()
         }
 
         fn take_calls(&self) -> Vec<RecordedCreateCall> {
@@ -4142,7 +4191,46 @@ mod tests {
             &self,
             desc: &ComputePipelineDesc<'_>,
         ) -> GpuResult<ComputePipelineId> {
+            let marker = match desc.shader.code {
+                ShaderCode::Spirv(words) => words.get(1).copied().unwrap_or(0),
+                ShaderCode::Dxil(_) => 0,
+            };
+            self.compute_creates.lock().unwrap().push(marker);
+            let hook = self.compute_create_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(marker);
+            }
+            if self.fail_compute.load(Ordering::SeqCst) {
+                return Err(GpuError::OutOfMemory);
+            }
             self.inner.create_compute_pipeline(desc)
+        }
+        fn create_mesh_pipeline(
+            &self,
+            desc: &MeshPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.mesh_creates.fetch_add(1, Ordering::SeqCst);
+            let hook = self.mesh_create_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+            if self.fail_mesh.load(Ordering::SeqCst) {
+                return Err(GpuError::OutOfMemory);
+            }
+            // The mock has no mesh pipelines: back the handle with an equivalent plain pipeline.
+            let gfx = GraphicsPipelineDesc {
+                root_signature: desc.root_signature,
+                vertex: ShaderDesc::new(ShaderStage::Vertex, desc.mesh.code, "main"),
+                fragment: desc.fragment,
+                vertices: &[],
+                topology: PrimitiveTopology::TriangleList,
+                render_targets: desc.render_targets,
+                depth_format: desc.depth_format,
+                depth: desc.depth,
+                raster: desc.raster,
+                sample_count: desc.sample_count,
+            };
+            self.inner.create_graphics_pipeline(&gfx)
         }
         fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
             self.inner.destroy_compute_pipeline(pipeline);

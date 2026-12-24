@@ -363,6 +363,11 @@ pub(crate) fn milestones_summary_from_snapshot(
         pso_demand_compile_us_max: snapshot.pso.demand_compile_us_max,
         pso_demand_compile_hist_buckets: snapshot.pso.demand_compile_hist,
         pso_deferred_create_errors: snapshot.pso.deferred_create_errors,
+        pso_prewarm_enqueued: snapshot.pso.prewarm_enqueued,
+        pso_prewarm_completed: snapshot.pso.prewarm_completed,
+        pso_prewarm_deduped_or_already_ready: snapshot.pso.prewarm_deduped_or_already_ready,
+        pso_prewarm_dropped: snapshot.pso.prewarm_dropped,
+        pso_prewarm_failed: snapshot.pso.prewarm_failed,
     }
 }
 

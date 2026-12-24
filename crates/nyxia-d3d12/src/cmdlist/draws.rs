@@ -5,7 +5,7 @@ use crate::heap::CpuDescriptorSlot;
 use crate::pipeline::{ID3D12PipelineState, PipelineKind};
 use crate::resource::DirtyState;
 use crate::trace::{
-    PsoStageKind, PsoTraceStage, trace_cmdlist_set_pso_null, trace_cmdlist_topo_fallback,
+    PsoTraceStage, trace_cmdlist_set_pso_null, trace_cmdlist_topo_fallback,
     trace_va_translate_miss_with_span,
 };
 use crate::types::{
@@ -1014,6 +1014,15 @@ pub(super) unsafe extern "win64" fn cmd_om_set_stencil_ref(this: *mut c_void, st
 }
 }
 
+/// Whether the command list has been closed (brief recording-lock read, never held across a compile).
+fn is_recording_closed(obj: &ID3D12GraphicsCommandList) -> bool {
+    obj.state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .closed
+}
+
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, pso_ptr: *mut c_void) {
     // SAFETY: Valid command list pointer.
@@ -1025,41 +1034,82 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
         trace_cmdlist_set_pso_null(pso_ptr.is_null());
         return;
     };
-    // Deferred graphics host pipelines (Option B) compile here, at first bind, with NO command
-    // list recording lock held: resolve the effective topology under a brief lock, release it,
-    // then materialize single-flight. The materializing thread never takes any recording lock,
-    // so waiting on another thread's compile of the same template cannot form a lock cycle.
-    let mut prepared_gfx = if let PipelineKind::Graphics(tmpl) = &pso.state.kind {
-        let wanted_topo = {
-            let rec = obj
-                .state
-                .recording
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if rec.closed {
+    // Deferred host pipelines (Option B) compile here, at first bind, with NO command list
+    // recording lock held: resolve what is needed under a brief lock, release it, then
+    // materialize single-flight. The materializing thread never takes any recording lock, so
+    // waiting on another thread's compile of the same template cannot form a lock cycle.
+    // Prewarm workers use the very same single-flight path, so a bind racing a prewarm job
+    // coalesces into one compile.
+    let mut prepared_gfx = None;
+    let mut prepared_mesh = None;
+    let mut prepared_compute = None;
+    match &pso.state.kind {
+        PipelineKind::Graphics(tmpl) => {
+            let wanted_topo = {
+                let rec = obj
+                    .state
+                    .recording
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if rec.closed {
+                    return;
+                }
+                rec.topology.unwrap_or(tmpl.base_topology)
+            };
+            prepared_gfx = Some(tmpl.get_or_create_owned(
+                &obj.state.host,
+                &obj.state.deferred_host_handle_reaper,
+                wanted_topo,
+            ));
+        }
+        PipelineKind::Mesh(mesh) => {
+            if is_recording_closed(obj) {
                 return;
             }
-            rec.topology.unwrap_or(tmpl.base_topology)
-        };
-        Some(tmpl.get_or_create_owned(
-            &obj.state.host,
-            &obj.state.deferred_host_handle_reaper,
-            wanted_topo,
-        ))
-    } else {
-        None
-    };
+            prepared_mesh = Some(
+                mesh.get_or_create_owned(&obj.state.host, &obj.state.deferred_host_handle_reaper),
+            );
+        }
+        PipelineKind::Compute(tmpl) => {
+            if is_recording_closed(obj) {
+                return;
+            }
+            prepared_compute = Some(
+                tmpl.get_or_create_owned(&obj.state.host, &obj.state.deferred_host_handle_reaper),
+            );
+        }
+        PipelineKind::Unavailable(_) => {}
+    }
     let mut rec = obj
         .state
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     match &pso.state.kind {
-        PipelineKind::Compute(id) => {
-            let id = *id;
+        PipelineKind::Compute(tmpl) => {
             if rec.closed {
                 return;
             }
+            // Consume the prepared materialization result BEFORE touching the segment so a
+            // failure is always counted and latched, even when no segment can be opened.
+            let owned = match prepared_compute.take() {
+                Some(Ok(owned)) => owned,
+                Some(Err(e)) => {
+                    // Fail closed: latch the recording error (surfaces at `Close`) and drop the
+                    // previous compute binding so no later `Dispatch` can run a stale pipeline.
+                    // Never bind a placeholder pipeline.
+                    crate::trace::record_pso_deferred_create_error();
+                    rec.record_err_for("SetPipelineState", Err(e));
+                    rec.compute_pso = None;
+                    rec.compute_workgroup_size = [1, 1, 1];
+                    rec.compute_pso_uses_unrooted_bda = false;
+                    rec.compute_pso_uses_unbounded_psb_bitcast = false;
+                    rec.compute_root.pso_params = None;
+                    return;
+                }
+                None => return,
+            };
+            let id = owned.id();
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Compute) {
                 let r = obj.state.host.bind_compute_pipeline(cmd, id);
                 if r.is_err() {
@@ -1068,7 +1118,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 }
                 rec.push_replay_op(ReplayOp::BindComputePipeline(id));
             }
-            pso.state.note_first_bind(PsoStageKind::Compute);
+            tmpl.note_bound();
             rec.unavailable_compute_pso = None;
             rec.compute_root.pso_params = pso.state.root_params.clone();
             rec.compute_workgroup_size = pso.state.workgroup_size;
@@ -1076,12 +1126,10 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_pso_uses_unbounded_psb_bitcast = pso.state.uses_unbounded_psb_bitcast;
             let changed = rec.compute_pso.as_ref().map(|p| p.id()) != Some(id);
             if changed {
-                rec.compute_pso = pso.state.owned_compute_pipeline.clone();
+                rec.compute_pso = Some(Arc::clone(&owned));
                 rec.compute_root.dirty = true;
             }
-            if let Some(owned) = pso.state.owned_compute_pipeline.as_ref() {
-                rec.retain_compute_pipeline(owned);
-            }
+            rec.retain_compute_pipeline(&owned);
             if let Some(rs_owner) = pso.state.owned_root_signature.as_ref() {
                 rec.retain_root_signature(rs_owner);
             }
@@ -1146,8 +1194,24 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 return;
             }
             crate::trace::record_mesh_pso_bind();
-            pso.state.note_first_bind(PsoStageKind::Mesh);
-            let pipe_id = mesh.owned_pipeline.id();
+            // Consume the prepared materialization result BEFORE touching the segment so a
+            // failure is always counted and latched, even when no segment can be opened.
+            let pipe_id = match prepared_mesh.take() {
+                Some(Ok(owned)) => owned.id(),
+                Some(Err(e)) => {
+                    // Fail closed: latch the recording error (surfaces at `Close`) and drop the
+                    // previous graphics binding so a guest ignoring `Close()` can never draw
+                    // (including `DispatchMesh` and its indirect form) against a stale
+                    // pipeline. Never bind a placeholder pipeline.
+                    crate::trace::record_pso_deferred_create_error();
+                    rec.record_err_for("SetPipelineState", Err(e));
+                    rec.graphics_pso = None;
+                    rec.bound_graphics_variant = None;
+                    return;
+                }
+                None => return,
+            };
+            mesh.note_bound();
             let pso_changed = !matches!(
                 rec.graphics_pso.as_ref(),
                 Some(BoundGraphicsPso::Mesh(cur)) if Arc::ptr_eq(cur, mesh)

@@ -444,6 +444,23 @@ pub struct DeviceState {
     /// Canonical graphics PSO registry sharing one [`GraphicsPipelineTemplate`] among identical
     /// translated PSOs (every guest `Create*` still gets a distinct COM object).
     pub(crate) graphics_pso_registry: crate::graphics_pso_registry::GraphicsPsoRegistry,
+    /// Canonical mesh PSO registry (same scheme as `graphics_pso_registry`).
+    pub(crate) mesh_pso_registry: crate::canonical_registry::CanonicalRegistry<
+        crate::mesh_compute_templates::MeshPsoCanonicalKey,
+        crate::mesh_compute_templates::MeshPipelineTemplate,
+    >,
+    /// Canonical compute PSO registry keyed by effective root signature, CS SPIR-V digest and CS
+    /// subgroup size.
+    pub(crate) compute_pso_registry: crate::canonical_registry::CanonicalRegistry<
+        crate::mesh_compute_templates::ComputePsoCanonicalKey,
+        crate::mesh_compute_templates::ComputePipelineTemplate,
+    >,
+    /// Bounded background prewarm pool (workers spawn lazily on the first accepted job and are
+    /// joined when the device state drops).
+    pub(crate) prewarm: crate::pipeline_prewarm::PipelinePrewarmPool,
+    /// `true` when `NYXIA_PREWARM_MESH=1` asks every newly created canonical mesh PSO to be
+    /// prewarmed in the background (A/B experiment hook; the default is demand-only).
+    pub(crate) prewarm_mesh: AtomicBool,
     /// `true` when `NYXIA_EAGER_PIPELINES=1` requested diagnostic eager host pipeline creation
     /// inside `CreateGraphicsPipelineState` instead of deferred demand materialization at the
     /// first bind/draw.
@@ -456,6 +473,9 @@ pub struct DeviceState {
 
 impl Drop for DeviceState {
     fn drop(&mut self) {
+        // Stop and join the prewarm workers first: they hold only the host and the reaper, and any
+        // template they release must retire into the reaper before it is drained below.
+        self.prewarm.shutdown();
         let this = self.com_this.load(Ordering::Acquire);
         if this != 0 {
             device_registry::unregister_device(this as *mut c_void);
@@ -555,16 +575,22 @@ impl Drop for DeviceState {
 }
 
 impl DeviceState {
-    /// Whether graphics VkPipeline creation is eager (NYXIA_EAGER_PIPELINES=1) instead of the
-    /// default deferred demand materialization at first bind/draw.
+    /// Whether host pipeline creation (graphics, mesh and compute) is eager
+    /// (`NYXIA_EAGER_PIPELINES=1`) instead of the default deferred demand materialization at
+    /// first bind/draw/dispatch.
     #[must_use]
     pub fn eager_pipelines(&self) -> bool {
         self.eager_pipelines.load(Ordering::Relaxed)
     }
 
-    /// Override eager graphics pipeline creation for this device (diagnostics and tests).
+    /// Override eager host pipeline creation for this device (diagnostics and tests).
     pub fn set_eager_pipelines(&self, eager: bool) {
         self.eager_pipelines.store(eager, Ordering::Relaxed);
+    }
+
+    /// Override the `NYXIA_PREWARM_MESH` experiment hook for this device (diagnostics and tests).
+    pub fn set_prewarm_mesh(&self, prewarm: bool) {
+        self.prewarm_mesh.store(prewarm, Ordering::Relaxed);
     }
 }
 
@@ -702,6 +728,12 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         Arc::clone(&device_timeline),
     ));
     upload_tracker.attach_deferred_texture_reaper(&deferred_texture_reaper);
+    let deferred_host_handle_reaper = Arc::new(DeferredHostHandleReaper::new());
+    let prewarm = crate::pipeline_prewarm::PipelinePrewarmPool::new(
+        Arc::clone(&host),
+        Arc::clone(&deferred_host_handle_reaper),
+        crate::pipeline_prewarm::PrewarmConfig::from_env(),
+    );
     let dev = ComObject::new(
         vtbl,
         DeviceState {
@@ -718,7 +750,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             deferred_texture_reaper,
             device_timeline,
             deferred_buffer_reaper,
-            deferred_host_handle_reaper: Arc::new(DeferredHostHandleReaper::new()),
+            deferred_host_handle_reaper,
             root_sig_owners: Arc::new(Mutex::new(HashMap::new())),
             event_signaler: event_signaler.clone(),
             virtual_allocation_query,
@@ -737,6 +769,12 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             active_host_imports,
             inline_sampler_root_sigs: Mutex::new(HashMap::new()),
             graphics_pso_registry: crate::graphics_pso_registry::GraphicsPsoRegistry::default(),
+            mesh_pso_registry: crate::canonical_registry::CanonicalRegistry::default(),
+            compute_pso_registry: crate::canonical_registry::CanonicalRegistry::default(),
+            prewarm,
+            prewarm_mesh: AtomicBool::new(crate::pipeline_prewarm::parse_prewarm_mesh(
+                std::env::var("NYXIA_PREWARM_MESH").ok().as_deref(),
+            )),
             eager_pipelines: AtomicBool::new(pipelines::eager_pipelines_from_env()),
             com_this: AtomicUsize::new(0),
         },

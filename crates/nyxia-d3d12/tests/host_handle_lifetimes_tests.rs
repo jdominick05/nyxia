@@ -783,6 +783,7 @@ fn test1_root_sig_released_before_pso_bind_and_execute_succeeds() {
 fn test2_psos_released_after_bind_before_root_calls_and_execute_succeeds() {
     let host = Arc::new(LifetimeTrackingHost::new());
     let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    dev.state.set_eager_pipelines(true);
     let spirv = minimal_spirv_bytes();
 
     let rs = create_root_sig_com(&dev, sample_root_params());
@@ -798,12 +799,16 @@ fn test2_psos_released_after_bind_before_root_calls_and_execute_succeeds() {
     let heaps = [sv_heap];
     let gpu0 = heap_gpu_handle(sv_heap);
 
-    let cs_a_id = match unsafe { &*(cs_a as *const ID3D12PipelineState) }.state.kind {
-        nyxia_d3d12::pipeline::PipelineKind::Compute(id) => id,
+    let cs_a_id = match &unsafe { &*(cs_a as *const ID3D12PipelineState) }.state.kind {
+        nyxia_d3d12::pipeline::PipelineKind::Compute(t) => t
+            .materialized_id()
+            .expect("eager compute pso is materialized at create time"),
         _ => panic!("expected compute pso"),
     };
-    let cs_b_id = match unsafe { &*(cs_b as *const ID3D12PipelineState) }.state.kind {
-        nyxia_d3d12::pipeline::PipelineKind::Compute(id) => id,
+    let cs_b_id = match &unsafe { &*(cs_b as *const ID3D12PipelineState) }.state.kind {
+        nyxia_d3d12::pipeline::PipelineKind::Compute(t) => t
+            .materialized_id()
+            .expect("eager compute pso is materialized at create time"),
         _ => panic!("expected compute pso"),
     };
 
@@ -959,6 +964,7 @@ fn test4_device_drop_with_failing_wait_idle_destroys_zero_handles() {
 fn test5_set_pipeline_state_rollback_preserves_prior_compute_binding_on_error() {
     let host = Arc::new(LifetimeTrackingHost::new());
     let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    dev.state.set_eager_pipelines(true);
     let spirv = minimal_spirv_bytes();
 
     let rs_a = create_root_sig_com(
@@ -979,12 +985,16 @@ fn test5_set_pipeline_state_rollback_preserves_prior_compute_binding_on_error() 
     );
     let cs_a = create_compute_pso_com(&dev, rs_a, &spirv);
     let cs_b = create_compute_pso_com(&dev, rs_b, &spirv);
-    let cs_a_id = match unsafe { &*(cs_a as *const ID3D12PipelineState) }.state.kind {
-        nyxia_d3d12::pipeline::PipelineKind::Compute(id) => id,
+    let cs_a_id = match &unsafe { &*(cs_a as *const ID3D12PipelineState) }.state.kind {
+        nyxia_d3d12::pipeline::PipelineKind::Compute(t) => t
+            .materialized_id()
+            .expect("eager compute pso is materialized at create time"),
         _ => panic!("expected compute pso"),
     };
-    let cs_b_id = match unsafe { &*(cs_b as *const ID3D12PipelineState) }.state.kind {
-        nyxia_d3d12::pipeline::PipelineKind::Compute(id) => id,
+    let cs_b_id = match &unsafe { &*(cs_b as *const ID3D12PipelineState) }.state.kind {
+        nyxia_d3d12::pipeline::PipelineKind::Compute(t) => t
+            .materialized_id()
+            .expect("eager compute pso is materialized at create time"),
         _ => panic!("expected compute pso"),
     };
 

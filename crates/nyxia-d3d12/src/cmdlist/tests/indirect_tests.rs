@@ -825,13 +825,14 @@ fn execute_indirect_single_arg_draw_draw_indexed_mesh_and_replay() {
     };
     let mesh_pso = crate::pipeline::new_mesh_pipeline_with_root_params(
         Arc::clone(&host),
-        crate::pipeline::MeshPipelineState {
-            owned_pipeline: Arc::new(crate::host_handle::OwnedGraphicsPipeline::new_detached(
+        crate::pipeline::MeshPipelineTemplate::from_materialized(
+            gantry_host_api::RootSignatureId::new(0, 0),
+            Arc::new(crate::host_handle::OwnedGraphicsPipeline::new_detached(
                 Arc::clone(&host),
                 mesh_pipe_id,
             )),
-            owned_root_signature: None,
-        },
+            None,
+        ),
         &[],
         &[],
         Vec::new(),
@@ -5066,7 +5067,10 @@ fn multi_arg_execute_indirect_records_local_skip_events() {
         {
             let mut rec = cl.state.recording.lock().unwrap();
             rec.unavailable_compute_pso = None;
-            rec.compute_pso = cs_pso.state.owned_compute_pipeline.clone();
+            rec.compute_pso = match &cs_pso.state.kind {
+                crate::pipeline::PipelineKind::Compute(t) => t.materialized(),
+                _ => None,
+            };
             rec.compute_pso_uses_unrooted_bda = true;
             rec.compute_pso_uses_unbounded_psb_bitcast = false;
         }

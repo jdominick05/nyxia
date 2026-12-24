@@ -1040,6 +1040,8 @@ struct ReplayTestHost {
     fail_draw_after_create: AtomicUsize,
     fail_next_draw: AtomicBool,
     fail_graphics_pipeline: AtomicBool,
+    fail_compute_pipeline: AtomicBool,
+    fail_mesh_pipeline: AtomicBool,
     wait_idle_calls: AtomicUsize,
     created_count: AtomicUsize,
     destroyed_count: AtomicUsize,
@@ -1077,6 +1079,8 @@ impl ReplayTestHost {
             fail_draw_after_create: AtomicUsize::new(0),
             fail_next_draw: AtomicBool::new(false),
             fail_graphics_pipeline: AtomicBool::new(false),
+            fail_compute_pipeline: AtomicBool::new(false),
+            fail_mesh_pipeline: AtomicBool::new(false),
             wait_idle_calls: AtomicUsize::new(0),
             created_count: AtomicUsize::new(0),
             destroyed_count: AtomicUsize::new(0),
@@ -1294,7 +1298,36 @@ impl HostGpu for ReplayTestHost {
         &self,
         desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
     ) -> GpuResult<ComputePipelineId> {
+        if self.fail_compute_pipeline.load(Ordering::Relaxed) {
+            return Err(GpuError::Unsupported("synthetic compute pipeline failure"));
+        }
         self.inner.create_compute_pipeline(desc)
+    }
+    fn create_mesh_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::MeshPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        if self.fail_mesh_pipeline.load(Ordering::Relaxed) {
+            return Err(GpuError::Unsupported("synthetic mesh pipeline failure"));
+        }
+        // The mock has no mesh pipelines: back the handle with an equivalent plain pipeline.
+        self.inner
+            .create_graphics_pipeline(&gantry_host_api::pipeline::GraphicsPipelineDesc {
+                root_signature: desc.root_signature,
+                vertex: gantry_host_api::pipeline::ShaderDesc::new(
+                    gantry_host_api::pipeline::ShaderStage::Vertex,
+                    desc.mesh.code,
+                    "main",
+                ),
+                fragment: desc.fragment,
+                vertices: &[],
+                topology: PrimitiveTopology::TriangleList,
+                render_targets: desc.render_targets,
+                depth_format: desc.depth_format,
+                depth: desc.depth,
+                raster: desc.raster,
+                sample_count: desc.sample_count,
+            })
     }
     fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
         self.inner.destroy_compute_pipeline(pipeline);
@@ -8480,4 +8513,205 @@ fn deferred_graphics_pipeline_failure_at_bind_latches_close_error_without_placeh
     assert!(delta.pso.materialized[0] >= 1);
     assert!(delta.pso.bound_unique[0] >= 1);
     assert!(delta.pso.host_pipeline_create_us[0] > 0 || delta.pso.demand_compile_us_total > 0);
+}
+
+#[test]
+fn deferred_compute_pipeline_failure_at_bind_latches_close_error_and_gates_dispatch() {
+    use crate::pipeline::{
+        ComputePipelineTemplate, ComputeSpirvMeta, PipelineKind,
+        new_compute_pipeline_with_shared_template,
+    };
+    use crate::trace::snapshot_gpu_execution_milestones;
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let new_list = || {
+        new_command_list(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            Arc::new(BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            std::ptr::null_mut(),
+        )
+        .expect("create command list")
+    };
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let make_pso = |marker: u32| {
+        new_compute_pipeline_with_shared_template(
+            Arc::clone(&host_dyn),
+            Arc::new(ComputePipelineTemplate::new(
+                rs_id,
+                Arc::new(vec![0x0723_0203, marker]),
+                None,
+                None,
+                None,
+            )),
+            Vec::new(),
+            ComputeSpirvMeta::default(),
+        )
+    };
+    let good = make_pso(1);
+    let bad = make_pso(2);
+    let template_of = |pso: &crate::pipeline::ID3D12PipelineState| match &pso.state.kind {
+        PipelineKind::Compute(t) => Arc::clone(t),
+        _ => panic!("expected compute pipeline"),
+    };
+    let (good_t, bad_t) = (template_of(&good), template_of(&bad));
+    assert!(!good_t.is_materialized(), "host pipeline is deferred");
+
+    let before = snapshot_gpu_execution_milestones();
+    let cl = new_list();
+    unsafe {
+        cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr());
+        super::draws::cmd_dispatch(cl.as_void_ptr(), 1, 1, 1);
+    }
+    assert!(
+        good_t.is_materialized(),
+        "first SetPipelineState compiled it"
+    );
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(delta.pso.demand_compile_count >= 1);
+    assert!(delta.pso.materialized[2] >= 1);
+    assert!(delta.pso.bound_unique[2] >= 1);
+
+    // The deferred host create fails at the next bind: the error is latched (surfaces at Close),
+    // the previous binding is dropped, and later dispatches are gated: nothing is dispatched
+    // with a stale or placeholder pipeline.
+    host.fail_compute_pipeline.store(true, Ordering::Relaxed);
+    let before = snapshot_gpu_execution_milestones();
+    unsafe {
+        cmd_set_pipeline_state(cl.as_void_ptr(), bad.as_void_ptr());
+        super::draws::cmd_dispatch(cl.as_void_ptr(), 1, 1, 1);
+        super::draws::cmd_dispatch(cl.as_void_ptr(), 2, 1, 1);
+    }
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(delta.pso.deferred_create_errors >= 1);
+    assert!(!bad_t.is_materialized());
+    assert!(cl.state.recording.lock().unwrap().compute_pso.is_none());
+    assert_eq!(
+        host.captured_dispatches.lock().unwrap().len(),
+        1,
+        "dispatches after the failed bind are gated"
+    );
+    assert_eq!(cl.state.last_recorded_error_op(), Some("SetPipelineState"));
+    assert_ne!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+
+    // Failures are not cached: once the host recovers the same PSO binds, compiles on demand and
+    // the list closes cleanly.
+    host.fail_compute_pipeline.store(false, Ordering::Relaxed);
+    let ok = new_list();
+    unsafe {
+        cmd_set_pipeline_state(ok.as_void_ptr(), bad.as_void_ptr());
+        super::draws::cmd_dispatch(ok.as_void_ptr(), 1, 1, 1);
+        assert_eq!(cmd_close(ok.as_void_ptr()), S_OK);
+    }
+    assert!(bad_t.is_materialized());
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn deferred_mesh_pipeline_failure_at_bind_latches_close_error_and_gates_mesh_draws() {
+    use crate::pipeline::{
+        MeshPipelineTemplate, PipelineKind, new_mesh_pipeline_with_shared_template,
+    };
+    use crate::trace::snapshot_gpu_execution_milestones;
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let new_list = || {
+        new_command_list(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            Arc::new(BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("create command list")
+    };
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let make_pso = |marker: u32| {
+        new_mesh_pipeline_with_shared_template(
+            Arc::clone(&host_dyn),
+            Arc::new(MeshPipelineTemplate::new(
+                rs_id,
+                Arc::new(vec![0x0723_0203, marker]),
+                Arc::new(vec![0x0723_0203, 9]),
+                vec![gantry_host_api::pipeline::RenderTargetState::new(
+                    Format::R8G8B8A8Unorm,
+                )],
+                None,
+                gantry_host_api::pipeline::DepthState::default(),
+                gantry_host_api::pipeline::RasterState::default(),
+                1,
+                None,
+                None,
+                None,
+                None,
+            )),
+            Vec::new(),
+        )
+    };
+    let good = make_pso(1);
+    let bad = make_pso(2);
+    let template_of = |pso: &crate::pipeline::ID3D12PipelineState| match &pso.state.kind {
+        PipelineKind::Mesh(t) => Arc::clone(t),
+        _ => panic!("expected mesh pipeline"),
+    };
+    let (good_t, bad_t) = (template_of(&good), template_of(&bad));
+    assert!(!good_t.is_materialized(), "host pipeline is deferred");
+
+    let before = snapshot_gpu_execution_milestones();
+    let cl = new_list();
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr()) };
+    assert!(
+        good_t.is_materialized(),
+        "first SetPipelineState compiled it"
+    );
+    assert!(matches!(
+        cl.state.recording.lock().unwrap().graphics_pso,
+        Some(BoundGraphicsPso::Mesh(_))
+    ));
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(delta.pso.demand_compile_count >= 1);
+    assert!(delta.pso.materialized[1] >= 1);
+    assert!(delta.pso.bound_unique[1] >= 1);
+
+    // Deferred host failure at the next mesh bind: latched at Close, the previous mesh binding is
+    // dropped (graphics_pso = None) so mesh draws, direct or indirect, fail closed instead of
+    // running with a stale pipeline, and no placeholder pipeline is bound.
+    host.fail_mesh_pipeline.store(true, Ordering::Relaxed);
+    let before = snapshot_gpu_execution_milestones();
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), bad.as_void_ptr()) };
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(delta.pso.deferred_create_errors >= 1);
+    assert!(!bad_t.is_materialized());
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        assert!(rec.graphics_pso.is_none());
+        assert!(rec.bound_graphics_variant.is_none());
+        let cmd = host_dyn
+            .create_command_list(CommandListKind::Graphics)
+            .expect("scratch segment");
+        assert_eq!(
+            rec.flush_graphics_root(&*host_dyn, cmd),
+            Err("no_graphics_pipeline"),
+            "DispatchMesh (direct and indirect) is gated on the bound graphics PSO"
+        );
+        host_dyn.destroy_command_list(cmd);
+    }
+    assert_eq!(cl.state.last_recorded_error_op(), Some("SetPipelineState"));
+    assert_ne!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+
+    host.fail_mesh_pipeline.store(false, Ordering::Relaxed);
+    let ok = new_list();
+    unsafe {
+        cmd_set_pipeline_state(ok.as_void_ptr(), bad.as_void_ptr());
+        assert_eq!(cmd_close(ok.as_void_ptr()), S_OK);
+    }
+    assert!(bad_t.is_materialized());
 }

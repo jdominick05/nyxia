@@ -253,13 +253,13 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// Successful guest `Create*PipelineState` calls returning a live compute PSO (independent of host materialization).
     #[serde(default)]
     pub(crate) pso_created_total_compute: u64,
-    /// Distinct canonical graphics pipeline templates created (graphics deduplicates; mesh/compute currently equal `pso_created_total`).
+    /// Distinct canonical graphics pipeline templates created (canonical-registry misses).
     #[serde(default)]
     pub(crate) pso_unique_canonical_graphics: u64,
-    /// Distinct canonical mesh pipeline templates created (graphics deduplicates; mesh/compute currently equal `pso_created_total`).
+    /// Distinct canonical mesh pipeline templates created (canonical-registry misses).
     #[serde(default)]
     pub(crate) pso_unique_canonical_mesh: u64,
-    /// Distinct canonical compute pipeline templates created (graphics deduplicates; mesh/compute currently equal `pso_created_total`).
+    /// Distinct canonical compute pipeline templates created (canonical-registry misses).
     #[serde(default)]
     pub(crate) pso_unique_canonical_compute: u64,
     /// Host pipeline objects created for graphics PSOs (one per materialized topology variant).
@@ -296,6 +296,21 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// Deferred host materialization failures latched as command-list recording errors.
     #[serde(default)]
     pub(crate) pso_deferred_create_errors: u64,
+    /// Background prewarm jobs accepted into the bounded queue.
+    #[serde(default)]
+    pub(crate) pso_prewarm_enqueued: u64,
+    /// Background prewarm jobs that led a host pipeline compile.
+    #[serde(default)]
+    pub(crate) pso_prewarm_completed: u64,
+    /// Prewarm requests that found the pipeline already materialized or in flight (coalesced).
+    #[serde(default)]
+    pub(crate) pso_prewarm_deduped_or_already_ready: u64,
+    /// Prewarm requests dropped because the bounded queue was full or shut down.
+    #[serde(default)]
+    pub(crate) pso_prewarm_dropped: u64,
+    /// Prewarm jobs whose host compile failed.
+    #[serde(default)]
+    pub(crate) pso_prewarm_failed: u64,
 }
 
 /// Live, peak, and cumulative lifecycle counters for a single host resource kind.
@@ -1701,6 +1716,11 @@ mod tests {
                     "pso_materialized_compute",
                     "pso_materialized_graphics",
                     "pso_materialized_mesh",
+                    "pso_prewarm_completed",
+                    "pso_prewarm_deduped_or_already_ready",
+                    "pso_prewarm_dropped",
+                    "pso_prewarm_enqueued",
+                    "pso_prewarm_failed",
                     "pso_stream_rejects",
                     "pso_stream_rejects_amp_mesh",
                     "pso_stream_rejects_depth_bounds",
@@ -1948,6 +1968,11 @@ mod tests {
             pso_demand_compile_us_max: 3_000,
             pso_demand_compile_hist_buckets: std::array::from_fn(|i| i as u64),
             pso_deferred_create_errors: 2,
+            pso_prewarm_enqueued: 9,
+            pso_prewarm_completed: 5,
+            pso_prewarm_deduped_or_already_ready: 3,
+            pso_prewarm_dropped: 1,
+            pso_prewarm_failed: 0,
         };
         let rich_json = render_boot_summary_json(&rich).unwrap();
         let rich_decoded: BootProbeSummary = serde_json::from_str(&rich_json).unwrap();
