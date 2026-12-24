@@ -43,8 +43,9 @@ use crate::trace::{GpuExecutionMilestonesSnapshot, opaque_texture_id};
 use crate::types::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
 
 use decode::{
-    DecodedStats, FormatClass, convert_raw_to_export_rgba8, decode_region_stats, format_token,
-    inspect_format_spec, merge_depth_stats, sample_patch_regions,
+    DecodedStats, FormatClass, IntegerStats, convert_raw_to_export_rgba8, decode_region_stats,
+    format_token, inspect_format_spec, merge_depth_stats, merge_integer_stats,
+    sample_patch_regions,
 };
 use graph::{
     CapturedSkipEvent, FrameInspectReport, MAX_SKIP_BOUND_UAVS, PassRecord, PatchSampleReport,
@@ -1515,13 +1516,12 @@ fn target_role(t: &CapturedTexture) -> &'static str {
         "presented"
     } else if t.is_depth {
         "depth"
-    } else if matches!(
-        inspect_format_spec(t.format).map(|s| s.class),
-        Some(FormatClass::HdrFloat)
-    ) {
-        "hdr_color"
     } else {
-        "color"
+        match inspect_format_spec(t.format).map(|s| s.class) {
+            Some(FormatClass::HdrFloat) => "hdr_color",
+            Some(FormatClass::Integer) => "integer",
+            _ => "color",
+        }
     }
 }
 
@@ -1532,8 +1532,10 @@ fn png_priority_key(t: &CapturedTexture) -> (u8, std::cmp::Reverse<u64>, u64) {
         1
     } else if matches!(
         inspect_format_spec(t.format).map(|s| s.class),
-        Some(FormatClass::HdrFloat)
+        Some(FormatClass::HdrFloat | FormatClass::Integer)
     ) {
+        // Packed lighting/radiance UAVs (integer or HDR float) share the HDR tier so they are
+        // never starved by the `png_targets` cap behind LDR color targets.
         2
     } else {
         3
@@ -1655,6 +1657,7 @@ fn finalize_capture(
                 skip_reason: Some("not_2d_texture"),
                 patches: Vec::new(),
                 depth_summary: None,
+                integer_summary: None,
                 png_file: None,
                 png_skip_reason: Some("not_2d_texture"),
             });
@@ -1672,6 +1675,7 @@ fn finalize_capture(
                 skip_reason: Some("msaa"),
                 patches: Vec::new(),
                 depth_summary: None,
+                integer_summary: None,
                 png_file: None,
                 png_skip_reason: Some("msaa"),
             });
@@ -1689,6 +1693,7 @@ fn finalize_capture(
                 skip_reason: Some("unsupported_format"),
                 patches: Vec::new(),
                 depth_summary: None,
+                integer_summary: None,
                 png_file: None,
                 png_skip_reason: Some("unsupported_format"),
             });
@@ -1697,6 +1702,7 @@ fn finalize_capture(
 
         let mut patches = Vec::with_capacity(4);
         let mut depth_patches = Vec::new();
+        let mut integer_patches = Vec::new();
         let mut target_skip_reason: Option<&'static str> = None;
 
         for region in sample_patch_regions(target.width, target.height) {
@@ -1761,8 +1767,10 @@ fn finalize_capture(
                         target.format,
                     ) {
                         Ok(stats) => {
-                            if let DecodedStats::Depth(ref ds) = stats {
-                                depth_patches.push(ds.clone());
+                            match stats {
+                                DecodedStats::Depth(ref ds) => depth_patches.push(ds.clone()),
+                                DecodedStats::Integer(ref is) => integer_patches.push(is.clone()),
+                                DecodedStats::Color(_) => {}
                             }
                             patches.push(PatchSampleReport {
                                 name: region.name,
@@ -1801,6 +1809,8 @@ fn finalize_capture(
 
         let depth_refs: Vec<_> = depth_patches.iter().collect();
         let depth_summary = merge_depth_stats(&depth_refs);
+        let integer_refs: Vec<_> = integer_patches.iter().collect();
+        let integer_summary = merge_integer_stats(&integer_refs);
 
         reports.push(TargetReport {
             tex_id: oid,
@@ -1813,6 +1823,7 @@ fn finalize_capture(
             skip_reason: target_skip_reason,
             patches,
             depth_summary,
+            integer_summary,
             png_file: None,
             png_skip_reason: None,
         });
@@ -1882,6 +1893,7 @@ fn finalize_capture(
                         .set_tracked_texture_state(ResourceState::Common);
                     rep.tracked_state = ResourceState::Common;
                 }
+                let mut integer_max_abs: Option<[u64; 4]> = None;
                 let depth_range = if spec.class == FormatClass::Depth {
                     if let Ok(DecodedStats::Depth(full_depth)) = decode_region_stats(
                         &raw,
@@ -1901,6 +1913,23 @@ fn finalize_capture(
                 } else {
                     None
                 };
+                if spec.class == FormatClass::Integer {
+                    // Full-frame exact stats give the observed per-channel range for the log
+                    // scale (mirrors the depth path) and replace the patch-merged summary.
+                    integer_max_abs = if let Ok(DecodedStats::Integer(full)) = decode_region_stats(
+                        &raw,
+                        target.width,
+                        target.height,
+                        row_pitch as usize,
+                        target.format,
+                    ) {
+                        let range = full.max_abs();
+                        rep.integer_summary = Some(full);
+                        Some(range)
+                    } else {
+                        rep.integer_summary.as_ref().map(IntegerStats::max_abs)
+                    };
+                }
 
                 let rgba = match convert_raw_to_export_rgba8(
                     &raw,
@@ -1909,6 +1938,7 @@ fn finalize_capture(
                     row_pitch as usize,
                     target.format,
                     depth_range,
+                    integer_max_abs,
                 ) {
                     Ok(buf) => buf,
                     Err(reason) => {
