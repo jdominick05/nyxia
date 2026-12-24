@@ -1,13 +1,17 @@
 //! Root signatures, compute/graphics PSOs, pipeline-state streams, and SPIR-V word-budget helpers.
 
 use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT};
+use crate::compute_translation::{
+    COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR, ComputeMaterializerContext, PendingComputeTranslation,
+    get_or_create_augmented_root_signature_in, raw_bytecode_digest,
+};
 use crate::host_handle::{OwnedRootSignature, RetiringRootSignatureHost};
+use crate::mesh_compute_templates::ComputePsoCanonicalKey;
 use crate::pipeline::{
     ComputePipelineTemplate, GraphicsPipelineTemplate, GraphicsVariantCache, ID3D12PipelineState,
     MaterializeKind, MeshPipelineTemplate, UnavailablePsoInfo,
     new_compute_pipeline_with_shared_template, new_graphics_pipeline_with_shared_template,
     new_mesh_pipeline_with_shared_template, new_unavailable_pipeline,
-    parse_compute_spirv_meta_with_roots,
 };
 use crate::pipeline_usage::root_signature_content_digest;
 use crate::root_sig::{
@@ -23,8 +27,7 @@ use crate::trace::{
     record_successful_compute_pso, record_successful_graphics_pso, record_successful_mesh_pso,
     record_unavailable_pso_created, snapshot_gpu_execution_milestones, trace_create_pipeline_state,
     trace_create_root_signature_failure, trace_device_slot, trace_pso_diag,
-    trace_pso_host_err_detail, trace_pso_slow_compile, trace_pso_spirv_budget_exceeded,
-    trace_pso_stream_reject,
+    trace_pso_host_err_detail, trace_pso_spirv_budget_exceeded, trace_pso_stream_reject,
 };
 use crate::types::{
     D3D12_APPEND_ALIGNED_ELEMENT, D3D12_BLEND_DESC, D3D12_CACHED_PIPELINE_STATE,
@@ -176,8 +179,6 @@ pub(super) unsafe fn validate_compute_pipeline_state(
 /// creation before failing closed with `E_FAIL`.
 pub const DEFAULT_MAX_HOST_SPIRV_WORDS: usize = 1_000_000;
 
-const COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR: &str = "compiled_spirv_exceeds_budget";
-
 /// Parse the optional `NYXIA_MAX_SPIRV_WORDS` setting.
 ///
 /// Whitespace is trimmed before parsing as `usize`. A value of `0` disables the budget (unlimited);
@@ -215,6 +216,24 @@ pub fn parse_eager_pipelines(raw: Option<&str>) -> bool {
             "1" | "true" | "yes" | "on"
         )
     })
+}
+
+/// Parse the optional `NYXIA_EAGER_TRANSLATION` diagnostic override (same explicit-truthy rule as
+/// [`parse_eager_pipelines`]).
+///
+/// Only an explicit truthy value restores create-time SPIR-V translation inside
+/// `CreateComputePipelineState` on Xbox-origin devices; unset or anything else keeps the default
+/// deferred translation at first bind or prewarm. Windows-origin devices always translate at
+/// create.
+#[must_use]
+pub fn parse_eager_translation(raw: Option<&str>) -> bool {
+    parse_eager_pipelines(raw)
+}
+
+/// Read `NYXIA_EAGER_TRANSLATION` (default `false`).
+#[must_use]
+pub(super) fn eager_translation_from_env() -> bool {
+    parse_eager_translation(std::env::var("NYXIA_EAGER_TRANSLATION").ok().as_deref())
 }
 
 /// Read `NYXIA_EAGER_PIPELINES` (default `false`: deferred graphics `VkPipeline` creation).
@@ -263,30 +282,14 @@ pub(super) fn get_or_create_augmented_root_signature(
     rs_meta: &NyrsRootSignature,
     inline_samplers: &[InlineStaticSampler],
 ) -> gantry_host_api::GpuResult<(RootSignatureId, Option<Arc<OwnedRootSignature>>)> {
-    if inline_samplers.is_empty() {
-        return Ok((base_id, None));
-    }
-    let key = (rs_meta.encode(), inline_samplers.to_vec());
-    let mut cache = dev
-        .state
-        .inline_sampler_root_sigs
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if let Some(owned) = cache.get(&key) {
-        return Ok((owned.id(), Some(Arc::clone(owned))));
-    }
-    let id = rs_meta.create_augmented_on_host(dev.state.host.as_ref(), inline_samplers)?;
-    let content_digest = root_signature_content_digest(&key.0, inline_samplers);
-    let owned = Arc::new(
-        OwnedRootSignature::new(
-            Arc::clone(&dev.state.host),
-            id,
-            Arc::clone(&dev.state.deferred_host_handle_reaper),
-        )
-        .with_content_digest(content_digest),
-    );
-    cache.insert(key, Arc::clone(&owned));
-    Ok((id, Some(owned)))
+    get_or_create_augmented_root_signature_in(
+        &dev.state.host,
+        &dev.state.deferred_host_handle_reaper,
+        &dev.state.inline_sampler_root_sigs,
+        base_id,
+        rs_meta,
+        inline_samplers,
+    )
 }
 
 fn lookup_root_signature_owner(
@@ -345,137 +348,75 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
     let trace_on = d3d12_trace_enabled();
     let ordinal = (trace_on || crate::frame_inspect::is_enabled()).then(next_pso_ordinal);
     let started = trace_on.then(std::time::Instant::now);
-    let translate_timer = PsoPhaseTimer::translate(PsoStageKind::Compute);
-    let compiled = match dev
-        .state
-        .shader_cache
-        .get_or_compile_with_root_info_and_budget(
-            cs_bytes,
-            ShaderStage::Compute,
-            Some(rs_meta),
-            max_spirv_words,
-        ) {
-        Ok(res) => res,
-        Err(err) => {
-            let (category, error) = classify_shader_bridge_error(&err);
-            if let (Some(ord), Some(t0)) = (ordinal, started) {
-                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-                let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                trace_pso_diag(PsoDiagEvent {
-                    ordinal: ord,
-                    stage: PsoTraceStage::Compute,
-                    duration_us,
-                    cache_hit: false,
-                    category,
-                    error,
-                    ok_count,
-                });
-            }
-            return xbox_unavailable_or_fail(dev, PsoTraceStage::Compute, ordinal, error);
-        }
-    };
-    let exceeded_words = compiled.exceeded_budget_words.or_else(|| {
-        exceeds_host_spirv_word_budget(compiled.words.len(), max_spirv_words)
-            .then_some(compiled.words.len())
-    });
-    if let (Some(ord), Some(t0)) = (ordinal, started) {
-        let compile_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-        trace_pso_slow_compile(
-            ord,
-            PsoTraceStage::Compute,
-            compile_us,
-            exceeded_words.unwrap_or(compiled.words.len()),
-            compiled.required_subgroup_size,
-            compiled.cache_hit,
-        );
-    }
-    if let Some(word_count) = exceeded_words {
-        if let (Some(ord), Some(t0)) = (ordinal, started) {
-            let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-            let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-            trace_pso_spirv_budget_exceeded(
-                ord,
-                PsoTraceStage::Compute,
-                word_count,
+
+    // Identity is pre-translation (#783 Option A): the template is keyed by the raw guest
+    // bytecode digest and the base root signature, so a canonical hit never translates again and
+    // never copies the bytecode: the key is hashed from the borrowed guest slice and looked up
+    // first. Only a miss retains an owned copy (the guest slice cannot outlive this call).
+    // Translation itself runs through `ComputePipelineTemplate::resolve`: below for
+    // Windows-origin devices and the eager override, otherwise at first bind or in a prewarm job.
+    let cs_raw_digest = raw_bytecode_digest(cs_bytes);
+    let key = ComputePsoCanonicalKey::new(root_signature, cs_raw_digest, max_spirv_words);
+    // Canonical dedup: identical raw compute PSOs over the same base root signature share one
+    // template (and its host pipeline). The registry lock covers only the map operation, never
+    // a translation or a host pipeline create.
+    let (template, is_new_canonical) = match dev.state.compute_pso_registry.get(&key) {
+        Some(existing) => (existing, false),
+        None => {
+            let pending = PendingComputeTranslation {
+                raw_bytecode: Arc::from(cs_bytes),
+                rs_meta: rs_meta.clone(),
+                ctx: ComputeMaterializerContext {
+                    shader_cache: Arc::clone(&dev.state.shader_cache),
+                    host: Arc::clone(&dev.state.host),
+                    reaper: Arc::clone(&dev.state.deferred_host_handle_reaper),
+                    inline_sampler_root_sigs: Arc::clone(&dev.state.inline_sampler_root_sigs),
+                },
+            };
+            let candidate = ComputePipelineTemplate::new_pending(
+                root_signature,
+                lookup_root_signature_owner(dev, root_signature),
+                pending,
+                cs_raw_digest,
                 max_spirv_words,
+                ordinal,
             );
-            trace_pso_diag(PsoDiagEvent {
-                ordinal: ord,
-                stage: PsoTraceStage::Compute,
-                duration_us,
-                cache_hit: compiled.cache_hit,
-                category: PsoFailureCategory::UnsupportedShader,
-                error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
-                ok_count,
-            });
-        }
-        return xbox_unavailable_or_fail(
-            dev,
-            PsoTraceStage::Compute,
-            ordinal,
-            COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
-        );
-    }
-    translate_timer.stop();
-    let (effective_root_signature, augmented_rs) = match get_or_create_augmented_root_signature(
-        dev,
-        root_signature,
-        &rs_meta,
-        &compiled.inline_static_samplers,
-    ) {
-        Ok(id) => id,
-        Err(err) => {
-            let err_name = classify_host_pipeline_error(&err);
-            if let (Some(ord), Some(t0)) = (ordinal, started) {
-                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-                let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                trace_pso_diag(PsoDiagEvent {
-                    ordinal: ord,
-                    stage: PsoTraceStage::Compute,
-                    duration_us,
-                    cache_hit: compiled.cache_hit,
-                    category: PsoFailureCategory::HostPipelineError,
-                    error: err_name,
-                    ok_count,
-                });
-            }
-            return xbox_unavailable_or_fail(dev, PsoTraceStage::Compute, ordinal, err_name);
+            // A racing create may still win the intern; `intern` re-checks under its lock.
+            candidate.intern_with_usage(&dev.state.compute_pso_registry, dev.state.usage_journal())
         }
     };
-    let effective_rs_owner =
-        augmented_rs.or_else(|| lookup_root_signature_owner(dev, root_signature));
-    let candidate = ComputePipelineTemplate::new(
-        effective_root_signature,
-        Arc::clone(&compiled.words),
-        compiled.required_subgroup_size,
-        ordinal,
-        effective_rs_owner,
-    );
-    // Canonical dedup: identical translated compute PSOs share one template (and its host
-    // pipeline). The registry lock covers only the map operation, never a host pipeline create.
-    let (template, is_new_canonical) =
-        candidate.intern_with_usage(&dev.state.compute_pso_registry, dev.state.usage_journal());
 
-    // Default: deferred (Option B). Translation, validation and dedup above already ran eagerly,
-    // so descriptor/translation errors stay deterministic; the host pipeline is materialized
-    // single-flight at first bind/dispatch (or by a prewarm job). `NYXIA_EAGER_PIPELINES=1`
-    // restores creation inside `CreateComputePipelineState`, including create-time host-failure
-    // reporting (and the Xbox unavailable fallback).
-    if dev.state.eager_pipelines.load(Ordering::Relaxed) {
-        if let Err(err) = template.materialize_owned(
-            &dev.state.host,
-            &dev.state.deferred_host_handle_reaper,
-            MaterializeKind::Eager,
-        ) {
+    // Windows-origin devices (and `NYXIA_EAGER_TRANSLATION=1` / `NYXIA_EAGER_PIPELINES=1`)
+    // translate inside `CreateComputePipelineState`, so malformed or over-budget shaders keep
+    // failing at create. `NYXIA_EAGER_PIPELINES=1` additionally creates the host pipeline here
+    // and reports create-time host failures (including the Xbox unavailable fallback).
+    // Otherwise the host pipeline stays deferred until first bind/dispatch or a prewarm job.
+    let eager_pipelines = dev.state.eager_pipelines.load(Ordering::Relaxed);
+    if !dev.state.defers_translation() {
+        let outcome = if eager_pipelines {
+            template
+                .materialize_owned(
+                    &dev.state.host,
+                    &dev.state.deferred_host_handle_reaper,
+                    MaterializeKind::Eager,
+                )
+                .map(|_| ())
+        } else {
+            template.resolve(MaterializeKind::Eager).map(|_| ())
+        };
+        if let Err(err) = outcome {
             let err_name = classify_host_pipeline_error(&err);
-            if let (Some(ord), Some(t0)) = (ordinal, started) {
+            // Translation, budget and root-signature failures were already traced by the
+            // translation leader; a host pipeline failure after a successful translation is
+            // reported here.
+            if let (Some(ord), Some(t0), Some(resolved)) = (ordinal, started, template.resolved()) {
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                 let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                 trace_pso_diag(PsoDiagEvent {
                     ordinal: ord,
                     stage: PsoTraceStage::Compute,
                     duration_us,
-                    cache_hit: compiled.cache_hit,
+                    cache_hit: resolved.cache_hit,
                     category: PsoFailureCategory::HostPipelineError,
                     error: err_name,
                     ok_count,
@@ -485,19 +426,21 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
         }
     }
 
-    // Count a new canonical template only once creation succeeded: a failed eager host create
-    // returned above and must not inflate `unique_canonical`.
+    // Count a new canonical template only once creation succeeded: a failed eager translation or
+    // host create returned above and must not inflate `unique_canonical`.
     if is_new_canonical {
         record_pso_unique_canonical(PsoStageKind::Compute);
-        // Persistent-usage prewarm: enqueue only what a previous session actually bound.
+        // Persistent-usage prewarm: enqueue only what a previous session actually bound. A
+        // deferred template is translated and materialized by the prewarm worker, off the guest
+        // thread and ahead of its first bind.
         crate::pipeline_usage::prewarm_compute_from_journal(
             &dev.state.prewarm,
             &template,
-            dev.state.eager_pipelines.load(Ordering::Relaxed),
+            eager_pipelines,
         );
     }
-    // `successful_compute_psos` counts successful guest creates; it does not imply the host
-    // pipeline exists yet (see `pso_materialized_compute`).
+    // `successful_compute_psos` counts successful guest creates; it implies neither that the
+    // shader was translated nor that the host pipeline exists yet (see `pso_materialized_compute`).
     let ok_count = record_successful_compute_pso();
     record_pso_created(PsoStageKind::Compute);
     if let (Some(ord), Some(t0)) = (ordinal, started) {
@@ -506,14 +449,16 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
             ordinal: ord,
             stage: PsoTraceStage::Compute,
             duration_us,
-            cache_hit: compiled.cache_hit,
+            cache_hit: template.resolved().is_some_and(|r| r.cache_hit),
             category: PsoFailureCategory::Ok,
             error: "none",
             ok_count,
         });
     }
-    let compute_meta =
-        parse_compute_spirv_meta_with_roots(&compiled.words, Some(&rs_meta.parameters));
+    // SPIR-V-derived metadata is known here only when translation already ran; a deferred PSO
+    // resolves it inside its single-flight leader and `PipelineState::compute_meta` reads it back
+    // from the template at bind, never from these placeholder defaults.
+    let compute_meta = template.resolved_meta().unwrap_or_default();
     Ok(new_compute_pipeline_with_shared_template(
         Arc::clone(&dev.state.host),
         template,
@@ -3921,6 +3866,10 @@ mod tests {
                 None,
                 origin,
             );
+            // Xbox-origin compute translation is deferred to first bind by default (#783); the
+            // eager override restores the create-time `Unavailable` fallback asserted here. The
+            // deferred budget path is covered by `xbox_deferred_compute_budget_*` below.
+            dev.state.set_eager_translation(true);
             let dvt = unsafe { &*dev.vtbl };
             let dp = dev.as_void_ptr();
 
@@ -6244,5 +6193,353 @@ mod tests {
         release_com(b);
         release_com(c);
         release_rs(rs_ptr);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Deferred compute SPIR-V translation (#783 Option A, stage 1)
+    // -----------------------------------------------------------------------------------------
+
+    fn device_with_origin(host: Arc<dyn HostGpu>, origin: DeviceOrigin) -> ComPtr<ID3D12Device> {
+        crate::device::create_device_with_callbacks_and_origin(
+            host, None, None, None, None, None, origin,
+        )
+    }
+
+    fn compute_misses(dev: &ComPtr<ID3D12Device>) -> u64 {
+        dev.state.shader_cache.stats().misses
+    }
+
+    #[test]
+    fn xbox_many_create_few_bind_translates_only_the_bound_compute_psos() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let host = Arc::new(PipelineRecordingHost::new(false));
+        let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let dev = device_with_origin(Arc::clone(&dyn_host), DeviceOrigin::Xbox);
+        assert!(
+            dev.state.defers_translation(),
+            "deferred is the Xbox default"
+        );
+        let rs_ptr = create_empty_rs(dev.as_void_ptr(), unsafe { &*dev.vtbl });
+
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+        let psos: Vec<*mut c_void> = (1..=20)
+            .map(|marker| create_compute_pso_words(&dev, rs_ptr, marker))
+            .collect();
+        let templates: Vec<_> = psos.iter().map(|p| compute_template_of(*p)).collect();
+
+        // Fresh cache, 20 distinct creates: nothing was translated or compiled.
+        let stats = dev.state.shader_cache.stats();
+        assert_eq!((stats.misses, stats.hits, stats.entries), (0, 0, 0));
+        assert!(host.compute_calls.lock().unwrap().is_empty());
+        assert!(
+            templates
+                .iter()
+                .all(|t| t.is_translation_pending() && !t.is_materialized())
+        );
+        assert_eq!(dev.state.compute_pso_registry.entry_count(), 20);
+        let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert!(delta.successful_compute_psos >= 20);
+        assert!(delta.pso.created_total[2] >= 20);
+        assert!(delta.pso.unique_canonical[2] >= 20);
+
+        // Bind (materialize) only two of them: exactly those two translate.
+        for idx in [3usize, 11] {
+            templates[idx]
+                .get_or_create_owned(&dev.state.host, &dev.state.deferred_host_handle_reaper)
+                .expect("demand materialize");
+        }
+        let stats = dev.state.shader_cache.stats();
+        assert_eq!(
+            (stats.misses, stats.entries),
+            (2, 2),
+            "only bound PSOs translate"
+        );
+        assert_eq!(host.compute_calls.lock().unwrap().len(), 2);
+        assert_eq!(
+            templates
+                .iter()
+                .filter(|t| t.is_translation_pending())
+                .count(),
+            18
+        );
+        let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert!(delta.pso.demand_compile_count >= 2);
+        assert!(delta.pso.materialized[2] >= 2);
+        // The translate phase timer ran inside the leader, so the work is still accounted.
+        assert!(delta.pso.shader_translate_us[2] > 0 || delta.pso.demand_compile_us_total > 0);
+
+        drop(templates);
+        for pso in psos {
+            release_com(pso);
+        }
+        release_rs(rs_ptr);
+    }
+
+    #[test]
+    fn eager_translation_override_restores_create_time_translation_on_xbox() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert!(!parse_eager_translation(None));
+        assert!(!parse_eager_translation(Some("0")));
+        assert!(parse_eager_translation(Some(" TRUE ")));
+
+        let host = Arc::new(PipelineRecordingHost::new(false));
+        let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let dev = device_with_origin(Arc::clone(&dyn_host), DeviceOrigin::Xbox);
+        let rs_ptr = create_empty_rs(dev.as_void_ptr(), unsafe { &*dev.vtbl });
+        dev.state.set_eager_translation(true);
+        assert!(dev.state.eager_translation() && !dev.state.defers_translation());
+
+        let a = create_compute_pso_words(&dev, rs_ptr, 1);
+        let b = create_compute_pso_words(&dev, rs_ptr, 1);
+        let c = create_compute_pso_words(&dev, rs_ptr, 2);
+        // Translation ran inside Create* (once per distinct raw shader), the host pipeline did
+        // not, and the resolved metadata is available before any bind.
+        assert_eq!(compute_misses(&dev), 2);
+        let ta = compute_template_of(a);
+        assert!(!ta.is_translation_pending() && ta.resolved_meta().is_some());
+        assert!(!ta.is_materialized());
+        assert!(host.compute_calls.lock().unwrap().is_empty());
+        assert!(Arc::ptr_eq(&ta, &compute_template_of(b)));
+        drop(ta);
+
+        // `NYXIA_EAGER_PIPELINES=1` implies eager translation without the dedicated flag.
+        let dev2 = device_with_origin(Arc::clone(&dyn_host), DeviceOrigin::Xbox);
+        assert!(!dev2.state.eager_translation());
+        dev2.state.set_eager_pipelines(true);
+        assert!(dev2.state.eager_translation() && !dev2.state.defers_translation());
+
+        release_com(a);
+        release_com(b);
+        release_com(c);
+        release_rs(rs_ptr);
+    }
+
+    #[test]
+    fn windows_origin_compute_create_translates_eagerly_and_fails_closed() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let host = Arc::new(PipelineRecordingHost::new(false));
+        let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let dev = device_with_origin(Arc::clone(&dyn_host), DeviceOrigin::Windows);
+        assert!(!dev.state.defers_translation());
+        let rs_ptr = create_empty_rs(dev.as_void_ptr(), unsafe { &*dev.vtbl });
+
+        let malformed = b"this is not a shader blob".to_vec();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: malformed.as_ptr() as *const c_void,
+                byte_length: malformed.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            ((*dev.vtbl).create_compute_pipeline_state)(
+                dev.as_void_ptr(),
+                &desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut out,
+            )
+        };
+        // Unchanged create-time failure mapping: every translation error is `E_FAIL`, and the
+        // translation really ran inside Create* (a cache miss, not a deferred no-op).
+        assert_eq!(hr, E_FAIL);
+        assert!(out.is_null());
+        assert_eq!(compute_misses(&dev), 1);
+        assert_eq!(dev.state.compute_pso_registry.entry_count(), 0);
+
+        // A valid shader translates at create, so its metadata exists before any bind.
+        let ok = create_compute_pso_words(&dev, rs_ptr, 7);
+        assert_eq!(compute_misses(&dev), 2);
+        assert!(compute_template_of(ok).resolved_meta().is_some());
+        release_com(ok);
+        release_rs(rs_ptr);
+    }
+
+    #[test]
+    fn xbox_deferred_compute_budget_failure_surfaces_at_materialization_and_latches() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let host = Arc::new(PipelineRecordingHost::new(false));
+        let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let dev = device_with_origin(Arc::clone(&dyn_host), DeviceOrigin::Xbox);
+        // Persisted identity ignores the session-configurable budget (below).
+        assert!(dev.state.attach_usage_journal(Arc::new(
+            crate::pipeline_usage::PipelineUsageJournal::from_file(
+                crate::pipeline_usage::UsageFile {
+                    session: 1,
+                    entries: Vec::new(),
+                },
+                8,
+            )
+        )));
+        let dvt = unsafe { &*dev.vtbl };
+        let rs_ptr = create_empty_rs(dev.as_void_ptr(), dvt);
+        let rs_obj = unsafe { &*(rs_ptr as *const ID3D12RootSignature) };
+        let nyrs = NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+        };
+        let bytes: Vec<u8> = [0x0723_0203u32, 0x0001_0500, 0, 1, 0, 0x0001_0000]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: bytes.as_ptr() as *const c_void,
+                byte_length: bytes.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let create = |budget: usize| unsafe {
+            create_compute_pipeline_state_object_with_budget(
+                &dev,
+                &desc,
+                rs_obj.state.id,
+                &nyrs,
+                budget,
+            )
+            .expect("Xbox create succeeds; translation is deferred")
+        };
+        let over = create(2);
+        let unlimited = create(0);
+        assert_eq!(compute_misses(&dev), 0, "create translated nothing");
+        // The budget is part of the in-session identity: a raised budget never reuses a template
+        // that latched a budget failure.
+        let (t_over, t_unlimited) = (
+            compute_template_of_pso(&over),
+            compute_template_of_pso(&unlimited),
+        );
+        assert!(!Arc::ptr_eq(&t_over, &t_unlimited));
+        assert_eq!(dev.state.compute_pso_registry.entry_count(), 2);
+        // ... while raising the budget leaves the persisted usage identity (and so journal
+        // prewarm matching) untouched.
+        assert_eq!(
+            t_over.usage_tracker().expect("tracked").digest(),
+            t_unlimited.usage_tracker().expect("tracked").digest()
+        );
+
+        for _ in 0..3 {
+            let err = t_over
+                .get_or_create_owned(&dev.state.host, &dev.state.deferred_host_handle_reaper)
+                .err()
+                .expect("budget exceeded");
+            assert!(matches!(
+                err,
+                gantry_host_api::GpuError::Unsupported(COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR)
+            ));
+        }
+        // Translated once (one miss); the two later attempts replay the latched failure.
+        let stats = dev.state.shader_cache.stats();
+        assert_eq!((stats.misses, stats.hits), (1, 0));
+        assert!(host.compute_calls.lock().unwrap().is_empty());
+        t_unlimited
+            .get_or_create_owned(&dev.state.host, &dev.state.deferred_host_handle_reaper)
+            .expect("unlimited budget materializes");
+        assert_eq!(host.compute_calls.lock().unwrap().len(), 1);
+
+        drop((t_over, t_unlimited, over, unlimited));
+        release_rs(rs_ptr);
+    }
+
+    fn compute_template_of_pso(
+        pso: &ComPtr<ID3D12PipelineState>,
+    ) -> Arc<crate::pipeline::ComputePipelineTemplate> {
+        let PipelineKind::Compute(tmpl) = &pso.state.kind else {
+            panic!("expected compute pipeline");
+        };
+        Arc::clone(tmpl)
+    }
+
+    #[test]
+    fn usage_journal_prewarm_translates_and_materializes_a_deferred_compute_pso_before_bind() {
+        use crate::pipeline_usage::{
+            PipelineUsageJournal, PipelineUsageKey, UsageEntry, UsageFile, UsageStage,
+        };
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let new_journal = |entries: Vec<UsageEntry>| {
+            Arc::new(PipelineUsageJournal::from_file(
+                UsageFile {
+                    session: 4,
+                    entries,
+                },
+                8,
+            ))
+        };
+
+        // Session 1 learns the usage digest of the PSO (a different device: same raw shader and
+        // root-signature layout must produce the same key).
+        let host1 = Arc::new(PipelineRecordingHost::new(false));
+        let dev1 = device_with_origin(Arc::clone(&host1) as Arc<dyn HostGpu>, DeviceOrigin::Xbox);
+        assert!(dev1.state.attach_usage_journal(new_journal(Vec::new())));
+        let rs1 = create_empty_rs(dev1.as_void_ptr(), unsafe { &*dev1.vtbl });
+        let pso1 = create_compute_pso_words(&dev1, rs1, 42);
+        let digest = compute_template_of(pso1)
+            .usage_tracker()
+            .expect("tracked")
+            .digest();
+        assert_eq!(compute_misses(&dev1), 0, "keyed without translating");
+        release_com(pso1);
+        release_rs(rs1);
+
+        // Session 2: the persisted entry matches at create, so a prewarm worker translates and
+        // materializes the deferred PSO in the background, before anything binds it.
+        let host2 = Arc::new(PipelineRecordingHost::new(false));
+        let dev2 = device_with_origin(Arc::clone(&host2) as Arc<dyn HostGpu>, DeviceOrigin::Xbox);
+        assert!(
+            dev2.state
+                .attach_usage_journal(new_journal(vec![UsageEntry {
+                    key: PipelineUsageKey { digest, variant: 0 },
+                    stage: UsageStage::Compute,
+                    min_first_bind_seq: 0,
+                    bind_count: 1,
+                    sessions_bound: 1,
+                    last_seen_session: 4,
+                }]))
+        );
+        let rs2 = create_empty_rs(dev2.as_void_ptr(), unsafe { &*dev2.vtbl });
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+        let pso2 = create_compute_pso_words(&dev2, rs2, 42);
+        let template = compute_template_of(pso2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !template.is_materialized() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(template.is_materialized(), "prewarm worker materialized it");
+        assert_eq!(compute_misses(&dev2), 1, "translated by the prewarm job");
+        assert_eq!(host2.compute_calls.lock().unwrap().len(), 1);
+        assert!(template.resolved_meta().is_some());
+
+        // The first demand bind is then a cache hit and attributes the prewarm.
+        template
+            .get_or_create_owned(&dev2.state.host, &dev2.state.deferred_host_handle_reaper)
+            .expect("bind");
+        assert_eq!(
+            host2.compute_calls.lock().unwrap().len(),
+            1,
+            "no second compile"
+        );
+        let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert!(delta.pso.usage_journal_prewarm_enqueued >= 1);
+        assert!(delta.pso.usage_journal_prewarmed_before_bind >= 1);
+        drop(template);
+        release_com(pso2);
+        release_rs(rs2);
     }
 }

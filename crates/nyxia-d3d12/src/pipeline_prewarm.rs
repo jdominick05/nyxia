@@ -526,7 +526,7 @@ mod tests {
         }
         let mut order = Vec::new();
         while let Some(PrewarmTarget::Compute(t)) = pool.pop_next_for_test() {
-            order.push(t.cs_words[1]);
+            order.push(t.cs_words().expect("born-resolved test template")[1]);
         }
         assert_eq!(order, vec![2, 3, 9, 10]);
     }

@@ -3666,6 +3666,30 @@ pub struct PipelineState {
     pub(crate) uses_unbounded_psb_bitcast: bool,
 }
 
+impl PipelineState {
+    /// SPIR-V-derived compute metadata (workgroup size and BDA/PSB guard flags) to apply when
+    /// this PSO is bound.
+    ///
+    /// A compute template that translated its own shader (eagerly, or lazily on Xbox-origin
+    /// devices, #783) is the source of truth: its resolved metadata is returned, so a deferred
+    /// PSO can never bind with the construction-time placeholder defaults. Templates wrapping a
+    /// pre-created host pipeline, and non-compute kinds, fall back to the metadata stored on this
+    /// COM object.
+    #[must_use]
+    pub(crate) fn compute_meta(&self) -> ComputeSpirvMeta {
+        if let PipelineKind::Compute(template) = &self.kind
+            && let Some(meta) = template.resolved_meta()
+        {
+            return meta;
+        }
+        ComputeSpirvMeta {
+            workgroup_size: self.workgroup_size,
+            uses_unrooted_bda: self.uses_unrooted_bda,
+            uses_unbounded_psb_bitcast: self.uses_unbounded_psb_bitcast,
+        }
+    }
+}
+
 impl Drop for PipelineState {
     fn drop(&mut self) {
         // Compute pipelines, graphics template variants, and effective root
@@ -4983,7 +5007,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn spv_module(insts: &[Vec<u32>]) -> Vec<u32> {
+    pub(crate) fn spv_module(insts: &[Vec<u32>]) -> Vec<u32> {
         let mut words = vec![0x0723_0203, 0x0001_0600, 0, 64, 0];
         for inst in insts {
             words.extend_from_slice(inst);
@@ -4996,6 +5020,46 @@ pub(crate) mod tests {
         ops.extend(spv_string(name));
         ops.extend_from_slice(iface);
         spv_inst(15, &ops)
+    }
+
+    /// Compute module (`LocalSize` 64x1x1) that declares but never converts a
+    /// `PhysicalStorageBuffer` pointer: both guard flags stay `false`.
+    pub(crate) fn clean_compute_spirv_for_tests() -> Vec<u32> {
+        spv_module(&[
+            spv_entry(5, 1, "main", &[]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),
+            spv_inst(32, &[3, 5349, 2]),
+            spv_inst(54, &[4, 1, 0, 5]),
+            spv_inst(56, &[]),
+        ])
+    }
+
+    /// Compute module (`LocalSize` 8x8x1) that builds a `PhysicalStorageBuffer` pointer from two
+    /// raw `u32` root constants: `uses_unrooted_bda` and `uses_unbounded_psb_bitcast` are `true`.
+    pub(crate) fn unrooted_bda_compute_spirv_for_tests() -> Vec<u32> {
+        spv_module(&[
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 8, 8, 1]),
+            spv_inst(21, &[2, 32, 0]),
+            spv_inst(23, &[3, 2, 2]),    // uvec2
+            spv_inst(30, &[5, 2, 2]),    // struct { u32 c0, u32 c1 } (root constants, NOT uvec4)
+            spv_inst(32, &[6, 9, 5]),    // ptr PushConstant struct
+            spv_inst(32, &[7, 9, 2]),    // ptr PushConstant u32
+            spv_inst(32, &[8, 5349, 2]), // ptr PhysicalStorageBuffer u32
+            spv_inst(43, &[2, 10, 0]),
+            spv_inst(43, &[2, 11, 1]),
+            spv_inst(59, &[6, 20, 9]),
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[7, 40, 20, 10]),
+            spv_inst(61, &[2, 41, 40]), // u32 root constant 0 (UNROOTED)
+            spv_inst(65, &[7, 42, 20, 11]),
+            spv_inst(61, &[2, 43, 42]), // u32 root constant 1 (UNROOTED)
+            spv_inst(80, &[3, 44, 41, 43]), // uvec2(c0, c1)
+            spv_inst(124, &[8, 45, 44]), // OpBitcast -> PSB pointer (UNROOTED!)
+            spv_inst(61, &[2, 46, 45, 2, 4]),
+            spv_inst(56, &[]),
+        ])
     }
 
     #[test]

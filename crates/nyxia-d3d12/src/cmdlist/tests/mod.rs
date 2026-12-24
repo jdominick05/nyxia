@@ -9172,3 +9172,325 @@ fn xbox_deferred_compute_failure_skips_dispatches_cleanly_and_latches_determinis
     assert_eq!(cl.state.last_recorded_error_op(), None);
     assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Deferred compute SPIR-V translation (#783 Option A, stage 1). Xbox-origin compute PSOs keep the
+// raw guest bytecode and translate inside the single-flight leader at first bind or prewarm.
+// ---------------------------------------------------------------------------------------------
+
+/// A pending (untranslated) compute PSO over `bytes`, backed by `cache` and an empty root
+/// signature `rs_id`, exactly as `CreateComputePipelineState` builds it on an Xbox-origin device.
+fn pending_compute_pso(
+    host: &Arc<dyn HostGpu>,
+    cache: &Arc<crate::shader::ShaderCache>,
+    rs_id: gantry_host_api::RootSignatureId,
+    bytes: &[u8],
+    max_spirv_words: usize,
+) -> ComPtr<crate::pipeline::ID3D12PipelineState> {
+    use crate::compute_translation::{ComputeMaterializerContext, PendingComputeTranslation};
+    use crate::pipeline::{
+        ComputePipelineTemplate, ComputeSpirvMeta, new_compute_pipeline_with_shared_template,
+    };
+    let rs_meta = crate::root_sig::NyrsRootSignature {
+        parameters: Vec::new(),
+        static_samplers: Vec::new(),
+    };
+    let pending = PendingComputeTranslation {
+        raw_bytecode: Arc::from(bytes),
+        rs_meta: rs_meta.clone(),
+        ctx: ComputeMaterializerContext {
+            shader_cache: Arc::clone(cache),
+            host: Arc::clone(host),
+            reaper: Arc::new(DeferredHostHandleReaper::new_detached()),
+            inline_sampler_root_sigs: Arc::new(Mutex::new(HashMap::new())),
+        },
+    };
+    new_compute_pipeline_with_shared_template(
+        Arc::clone(host),
+        Arc::new(ComputePipelineTemplate::new_pending(
+            rs_id,
+            None,
+            pending,
+            crate::compute_translation::raw_bytecode_digest(bytes),
+            max_spirv_words,
+            None,
+        )),
+        rs_meta.parameters,
+        // Placeholder metadata, as the device create path passes for a deferred PSO.
+        ComputeSpirvMeta::default(),
+    )
+}
+
+fn spirv_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+#[test]
+fn xbox_deferred_compute_translation_failures_latch_skip_cleanly_and_recover() {
+    use crate::trace::{classify_shader_bridge_error, snapshot_gpu_execution_milestones};
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let cache = Arc::new(crate::shader::ShaderCache::new());
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+
+    let good_bytes = spirv_bytes(&[0x0723_0203, 0x0001_0600, 1, 1, 0]);
+    // Not a shader at all: deterministic bridge failure.
+    let malformed_bytes = b"this is not a shader blob".to_vec();
+    // Valid module, but larger (6 words) than the 2-word budget it is checked against.
+    let over_budget_bytes = spirv_bytes(&[0x0723_0203, 0x0001_0600, 2, 1, 0, 0x0001_0000]);
+
+    // Expected malformed-shader token, computed on an unrelated cache.
+    let expected_malformed = crate::shader::ShaderCache::new()
+        .get_or_compile_with_root_info_and_budget(
+            &malformed_bytes,
+            gantry_host_api::pipeline::ShaderStage::Compute,
+            None,
+            0,
+        )
+        .err()
+        .map(|e| classify_shader_bridge_error(&e).1)
+        .expect("malformed shader must not translate");
+
+    let good = pending_compute_pso(&host_dyn, &cache, rs_id, &good_bytes, 0);
+    let malformed = pending_compute_pso(&host_dyn, &cache, rs_id, &malformed_bytes, 0);
+    let over_budget = pending_compute_pso(&host_dyn, &cache, rs_id, &over_budget_bytes, 2);
+    let tmpl_of = |pso: &crate::pipeline::ID3D12PipelineState| match &pso.state.kind {
+        crate::pipeline::PipelineKind::Compute(t) => Arc::clone(t),
+        _ => panic!("expected compute pipeline"),
+    };
+    let (good_t, malformed_t, over_t) =
+        (tmpl_of(&good), tmpl_of(&malformed), tmpl_of(&over_budget));
+    // Creating pending templates translated nothing.
+    assert_eq!(cache.stats().misses, 0);
+    assert!(good_t.is_translation_pending() && malformed_t.is_translation_pending());
+
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        true,
+    );
+    unsafe {
+        cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr());
+        super::draws::cmd_dispatch(cl.as_void_ptr(), 1, 1, 1);
+    }
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
+    assert_eq!(cache.stats().misses, 1, "only the bound PSO was translated");
+    assert!(good_t.resolved().is_some());
+
+    let before = snapshot_gpu_execution_milestones();
+    for (bad, tmpl, reason) in [
+        (&malformed, &malformed_t, expected_malformed),
+        (
+            &over_budget,
+            &over_t,
+            crate::compute_translation::COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+        ),
+    ] {
+        let mut after_first = None;
+        for round in 0..3 {
+            unsafe {
+                cmd_set_pipeline_state(cl.as_void_ptr(), bad.as_void_ptr());
+                super::draws::cmd_dispatch(cl.as_void_ptr(), 2, 1, 1);
+            }
+            {
+                let rec = cl.state.recording.lock().unwrap();
+                let info = rec.unavailable_compute_pso.expect("unavailable PSO bound");
+                assert_eq!(info.stage, crate::trace::PsoTraceStage::Compute);
+                assert_eq!(info.reason, reason);
+                assert!(rec.compute_pso.is_none(), "stale binding dropped");
+                assert!(rec.compute_root.pso_params.is_none());
+                assert!(rec.last_error.is_none(), "Xbox parity: no Close poisoning");
+            }
+            if round == 0 {
+                after_first = Some(cache.stats());
+            }
+        }
+        // The deterministic failure is latched in the template: re-binds never reach the shader
+        // cache again (no hit, no miss), and the PSO never materializes a host pipeline.
+        let s0 = after_first.unwrap();
+        let s1 = cache.stats();
+        assert_eq!((s1.hits, s1.misses), (s0.hits, s0.misses), "latched");
+        assert!(!tmpl.is_materialized());
+        assert!(tmpl.resolved().is_none());
+        // A latched deterministic failure is a final outcome, not a pending translation.
+        assert!(!tmpl.is_translation_pending());
+    }
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(delta.unavailable_pso_dispatches_skipped >= 6);
+    assert_eq!(host.compute_create_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        host.captured_dispatches.lock().unwrap().len(),
+        1,
+        "dispatches against unavailable PSOs are skipped"
+    );
+
+    // A subsequent valid compute PSO on the same list executes normally and Close stays S_OK.
+    unsafe {
+        cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr());
+        super::draws::cmd_dispatch(cl.as_void_ptr(), 3, 1, 1);
+    }
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .unavailable_compute_pso
+            .is_none()
+    );
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 2);
+    assert_eq!(cl.state.last_recorded_error_op(), None);
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+}
+
+#[test]
+fn xbox_deferred_compute_transient_host_failure_retries_without_retranslating() {
+    let host = Arc::new(ReplayTestHost::new());
+    host.pipeline_failure_transient
+        .store(true, Ordering::Relaxed);
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let cache = Arc::new(crate::shader::ShaderCache::new());
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let pso = pending_compute_pso(
+        &host_dyn,
+        &cache,
+        rs_id,
+        &spirv_bytes(&[0x0723_0203, 0x0001_0600, 5, 1, 0]),
+        0,
+    );
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        true,
+    );
+
+    host.fail_compute_pipeline.store(true, Ordering::Relaxed);
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+    let info = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .unavailable_compute_pso
+        .expect("a transient failure also degrades on Xbox");
+    assert_eq!(info.reason, "out_of_memory");
+    // Not memoized: the next bind retries the host, but the translation result is kept.
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+    assert_eq!(host.compute_create_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(cache.stats().misses, 1, "translated once, host retried");
+
+    host.fail_compute_pipeline.store(false, Ordering::Relaxed);
+    unsafe {
+        cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr());
+        super::draws::cmd_dispatch(cl.as_void_ptr(), 1, 1, 1);
+    }
+    assert_eq!(host.compute_create_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(cache.stats().misses, 1);
+    assert_eq!(
+        cache.stats().hits,
+        0,
+        "resolved state reused, not re-fetched"
+    );
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .unavailable_compute_pso
+            .is_none()
+    );
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+}
+
+#[test]
+fn xbox_deferred_compute_bda_and_psb_guards_use_resolved_metadata() {
+    use crate::pipeline::tests::{
+        clean_compute_spirv_for_tests, unrooted_bda_compute_spirv_for_tests,
+    };
+    use crate::trace::snapshot_gpu_execution_milestones;
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let cache = Arc::new(crate::shader::ShaderCache::new());
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let clean = pending_compute_pso(
+        &host_dyn,
+        &cache,
+        rs_id,
+        &spirv_bytes(&clean_compute_spirv_for_tests()),
+        0,
+    );
+    let unrooted = pending_compute_pso(
+        &host_dyn,
+        &cache,
+        rs_id,
+        &spirv_bytes(&unrooted_bda_compute_spirv_for_tests()),
+        0,
+    );
+    // The COM objects carry only construction-time placeholders for a deferred PSO ...
+    for pso in [&clean, &unrooted] {
+        assert_eq!(pso.state.workgroup_size, [1, 1, 1]);
+        assert!(!pso.state.uses_unrooted_bda && !pso.state.uses_unbounded_psb_bitcast);
+        assert_eq!(
+            pso.state.compute_meta(),
+            crate::pipeline::ComputeSpirvMeta::default()
+        );
+    }
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        true,
+    );
+
+    unsafe {
+        cmd_set_pipeline_state(cl.as_void_ptr(), clean.as_void_ptr());
+        super::draws::cmd_dispatch(cl.as_void_ptr(), 1, 1, 1);
+    }
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert_eq!(rec.compute_workgroup_size, [64, 1, 1], "resolved LocalSize");
+        assert!(!rec.compute_pso_uses_unrooted_bda);
+        assert!(!rec.compute_pso_uses_unbounded_psb_bitcast);
+    }
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
+
+    // ... but binding resolves the real metadata atomically with the host pipeline, so the
+    // unrooted-BDA / unbounded-PSB guards are enforced and the dispatch is skipped.
+    let before = snapshot_gpu_execution_milestones();
+    unsafe {
+        cmd_set_pipeline_state(cl.as_void_ptr(), unrooted.as_void_ptr());
+        super::draws::cmd_dispatch(cl.as_void_ptr(), 1, 1, 1);
+    }
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(rec.compute_pso.is_some(), "pipeline itself is bound");
+        assert_eq!(rec.compute_workgroup_size, [8, 8, 1]);
+        assert!(rec.compute_pso_uses_unrooted_bda);
+        assert!(rec.compute_pso_uses_unbounded_psb_bitcast);
+    }
+    assert_eq!(
+        host.captured_dispatches.lock().unwrap().len(),
+        1,
+        "guarded dispatch skipped, not silently executed"
+    );
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(delta.inline_va_dispatches_skipped >= 1);
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+
+    // Windows-origin lists never apply the Xbox-only guards.
+    let win = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        false,
+    );
+    unsafe {
+        cmd_set_pipeline_state(win.as_void_ptr(), unrooted.as_void_ptr());
+        super::draws::cmd_dispatch(win.as_void_ptr(), 1, 1, 1);
+    }
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 2);
+}

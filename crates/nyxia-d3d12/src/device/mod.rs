@@ -21,13 +21,15 @@ use crate::device_registry;
 use crate::exports::{GuestMemoryPinner, GuestResourceAllocator};
 use crate::fence::FenceEventSignaler;
 use crate::heap::{DeferredTextureViewReaper, DescriptorRegistry};
-use crate::host_handle::{DeferredHostHandleReaper, OwnedRootSignature, RootSignatureOwnerMap};
+use crate::host_handle::{DeferredHostHandleReaper, RootSignatureOwnerMap};
 use crate::resource::{
     DeferredBufferReaper, DeferredTextureReaper, DeviceTimeline, DualDepthUavRegistry,
     ID3D12Resource, UploadTracker, XboxTextureGuestBacking, destroy_retired_buffer,
     destroy_retired_texture, fail_closed_retired_buffer, fail_closed_retired_texture,
 };
-use crate::shader::{InlineStaticSampler, ShaderCache};
+#[cfg(test)]
+use crate::shader::InlineStaticSampler;
+use crate::shader::ShaderCache;
 use crate::trace::trace_device_slot;
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -453,8 +455,7 @@ pub struct DeviceState {
     /// Shared via `Arc<OwnedRootSignature>` with every live PSO and
     /// `GraphicsPipelineTemplate` using it so releasing the device before a PSO
     /// drops cannot invalidate lazy per-topology variants.
-    pub(crate) inline_sampler_root_sigs:
-        Mutex<HashMap<(Vec<u8>, Vec<InlineStaticSampler>), Arc<OwnedRootSignature>>>,
+    pub(crate) inline_sampler_root_sigs: Arc<crate::compute_translation::InlineSamplerRootSigCache>,
     /// Canonical graphics PSO registry sharing one [`GraphicsPipelineTemplate`] among identical
     /// translated PSOs (every guest `Create*` still gets a distinct COM object).
     pub(crate) graphics_pso_registry: crate::graphics_pso_registry::GraphicsPsoRegistry,
@@ -479,6 +480,10 @@ pub struct DeviceState {
     /// inside `CreateGraphicsPipelineState` instead of deferred demand materialization at the
     /// first bind/draw.
     pub(crate) eager_pipelines: AtomicBool,
+    /// `true` when `NYXIA_EAGER_TRANSLATION=1` requested diagnostic create-time SPIR-V
+    /// translation on Xbox-origin devices (#783). Windows-origin devices always translate at
+    /// create. Implied by `eager_pipelines` (see `DeviceState::eager_translation`).
+    pub(crate) eager_translation: AtomicBool,
     /// Persistent canonical PSO usage history (recorder and prewarm source). Attached once,
     /// before the first guest `Create*PipelineState`, by the runtime that loaded the journal
     /// file; stays empty when no journal is injected or `NYXIA_PIPELINE_USAGE_DISABLE=1`.
@@ -498,15 +503,16 @@ impl Drop for DeviceState {
         if this != 0 {
             device_registry::unregister_device(this as *mut c_void);
         }
-        let inline_root_sigs = self
+        let mut inline_root_sigs = self
             .inline_sampler_root_sigs
-            .get_mut()
+            .lock()
             .unwrap_or_else(|p| p.into_inner());
         // Dropping the device's `Arc` retires each unreferenced signature into
         // `deferred_host_handle_reaper` so it drains under the single `wait_idle()`
         // below (after pipelines), or defers retirement until the last referencing
         // PSO/`GraphicsPipelineTemplate` drops.
         inline_root_sigs.clear();
+        drop(inline_root_sigs);
         let deferred_views = self.deferred_view_reaper.take_for_device_drop();
         let deferred_textures = self.deferred_texture_reaper.take_for_device_drop();
         let deferred_buffers = self.deferred_buffer_reaper.take_for_device_drop();
@@ -604,6 +610,28 @@ impl DeviceState {
     /// Override eager host pipeline creation for this device (diagnostics and tests).
     pub fn set_eager_pipelines(&self, eager: bool) {
         self.eager_pipelines.store(eager, Ordering::Relaxed);
+    }
+
+    /// Whether SPIR-V translation runs inside `Create*PipelineState`
+    /// (`NYXIA_EAGER_TRANSLATION=1`, or implied by `NYXIA_EAGER_PIPELINES=1`) instead of the
+    /// default deferred translation at first bind/prewarm on Xbox-origin devices. Windows-origin
+    /// devices are always eager regardless of this flag; see `DeviceState::defers_translation`.
+    #[must_use]
+    pub fn eager_translation(&self) -> bool {
+        self.eager_translation.load(Ordering::Relaxed) || self.eager_pipelines()
+    }
+
+    /// Override eager SPIR-V translation for this device (diagnostics and tests).
+    pub fn set_eager_translation(&self, eager: bool) {
+        self.eager_translation.store(eager, Ordering::Relaxed);
+    }
+
+    /// Whether `CreateComputePipelineState` defers SPIR-V translation to first bind/prewarm:
+    /// Xbox-origin devices without an eager override. Windows-origin devices stay strictly eager
+    /// and fail-closed at create.
+    #[must_use]
+    pub(crate) fn defers_translation(&self) -> bool {
+        self.device_origin == DeviceOrigin::Xbox && !self.eager_translation()
     }
 
     /// Override the `NYXIA_PREWARM_MESH` experiment hook for this device (diagnostics and tests).
@@ -832,7 +860,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             uma_importer,
             backing_alias_resolver,
             active_host_imports,
-            inline_sampler_root_sigs: Mutex::new(HashMap::new()),
+            inline_sampler_root_sigs: Arc::new(Mutex::new(HashMap::new())),
             graphics_pso_registry: crate::graphics_pso_registry::GraphicsPsoRegistry::default(),
             mesh_pso_registry: crate::canonical_registry::CanonicalRegistry::default(),
             compute_pso_registry: crate::canonical_registry::CanonicalRegistry::default(),
@@ -841,6 +869,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
                 std::env::var("NYXIA_PREWARM_MESH").ok().as_deref(),
             )),
             eager_pipelines: AtomicBool::new(pipelines::eager_pipelines_from_env()),
+            eager_translation: AtomicBool::new(pipelines::eager_translation_from_env()),
             usage_journal: std::sync::OnceLock::new(),
             com_this: AtomicUsize::new(0),
         },

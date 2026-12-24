@@ -1115,10 +1115,15 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             }
             tmpl.note_bound();
             rec.unavailable_compute_pso = None;
+            // Resolved (translated) metadata is bound together with the host pipeline: a deferred
+            // compute PSO's workgroup size and BDA/PSB guard flags come from its single-flight
+            // translation, which completed before `prepared_compute` could succeed, never from
+            // construction-time placeholders.
+            let meta = pso.state.compute_meta();
             rec.compute_root.pso_params = pso.state.root_params.clone();
-            rec.compute_workgroup_size = pso.state.workgroup_size;
-            rec.compute_pso_uses_unrooted_bda = pso.state.uses_unrooted_bda;
-            rec.compute_pso_uses_unbounded_psb_bitcast = pso.state.uses_unbounded_psb_bitcast;
+            rec.compute_workgroup_size = meta.workgroup_size;
+            rec.compute_pso_uses_unrooted_bda = meta.uses_unrooted_bda;
+            rec.compute_pso_uses_unbounded_psb_bitcast = meta.uses_unbounded_psb_bitcast;
             let changed = rec.compute_pso.as_ref().map(|p| p.id()) != Some(id);
             if changed {
                 rec.compute_pso = Some(Arc::clone(&owned));
@@ -1127,6 +1132,17 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.retain_compute_pipeline(&owned);
             if let Some(rs_owner) = pso.state.owned_root_signature.as_ref() {
                 rec.retain_root_signature(rs_owner);
+            }
+            // A deferred template's effective (possibly inline-sampler augmented) root signature
+            // only exists after translation; keep it alive for this list as well.
+            if let Some(rs_owner) = tmpl.effective_root_signature_owner()
+                && !pso
+                    .state
+                    .owned_root_signature
+                    .as_ref()
+                    .is_some_and(|base| Arc::ptr_eq(base, &rs_owner))
+            {
+                rec.retain_root_signature(&rs_owner);
             }
         }
         PipelineKind::Graphics(tmpl) => {

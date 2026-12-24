@@ -18,6 +18,7 @@ pub(crate) mod canonical_registry;
 pub mod cmdlist;
 pub mod com;
 pub mod command_signature;
+pub(crate) mod compute_translation;
 pub mod device;
 mod device_registry;
 mod device_stubs;

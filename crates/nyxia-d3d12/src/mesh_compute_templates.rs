@@ -1,9 +1,11 @@
 //! Deferred, canonically shared host-pipeline templates for mesh and compute PSOs.
 //!
 //! These mirror [`GraphicsPipelineTemplate`](crate::pipeline::GraphicsPipelineTemplate): the
-//! `Create*PipelineState` call translates and validates eagerly (Option B) and interns the result
-//! in the device's canonical registry, but the host Vulkan pipeline is only created when something
-//! first needs it:
+//! `Create*PipelineState` call interns the template in the device's canonical registry, but the
+//! host Vulkan pipeline is only created when something first needs it. Mesh templates are
+//! translated and validated eagerly at create (Option B); compute templates on Xbox-origin devices
+//! additionally defer SPIR-V translation itself until that same first need (#783 Option A, see
+//! `ComputePipelineTemplate::resolve`):
 //!
 //! * a demand bind or draw (`SetPipelineState`), which waits for and shares one compile, or
 //! * a background prewarm job (see [`crate::pipeline_prewarm`]), which calls the exact same
@@ -28,13 +30,18 @@ use gantry_host_api::{
 };
 
 use crate::canonical_registry::{CanonicalRegistry, RegistryGuard};
+use crate::compute_translation::{
+    PendingComputeTranslation, ResolvedCompute, raw_bytecode_digest, translate_compute,
+};
 use crate::frame_inspect::PsoInspectMeta;
 use crate::graphics_pso_registry::spirv_digest;
 use crate::host_handle::{
     DeferredHostHandleReaper, OwnedComputePipeline, OwnedGraphicsPipeline, OwnedRootSignature,
 };
-use crate::pipeline::{MaterializeKind, create_host_mesh_pipeline, note_fresh_deferred_failure};
-use crate::pipeline_flight::{FlightRole, SingleFlightMap};
+use crate::pipeline::{
+    ComputeSpirvMeta, MaterializeKind, create_host_mesh_pipeline, note_fresh_deferred_failure,
+};
+use crate::pipeline_flight::{FlightRole, SingleFlightMap, is_deterministic_pipeline_error};
 use crate::pipeline_usage::{UsageDigestBuilder, UsageStage, UsageTracker, note_usage_event};
 use crate::trace::{PsoPhaseTimer, PsoStageKind, PsoTraceStage};
 
@@ -424,39 +431,62 @@ impl MeshPipelineTemplate {
 // Compute
 // ---------------------------------------------------------------------------------------------
 
-/// Everything that determines the host pipeline a compute template can materialize: the
-/// effective root signature identity, the compiled CS SPIR-V digest and the CS subgroup size.
+/// Everything that determines the host pipeline a compute template can materialize, expressed
+/// **pre-translation** (#783 Option A): the base (guest-visible) root signature identity, the
+/// BLAKE3 digest of the raw guest shader bytecode (the same digest family `ShaderCache` keys on)
+/// and the SPIR-V word budget the translation is checked against.
+///
+/// The budget is part of the in-session canonical key so a template that latched a
+/// budget-exceeded failure is never shared with a create that runs under a larger budget. It is
+/// deliberately **not** part of the cross-session [`usage_digest`](Self::usage_digest): raising
+/// `NYXIA_MAX_SPIRV_WORDS` must not orphan the persisted usage history. Translated state (SPIR-V
+/// digest, subgroup size, augmented root signature) is a function of these inputs and lives in
+/// the resolved template state instead.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ComputePsoCanonicalKey {
     root_signature: RootSignatureId,
-    cs_digest: [u8; 32],
-    cs_subgroup_size: Option<u32>,
+    cs_raw_digest: [u8; 32],
+    max_spirv_words: usize,
 }
 
 impl ComputePsoCanonicalKey {
+    /// Key for a raw guest shader that has not been translated (or even copied) yet.
+    #[must_use]
+    pub(crate) fn new(
+        root_signature: RootSignatureId,
+        cs_raw_digest: [u8; 32],
+        max_spirv_words: usize,
+    ) -> Self {
+        Self {
+            root_signature,
+            cs_raw_digest,
+            max_spirv_words,
+        }
+    }
+
     /// Build the canonical key for a fully constructed (not yet shared) template.
     #[must_use]
     pub(crate) fn from_template(t: &ComputePipelineTemplate) -> Self {
         Self {
-            root_signature: t.root_signature,
-            cs_digest: spirv_digest(&t.cs_words),
-            cs_subgroup_size: t.cs_subgroup_size,
+            root_signature: t.base_root_signature,
+            cs_raw_digest: t.cs_raw_digest,
+            max_spirv_words: t.max_spirv_words,
         }
     }
 
     /// Cross-session-stable usage digest: every field except the session-local
-    /// `RootSignatureId` handle, which is replaced by the root signature's content digest.
+    /// `RootSignatureId` handle (replaced by the base root signature's content digest) and the
+    /// session-configurable SPIR-V word budget.
     #[must_use]
     pub(crate) fn usage_digest(&self, rs_content_digest: &[u8; 32]) -> [u8; 32] {
         let Self {
             root_signature: _,
-            cs_digest,
-            cs_subgroup_size,
+            cs_raw_digest,
+            max_spirv_words: _,
         } = self;
         let mut b = UsageDigestBuilder::new(UsageStage::Compute);
         b.field("root_signature", rs_content_digest)
-            .field("cs", cs_digest)
-            .debug_field("cs_subgroup_size", cs_subgroup_size);
+            .field("cs_raw", cs_raw_digest);
         b.finish()
     }
 }
@@ -467,17 +497,31 @@ pub(crate) type ComputePsoRegistryGuard =
 
 /// Deferred compute pipeline state.
 ///
+/// A template is created either *pending* (raw guest bytecode retained, nothing translated yet;
+/// Xbox-origin default) or *born resolved* (translated words supplied, or an already created host
+/// pipeline wrapped). Translation resolves single-flight through `Self::resolve`, the host
+/// pipeline materializes single-flight through `Self::materialize_owned`, and the latter
+/// resolves first, so translation (including its latched deterministic failures) always completes
+/// before anything can bind.
+///
 /// Field declaration order guarantees `flight` drops (retiring the host `ComputePipelineId`)
-/// before `owned_root_signature` drops (retiring the effective host `RootSignatureId`).
+/// before `resolve_flight` (retiring an augmented effective host `RootSignatureId`) and before
+/// the base `owned_root_signature`.
 pub struct ComputePipelineTemplate {
     /// Per-template single-flight cache holding the materialized host pipeline (key `()`).
     flight: SingleFlightMap<(), Arc<OwnedComputePipeline>>,
-    /// Effective (post-augmentation) host root signature.
-    pub root_signature: RootSignatureId,
-    /// Compiled compute shader SPIR-V words.
-    pub cs_words: Arc<Vec<u32>>,
-    /// Required subgroup size for the compute stage, if any.
-    pub cs_subgroup_size: Option<u32>,
+    /// Single-flight translation result: effective root signature, SPIR-V words and metadata.
+    resolve_flight: SingleFlightMap<(), Arc<ResolvedCompute>>,
+    /// Pending translation inputs (the owned raw guest bytecode); `None` for born-resolved
+    /// templates and released once translation succeeded or latched a deterministic failure.
+    pending: Mutex<Option<Arc<PendingComputeTranslation>>>,
+    /// Base (guest-visible, pre-augmentation) root signature; first half of the canonical key.
+    base_root_signature: RootSignatureId,
+    /// BLAKE3 digest of the raw guest shader bytecode (born-resolved templates use the digest of
+    /// their SPIR-V words as a stand-in identity).
+    cs_raw_digest: [u8; 32],
+    /// SPIR-V word budget the translation is checked against (`0` = unlimited).
+    max_spirv_words: usize,
     /// Frame-inspector PSO ordinal registered when the host pipeline materializes.
     inspect_ordinal: Option<u64>,
     /// Set on the first bind of this canonical template (feeds `pso_bound_unique_compute`).
@@ -486,12 +530,15 @@ pub struct ComputePipelineTemplate {
     registry_guard: Option<ComputePsoRegistryGuard>,
     /// Persistent usage-history identity (canonical templates created with a journal attached).
     usage: Option<UsageTracker>,
-    /// Shared ownership of the effective root signature, dropping strictly after `flight`.
+    /// Owner supplied at construction: the base root signature for a pending template, the
+    /// effective one for a born-resolved template. Dropping strictly after `flight`.
     pub owned_root_signature: Option<Arc<OwnedRootSignature>>,
 }
 
 impl ComputePipelineTemplate {
-    /// Create an unmaterialized template from the post-translation host-creation inputs.
+    /// Create an unmaterialized, born-resolved template from post-translation host-creation
+    /// inputs (synthetic callers and tests; the guest `Create*` path uses
+    /// `Self::new_pending`).
     #[must_use]
     pub(crate) fn new(
         root_signature: RootSignatureId,
@@ -500,16 +547,55 @@ impl ComputePipelineTemplate {
         inspect_ordinal: Option<u64>,
         owned_root_signature: Option<Arc<OwnedRootSignature>>,
     ) -> Self {
-        Self {
-            flight: SingleFlightMap::new(),
+        let cs_raw_digest = spirv_digest(&cs_words);
+        let resolved = Arc::new(ResolvedCompute {
             root_signature,
+            owned_root_signature: owned_root_signature.clone(),
             cs_words,
             cs_subgroup_size,
+            meta: None,
+            cache_hit: false,
+        });
+        Self {
+            flight: SingleFlightMap::new(),
+            resolve_flight: SingleFlightMap::from_ready(std::iter::once(((), resolved)).collect()),
+            pending: Mutex::new(None),
+            base_root_signature: root_signature,
+            cs_raw_digest,
+            max_spirv_words: 0,
             inspect_ordinal,
             bound: AtomicBool::new(false),
             registry_guard: None,
             usage: None,
             owned_root_signature,
+        }
+    }
+
+    /// Create a *pending* template: the raw guest bytecode is retained and nothing is translated
+    /// until `Self::resolve` runs (at first demand bind, on a prewarm worker, or immediately
+    /// when translation is eager).
+    #[must_use]
+    pub(crate) fn new_pending(
+        base_root_signature: RootSignatureId,
+        base_owner: Option<Arc<OwnedRootSignature>>,
+        pending: PendingComputeTranslation,
+        cs_raw_digest: [u8; 32],
+        max_spirv_words: usize,
+        inspect_ordinal: Option<u64>,
+    ) -> Self {
+        debug_assert_eq!(cs_raw_digest, raw_bytecode_digest(&pending.raw_bytecode));
+        Self {
+            flight: SingleFlightMap::new(),
+            resolve_flight: SingleFlightMap::new(),
+            pending: Mutex::new(Some(Arc::new(pending))),
+            base_root_signature,
+            cs_raw_digest,
+            max_spirv_words,
+            inspect_ordinal,
+            bound: AtomicBool::new(false),
+            registry_guard: None,
+            usage: None,
+            owned_root_signature: base_owner,
         }
     }
 
@@ -520,15 +606,17 @@ impl ComputePipelineTemplate {
         owned_pipeline: Arc<OwnedComputePipeline>,
         owned_root_signature: Option<Arc<OwnedRootSignature>>,
     ) -> Self {
-        let mut t = Self::new(
+        let t = Self::new(
             RootSignatureId::new(0, 0),
             Arc::new(Vec::new()),
             None,
             None,
             owned_root_signature,
         );
-        t.flight = SingleFlightMap::from_ready(std::iter::once(((), owned_pipeline)).collect());
-        t
+        Self {
+            flight: SingleFlightMap::from_ready(std::iter::once(((), owned_pipeline)).collect()),
+            ..t
+        }
     }
 
     pub(crate) fn set_registry_guard(&mut self, guard: ComputePsoRegistryGuard) {
@@ -546,7 +634,7 @@ impl ComputePipelineTemplate {
     }
 
     /// [`Self::intern`], additionally attaching a persistent usage identity to a newly
-    /// registered canonical template when a journal is supplied and the effective root signature
+    /// registered canonical template when a journal is supplied and the base root signature
     /// carries a content digest.
     pub(crate) fn intern_with_usage(
         self,
@@ -574,7 +662,8 @@ impl ComputePipelineTemplate {
         self.usage.as_ref()
     }
 
-    /// Content digest of the effective root signature, when its owner carries one.
+    /// Content digest of the root signature owner supplied at construction (the base root
+    /// signature for pending templates), when it carries one.
     #[must_use]
     pub(crate) fn root_signature_content_digest(&self) -> Option<[u8; 32]> {
         self.owned_root_signature
@@ -586,6 +675,40 @@ impl ComputePipelineTemplate {
         if let Some(tracker) = self.usage.as_ref() {
             note_usage_event(tracker, 0, kind, role);
         }
+    }
+
+    /// Whether translation has not run yet (nothing resolved and no latched failure).
+    #[must_use]
+    pub fn is_translation_pending(&self) -> bool {
+        self.resolve_flight.len() == 0 && self.resolve_flight.failed(&()).is_none()
+    }
+
+    /// The resolved translation state, if translation already succeeded (never triggers one).
+    #[must_use]
+    pub fn resolved(&self) -> Option<Arc<ResolvedCompute>> {
+        self.resolve_flight.get(&())
+    }
+
+    /// SPIR-V metadata derived from the translated module (workgroup size, BDA/PSB guard flags),
+    /// when this template translated its own shader. `None` before translation and for
+    /// templates wrapping pre-created host pipelines (the COM object carries those).
+    #[must_use]
+    pub fn resolved_meta(&self) -> Option<ComputeSpirvMeta> {
+        self.resolved().and_then(|r| r.meta)
+    }
+
+    /// Compiled SPIR-V words, once resolved.
+    #[must_use]
+    pub fn cs_words(&self) -> Option<Arc<Vec<u32>>> {
+        self.resolved().map(|r| Arc::clone(&r.cs_words))
+    }
+
+    /// Owner of the effective root signature (augmented or base), once resolved.
+    #[must_use]
+    pub(crate) fn effective_root_signature_owner(&self) -> Option<Arc<OwnedRootSignature>> {
+        self.resolved()
+            .and_then(|r| r.owned_root_signature.clone())
+            .or_else(|| self.owned_root_signature.clone())
     }
 
     /// Whether the host pipeline has been materialized.
@@ -614,6 +737,57 @@ impl ComputePipelineTemplate {
         }
     }
 
+    /// Resolve (translate) this template single-flight.
+    ///
+    /// The leader runs the shared translate + budget + inline-sampler augmentation + metadata
+    /// sequence ([`translate_compute`]) with no lock held. Deterministic failures (shader bridge
+    /// errors, SPIR-V budget exceeded) latch in the flight map and replay in O(1); transient
+    /// host failures (for example an augmented root-signature `OutOfMemory`) stay retryable.
+    pub(crate) fn resolve(
+        &self,
+        kind: MaterializeKind,
+    ) -> GpuResult<(Arc<ResolvedCompute>, FlightRole)> {
+        if let Some(err) = self.resolve_flight.failed(&()) {
+            return Err(err);
+        }
+        self.resolve_flight.get_or_materialize((), || {
+            // Born-resolved templates are pre-seeded; a pending template has inputs until its
+            // translation succeeded or latched a deterministic failure.
+            let pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let Some(pending) = pending else {
+                return Err(GpuError::InvalidHandle);
+            };
+            let result = translate_compute(
+                &pending,
+                self.base_root_signature,
+                self.owned_root_signature.as_ref(),
+                self.max_spirv_words,
+                self.inspect_ordinal,
+            )
+            .map(Arc::new)
+            .inspect_err(|err| {
+                note_fresh_deferred_failure(kind, PsoTraceStage::Compute, err);
+            });
+            // The raw bytecode is only needed for retries: release it as soon as the outcome is
+            // final so a resolved or permanently failed template does not retain the guest blob.
+            if result
+                .as_ref()
+                .err()
+                .is_none_or(is_deterministic_pipeline_error)
+            {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+            }
+            result
+        })
+    }
+
     /// Resolve or lazily create an owning [`OwnedComputePipeline`] (demand materialization).
     pub fn get_or_create_owned(
         &self,
@@ -625,24 +799,32 @@ impl ComputePipelineTemplate {
     }
 
     /// Shared body of the demand, eager and prewarm entry points.
+    ///
+    /// Translation runs first, inside the same demand-stall measurement, so a deferred template's
+    /// first bind records an honest stall that includes translation.
     pub(crate) fn materialize_owned(
         &self,
         host: &Arc<dyn HostGpu>,
         reaper: &Arc<DeferredHostHandleReaper>,
         kind: MaterializeKind,
     ) -> GpuResult<(Arc<OwnedComputePipeline>, FlightRole)> {
-        let (owner_host, owner_reaper) = match self.owned_root_signature.as_ref() {
-            Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
-            None => (host, reaper),
-        };
         // A latched deterministic failure replays in O(1): no stall sample, counter or trace.
         if let Some(err) = self.flight.failed(&()) {
             return Err(err);
         }
         let started = Instant::now();
         let result = self.flight.get_or_materialize((), || {
+            let (resolved, _) = self.resolve(kind)?;
+            let (owner_host, owner_reaper) = match resolved
+                .owned_root_signature
+                .as_ref()
+                .or(self.owned_root_signature.as_ref())
+            {
+                Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
+                None => (host, reaper),
+            };
             let id = self
-                .create_host_pipeline(host.as_ref())
+                .create_host_pipeline(host.as_ref(), &resolved)
                 .inspect_err(|err| {
                     note_fresh_deferred_failure(kind, PsoTraceStage::Compute, err);
                 })?;
@@ -665,16 +847,20 @@ impl ComputePipelineTemplate {
     }
 
     /// Create the host pipeline (never called with any lock held).
-    fn create_host_pipeline(&self, host: &dyn HostGpu) -> GpuResult<ComputePipelineId> {
+    fn create_host_pipeline(
+        &self,
+        host: &dyn HostGpu,
+        resolved: &ResolvedCompute,
+    ) -> GpuResult<ComputePipelineId> {
         let mut desc = ComputePipelineDesc::new(
-            self.root_signature,
+            resolved.root_signature,
             ShaderDesc::new(
                 ShaderStage::Compute,
-                ShaderCode::Spirv(&self.cs_words),
+                ShaderCode::Spirv(&resolved.cs_words),
                 "main",
             ),
         );
-        if let Some(size) = self.cs_subgroup_size {
+        if let Some(size) = resolved.cs_subgroup_size {
             desc = desc.with_subgroup_size(size);
         }
         let host_timer = PsoPhaseTimer::host_create(PsoStageKind::Compute);
@@ -1077,20 +1263,25 @@ pub(crate) mod tests {
         assert!(a_new && !b_new && Arc::ptr_eq(&a, &b));
         let (c, c_new) = fx.compute(2, None).intern(&registry);
         assert!(c_new && !Arc::ptr_eq(&a, &c), "different CS words");
+        // The CS subgroup size is translated state (a function of the keyed inputs), not
+        // identity: the same raw shader over the same root signature dedups regardless.
         let (d, d_new) = fx.compute(1, Some(64)).intern(&registry);
-        assert!(d_new && !Arc::ptr_eq(&a, &d), "different CS subgroup size");
+        assert!(
+            !d_new && Arc::ptr_eq(&a, &d),
+            "subgroup size is not identity"
+        );
         let other_rs = fx
             .host
             .create_root_signature(&RootSignatureDesc::new(&[]))
             .expect("second root signature");
         let mut rs2 = fx.compute(1, None);
-        rs2.root_signature = other_rs;
+        rs2.base_root_signature = other_rs;
         let (e, e_new) = rs2.intern(&registry);
         assert!(
             e_new && !Arc::ptr_eq(&a, &e),
-            "different effective root signature"
+            "different base root signature"
         );
-        assert_eq!(registry.entry_count(), 4);
+        assert_eq!(registry.entry_count(), 3);
 
         let pso1 = new_compute_pipeline_with_shared_template(
             Arc::clone(&fx.host_arc),
