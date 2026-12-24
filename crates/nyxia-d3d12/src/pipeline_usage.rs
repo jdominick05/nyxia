@@ -11,10 +11,11 @@
 //!
 //! A [`PipelineUsageKey`] is a domain-separated BLAKE3-256 digest of everything that determines
 //! the host pipelines a canonical template can create plus a *content* digest of the root
-//! signature, never the session-local `RootSignatureId` handle. Graphics and mesh digests still
-//! hash translated SPIR-V digests, fixed-function state and subgroup sizes (and the effective,
-//! post-augmentation root signature); compute digests hash the **raw guest bytecode** BLAKE3
-//! digest plus the base root signature, so a compute PSO is identifiable before it is translated
+//! signature, never the session-local `RootSignatureId` handle. Graphics digests still hash
+//! translated SPIR-V digests, fixed-function state and subgroup sizes (and the effective,
+//! post-augmentation root signature); compute and mesh digests hash the **raw guest bytecode**
+//! BLAKE3 digests (mesh: mesh shader plus the optional pixel shader) and fixed-function state
+//! plus the base root signature, so those PSOs are identifiable before they are translated
 //! (#783, deferred translation). Two launches that build the same pipeline over the
 //! same root-signature layout therefore agree on the key even though the handle numbers differ.
 //! Graphics pipelines add a one-byte variant discriminator (the primitive topology that was
@@ -24,11 +25,11 @@
 //!
 //! File version 2 orphans every version-1 journal (the load fails closed to an empty journal and
 //! lazy compilation) because compute identity moved from translated-SPIR-V to raw-bytecode keys.
-//! Digest domains are versioned per pipeline family: compute moved to `v2` and graphics/mesh stay
-//! on `v1` until their own raw-key stages (#783 stages 2 and 3) land, each of which bumps only its
-//! own domain string. Entries of a family whose domain changed simply never match a live
-//! template and age out after [`PRUNE_UNBOUND_SESSIONS`] unbound sessions, so no further file
-//! version bump is needed for later stages.
+//! Digest domains are versioned per pipeline family: compute (stage 1) and mesh (stage 2) moved
+//! to `v2` and graphics stays on `v1` until its own raw-key stage (#783 stage 3) lands and bumps
+//! only its own domain string. Entries of a family whose domain changed simply never match a
+//! live template and age out after [`PRUNE_UNBOUND_SESSIONS`] unbound sessions, so no further
+//! file version bump is needed for later stages.
 //!
 //! # File format (v2)
 //!
@@ -166,7 +167,7 @@ impl UsageStage {
     const fn domain(self) -> &'static str {
         match self {
             Self::Graphics => "nyxia pipeline usage v1 graphics",
-            Self::Mesh => "nyxia pipeline usage v1 mesh",
+            Self::Mesh => "nyxia pipeline usage v2 mesh",
             Self::Compute => "nyxia pipeline usage v2 compute",
         }
     }

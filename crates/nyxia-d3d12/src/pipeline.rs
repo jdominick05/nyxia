@@ -575,6 +575,16 @@ pub enum PipelineKind {
     Unavailable(UnavailablePsoInfo),
 }
 
+/// BDA/PSB guard flags of a graphics-family (mesh) pipeline, unioned over its stage modules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphicsSpirvMeta {
+    /// Whether any stage converts an unrooted address to a `PhysicalStorageBuffer` pointer.
+    pub uses_unrooted_bda: bool,
+    /// Whether any stage bitcasts a non-`PhysicalStorageBuffer` value to a
+    /// `PhysicalStorageBuffer` pointer without an exact bounds guard.
+    pub uses_unbounded_psb_bitcast: bool,
+}
+
 /// Parsed compute-pipeline metadata scanned directly from compiled SPIR-V words.
 ///
 /// Scanning lives in `pipeline.rs` (outside `TRANSLATOR_FILES`) so persistent
@@ -3565,6 +3575,25 @@ pub fn parse_compute_spirv_meta_with_roots(
     }
 }
 
+/// Union of the BDA/PSB guard flags over every stage module of a graphics-family pipeline
+/// (vertex/mesh plus fragment), scanned with the pipeline's base root-signature layout.
+///
+/// Lives in `pipeline.rs` (outside `TRANSLATOR_FILES`). Deferred mesh PSOs (#783) compute it
+/// inside their single-flight translation, before the first bind completes.
+#[must_use]
+pub(crate) fn parse_graphics_spirv_meta_with_roots(
+    stage_words: &[&[u32]],
+    root_params: Option<&[RootParamMeta]>,
+) -> GraphicsSpirvMeta {
+    let mut meta = GraphicsSpirvMeta::default();
+    for words in stage_words {
+        let flags = parse_spirv_psb_flags(words, root_params);
+        meta.uses_unrooted_bda |= flags.uses_unrooted_bda;
+        meta.uses_unbounded_psb_bitcast |= flags.uses_unbounded_psb_bitcast;
+    }
+    meta
+}
+
 fn parse_spirv_psb_flags(words: &[u32], root_params: Option<&[RootParamMeta]>) -> SpirvPsbFlags {
     const EXEC_MODEL_VERTEX: u32 = 0;
     const EXEC_MODEL_FRAGMENT: u32 = 4;
@@ -3687,6 +3716,23 @@ impl PipelineState {
             uses_unrooted_bda: self.uses_unrooted_bda,
             uses_unbounded_psb_bitcast: self.uses_unbounded_psb_bitcast,
         }
+    }
+
+    /// BDA/PSB guard flags `(uses_unrooted_bda, uses_unbounded_psb_bitcast)` to apply when this
+    /// graphics-family PSO is bound.
+    ///
+    /// A mesh template that translated its own shaders (eagerly, or lazily on Xbox-origin
+    /// devices, #783) is the source of truth, so a deferred mesh PSO can never bind with the
+    /// construction-time `false` placeholders. Other kinds, and templates wrapping caller
+    /// supplied words, use the flags scanned into this COM object.
+    #[must_use]
+    pub(crate) fn graphics_guard_flags(&self) -> (bool, bool) {
+        if let PipelineKind::Mesh(template) = &self.kind
+            && let Some(meta) = template.resolved_meta()
+        {
+            return (meta.uses_unrooted_bda, meta.uses_unbounded_psb_bitcast);
+        }
+        (self.uses_unrooted_bda, self.uses_unbounded_psb_bitcast)
     }
 }
 
@@ -3943,9 +3989,20 @@ pub(crate) fn new_mesh_pipeline_with_shared_template(
     template: Arc<MeshPipelineTemplate>,
     root_params: Vec<RootParamMeta>,
 ) -> ComPtr<ID3D12PipelineState> {
-    let ms_words = Arc::clone(&template.ms_words);
-    let ps_words = Arc::clone(&template.ps_words);
-    new_mesh_pipeline_from_shared_template(host, template, &ms_words, &ps_words, root_params)
+    // A template that already translated carries its own scanned flags; a deferred (pending)
+    // template has none yet and keeps `false` placeholders here, because `SetPipelineState`
+    // reads the resolved flags back from the template (`PipelineState::graphics_guard_flags`).
+    let meta = match template.resolved() {
+        Some(resolved) => match resolved.meta {
+            Some(meta) => meta,
+            None => parse_graphics_spirv_meta_with_roots(
+                &[&resolved.ms_words, &resolved.ps_words],
+                Some(&root_params),
+            ),
+        },
+        None => GraphicsSpirvMeta::default(),
+    };
+    new_mesh_pipeline_with_flags(host, template, meta, root_params)
 }
 
 fn new_mesh_pipeline_from_shared_template(
@@ -3955,11 +4012,18 @@ fn new_mesh_pipeline_from_shared_template(
     ps_words: &[u32],
     root_params: Vec<RootParamMeta>,
 ) -> ComPtr<ID3D12PipelineState> {
-    let ms_flags = parse_spirv_psb_flags(ms_words, Some(&root_params));
-    let ps_flags = parse_spirv_psb_flags(ps_words, Some(&root_params));
-    let uses_unrooted_bda = ms_flags.uses_unrooted_bda || ps_flags.uses_unrooted_bda;
-    let uses_unbounded_psb_bitcast =
-        ms_flags.uses_unbounded_psb_bitcast || ps_flags.uses_unbounded_psb_bitcast;
+    let meta = parse_graphics_spirv_meta_with_roots(&[ms_words, ps_words], Some(&root_params));
+    new_mesh_pipeline_with_flags(host, mesh, meta, root_params)
+}
+
+fn new_mesh_pipeline_with_flags(
+    host: Arc<dyn HostGpu>,
+    mesh: Arc<MeshPipelineTemplate>,
+    meta: GraphicsSpirvMeta,
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
+    let uses_unrooted_bda = meta.uses_unrooted_bda;
+    let uses_unbounded_psb_bitcast = meta.uses_unbounded_psb_bitcast;
     let owned_root_signature = mesh.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,

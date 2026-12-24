@@ -926,7 +926,7 @@ fn drain_order(pool: &PipelinePrewarmPool) -> Vec<String> {
             PrewarmTarget::Graphics(t, topology) => {
                 format!("gfx:{}:{}", t.ps_words[1], topology_code(topology))
             }
-            PrewarmTarget::Mesh(t) => format!("mesh:{}", t.ms_words[1]),
+            PrewarmTarget::Mesh(t) => format!("mesh:{}", t.ms_words().expect("born-resolved")[1]),
             PrewarmTarget::Compute(t) => format!("compute:{}", t.cs_words().expect("resolved")[1]),
         });
     }

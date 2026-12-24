@@ -41,6 +41,7 @@ pub(crate) mod graphics_pso_registry;
 pub mod heap;
 pub mod host_handle;
 pub(crate) mod mesh_compute_templates;
+pub(crate) mod mesh_translation;
 pub mod native_present;
 pub mod nobc_fssm;
 pub mod pipeline;
