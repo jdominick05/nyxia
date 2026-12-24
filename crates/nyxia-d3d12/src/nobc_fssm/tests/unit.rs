@@ -6476,3 +6476,324 @@ fn gantry_d38c68f_scc_guarded_pc_rel_readfirstlane_emits_and_validates() {
         validate_spirv_if_available(&module.words);
     }
 }
+
+fn spirv_has_opcode(words: &[u32], opcode: u32) -> bool {
+    let mut i = 5usize;
+    while i < words.len() {
+        let header = words[i];
+        let count = (header >> 16) as usize;
+        if count == 0 {
+            break;
+        }
+        if (header & 0xFFFF) == opcode {
+            return true;
+        }
+        i = i.saturating_add(count);
+    }
+    false
+}
+
+#[test]
+fn gantry_b13e15e_in_loop_all_exit_selection_emits_and_validates() {
+    let s_mov_imm = |sdst: u32, imm: u32| 0xBE80_0300 | (sdst << 16) | (128 + imm);
+    let s_add_u32_imm =
+        |sdst: u32, ssrc0: u32, imm: u32| 0x8000_0000 | (sdst << 16) | ((128 + imm) << 8) | ssrc0;
+    let s_cmp_eq_imm = |ssrc0: u32, imm: u32| 0xBF00_0000 | ((128 + imm) << 8) | ssrc0;
+    let s_branch = |simm16: i16| 0xBF82_0000 | (simm16 as u16 as u32);
+    let s_cbranch_scc1 = |simm16: i16| 0xBF85_0000 | (simm16 as u16 as u32);
+    let v_mov_b32 = |vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (0x01 << 9) | src0;
+    let global_store_dword = |vaddr: u32, vdata: u32, saddr: u32| -> [u32; 2] {
+        [0xDC70_8000, (saddr << 16) | (vdata << 8) | vaddr]
+    };
+    const OP_UNREACHABLE: u32 = 255;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    // Synthetic wave32 compute shader with an all-exit selection inside a
+    // synthetic multi-exit outer loop: ArmA exits to E1/Continue(outer) and ArmB
+    // contains an inner multi-exit loop whose join exits to E2/Continue(outer),
+    // requiring an OpUnreachable synthetic selection merge.
+    // Fails on gantry d38c68f and passes on b13e15e (gfx10-spv #81 / #85).
+    let mut words = vec![
+        s_mov_imm(4, 0),         //  0: s4 = 0 (outer counter)
+        s_mov_imm(5, 0),         //  1: s5 = 0 (accumulator)
+        s_mov_imm(6, 0),         //  2: s6 = 0 (inner counter)
+        s_add_u32_imm(4, 4, 1),  //  3: H: s4 += 1
+        s_cmp_eq_imm(4, 3),      //  4: if s4 == 3 goto E1
+        s_cbranch_scc1(22),      //  5: -> E1 (28)
+        s_cmp_eq_imm(0, 0),      //  6: SelH: if s0 == 0 goto ArmB else ArmA
+        s_cbranch_scc1(4),       //  7: -> ArmB (12)
+        s_add_u32_imm(5, 5, 1),  //  8: ArmA: s5 += 1
+        s_cmp_eq_imm(1, 0),      //  9: if s1 == 0 goto E1
+        s_cbranch_scc1(17),      // 10: -> E1 (28)
+        s_branch(-9),            // 11: -> H (3)
+        s_mov_imm(6, 0),         // 12: ArmB: s6 = 0
+        s_add_u32_imm(6, 6, 1),  // 13: IH: s6 += 1
+        s_cmp_eq_imm(6, 2),      // 14: if s6 == 2 goto I1
+        s_cbranch_scc1(4),       // 15: -> I1 (20)
+        s_add_u32_imm(5, 5, 10), // 16: IL: s5 += 10
+        s_cmp_eq_imm(1, 0),      // 17: if s1 == 0 goto I2
+        s_cbranch_scc1(3),       // 18: -> I2 (22)
+        s_branch(-7),            // 19: -> IH (13)
+        s_add_u32_imm(5, 5, 2),  // 20: I1: s5 += 2
+        s_branch(2),             // 21: -> IJ (24)
+        s_add_u32_imm(5, 5, 5),  // 22: I2: s5 += 5
+        s_branch(0),             // 23: -> IJ (24)
+        s_add_u32_imm(5, 5, 3),  // 24: IJ: s5 += 3
+        s_cmp_eq_imm(4, 2),      // 25: if s4 == 2 goto E2
+        s_cbranch_scc1(3),       // 26: -> E2 (30)
+        s_branch(-25),           // 27: -> H (3)
+        s_add_u32_imm(5, 5, 40), // 28: E1: s5 += 40
+        s_branch(2),             // 29: -> J (32)
+        s_add_u32_imm(5, 5, 60), // 30: E2: s5 += 60
+        s_branch(0),             // 31: -> J (32)
+        v_mov_b32(0, 128),       // 32: J: v0 = 0
+        v_mov_b32(1, 5),         // 33: v1 = s5
+    ];
+    words.extend(global_store_dword(0, 1, 2)); // 34..36: store to s[2:3]
+    words.push(S_ENDPGM); // 36
+
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = ir::build(&code, false, 0).expect("build synthetic IR");
+    let root_block = RootBlock::layout(&[RootShape::Constants(4)], false).expect("root layout");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+    ];
+    let io = Io {
+        inputs: Vec::new(),
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let module = emit_compute_root_with(
+        &program,
+        &io,
+        &root_block,
+        &bindings,
+        [1, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("expected in-loop all-exit selection to emit");
+    assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+    assert!(
+        spirv_has_opcode(&module.words, OP_UNREACHABLE),
+        "expected OpUnreachable for synthetic in-loop all-exit selection merge"
+    );
+    validate_spirv_if_available(&module.words);
+}
+
+#[test]
+fn gantry_b13e15e_in_loop_all_exit_multi_exit_inner_loop_emits_and_validates() {
+    let s_mov_imm = |sdst: u32, imm: u32| 0xBE80_0300 | (sdst << 16) | (128 + imm);
+    let s_add_u32 =
+        |sdst: u32, ssrc0: u32, ssrc1: u32| 0x8000_0000 | (sdst << 16) | (ssrc1 << 8) | ssrc0;
+    let s_add_u32_imm =
+        |sdst: u32, ssrc0: u32, imm: u32| 0x8000_0000 | (sdst << 16) | ((128 + imm) << 8) | ssrc0;
+    let s_cmp_eq_imm = |ssrc0: u32, imm: u32| 0xBF00_0000 | ((128 + imm) << 8) | ssrc0;
+    let s_branch = |simm16: i16| 0xBF82_0000 | (simm16 as u16 as u32);
+    let s_cbranch_scc1 = |simm16: i16| 0xBF85_0000 | (simm16 as u16 as u32);
+    let v_mov_b32 = |vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (0x01 << 9) | src0;
+    let global_store_dword = |vaddr: u32, vdata: u32, saddr: u32| -> [u32; 2] {
+        [0xDC70_8000, (saddr << 16) | (vdata << 8) | vaddr]
+    };
+    const OP_UNREACHABLE: u32 = 255;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    // Synthetic wave32 compute shader with a multi-exit inner loop inside a
+    // synthetic multi-exit outer loop where both inner dispatch arms branch to
+    // Continue(outer) and Merge(outer).
+    // Fails on gantry d38c68f and passes on b13e15e (gfx10-spv #82 / #86).
+    let mut words = vec![
+        s_mov_imm(4, 0),         //  0: s4 = 0 (outer counter)
+        s_mov_imm(5, 0),         //  1: s5 = 0 (accumulator)
+        s_mov_imm(7, 3),         //  2: s7 = 3 (live value updated in inner body)
+        s_add_u32_imm(4, 4, 1),  //  3: OH: s4 += 1
+        s_cmp_eq_imm(4, 3),      //  4: if s4 == 3 goto E0
+        s_cbranch_scc1(18),      //  5: -> E0 (24)
+        s_mov_imm(6, 0),         //  6: s6 = 0 (inner counter)
+        s_add_u32_imm(6, 6, 1),  //  7: IH: s6 += 1
+        s_cmp_eq_imm(6, 2),      //  8: if s6 == 2 goto ArmB
+        s_cbranch_scc1(4),       //  9: -> ArmB (14)
+        s_add_u32(7, 7, 4),      // 10: IL: s7 += s4
+        s_cmp_eq_imm(0, 0),      // 11: if s0 == 0 goto ArmA
+        s_cbranch_scc1(6),       // 12: -> ArmA (19)
+        s_branch(-7),            // 13: -> IH (7)
+        s_add_u32(5, 5, 7),      // 14: ArmB: s5 += s7
+        s_add_u32_imm(5, 5, 10), // 15: s5 += 10
+        s_cmp_eq_imm(1, 0),      // 16: if s1 == 0 goto E2
+        s_cbranch_scc1(11),      // 17: -> E2 (29)
+        s_branch(-16),           // 18: -> OH (3)
+        s_add_u32(5, 5, 7),      // 19: ArmA: s5 += s7
+        s_add_u32_imm(5, 5, 20), // 20: s5 += 20
+        s_cmp_eq_imm(1, 1),      // 21: if s1 == 1 goto E1
+        s_cbranch_scc1(3),       // 22: -> E1 (26)
+        s_branch(-21),           // 23: -> OH (3)
+        s_add_u32_imm(5, 5, 40), // 24: E0: s5 += 40
+        s_branch(6),             // 25: -> J (32)
+        s_add_u32(5, 5, 7),      // 26: E1: s5 += s7
+        s_add_u32_imm(5, 5, 55), // 27: s5 += 55
+        s_branch(3),             // 28: -> J (32)
+        s_add_u32(5, 5, 7),      // 29: E2: s5 += s7
+        s_add_u32_imm(5, 5, 60), // 30: s5 += 60
+        s_branch(0),             // 31: -> J (32)
+        v_mov_b32(0, 128),       // 32: J: v0 = 0
+        v_mov_b32(1, 5),         // 33: v1 = s5
+    ];
+    words.extend(global_store_dword(0, 1, 2)); // 34..36: store to s[2:3]
+    words.push(S_ENDPGM); // 36
+
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = ir::build(&code, false, 0).expect("build synthetic IR");
+    let root_block = RootBlock::layout(&[RootShape::Constants(4)], false).expect("root layout");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+    ];
+    let io = Io {
+        inputs: Vec::new(),
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let module = emit_compute_root_with(
+        &program,
+        &io,
+        &root_block,
+        &bindings,
+        [1, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("expected in-loop all-exit multi-exit inner loop to emit");
+    assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+    assert!(
+        spirv_has_opcode(&module.words, OP_UNREACHABLE),
+        "expected OpUnreachable for synthetic multi-exit dispatch merge"
+    );
+    validate_spirv_if_available(&module.words);
+}
+
+#[test]
+fn gantry_b13e15e_spilled_table_ptr32_const_hi_pair_emits_and_validates() {
+    let s_mov_const = |sdst: u32, src0: u32| 0xBE80_0300 | (sdst << 16) | src0;
+    let s_mov_lit = |sdst: u32, lit: u32| -> [u32; 2] { [0xBE80_03FF | (sdst << 16), lit] };
+    let s_cmp_eq_u32 = |src0: u32, src1: u32| 0xBF00_0000 | (src1 << 8) | src0;
+    let s_branch = |simm16: i16| 0xBF82_0000 | (simm16 as u16 as u32);
+    let s_cbranch_scc0 = |simm16: i16| 0xBF84_0000 | (simm16 as u16 as u32);
+    let v_writelane = |vdst: u32, ssrc0: u32, ssrc1: u32| -> [u32; 2] {
+        [
+            0xD761_0000 | (vdst & 0xFF),
+            ((ssrc1 & 0x1FF) << 9) | (ssrc0 & 0x1FF),
+        ]
+    };
+    let v_readlane = |sdst: u32, vsrc0: u32, ssrc1: u32| -> [u32; 2] {
+        [
+            0xD760_0000 | (sdst & 0xFF),
+            ((ssrc1 & 0x1FF) << 9) | ((256 + vsrc0) & 0x1FF),
+        ]
+    };
+    let v_mov_b32 = |vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (0x01 << 9) | src0;
+    let s_load = |op: u32, sdata: u32, sbase: u32, offset: i32| -> [u32; 2] {
+        [
+            0xF400_0000 | (op << 18) | (sdata << 6) | (sbase >> 1),
+            ((gfx10_spv::gfx10::NULL as u32) << 25) | ((offset as u32) & 0x001F_FFFF),
+        ]
+    };
+    let global_store_dword = |vaddr: u32, vdata: u32, saddr: u32, off: u32| -> [u32; 2] {
+        [
+            0xDC70_8000 | (off & 0x0FFF),
+            (saddr << 16) | (vdata << 8) | vaddr,
+        ]
+    };
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    // Synthetic wave32 compute shader that spills (s0: TablePtr32, s4: const 0)
+    // across a branch diamond using constant-SGPR lane indices (keeping
+    // v_writelane_b32/v_readlane_b32 in IR), then reloads and loads via s_load_dwordx8.
+    // Fails on gantry d38c68f ("table pointer high word") and passes on b13e15e (gfx10-spv #83 / #84).
+    let mut words = Vec::new();
+    words.extend(s_mov_lit(6, 2)); // s6 = 2 (lo lane)
+    words.extend(s_mov_lit(7, 3)); // s7 = 3 (hi lane)
+    words.extend(s_mov_lit(8, 5)); // s8 = 5 (data lane)
+    words.push(s_mov_const(4, 128)); // s4 = 0 (high word)
+    words.push(s_cmp_eq_u32(1, 128)); // if s1 == 0
+    words.push(s_cbranch_scc0(9)); // jump to else (+9 dwords)
+    // then (+9 dwords):
+    words.extend(v_writelane(5, 0, 6)); // spill lo -> lane 2
+    words.extend(v_writelane(5, 4, 7)); // spill hi (0) -> lane 3
+    words.extend(s_mov_lit(9, 0xAAAA_1111));
+    words.extend(v_writelane(5, 9, 8)); // spill data -> lane 5
+    words.push(s_branch(8)); // jump to merge (+8 dwords)
+    // else (+8 dwords):
+    words.extend(v_writelane(5, 0, 6)); // spill lo -> lane 2
+    words.extend(v_writelane(5, 4, 7)); // spill hi (0) -> lane 3
+    words.extend(s_mov_lit(9, 0xBBBB_2222));
+    words.extend(v_writelane(5, 9, 8)); // spill data -> lane 5
+    // merge: reload pair and consume via s_load_dwordx8
+    words.extend(v_readlane(10, 5, 6));
+    words.extend(v_readlane(11, 5, 7));
+    words.extend(s_load(0x03, 12, 10, 0));
+    words.extend(v_readlane(22, 5, 8));
+    words.push(v_mov_b32(0, 128));
+    words.push(v_mov_b32(1, 12));
+    words.extend(global_store_dword(0, 1, 20, 0));
+    words.push(v_mov_b32(1, 22));
+    words.extend(global_store_dword(0, 1, 20, 4));
+    words.push(S_ENDPGM);
+
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = ir::build(&code, false, 1).expect("build synthetic IR");
+    let has_inst = |name: &str| {
+        program
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|inst| inst.name() == name)
+    };
+    assert!(
+        has_inst("v_writelane_b32"),
+        "expected v_writelane_b32 in IR"
+    );
+    assert!(has_inst("v_readlane_b32"), "expected v_readlane_b32 in IR");
+    assert!(has_inst("s_load_dwordx8"), "expected s_load_dwordx8 in IR");
+
+    let root_block = RootBlock::layout(
+        &[
+            RootShape::Table(1),
+            RootShape::Constants(2),
+            RootShape::Table(1),
+        ],
+        false,
+    )
+    .expect("root layout");
+    let bindings = [
+        (0u8, SgprBinding::TablePtr32 { field: 0, range: 0 }),
+        (1u8, SgprBinding::Constant { field: 1, dword: 0 }),
+        (2u8, SgprBinding::Constant { field: 1, dword: 1 }),
+        (20u8, SgprBinding::TableLo { field: 2, range: 0 }),
+        (21u8, SgprBinding::TableHi { field: 2, range: 0 }),
+    ];
+    let io = Io {
+        inputs: Vec::new(),
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let module = emit_compute_root_with(
+        &program,
+        &io,
+        &root_block,
+        &bindings,
+        [32, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("expected spilled TablePtr32 pair with constant high word to emit");
+    assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+    validate_spirv_if_available(&module.words);
+}
