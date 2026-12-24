@@ -1050,6 +1050,7 @@ pub fn show_launch_viewports(
             let startup_compiling_pipelines = win.startup_pipeline_tracker.update(
                 frame_count,
                 win.session.pipeline_creations_count(),
+                win.session.pso_created_count(),
                 Instant::now(),
             );
             let startup_screen_visible = should_show_startup_screen(
@@ -1175,19 +1176,17 @@ pub fn show_launch_viewports(
                         });
                     }
                     _ if startup_screen_visible => {
-                        let (gfx_psos, comp_psos) = res_stats.map_or_else(
-                            || {
-                                let m = snapshot_gpu_execution_milestones()
-                                    .saturating_sub(win.game_window.baseline_milestones);
-                                (m.successful_graphics_psos, m.successful_compute_psos)
-                            },
-                            |r| (r.graphics_pipelines.live, r.compute_pipelines.live),
-                        );
+                        // Host pipelines only; prepared PSOs come from the tracker and are labelled
+                        // separately (they advance while the host count is still 0).
+                        let (gfx_psos, comp_psos) = res_stats.map_or((0, 0), |r| {
+                            (r.graphics_pipelines.live, r.compute_pipelines.live)
+                        });
                         let (hits, misses) = cache_stats.map_or((0, 0), |c| (c.hits, c.misses));
                         let progress = StartupPipelineProgress {
                             elapsed: win.session.session_started_at().elapsed(),
-                            gfx_pipelines: gfx_psos,
-                            compute_pipelines: comp_psos,
+                            psos_prepared: win.startup_pipeline_tracker.psos_prepared(),
+                            host_gfx_pipelines: gfx_psos,
+                            host_compute_pipelines: comp_psos,
                             cache_hits: hits,
                             cache_misses: misses,
                             cache_load: win.session.shader_cache_load_outcome(),
@@ -1730,10 +1729,17 @@ const COMPILATION_PILL_SETTLING_AFTER: Duration = Duration::from_millis(500);
 /// Live snapshot rendered by the in-game compilation pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompilationPillState {
-    /// Pipelines created since the current compilation burst began.
+    /// Host pipelines created since the current compilation burst began.
     pub created_in_burst: u64,
-    /// Total pipelines created by the session so far.
+    /// Total host pipelines created by the session so far.
     pub total_created: u64,
+    /// Guest PSOs prepared (translated and validated) since the current burst began.
+    ///
+    /// Tracked separately from host pipelines: under deferred pipeline creation the host count
+    /// stays at 0 until first bind while this one advances.
+    pub psos_prepared_in_burst: u64,
+    /// Total guest PSOs prepared by this session so far (per-session delta, not the global).
+    pub psos_prepared_total: u64,
     /// `true` while creations are still arriving; `false` during the idle grace window.
     pub active: bool,
 }
@@ -1746,12 +1752,19 @@ pub(crate) struct CompilationPillState {
 #[derive(Debug, Clone)]
 pub(crate) struct StartupPipelineTracker {
     last_pipeline_count: u64,
+    /// Process-global `pso_created_total` observed at the first poll; later totals are reported
+    /// as session deltas so a second launch in the same process never false-triggers.
+    pso_baseline: Option<u64>,
+    /// Prepared PSOs seen so far this session (delta over `pso_baseline`).
+    last_pso_count: u64,
     last_activity_at: Option<Instant>,
     frame_one_seen_at: Option<Instant>,
     /// Latched once the startup burst has gone idle after the first presented frame.
     startup_over: bool,
-    /// Pipeline count when the current compilation burst began.
+    /// Host pipeline count when the current compilation burst began.
     burst_base_count: u64,
+    /// Prepared-PSO count when the current compilation burst began.
+    burst_base_pso: u64,
 }
 
 impl Default for StartupPipelineTracker {
@@ -1765,10 +1778,13 @@ impl StartupPipelineTracker {
     pub(crate) const fn new() -> Self {
         Self {
             last_pipeline_count: 0,
+            pso_baseline: None,
+            last_pso_count: 0,
             last_activity_at: None,
             frame_one_seen_at: None,
             startup_over: false,
             burst_base_count: 0,
+            burst_base_pso: 0,
         }
     }
 
@@ -1777,8 +1793,20 @@ impl StartupPipelineTracker {
             .is_some_and(|t| now.saturating_duration_since(t) < window)
     }
 
-    /// Record `(frames_presented, pipeline_count)` at every frame count and return `true`
-    /// while the *startup* compilation burst should keep the progress screen visible.
+    /// Prepared PSOs observed this session (delta over the first-poll global baseline).
+    #[must_use]
+    pub(crate) const fn psos_prepared(&self) -> u64 {
+        self.last_pso_count
+    }
+
+    /// Record `(frames_presented, host pipeline_count, global pso_created_count)` at every frame
+    /// count and return `true` while the *startup* compilation burst should keep the progress
+    /// screen visible.
+    ///
+    /// `pso_created_global` is the process-global prepared-PSO counter; the first call seeds its
+    /// baseline and only later advancement counts as activity. Activity is refreshed when either
+    /// the host pipeline count or the prepared-PSO count advances (deferred pipelines keep the
+    /// host count at 0 while PSOs are still being prepared).
     ///
     /// Startup ends (latched) the first time the burst goes idle after the first presented
     /// frame; later bursts are reported through [`Self::compilation_pill`] instead.
@@ -1786,13 +1814,24 @@ impl StartupPipelineTracker {
         &mut self,
         frames_presented: u64,
         pipeline_count: u64,
+        pso_created_global: u64,
         now: Instant,
     ) -> bool {
-        if pipeline_count > self.last_pipeline_count {
+        let baseline = *self.pso_baseline.get_or_insert(pso_created_global);
+        let pso_count = pso_created_global.saturating_sub(baseline);
+        let host_advanced = pipeline_count > self.last_pipeline_count;
+        let pso_advanced = pso_count > self.last_pso_count;
+        if host_advanced || pso_advanced {
             if !self.activity_within(now, COMPILATION_PILL_IDLE_GRACE) {
                 self.burst_base_count = self.last_pipeline_count;
+                self.burst_base_pso = self.last_pso_count;
             }
-            self.last_pipeline_count = pipeline_count;
+            if host_advanced {
+                self.last_pipeline_count = pipeline_count;
+            }
+            if pso_advanced {
+                self.last_pso_count = pso_count;
+            }
             self.last_activity_at = Some(now);
         }
         if frames_presented == 0 {
@@ -1803,6 +1842,7 @@ impl StartupPipelineTracker {
         }
         let recent_pso = self.activity_within(now, STARTUP_PIPELINE_ACTIVITY_WINDOW);
         let in_initial_grace = self.last_pipeline_count == 0
+            && self.last_pso_count == 0
             && self.frame_one_seen_at.is_some_and(|t| {
                 now.saturating_duration_since(t) < STARTUP_PIPELINE_ACTIVITY_WINDOW
             });
@@ -1830,6 +1870,8 @@ impl StartupPipelineTracker {
                 .last_pipeline_count
                 .saturating_sub(self.burst_base_count),
             total_created: self.last_pipeline_count,
+            psos_prepared_in_burst: self.last_pso_count.saturating_sub(self.burst_base_pso),
+            psos_prepared_total: self.last_pso_count,
             active: self.activity_within(now, COMPILATION_PILL_SETTLING_AFTER),
         })
     }
@@ -1948,29 +1990,29 @@ mod tests {
         let mut tracker = StartupPipelineTracker::new();
 
         // Frame 0 always reports compiling.
-        assert!(tracker.update(0, 0, t0));
+        assert!(tracker.update(0, 0, 0, t0));
         // Frame 1 with zero PSOs stays true during the initial 2s grace window.
-        assert!(tracker.update(1, 0, t0 + ms(500)));
+        assert!(tracker.update(1, 0, 0, t0 + ms(500)));
         // Advancing PSO count refreshes the 2s activity window.
-        assert!(tracker.update(1, 42, t0 + ms(1800)));
+        assert!(tracker.update(1, 42, 0, t0 + ms(1800)));
         // Frame >= 2 keeps recording activity: still startup while the burst advances.
-        assert!(tracker.update(2, 100, t0 + ms(3000)));
-        assert!(tracker.update(5, 160, t0 + ms(4500)));
-        assert!(tracker.update(5, 160, t0 + ms(6400)));
+        assert!(tracker.update(2, 100, 0, t0 + ms(3000)));
+        assert!(tracker.update(5, 160, 0, t0 + ms(4500)));
+        assert!(tracker.update(5, 160, 0, t0 + ms(6400)));
         // Idle for >= 2s at any frame count clears startup and latches it off.
-        assert!(!tracker.update(5, 160, t0 + ms(6500)));
-        assert!(!tracker.update(5, 200, t0 + ms(7000)));
+        assert!(!tracker.update(5, 160, 0, t0 + ms(6500)));
+        assert!(!tracker.update(5, 200, 0, t0 + ms(7000)));
 
         // Frame 1 with no PSOs ever also clears after the 2s grace window.
         let mut idle_tracker = StartupPipelineTracker::new();
-        assert!(idle_tracker.update(1, 0, t0));
-        assert!(!idle_tracker.update(1, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
+        assert!(idle_tracker.update(1, 0, 0, t0));
+        assert!(!idle_tracker.update(1, 0, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
         // Initial grace starts at the first poll at frame >= 1, even when frame 1 was skipped
         // between polls (8ms poll vs 16ms presents).
         let mut late = StartupPipelineTracker::new();
-        assert!(late.update(2, 0, t0));
-        assert!(late.update(2, 0, t0 + ms(1900)));
-        assert!(!late.update(2, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
+        assert!(late.update(2, 0, 0, t0));
+        assert!(late.update(2, 0, 0, t0 + ms(1900)));
+        assert!(!late.update(2, 0, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
     }
 
     #[test]
@@ -1983,30 +2025,32 @@ mod tests {
         let running = RuntimeState::Running {
             adapter_name: "Test GPU".to_string(),
         };
-        assert!(tracker.update(0, 0, t0));
-        let startup = tracker.update(1, 10, t0 + ms(100));
+        assert!(tracker.update(0, 0, 0, t0));
+        let startup = tracker.update(1, 10, 0, t0 + ms(100));
         assert!(startup);
         assert!(!compilation_pill_visible(
             true,
             should_show_startup_screen(&running, false, false, 1, startup),
             tracker.compilation_pill(t0 + ms(100))
         ));
-        assert!(!tracker.update(3, 10, t0 + ms(3000)));
+        assert!(!tracker.update(3, 10, 0, t0 + ms(3000)));
         // Idle after startup: hidden.
         assert_eq!(tracker.compilation_pill(t0 + ms(3000)), None);
 
         // New in-game burst: idle -> compiling.
         let b0 = t0 + ms(10_000);
-        assert!(!tracker.update(600, 15, b0));
+        assert!(!tracker.update(600, 15, 0, b0));
         assert_eq!(
             tracker.compilation_pill(b0),
             Some(CompilationPillState {
                 created_in_burst: 5,
                 total_created: 15,
+                psos_prepared_in_burst: 0,
+                psos_prepared_total: 0,
                 active: true,
             })
         );
-        assert!(!tracker.update(601, 22, b0 + ms(300)));
+        assert!(!tracker.update(601, 22, 0, b0 + ms(300)));
         let live = tracker.compilation_pill(b0 + ms(300)).expect("live pill");
         assert_eq!((live.created_in_burst, live.total_created), (12, 22));
         assert!(live.active);
@@ -2020,14 +2064,135 @@ mod tests {
             tracker.compilation_pill(b0 + ms(300) + COMPILATION_PILL_IDLE_GRACE),
             None
         );
-        assert!(!tracker.update(700, 22, b0 + ms(4000)));
+        assert!(!tracker.update(700, 22, 0, b0 + ms(4000)));
         assert_eq!(tracker.compilation_pill(b0 + ms(4000)), None);
 
         // A later burst restarts the delta from the current total.
         let b1 = t0 + ms(20_000);
-        assert!(!tracker.update(900, 25, b1));
+        assert!(!tracker.update(900, 25, 0, b1));
         let second = tracker.compilation_pill(b1).expect("second burst pill");
         assert_eq!((second.created_in_burst, second.total_created), (3, 25));
+    }
+
+    #[test]
+    fn pso_only_advancement_keeps_startup_screen_past_frame_two_and_drives_pill() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let running = RuntimeState::Running {
+            adapter_name: "Test GPU".to_string(),
+        };
+        let mut tracker = StartupPipelineTracker::new();
+        // Deferred pipelines: host count pinned at 0, global PSO counter has a nonzero baseline.
+        let base = 5_000;
+        assert!(tracker.update(0, 0, base, t0));
+        assert!(tracker.update(1, 0, base + 30, t0 + ms(1500)));
+        // Past frame 2 the PSO burst alone keeps the startup screen alive.
+        for (i, frames) in [2u64, 3, 10, 40].into_iter().enumerate() {
+            let at = t0 + ms(3000 + 1500 * i as u64);
+            let compiling = tracker.update(frames, 0, base + 60 + 30 * i as u64, at);
+            assert!(compiling, "frame {frames} must stay on the startup screen");
+            assert!(should_show_startup_screen(
+                &running, false, false, frames, compiling
+            ));
+            assert_eq!(tracker.psos_prepared(), 60 + 30 * i as u64);
+        }
+        // Startup ends once both counters go idle; the host count never moved.
+        let last = t0 + ms(3000 + 1500 * 3);
+        assert!(!tracker.update(41, 0, base + 150, last + STARTUP_PIPELINE_ACTIVITY_WINDOW));
+
+        // A later PSO-only burst after startup triggers the pill with prepared-PSO counts only.
+        let b0 = t0 + ms(20_000);
+        assert!(!tracker.update(900, 0, base + 160, b0));
+        let pill = tracker.compilation_pill(b0).expect("pso-driven pill");
+        assert_eq!(
+            (
+                pill.psos_prepared_in_burst,
+                pill.psos_prepared_total,
+                pill.created_in_burst,
+                pill.total_created
+            ),
+            (10, 160, 0, 0)
+        );
+        assert!(compilation_pill_visible(true, false, Some(pill)));
+    }
+
+    #[test]
+    fn idle_expiry_hides_startup_screen_and_pill_when_both_counters_stop() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut tracker = StartupPipelineTracker::new();
+        assert!(tracker.update(1, 3, 100, t0));
+        assert!(tracker.update(2, 5, 110, t0 + ms(500)));
+        assert!(tracker.update(2, 5, 120, t0 + ms(1000)));
+        // Neither counter moves for the full window: startup latches off, pill hides.
+        let idle = t0 + ms(1000) + STARTUP_PIPELINE_ACTIVITY_WINDOW;
+        assert!(!tracker.update(3, 5, 120, idle));
+        assert_eq!(tracker.compilation_pill(idle), None);
+        // Further polls with no advancement never re-arm either surface.
+        assert!(!tracker.update(4, 5, 120, idle + ms(5000)));
+        assert_eq!(tracker.compilation_pill(idle + ms(5000)), None);
+    }
+
+    #[test]
+    fn nonzero_first_poll_global_baseline_does_not_false_trigger() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        // Second launch in the same process: global counter already at 12_345 at first poll.
+        let mut tracker = StartupPipelineTracker::new();
+        assert!(tracker.update(0, 0, 12_345, t0));
+        assert_eq!(tracker.psos_prepared(), 0);
+        assert_eq!(tracker.compilation_pill(t0), None);
+        assert!(tracker.update(1, 0, 12_345, t0 + ms(100)));
+        // Initial grace elapses with no real creations: startup over, pill never shown.
+        assert!(!tracker.update(
+            1,
+            0,
+            12_345,
+            t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW + ms(100)
+        ));
+        assert_eq!(
+            tracker.compilation_pill(t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW + ms(100)),
+            None
+        );
+        assert_eq!(tracker.psos_prepared(), 0);
+        // Seeding at a first poll with frames >= 1 behaves identically.
+        let mut late = StartupPipelineTracker::new();
+        assert!(late.update(2, 0, 777, t0));
+        assert!(!late.update(2, 0, 777, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
+        assert_eq!(
+            late.compilation_pill(t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW),
+            None
+        );
+        // Real advancement is reported as a session delta.
+        assert!(!late.update(2, 0, 780, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW + ms(10)));
+        let pill = late
+            .compilation_pill(t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW + ms(10))
+            .expect("delta pill");
+        assert_eq!(
+            (pill.psos_prepared_in_burst, pill.psos_prepared_total),
+            (3, 3)
+        );
+    }
+
+    #[test]
+    fn host_only_advancement_still_refreshes_activity_with_pso_pinned() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut tracker = StartupPipelineTracker::new();
+        assert!(tracker.update(0, 0, 50, t0));
+        assert!(tracker.update(1, 7, 50, t0 + ms(1500)));
+        assert!(tracker.update(3, 9, 50, t0 + ms(2500)));
+        let pill = tracker.compilation_pill(t0 + ms(2500)).expect("host pill");
+        assert_eq!(
+            (
+                pill.created_in_burst,
+                pill.total_created,
+                pill.psos_prepared_in_burst,
+                pill.psos_prepared_total
+            ),
+            (9, 9, 0, 0)
+        );
+        assert!(!tracker.update(3, 9, 50, t0 + ms(2500) + STARTUP_PIPELINE_ACTIVITY_WINDOW));
     }
 
     #[test]
@@ -2038,7 +2203,7 @@ mod tests {
         };
         let mut tracker = StartupPipelineTracker::new();
         // Capture launch: startup screen is held until the first non-black frame is latched.
-        let compiling = tracker.update(3, 20, t0);
+        let compiling = tracker.update(3, 20, 0, t0);
         assert!(compiling);
         let pill = tracker.compilation_pill(t0);
         assert!(should_show_startup_screen(
@@ -2048,7 +2213,7 @@ mod tests {
         // First non-black frame lands while the burst is still advancing (no idle gap yet):
         // the startup screen hides and the pill takes over immediately.
         let t1 = t0 + Duration::from_millis(400);
-        let compiling = tracker.update(4, 35, t1);
+        let compiling = tracker.update(4, 35, 0, t1);
         let startup_visible = should_show_startup_screen(&running, true, true, 4, compiling);
         assert!(!startup_visible);
         let pill = tracker.compilation_pill(t1);
@@ -2063,7 +2228,7 @@ mod tests {
             adapter_name: "Test GPU".to_string(),
         };
         let mut tracker = StartupPipelineTracker::new();
-        let startup = tracker.update(2, 5, t0);
+        let startup = tracker.update(2, 5, 0, t0);
         // Startup screen is independent of the pill toggle (no setting is consulted).
         assert!(should_show_startup_screen(
             &running, false, false, 2, startup
@@ -2081,8 +2246,8 @@ mod tests {
 
         // After startup settles: toggle on shows the pill, toggle off suppresses it.
         let later = t0 + Duration::from_secs(5);
-        assert!(!tracker.update(300, 5, later));
-        assert!(!tracker.update(300, 9, later + Duration::from_millis(10)));
+        assert!(!tracker.update(300, 5, 0, later));
+        assert!(!tracker.update(300, 9, 0, later + Duration::from_millis(10)));
         let pill = tracker.compilation_pill(later + Duration::from_millis(10));
         assert!(pill.is_some());
         assert!(compilation_pill_visible(true, false, pill));
