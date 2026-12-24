@@ -5467,8 +5467,8 @@ fn fragment_sv_position_fails_closed_for_missing_unsupported_or_unmapped() {
         );
     }
 
-    // 3. Reading v4 when SV_Position only enables .xy (rw_mask=0x3).
-    let isg_xy = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x3)]);
+    // 3. Reading beyond declared mask (or beyond rw_mask when mask stops there) fails closed.
+    let isg_xy_strict = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0x3, 0x3)]);
     let mut isa_v4 = vec![
         vintrp(0, 5, 0, 0, 0),
         vintrp(1, 5, 0, 0, 1),
@@ -5477,7 +5477,23 @@ fn fragment_sv_position_fails_closed_for_missing_unsupported_or_unmapped() {
     isa_v4.extend_from_slice(&exp_inst(0, 0x3, 5, 6, 0, 0, false, true, false));
     isa_v4.push(S_ENDPGM);
     assert!(matches!(
-        compile_ps_with_isg(&isg_xy, &isa_v4),
+        compile_ps_with_isg(&isg_xy_strict, &isa_v4),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM fragment VGPR input mapping unavailable"
+        ))
+    ));
+
+    // Reading v6 when SV_Position mask=0xF (covers at most v2..v5) also fails closed.
+    let isg_xy = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x3)]);
+    let mut isa_v6 = vec![
+        vintrp(0, 5, 0, 0, 0),
+        vintrp(1, 5, 0, 0, 1),
+        vop1(1, 6, 0x100 + 6),
+    ];
+    isa_v6.extend_from_slice(&exp_inst(0, 0x3, 5, 6, 0, 0, false, true, false));
+    isa_v6.push(S_ENDPGM);
+    assert!(matches!(
+        compile_ps_with_isg(&isg_xy, &isa_v6),
         Err(ShaderBridgeError::Unsupported(
             "NOBC FSSM fragment VGPR input mapping unavailable"
         ))
