@@ -950,6 +950,85 @@ fn find_first_block_for_offset(program: &ir::Program, offset: usize) -> Option<u
     })
 }
 
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn cfg_summary_window_len(
+    header_len: usize,
+    total: usize,
+    prefix_sums: &[usize],
+    start: usize,
+    end: usize,
+) -> usize {
+    let count = end - start;
+    let lead_len = if start > 0 {
+        if count > 0 {
+            "...(+".len() + decimal_digits(start) + "); ".len()
+        } else {
+            "...(+".len() + decimal_digits(start) + ")".len()
+        }
+    } else {
+        0
+    };
+    let entries_len = if count > 0 {
+        (prefix_sums[end] - prefix_sums[start]) + (count - 1) * 2
+    } else {
+        0
+    };
+    let remaining = total.saturating_sub(end);
+    let tail_len = if remaining > 0 {
+        if start == 0 && count == 0 {
+            "...(+".len() + decimal_digits(remaining) + ")]".len()
+        } else {
+            "; ...(+".len() + decimal_digits(remaining) + ")]".len()
+        }
+    } else {
+        1 // "]"
+    };
+    header_len + lead_len + entries_len + tail_len
+}
+
+fn render_cfg_summary_window(
+    header: &str,
+    entries: &[String],
+    start: usize,
+    end: usize,
+    max_chars: usize,
+) -> String {
+    let total = entries.len();
+    let mut out = String::with_capacity(header.len().min(max_chars));
+    out.push_str(header);
+    let mut shown = 0usize;
+    if start > 0 {
+        let _ = write!(out, "...(+{start})");
+    }
+    for entry in &entries[start..end] {
+        if shown > 0 || start > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(entry);
+        shown += 1;
+    }
+    if end < total {
+        let omitted = total - end;
+        let sep = if shown == 0 && start == 0 { "" } else { "; " };
+        let _ = write!(out, "{sep}...(+{omitted})]");
+    } else {
+        out.push(']');
+    }
+    if out.len() <= max_chars {
+        out
+    } else {
+        truncate_diag_ascii(out, max_chars)
+    }
+}
+
 pub(super) fn format_fssm_spv_err_cfg_summary_with_caps(
     program: &ir::Program,
     err_offset: Option<usize>,
@@ -958,19 +1037,20 @@ pub(super) fn format_fssm_spv_err_cfg_summary_with_caps(
 ) -> String {
     let total = program.blocks.len();
     let err_block = err_offset.and_then(|off| find_first_block_for_offset(program, off));
-    let mut out = String::new();
-    let _ = write!(out, "blocks={total} err_b=");
+    let mut header = String::new();
+    let _ = write!(header, "blocks={total} err_b=");
     match err_block {
         Some(idx) => {
-            let _ = write!(out, "{idx}");
+            let _ = write!(header, "{idx}");
         }
-        None => out.push_str("none"),
+        None => header.push_str("none"),
     }
-    out.push_str(" [");
+    header.push_str(" [");
 
-    let limit = total.min(max_blocks);
-    let mut shown = 0usize;
-    for (i, block) in program.blocks.iter().take(limit).enumerate() {
+    let mut entries = Vec::with_capacity(total);
+    let mut prefix_sums = Vec::with_capacity(total + 1);
+    prefix_sums.push(0);
+    for (i, block) in program.blocks.iter().enumerate() {
         let mark = if err_block == Some(i) { "*" } else { "" };
         let succs = match block.exit {
             ir::Exit::End => "end".to_string(),
@@ -991,38 +1071,78 @@ pub(super) fn format_fssm_spv_err_cfg_summary_with_caps(
             block.offset,
             block.preds.len()
         );
-        let sep = if shown == 0 { "" } else { "; " };
+        prefix_sums.push(prefix_sums[i] + entry.len());
+        entries.push(entry);
+    }
+
+    let limit = total.min(max_blocks);
+    let mut prefix_end = 0usize;
+    let mut prefix_len = header.len();
+    for (i, entry) in entries.iter().take(limit).enumerate() {
+        let sep_len = if prefix_end == 0 { 0 } else { 2 }; // "; "
         let remaining = total.saturating_sub(i + 1);
         let suffix_len = if remaining > 0 {
-            let mut tmp = String::new();
-            let _ = write!(tmp, "; ...(+{remaining})]");
-            tmp.len()
+            "; ...(+".len() + decimal_digits(remaining) + ")]".len()
         } else {
             1 // "]"
         };
-        if out.len() + sep.len() + entry.len() + suffix_len > max_chars {
+        if prefix_len + sep_len + entry.len() + suffix_len > max_chars {
             break;
         }
-        out.push_str(sep);
-        out.push_str(&entry);
-        shown += 1;
+        prefix_len += sep_len + entry.len();
+        prefix_end += 1;
     }
 
-    if shown < total {
-        let omitted = total - shown;
-        let sep = if shown == 0 { "" } else { "; " };
-        let tail = format!("{sep}...(+{omitted})]");
-        if out.len() + tail.len() <= max_chars {
-            out.push_str(&tail);
-        } else {
-            return truncate_diag_ascii(format!("{out}{tail}"), max_chars);
+    let (start, end) = match err_block {
+        Some(idx) if max_blocks > 0 && idx >= prefix_end => {
+            let single_len =
+                cfg_summary_window_len(header.len(), total, &prefix_sums, idx, idx + 1);
+            if single_len > max_chars {
+                // Even one entry cannot fit with its ellipsis; fall back to the prefix path.
+                (0, prefix_end)
+            } else {
+                let before_blocks_target = (limit.saturating_sub(1) * 2) / 3;
+                let before_chars_target = (max_chars.saturating_sub(single_len) * 2) / 3;
+                let mut start = idx;
+                let mut end = idx + 1;
+                let mut before_added_chars = 0usize;
+
+                while start > 0 && end - start < limit && idx - start < before_blocks_target {
+                    let added = entries[start - 1].len() + 2; // "; " + entry
+                    if before_added_chars + added > before_chars_target {
+                        break;
+                    }
+                    if cfg_summary_window_len(header.len(), total, &prefix_sums, start - 1, end)
+                        > max_chars
+                    {
+                        break;
+                    }
+                    before_added_chars += added;
+                    start -= 1;
+                }
+                while end < total && end - start < limit {
+                    if cfg_summary_window_len(header.len(), total, &prefix_sums, start, end + 1)
+                        > max_chars
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+                while start > 0 && end - start < limit {
+                    if cfg_summary_window_len(header.len(), total, &prefix_sums, start - 1, end)
+                        > max_chars
+                    {
+                        break;
+                    }
+                    start -= 1;
+                }
+                (start, end)
+            }
         }
-    } else if out.len() < max_chars {
-        out.push(']');
-    } else {
-        return truncate_diag_ascii(format!("{out}]"), max_chars);
-    }
-    out
+        _ => (0, prefix_end),
+    };
+
+    render_cfg_summary_window(&header, &entries, start, end, max_chars)
 }
 
 /// Format a compact, bounded block-edge CFG summary for `fssm_spv_err_diag`.
