@@ -5042,7 +5042,7 @@ fn multi_arg_execute_indirect_records_local_skip_events() {
     )
     .expect("xbox cl");
 
-    let (_, skips) = crate::frame_inspect::with_capturing_phase_for_test(|| {
+    let (_, skips, _) = crate::frame_inspect::with_capturing_phase_for_test(|| {
         // 1. unavailable_pso_dispatches
         {
             let mut rec = cl.state.recording.lock().unwrap();
@@ -5182,4 +5182,101 @@ fn multi_arg_execute_indirect_records_local_skip_events() {
     assert_eq!(skips[4].reason, "unrooted_bda");
     assert_eq!(skips[5].class, "unbounded_psb_bitcast_draws");
     assert_eq!(skips[5].reason, "unbounded_psb_bitcast");
+}
+
+#[test]
+fn skipped_compute_dispatch_records_bound_uav_views_before_root_flush() {
+    use crate::cmdlist::draws::cmd_dispatch;
+    use crate::cmdlist::recording::BoundTable;
+    use crate::heap::{CpuDescriptorSlot, new_test_heap_entry};
+    use crate::pipeline::UnavailablePsoInfo;
+    use crate::trace::PsoTraceStage;
+    use gantry_host_api::descriptor::{Descriptor, DescriptorRange};
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _telemetry_guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let usage = gantry_host_api::resource::TextureUsage {
+        sampled: true,
+        unordered_access: true,
+        ..gantry_host_api::resource::TextureUsage::NONE
+    };
+    let mk_view = || {
+        let tex = host
+            .create_texture(
+                &TextureDesc::texture_2d(
+                    4,
+                    4,
+                    gantry_host_api::resource::Format::R8G8B8A8Unorm,
+                    usage,
+                )
+                .in_memory(MemoryClass::Device),
+            )
+            .expect("tex");
+        host.create_texture_view(&TextureViewDesc::level_zero(
+            tex,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+        ))
+        .expect("view")
+    };
+    let srv_view = mk_view();
+    let uav_view = mk_view();
+    let entry = new_test_heap_entry(&host, 2);
+    {
+        let mut slots = entry.slots.write().unwrap();
+        slots[0] = CpuDescriptorSlot::Shader(Descriptor::Texture(srv_view));
+        slots[1] = CpuDescriptorSlot::Shader(Descriptor::StorageTexture(uav_view));
+    }
+
+    let cl = new_xbox_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        0,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cl");
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.unavailable_compute_pso = Some(UnavailablePsoInfo {
+            stage: PsoTraceStage::Compute,
+            ordinal: Some(77),
+            reason: "unsupported_shader",
+        });
+        // Bound but never flushed: the skip guard returns before `flush_compute_root`.
+        rec.compute_root.tables.insert(
+            0,
+            BoundTable {
+                heap: Arc::clone(&entry),
+                ranges: vec![DescriptorRange::new(entry.host_heap_id().unwrap(), 0, 2)],
+            },
+        );
+    }
+
+    // Not capturing: the skip records nothing and scans nothing.
+    unsafe { cmd_dispatch(cl.as_void_ptr(), 1, 1, 1) };
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .local_skip_events
+            .is_empty()
+    );
+
+    let (_, skips, heaps) = crate::frame_inspect::with_capturing_phase_for_test(|| {
+        unsafe { cmd_dispatch(cl.as_void_ptr(), 1, 1, 1) };
+        cl.state.snapshot_for_frame_inspect()
+    });
+    assert_eq!(skips.len(), 1);
+    assert_eq!(skips[0].class, "unavailable_pso_dispatches");
+    assert_eq!(skips[0].replay_op_index, 0);
+    assert_eq!(skips[0].bound_uav_views, vec![uav_view]);
+    assert!(heaps.is_empty(), "no SetDescriptorTable op was recorded");
 }

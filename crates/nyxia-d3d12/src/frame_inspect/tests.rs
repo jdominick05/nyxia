@@ -554,6 +554,9 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             pso_ordinal: Some(7),
             reason: "unrooted_bda",
             enclosing_pass_ordinal: Some(0),
+            submission_index: 3,
+            preceding_pass_ordinal: Some(0),
+            bound_uavs: vec![11, 12],
         }],
         passes,
         graph,
@@ -591,6 +594,10 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
     assert!(json.contains("\"sample_timing\": \"end_of_frame\""));
     assert!(json.contains("\"inline_va_draws\":3"));
     assert!(json.contains("\"enclosing_pass_ordinal\":0"));
+    assert!(json.contains("\"submission_index\":3"));
+    assert!(json.contains("\"preceding_pass_ordinal\":0"));
+    assert!(json.contains("\"bound_uavs\":[11,12]"));
+    assert!(json.contains("\"schema_version\": 1"));
     assert!(!json.contains("NaN"), "JSON must never contain literal NaN");
     assert!(
         !json.contains("Infinity"),
@@ -1397,6 +1404,7 @@ fn harvest_attributes_pass_ordinal_and_local_skips() {
     registries().views.write().unwrap().insert(
         (hkey, view),
         super::TextureViewMeta {
+            kind: super::TextureViewKind::Rtv,
             tex_id: tex,
             width: 8,
             height: 8,
@@ -1474,11 +1482,13 @@ fn harvest_attributes_pass_ordinal_and_local_skips() {
         pso_ordinal: Some(12),
         reason: "unsupported_shader",
         local_pass_index: Some(0),
+        replay_op_index: 3,
+        bound_uav_views: Vec::new(),
     }];
 
     // Guarded directly via `harvest_into_capture` so parallel tests never fight over global PHASE.
     let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
-    harvest_into_capture(&mut cap, &host, &ops, &skips);
+    harvest_into_capture(&mut cap, &host, &ops, &skips, &super::HeapLookup::new());
     assert_eq!(cap.passes.len(), 1);
     assert_eq!(cap.passes[0].kind, "graphics_pass");
     assert_eq!(cap.passes[0].pso_ordinal, Some(12));
@@ -1496,8 +1506,16 @@ fn harvest_attributes_pass_ordinal_and_local_skips() {
     assert_eq!(cap.skip_events[0].pso_ordinal, Some(12));
     assert_eq!(cap.skip_events[0].reason, "unsupported_shader");
     assert_eq!(cap.skip_events[0].enclosing_pass_ordinal, Some(0));
+    assert_eq!(cap.skip_events[0].submission_index, 0);
+    assert_eq!(cap.skip_events[0].preceding_pass_ordinal, None);
+    assert!(cap.skip_events[0].bound_uavs.is_empty());
 
-    registries().clear();
+    registries().views.write().unwrap().remove(&(hkey, view));
+    registries()
+        .gfx_psos
+        .write()
+        .unwrap()
+        .remove(&(hkey, pipe_id));
 }
 
 #[test]
@@ -1569,4 +1587,372 @@ fn metadata_registry_cap_prunes_dead_weaks_and_admits_priority_textures() {
     super::insert_texture_entry_with_cap(&mut map, (hkey, id_prio), &prio.state.inner, 2, true);
     assert!(map.contains_key(&(hkey, id_prio)));
     assert_eq!(map.len(), 3);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compute descriptor-table attribution and skip-event timeline fields (#782).
+// ---------------------------------------------------------------------------------------------
+
+use crate::heap::{CpuDescriptorSlot, HeapEntry, new_test_heap_entry};
+use crate::trace::opaque_texture_id;
+use gantry_host_api::DescriptorHeapId;
+use gantry_host_api::command::DispatchArgs;
+use gantry_host_api::descriptor::{Descriptor, DescriptorRange};
+
+fn compute_test_texture(host: &Arc<dyn HostGpu>, usage: TextureUsage) -> TextureId {
+    host.create_texture(
+        &TextureDesc::texture_2d(8, 8, Format::R8G8B8A8Unorm, usage).in_memory(MemoryClass::Device),
+    )
+    .expect("tex")
+}
+
+/// Create a texture + view and register the view as `kind` in the inspector registry.
+fn compute_test_view(
+    host: &Arc<dyn HostGpu>,
+    kind: super::TextureViewKind,
+) -> (TextureId, TextureViewId) {
+    let usage = TextureUsage {
+        sampled: true,
+        unordered_access: true,
+        copy_source: true,
+        ..TextureUsage::NONE
+    };
+    let tex = compute_test_texture(host, usage);
+    let view = host
+        .create_texture_view(&TextureViewDesc {
+            texture: tex,
+            format: Format::R8G8B8A8Unorm,
+            dimension: TextureViewDimension::D2,
+            aspect: TextureAspect::Color,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        })
+        .expect("view");
+    registries().views.write().unwrap().insert(
+        (super::host_key(host), view),
+        super::TextureViewMeta {
+            kind,
+            tex_id: tex,
+            width: 8,
+            height: 8,
+            format: Format::R8G8B8A8Unorm,
+            base_mip: 0,
+            base_layer: 0,
+            is_depth: false,
+        },
+    );
+    (tex, view)
+}
+
+fn compute_test_heap(
+    host: &Arc<dyn HostGpu>,
+    descs: &[Descriptor],
+) -> (DescriptorHeapId, Arc<HeapEntry>, super::HeapLookup) {
+    let entry = new_test_heap_entry(host, u32::try_from(descs.len()).unwrap().max(1));
+    {
+        let mut slots = entry.slots.write().unwrap();
+        for (slot, desc) in slots.iter_mut().zip(descs) {
+            *slot = CpuDescriptorSlot::Shader(*desc);
+        }
+    }
+    let id = entry.host_heap_id().expect("host heap");
+    let mut lookup = super::HeapLookup::new();
+    lookup.insert(id, Arc::clone(&entry));
+    (id, entry, lookup)
+}
+
+fn compute_test_cleanup(host: &Arc<dyn HostGpu>, views: &[TextureViewId]) {
+    let hkey = super::host_key(host);
+    let mut map = registries().views.write().unwrap();
+    for v in views {
+        map.remove(&(hkey, *v));
+    }
+}
+
+fn dispatch_op() -> ReplayOp {
+    ReplayOp::Dispatch(DispatchArgs::new(1, 1, 1))
+}
+
+fn set_table(parameter: u32, heap: DescriptorHeapId, first: u32, count: u32) -> ReplayOp {
+    ReplayOp::SetDescriptorTable {
+        parameter,
+        ranges: vec![DescriptorRange::new(heap, first, count)],
+    }
+}
+
+#[test]
+fn compute_pass_attributes_srv_and_uav_bindings_and_graph_edges() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let hkey = super::host_key(&host);
+    let tracker = UploadTracker::default();
+    let (srv_tex, srv_view) = compute_test_view(&host, super::TextureViewKind::Srv);
+    let (uav_tex, uav_view) = compute_test_view(&host, super::TextureViewKind::Uav);
+    // Register the UAV texture so compute-only outputs are retained; leave the SRV texture
+    // registered too, to prove reads are NOT retained.
+    let mut keep = Vec::new();
+    for id in [srv_tex, uav_tex] {
+        let res = new_resource(
+            Arc::clone(&host),
+            ResourceHandle::Texture {
+                id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            D3D12_RESOURCE_DESC::texture_2d(
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                8,
+                8,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ),
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Device,
+            0,
+            &tracker,
+        );
+        super::insert_texture_entry(&host, id, &res.state.inner, false);
+        keep.push(res);
+    }
+    let (heap_id, _entry, heaps) = compute_test_heap(
+        &host,
+        &[
+            Descriptor::Texture(srv_view),
+            Descriptor::StorageTexture(uav_view),
+        ],
+    );
+
+    // Second dispatch re-flushes identical tables (as a dirty root flush does) and must merge.
+    let ops = [
+        set_table(0, heap_id, 0, 2),
+        dispatch_op(),
+        set_table(0, heap_id, 0, 2),
+        dispatch_op(),
+        // A later pass sampling the compute output.
+        ReplayOp::DispatchIndirect(0),
+    ];
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    harvest_into_capture(&mut cap, &host, &ops, &[], &heaps);
+
+    assert_eq!(
+        cap.passes.len(),
+        2,
+        "identical re-flush must not split the pass"
+    );
+    let p0 = &cap.passes[0];
+    assert_eq!(p0.kind, "compute");
+    assert_eq!(p0.dispatch_count, 2);
+    assert_eq!(p0.reads, vec![opaque_texture_id(srv_tex)]);
+    assert_eq!(p0.writes, vec![opaque_texture_id(uav_tex)]);
+    // The indirect dispatch inherits the still-bound tables.
+    assert_eq!(cap.passes[1].reads, p0.reads);
+    assert_eq!(cap.passes[1].writes, p0.writes);
+
+    assert!(cap.retained_textures.contains_key(&(hkey, uav_tex)));
+    assert!(
+        !cap.retained_textures.contains_key(&(hkey, srv_tex)),
+        "SRV reads must not consume the retained-texture budget"
+    );
+
+    let graph = build_producer_consumer_graph(&cap.passes);
+    let uav_node = graph
+        .iter()
+        .find(|n| n.tex_id == opaque_texture_id(uav_tex))
+        .expect("uav node");
+    assert_eq!(uav_node.producers, vec![0, 1]);
+    let srv_node = graph
+        .iter()
+        .find(|n| n.tex_id == opaque_texture_id(srv_tex))
+        .expect("srv node");
+    assert_eq!(srv_node.consumers, vec![0, 1]);
+    assert!(srv_node.producers.is_empty());
+
+    compute_test_cleanup(&host, &[srv_view, uav_view]);
+    let mut map = registries().textures.write().unwrap();
+    map.remove(&(hkey, srv_tex));
+    map.remove(&(hkey, uav_tex));
+}
+
+#[test]
+fn compute_table_overwrite_replaces_bindings_and_splits_dispatches() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let (tex_a, view_a) = compute_test_view(&host, super::TextureViewKind::Uav);
+    let (tex_b, view_b) = compute_test_view(&host, super::TextureViewKind::Uav);
+    let (srv_tex, srv_view) = compute_test_view(&host, super::TextureViewKind::Srv);
+    let (heap_id, _entry, heaps) = compute_test_heap(
+        &host,
+        &[
+            Descriptor::StorageTexture(view_a),
+            Descriptor::StorageTexture(view_b),
+            Descriptor::Texture(srv_view),
+        ],
+    );
+
+    let ops = [
+        set_table(0, heap_id, 0, 1),
+        set_table(1, heap_id, 2, 1),
+        dispatch_op(),
+        // Rebind parameter 0 to a different slot: new pass, stale `a` replaced by `b`.
+        set_table(0, heap_id, 1, 1),
+        dispatch_op(),
+        // Unchanged rebind and a second dispatch merge into the same pass.
+        set_table(0, heap_id, 1, 1),
+        dispatch_op(),
+    ];
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    harvest_into_capture(&mut cap, &host, &ops, &[], &heaps);
+
+    assert_eq!(cap.passes.len(), 2);
+    assert_eq!(cap.passes[0].writes, vec![opaque_texture_id(tex_a)]);
+    assert_eq!(cap.passes[0].reads, vec![opaque_texture_id(srv_tex)]);
+    assert_eq!(cap.passes[0].dispatch_count, 1);
+    assert_eq!(cap.passes[1].writes, vec![opaque_texture_id(tex_b)]);
+    assert_eq!(cap.passes[1].reads, vec![opaque_texture_id(srv_tex)]);
+    assert_eq!(cap.passes[1].dispatch_count, 2);
+
+    compute_test_cleanup(&host, &[view_a, view_b, srv_view]);
+}
+
+#[test]
+fn compute_bindings_ignore_graphics_tables_wrong_kinds_and_cap_ids() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let (_gtex, gview) = compute_test_view(&host, super::TextureViewKind::Srv);
+    // An SRV-kind view stored in a StorageTexture slot must not be attributed as a write.
+    let (_wtex, wrong_kind_view) = compute_test_view(&host, super::TextureViewKind::Srv);
+
+    // Graphics table bound inside a render pass is not a compute binding.
+    let (gheap, _g, gheaps) = compute_test_heap(&host, &[Descriptor::Texture(gview)]);
+    let ops = [
+        ReplayOp::BeginRenderPass {
+            colors: Vec::new(),
+            depth: None,
+            area: None,
+        },
+        set_table(0, gheap, 0, 1),
+        ReplayOp::EndRenderPass,
+        dispatch_op(),
+    ];
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    harvest_into_capture(&mut cap, &host, &ops, &[], &gheaps);
+    let compute: Vec<_> = cap.passes.iter().filter(|p| p.kind == "compute").collect();
+    assert_eq!(compute.len(), 1);
+    assert!(compute[0].reads.is_empty() && compute[0].writes.is_empty());
+
+    // Wrong-kind registration and empty / unknown-heap ranges are skipped.
+    let (wheap, _w, wheaps) =
+        compute_test_heap(&host, &[Descriptor::StorageTexture(wrong_kind_view)]);
+    let ops = [set_table(0, wheap, 0, 1), dispatch_op()];
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    harvest_into_capture(&mut cap, &host, &ops, &[], &wheaps);
+    assert!(cap.passes[0].writes.is_empty());
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    harvest_into_capture(&mut cap, &host, &ops, &[], &super::HeapLookup::new());
+    assert!(cap.passes[0].reads.is_empty() && cap.passes[0].writes.is_empty());
+
+    // Wide bindless-style table: IDs are capped per list.
+    let mut views = Vec::new();
+    let mut descs = Vec::new();
+    for _ in 0..(super::MAX_COMPUTE_BINDING_IDS + 6) {
+        let (_t, v) = compute_test_view(&host, super::TextureViewKind::Srv);
+        descs.push(Descriptor::Texture(v));
+        views.push(v);
+    }
+    let (bheap, _b, bheaps) = compute_test_heap(&host, &descs);
+    let count = u32::try_from(descs.len()).unwrap();
+    let ops = [set_table(0, bheap, 0, count), dispatch_op()];
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    harvest_into_capture(&mut cap, &host, &ops, &[], &bheaps);
+    assert_eq!(cap.passes[0].reads.len(), super::MAX_COMPUTE_BINDING_IDS);
+    assert!(cap.passes[0].writes.is_empty());
+
+    views.extend([gview, wrong_kind_view]);
+    compute_test_cleanup(&host, &views);
+}
+
+#[test]
+fn skip_events_record_submission_preceding_pass_and_bound_uavs() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let (uav_tex, uav_view) = compute_test_view(&host, super::TextureViewKind::Uav);
+    let (tex2, view2) = compute_test_view(&host, super::TextureViewKind::Uav);
+    let skip = |idx: u32, views: Vec<TextureViewId>| LocalSkipEvent {
+        class: "unavailable_pso_dispatches",
+        pso_ordinal: Some(5),
+        reason: "unsupported_shader",
+        local_pass_index: None,
+        replay_op_index: idx,
+        bound_uav_views: views,
+    };
+    let ops = [dispatch_op(), ReplayOp::EndRenderPass, dispatch_op()];
+    let skips = [
+        skip(0, Vec::new()),
+        skip(1, vec![uav_view, view2, uav_view]),
+        skip(ops.len() as u32, vec![view2]),
+    ];
+
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    cap.next_submission_index = 4;
+    harvest_into_capture(&mut cap, &host, &ops, &skips, &super::HeapLookup::new());
+    assert_eq!(cap.skip_events.len(), 3);
+    assert!(cap.skip_events.iter().all(|e| e.submission_index == 4));
+    assert_eq!(cap.skip_events[0].preceding_pass_ordinal, None);
+    assert!(cap.skip_events[0].bound_uavs.is_empty());
+    assert_eq!(cap.skip_events[1].preceding_pass_ordinal, Some(0));
+    assert_eq!(
+        cap.skip_events[1].bound_uavs,
+        vec![opaque_texture_id(uav_tex), opaque_texture_id(tex2)]
+    );
+    assert_eq!(cap.skip_events[2].preceding_pass_ordinal, Some(0));
+    assert_eq!(cap.skip_events[2].bound_uavs, vec![opaque_texture_id(tex2)]);
+
+    // `bound_uavs` is capped at MAX_SKIP_BOUND_UAVS.
+    let mut many = Vec::new();
+    let mut ids = Vec::new();
+    for _ in 0..(super::MAX_SKIP_BOUND_UAVS + 4) {
+        let (_t, v) = compute_test_view(&host, super::TextureViewKind::Uav);
+        many.push(v);
+        ids.push(v);
+    }
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    harvest_into_capture(
+        &mut cap,
+        &host,
+        &[],
+        &[skip(0, many)],
+        &super::HeapLookup::new(),
+    );
+    assert_eq!(
+        cap.skip_events[0].bound_uavs.len(),
+        super::MAX_SKIP_BOUND_UAVS
+    );
+
+    ids.extend([uav_view, view2]);
+    compute_test_cleanup(&host, &ids);
+}
+
+#[test]
+fn collect_bound_uav_views_caps_and_bounds_scan() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let mut views = Vec::new();
+    let mut descs = Vec::new();
+    for _ in 0..(super::MAX_SKIP_BOUND_UAVS + 8) {
+        let (_t, v) = compute_test_view(&host, super::TextureViewKind::Uav);
+        descs.push(Descriptor::StorageTexture(v));
+        views.push(v);
+    }
+    // Huge table with the UAVs far beyond the per-range scan cap: never reached.
+    let mut big = vec![Descriptor::Buffer(gantry_host_api::descriptor::BufferView::raw(0, 0)); 1];
+    big.extend(descs.iter().copied());
+    let (_id, entry, _heaps) = compute_test_heap(&host, &big);
+    let ranges = [DescriptorRange::new(
+        entry.host_heap_id().unwrap(),
+        0,
+        u32::MAX,
+    )];
+    let found = super::collect_bound_uav_views([(&*entry, &ranges[..])]);
+    assert_eq!(found.len(), super::MAX_SKIP_BOUND_UAVS);
+    assert_eq!(found[0], views[0]);
+
+    let empty = super::collect_bound_uav_views(std::iter::empty());
+    assert!(empty.is_empty());
+    compute_test_cleanup(&host, &views);
 }

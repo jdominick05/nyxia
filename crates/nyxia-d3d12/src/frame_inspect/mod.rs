@@ -22,18 +22,22 @@ mod png;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use gantry_host_api::command::Offset3;
+use gantry_host_api::descriptor::{Descriptor, DescriptorRange};
 use gantry_host_api::resource::{Format, ResourceState};
-use gantry_host_api::{ComputePipelineId, GraphicsPipelineId, HostGpu, TextureId, TextureViewId};
+use gantry_host_api::{
+    ComputePipelineId, DescriptorHeapId, GraphicsPipelineId, HostGpu, TextureId, TextureViewId,
+};
 
 use crate::cmdlist::ReplayOp;
 use crate::dxgi::{FrameSink, StagingReadback, compute_readback_layout};
+use crate::heap::{CpuDescriptorSlot, HeapEntry};
 use crate::resource::{ResourceHandle, ResourceInner};
 use crate::trace::{GpuExecutionMilestonesSnapshot, opaque_texture_id};
 use crate::types::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
@@ -43,9 +47,9 @@ use decode::{
     inspect_format_spec, merge_depth_stats, sample_patch_regions,
 };
 use graph::{
-    CapturedSkipEvent, FrameInspectReport, PassRecord, PatchSampleReport, ScissorSummary,
-    SkipCounterDeltas, TargetRef, TargetReport, ViewportSummary, build_producer_consumer_graph,
-    serialize_report_json,
+    CapturedSkipEvent, FrameInspectReport, MAX_SKIP_BOUND_UAVS, PassRecord, PatchSampleReport,
+    ScissorSummary, SkipCounterDeltas, TargetRef, TargetReport, ViewportSummary,
+    build_producer_consumer_graph, serialize_report_json,
 };
 use png::{encode_rgba_png, estimate_rgba_png_bytes};
 
@@ -63,6 +67,15 @@ const MAX_CAPTURED_SKIP_EVENTS: usize = 4096;
 
 /// Maximum number of distinct textures strongly retained during one captured frame.
 const MAX_RETAINED_TEXTURES: usize = 512;
+
+/// Maximum distinct texture IDs recorded in each of `reads` / `writes` for one compute pass.
+const MAX_COMPUTE_BINDING_IDS: usize = 64;
+
+/// Maximum descriptor slots inspected in any single descriptor-table range.
+const MAX_SCANNED_SLOTS_PER_RANGE: usize = 4096;
+
+/// Maximum descriptor slots inspected for one compute binding resolution (all tables combined).
+const MAX_SCANNED_SLOTS_PER_RESOLUTION: usize = 16_384;
 
 /// Maximum entries retained in each weak metadata registry while `Armed` or `Capturing`.
 const MAX_METADATA_REGISTRY_ENTRIES: usize = 131_072;
@@ -290,9 +303,19 @@ pub(crate) const fn compute_skip_counter_deltas(
     }
 }
 
+/// Kind of descriptor a registered `TextureViewId` was created for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextureViewKind {
+    Rtv,
+    Dsv,
+    Srv,
+    Uav,
+}
+
 /// Metadata tracked for one `TextureViewId` while `Armed` or `Capturing`.
 #[derive(Clone, Copy, Debug)]
 struct TextureViewMeta {
+    kind: TextureViewKind,
     tex_id: TextureId,
     width: u32,
     height: u32,
@@ -426,6 +449,11 @@ pub(crate) fn register_texture_view_if_enabled(
     map.insert(
         (host_key(host), view_id),
         TextureViewMeta {
+            kind: if is_depth {
+                TextureViewKind::Dsv
+            } else {
+                TextureViewKind::Rtv
+            },
             tex_id,
             width,
             height,
@@ -433,6 +461,55 @@ pub(crate) fn register_texture_view_if_enabled(
             base_mip,
             base_layer,
             is_depth,
+        },
+    );
+}
+
+/// Register a live SRV or UAV texture view while `Armed` or `Capturing`.
+///
+/// Unlike RTV/DSV registration this stores view metadata only (the backing texture is already
+/// registered at resource creation, when available) and never evicts RTV/DSV entries: when the
+/// registry is full, only SRV/UAV entries are pruned.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_shader_view_if_enabled(
+    host: &Arc<dyn HostGpu>,
+    view_id: TextureViewId,
+    tex_id: TextureId,
+    width: u64,
+    height: u32,
+    format: Format,
+    base_mip: u32,
+    base_layer: u32,
+    is_uav: bool,
+) {
+    if !is_enabled() {
+        return;
+    }
+    let mut map = registries()
+        .views
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    if map.len() >= MAX_METADATA_REGISTRY_ENTRIES {
+        map.retain(|_, m| matches!(m.kind, TextureViewKind::Rtv | TextureViewKind::Dsv));
+        if map.len() >= MAX_METADATA_REGISTRY_ENTRIES {
+            return;
+        }
+    }
+    map.insert(
+        (host_key(host), view_id),
+        TextureViewMeta {
+            kind: if is_uav {
+                TextureViewKind::Uav
+            } else {
+                TextureViewKind::Srv
+            },
+            tex_id,
+            width: u32::try_from(width).unwrap_or(u32::MAX).max(1),
+            height: height.max(1),
+            format,
+            base_mip,
+            base_layer,
+            is_depth: format.is_depth(),
         },
     );
 }
@@ -538,13 +615,140 @@ pub(crate) fn lookup_graphics_pso_ordinal(
 }
 
 /// Skip event recorded locally on a `Recording` while `is_capturing()` is true.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LocalSkipEvent {
     pub(crate) class: &'static str,
     pub(crate) pso_ordinal: Option<u64>,
     pub(crate) reason: &'static str,
     /// 0-based `BeginRenderPass` index within the command list at the time of skip, if in a pass.
     pub(crate) local_pass_index: Option<u32>,
+    /// Number of replay ops already recorded on the command list when the skip occurred, i.e.
+    /// the index of the next op. Orders the skip against emitted passes at harvest time.
+    pub(crate) replay_op_index: u32,
+    /// UAV texture views bound through compute descriptor tables when a compute dispatch was
+    /// skipped. Captured at record time because skip guards run before the compute root state
+    /// is flushed into replay ops. Empty for non-compute skips or when nothing is bound.
+    pub(crate) bound_uav_views: Vec<TextureViewId>,
+}
+
+/// Heap entries referenced by a submitted command list, keyed by host descriptor heap ID.
+pub(crate) type HeapLookup = HashMap<DescriptorHeapId, Arc<HeapEntry>>;
+
+/// Visit `Shader` descriptors in one descriptor-table range under the heap's slot read lock.
+///
+/// Inspects at most [`MAX_SCANNED_SLOTS_PER_RANGE`] slots and at most `*budget` slots, which is
+/// decremented by the slots inspected. `visit` returns `false` to stop early. Returns `false`
+/// when scanning should stop for the remaining ranges as well.
+fn scan_descriptor_range(
+    heap: &HeapEntry,
+    range: &DescriptorRange,
+    budget: &mut usize,
+    visit: &mut dyn FnMut(&Descriptor) -> bool,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+    let start = range.first as usize;
+    let want = (range.count as usize)
+        .min(MAX_SCANNED_SLOTS_PER_RANGE)
+        .min(*budget);
+    let end = start.saturating_add(want).min(slots.len());
+    if start >= end {
+        return true;
+    }
+    *budget -= end - start;
+    for slot in &slots[start..end] {
+        if let CpuDescriptorSlot::Shader(desc) = slot
+            && !visit(desc)
+        {
+            return false;
+        }
+    }
+    *budget > 0
+}
+
+/// Collect UAV texture views reachable through the given bound descriptor tables, capped at
+/// [`MAX_SKIP_BOUND_UAVS`] and bounded in slots inspected. Called only while capturing.
+pub(crate) fn collect_bound_uav_views<'a>(
+    tables: impl IntoIterator<Item = (&'a HeapEntry, &'a [DescriptorRange])>,
+) -> Vec<TextureViewId> {
+    let mut out: Vec<TextureViewId> = Vec::new();
+    let mut budget = MAX_SCANNED_SLOTS_PER_RESOLUTION;
+    'tables: for (heap, ranges) in tables {
+        for range in ranges {
+            let keep_going = scan_descriptor_range(heap, range, &mut budget, &mut |desc| {
+                if let Descriptor::StorageTexture(view) = desc
+                    && !out.contains(view)
+                {
+                    out.push(*view);
+                }
+                out.len() < MAX_SKIP_BOUND_UAVS
+            });
+            if !keep_going {
+                break 'tables;
+            }
+        }
+    }
+    out
+}
+
+/// Texture IDs resolved from the currently bound compute descriptor tables.
+struct ComputeBindingIds {
+    reads: Vec<TextureId>,
+    writes: Vec<TextureId>,
+}
+
+fn push_unique_capped<T: PartialEq + Copy>(vec: &mut Vec<T>, val: T) {
+    if vec.len() < MAX_COMPUTE_BINDING_IDS && !vec.contains(&val) {
+        vec.push(val);
+    }
+}
+
+/// Resolve bound compute descriptor tables to SRV (`reads`) and UAV (`writes`) texture IDs.
+fn resolve_compute_bindings(
+    hkey: usize,
+    views: &HashMap<(usize, TextureViewId), TextureViewMeta>,
+    heaps: &HeapLookup,
+    tables: &BTreeMap<u32, &[DescriptorRange]>,
+) -> ComputeBindingIds {
+    let mut ids = ComputeBindingIds {
+        reads: Vec::new(),
+        writes: Vec::new(),
+    };
+    let mut budget = MAX_SCANNED_SLOTS_PER_RESOLUTION;
+    'tables: for ranges in tables.values() {
+        for range in *ranges {
+            let Some(heap) = heaps.get(&range.heap) else {
+                continue;
+            };
+            let keep_going = scan_descriptor_range(heap, range, &mut budget, &mut |desc| {
+                match desc {
+                    Descriptor::Texture(view) => {
+                        if let Some(vm) = views.get(&(hkey, *view))
+                            && vm.kind == TextureViewKind::Srv
+                        {
+                            push_unique_capped(&mut ids.reads, vm.tex_id);
+                        }
+                    }
+                    Descriptor::StorageTexture(view) => {
+                        if let Some(vm) = views.get(&(hkey, *view))
+                            && vm.kind == TextureViewKind::Uav
+                        {
+                            push_unique_capped(&mut ids.writes, vm.tex_id);
+                        }
+                    }
+                    _ => {}
+                }
+                ids.reads.len() < MAX_COMPUTE_BINDING_IDS
+                    || ids.writes.len() < MAX_COMPUTE_BINDING_IDS
+            });
+            if !keep_going {
+                break 'tables;
+            }
+        }
+    }
+    ids
 }
 
 /// Snapshot of one texture retained strongly from capture time until end-of-frame readback.
@@ -709,6 +913,7 @@ pub(crate) fn harvest_submitted_command_list(
     host: &Arc<dyn HostGpu>,
     ops: &[ReplayOp],
     local_skips: &[LocalSkipEvent],
+    heaps: &HeapLookup,
 ) {
     if !is_capturing() {
         return;
@@ -717,7 +922,27 @@ pub(crate) fn harvest_submitted_command_list(
     let Some(cap) = cap_guard.as_mut() else {
         return;
     };
-    harvest_into_capture(cap, host, ops, local_skips);
+    harvest_into_capture(cap, host, ops, local_skips, heaps);
+}
+
+/// Emit deduplicated `(reads, writes)` opaque texture IDs for one compute pass, retaining
+/// written (UAV) textures so compute-only outputs can be sampled or exported. Read (SRV)
+/// textures are recorded without retention to preserve the `MAX_RETAINED_TEXTURES` budget.
+fn compute_pass_binding_lists(
+    cap: &mut ActiveCapture,
+    host: &Arc<dyn HostGpu>,
+    ids: &ComputeBindingIds,
+) -> (Vec<u64>, Vec<u64>) {
+    let reads: Vec<u64> = ids.reads.iter().map(|&t| opaque_texture_id(t)).collect();
+    let writes: Vec<u64> = ids
+        .writes
+        .iter()
+        .map(|&t| {
+            let _ = cap.retain_texture_by_id(host, t, false, false);
+            opaque_texture_id(t)
+        })
+        .collect();
+    (reads, writes)
 }
 
 fn harvest_into_capture(
@@ -725,6 +950,7 @@ fn harvest_into_capture(
     host: &Arc<dyn HostGpu>,
     ops: &[ReplayOp],
     local_skips: &[LocalSkipEvent],
+    heaps: &HeapLookup,
 ) {
     let submission_index = cap.next_submission_index;
     cap.next_submission_index = cap.next_submission_index.saturating_add(1);
@@ -748,6 +974,14 @@ fn harvest_into_capture(
     let mut local_pass_to_global: Vec<Option<u32>> = Vec::new();
     let mut cur_local_pass_idx: Option<usize> = None;
     let mut active_compute_idx: Option<usize> = None;
+    // Compute descriptor-table bindings by root parameter. `SetPipelineState` does not clear root
+    // bindings in D3D12, so they persist across `BindComputePipeline` and are only replaced when a
+    // parameter is rebound with different ranges. Graphics tables are flushed only inside an open
+    // render pass, so `SetDescriptorTable` outside a pass belongs to the compute phase.
+    let mut compute_tables: BTreeMap<u32, &[DescriptorRange]> = BTreeMap::new();
+    let mut compute_ids: Option<ComputeBindingIds> = None;
+    let mut skip_preceding: Vec<Option<u32>> = vec![None; local_skips.len()];
+    let mut skip_cursor = 0usize;
 
     let flush_active_pass = |cap: &mut ActiveCapture,
                              active_pass: &mut Option<PassRecord>,
@@ -763,8 +997,26 @@ fn harvest_into_capture(
         }
     };
 
-    for op in ops {
+    for (op_idx, op) in ops.iter().enumerate() {
+        while skip_cursor < local_skips.len()
+            && (local_skips[skip_cursor].replay_op_index as usize) <= op_idx
+        {
+            skip_preceding[skip_cursor] = cap.passes.last().map(|p| p.pass_ordinal);
+            skip_cursor += 1;
+        }
         match op {
+            ReplayOp::SetDescriptorTable { parameter, ranges } => {
+                if active_pass.is_none() {
+                    let changed = compute_tables
+                        .get(parameter)
+                        .is_none_or(|old| *old != ranges.as_slice());
+                    if changed {
+                        compute_tables.insert(*parameter, ranges.as_slice());
+                        compute_ids = None;
+                        active_compute_idx = None;
+                    }
+                }
+            }
             ReplayOp::BindGraphicsPipeline(id) => {
                 cur_gfx_pso = gfx_psos_guard.get(&(hkey, *id)).copied();
                 if let Some(pass) = active_pass.as_mut()
@@ -917,14 +1169,21 @@ fn harvest_into_capture(
                 {
                     pass.dispatch_count = pass.dispatch_count.saturating_add(1);
                 } else {
+                    let (reads, writes) = compute_pass_binding_lists(
+                        cap,
+                        host,
+                        compute_ids.get_or_insert_with(|| {
+                            resolve_compute_bindings(hkey, &views_guard, heaps, &compute_tables)
+                        }),
+                    );
                     let ord = cap.push_pass(PassRecord {
                         pass_ordinal: 0,
                         kind: "compute",
                         submission_index,
                         rtvs: Vec::new(),
                         dsv: None,
-                        writes: Vec::new(),
-                        reads: Vec::new(),
+                        writes,
+                        reads,
                         viewport: None,
                         scissor: None,
                         depth_test: None,
@@ -947,14 +1206,21 @@ fn harvest_into_capture(
                     &mut local_pass_to_global,
                     &mut cur_local_pass_idx,
                 );
+                let (reads, writes) = compute_pass_binding_lists(
+                    cap,
+                    host,
+                    compute_ids.get_or_insert_with(|| {
+                        resolve_compute_bindings(hkey, &views_guard, heaps, &compute_tables)
+                    }),
+                );
                 let _ = cap.push_pass(PassRecord {
                     pass_ordinal: 0,
                     kind: "compute",
                     submission_index,
                     rtvs: Vec::new(),
                     dsv: None,
-                    writes: Vec::new(),
-                    reads: Vec::new(),
+                    writes,
+                    reads,
                     viewport: None,
                     scissor: None,
                     depth_test: None,
@@ -1208,6 +1474,10 @@ fn harvest_into_capture(
             _ => {}
         }
     }
+    while skip_cursor < local_skips.len() {
+        skip_preceding[skip_cursor] = cap.passes.last().map(|p| p.pass_ordinal);
+        skip_cursor += 1;
+    }
     flush_active_pass(
         cap,
         &mut active_pass,
@@ -1215,15 +1485,27 @@ fn harvest_into_capture(
         &mut cur_local_pass_idx,
     );
 
-    for skip in local_skips {
+    for (skip, preceding_pass_ordinal) in local_skips.iter().zip(skip_preceding) {
         let enclosing_pass_ordinal = skip
             .local_pass_index
             .and_then(|li| local_pass_to_global.get(li as usize).copied().flatten());
+        let mut bound_uavs: Vec<u64> = Vec::new();
+        for view in &skip.bound_uav_views {
+            if bound_uavs.len() >= MAX_SKIP_BOUND_UAVS {
+                break;
+            }
+            if let Some(vm) = views_guard.get(&(hkey, *view)) {
+                push_unique_u64(&mut bound_uavs, opaque_texture_id(vm.tex_id));
+            }
+        }
         cap.push_skip_event(CapturedSkipEvent {
             class: skip.class,
             pso_ordinal: skip.pso_ordinal,
             reason: skip.reason,
             enclosing_pass_ordinal,
+            submission_index,
+            preceding_pass_ordinal,
+            bound_uavs,
         });
     }
 }

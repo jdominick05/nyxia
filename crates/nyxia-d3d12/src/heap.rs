@@ -1721,6 +1721,25 @@ impl DescriptorRegistry {
         self.next_id.store(next, Ordering::Relaxed);
     }
 
+    /// Look up heaps by host descriptor heap ID (frame inspector only; scans the registry).
+    pub(crate) fn heaps_by_host_ids(
+        &self,
+        wanted: &std::collections::HashSet<DescriptorHeapId>,
+    ) -> HashMap<DescriptorHeapId, Arc<HeapEntry>> {
+        if wanted.is_empty() {
+            return HashMap::new();
+        }
+        self.heaps
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter_map(|entry| {
+                let id = entry.host_heap_id()?;
+                wanted.contains(&id).then(|| (id, Arc::clone(entry)))
+            })
+            .collect()
+    }
+
     /// Look up a heap by numeric ID.
     pub fn get(&self, id: u32) -> Option<Arc<HeapEntry>> {
         self.heaps
@@ -1795,6 +1814,35 @@ impl DescriptorRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&id);
     }
+}
+
+#[cfg(test)]
+/// Build a shader-visible CBV/SRV/UAV [`HeapEntry`] backed by a detached mock host heap.
+pub(crate) fn new_test_heap_entry(host: &Arc<dyn HostGpu>, count: u32) -> Arc<HeapEntry> {
+    let (storage, slots) = try_alloc_descriptor_heap_storage(count).expect("storage");
+    let host_heap = host
+        .create_descriptor_heap(&gantry_host_api::descriptor::DescriptorHeapDesc {
+            kind: gantry_host_api::descriptor::DescriptorKind::ShaderResourceView,
+            count,
+            shader_visible: true,
+        })
+        .expect("host heap");
+    Arc::new(HeapEntry {
+        desc: D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: count,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        host_heap: Some(Arc::new(
+            crate::host_handle::OwnedDescriptorHeap::new_detached(Arc::clone(host), host_heap),
+        )),
+        slots: RwLock::new(slots),
+        uav_subresources: RwLock::new(HashMap::new()),
+        last_synced: Mutex::new(Vec::new()),
+        cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
+        com_ptr: AtomicUsize::new(0),
+    })
 }
 
 #[derive(Debug)]
