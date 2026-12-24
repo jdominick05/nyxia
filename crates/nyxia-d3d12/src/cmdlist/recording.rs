@@ -5,7 +5,7 @@ use crate::host_handle::{OwnedComputePipeline, OwnedDescriptorHeap, OwnedRootSig
 use crate::pipeline::{GraphicsPipelineTemplate, UnavailablePsoInfo};
 use crate::resource::{ResourceInner, XboxTextureGuestBacking, is_committed_readable_guest_range};
 use crate::root_sig::RootParamMeta;
-use crate::trace::{d3d12_trace_enabled, opaque_texture_id};
+use crate::trace::{PsoTraceStage, d3d12_trace_enabled, opaque_texture_id};
 use crate::types::{
     D3D_PRIMITIVE_TOPOLOGY, D3D12_COMMAND_LIST_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW,
@@ -815,6 +815,9 @@ impl InlineUploadBlock {
 
 pub(super) struct Recording {
     pub(super) list_type: D3D12_COMMAND_LIST_TYPE,
+    /// Xbox-origin command list: a deferred host pipeline failure degrades to the same skipped
+    /// Unavailable PSO the eager path produces instead of latching a Close() error.
+    pub(super) is_xbox: bool,
     pub(super) segments: Vec<Segment>,
     /// `true` when at least one `CommandListKind::Compute` segment was split via
     /// [`Self::split_compute_segment`] since creation or the last `Reset`.
@@ -1197,10 +1200,7 @@ impl Recording {
                         }
                     }
                     Err(e) => {
-                        crate::trace::record_pso_deferred_create_error();
-                        self.record_err_for("SetPipelineState", Err(e));
-                        self.graphics_pso = None;
-                        self.bound_graphics_variant = None;
+                        self.fail_deferred_graphics_bind(PsoTraceStage::Vertex, e);
                         return false;
                     }
                 }
@@ -1224,16 +1224,75 @@ impl Recording {
                         }
                     }
                     Err(e) => {
-                        crate::trace::record_pso_deferred_create_error();
-                        self.record_err_for("SetPipelineState", Err(e));
-                        self.graphics_pso = None;
-                        self.bound_graphics_variant = None;
+                        self.fail_deferred_graphics_bind(PsoTraceStage::Mesh, e);
                         return false;
                     }
                 }
             }
         }
         true
+    }
+
+    /// Handle a failed deferred graphics/mesh host materialization at bind time (the failure was
+    /// already counted and traced by the template when it was fresh).
+    ///
+    /// Windows-origin lists fail closed: the error is latched for Close(). Xbox-origin lists
+    /// mirror the eager Unavailable PSO fallback instead (draws skip, Close() stays S_OK,
+    /// a later valid PSO bind works). Either way the previous binding is dropped so no draw can
+    /// run a stale pipeline.
+    pub(super) fn fail_deferred_graphics_bind(&mut self, stage: PsoTraceStage, err: GpuError) {
+        if self.is_xbox {
+            self.apply_unavailable_pso(UnavailablePsoInfo {
+                stage,
+                ordinal: None,
+                reason: crate::trace::classify_host_pipeline_error(&err),
+            });
+        } else {
+            self.record_err_for("SetPipelineState", Err(err));
+            self.graphics_pso = None;
+            self.bound_graphics_variant = None;
+        }
+    }
+
+    /// Xbox-origin counterpart of [Self::fail_deferred_graphics_bind] for compute.
+    pub(super) fn fail_deferred_compute_bind(&mut self, err: GpuError) {
+        if self.is_xbox {
+            self.apply_unavailable_pso(UnavailablePsoInfo {
+                stage: PsoTraceStage::Compute,
+                ordinal: None,
+                reason: crate::trace::classify_host_pipeline_error(&err),
+            });
+        } else {
+            self.record_err_for("SetPipelineState", Err(err));
+            self.compute_pso = None;
+            self.compute_workgroup_size = [1, 1, 1];
+            self.compute_pso_uses_unrooted_bda = false;
+            self.compute_pso_uses_unbounded_psb_bitcast = false;
+            self.compute_root.pso_params = None;
+        }
+    }
+
+    /// Bind an Unavailable PSO: remember why it is unavailable (so draws/dispatches skip) and
+    /// drop the previous live binding of the matching phase.
+    pub(super) fn apply_unavailable_pso(&mut self, info: UnavailablePsoInfo) {
+        match info.stage {
+            PsoTraceStage::Compute => {
+                self.unavailable_compute_pso = Some(info);
+                self.compute_pso = None;
+                self.compute_workgroup_size = [1, 1, 1];
+                self.compute_pso_uses_unrooted_bda = false;
+                self.compute_pso_uses_unbounded_psb_bitcast = false;
+                self.compute_root.pso_params = None;
+            }
+            PsoTraceStage::Vertex | PsoTraceStage::Pixel | PsoTraceStage::Mesh => {
+                self.unavailable_graphics_pso = Some(info);
+                self.graphics_pso = None;
+                self.graphics_pso_uses_unrooted_bda = false;
+                self.graphics_pso_uses_unbounded_psb_bitcast = false;
+                self.graphics_root.pso_params = None;
+                self.bound_graphics_variant = None;
+            }
+        }
     }
 
     fn replay_dynamic_om_state(&mut self, host: &dyn HostGpu, cmd: CommandListId) {

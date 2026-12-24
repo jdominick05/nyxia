@@ -9,10 +9,14 @@
 //! * **Per-key single flight.** Concurrent callers for the same missing key elect one *leader*
 //!   that runs `create`; the others block on a condvar-backed slot and receive the leader's
 //!   result (the `InFlightSlot` + `Condvar` pattern used by `ShaderCache`).
-//! * **Failures are not cached.** A failed `create` is delivered to every waiter of that flight
-//!   and then forgotten, so a later call retries.
+//! * **Only deterministic failures are latched.** A failed `create` is delivered to every waiter
+//!   of that flight. If the error is on the explicit [`is_deterministic_pipeline_error`]
+//!   allowlist (the same inputs can never succeed) it is memoized per key and returned in O(1)
+//!   by later calls; every other error (out of memory, device lost, timeouts, unknown future
+//!   variants) is forgotten, so a later call retries.
 //! * **Leader panics unblock waiters.** If `create` unwinds, waiters receive
-//!   [`GpuError::InvalidArgument`] instead of hanging and the key is retried by the next caller.
+//!   [`GpuError::InvalidArgument`] instead of hanging and the key is retried by the next caller
+//!   (a panic is never latched).
 //!
 //! Lock hierarchy: callers may hold their own outer locks (for example a command-list recording
 //! mutex) while calling in, because the leader never acquires any caller-owned lock. The
@@ -73,8 +77,28 @@ impl<V: Clone> InFlightSlot<V> {
     }
 }
 
+/// Whether a host pipeline creation error is a pure function of the pipeline inputs, so retrying
+/// the identical create can never succeed and the failure may be memoized.
+///
+/// This is an explicit allowlist: anything not listed (`OutOfMemory`, `DeviceLost`, `Timeout`,
+/// `SurfaceLost`, `OutOfDate`, and any future variant) stays retryable. A transient error that
+/// is wrongly left uncached only costs a retry; a transient error wrongly latched would be
+/// permanent.
+#[must_use]
+pub(crate) fn is_deterministic_pipeline_error(err: &GpuError) -> bool {
+    matches!(
+        err,
+        GpuError::InvalidArgument(_)
+            | GpuError::Unsupported(_)
+            | GpuError::InvalidHandle
+            | GpuError::OutOfRange
+    )
+}
+
 struct FlightState<K, V> {
     ready: HashMap<K, V>,
+    /// Memoized deterministic failures (see [`is_deterministic_pipeline_error`]).
+    failed: HashMap<K, GpuError>,
     in_flight: HashMap<K, Arc<InFlightSlot<V>>>,
 }
 
@@ -88,6 +112,7 @@ impl<K, V> Default for SingleFlightMap<K, V> {
         Self {
             state: Mutex::new(FlightState {
                 ready: HashMap::new(),
+                failed: HashMap::new(),
                 in_flight: HashMap::new(),
             }),
         }
@@ -103,12 +128,19 @@ struct LeaderGuard<'a, K: Eq + Hash + Clone, V: Clone> {
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> LeaderGuard<'_, K, V> {
-    /// Publish `result` (successes into `ready`), retire the flight, and wake waiters.
+    /// Publish `result` (successes into `ready`, deterministic failures into `failed`), retire
+    /// the flight, and wake waiters.
     fn finish(mut self, result: GpuResult<V>) -> GpuResult<V> {
         {
             let mut state = self.map.lock_state();
-            if let Ok(value) = &result {
-                state.ready.insert(self.key.clone(), value.clone());
+            match &result {
+                Ok(value) => {
+                    state.ready.insert(self.key.clone(), value.clone());
+                }
+                Err(err) if is_deterministic_pipeline_error(err) => {
+                    state.failed.insert(self.key.clone(), *err);
+                }
+                Err(_) => {}
             }
             state.in_flight.remove(&self.key);
         }
@@ -143,6 +175,7 @@ impl<K: Eq + Hash + Clone, V: Clone> SingleFlightMap<K, V> {
         Self {
             state: Mutex::new(FlightState {
                 ready,
+                failed: HashMap::new(),
                 in_flight: HashMap::new(),
             }),
         }
@@ -157,6 +190,14 @@ impl<K: Eq + Hash + Clone, V: Clone> SingleFlightMap<K, V> {
         self.lock_state().ready.get(key).cloned()
     }
 
+    /// Return the memoized deterministic failure for `key`, if one is latched.
+    ///
+    /// Lets callers tell a latched re-bind (no host work, nothing to count or trace) from a fresh
+    /// failure.
+    pub(crate) fn failed(&self, key: &K) -> Option<GpuError> {
+        self.lock_state().failed.get(key).copied()
+    }
+
     /// Number of materialized entries.
     pub(crate) fn len(&self) -> usize {
         self.lock_state().ready.len()
@@ -165,7 +206,8 @@ impl<K: Eq + Hash + Clone, V: Clone> SingleFlightMap<K, V> {
     /// Return the materialized value for `key`, or run `create` exactly once across all
     /// concurrent callers of that key and return its result.
     ///
-    /// `create` runs with **no** internal lock held.
+    /// `create` runs with **no** internal lock held. A latched deterministic failure is returned
+    /// immediately without running `create`.
     pub(crate) fn get_or_materialize<F>(&self, key: K, create: F) -> GpuResult<(V, FlightRole)>
     where
         F: FnOnce() -> GpuResult<V>,
@@ -174,6 +216,9 @@ impl<K: Eq + Hash + Clone, V: Clone> SingleFlightMap<K, V> {
             let mut state = self.lock_state();
             if let Some(value) = state.ready.get(&key) {
                 return Ok((value.clone(), FlightRole::Hit));
+            }
+            if let Some(err) = state.failed.get(&key) {
+                return Err(*err);
             }
             if let Some(slot) = state.in_flight.get(&key) {
                 let slot = Arc::clone(slot);
@@ -202,7 +247,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn hit_after_lead_and_failures_are_not_cached() {
+    fn hit_after_lead_and_transient_failures_are_not_cached() {
         let map: SingleFlightMap<u32, u64> = SingleFlightMap::new();
         let (v, role) = map.get_or_materialize(1, || Ok(10)).unwrap();
         assert_eq!((v, role), (10, FlightRole::Led));
@@ -292,11 +337,10 @@ mod tests {
         let waited = map.get_or_materialize(3, || Ok(99));
         let led = leader.join().unwrap();
         assert_eq!(led.unwrap_err(), GpuError::Unsupported("subgroup size"));
-        // Either we joined the failing flight, or it had already retired and we led a retry.
-        match waited {
-            Err(e) => assert_eq!(e, GpuError::Unsupported("subgroup size")),
-            Ok((v, role)) => assert_eq!((v, role), (99, FlightRole::Led)),
-        }
+        // Either we joined the failing flight, or it had already retired and the deterministic
+        // failure was latched; both observe the leader's error.
+        assert_eq!(waited.unwrap_err(), GpuError::Unsupported("subgroup size"));
+        assert_eq!(map.failed(&3), Some(GpuError::Unsupported("subgroup size")));
 
         let map2: Arc<SingleFlightMap<u32, u64>> = Arc::new(SingleFlightMap::new());
         let panicked = {
@@ -309,5 +353,91 @@ mod tests {
         assert!(panicked.is_err());
         let (v, role) = map2.get_or_materialize(5, || Ok(55)).unwrap();
         assert_eq!((v, role), (55, FlightRole::Led));
+        assert_eq!(map2.failed(&5), None);
+    }
+
+    #[test]
+    fn deterministic_failures_latch_and_skip_create() {
+        let deterministic = [
+            GpuError::InvalidArgument("bad"),
+            GpuError::Unsupported("cap"),
+            GpuError::InvalidHandle,
+            GpuError::OutOfRange,
+        ];
+        for (key, err) in (0u32..).zip(deterministic) {
+            let map: SingleFlightMap<u32, u64> = SingleFlightMap::new();
+            let creates = AtomicUsize::new(0);
+            for _ in 0..3 {
+                let got = map
+                    .get_or_materialize(key, || {
+                        creates.fetch_add(1, Ordering::SeqCst);
+                        Err(err)
+                    })
+                    .unwrap_err();
+                assert_eq!(got, err);
+            }
+            assert_eq!(creates.load(Ordering::SeqCst), 1, "{err:?}");
+            assert_eq!(map.failed(&key), Some(err));
+            assert_eq!(map.get(&key), None);
+            // Other keys are unaffected.
+            let (v, role) = map.get_or_materialize(key + 100, || Ok(1)).unwrap();
+            assert_eq!((v, role), (1, FlightRole::Led));
+        }
+    }
+
+    #[test]
+    fn transient_failures_are_never_latched() {
+        for err in [
+            GpuError::OutOfMemory,
+            GpuError::DeviceLost,
+            GpuError::Timeout,
+            GpuError::SurfaceLost,
+            GpuError::OutOfDate,
+        ] {
+            assert!(!is_deterministic_pipeline_error(&err), "{err:?}");
+            let map: SingleFlightMap<u32, u64> = SingleFlightMap::new();
+            let creates = AtomicUsize::new(0);
+            for _ in 0..2 {
+                let got = map
+                    .get_or_materialize(1, || {
+                        creates.fetch_add(1, Ordering::SeqCst);
+                        Err(err)
+                    })
+                    .unwrap_err();
+                assert_eq!(got, err);
+            }
+            assert_eq!(creates.load(Ordering::SeqCst), 2, "{err:?}");
+            assert_eq!(map.failed(&1), None);
+            let (v, role) = map.get_or_materialize(1, || Ok(9)).unwrap();
+            assert_eq!((v, role), (9, FlightRole::Led));
+        }
+    }
+
+    #[test]
+    fn leader_panic_is_not_latched_even_though_waiters_see_invalid_argument() {
+        let map: Arc<SingleFlightMap<u32, u64>> = Arc::new(SingleFlightMap::new());
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let leader = {
+            let map = Arc::clone(&map);
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let _ = map.get_or_materialize(8, || {
+                    gate.wait();
+                    std::thread::sleep(Duration::from_millis(50));
+                    panic!("boom")
+                });
+            })
+        };
+        gate.wait();
+        let waited = map.get_or_materialize(8, || Ok(80));
+        assert!(leader.join().is_err());
+        // The waiter either joined the panicking flight (synthesized InvalidArgument) or led a
+        // retry after it retired; neither may leave a latched failure behind.
+        if let Err(e) = waited {
+            assert!(matches!(e, GpuError::InvalidArgument(_)));
+        }
+        assert_eq!(map.failed(&8), None);
+        let (v, _) = map.get_or_materialize(8, || Ok(80)).unwrap();
+        assert_eq!(v, 80);
     }
 }

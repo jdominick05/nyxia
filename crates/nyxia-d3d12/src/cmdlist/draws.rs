@@ -1095,16 +1095,11 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             let owned = match prepared_compute.take() {
                 Some(Ok(owned)) => owned,
                 Some(Err(e)) => {
-                    // Fail closed: latch the recording error (surfaces at `Close`) and drop the
-                    // previous compute binding so no later `Dispatch` can run a stale pipeline.
-                    // Never bind a placeholder pipeline.
-                    crate::trace::record_pso_deferred_create_error();
-                    rec.record_err_for("SetPipelineState", Err(e));
-                    rec.compute_pso = None;
-                    rec.compute_workgroup_size = [1, 1, 1];
-                    rec.compute_pso_uses_unrooted_bda = false;
-                    rec.compute_pso_uses_unbounded_psb_bitcast = false;
-                    rec.compute_root.pso_params = None;
+                    // Windows-origin: fail closed (latch the recording error). Xbox-origin: skipped
+                    // `Unavailable` PSO, no `Close` error. Both drop the previous compute
+                    // binding so no later `Dispatch` can run a stale pipeline. Never bind a
+                    // placeholder pipeline.
+                    rec.fail_deferred_compute_bind(e);
                     return;
                 }
                 None => return,
@@ -1147,13 +1142,12 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             let pipe_id = match prepared_gfx.take() {
                 Some(Ok(owned)) => owned.id(),
                 Some(Err(e)) => {
-                    // Fail closed: latch the recording error (surfaces at `Close`), and drop
-                    // the previous PSO binding so a guest ignoring `Close()` can never draw
-                    // against a stale pipeline. Never bind a placeholder pipeline.
-                    crate::trace::record_pso_deferred_create_error();
-                    rec.record_err_for("SetPipelineState", Err(e));
-                    rec.graphics_pso = None;
-                    rec.bound_graphics_variant = None;
+                    // Windows-origin: fail closed (latch the recording error that surfaces at
+                    // `Close`). Xbox-origin: degrade to a skipped `Unavailable` PSO like the
+                    // eager path (no `Close` error). Both drop the previous PSO binding so a
+                    // draw can never run a stale pipeline; never bind a placeholder pipeline.
+                    // The fresh failure was already counted and traced by the template.
+                    rec.fail_deferred_graphics_bind(PsoTraceStage::Vertex, e);
                     return;
                 }
                 None => return,
@@ -1199,14 +1193,11 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             let pipe_id = match prepared_mesh.take() {
                 Some(Ok(owned)) => owned.id(),
                 Some(Err(e)) => {
-                    // Fail closed: latch the recording error (surfaces at `Close`) and drop the
-                    // previous graphics binding so a guest ignoring `Close()` can never draw
-                    // (including `DispatchMesh` and its indirect form) against a stale
-                    // pipeline. Never bind a placeholder pipeline.
-                    crate::trace::record_pso_deferred_create_error();
-                    rec.record_err_for("SetPipelineState", Err(e));
-                    rec.graphics_pso = None;
-                    rec.bound_graphics_variant = None;
+                    // Windows-origin: fail closed (latch the recording error). Xbox-origin:
+                    // skipped `Unavailable` PSO, no `Close` error. Both drop the previous
+                    // graphics binding so no draw (including `DispatchMesh` and its indirect
+                    // form) can run a stale pipeline. Never bind a placeholder pipeline.
+                    rec.fail_deferred_graphics_bind(PsoTraceStage::Mesh, e);
                     return;
                 }
                 None => return,
@@ -1245,24 +1236,12 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             }
         }
         PipelineKind::Unavailable(info) => match info.stage {
-            PsoTraceStage::Compute => {
-                rec.unavailable_compute_pso = Some(*info);
-                rec.compute_pso = None;
-                rec.compute_workgroup_size = [1, 1, 1];
-                rec.compute_pso_uses_unrooted_bda = false;
-                rec.compute_pso_uses_unbounded_psb_bitcast = false;
-                rec.compute_root.pso_params = None;
-            }
+            PsoTraceStage::Compute => rec.apply_unavailable_pso(*info),
             PsoTraceStage::Vertex | PsoTraceStage::Pixel | PsoTraceStage::Mesh => {
                 if info.stage == PsoTraceStage::Mesh {
                     crate::trace::record_mesh_pso_bind();
                 }
-                rec.unavailable_graphics_pso = Some(*info);
-                rec.graphics_pso = None;
-                rec.graphics_pso_uses_unrooted_bda = false;
-                rec.graphics_pso_uses_unbounded_psb_bitcast = false;
-                rec.graphics_root.pso_params = None;
-                rec.bound_graphics_variant = None;
+                rec.apply_unavailable_pso(*info);
             }
         },
     }

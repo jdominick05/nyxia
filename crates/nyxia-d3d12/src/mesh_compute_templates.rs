@@ -33,10 +33,10 @@ use crate::graphics_pso_registry::spirv_digest;
 use crate::host_handle::{
     DeferredHostHandleReaper, OwnedComputePipeline, OwnedGraphicsPipeline, OwnedRootSignature,
 };
-use crate::pipeline::{MaterializeKind, create_host_mesh_pipeline};
+use crate::pipeline::{MaterializeKind, create_host_mesh_pipeline, note_fresh_deferred_failure};
 use crate::pipeline_flight::{FlightRole, SingleFlightMap};
 use crate::pipeline_usage::{UsageDigestBuilder, UsageStage, UsageTracker, note_usage_event};
-use crate::trace::{PsoPhaseTimer, PsoStageKind};
+use crate::trace::{PsoPhaseTimer, PsoStageKind, PsoTraceStage};
 
 /// Record the caller-observed stall of a demand materialization that had to compile or wait.
 ///
@@ -369,9 +369,15 @@ impl MeshPipelineTemplate {
         owner_reaper: &Arc<DeferredHostHandleReaper>,
         kind: MaterializeKind,
     ) -> GpuResult<(Arc<OwnedGraphicsPipeline>, FlightRole)> {
+        // A latched deterministic failure replays in O(1): no stall sample, counter or trace.
+        if let Some(err) = self.flight.failed(&()) {
+            return Err(err);
+        }
         let started = Instant::now();
         let result = self.flight.get_or_materialize((), || {
-            let id = self.create_host_pipeline(host)?;
+            let id = self.create_host_pipeline(host).inspect_err(|err| {
+                note_fresh_deferred_failure(kind, PsoTraceStage::Mesh, err);
+            })?;
             let meta = self
                 .inspect_meta
                 .lock()
@@ -629,9 +635,17 @@ impl ComputePipelineTemplate {
             Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
             None => (host, reaper),
         };
+        // A latched deterministic failure replays in O(1): no stall sample, counter or trace.
+        if let Some(err) = self.flight.failed(&()) {
+            return Err(err);
+        }
         let started = Instant::now();
         let result = self.flight.get_or_materialize((), || {
-            let id = self.create_host_pipeline(host.as_ref())?;
+            let id = self
+                .create_host_pipeline(host.as_ref())
+                .inspect_err(|err| {
+                    note_fresh_deferred_failure(kind, PsoTraceStage::Compute, err);
+                })?;
             crate::frame_inspect::register_compute_pso_if_enabled(
                 owner_host,
                 id,

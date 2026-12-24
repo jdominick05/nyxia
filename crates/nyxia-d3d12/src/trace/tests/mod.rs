@@ -3806,3 +3806,33 @@ fn pso_phase_timer_feeds_global_translate_and_host_create_counters() {
     assert!(delta.pso.demand_compile_count >= 1);
     assert!(delta.pso.deferred_create_errors >= 1);
 }
+
+#[test]
+fn pso_deferred_create_error_trace_formats_and_dedups_by_stage_and_reason() {
+    assert_eq!(
+        format_pso_deferred_create_error_trace(PsoTraceStage::Vertex, "out_of_memory"),
+        "[nyxia-d3d12] pso_deferred_create_error stage=vertex reason=out_of_memory"
+    );
+    let seen = Mutex::new(HashSet::new());
+    let mut emitted = Vec::new();
+    for _ in 0..16 {
+        emit_pso_deferred_create_error_with(&seen, PsoTraceStage::Mesh, "bad", |l| emitted.push(l));
+    }
+    assert_eq!(emitted.len(), 1);
+    emit_pso_deferred_create_error_with(&seen, PsoTraceStage::Compute, "bad", |l| emitted.push(l));
+    emit_pso_deferred_create_error_with(&seen, PsoTraceStage::Mesh, "other", |l| emitted.push(l));
+    assert_eq!(emitted.len(), 3);
+
+    // Distinct reasons stop at the 64-signature cap.
+    let cap_seen = Mutex::new(HashSet::new());
+    let reasons: Vec<&'static str> = (0..MAX_PSO_DEFERRED_CREATE_ERR_TRACE_SIGS + 8)
+        .map(|i| &*Box::leak(format!("r{i}").into_boxed_str()))
+        .collect();
+    let mut cap_emitted = 0usize;
+    for reason in reasons {
+        emit_pso_deferred_create_error_with(&cap_seen, PsoTraceStage::Pixel, reason, |_| {
+            cap_emitted += 1;
+        });
+    }
+    assert_eq!(cap_emitted, MAX_PSO_DEFERRED_CREATE_ERR_TRACE_SIGS);
+}

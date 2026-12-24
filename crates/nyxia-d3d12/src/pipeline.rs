@@ -202,6 +202,23 @@ pub(crate) enum MaterializeKind {
     Prewarm,
 }
 
+/// Count and trace one **fresh** deferred host materialization failure.
+///
+/// Runs only inside the single-flight leader closure, so a latched re-bind (served from the
+/// memoized failure) and waiters of a shared flight never count or trace again. Eager creation
+/// reports through its own `Create*PipelineState` fallback path, so it is excluded.
+pub(crate) fn note_fresh_deferred_failure(
+    kind: MaterializeKind,
+    stage: PsoTraceStage,
+    err: &GpuError,
+) {
+    if kind == MaterializeKind::Eager {
+        return;
+    }
+    crate::trace::record_pso_deferred_create_error();
+    crate::trace::trace_pso_deferred_create_error(stage, err);
+}
+
 #[derive(Default)]
 struct InspectRegistration {
     /// Pending frame-inspector metadata, consumed by the first materialization.
@@ -410,9 +427,16 @@ impl GraphicsPipelineTemplate {
         topology: PrimitiveTopology,
         kind: MaterializeKind,
     ) -> GpuResult<(Arc<OwnedGraphicsPipeline>, FlightRole)> {
+        // A latched deterministic failure replays in O(1) with no host work: no stall sample,
+        // no counter and no trace for the re-bind.
+        if let Some(err) = self.variants.flights.failed(&topology) {
+            return Err(err);
+        }
         let started = Instant::now();
         let result = self.variants.flights.get_or_materialize(topology, || {
-            let created = self.create_variant(host, topology)?;
+            let created = self
+                .create_variant(host, topology)
+                .inspect_err(|err| note_fresh_deferred_failure(kind, PsoTraceStage::Vertex, err))?;
             self.variants.register_materialized(owner_host, created.id);
             Ok(Arc::new(OwnedGraphicsPipeline::new(
                 Arc::clone(owner_host),
