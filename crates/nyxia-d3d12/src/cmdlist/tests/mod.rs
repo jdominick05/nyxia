@@ -9211,6 +9211,7 @@ fn pending_compute_pso(
             rs_id,
             None,
             pending,
+            crate::compute_translation::raw_bytecode_digest(bytes),
             max_spirv_words,
             None,
         )),
@@ -9313,6 +9314,8 @@ fn xbox_deferred_compute_translation_failures_latch_skip_cleanly_and_recover() {
         assert_eq!((s1.hits, s1.misses), (s0.hits, s0.misses), "latched");
         assert!(!tmpl.is_materialized());
         assert!(tmpl.resolved().is_none());
+        // A latched deterministic failure is a final outcome, not a pending translation.
+        assert!(!tmpl.is_translation_pending());
     }
     let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
     assert!(delta.unavailable_pso_dispatches_skipped >= 6);

@@ -82,6 +82,18 @@ impl<K: Eq + Hash, T> CanonicalRegistry<K, T> {
         (shared, true)
     }
 
+    /// The live shared template for `key`, if any (never registers anything).
+    ///
+    /// Lets callers skip building an expensive candidate on a hit; a racing miss simply falls
+    /// back to [`Self::intern`], which re-checks under the same lock.
+    pub(crate) fn get(&self, key: &K) -> Option<Arc<T>> {
+        self.map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .and_then(Weak::upgrade)
+    }
+
     /// Number of registry entries (live or not yet cleaned up).
     #[cfg(test)]
     #[must_use]
@@ -116,6 +128,8 @@ mod tests {
             b.value, 10,
             "the first registered candidate stays canonical"
         );
+        assert!(Arc::ptr_eq(&reg.get(&1).expect("live"), &a));
+        assert!(reg.get(&2).is_none());
         let (c, c_new) = intern(&reg, 2, 20);
         assert!(c_new && !Arc::ptr_eq(&a, &c));
         assert_eq!(reg.entry_count(), 2);
@@ -127,6 +141,7 @@ mod tests {
         drop(c);
         assert_eq!(reg.entry_count(), 0);
 
+        assert!(reg.get(&1).is_none(), "dead entries are never returned");
         let (d, d_new) = intern(&reg, 1, 30);
         assert!(d_new);
         assert_eq!(d.value, 30);

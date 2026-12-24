@@ -3,9 +3,10 @@
 use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT};
 use crate::compute_translation::{
     COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR, ComputeMaterializerContext, PendingComputeTranslation,
-    get_or_create_augmented_root_signature_in,
+    get_or_create_augmented_root_signature_in, raw_bytecode_digest,
 };
 use crate::host_handle::{OwnedRootSignature, RetiringRootSignatureHost};
+use crate::mesh_compute_templates::ComputePsoCanonicalKey;
 use crate::pipeline::{
     ComputePipelineTemplate, GraphicsPipelineTemplate, GraphicsVariantCache, ID3D12PipelineState,
     MaterializeKind, MeshPipelineTemplate, UnavailablePsoInfo,
@@ -350,31 +351,40 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
 
     // Identity is pre-translation (#783 Option A): the template is keyed by the raw guest
     // bytecode digest and the base root signature, so a canonical hit never translates again and
-    // a miss only retains an owned copy of the bytecode (the guest slice cannot outlive this
-    // call). Translation itself runs through `ComputePipelineTemplate::resolve`: below for
+    // never copies the bytecode: the key is hashed from the borrowed guest slice and looked up
+    // first. Only a miss retains an owned copy (the guest slice cannot outlive this call).
+    // Translation itself runs through `ComputePipelineTemplate::resolve`: below for
     // Windows-origin devices and the eager override, otherwise at first bind or in a prewarm job.
-    let pending = PendingComputeTranslation {
-        raw_bytecode: Arc::from(cs_bytes),
-        rs_meta: rs_meta.clone(),
-        ctx: ComputeMaterializerContext {
-            shader_cache: Arc::clone(&dev.state.shader_cache),
-            host: Arc::clone(&dev.state.host),
-            reaper: Arc::clone(&dev.state.deferred_host_handle_reaper),
-            inline_sampler_root_sigs: Arc::clone(&dev.state.inline_sampler_root_sigs),
-        },
-    };
-    let candidate = ComputePipelineTemplate::new_pending(
-        root_signature,
-        lookup_root_signature_owner(dev, root_signature),
-        pending,
-        max_spirv_words,
-        ordinal,
-    );
+    let cs_raw_digest = raw_bytecode_digest(cs_bytes);
+    let key = ComputePsoCanonicalKey::new(root_signature, cs_raw_digest, max_spirv_words);
     // Canonical dedup: identical raw compute PSOs over the same base root signature share one
     // template (and its host pipeline). The registry lock covers only the map operation, never
     // a translation or a host pipeline create.
-    let (template, is_new_canonical) =
-        candidate.intern_with_usage(&dev.state.compute_pso_registry, dev.state.usage_journal());
+    let (template, is_new_canonical) = match dev.state.compute_pso_registry.get(&key) {
+        Some(existing) => (existing, false),
+        None => {
+            let pending = PendingComputeTranslation {
+                raw_bytecode: Arc::from(cs_bytes),
+                rs_meta: rs_meta.clone(),
+                ctx: ComputeMaterializerContext {
+                    shader_cache: Arc::clone(&dev.state.shader_cache),
+                    host: Arc::clone(&dev.state.host),
+                    reaper: Arc::clone(&dev.state.deferred_host_handle_reaper),
+                    inline_sampler_root_sigs: Arc::clone(&dev.state.inline_sampler_root_sigs),
+                },
+            };
+            let candidate = ComputePipelineTemplate::new_pending(
+                root_signature,
+                lookup_root_signature_owner(dev, root_signature),
+                pending,
+                cs_raw_digest,
+                max_spirv_words,
+                ordinal,
+            );
+            // A racing create may still win the intern; `intern` re-checks under its lock.
+            candidate.intern_with_usage(&dev.state.compute_pso_registry, dev.state.usage_journal())
+        }
+    };
 
     // Windows-origin devices (and `NYXIA_EAGER_TRANSLATION=1` / `NYXIA_EAGER_PIPELINES=1`)
     // translate inside `CreateComputePipelineState`, so malformed or over-budget shaders keep

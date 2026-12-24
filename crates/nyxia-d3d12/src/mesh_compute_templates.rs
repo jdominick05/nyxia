@@ -450,6 +450,20 @@ pub(crate) struct ComputePsoCanonicalKey {
 }
 
 impl ComputePsoCanonicalKey {
+    /// Key for a raw guest shader that has not been translated (or even copied) yet.
+    #[must_use]
+    pub(crate) fn new(
+        root_signature: RootSignatureId,
+        cs_raw_digest: [u8; 32],
+        max_spirv_words: usize,
+    ) -> Self {
+        Self {
+            root_signature,
+            cs_raw_digest,
+            max_spirv_words,
+        }
+    }
+
     /// Build the canonical key for a fully constructed (not yet shared) template.
     #[must_use]
     pub(crate) fn from_template(t: &ComputePipelineTemplate) -> Self {
@@ -565,10 +579,11 @@ impl ComputePipelineTemplate {
         base_root_signature: RootSignatureId,
         base_owner: Option<Arc<OwnedRootSignature>>,
         pending: PendingComputeTranslation,
+        cs_raw_digest: [u8; 32],
         max_spirv_words: usize,
         inspect_ordinal: Option<u64>,
     ) -> Self {
-        let cs_raw_digest = raw_bytecode_digest(&pending.raw_bytecode);
+        debug_assert_eq!(cs_raw_digest, raw_bytecode_digest(&pending.raw_bytecode));
         Self {
             flight: SingleFlightMap::new(),
             resolve_flight: SingleFlightMap::new(),
@@ -665,7 +680,7 @@ impl ComputePipelineTemplate {
     /// Whether translation has not run yet (nothing resolved and no latched failure).
     #[must_use]
     pub fn is_translation_pending(&self) -> bool {
-        self.resolve_flight.len() == 0
+        self.resolve_flight.len() == 0 && self.resolve_flight.failed(&()).is_none()
     }
 
     /// The resolved translation state, if translation already succeeded (never triggers one).
