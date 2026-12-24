@@ -761,25 +761,25 @@ mod tests {
         );
         let mesh = Arc::new(fx.mesh(1));
         pool.enqueue(0, PrewarmTarget::Mesh(Arc::clone(&mesh)));
-        let gfx = Arc::new(crate::pipeline::GraphicsPipelineTemplate {
-            root_signature: fx.rs,
-            vs_words: Arc::new(vec![0x0723_0203, 1]),
-            ps_words: Arc::new(vec![0x0723_0203, 2]),
-            vertices: Vec::new(),
-            per_instance_slots: Vec::new(),
-            render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
+        let gfx = Arc::new(crate::pipeline::GraphicsPipelineTemplate::new(
+            fx.rs,
+            Arc::new(vec![0x0723_0203, 1]),
+            Arc::new(vec![0x0723_0203, 2]),
+            Vec::new(),
+            Vec::new(),
+            vec![gantry_host_api::pipeline::RenderTargetState::new(
                 gantry_host_api::resource::Format::R8G8B8A8Unorm,
             )],
-            depth_format: None,
-            depth: gantry_host_api::pipeline::DepthState::default(),
-            raster: gantry_host_api::pipeline::RasterState::default(),
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(None),
-            fragment_subgroup_size: None,
-            variants: crate::pipeline::GraphicsVariantCache::new(),
-            owned_root_signature: None,
-        });
+            None,
+            gantry_host_api::pipeline::DepthState::default(),
+            gantry_host_api::pipeline::RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            None,
+            None,
+            crate::pipeline::GraphicsVariantCache::new(),
+            None,
+        ));
         pool.enqueue(
             0,
             PrewarmTarget::Graphics(Arc::clone(&gfx), PrimitiveTopology::LineList),

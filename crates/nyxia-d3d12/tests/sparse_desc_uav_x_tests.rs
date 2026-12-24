@@ -1330,23 +1330,23 @@ fn sparse_graphics_cbv_and_sampler_tables_copy_and_replay() {
     );
     let pso = new_graphics_pipeline(
         Arc::clone(&host) as Arc<dyn HostGpu>,
-        GraphicsPipelineTemplate {
-            root_signature: rs.state.id,
-            vs_words: Arc::new(Vec::new()),
-            ps_words: Arc::new(Vec::new()),
-            vertices: Vec::new(),
-            per_instance_slots: Vec::new(),
-            render_targets: rts.to_vec(),
-            depth_format: None,
-            depth: DepthState::default(),
-            raster: RasterState::default(),
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(None),
-            fragment_subgroup_size: None,
-            variants: nyxia_d3d12::pipeline::GraphicsVariantCache::from_variants(variants),
-            owned_root_signature: None,
-        },
+        GraphicsPipelineTemplate::new(
+            rs.state.id,
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            Vec::new(),
+            Vec::new(),
+            rts.to_vec(),
+            None,
+            DepthState::default(),
+            RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            None,
+            None,
+            nyxia_d3d12::pipeline::GraphicsVariantCache::from_variants(variants),
+            None,
+        ),
     );
 
     let (rtv_hp, rtv_cpu, _) = create_heap(dp, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false);

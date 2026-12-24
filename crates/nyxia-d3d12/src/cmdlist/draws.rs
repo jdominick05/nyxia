@@ -1189,14 +1189,30 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             }
             rec.unavailable_graphics_pso = None;
             rec.graphics_root.pso_params = pso.state.root_params.clone();
-            rec.graphics_pso_uses_unrooted_bda = pso.state.uses_unrooted_bda;
-            rec.graphics_pso_uses_unbounded_psb_bitcast = pso.state.uses_unbounded_psb_bitcast;
+            // Resolved (translated) guard flags are bound together with the host pipeline: a
+            // deferred graphics PSO's flags come from its single-flight translation, which
+            // completed before `prepared_gfx` could succeed, never from construction-time
+            // placeholders.
+            let (uses_unrooted_bda, uses_unbounded_psb_bitcast) = pso.state.graphics_guard_flags();
+            rec.graphics_pso_uses_unrooted_bda = uses_unrooted_bda;
+            rec.graphics_pso_uses_unbounded_psb_bitcast = uses_unbounded_psb_bitcast;
             if pso_changed {
                 rec.graphics_pso = Some(BoundGraphicsPso::Vertex(Arc::clone(tmpl)));
             }
             rec.retain_graphics_pipeline(tmpl);
             if let Some(rs_owner) = pso.state.owned_root_signature.as_ref() {
                 rec.retain_root_signature(rs_owner);
+            }
+            // A deferred template's effective (possibly inline-sampler augmented) root signature
+            // only exists after translation; keep it alive for this list as well.
+            if let Some(rs_owner) = tmpl.effective_root_signature_owner()
+                && !pso
+                    .state
+                    .owned_root_signature
+                    .as_ref()
+                    .is_some_and(|base| Arc::ptr_eq(base, &rs_owner))
+            {
+                rec.retain_root_signature(&rs_owner);
             }
         }
         PipelineKind::Mesh(mesh) => {

@@ -1113,23 +1113,23 @@ fn dummy_gfx_pso(host: &Arc<dyn HostGpu>) -> ComPtr<nyxia_d3d12::pipeline::ID3D1
             ),
         ),
     );
-    let tmpl = nyxia_d3d12::pipeline::GraphicsPipelineTemplate {
-        root_signature: RootSignatureId::new(1, 1),
-        vs_words: Arc::new(Vec::new()),
-        ps_words: Arc::new(Vec::new()),
-        vertices: Vec::new(),
-        per_instance_slots: Vec::new(),
-        render_targets: Vec::new(),
-        depth_format: None,
-        depth: DepthState::default(),
-        raster: RasterState::default(),
-        sample_count: 1,
-        base_topology: PrimitiveTopology::TriangleList,
-        vertex_subgroup_size: std::sync::Mutex::new(None),
-        fragment_subgroup_size: None,
-        variants: nyxia_d3d12::pipeline::GraphicsVariantCache::from_variants(variants),
-        owned_root_signature: None,
-    };
+    let tmpl = nyxia_d3d12::pipeline::GraphicsPipelineTemplate::new(
+        RootSignatureId::new(1, 1),
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        DepthState::default(),
+        RasterState::default(),
+        1,
+        PrimitiveTopology::TriangleList,
+        None,
+        None,
+        nyxia_d3d12::pipeline::GraphicsVariantCache::from_variants(variants),
+        None,
+    );
     nyxia_d3d12::pipeline::new_graphics_pipeline(Arc::clone(host), tmpl)
 }
 

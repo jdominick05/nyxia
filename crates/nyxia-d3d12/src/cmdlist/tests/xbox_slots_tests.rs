@@ -1891,23 +1891,23 @@ fn xbox_direct_graphics_unrooted_bda_guard_and_desktop_unaffected() {
     let make_gfx_pso = |vs_bad: bool, ps_bad: bool| {
         new_graphics_pipeline(
             Arc::clone(&dyn_host),
-            GraphicsPipelineTemplate {
-                root_signature: rs_id,
-                owned_root_signature: None,
-                vs_words: Arc::new(make_stage_spv(0, vs_bad)),
-                ps_words: Arc::new(make_stage_spv(4, ps_bad)),
-                vertices: Vec::new(),
-                per_instance_slots: Vec::new(),
-                render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
-                depth_format: None,
-                depth: DepthState::default(),
-                raster: RasterState::default(),
-                sample_count: 1,
-                base_topology: PrimitiveTopology::TriangleList,
-                vertex_subgroup_size: Mutex::new(None),
-                fragment_subgroup_size: None,
-                variants: crate::pipeline::GraphicsVariantCache::new(),
-            },
+            GraphicsPipelineTemplate::new(
+                rs_id,
+                Arc::new(make_stage_spv(0, vs_bad)),
+                Arc::new(make_stage_spv(4, ps_bad)),
+                Vec::new(),
+                Vec::new(),
+                vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+                None,
+                DepthState::default(),
+                RasterState::default(),
+                1,
+                PrimitiveTopology::TriangleList,
+                None,
+                None,
+                crate::pipeline::GraphicsVariantCache::new(),
+                None,
+            ),
         )
     };
 
@@ -2263,23 +2263,23 @@ fn xbox_unbounded_psb_bitcast_guard_skips_xbox_and_preserves_desktop() {
         new_compute_pipeline_with_meta(Arc::clone(&dyn_host), cs_id, ComputeSpirvMeta::default());
     let bitcast_gfx_pso = new_graphics_pipeline(
         Arc::clone(&dyn_host),
-        GraphicsPipelineTemplate {
-            root_signature: rs_id,
-            owned_root_signature: None,
-            vs_words: Arc::new(make_rooted_bitcast_stage_spv(0, true)),
-            ps_words: Arc::new(make_rooted_bitcast_stage_spv(4, false)),
-            vertices: Vec::new(),
-            per_instance_slots: Vec::new(),
-            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
-            depth_format: None,
-            depth: DepthState::default(),
-            raster: RasterState::default(),
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(None),
-            fragment_subgroup_size: None,
-            variants: crate::pipeline::GraphicsVariantCache::new(),
-        },
+        GraphicsPipelineTemplate::new(
+            rs_id,
+            Arc::new(make_rooted_bitcast_stage_spv(0, true)),
+            Arc::new(make_rooted_bitcast_stage_spv(4, false)),
+            Vec::new(),
+            Vec::new(),
+            vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            None,
+            DepthState::default(),
+            RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            None,
+            None,
+            crate::pipeline::GraphicsVariantCache::new(),
+            None,
+        ),
     );
     assert!(!bitcast_gfx_pso.state.uses_unrooted_bda);
     assert!(bitcast_gfx_pso.state.uses_unbounded_psb_bitcast);
