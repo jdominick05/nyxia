@@ -1094,19 +1094,24 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 rec.graphics_pso.as_ref(),
                 Some(BoundGraphicsPso::Vertex(cur)) if Arc::ptr_eq(cur, tmpl)
             );
+            // Consume the prepared materialization result BEFORE touching the segment so a
+            // failure is always counted and latched, even when no segment can be opened.
+            let pipe_id = match prepared_gfx.take() {
+                Some(Ok(owned)) => owned.id(),
+                Some(Err(e)) => {
+                    // Fail closed: latch the recording error (surfaces at `Close`), and drop
+                    // the previous PSO binding so a guest ignoring `Close()` can never draw
+                    // against a stale pipeline. Never bind a placeholder pipeline.
+                    crate::trace::record_pso_deferred_create_error();
+                    rec.record_err_for("SetPipelineState", Err(e));
+                    rec.graphics_pso = None;
+                    rec.bound_graphics_variant = None;
+                    return;
+                }
+                None => return,
+            };
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
             {
-                let pipe_id = match prepared_gfx.take() {
-                    Some(Ok(owned)) => owned.id(),
-                    Some(Err(e)) => {
-                        // Fail closed: latch the recording error (surfaces at `Close`); never
-                        // bind a placeholder pipeline or silently skip the draws.
-                        crate::trace::record_pso_deferred_create_error();
-                        rec.record_err_for("SetPipelineState", Err(e));
-                        return;
-                    }
-                    None => return,
-                };
                 tmpl.note_bound();
                 let variant_changed = rec.bound_graphics_variant != Some(pipe_id);
                 if pso_changed || variant_changed {

@@ -1554,9 +1554,6 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     // Canonical dedup: identical translated PSOs share one template (and its host pipelines).
     // The registry lock covers only the map operation, never a host pipeline create.
     let (template, is_new_canonical) = dev.state.graphics_pso_registry.intern(candidate);
-    if is_new_canonical {
-        record_pso_unique_canonical(PsoStageKind::Graphics);
-    }
 
     // Default: deferred (Option B). SPIR-V translation, validation and dedup above already ran
     // eagerly, so descriptor/translation errors stay deterministic; the host `VkPipeline` for the
@@ -1612,6 +1609,12 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             }
             return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, err_name);
         }
+    }
+
+    // Count a new canonical template only once creation succeeded: a failed eager host create
+    // returned above and must not inflate `unique_canonical`.
+    if is_new_canonical {
+        record_pso_unique_canonical(PsoStageKind::Graphics);
     }
 
     // `successful_graphics_psos` counts successful guest `Create*PipelineState` calls; it does

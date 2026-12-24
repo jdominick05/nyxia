@@ -105,7 +105,6 @@ struct LeaderGuard<'a, K: Eq + Hash + Clone, V: Clone> {
 impl<K: Eq + Hash + Clone, V: Clone> LeaderGuard<'_, K, V> {
     /// Publish `result` (successes into `ready`), retire the flight, and wake waiters.
     fn finish(mut self, result: GpuResult<V>) -> GpuResult<V> {
-        self.finished = true;
         {
             let mut state = self.map.lock_state();
             if let Ok(value) = &result {
@@ -114,6 +113,9 @@ impl<K: Eq + Hash + Clone, V: Clone> LeaderGuard<'_, K, V> {
             state.in_flight.remove(&self.key);
         }
         self.slot.resolve(result.clone());
+        // Only mark finished once the result is published and waiters are woken, so `Drop`
+        // still unwinds waiters if anything above panics.
+        self.finished = true;
         result
     }
 }

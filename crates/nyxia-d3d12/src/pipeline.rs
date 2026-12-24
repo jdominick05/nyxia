@@ -207,7 +207,7 @@ struct InspectRegistration {
 
 /// Per-template cache of lazily materialized per-topology host graphics pipelines.
 ///
-/// Built on [`SingleFlightMap`]: the variant map lock is **never** held while the host pipeline
+/// Built on `SingleFlightMap`: the variant map lock is **never** held while the host pipeline
 /// is compiled, and concurrent requests for the same topology share one compile. Frame-inspector
 /// registration happens at materialization (when a host handle first exists), never at
 /// `CreateGraphicsPipelineState` time.
@@ -374,7 +374,7 @@ impl GraphicsPipelineTemplate {
         kind: MaterializeKind,
     ) -> GpuResult<Arc<OwnedGraphicsPipeline>> {
         let started = Instant::now();
-        let (owned, role) = self.variants.flights.get_or_materialize(topology, || {
+        let result = self.variants.flights.get_or_materialize(topology, || {
             let created = self.create_variant(host, topology)?;
             self.variants.register_materialized(owner_host, created.id);
             Ok(Arc::new(OwnedGraphicsPipeline::new(
@@ -382,13 +382,15 @@ impl GraphicsPipelineTemplate {
                 created.id,
                 Arc::clone(owner_reaper),
             )))
-        })?;
-        if kind == MaterializeKind::Demand && role != FlightRole::Hit {
+        });
+        // Record the caller-observed stall before propagating, so failed host compiles (and
+        // waits on a failed shared compile) are measured too. Cache hits never stall.
+        if kind == MaterializeKind::Demand && !matches!(&result, Ok((_, FlightRole::Hit))) {
             crate::trace::record_pso_demand_compile(
                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             );
         }
-        Ok(owned)
+        result.map(|(owned, _)| owned)
     }
 
     /// Create the host pipeline for `topology` (never called with any lock held).
