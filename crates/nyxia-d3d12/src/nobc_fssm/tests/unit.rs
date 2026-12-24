@@ -3182,8 +3182,10 @@ fn nobc_fssm_mesh_fail_closed_cases_and_hdr_diag() {
         ))
     ));
 
-    // 4. Unmapped entry VGPR (v4) fails closed.
-    let bad_vgpr_isa = vec![
+    // 4. Bare direct read of unmapped entry VGPR (v4) passes `stage_io` (no longer
+    //    rejected as "NOBC FSSM mesh VGPR input mapping unavailable") and fails closed
+    //    downstream in `gfx10-spv` identically to `Compute`.
+    let scratch_vgpr_isa = vec![
         0xBEFC_03FF,
         0x0000_1003,
         0xBF90_0009,
@@ -3194,19 +3196,25 @@ fn nobc_fssm_mesh_fail_closed_cases_and_hdr_diag() {
         0x0000_0000,
         S_ENDPGM,
     ];
-    let bad_vgpr = build_synthetic_mesh_nobc_dxbc(&bad_vgpr_isa, Some(&psv0), &[]);
-    let c_bad_vgpr = crate::dxbc::parse_dxbc_container(&bad_vgpr).expect("parse");
-    assert!(matches!(
-        compile_nobc_fssm_to_spirv_with_meta(
-            &c_bad_vgpr,
-            c_bad_vgpr.dxil_bytes.unwrap(),
-            ShaderStage::Mesh,
-            None,
+    let scratch_vgpr = build_synthetic_mesh_nobc_dxbc(&scratch_vgpr_isa, Some(&psv0), &[]);
+    let c_scratch_vgpr = crate::dxbc::parse_dxbc_container(&scratch_vgpr).expect("parse");
+    let err = compile_nobc_fssm_to_spirv_with_meta(
+        &c_scratch_vgpr,
+        c_scratch_vgpr.dxil_bytes.unwrap(),
+        ShaderStage::Mesh,
+        None,
+    )
+    .expect_err("bare direct v_mov of unmapped entry v4 must fail closed downstream");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Gfx10Spv(gfx10_spv::ShaderError::Unsupported {
+                offset: 12,
+                what: "move source is not defined",
+            })
         ),
-        Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM mesh VGPR input mapping unavailable"
-        ))
-    ));
+        "expected downstream gfx10-spv refusal for unmapped v4, got {err:?}"
+    );
 
     // 5. fssm_hdr_diag for mesh includes has_psv0, pre_hdr, hdr_04_10, hdr_nz, hdr_ext.
     let unpacked = unpack_nobc_fssm(c_no_psv.dxil_bytes.unwrap()).expect("unpack");
@@ -3309,6 +3317,72 @@ fn nobc_fssm_mesh_reads_v5_mesh_group_input() {
         has_workgroup_id,
         "expected BuiltIn WorkgroupId (26) for v5 -> Input::MeshGroup"
     );
+}
+
+#[test]
+fn nobc_fssm_mesh_exec_guarded_scratch_vgprs_preserve_v5_mesh_group() {
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let vop2 =
+        |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+
+    // Branch-arm writes to v1..v4 and v6 merged at a join alongside v5 (MeshGroup).
+    let isa = vec![
+        0xBEFC_03FF,
+        0x0000_1003, // s_mov_b32 m0, (1 << 12) | 3
+        0xBF90_0009, // s_sendmsg MSG_GS_ALLOC_REQ
+        0x7E00_02FF,
+        0x0002_0100,               // v_mov_b32 v0, packed triangle indices (0, 1, 2)
+        0xBF88_0005,               // s_cbranch_execz +5 -> join
+        vop1(1, 1, 0xF2),          // v_mov_b32 v1, 1.0
+        vop1(1, 2, 0xF2),          // v_mov_b32 v2, 1.0
+        vop1(1, 3, 0xF2),          // v_mov_b32 v3, 1.0
+        vop1(1, 4, 0xF2),          // v_mov_b32 v4, 1.0
+        vop1(1, 6, 0xF2),          // v_mov_b32 v6, 1.0
+        vop2(0x03, 7, 256 + 1, 5), // join: v_add_f32 v7, v1, v5 (MeshGroup)
+        vop2(0x03, 7, 256 + 2, 7), // v_add_f32 v7, v2, v7
+        vop2(0x03, 7, 256 + 3, 7), // v_add_f32 v7, v3, v7
+        vop2(0x03, 7, 256 + 4, 7), // v_add_f32 v7, v4, v7
+        vop2(0x03, 7, 256 + 6, 7), // v_add_f32 v7, v6, v7
+        0xF800_0141,
+        0x0000_0000, // exp prim v0, off, off, off en=1
+        0xF800_08CF,
+        0x0707_0707, // exp pos0 v7, v7, v7, v7 done en=0xF
+        S_ENDPGM,
+    ];
+    let psv0 = make_synthetic_psv0_mesh(0, 3, 1, [32, 1, 1]);
+    let dxbc = build_synthetic_mesh_nobc_dxbc(&isa, Some(&psv0), &[]);
+    let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse mesh dxbc");
+    let dxil = container.dxil_bytes.expect("dxil chunk");
+
+    let compiled = compile_nobc_fssm_to_spirv_with_meta(&container, dxil, ShaderStage::Mesh, None)
+        .expect("mesh shader with EXEC-guarded scratch VGPRs and v5 should compile");
+    assert_eq!(compiled.words[0], crate::SPIRV_MAGIC);
+    assert!(
+        spirv_has_exec_model(&compiled.words, 5365),
+        "expected OpEntryPoint MeshEXT (5365)"
+    );
+    let has_workgroup_id = {
+        let mut found = false;
+        let mut i = 5usize;
+        while i < compiled.words.len() {
+            let wc = (compiled.words[i] >> 16) as usize;
+            let op = compiled.words[i] & 0xFFFF;
+            if wc == 0 || i + wc > compiled.words.len() {
+                break;
+            }
+            if op == 71 && wc >= 4 && compiled.words[i + 2] == 11 && compiled.words[i + 3] == 26 {
+                found = true;
+                break;
+            }
+            i += wc;
+        }
+        found
+    };
+    assert!(
+        has_workgroup_id,
+        "expected BuiltIn WorkgroupId (26) for v5 -> Input::MeshGroup"
+    );
+    validate_spirv_if_available(&compiled.words);
 }
 
 #[test]
