@@ -3415,3 +3415,302 @@ fn nobc_fssm_mesh_packed_preamble_strips_and_compiles_to_mesh_ext() {
         );
     }
 }
+
+fn build_synthetic_nobc_table1_dxbc(
+    stage_kind: u32,
+    isa_words: &[u32],
+    psv0: Option<&[u8]>,
+    t1_records: &[[u32; 5]],
+) -> Vec<u8> {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+
+    let isa = words_to_bytes(isa_words);
+    let code_off = FSSM_USER_DATA_HEADER_BYTES;
+    let code_size = isa.len();
+    let code_end = code_off + code_size;
+    let t1_bytes = t1_records.len() * FSSM_USER_DATA_ENTRY_BYTES;
+    let ud_off = if t1_records.is_empty() {
+        FSSM_NO_USER_DATA_OFFSET
+    } else {
+        (code_end + t1_bytes) as u32
+    };
+    let total_fssm = code_end + FSSM_TABLE1_CODE_END_BYTES + t1_bytes;
+    let mut fssm = vec![0u8; total_fssm];
+    fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    fssm[0x08..0x0C].copy_from_slice(&((total_fssm - 16) as u32).to_le_bytes());
+    fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+    fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    fssm[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    fssm[0xF0..0xF4].copy_from_slice(&ud_off.to_le_bytes());
+    fssm[FSSM_T1_COUNT_OFFSET..FSSM_T1_COUNT_OFFSET + 4]
+        .copy_from_slice(&(t1_records.len() as u32).to_le_bytes());
+    fssm[code_off..code_end].copy_from_slice(&isa);
+    for i in 0..4 {
+        let off = code_end + i * 4;
+        fssm[off..off + 4].copy_from_slice(&S_CODE_END.to_le_bytes());
+    }
+    let t1_base = code_end + FSSM_TABLE1_CODE_END_BYTES;
+    for (i, rec) in t1_records.iter().enumerate() {
+        let base = t1_base + i * FSSM_USER_DATA_ENTRY_BYTES;
+        for (j, word) in rec.iter().enumerate() {
+            fssm[base + j * 4..base + j * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&fssm).expect("zlib write");
+    let compressed = enc.finish().expect("zlib finish");
+
+    let mut xbch = vec![0u8; XBCH_HEADER_BYTES + compressed.len()];
+    xbch[0x00..0x04].copy_from_slice(&XBCH_MAGIC);
+    xbch[0x04..0x08].copy_from_slice(&XBCH_VERSION.to_le_bytes());
+    xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+    xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+    xbch[XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+    let program_version = (stage_kind << 16) | (6u32 << 4);
+    let total_dxil_len = 24 + NOBC_MAGIC.len() + xbch.len();
+    let mut dxil = Vec::with_capacity(total_dxil_len);
+    dxil.extend_from_slice(&program_version.to_le_bytes());
+    dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+    dxil.extend_from_slice(b"DXIL");
+    dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    dxil.extend_from_slice(&16u32.to_le_bytes());
+    dxil.extend_from_slice(&(NOBC_MAGIC.len() as u32).to_le_bytes());
+    dxil.extend_from_slice(&NOBC_MAGIC);
+    dxil.extend_from_slice(&xbch);
+
+    let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"DXIL", dxil)];
+    if let Some(psv) = psv0 {
+        chunks.push((b"PSV0", psv.to_vec()));
+    }
+    let header_len = 32 + 4 * chunks.len();
+    let mut body = Vec::new();
+    let mut offsets = Vec::new();
+    for (fourcc, payload) in &chunks {
+        offsets.push((header_len + body.len()) as u32);
+        body.extend_from_slice(*fourcc);
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(payload);
+    }
+    let total_len = header_len + body.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"DXBC");
+    out.extend_from_slice(&[0u8; 20]);
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for off in offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    out.extend_from_slice(&body);
+    out
+}
+
+#[test]
+fn nobc_fssm_mesh_table1_applies_plus8_sgpr_bias_and_compiles_to_mesh_ext() {
+    // Mesh ISA reading s16 (raw s8 + 8) and exporting it as pos0.xyzw.
+    let isa = vec![
+        0xBEFC_03FF,
+        0x0000_1003, // s_mov_b32 m0, (1 << 12) | 3
+        0xBF90_0009, // s_sendmsg MSG_GS_ALLOC_REQ
+        0x7E00_02FF,
+        0x0002_0100, // v_mov_b32 v0, packed triangle indices (0, 1, 2)
+        0x7E02_0210, // v_mov_b32 v1, s16
+        0xF800_0141,
+        0x0000_0000, // exp prim v0, off, off, off en=1
+        0xF800_08CF,
+        0x0101_0101, // exp pos0 v1, v1, v1, v1 done en=0xF
+        S_ENDPGM,
+    ];
+    let psv0 = make_synthetic_psv0_mesh(0, 3, 1, [32, 1, 1]);
+    // Cover all 5 SGPR-bearing Table 1 kinds (dw0 in {0, 1, 3, 5, 6}),
+    // StaticSampler (dw0 == 4, untouched), and duplicate Table offset dedup.
+    let t1_records = [
+        [0, 0, 1, 0, (0 << 8) | 8],   // Constants: raw s8 -> s16
+        [1, 0, 2, 0, (1 << 8) | 9],   // Descriptor: raw s9 -> s17..=s18
+        [3, 0, 2, 0, (2 << 8) | 11],  // Table: raw s11 -> s19..=s20
+        [3, 16, 2, 0, (2 << 8) | 11], // Table dup offset: deduplicates at shifted s19..=s20
+        [4, 0, 0, 0, 3 << 8],         // StaticSampler: untouched
+        [5, 0, 2, 0, (3 << 8) | 13],  // ResourceHeap: raw s13 -> s21..=s22
+        [6, 0, 2, 0, (4 << 8) | 15],  // SamplerHeap: raw s15 -> s23..=s24
+    ];
+    let dxbc = build_synthetic_nobc_table1_dxbc(13, &isa, Some(&psv0), &t1_records);
+    let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse mesh t1 dxbc");
+    let dxil = container.dxil_bytes.expect("dxil chunk");
+
+    let unpacked = unpack_nobc_fssm(dxil).expect("unpack mesh t1");
+    assert_eq!(
+        unpacked.table1,
+        vec![
+            FssmTable1Entry::Constants {
+                root_dword_offset: 0,
+                dword_count: 1,
+                param_index: 0,
+                sgpr_start: 16,
+            },
+            FssmTable1Entry::Descriptor {
+                root_dword_offset: 0,
+                dword_count: 2,
+                param_index: 1,
+                sgpr_start: 17,
+            },
+            FssmTable1Entry::Table {
+                table_byte_offset: 0,
+                dword_count: 2,
+                param_index: 2,
+                sgpr_start: 19,
+            },
+            FssmTable1Entry::StaticSampler { sampler_index: 3 },
+            FssmTable1Entry::ResourceHeap {
+                dword_count: 2,
+                hint_param: 3,
+                sgpr_start: 21,
+            },
+            FssmTable1Entry::SamplerHeap {
+                dword_count: 2,
+                hint_param: 4,
+                sgpr_start: 23,
+            },
+        ]
+    );
+
+    let compiled = compile_nobc_fssm_to_spirv_with_meta(&container, dxil, ShaderStage::Mesh, None)
+        .expect("mesh shader reading biased s16 should compile to MeshEXT");
+    assert_eq!(compiled.words[0], crate::SPIRV_MAGIC);
+    assert!(
+        spirv_has_exec_model(&compiled.words, 5365),
+        "expected OpEntryPoint MeshEXT (5365)"
+    );
+}
+
+#[test]
+fn nobc_fssm_mesh_table1_bias_fail_closed_and_non_mesh_unshifted() {
+    let isa = minimal_mesh_triangle_isa();
+    let psv0 = make_synthetic_psv0_mesh(0, 3, 1, [32, 1, 1]);
+
+    // 1. Fail closed when raw sgpr_start < 8 for Mesh (e.g. s3 and s7).
+    for raw_sgpr in [3u32, 7u32] {
+        let t1_records = [[0, 0, 1, 0, raw_sgpr]];
+        let dxbc = build_synthetic_nobc_table1_dxbc(13, &isa, Some(&psv0), &t1_records);
+        let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse");
+        assert!(
+            matches!(
+                unpack_nobc_fssm(container.dxil_bytes.unwrap()),
+                Err(ShaderBridgeError::Malformed(
+                    "FSSM Table 1 mesh SGPR overlaps system SGPRs"
+                ))
+            ),
+            "expected Malformed for mesh Table 1 raw s{raw_sgpr}"
+        );
+    }
+
+    // 2. Fail closed when shifted span exceeds FIRST_SPECIAL_SGPR (106):
+    //    raw s97 + 8 = s105, dword_count 2 -> end 107 > 106.
+    //    And raw s98 + 8 = s106, dword_count 1 -> end 107 > 106.
+    for (raw_sgpr, dword_count) in [(97u32, 2u32), (98u32, 1u32)] {
+        let t1_records = [[0, 0, dword_count, 0, raw_sgpr]];
+        let dxbc = build_synthetic_nobc_table1_dxbc(13, &isa, Some(&psv0), &t1_records);
+        let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse");
+        assert!(
+            matches!(
+                unpack_nobc_fssm(container.dxil_bytes.unwrap()),
+                Err(ShaderBridgeError::Malformed(
+                    "FSSM Table 1 SGPR range out of bounds"
+                ))
+            ),
+            "expected Malformed for mesh Table 1 raw s{raw_sgpr} count {dword_count}"
+        );
+    }
+
+    // 3. Fail closed without wrapping or panicking when raw_sgpr_start + 8 overflows u8 (e.g. 248, 252).
+    for raw_sgpr in [248u32, 252u32] {
+        let t1_records = [[0, 0, 1, 0, raw_sgpr]];
+        let dxbc = build_synthetic_nobc_table1_dxbc(13, &isa, Some(&psv0), &t1_records);
+        let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse");
+        assert!(
+            matches!(
+                unpack_nobc_fssm(container.dxil_bytes.unwrap()),
+                Err(ShaderBridgeError::Malformed(
+                    "FSSM Table 1 SGPR range out of bounds"
+                ))
+            ),
+            "expected Malformed for overflowing mesh Table 1 raw s{raw_sgpr}"
+        );
+    }
+
+    // 4. Exact upper boundary: raw s96 + 8 = s104, dword_count 2 -> end 106 <= 106 succeeds.
+    {
+        let t1_records = [[3, 0, 2, 0, 96]];
+        let dxbc = build_synthetic_nobc_table1_dxbc(13, &isa, Some(&psv0), &t1_records);
+        let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse");
+        let unpacked = unpack_nobc_fssm(container.dxil_bytes.unwrap()).expect("boundary s96");
+        assert_eq!(
+            unpacked.table1,
+            vec![FssmTable1Entry::Table {
+                table_byte_offset: 0,
+                dword_count: 2,
+                param_index: 0,
+                sgpr_start: 104,
+            }]
+        );
+    }
+
+    // 5. Regression: Vertex (1), Fragment (0), Compute (5), and None (2) preserve unshifted sgpr_start.
+    for (kind, expected_stage) in [
+        (1u32, Some(ShaderStage::Vertex)),
+        (0u32, Some(ShaderStage::Fragment)),
+        (5u32, Some(ShaderStage::Compute)),
+        (2u32, None),
+    ] {
+        let t1_records = [
+            [0, 0, 1, 0, (0 << 8) | 3],
+            [1, 0, 2, 0, (1 << 8) | 8],
+            [3, 0, 2, 0, (2 << 8) | 10],
+            [5, 0, 2, 0, (3 << 8) | 12],
+            [6, 0, 2, 0, (4 << 8) | 14],
+        ];
+        let dxbc = build_synthetic_nobc_table1_dxbc(kind, &[S_ENDPGM], None, &t1_records);
+        let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse");
+        let unpacked = unpack_nobc_fssm(container.dxil_bytes.unwrap()).expect("unpack");
+        assert_eq!(unpacked.stage, expected_stage);
+        assert_eq!(
+            unpacked.table1,
+            vec![
+                FssmTable1Entry::Constants {
+                    root_dword_offset: 0,
+                    dword_count: 1,
+                    param_index: 0,
+                    sgpr_start: 3,
+                },
+                FssmTable1Entry::Descriptor {
+                    root_dword_offset: 0,
+                    dword_count: 2,
+                    param_index: 1,
+                    sgpr_start: 8,
+                },
+                FssmTable1Entry::Table {
+                    table_byte_offset: 0,
+                    dword_count: 2,
+                    param_index: 2,
+                    sgpr_start: 10,
+                },
+                FssmTable1Entry::ResourceHeap {
+                    dword_count: 2,
+                    hint_param: 3,
+                    sgpr_start: 12,
+                },
+                FssmTable1Entry::SamplerHeap {
+                    dword_count: 2,
+                    hint_param: 4,
+                    sgpr_start: 14,
+                },
+            ],
+            "expected unshifted Table 1 SGPRs for stage {expected_stage:?}"
+        );
+    }
+}
