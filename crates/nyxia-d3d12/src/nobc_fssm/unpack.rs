@@ -414,6 +414,12 @@ fn parse_fssm_image(
     })
 }
 
+/// Minimum raw SGPR index accepted in `FSSM` Table 1 for `ShaderStage::Mesh`.
+const FSSM_MESH_TABLE1_SGPR_BASE: u8 = 8;
+
+/// Hardware SGPR bias added to `FSSM` Table 1 entries for `ShaderStage::Mesh`.
+const FSSM_MESH_TABLE1_SGPR_BIAS: u8 = 8;
+
 fn parse_fssm_user_data(
     raw: &[u8],
     code_off: usize,
@@ -422,7 +428,7 @@ fn parse_fssm_user_data(
     section_count: u32,
     root_sig: Option<&NyrsRootSignature>,
 ) -> Result<FssmUserDataSource, ShaderBridgeError> {
-    let res = parse_fssm_user_data_inner(raw, code_off, code_end);
+    let res = parse_fssm_user_data_inner(raw, code_off, code_end, stage);
     if let Err(ref err) = res {
         let reason = match err {
             ShaderBridgeError::Malformed(msg) | ShaderBridgeError::Unsupported(msg) => *msg,
@@ -450,6 +456,26 @@ fn unpack_table1_sgpr_param(dw4: u32) -> Result<(u8, u8), ShaderBridgeError> {
     Ok(((dw4 & 0xFF) as u8, ((dw4 >> 8) & 0xFF) as u8))
 }
 
+fn resolve_table1_sgpr_start(
+    raw_sgpr_start: u8,
+    stage: Option<ShaderStage>,
+) -> Result<u8, ShaderBridgeError> {
+    if stage == Some(ShaderStage::Mesh) {
+        if raw_sgpr_start < FSSM_MESH_TABLE1_SGPR_BASE {
+            return Err(ShaderBridgeError::Malformed(
+                "FSSM Table 1 mesh SGPR overlaps system SGPRs",
+            ));
+        }
+        raw_sgpr_start
+            .checked_add(FSSM_MESH_TABLE1_SGPR_BIAS)
+            .ok_or(ShaderBridgeError::Malformed(
+                "FSSM Table 1 SGPR range out of bounds",
+            ))
+    } else {
+        Ok(raw_sgpr_start)
+    }
+}
+
 fn validate_table1_sgpr_span(sgpr_start: u8, dword_count: u32) -> Result<usize, ShaderBridgeError> {
     u32::from(sgpr_start)
         .checked_add(dword_count)
@@ -464,6 +490,7 @@ fn parse_fssm_table1(
     raw: &[u8],
     t1_base: usize,
     t1_cnt: usize,
+    stage: Option<ShaderStage>,
 ) -> Result<Vec<FssmTable1Entry>, ShaderBridgeError> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SgprOwner {
@@ -517,7 +544,8 @@ fn parse_fssm_table1(
                     .ok_or(ShaderBridgeError::Malformed(
                         "FSSM Table 1 root dword range out of bounds",
                     ))?;
-                let (sgpr_start, param_index) = unpack_table1_sgpr_param(dw4)?;
+                let (raw_sgpr_start, param_index) = unpack_table1_sgpr_param(dw4)?;
+                let sgpr_start = resolve_table1_sgpr_start(raw_sgpr_start, stage)?;
                 let sgpr_end = validate_table1_sgpr_span(sgpr_start, dw2)?;
                 (
                     FssmTable1Entry::Constants {
@@ -547,7 +575,8 @@ fn parse_fssm_table1(
                         "FSSM Table 1 descriptor entry has invalid dword_count",
                     ));
                 }
-                let (sgpr_start, param_index) = unpack_table1_sgpr_param(dw4)?;
+                let (raw_sgpr_start, param_index) = unpack_table1_sgpr_param(dw4)?;
+                let sgpr_start = resolve_table1_sgpr_start(raw_sgpr_start, stage)?;
                 let sgpr_end = validate_table1_sgpr_span(sgpr_start, dw2)?;
                 (
                     FssmTable1Entry::Descriptor {
@@ -572,7 +601,8 @@ fn parse_fssm_table1(
                         "FSSM Table 1 descriptor table entry has invalid dword_count",
                     ));
                 }
-                let (sgpr_start, param_index) = unpack_table1_sgpr_param(dw4)?;
+                let (raw_sgpr_start, param_index) = unpack_table1_sgpr_param(dw4)?;
+                let sgpr_start = resolve_table1_sgpr_start(raw_sgpr_start, stage)?;
                 let sgpr_end = validate_table1_sgpr_span(sgpr_start, dw2)?;
                 (
                     FssmTable1Entry::Table {
@@ -603,7 +633,8 @@ fn parse_fssm_table1(
                         "FSSM Table 1 resource heap entry has invalid dword_count",
                     ));
                 }
-                let (sgpr_start, hint_param) = unpack_table1_sgpr_param(dw4)?;
+                let (raw_sgpr_start, hint_param) = unpack_table1_sgpr_param(dw4)?;
+                let sgpr_start = resolve_table1_sgpr_start(raw_sgpr_start, stage)?;
                 let sgpr_end = validate_table1_sgpr_span(sgpr_start, dw2)?;
                 (
                     FssmTable1Entry::ResourceHeap {
@@ -627,7 +658,8 @@ fn parse_fssm_table1(
                         "FSSM Table 1 sampler heap entry has invalid dword_count",
                     ));
                 }
-                let (sgpr_start, hint_param) = unpack_table1_sgpr_param(dw4)?;
+                let (raw_sgpr_start, hint_param) = unpack_table1_sgpr_param(dw4)?;
+                let sgpr_start = resolve_table1_sgpr_start(raw_sgpr_start, stage)?;
                 let sgpr_end = validate_table1_sgpr_span(sgpr_start, dw2)?;
                 (
                     FssmTable1Entry::SamplerHeap {
@@ -724,6 +756,7 @@ fn parse_fssm_user_data_inner(
     raw: &[u8],
     code_off: usize,
     code_end: usize,
+    stage: Option<ShaderStage>,
 ) -> Result<FssmUserDataSource, ShaderBridgeError> {
     // Minimal synthetic headers stop at 0xF0 with ISA immediately following,
     // so only inspect +0xF0/+0xF8/+0xFC when the code section starts at or after 0x100.
@@ -734,7 +767,7 @@ fn parse_fssm_user_data_inner(
     let user_data_off = read_u32_le(raw, 0xF0);
     let t1_cnt = read_u32_le(raw, FSSM_T1_COUNT_OFFSET);
     if let Some((t1_base, cnt)) = has_fssm_table1_layout(raw, code_end, user_data_off, t1_cnt)? {
-        return parse_fssm_table1(raw, t1_base, cnt).map(FssmUserDataSource::Table1);
+        return parse_fssm_table1(raw, t1_base, cnt, stage).map(FssmUserDataSource::Table1);
     }
 
     let user_data_count = read_u32_le(raw, 0xFC);
