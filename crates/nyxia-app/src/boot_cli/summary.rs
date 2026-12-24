@@ -7,8 +7,8 @@ use crate::boot_summary::{
     BootFaultSummary, BootGpuMilestonesSummary, BootProbeStatus, DStorageSummary,
     ExecuteIndirectSummary, FssmShaderCompilationSummary, GpuRuntimeKind, HostResourcesSummary,
     PipelineCacheSummary, ResourceCounterSummary, ResourceMemoryProfileSummary, ShaderCacheSummary,
-    UploadFlushSummary, Wave67StderrTelemetry, XboxExtSlotSummary, dstorage_telemetry_delta,
-    xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
+    UploadFlushSummary, VkPipelineFeedbackSummary, Wave67StderrTelemetry, XboxExtSlotSummary,
+    dstorage_telemetry_delta, xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
 };
 use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver};
 use nyxia_d3d12::SessionHostGpu;
@@ -185,6 +185,7 @@ pub(crate) struct BootProbeFacts {
     pub(super) dstorage: DStorageSummary,
     pub(super) pipeline_cache: Option<PipelineCacheSummary>,
     pub(super) shader_cache: Option<ShaderCacheSummary>,
+    pub(super) vk_pipeline_feedback: Option<VkPipelineFeedbackSummary>,
 }
 
 /// Aggregated Wave 67 telemetry outcomes populated by RAII delta guards during a boot probe.
@@ -273,6 +274,31 @@ impl HostResourcesSnapshotGuard<'_> {
 }
 
 impl Drop for HostResourcesSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(super) struct VkPipelineFeedbackSnapshotGuard<'a> {
+    pub(super) vk_host: Option<Arc<gantry_host::vkhost::VkHost>>,
+    pub(super) out: &'a mut Option<VkPipelineFeedbackSummary>,
+    pub(super) finalized: bool,
+}
+
+impl VkPipelineFeedbackSnapshotGuard<'_> {
+    pub(super) fn finalize(&mut self) -> Option<VkPipelineFeedbackSummary> {
+        if !self.finalized {
+            self.finalized = true;
+            *self.out = self
+                .vk_host
+                .take()
+                .map(|vk| VkPipelineFeedbackSummary::from_metrics(vk.pipeline_metrics()));
+        }
+        *self.out
+    }
+}
+
+impl Drop for VkPipelineFeedbackSnapshotGuard<'_> {
     fn drop(&mut self) {
         let _ = self.finalize();
     }

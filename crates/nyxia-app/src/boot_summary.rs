@@ -846,6 +846,71 @@ pub(crate) fn emit_wave67_telemetry_stderr(
     }
 }
 
+/// Driver-side `VkPipelineCreationFeedback` and split mesh physical pipeline metrics captured
+/// from concrete `VkHost::pipeline_metrics()`.
+///
+/// Separate from `gpu_milestones` (`host_pipeline_create_us_*` are Nyxia wall-clock timers;
+/// these fields report Vulkan driver-side feedback counts and durations).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VkPipelineFeedbackSummary {
+    /// Physical Vulkan mesh pipelines created successfully.
+    pub(crate) physical_mesh_ok: u64,
+    /// Physical Vulkan mesh pipeline creations that failed.
+    pub(crate) physical_mesh_err: u64,
+    /// Cumulative CPU duration inside `vkCreateGraphicsPipelines` for mesh pipelines (ns).
+    pub(crate) vk_create_mesh_pipelines_ns: u64,
+    /// Graphics pipelines for which the driver reported `VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT`.
+    pub(crate) feedback_valid_graphics: u64,
+    /// Mesh pipelines for which the driver reported `VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT`.
+    pub(crate) feedback_valid_mesh: u64,
+    /// Compute pipelines for which the driver reported `VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT`.
+    pub(crate) feedback_valid_compute: u64,
+    /// Graphics pipelines that hit the application `VkPipelineCache`.
+    pub(crate) feedback_cache_hit_graphics: u64,
+    /// Mesh pipelines that hit the application `VkPipelineCache`.
+    pub(crate) feedback_cache_hit_mesh: u64,
+    /// Compute pipelines that hit the application `VkPipelineCache`.
+    pub(crate) feedback_cache_hit_compute: u64,
+    /// Graphics pipelines that missed the application `VkPipelineCache`.
+    pub(crate) feedback_cache_miss_graphics: u64,
+    /// Mesh pipelines that missed the application `VkPipelineCache`.
+    pub(crate) feedback_cache_miss_mesh: u64,
+    /// Compute pipelines that missed the application `VkPipelineCache`.
+    pub(crate) feedback_cache_miss_compute: u64,
+    /// Pipelines accelerated via `VK_PIPELINE_CREATION_FEEDBACK_BASE_PIPELINE_ACCELERATION_BIT`.
+    pub(crate) feedback_base_accel_count: u64,
+    /// Cumulative driver-reported creation feedback duration for graphics pipelines (ns).
+    pub(crate) feedback_duration_ns_graphics: u64,
+    /// Cumulative driver-reported creation feedback duration for mesh pipelines (ns).
+    pub(crate) feedback_duration_ns_mesh: u64,
+    /// Cumulative driver-reported creation feedback duration for compute pipelines (ns).
+    pub(crate) feedback_duration_ns_compute: u64,
+}
+
+impl VkPipelineFeedbackSummary {
+    /// Construct a privacy-safe summary from concrete `VkHost::pipeline_metrics()`.
+    pub(crate) fn from_metrics(metrics: gantry_host::vkhost::PipelineMetricsSnapshot) -> Self {
+        Self {
+            physical_mesh_ok: metrics.physical_mesh_ok,
+            physical_mesh_err: metrics.physical_mesh_err,
+            vk_create_mesh_pipelines_ns: metrics.vk_create_mesh_pipelines_ns,
+            feedback_valid_graphics: metrics.feedback_valid_graphics,
+            feedback_valid_mesh: metrics.feedback_valid_mesh,
+            feedback_valid_compute: metrics.feedback_valid_compute,
+            feedback_cache_hit_graphics: metrics.feedback_cache_hit_graphics,
+            feedback_cache_hit_mesh: metrics.feedback_cache_hit_mesh,
+            feedback_cache_hit_compute: metrics.feedback_cache_hit_compute,
+            feedback_cache_miss_graphics: metrics.feedback_cache_miss_graphics,
+            feedback_cache_miss_mesh: metrics.feedback_cache_miss_mesh,
+            feedback_cache_miss_compute: metrics.feedback_cache_miss_compute,
+            feedback_base_accel_count: metrics.feedback_base_accel_count,
+            feedback_duration_ns_graphics: metrics.feedback_duration_ns_graphics,
+            feedback_duration_ns_mesh: metrics.feedback_duration_ns_mesh,
+            feedback_duration_ns_compute: metrics.feedback_duration_ns_compute,
+        }
+    }
+}
+
 /// Privacy-safe summary of `VkPipelineCache` loading and initialization.
 ///
 /// Intentionally contains no host file paths, driver strings, or UUID bytes.
@@ -1072,6 +1137,10 @@ pub(crate) struct BootProbeSummary {
     /// Privacy-safe persistent SPIR-V `ShaderCache` diagnostics (omitted when no shader cache path was active).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shader_cache: Option<ShaderCacheSummary>,
+    /// Driver-side `VkPipelineCreationFeedback` and split mesh physical pipeline metrics captured
+    /// from concrete `VkHost::pipeline_metrics()` (omitted when no `VkHost` is active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) vk_pipeline_feedback: Option<VkPipelineFeedbackSummary>,
 }
 
 impl BootProbeSummary {
@@ -1120,6 +1189,7 @@ impl BootProbeSummary {
             dstorage: DStorageSummary::default(),
             pipeline_cache: None,
             shader_cache: None,
+            vk_pipeline_feedback: None,
         }
     }
 }
@@ -1448,6 +1518,7 @@ mod tests {
             dstorage: DStorageSummary::default(),
             pipeline_cache: None,
             shader_cache: None,
+            vk_pipeline_feedback: None,
         }
     }
 
@@ -2635,5 +2706,98 @@ mod tests {
         let decoded: BootProbeSummary =
             serde_json::from_str(&sc_json).expect("round-trip shader_cache summary");
         assert_eq!(decoded.shader_cache, with_sc.shader_cache);
+    }
+
+    #[test]
+    fn vk_pipeline_feedback_summary_json_is_backward_compatible_and_privacy_safe() {
+        let without = sample_summary(BootStage::Entry, BootProbeStatus::Exited, Some(0), None);
+        let without_value = serde_json::to_value(&without).expect("serialize without");
+        assert!(without_value.get("vk_pipeline_feedback").is_none());
+        let decoded_without: BootProbeSummary =
+            serde_json::from_value(without_value).expect("deserialize without");
+        assert_eq!(decoded_without.vk_pipeline_feedback, None);
+
+        // Old JSON omitting `vk_pipeline_feedback` deserializes cleanly to defaults.
+        let legacy_json = r#"{
+  "schema_version": 1,
+  "stage": "entry",
+  "status": "EXITED",
+  "exit_code": 0,
+  "timeout_ms": 5000,
+  "elapsed_ms": 17,
+  "entry": "app.exe",
+  "gpu_runtime": "vulkan_1_3",
+  "faults": { "host_fault_logs": 0, "guest_faults": 0, "guest_breakpoints": 0 },
+  "hle": { "trace_requested": false, "recent_calls_retained": 0 },
+  "d3d12": { "trace_enabled": false }
+}"#;
+        let legacy: BootProbeSummary =
+            serde_json::from_str(legacy_json).expect("deserialize legacy");
+        assert_eq!(legacy.vk_pipeline_feedback, None);
+
+        let metrics = gantry_host::vkhost::PipelineMetricsSnapshot {
+            physical_mesh_ok: 11,
+            physical_mesh_err: 2,
+            vk_create_mesh_pipelines_ns: 33_000,
+            feedback_valid_graphics: 44,
+            feedback_valid_mesh: 13,
+            feedback_valid_compute: 55,
+            feedback_cache_hit_graphics: 30,
+            feedback_cache_hit_mesh: 9,
+            feedback_cache_hit_compute: 40,
+            feedback_cache_miss_graphics: 14,
+            feedback_cache_miss_mesh: 4,
+            feedback_cache_miss_compute: 15,
+            feedback_base_accel_count: 6,
+            feedback_duration_ns_graphics: 120_000,
+            feedback_duration_ns_mesh: 29_000,
+            feedback_duration_ns_compute: 80_000,
+            ..Default::default()
+        };
+        let mut with_fb = without;
+        with_fb.vk_pipeline_feedback = Some(VkPipelineFeedbackSummary::from_metrics(metrics));
+        let fb_json = render_boot_summary_json(&with_fb).expect("serialize with feedback");
+        let fb_value: serde_json::Value = serde_json::from_str(&fb_json).expect("parse");
+        let fb = &fb_value["vk_pipeline_feedback"];
+        assert_eq!(fb["physical_mesh_ok"], 11);
+        assert_eq!(fb["physical_mesh_err"], 2);
+        assert_eq!(fb["vk_create_mesh_pipelines_ns"], 33_000);
+        assert_eq!(fb["feedback_valid_graphics"], 44);
+        assert_eq!(fb["feedback_valid_mesh"], 13);
+        assert_eq!(fb["feedback_valid_compute"], 55);
+        assert_eq!(fb["feedback_cache_hit_graphics"], 30);
+        assert_eq!(fb["feedback_cache_hit_mesh"], 9);
+        assert_eq!(fb["feedback_cache_hit_compute"], 40);
+        assert_eq!(fb["feedback_cache_miss_graphics"], 14);
+        assert_eq!(fb["feedback_cache_miss_mesh"], 4);
+        assert_eq!(fb["feedback_cache_miss_compute"], 15);
+        assert_eq!(fb["feedback_base_accel_count"], 6);
+        assert_eq!(fb["feedback_duration_ns_graphics"], 120_000);
+        assert_eq!(fb["feedback_duration_ns_mesh"], 29_000);
+        assert_eq!(fb["feedback_duration_ns_compute"], 80_000);
+        assert_eq!(
+            sorted_object_keys(fb),
+            vec![
+                "feedback_base_accel_count",
+                "feedback_cache_hit_compute",
+                "feedback_cache_hit_graphics",
+                "feedback_cache_hit_mesh",
+                "feedback_cache_miss_compute",
+                "feedback_cache_miss_graphics",
+                "feedback_cache_miss_mesh",
+                "feedback_duration_ns_compute",
+                "feedback_duration_ns_graphics",
+                "feedback_duration_ns_mesh",
+                "feedback_valid_compute",
+                "feedback_valid_graphics",
+                "feedback_valid_mesh",
+                "physical_mesh_err",
+                "physical_mesh_ok",
+                "vk_create_mesh_pipelines_ns",
+            ]
+        );
+        let decoded: BootProbeSummary =
+            serde_json::from_str(&fb_json).expect("round-trip vk_pipeline_feedback");
+        assert_eq!(decoded.vk_pipeline_feedback, with_fb.vk_pipeline_feedback);
     }
 }

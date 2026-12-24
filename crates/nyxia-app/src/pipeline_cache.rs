@@ -140,6 +140,7 @@ pub(crate) struct PipelineCacheInitInfo {
     pub(crate) supplied_bytes: u64,
     pub(crate) post_init_bytes: Option<u64>,
     pub(crate) driver_retained_data: Option<bool>,
+    pub(crate) replaced_with_empty: bool,
 }
 
 impl PipelineCacheInitInfo {
@@ -149,6 +150,7 @@ impl PipelineCacheInitInfo {
             supplied_bytes: summary.supplied_bytes,
             post_init_bytes: summary.post_init_bytes,
             driver_retained_data: summary.driver_retained_data,
+            replaced_with_empty: summary.replaced_with_empty,
         }
     }
 }
@@ -161,6 +163,7 @@ const CACHE_SUBDIR: &str = "nyxia";
 const CACHE_FILE_NAME: &str = "vk_pipeline_cache.bin";
 
 type PipelineCacheFetchFn = Box<dyn FnOnce() -> GpuResult<Vec<u8>> + Send>;
+type PipelineCacheDirtyFn = Box<dyn Fn() -> bool + Send>;
 type PipelineCacheWarnFn = Box<dyn FnMut(&str) + Send>;
 type PipelineCacheDiagFn = Box<dyn FnMut(&str) + Send>;
 
@@ -522,6 +525,7 @@ pub(crate) struct PipelineCacheSaver {
     allow_over_safe_limit: bool,
     init_info: PipelineCacheInitInfo,
     pipeline_creations: Option<Arc<AtomicU64>>,
+    dirty_fn: Option<PipelineCacheDirtyFn>,
     fetch_fn: Option<PipelineCacheFetchFn>,
     warn_fn: PipelineCacheWarnFn,
     diag_fn: PipelineCacheDiagFn,
@@ -545,6 +549,7 @@ impl PipelineCacheSaver {
         let allow_over_safe_limit = parse_allow_over_4gib_override(
             std::env::var_os(PIPELINE_CACHE_ALLOW_OVER_4GIB_ENV).as_deref(),
         );
+        let vk_host_dirty = Arc::clone(&vk_host);
         Self {
             path,
             max_bytes: MAX_PIPELINE_CACHE_BYTES,
@@ -552,6 +557,7 @@ impl PipelineCacheSaver {
             allow_over_safe_limit,
             init_info: PipelineCacheInitInfo::default(),
             pipeline_creations: None,
+            dirty_fn: Some(Box::new(move || vk_host_dirty.pipeline_cache_dirty())),
             fetch_fn: Some(Box::new(move || vk_host.pipeline_cache_data())),
             warn_fn: Box::new(warn),
             diag_fn: Box::new(|msg| eprintln!("{msg}")),
@@ -592,10 +598,19 @@ impl PipelineCacheSaver {
             allow_over_safe_limit: false,
             init_info: PipelineCacheInitInfo::default(),
             pipeline_creations: None,
+            dirty_fn: None,
             fetch_fn: Some(Box::new(fetch)),
             warn_fn: Box::new(warn),
             diag_fn: Box::new(|msg| eprintln!("{msg}")),
         }
+    }
+
+    #[cfg(test)]
+    fn set_dirty_fn<D>(&mut self, dirty: D)
+    where
+        D: Fn() -> bool + Send + 'static,
+    {
+        self.dirty_fn = Some(Box::new(dirty));
     }
 
     #[cfg(test)]
@@ -616,6 +631,10 @@ impl PipelineCacheSaver {
     ///
     /// When a pipeline-creation counter is attached and still `0`, skips fetching and writing
     /// (the existing on-disk seed remains a valid superset for the next run).
+    /// When a dirty callback is attached (`VkHost::pipeline_cache_dirty`), checks it *before*
+    /// calling `vkGetPipelineCacheData` (a completed fetch clears the dirty epoch) and logs
+    /// `skipped=not_dirty` when `!dirty`, init was accepted (`!replaced_with_empty`), and a
+    /// non-empty cache file already exists on disk.
     /// Also skips overwriting a working `<= 4 GiB` cache with a `> 4 GiB` blob unless
     /// `NYXIA_PIPELINE_CACHE_ALLOW_OVER_4GIB=1` is set, and skips rewriting an identical-size
     /// warm cache when `driver_retained_data == Some(true)`.
@@ -625,12 +644,32 @@ impl PipelineCacheSaver {
         let Some(fetch) = self.fetch_fn.take() else {
             return;
         };
+        let dirty_fn = self.dirty_fn.take();
         if let Some(counter) = self.pipeline_creations.take()
             && counter.load(Ordering::Acquire) == 0
         {
+            drop(dirty_fn);
             drop(fetch);
             return;
         }
+        if let Some(dirty) = dirty_fn.as_ref()
+            && !dirty()
+            && !self.init_info.replaced_with_empty
+        {
+            let existing_len = std::fs::metadata(&self.path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len());
+            if let Some(bytes) = existing_len.filter(|&len| len > 0) {
+                let diag =
+                    format!("[nyxia-app] pipeline_cache save skipped=not_dirty bytes={bytes}");
+                (self.diag_fn)(&diag);
+                drop(dirty_fn);
+                drop(fetch);
+                return;
+            }
+        }
+        drop(dirty_fn);
         let bytes = match fetch() {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -2106,6 +2145,7 @@ mod shader_cache_helper_tests {
             supplied_bytes: 48,
             post_init_bytes: Some(48),
             driver_retained_data: Some(true),
+            replaced_with_empty: false,
         });
         warm_guard.set_diag_fn(move |msg| diags_warm_bg.lock().unwrap().push(msg.to_string()));
         warm_guard.save_once();
@@ -2166,6 +2206,7 @@ mod shader_cache_helper_tests {
             supplied_bytes: 40,
             post_init_bytes: Some(40),
             driver_retained_data: Some(true),
+            replaced_with_empty: false,
         });
         skip_saver.set_diag_fn(move |msg| diags_bg.lock().unwrap().push(msg.to_string()));
         skip_saver.save_once();
@@ -2190,6 +2231,7 @@ mod shader_cache_helper_tests {
             supplied_bytes: 40,
             post_init_bytes: None,
             driver_retained_data: Some(true),
+            replaced_with_empty: false,
         });
         fallback_skip.set_diag_fn(move |msg| diags_fb_bg.lock().unwrap().push(msg.to_string()));
         fallback_skip.save_once();
@@ -2210,6 +2252,7 @@ mod shader_cache_helper_tests {
             supplied_bytes: 40,
             post_init_bytes: Some(40),
             driver_retained_data: Some(true),
+            replaced_with_empty: false,
         });
         grow_saver.save_once();
         assert_eq!(fs::read(&path).unwrap(), vec![0xDDu8; 48]);
@@ -2225,9 +2268,137 @@ mod shader_cache_helper_tests {
             supplied_bytes: 48,
             post_init_bytes: Some(48),
             driver_retained_data: Some(false),
+            replaced_with_empty: false,
         });
         unretained_saver.save_once();
         assert_eq!(fs::read(&path).unwrap(), vec![0xEEu8; 48]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saver_dirty_skip_checks_dirty_before_fetch_and_requires_valid_existing_file() {
+        let dir = unique_temp_dir("dirty-skip");
+        let path = dir.join("vk_cache.bin");
+        save_pipeline_cache_atomic_with_cap(&path, &[0x11u8; 32], 128).unwrap();
+
+        // dirty=false + valid existing file + accepted init -> skips without calling fetcher.
+        let calls_skip = Arc::new(AtomicUsize::new(0));
+        let calls_skip_bg = Arc::clone(&calls_skip);
+        let diags_skip = Arc::new(Mutex::new(Vec::<String>::new()));
+        let diags_skip_bg = Arc::clone(&diags_skip);
+        let mut skip_saver = PipelineCacheSaver::with_fetcher_and_cap(
+            path.clone(),
+            128,
+            move || {
+                calls_skip_bg.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![0x22u8; 32])
+            },
+            |_| {},
+        );
+        skip_saver.set_pipeline_creations(Arc::new(AtomicU64::new(42)));
+        skip_saver.set_dirty_fn(|| false);
+        skip_saver.set_init_info(PipelineCacheInitInfo {
+            supplied_bytes: 32,
+            post_init_bytes: Some(32),
+            driver_retained_data: Some(true),
+            replaced_with_empty: false,
+        });
+        skip_saver.set_diag_fn(move |msg| diags_skip_bg.lock().unwrap().push(msg.to_string()));
+        skip_saver.save_once();
+        assert_eq!(calls_skip.load(Ordering::Relaxed), 0);
+        assert_eq!(fs::read(&path).unwrap(), vec![0x11u8; 32]);
+        assert_eq!(
+            diags_skip.lock().unwrap().as_slice(),
+            &["[nyxia-app] pipeline_cache save skipped=not_dirty bytes=32"]
+        );
+
+        // dirty=true -> fetches and saves even with valid existing file.
+        let calls_dirty = Arc::new(AtomicUsize::new(0));
+        let calls_dirty_bg = Arc::clone(&calls_dirty);
+        let mut dirty_saver = PipelineCacheSaver::with_fetcher_and_cap(
+            path.clone(),
+            128,
+            move || {
+                calls_dirty_bg.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![0x33u8; 40])
+            },
+            |_| {},
+        );
+        dirty_saver.set_pipeline_creations(Arc::new(AtomicU64::new(42)));
+        dirty_saver.set_dirty_fn(|| true);
+        dirty_saver.set_init_info(PipelineCacheInitInfo {
+            supplied_bytes: 32,
+            post_init_bytes: Some(32),
+            driver_retained_data: Some(true),
+            replaced_with_empty: false,
+        });
+        dirty_saver.save_once();
+        assert_eq!(calls_dirty.load(Ordering::Relaxed), 1);
+        assert_eq!(fs::read(&path).unwrap(), vec![0x33u8; 40]);
+
+        // dirty=false + missing file -> fetches and saves.
+        let missing_path = dir.join("missing.bin");
+        let calls_missing = Arc::new(AtomicUsize::new(0));
+        let calls_missing_bg = Arc::clone(&calls_missing);
+        let mut missing_saver = PipelineCacheSaver::with_fetcher_and_cap(
+            missing_path.clone(),
+            128,
+            move || {
+                calls_missing_bg.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![0x44u8; 24])
+            },
+            |_| {},
+        );
+        missing_saver.set_pipeline_creations(Arc::new(AtomicU64::new(5)));
+        missing_saver.set_dirty_fn(|| false);
+        missing_saver.save_once();
+        assert_eq!(calls_missing.load(Ordering::Relaxed), 1);
+        assert_eq!(fs::read(&missing_path).unwrap(), vec![0x44u8; 24]);
+
+        // dirty=false + empty existing file -> fetches and saves.
+        let empty_path = dir.join("empty.bin");
+        fs::write(&empty_path, b"").unwrap();
+        let calls_empty = Arc::new(AtomicUsize::new(0));
+        let calls_empty_bg = Arc::clone(&calls_empty);
+        let mut empty_saver = PipelineCacheSaver::with_fetcher_and_cap(
+            empty_path.clone(),
+            128,
+            move || {
+                calls_empty_bg.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![0x55u8; 20])
+            },
+            |_| {},
+        );
+        empty_saver.set_pipeline_creations(Arc::new(AtomicU64::new(5)));
+        empty_saver.set_dirty_fn(|| false);
+        empty_saver.save_once();
+        assert_eq!(calls_empty.load(Ordering::Relaxed), 1);
+        assert_eq!(fs::read(&empty_path).unwrap(), vec![0x55u8; 20]);
+
+        // dirty=false + replaced_with_empty=true -> fetches and saves over existing file.
+        let calls_replaced = Arc::new(AtomicUsize::new(0));
+        let calls_replaced_bg = Arc::clone(&calls_replaced);
+        let mut replaced_saver = PipelineCacheSaver::with_fetcher_and_cap(
+            path.clone(),
+            128,
+            move || {
+                calls_replaced_bg.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![0x66u8; 44])
+            },
+            |_| {},
+        );
+        replaced_saver.set_pipeline_creations(Arc::new(AtomicU64::new(5)));
+        replaced_saver.set_dirty_fn(|| false);
+        replaced_saver.set_init_info(PipelineCacheInitInfo {
+            supplied_bytes: 40,
+            post_init_bytes: Some(16),
+            driver_retained_data: None,
+            replaced_with_empty: true,
+        });
+        replaced_saver.save_once();
+        assert_eq!(calls_replaced.load(Ordering::Relaxed), 1);
+        assert_eq!(fs::read(&path).unwrap(), vec![0x66u8; 44]);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,6 +1,6 @@
 # Nyxia Architecture
 
-Nyxia is a clean-room `AGPL-3.0-or-later` Xbox Series X|S (Gen9) emulator workspace built in Rust on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core (pinned in `Cargo.toml` / `Cargo.lock` at `2ddc395eceaf19b03f05a4e64d7eaa66f0d3e6b0`).
+Nyxia is a clean-room `AGPL-3.0-or-later` Xbox Series X|S (Gen9) emulator workspace built in Rust on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core (pinned in `Cargo.toml` / `Cargo.lock` at `be2aa204947fb78e18155d8e96235ad89799431d`).
 
 See [README.md](../README.md) for the player-facing overview, [docs/compatibility.md](compatibility.md) for compatibility status, and [docs/roadmap.md](roadmap.md) for upcoming milestones.
 
@@ -146,7 +146,7 @@ Portable `egui`/`eframe` desktop application, live title host, caching, benchmar
 
 ## Strict Dependency & Clean-Room Rules
 
-- **Versioned MIT Gantry boundary:** `nyxia-d3d12` and `nyxia-app` depend only on pinned MIT Gantry crates (`gfx10-spv`, `gantry-host-api`, `gantry-host` at `rev = "2ddc395eceaf19b03f05a4e64d7eaa66f0d3e6b0"` in `Cargo.toml`). Emulator-specific logic never leaks back into Gantry.
+- **Versioned MIT Gantry boundary:** `nyxia-d3d12` and `nyxia-app` depend only on pinned MIT Gantry crates (`gfx10-spv`, `gantry-host-api`, `gantry-host` at `rev = "be2aa204947fb78e18155d8e96235ad89799431d"` in `Cargo.toml`). Emulator-specific logic never leaks back into Gantry.
 - **OS trait isolation:** `nyxia-os` exposes pure Rust traits and typed errors so Windows, Linux, and future platforms share identical upper-layer contracts.
 - **Clean-room provenance:** All crates and specifications (including [docs/szvd-format.md](szvd-format.md)) are original clean-room implementations; third-party dependencies are tracked in [THIRD_PARTY.md](../THIRD_PARTY.md).
 

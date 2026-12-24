@@ -705,6 +705,7 @@ fn boot_probe_summary_status_mapping_renders_all_terminal_states() {
         dstorage: crate::boot_summary::DStorageSummary::default(),
         pipeline_cache: None,
         shader_cache: None,
+        vk_pipeline_feedback: None,
     };
 
     let init = build(

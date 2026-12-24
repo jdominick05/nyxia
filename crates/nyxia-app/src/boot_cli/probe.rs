@@ -9,7 +9,8 @@ use crate::boot_summary::{
     BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootGpuMilestonesSummary,
     BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, FssmShaderCompilationSummary,
     GpuRuntimeKind, HostResourcesSummary, PipelineCacheSummary, ShaderCacheSummary,
-    emit_wave67_telemetry_stderr, render_boot_probe_stdout, write_summary_json,
+    VkPipelineFeedbackSummary, emit_wave67_telemetry_stderr, render_boot_probe_stdout,
+    write_summary_json,
 };
 use crate::pipeline_cache::{
     PipelineCacheInitInfo, PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
@@ -42,8 +43,9 @@ use super::summary::{
     BootProbeFacts, DStorageDeltaGuard, ExecuteIndirectDeltaGuard, FssmEmitDeltaGuard,
     HleTraceStderrGuard, HostResourcesSnapshotGuard, MilestoneDeltaGuard,
     ResourceMemoryProfileDeltaGuard, SessionHostShutdownGuard, UploadFlushDeltaGuard,
-    Wave67ProbeOutcomes, XboxExtSlotDeltaGuard, append_recent_hle_calls, append_thread_summary,
-    fault_exception_name, format_worker_fault_line, thread_summary_has_live_threads,
+    VkPipelineFeedbackSnapshotGuard, Wave67ProbeOutcomes, XboxExtSlotDeltaGuard,
+    append_recent_hle_calls, append_thread_summary, fault_exception_name, format_worker_fault_line,
+    thread_summary_has_live_threads,
 };
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::veh::{DiagnosticVehGuard, veh};
@@ -158,6 +160,7 @@ fn run_boot_probe_with_facts_and_dump(
 ) -> Result<(String, BootProbeFacts)> {
     let mut pipeline_cache_outcome = None;
     let mut shader_cache_outcome = None;
+    let mut vk_pipeline_feedback_outcome = None;
     let mut late_dump_outcome = LateFrameDumpOutcome::default();
     run_boot_probe_with_facts_and_dump_inner(
         path,
@@ -183,6 +186,7 @@ fn run_boot_probe_with_facts_and_dump(
         wave67_outcomes,
         &mut pipeline_cache_outcome,
         &mut shader_cache_outcome,
+        &mut vk_pipeline_feedback_outcome,
         #[cfg(test)]
         None,
         #[cfg(test)]
@@ -215,6 +219,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     wave67_outcomes: &mut Wave67ProbeOutcomes,
     pipeline_cache_outcome: &mut Option<PipelineCacheSummary>,
     shader_cache_outcome: &mut Option<ShaderCacheSummary>,
+    vk_pipeline_feedback_outcome: &mut Option<VkPipelineFeedbackSummary>,
     #[cfg(test)] injected_host: Option<Arc<dyn HostGpu>>,
     #[cfg(test)] injected_frame_sink: Option<Arc<FrameSink>>,
 ) -> Result<(String, BootProbeFacts)> {
@@ -277,9 +282,17 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let _kernel_guard = KernelContext::enter(&ctx);
 
     let mut gpu_note = String::new();
-    let (d3d_ctx, session_host, pipeline_cache_saver, shader_cache_saver, renderdoc_target_guard): (
+    let (
+        d3d_ctx,
+        session_host,
+        vk_host_for_metrics,
+        pipeline_cache_saver,
+        shader_cache_saver,
+        renderdoc_target_guard,
+    ): (
         Option<Arc<D3D12RuntimeContext>>,
         Option<Arc<SessionHostGpu>>,
+        Option<Arc<VkHost>>,
         Option<PipelineCacheSaver>,
         Option<ShaderCacheSaver>,
         Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
@@ -293,7 +306,14 @@ fn run_boot_probe_with_facts_and_dump_inner(
                 build_runtime_with_session_host(&ctx, mock_host, frame_sink);
             gpu_note = format!("GPU Runtime: Vulkan 1.3 ({adapter_name})\n");
             gpu_runtime = GpuRuntimeKind::Vulkan13;
-            (Some(runtime_ctx), Some(session_host), None, None, None)
+            (
+                Some(runtime_ctx),
+                Some(session_host),
+                None,
+                None,
+                None,
+                None,
+            )
         } else {
             let explicit_gpu = device.is_some() || validation;
             match init_d3d12_runtime(&ctx, device, validation, pipeline_cache, shader_cache) {
@@ -304,6 +324,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     (
                         Some(init.context),
                         Some(init.session_host),
+                        Some(init.vk_host),
                         init.pipeline_cache_saver,
                         init.shader_cache_saver,
                         init.renderdoc_target_guard,
@@ -314,7 +335,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
                     gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
-                    (None, None, None, None, None)
+                    (None, None, None, None, None, None)
                 }
             }
         }
@@ -329,6 +350,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     (
                         Some(init.context),
                         Some(init.session_host),
+                        Some(init.vk_host),
                         init.pipeline_cache_saver,
                         init.shader_cache_saver,
                         init.renderdoc_target_guard,
@@ -339,12 +361,12 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
                     gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
-                    (None, None, None, None, None)
+                    (None, None, None, None, None, None)
                 }
             }
         }
     } else {
-        (None, None, None, None, None)
+        (None, None, None, None, None, None)
     };
     let shader_cache_slot: Arc<std::sync::Mutex<Option<ShaderCacheSummary>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -360,6 +382,11 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let mut host_resources_guard = HostResourcesSnapshotGuard {
         host: session_host_for_stats,
         out: host_resources_outcome,
+        finalized: false,
+    };
+    let mut vk_pipeline_feedback_guard = VkPipelineFeedbackSnapshotGuard {
+        vk_host: vk_host_for_metrics,
+        out: vk_pipeline_feedback_outcome,
         finalized: false,
     };
     let frame_sink = d3d_ctx.as_ref().map(|c| Arc::clone(&c.frame_sink));
@@ -1034,6 +1061,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     };
     let gpu_milestones = milestones_guard.finalize();
     let host_resources = host_resources_guard.finalize();
+    let vk_pipeline_feedback = vk_pipeline_feedback_guard.finalize();
     let fssm_shader_compilation = fssm_guard.finalize();
     let upload_flush = upload_flush_guard.finalize();
     let resource_memory_profile = resource_memory_profile_guard.finalize();
@@ -1065,6 +1093,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         dstorage,
         pipeline_cache: pipeline_cache_outcome.clone(),
         shader_cache: shader_cache_outcome.clone(),
+        vk_pipeline_feedback,
     };
     Ok((out, facts))
 }
@@ -1100,6 +1129,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
     let mut wave67_outcomes = Wave67ProbeOutcomes::default();
     let mut pipeline_cache_outcome = None;
     let mut shader_cache_outcome = None;
+    let mut vk_pipeline_feedback_outcome = None;
     let resolved_save_dir = crate::save_storage::resolve_save_dir(opts.save_dir, false);
     match run_boot_probe_with_facts_and_dump_inner(
         opts.path,
@@ -1125,6 +1155,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
         &mut wave67_outcomes,
         &mut pipeline_cache_outcome,
         &mut shader_cache_outcome,
+        &mut vk_pipeline_feedback_outcome,
         #[cfg(test)]
         injected_host,
         #[cfg(test)]
@@ -1173,6 +1204,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 dstorage: facts.dstorage,
                 pipeline_cache: facts.pipeline_cache,
                 shader_cache: facts.shader_cache,
+                vk_pipeline_feedback: facts.vk_pipeline_feedback,
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
@@ -1248,6 +1280,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.dstorage = wave67_outcomes.dstorage;
             summary.pipeline_cache = pipeline_cache_outcome;
             summary.shader_cache = shader_cache_outcome;
+            summary.vk_pipeline_feedback = vk_pipeline_feedback_outcome;
             let mut err = err;
             if let Some(dump_err) = &dump_outcome.error {
                 err = err.context(format!("non-fatal --dump-first-frame error: {dump_err}"));
@@ -1439,6 +1472,7 @@ fn build_runtime_with_session_host(
 struct InitializedD3d12Runtime {
     context: Arc<D3D12RuntimeContext>,
     session_host: Arc<SessionHostGpu>,
+    vk_host: Arc<VkHost>,
     adapter_name: String,
     pipeline_cache_saver: Option<PipelineCacheSaver>,
     pipeline_cache: Option<PipelineCacheSummary>,
@@ -1460,6 +1494,7 @@ fn init_d3d12_runtime(
             .map(|sp| s.spawn(move || nyxia_d3d12::ShaderCache::load_from_path(sp)));
         let host_res = (|| -> Result<(
             Arc<dyn HostGpu>,
+            Arc<VkHost>,
             Option<PipelineCacheSaver>,
             Option<PipelineCacheSummary>,
             Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
@@ -1489,7 +1524,8 @@ fn init_d3d12_runtime(
                     PipelineCacheSaver::for_vk_host(cache_path.to_path_buf(), Arc::clone(&vk_host));
                 saver.set_init_info(cache_init_info);
                 Ok((
-                    vk_host as Arc<dyn HostGpu>,
+                    Arc::clone(&vk_host) as Arc<dyn HostGpu>,
+                    vk_host,
                     Some(saver),
                     Some(cache_summary),
                     Some(rdoc_guard),
@@ -1511,7 +1547,13 @@ fn init_d3d12_runtime(
                     );
                     eprintln!("{}", format_pipeline_cache_init_diagnostic(&cache_summary));
                 }
-                Ok((vk_host as Arc<dyn HostGpu>, None, None, Some(rdoc_guard)))
+                Ok((
+                    Arc::clone(&vk_host) as Arc<dyn HostGpu>,
+                    vk_host,
+                    None,
+                    None,
+                    Some(rdoc_guard),
+                ))
             }
         })();
         let shader_loaded = sc_handle.map(|h| {
@@ -1530,7 +1572,7 @@ fn init_d3d12_runtime(
         });
         (host_res, shader_loaded)
     });
-    let (host, mut pipeline_cache_saver, pipeline_cache_summary, renderdoc_target_guard) =
+    let (host, vk_host, mut pipeline_cache_saver, pipeline_cache_summary, renderdoc_target_guard) =
         host_res?;
     let (mut context, session_host, adapter_name) =
         build_runtime_with_session_host(kernel, host, Arc::new(FrameSink::new()));
@@ -1549,6 +1591,7 @@ fn init_d3d12_runtime(
     Ok(InitializedD3d12Runtime {
         context,
         session_host,
+        vk_host,
         adapter_name,
         pipeline_cache_saver,
         pipeline_cache: pipeline_cache_summary,

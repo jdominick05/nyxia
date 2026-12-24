@@ -877,6 +877,7 @@ fn wave67_telemetry_json_roundtrip_includes_all_fields_and_seven_execute_indirec
         dstorage: ds_summary,
         pipeline_cache: None,
         shader_cache: None,
+        vk_pipeline_feedback: None,
     };
 
     let json = serde_json::to_string_pretty(&summary).expect("serialize summary");
