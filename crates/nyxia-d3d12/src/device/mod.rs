@@ -358,7 +358,21 @@ pub(crate) fn range_touches_other_physical_allocation(
 }
 
 /// Inner state of `ID3D12Device`.
+///
+/// `#[repr(C, align(16))]` freezes field order so the private inline ABI header occupies
+/// COM `+0x10..+0x58` (the object header is 16 bytes, `state` at `+0x10`).
+#[repr(C, align(16))]
 pub struct DeviceState {
+    /// Inline ABI header at COM `+0x10..+0x18`: null CBV GPU VA read by guest inline helpers.
+    ///
+    /// Must stay at struct offset `0x00` so it lands at COM `+0x10`; kept private so
+    /// nothing outside this module can disturb the invariant.
+    xbox_inline_null_cbv_va: AtomicU64,
+    /// Inline ABI header at COM `+0x18..+0x58`: sixteen 32-bit out-of-line dispatch flags.
+    ///
+    /// Slot `0` is always `1` (unconditionally for both origins) so guest inline helpers
+    /// dispatch out-of-line through the vtable; slots `1..16` stay `0`.
+    xbox_out_of_line_flags: [AtomicU32; 16],
     /// Backing Gantry `HostGpu`.
     pub host: Arc<dyn HostGpu>,
     /// BLAKE3 shader module cache.
@@ -615,6 +629,16 @@ impl ComImpl for DeviceState {
 /// `ID3D12Device` COM object type.
 pub type ID3D12Device = ComObject<ID3D12DeviceVtbl, DeviceState>;
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::offset_of!(ID3D12Device, state) == 0x10);
+    assert!(std::mem::offset_of!(DeviceState, xbox_inline_null_cbv_va) == 0x00);
+    assert!(std::mem::offset_of!(DeviceState, xbox_out_of_line_flags) == 0x08);
+    assert!(std::mem::size_of::<[AtomicU32; 16]>() == 0x40);
+    assert!(std::mem::align_of::<DeviceState>() >= 16);
+    assert!(std::mem::align_of::<ID3D12Device>() >= 16);
+};
+
 /// Create a new `ID3D12Device` COM object backed by `host`.
 pub fn create_device(host: Arc<dyn HostGpu>) -> ComPtr<ID3D12Device> {
     create_device_with_callbacks(host, None, None)
@@ -737,6 +761,8 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
     let dev = ComObject::new(
         vtbl,
         DeviceState {
+            xbox_inline_null_cbv_va: AtomicU64::new(0),
+            xbox_out_of_line_flags: std::array::from_fn(|i| AtomicU32::new(u32::from(i == 0))),
             host,
             shader_cache: shader_cache.unwrap_or_else(|| Arc::new(ShaderCache::new())),
             descriptors,
