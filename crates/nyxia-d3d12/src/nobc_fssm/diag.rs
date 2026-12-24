@@ -9,6 +9,9 @@ pub const MAX_FSSM_HDR_DIAG_LINES: u32 = 48;
 /// Maximum number of unique `fssm_vgpr_diag` lines emitted per stage per process.
 pub const MAX_FSSM_VGPR_DIAG_LINES: u32 = 32;
 
+/// Maximum number of unique `fssm_exp_target_diag` lines emitted per stage per process.
+pub const MAX_FSSM_EXP_TARGET_DIAG_LINES: u32 = 32;
+
 /// Maximum number of unique `fssm_spv_err_diag` lines emitted per stage per process.
 pub const MAX_FSSM_SPV_ERR_DIAG_LINES: u32 = 64;
 
@@ -39,6 +42,12 @@ const FSSM_HDR_EXT_WINDOW_START: usize = 0x100;
 
 /// Exclusive end offset of the extended `FSSM` header dword window (`0x100..0x130`).
 const FSSM_HDR_EXT_WINDOW_END: usize = 0x130;
+
+/// Exclusive end offset of the wider extended `FSSM` header dword window (`0x100..0x160`).
+const FSSM_HDR_100_160_END: usize = 0x160;
+
+/// Number of instructions captured before and after the failing opcode in `err_win=[...]`.
+const FSSM_SPV_ERR_OP_WINDOW_RADIUS: usize = 4;
 
 /// Start offset of the compute non-zero `FSSM` header register window (`0x10..0xC0`).
 const FSSM_HDR_NZ_WINDOW_START: usize = 0x10;
@@ -239,7 +248,7 @@ pub fn normalize_spv_err_for_dedup(err: &str) -> String {
     out
 }
 
-type SpvErrSigKey = (&'static str, &'static str, String);
+type SpvErrSigKey = (&'static str, &'static str, String, String);
 type SpvErrHdrFingerprint = (u32, usize, usize, u32, u32, Option<([u32; 3], u32)>);
 type SpvErrExactKey = (&'static str, &'static str, String, SpvErrHdrFingerprint);
 
@@ -385,7 +394,18 @@ type HdrDiagKey = (
     String,
     String,
 );
-type VgprDiagKey = (&'static str, &'static str, Vec<u8>, String, u32, usize);
+type VgprDiagKey = (
+    &'static str,
+    &'static str,
+    Vec<u8>,
+    Vec<u8>,
+    String,
+    String,
+    Vec<u8>,
+    Vec<u8>,
+    u32,
+    usize,
+);
 
 pub(super) static SGPR_DIAG_DEDUPER: StagedDiagDeduper<SgprDiagKey> =
     StagedDiagDeduper::new(MAX_FSSM_SGPR_DIAG_LINES);
@@ -393,6 +413,8 @@ static HDR_DIAG_DEDUPER: StagedDiagDeduper<HdrDiagKey> =
     StagedDiagDeduper::new(MAX_FSSM_HDR_DIAG_LINES);
 static VGPR_DIAG_DEDUPER: StagedDiagDeduper<VgprDiagKey> =
     StagedDiagDeduper::new(MAX_FSSM_VGPR_DIAG_LINES);
+static EXP_TARGET_DIAG_DEDUPER: StagedDiagDeduper<u8> =
+    StagedDiagDeduper::new(MAX_FSSM_EXP_TARGET_DIAG_LINES);
 static SPV_ERR_DIAG_DEDUPER: SpvErrDiagDeduper = SpvErrDiagDeduper::new(
     MAX_FSSM_SPV_ERR_DIAG_LINES,
     MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG,
@@ -494,6 +516,63 @@ fn format_isg_summary(inputs: &[DxbcSignatureElement]) -> String {
         let _ = write!(out, ",+{}", inputs.len() - MAX_FSSM_VGPR_DIAG_ISG_ELEMENTS);
     }
     out
+}
+
+pub(super) fn format_osg_summary(outputs: &[DxbcSignatureElement]) -> String {
+    format_isg_summary(outputs)
+}
+
+fn format_mapped_vgpr_input(input: Input) -> String {
+    match input {
+        Input::VertexId => "VertexId".to_string(),
+        Input::PrimitiveId => "PrimitiveId".to_string(),
+        Input::InstanceId => "InstanceId".to_string(),
+        Input::Attribute { row, channel } => format!("Attr({row},{channel})"),
+        Input::Barycentric { kind, index } => {
+            let k = match kind {
+                Barycentric::PerspectiveSample => "PS",
+                Barycentric::PerspectiveCenter => "PC",
+                Barycentric::PerspectiveCentroid => "PCen",
+                Barycentric::PerspectivePullModel => "PP",
+                Barycentric::LinearSample => "LS",
+                Barycentric::LinearCenter => "LC",
+                Barycentric::LinearCentroid => "LCen",
+            };
+            format!("Bary({k},{index})")
+        }
+        Input::Position(ch) => format!("Pos({ch})"),
+        Input::FrontFace => "FrontFace".to_string(),
+        Input::Ancillary => "Ancillary".to_string(),
+        Input::SampleCoverage => "SampleCoverage".to_string(),
+        Input::FixedPosition => "FixedPosition".to_string(),
+        Input::LineStipple => "LineStipple".to_string(),
+        Input::GroupId(ch) => format!("GroupId({ch})"),
+        Input::ThreadIdInGroup(ch) => format!("Tid({ch})"),
+        Input::GroupInfo => "GroupInfo".to_string(),
+        Input::MeshGroup => "MeshGroup".to_string(),
+        Input::MergedWaveInfo => "MergedWaveInfo".to_string(),
+    }
+}
+
+pub(super) fn format_mapped_vgprs_summary(mapped: &HashMap<u8, Input>) -> String {
+    let mut entries: Vec<(u8, Input)> = mapped.iter().map(|(&r, &inp)| (r, inp)).collect();
+    entries.sort_unstable_by_key(|&(r, _)| r);
+    let mut out = String::new();
+    for (i, (r, inp)) in entries.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "v{r}:{}", format_mapped_vgpr_input(inp));
+    }
+    out
+}
+
+fn format_vector_operand(reg: u8, dwords: u8) -> String {
+    if dwords <= 1 {
+        format!("v{reg}")
+    } else {
+        format!("v[{reg}:{}]", reg.saturating_add(dwords - 1))
+    }
 }
 
 fn format_table1_summary(table1: &[FssmTable1Entry]) -> String {
@@ -853,8 +932,224 @@ pub fn collect_uncovered_sgpr_insts_from_isa(
     Ok(collect_uncovered_sgpr_insts(&program, uncovered))
 }
 
+/// Return up to [`MAX_FSSM_DIAG_INSTS`] unique instruction summaries reading an
+/// entry VGPR listed in `unmapped`, propagating through phi nodes.
+pub(super) fn collect_unmapped_vgpr_insts(program: &ir::Program, unmapped: &[u8]) -> Vec<String> {
+    if unmapped.is_empty() {
+        return Vec::new();
+    }
+    let unmapped_set: HashSet<u8> = unmapped.iter().copied().collect();
+    let mut entry_vgprs: HashMap<Value, u8> = HashMap::new();
+    for &(reg, val) in &program.inputs {
+        if let Reg::V(r) = reg {
+            entry_vgprs.insert(val, r);
+        }
+    }
+    let mut phi_args: HashMap<Value, Vec<Value>> = HashMap::new();
+    for block in &program.blocks {
+        for phi in &block.phis {
+            phi_args.insert(phi.value, phi.args.clone());
+        }
+    }
+    let mut value_cache: HashMap<Value, bool> = HashMap::new();
+    let mut reaches_unmapped = |start: Value| -> bool {
+        if let Some(&cached) = value_cache.get(&start) {
+            return cached;
+        }
+        let mut visited = HashSet::new();
+        let mut worklist = vec![start];
+        let mut found = false;
+        while let Some(val) = worklist.pop() {
+            if !visited.insert(val) {
+                continue;
+            }
+            if entry_vgprs
+                .get(&val)
+                .is_some_and(|vgpr| unmapped_set.contains(vgpr))
+            {
+                found = true;
+                break;
+            }
+            if let Some(&cached) = value_cache.get(&val)
+                && cached
+            {
+                found = true;
+                break;
+            }
+            if let Some(args) = phi_args.get(&val) {
+                worklist.extend_from_slice(args);
+            }
+        }
+        value_cache.insert(start, found);
+        found
+    };
+
+    let check_op = |inst: &ir::Inst,
+                    op: Operand,
+                    labels: &mut Vec<String>,
+                    reaches: &mut dyn FnMut(Value) -> bool| {
+        if let Operand::Vector { reg, dwords } = op {
+            let count = dwords.max(1);
+            let mut hits_unmapped = false;
+            for d in 0..count {
+                let r = reg.saturating_add(d);
+                if let Some(val) = inst.read(Reg::V(r))
+                    && reaches(val)
+                {
+                    hits_unmapped = true;
+                    break;
+                }
+            }
+            if hits_unmapped {
+                let label = format_vector_operand(reg, dwords);
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+            }
+        }
+    };
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    'blocks: for block in &program.blocks {
+        for inst in &block.insts {
+            let name = inst.name();
+            let mut labels = Vec::new();
+            let is_movrel_or_swap = matches!(
+                name,
+                "v_movrels_b32"
+                    | "v_movreld_b32"
+                    | "v_movrelsd_b32"
+                    | "v_movrelsd_2_b32"
+                    | "v_swaprel_b32"
+                    | "v_swap_b32"
+            );
+            match &inst.fields {
+                Fields::Sop { src, .. } => {
+                    for &op in src {
+                        check_op(inst, op, &mut labels, &mut reaches_unmapped);
+                    }
+                }
+                Fields::Sopp { .. } => {}
+                Fields::Smem {
+                    data,
+                    base,
+                    soffset,
+                    ..
+                } => {
+                    if let Some(op) = *data
+                        && name.contains("_store_")
+                    {
+                        check_op(inst, op, &mut labels, &mut reaches_unmapped);
+                    }
+                    check_op(inst, *base, &mut labels, &mut reaches_unmapped);
+                    check_op(inst, *soffset, &mut labels, &mut reaches_unmapped);
+                }
+                Fields::Valu(v) => {
+                    for &op in &v.src {
+                        check_op(inst, op, &mut labels, &mut reaches_unmapped);
+                    }
+                    if is_movrel_or_swap && let Some(d) = v.dst {
+                        check_op(inst, d, &mut labels, &mut reaches_unmapped);
+                    }
+                }
+                Fields::Vintrp { src, .. } => {
+                    check_op(inst, *src, &mut labels, &mut reaches_unmapped);
+                }
+                Fields::Ds { addr, data, .. } => {
+                    if let Some(op) = *addr {
+                        check_op(inst, op, &mut labels, &mut reaches_unmapped);
+                    }
+                    for &op in data {
+                        check_op(inst, op, &mut labels, &mut reaches_unmapped);
+                    }
+                }
+                Fields::Buffer {
+                    data,
+                    addr,
+                    rsrc,
+                    soffset,
+                    offen,
+                    idxen,
+                    ..
+                } => {
+                    if *offen || *idxen {
+                        check_op(inst, *addr, &mut labels, &mut reaches_unmapped);
+                    }
+                    if let Some(op) = *data
+                        && (name.contains("_store_") || name.contains("_atomic_"))
+                    {
+                        check_op(inst, op, &mut labels, &mut reaches_unmapped);
+                    }
+                    check_op(inst, *rsrc, &mut labels, &mut reaches_unmapped);
+                    check_op(inst, *soffset, &mut labels, &mut reaches_unmapped);
+                }
+                Fields::Image {
+                    data,
+                    addr,
+                    rsrc,
+                    sampler,
+                    ..
+                } => {
+                    if name.contains("_store") || name.contains("_atomic_") {
+                        check_op(inst, *data, &mut labels, &mut reaches_unmapped);
+                    }
+                    for &op in addr {
+                        check_op(inst, op, &mut labels, &mut reaches_unmapped);
+                    }
+                    check_op(inst, *rsrc, &mut labels, &mut reaches_unmapped);
+                    if let Some(op) = *sampler {
+                        check_op(inst, op, &mut labels, &mut reaches_unmapped);
+                    }
+                }
+                Fields::Flat {
+                    addr, data, saddr, ..
+                } => {
+                    if let Some(op) = *addr {
+                        check_op(inst, op, &mut labels, &mut reaches_unmapped);
+                    }
+                    if let Some(op) = *data {
+                        check_op(inst, op, &mut labels, &mut reaches_unmapped);
+                    }
+                    if let Some(op) = *saddr {
+                        check_op(inst, op, &mut labels, &mut reaches_unmapped);
+                    }
+                }
+                Fields::Exp { src, .. } => {
+                    for op in src.iter().flatten() {
+                        check_op(inst, *op, &mut labels, &mut reaches_unmapped);
+                    }
+                }
+            }
+            if is_movrel_or_swap {
+                for &(rreg, val) in &inst.reads {
+                    if let Reg::V(r) = rreg
+                        && reaches_unmapped(val)
+                    {
+                        let label = format!("v{r}");
+                        if !labels.contains(&label) {
+                            labels.push(label);
+                        }
+                    }
+                }
+            }
+            if !labels.is_empty() {
+                let entry = format!("{name}({})", labels.join(","));
+                if seen.insert(entry.clone()) {
+                    out.push(entry);
+                    if out.len() >= MAX_FSSM_DIAG_INSTS {
+                        break 'blocks;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(super) struct FssmExtDiag {
     pub(super) hdr_100_130: String,
+    pub(super) hdr_100_160: String,
     pub(super) t1_cnt: u32,
     pub(super) t1_skip: usize,
     pub(super) t1_sample: String,
@@ -1035,6 +1330,60 @@ fn format_inst_mnemonic_or_tag(inst: &gfx10::Instruction) -> String {
     }
 }
 
+pub(super) struct FssmErrOpWindow {
+    pub(super) err_op: String,
+    pub(super) err_win: String,
+}
+
+pub(super) fn spv_err_offset(err: &gfx10_spv::ShaderError) -> Option<usize> {
+    match *err {
+        gfx10_spv::ShaderError::Isa { offset, .. }
+        | gfx10_spv::ShaderError::Unsupported { offset, .. } => Some(offset),
+        gfx10_spv::ShaderError::NotDxbc | gfx10_spv::ShaderError::Malformed(_) => None,
+    }
+}
+
+fn err_op_name_for_sig(err_op: Option<&str>) -> String {
+    match err_op {
+        Some(s) => s.split('@').next().unwrap_or(s).to_string(),
+        None => String::new(),
+    }
+}
+
+pub(super) fn extract_spv_err_op_window_from_decoded(
+    decoded: &[gfx10::Instruction],
+    offset: usize,
+) -> Option<FssmErrOpWindow> {
+    let center = decoded.iter().position(|inst| {
+        let byte_len = inst.words.len().saturating_mul(4);
+        let end = inst.offset.saturating_add(byte_len);
+        offset >= inst.offset && offset < end
+    })?;
+    let err_op = format_inst_mnemonic_or_tag(&decoded[center]);
+    let start = center.saturating_sub(FSSM_SPV_ERR_OP_WINDOW_RADIUS);
+    let end = center
+        .saturating_add(FSSM_SPV_ERR_OP_WINDOW_RADIUS)
+        .saturating_add(1)
+        .min(decoded.len());
+    let mut err_win = String::new();
+    for (i, inst) in decoded[start..end].iter().enumerate() {
+        if i > 0 {
+            err_win.push(',');
+        }
+        err_win.push_str(&format_inst_mnemonic_or_tag(inst));
+    }
+    Some(FssmErrOpWindow { err_op, err_win })
+}
+
+pub(super) fn extract_spv_err_op_window(
+    isa: &[u8],
+    offset: Option<usize>,
+) -> Option<FssmErrOpWindow> {
+    let off = offset?;
+    let decoded = gfx10::decode(isa).ok()?;
+    extract_spv_err_op_window_from_decoded(&decoded, off)
+}
+
 fn format_fssm_code_head_mnemonics(decoded: &[gfx10::Instruction]) -> String {
     let mut out = String::new();
     for (i, inst) in decoded.iter().take(MAX_FSSM_CODE_HEAD_INSTS).enumerate() {
@@ -1206,6 +1555,9 @@ pub(super) fn extract_fssm_ext_diag(hdr: FssmDiagHeader, raw: &[u8]) -> FssmExtD
     let hdr_100_130_limit = raw.len().min(hdr.code_off).min(FSSM_HDR_EXT_WINDOW_END);
     let hdr_100_130 =
         format_bounded_dword_window(raw, FSSM_HDR_EXT_WINDOW_START, hdr_100_130_limit);
+    let hdr_100_160_limit = raw.len().min(hdr.code_off).min(FSSM_HDR_100_160_END);
+    let hdr_100_160 =
+        format_bounded_dword_window(raw, FSSM_HDR_EXT_WINDOW_START, hdr_100_160_limit);
 
     let t1_cnt = read_fssm_t1_count(hdr, raw);
     let valid_code_range = is_code_range_consistent(hdr, raw);
@@ -1261,6 +1613,7 @@ pub(super) fn extract_fssm_ext_diag(hdr: FssmDiagHeader, raw: &[u8]) -> FssmExtD
 
     FssmExtDiag {
         hdr_100_130,
+        hdr_100_160,
         t1_cnt,
         t1_skip,
         t1_sample,
@@ -1605,7 +1958,7 @@ pub fn format_fssm_vgpr_diag(
     write_opt_hex(&mut ud_off, hdr.user_data_off);
     let ext = extract_fssm_ext_diag(hdr, raw);
     format!(
-        "[nyxia-d3d12] fssm_vgpr_diag stage={} reason={} read_vgprs=[{}] isg=[{}] hdr={{sec={},code_off=0x{:x},ud_off={},ud_cnt={}}} t1_cnt={} t1_skip={} t1_sample=[{}]",
+        "[nyxia-d3d12] fssm_vgpr_diag stage={} reason={} read_vgprs=[{}] isg=[{}] hdr={{sec={},code_off=0x{:x},ud_off={},ud_cnt={}}} hdr_100_160=[{}] t1_cnt={} t1_skip={} t1_sample=[{}]",
         stage_label(Some(stage)),
         reason,
         format_vgpr_list(read_vgprs),
@@ -1614,10 +1967,94 @@ pub fn format_fssm_vgpr_diag(
         hdr.code_off,
         ud_off,
         hdr.user_data_count,
+        ext.hdr_100_160,
         ext.t1_cnt,
         ext.t1_skip,
         ext.t1_sample,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn format_fssm_vgpr_diag_with_details(
+    stage: ShaderStage,
+    reason: &str,
+    read_vgprs: &BTreeSet<u8>,
+    inputs: &[DxbcSignatureElement],
+    hdr: FssmDiagHeader,
+    raw: &[u8],
+    unmapped_vgprs: &[u8],
+    mapped_summary: &str,
+    vgpr_insts: &[String],
+    bary: Option<(&BTreeSet<u8>, &BTreeSet<u8>)>,
+) -> String {
+    let mut line = format_fssm_vgpr_diag(stage, reason, read_vgprs, inputs, hdr, raw);
+    let unmapped_set: BTreeSet<u8> = unmapped_vgprs.iter().copied().collect();
+    let insts_slice = &vgpr_insts[..vgpr_insts.len().min(MAX_FSSM_DIAG_INSTS)];
+    let _ = write!(
+        line,
+        " unmapped=[{}] mapped=[{}] vgpr_insts=[{}]",
+        format_vgpr_list(&unmapped_set),
+        mapped_summary,
+        insts_slice.join(","),
+    );
+    if let Some((bary_i, bary_j)) = bary {
+        let _ = write!(
+            line,
+            " bary_i=[{}] bary_j=[{}]",
+            format_vgpr_list(bary_i),
+            format_vgpr_list(bary_j),
+        );
+    }
+    line
+}
+
+/// Format a single-line, privacy-safe `fssm_exp_target_diag` trace record.
+#[must_use]
+pub fn format_fssm_exp_target_diag(
+    stage: ShaderStage,
+    target: u8,
+    osg_summary: &str,
+    hdr: FssmDiagHeader,
+    raw: &[u8],
+) -> String {
+    let mut ud_off = String::new();
+    write_opt_hex(&mut ud_off, hdr.user_data_off);
+    let ext = extract_fssm_ext_diag(hdr, raw);
+    format!(
+        "[nyxia-d3d12] fssm_exp_target_diag stage={} target={} osg=[{}] hdr={{sec={},code_off=0x{:x},ud_off={},ud_cnt={}}} hdr_100_160=[{}]",
+        stage_label(Some(stage)),
+        target,
+        osg_summary,
+        hdr.section_count,
+        hdr.code_off,
+        ud_off,
+        hdr.user_data_count,
+        ext.hdr_100_160,
+    )
+}
+
+pub(super) fn maybe_emit_fssm_exp_target_diag(
+    stage: ShaderStage,
+    target: u8,
+    osg_summary: &str,
+    unpacked: &UnpackedFssm,
+) {
+    if !crate::trace::d3d12_trace_enabled() || EXP_TARGET_DIAG_DEDUPER.is_full(Some(stage)) {
+        return;
+    }
+    if !EXP_TARGET_DIAG_DEDUPER.try_acquire(Some(stage), target) {
+        return;
+    }
+    let hdr = FssmDiagHeader::from_raw(
+        &unpacked.raw,
+        unpacked.section_count,
+        unpacked.code_off,
+        unpacked.code_end,
+    );
+    eprintln!(
+        "{}",
+        format_fssm_exp_target_diag(stage, target, osg_summary, hdr, &unpacked.raw)
+    );
 }
 
 pub(super) fn maybe_emit_fssm_sgpr_diag(
@@ -2195,6 +2632,9 @@ pub(super) fn maybe_emit_fssm_spv_err_diag(
     if !crate::trace::d3d12_trace_enabled() || SPV_ERR_DIAG_DEDUPER.is_full(Some(stage)) {
         return;
     }
+    let err_offset = spv_err_offset(err);
+    let op_win = extract_spv_err_op_window(&unpacked.isa, err_offset);
+    let err_op_sig = err_op_name_for_sig(op_win.as_ref().map(|w| w.err_op.as_str()));
     let err_str = err.to_string();
     let sanitized_err = sanitize_diag_error_with_cap(&err_str, MAX_FSSM_SPV_ERR_CHARS);
     let normalized_err = normalize_spv_err_for_dedup(&sanitized_err);
@@ -2216,7 +2656,7 @@ pub(super) fn maybe_emit_fssm_spv_err_diag(
     );
     let stage_str = stage_label(Some(stage));
     let exact_key = (stage_str, phase, sanitized_err, hdr_fingerprint);
-    let sig_key = (stage_str, phase, normalized_err);
+    let sig_key = (stage_str, phase, normalized_err, err_op_sig);
     let Some((sample, max_samples)) =
         SPV_ERR_DIAG_DEDUPER.try_acquire(Some(stage), exact_key, sig_key)
     else {
@@ -2268,33 +2708,58 @@ pub(super) fn maybe_emit_fssm_spv_err_diag(
     } else {
         format_fssm_spv_err_diag(stage, phase, &err_str, hdr, &unpacked.raw)
     };
+    if let Some(ref win) = op_win {
+        let _ = write!(line, " err_op={} err_win=[{}]", win.err_op, win.err_win);
+    }
     let _ = write!(line, " sig_sample={sample}/{max_samples}");
     eprintln!("{line}");
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_emit_fssm_vgpr_diag(
     stage: ShaderStage,
     reason: &'static str,
     read_vgprs: &BTreeSet<u8>,
     inputs: &[DxbcSignatureElement],
     unpacked: &UnpackedFssm,
+    program: &ir::Program,
+    mapped_vgprs: &HashMap<u8, Input>,
+    proven_scratch: Option<&HashSet<u8>>,
+    bary: Option<(&BTreeSet<u8>, &BTreeSet<u8>)>,
 ) {
     if !crate::trace::d3d12_trace_enabled() || VGPR_DIAG_DEDUPER.is_full(Some(stage)) {
         return;
     }
     let read_vec: Vec<u8> = read_vgprs.iter().copied().collect();
+    let unmapped_vec: Vec<u8> = read_vgprs
+        .iter()
+        .copied()
+        .filter(|r| {
+            !mapped_vgprs.contains_key(r) && !proven_scratch.is_some_and(|ps| ps.contains(r))
+        })
+        .collect();
+    let mapped_summary = format_mapped_vgprs_summary(mapped_vgprs);
+    let (bary_i_vec, bary_j_vec) = match bary {
+        Some((bi, bj)) => (bi.iter().copied().collect(), bj.iter().copied().collect()),
+        None => (Vec::new(), Vec::new()),
+    };
     let isg_summary = format_isg_summary(inputs);
     let key = (
         stage_label(Some(stage)),
         reason,
         read_vec,
+        unmapped_vec.clone(),
+        mapped_summary.clone(),
         isg_summary,
+        bary_i_vec,
+        bary_j_vec,
         unpacked.section_count,
         unpacked.code_off,
     );
     if !VGPR_DIAG_DEDUPER.try_acquire(Some(stage), key) {
         return;
     }
+    let vgpr_insts = collect_unmapped_vgpr_insts(program, &unmapped_vec);
     let hdr = FssmDiagHeader::from_raw(
         &unpacked.raw,
         unpacked.section_count,
@@ -2303,6 +2768,17 @@ pub(super) fn maybe_emit_fssm_vgpr_diag(
     );
     eprintln!(
         "{}",
-        format_fssm_vgpr_diag(stage, reason, read_vgprs, inputs, hdr, &unpacked.raw)
+        format_fssm_vgpr_diag_with_details(
+            stage,
+            reason,
+            read_vgprs,
+            inputs,
+            hdr,
+            &unpacked.raw,
+            &unmapped_vec,
+            &mapped_summary,
+            &vgpr_insts,
+            bary,
+        )
     );
 }

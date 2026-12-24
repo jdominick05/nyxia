@@ -67,11 +67,12 @@ mod stage_io;
 mod unpack;
 
 pub use diag::{
-    FssmDiagHeader, FssmEmitCounters, MAX_FSSM_FALLBACK_DIAG_LINES, MAX_FSSM_HDR_DIAG_LINES,
-    MAX_FSSM_SGPR_DIAG_LINES, MAX_FSSM_SPV_ERR_DIAG_LINES, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG,
-    MAX_FSSM_VGPR_DIAG_LINES, collect_uncovered_sgpr_insts_from_isa, format_fssm_compute_hdr_diag,
-    format_fssm_compute_spv_err_diag, format_fssm_hdr_diag, format_fssm_sgpr_diag,
-    format_fssm_spv_err_diag, format_fssm_vgpr_diag, fssm_emit_counters,
+    FssmDiagHeader, FssmEmitCounters, MAX_FSSM_EXP_TARGET_DIAG_LINES, MAX_FSSM_FALLBACK_DIAG_LINES,
+    MAX_FSSM_HDR_DIAG_LINES, MAX_FSSM_SGPR_DIAG_LINES, MAX_FSSM_SPV_ERR_DIAG_LINES,
+    MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG, MAX_FSSM_VGPR_DIAG_LINES,
+    collect_uncovered_sgpr_insts_from_isa, format_fssm_compute_hdr_diag,
+    format_fssm_compute_spv_err_diag, format_fssm_exp_target_diag, format_fssm_hdr_diag,
+    format_fssm_sgpr_diag, format_fssm_spv_err_diag, format_fssm_vgpr_diag, fssm_emit_counters,
     normalize_spv_err_for_dedup,
 };
 pub use isa_patch::detect_wave64;
@@ -91,15 +92,19 @@ use diag::program_needs_bvh_stub;
 #[cfg(test)]
 use diag::{
     DiagDeduper, FSSM_T1_SAMPLE_MAX_DWORDS, MAX_FSSM_DIAG_ERR_CHARS, MAX_FSSM_DIAG_INSTS,
-    SpvErrDiagDeduper, StagedDiagDeduper, collect_uncovered_sgpr_insts, extract_fssm_ext_diag,
-    format_fssm_io_from_builders, sanitize_diag_error, stage_label,
+    SpvErrDiagDeduper, StagedDiagDeduper, collect_uncovered_sgpr_insts,
+    collect_unmapped_vgpr_insts, extract_fssm_ext_diag, extract_spv_err_op_window,
+    extract_spv_err_op_window_from_decoded, format_fssm_io_from_builders,
+    format_fssm_vgpr_diag_with_details, format_mapped_vgprs_summary, sanitize_diag_error,
+    spv_err_offset, stage_label,
 };
 use diag::{
     FSSM_T1_COUNT_OFFSET, FssmComputeW64EmitCtx, FssmEmitMode, FssmSgprDiagCtx, SGPR_DIAG_DEDUPER,
-    emit_compute_with_fallback, is_helper_lane_approx_refusal, is_recognized_preamble_hdr,
-    maybe_emit_fssm_compute_hdr_diag, maybe_emit_fssm_hdr_diag, maybe_emit_fssm_mesh_hdr_diag,
-    maybe_emit_fssm_sgpr_diag, maybe_emit_fssm_spv_err_diag, maybe_emit_fssm_vgpr_diag,
-    program_needs_helper_lane_approx, record_fssm_emit_success,
+    emit_compute_with_fallback, format_osg_summary, is_helper_lane_approx_refusal,
+    is_recognized_preamble_hdr, maybe_emit_fssm_compute_hdr_diag, maybe_emit_fssm_exp_target_diag,
+    maybe_emit_fssm_hdr_diag, maybe_emit_fssm_mesh_hdr_diag, maybe_emit_fssm_sgpr_diag,
+    maybe_emit_fssm_spv_err_diag, maybe_emit_fssm_vgpr_diag, program_needs_helper_lane_approx,
+    record_fssm_emit_success,
 };
 #[cfg(test)]
 use gfx10_spv::spirv::ParamWidths;
@@ -374,7 +379,12 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
     };
     let mut program = ir::build(&unpacked.isa, wave64, 256).map_err(|e| spv_err("ir_build", e))?;
 
-    validate_stage_exports(&program, expected_stage)?;
+    let osg_summary = if crate::trace::d3d12_trace_enabled() {
+        format_osg_summary(&container.outputs)
+    } else {
+        String::new()
+    };
+    validate_stage_exports(&program, expected_stage, &unpacked, &osg_summary)?;
 
     let mut covered_sgprs = compute_covered_sgprs(&unpacked.user_data, &unpacked.table1);
     if expected_stage == ShaderStage::Mesh && covered_sgprs[3] {

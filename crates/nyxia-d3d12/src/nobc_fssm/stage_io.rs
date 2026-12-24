@@ -3,6 +3,8 @@ use super::*;
 pub(super) fn validate_stage_exports(
     program: &ir::Program,
     stage: ShaderStage,
+    unpacked: &UnpackedFssm,
+    osg_summary: &str,
 ) -> Result<(), ShaderBridgeError> {
     for block in &program.blocks {
         for inst in &block.insts {
@@ -22,6 +24,7 @@ pub(super) fn validate_stage_exports(
                     _ => false,
                 };
                 if !valid {
+                    maybe_emit_fssm_exp_target_diag(stage, target, osg_summary, unpacked);
                     return Err(ShaderBridgeError::Unsupported(
                         "NOBC FSSM unsupported exp target for stage",
                     ));
@@ -329,6 +332,10 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                         real_vgpr_reads,
                         &container.inputs,
                         unpacked,
+                        program,
+                        &vgpr_map,
+                        None,
+                        None,
                     );
                     return Err(ShaderBridgeError::Unsupported(
                         "NOBC FSSM vertex ISG1 attribute register or mask invalid",
@@ -350,6 +357,10 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                             real_vgpr_reads,
                             &container.inputs,
                             unpacked,
+                            program,
+                            &vgpr_map,
+                            None,
+                            None,
                         );
                         return Err(ShaderBridgeError::Unsupported(
                             "NOBC FSSM vertex ISG1 attribute VGPR collision",
@@ -377,6 +388,10 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                     real_vgpr_reads,
                     &container.inputs,
                     unpacked,
+                    program,
+                    &vgpr_map,
+                    Some(&proven_scratch),
+                    None,
                 );
                 return Err(ShaderBridgeError::Unsupported(
                     "NOBC FSSM vertex VGPR input mapping unavailable",
@@ -474,6 +489,10 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                                 real_vgpr_reads,
                                 &container.inputs,
                                 unpacked,
+                                program,
+                                &mapped_vgprs,
+                                None,
+                                Some((&bary_i, &bary_j)),
                             );
                             return Err(ShaderBridgeError::Unsupported(
                                 "NOBC FSSM fragment duplicate SV_Position input",
@@ -491,6 +510,10 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                                 real_vgpr_reads,
                                 &container.inputs,
                                 unpacked,
+                                program,
+                                &mapped_vgprs,
+                                None,
+                                Some((&bary_i, &bary_j)),
                             );
                             return Err(ShaderBridgeError::Unsupported(
                                 "NOBC FSSM fragment duplicate SV_IsFrontFace input",
@@ -507,6 +530,10 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                             real_vgpr_reads,
                             &container.inputs,
                             unpacked,
+                            program,
+                            &mapped_vgprs,
+                            None,
+                            Some((&bary_i, &bary_j)),
                         );
                         return Err(ShaderBridgeError::Unsupported(
                             "NOBC FSSM fragment system value input unsupported",
@@ -523,6 +550,10 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                             real_vgpr_reads,
                             &container.inputs,
                             unpacked,
+                            program,
+                            &mapped_vgprs,
+                            None,
+                            Some((&bary_i, &bary_j)),
                         );
                         return Err(ShaderBridgeError::Unsupported(
                             "NOBC FSSM fragment barycentric VGPR layout unexpected",
@@ -593,6 +624,10 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                     real_vgpr_reads,
                     &container.inputs,
                     unpacked,
+                    program,
+                    &mapped_vgprs,
+                    Some(&proven_scratch),
+                    Some((&bary_i, &bary_j)),
                 );
                 return Err(ShaderBridgeError::Unsupported(
                     "NOBC FSSM fragment VGPR input mapping unavailable",
