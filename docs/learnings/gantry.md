@@ -1,11 +1,11 @@
 # Pinned Gantry & `gfx10-spv` Learnings
 
-Verified against pinned Gantry rev `1bc5ba1b509453759094c61a0d4452a54892521f` (`Cargo.toml`/`Cargo.lock`). Re-verify entries whenever bumping the Gantry pin.
+Verified against pinned Gantry rev `265c022f88929e54e7525b60b3b2267696a2041e` (`Cargo.toml`/`Cargo.lock`). Re-verify entries whenever bumping the Gantry pin.
 
 ## Inspecting & Updating the Pin
 
 - **Gantry is not vendored here.** Run `cargo fetch --locked` first, then inspect `~/.cargo/git/checkouts/gantry-*/<rev>/`. To scope a bump, run `git log` / `git diff --stat <old>..<new>` inside the bare `~/.cargo/git/db/gantry-*/` repo — a targeted pin can silently carry unrelated `gfx10-spv` commits.
-- **Verify a pin against a release tag.** Annotated tags require dereferencing: `git ls-remote --tags https://github.com/jdominick05/gantry` and compare the `^{}` commit to `rev` in `Cargo.toml`/`Cargo.lock`. Note that `1bc5ba1b509453759094c61a0d4452a54892521f` sits ahead of `v0.1.0-alpha.2` (`d5e25580b0890fc720be26cd176360cddfbd6ab0`).
+- **Verify a pin against a release tag.** Annotated tags require dereferencing: `git ls-remote --tags https://github.com/jdominick05/gantry` and compare the `^{}` commit to `rev` in `Cargo.toml`/`Cargo.lock`. Note that `265c022f88929e54e7525b60b3b2267696a2041e` sits ahead of `v0.1.0-alpha.2` (`d5e25580b0890fc720be26cd176360cddfbd6ab0`).
 - **Missing upstream symbols locally.** `gfx10-spv` root-binding types (`SgprBinding`, `HeapBinding`, `TableLo`/`TableHi`/`TablePtr32`) live in `~/.cargo/git/checkouts/gantry-*/<rev>/crates/gfx10-spv/src/spirv/root.rs`. A repo-wide grep in Nyxia will not find them.
 
 ## `Context`, Validation & `Features`

@@ -55,13 +55,14 @@ use nyxia_d3d12::types::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_SAMPLER_DESC,
-    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_X, D3D12_SRV_DIMENSION_BUFFER,
-    D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_X, D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2D,
+    D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC,
     D3D12_UNORDERED_ACCESS_VIEW_DESC_X, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_UNKNOWN,
+    DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN,
 };
 use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
@@ -1519,4 +1520,327 @@ fn sparse_graphics_cbv_and_sampler_tables_copy_and_replay() {
         assert_eq!(com_release(dp), 0);
     }
     host.destroy_buffer(buf_id);
+}
+
+#[test]
+fn rgb9e5_and_r32_uint_mutable_srv_forwarding() {
+    // Slot 18 (Windows CreateShaderResourceView) in both directions.
+    {
+        let host = Arc::new(TrackingHost::new());
+        let (ctx, dp) = create_windows_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+        let _g = ctx.enter();
+        let dvt = unsafe { &*(*(dp as *const ID3D12Device)).vtbl };
+        let (hp, cpu, _) = create_heap(dp, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, false);
+        let heap_props = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+
+        let rd_r32u = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R32_UINT,
+            16,
+            16,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        );
+        let rd_rgb9e5 = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            16,
+            16,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        let mut res_r32u: *mut c_void = std::ptr::null_mut();
+        let mut res_rgb9e5: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                (dvt.create_committed_resource)(
+                    dp,
+                    &heap_props,
+                    0,
+                    &rd_r32u,
+                    0,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut res_r32u,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (dvt.create_committed_resource)(
+                    dp,
+                    &heap_props,
+                    0,
+                    &rd_rgb9e5,
+                    0,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut res_rgb9e5,
+                ),
+                S_OK
+            );
+        }
+
+        let srv_rgb9e5 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            shader_4_component_mapping: 0x1688,
+            first_element_or_mip: 0,
+            num_elements_or_mips: 1,
+            structure_byte_stride: 0,
+        };
+        let srv_r32u = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format: DXGI_FORMAT_R32_UINT,
+            ..srv_rgb9e5
+        };
+        unsafe {
+            (dvt.create_shader_resource_view)(dp, res_r32u, &srv_rgb9e5, cpu_at(cpu, 0));
+            (dvt.create_shader_resource_view)(dp, res_rgb9e5, &srv_r32u, cpu_at(cpu, 1));
+        }
+
+        let views = host.view_creates.lock().unwrap();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].1.format, Format::R9G9B9E5Ufloat);
+        assert_eq!(
+            read_slot(hp, 0),
+            CpuDescriptorSlot::Shader(Descriptor::Texture(views[0].0))
+        );
+        assert_eq!(views[1].1.format, Format::R32Uint);
+        assert_eq!(
+            read_slot(hp, 1),
+            CpuDescriptorSlot::Shader(Descriptor::Texture(views[1].0))
+        );
+        drop(views);
+
+        unsafe {
+            assert_eq!(com_release(res_rgb9e5), 0);
+            assert_eq!(com_release(res_r32u), 0);
+            assert_eq!(com_release(hp), 0);
+            assert_eq!(com_release(dp), 0);
+        }
+    }
+
+    // Slot 70 (Xbox CreateShaderResourceViewX) in both directions.
+    {
+        let host = Arc::new(TrackingHost::new());
+        let (ctx, dp) = create_xbox_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+        let _g = ctx.enter();
+        let (hp, cpu, _) = create_heap(dp, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, false);
+        let vtbl_raw = unsafe { *(dp as *const *const usize) };
+        let slot70: Slot70Fn = unsafe { transmute::<usize, Slot70Fn>(*vtbl_raw.add(70)) };
+        let slot133: Slot133Fn = unsafe { transmute::<usize, Slot133Fn>(*vtbl_raw.add(133)) };
+
+        const R32U_VA: u64 = 0x0000_0600_0000_0000;
+        const RGB9E5_VA: u64 = 0x0000_0600_0001_0000;
+        let rd_r32u = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R32_UINT,
+            16,
+            16,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        );
+        let rd_rgb9e5 = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            16,
+            16,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        let mut res_r32u: *mut c_void = std::ptr::null_mut();
+        let mut res_rgb9e5: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                slot133(
+                    dp,
+                    R32U_VA as usize,
+                    std::ptr::from_ref(&rd_r32u) as usize,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                    0,
+                    std::ptr::from_ref(&IID_ID3D12RESOURCE) as usize,
+                    std::ptr::from_mut(&mut res_r32u) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                slot133(
+                    dp,
+                    RGB9E5_VA as usize,
+                    std::ptr::from_ref(&rd_rgb9e5) as usize,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                    0,
+                    std::ptr::from_ref(&IID_ID3D12RESOURCE) as usize,
+                    std::ptr::from_mut(&mut res_rgb9e5) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+                S_OK
+            );
+        }
+
+        let srv_rgb9e5 = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            shader_4_component_mapping: 0x1688,
+            num_elements_or_mips: 1,
+            gpu_virtual_address: R32U_VA,
+            ..Default::default()
+        };
+        let srv_r32u = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R32_UINT,
+            gpu_virtual_address: RGB9E5_VA,
+            ..srv_rgb9e5
+        };
+        unsafe {
+            assert_eq!(
+                slot70(
+                    dp,
+                    std::ptr::from_ref(&rd_r32u).cast(),
+                    std::ptr::from_ref(&srv_rgb9e5) as u64,
+                    cpu_at(cpu, 0).ptr as *const c_void,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                ),
+                S_OK
+            );
+            assert_eq!(
+                slot70(
+                    dp,
+                    std::ptr::from_ref(&rd_rgb9e5).cast(),
+                    std::ptr::from_ref(&srv_r32u) as u64,
+                    cpu_at(cpu, 1).ptr as *const c_void,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                ),
+                S_OK
+            );
+        }
+
+        let views = host.view_creates.lock().unwrap();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].1.format, Format::R9G9B9E5Ufloat);
+        assert_eq!(
+            read_slot(hp, 0),
+            CpuDescriptorSlot::Shader(Descriptor::Texture(views[0].0))
+        );
+        assert_eq!(views[1].1.format, Format::R32Uint);
+        assert_eq!(
+            read_slot(hp, 1),
+            CpuDescriptorSlot::Shader(Descriptor::Texture(views[1].0))
+        );
+        drop(views);
+
+        unsafe {
+            assert_eq!(com_release(res_rgb9e5), 0);
+            assert_eq!(com_release(res_r32u), 0);
+            assert_eq!(com_release(hp), 0);
+            assert_eq!(com_release(dp), 0);
+        }
+    }
+}
+
+#[test]
+fn vk_rgb9e5_and_r32_uint_mutable_srv_pass_validation() {
+    use gantry_host::context::{Context, validation_errors};
+    use gantry_host::vkhost::VkHost;
+
+    let Ok(ctx) = Context::new(true, None, None) else {
+        return;
+    };
+    let Ok(vk_host) = VkHost::new(ctx) else {
+        return;
+    };
+    let host: Arc<dyn HostGpu> = Arc::new(vk_host);
+    let baseline_errors = validation_errors();
+
+    let (runtime, dp) = create_windows_device(host);
+    let _g = runtime.enter();
+    let dvt = unsafe { &*(*(dp as *const ID3D12Device)).vtbl };
+    let (hp, cpu, _) = create_heap(dp, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, false);
+    let heap_props = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+
+    let rd_r32u = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R32_UINT,
+        16,
+        16,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    );
+    let rd_rgb9e5 = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        16,
+        16,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    let mut res_r32u: *mut c_void = std::ptr::null_mut();
+    let mut res_rgb9e5: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &heap_props,
+                0,
+                &rd_r32u,
+                0,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut res_r32u,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &heap_props,
+                0,
+                &rd_rgb9e5,
+                0,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut res_rgb9e5,
+            ),
+            S_OK
+        );
+    }
+
+    let srv_rgb9e5 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 0,
+        num_elements_or_mips: 1,
+        structure_byte_stride: 0,
+    };
+    let srv_r32u = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_R32_UINT,
+        ..srv_rgb9e5
+    };
+    unsafe {
+        (dvt.create_shader_resource_view)(dp, res_r32u, &srv_rgb9e5, cpu_at(cpu, 0));
+        (dvt.create_shader_resource_view)(dp, res_rgb9e5, &srv_r32u, cpu_at(cpu, 1));
+    }
+
+    assert!(
+        matches!(
+            read_slot(hp, 0),
+            CpuDescriptorSlot::Shader(Descriptor::Texture(_))
+        ),
+        "R9G9B9E5 SRV over R32_UINT UAV texture failed on VkHost"
+    );
+    assert!(
+        matches!(
+            read_slot(hp, 1),
+            CpuDescriptorSlot::Shader(Descriptor::Texture(_))
+        ),
+        "R32_UINT SRV over R9G9B9E5 texture failed on VkHost"
+    );
+
+    unsafe {
+        assert_eq!(com_release(res_rgb9e5), 0);
+        assert_eq!(com_release(res_r32u), 0);
+        assert_eq!(com_release(hp), 0);
+        assert_eq!(com_release(dp), 0);
+    }
+    assert_eq!(validation_errors(), baseline_errors);
 }
