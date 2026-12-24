@@ -3788,3 +3788,309 @@ fn nobc_fssm_mesh_table1_bias_fail_closed_and_non_mesh_unshifted() {
         );
     }
 }
+
+#[test]
+fn in_place_elision_vs_swappc_matches_patched_rebuild_byte_for_byte() {
+    let s_swappc = |dst: u32, src: u32| -> u32 { 0xBE80_2100 | (dst << 16) | src };
+    let v_mov_imm = |dst: u32, imm: u32| -> u32 { 0x7E00_0200 | (dst << 17) | (128 + imm) };
+    let enc_exp = |target: u32, en: u32, done: bool, v: [u32; 4]| -> [u32; 2] {
+        [
+            0xF800_0000 | (u32::from(done) << 11) | (target << 4) | en,
+            v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24),
+        ]
+    };
+    let mut words = vec![s_swappc(4, 4), v_mov_imm(4, 0)];
+    words.extend_from_slice(&enc_exp(12, 0xF, true, [4, 4, 4, 4]));
+    words.push(S_ENDPGM);
+    let isa: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let decoded = gfx10::decode(&isa).expect("decode");
+    let mut in_place = ir::build(&isa, false, 256).expect("ir build");
+    let (elided_swappcs, skip) =
+        collect_elidable_vs_prolog_swappcs(&in_place, &decoded, isa.len(), ShaderStage::Vertex);
+    assert_eq!(elided_swappcs, vec![0]);
+    assert_eq!(skip, None);
+
+    let mut patched_isa = isa.clone();
+    patched_isa[0..4].copy_from_slice(&S_NOP_0.to_le_bytes());
+    let reference = ir::build(&patched_isa, false, 256).expect("ir rebuild reference");
+
+    assert!(elide_prolog_insts_in_place(
+        &mut in_place,
+        &[],
+        &elided_swappcs
+    ));
+    assert!(
+        !in_place
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| i.name() == "s_swappc_b64"),
+        "no eligible s_swappc_b64 may survive in-place elision"
+    );
+    assert!(
+        !in_place
+            .inputs
+            .iter()
+            .any(|&(r, _)| r == Reg::S(4) || r == Reg::S(5)),
+        "dead s_swappc_b64 source SGPR pair must be pruned from inputs"
+    );
+
+    let io = Io::default();
+    let root = RootBlock::layout(&[], false).expect("empty root layout");
+    let widths = ParamWidths::default();
+    let spv_in_place = emit_vertex_root_with_options(
+        &in_place,
+        &io,
+        &root,
+        &[],
+        VertexOptions { flip_y: true },
+        &widths,
+        EmitOptions::default(),
+    )
+    .expect("emit in-place vs");
+    let spv_ref = emit_vertex_root_with_options(
+        &reference,
+        &io,
+        &root,
+        &[],
+        VertexOptions { flip_y: true },
+        &widths,
+        EmitOptions::default(),
+    )
+    .expect("emit reference vs");
+    assert_eq!(
+        spv_in_place.words, spv_ref.words,
+        "in-place VS s_swappc_b64 elision must emit byte-identical SPIR-V to patched rebuild"
+    );
+}
+
+#[test]
+fn in_place_elision_ps_prim_mask_m0_matches_patched_rebuild_byte_for_byte() {
+    let s_mov = |dst: u32, src: u32| -> u32 { 0xBE80_0300 | (dst << 16) | src };
+    let enc_p1_f32 = |dst: u32, i_reg: u32, row: u32, chan: u32| -> u32 {
+        0xC800_0000 | (dst << 18) | (row << 10) | (chan << 8) | i_reg
+    };
+    let enc_p2_f32 = |dst: u32, j_reg: u32, row: u32, chan: u32| -> u32 {
+        0xC801_0000 | (dst << 18) | (row << 10) | (chan << 8) | j_reg
+    };
+    let enc_exp = |target: u32, en: u32, done: bool, v: [u32; 4]| -> [u32; 2] {
+        [
+            0xF800_0000 | (u32::from(done) << 11) | (target << 4) | en,
+            v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24),
+        ]
+    };
+    let mut words = vec![
+        s_mov(M0_SGPR as u32, 0),
+        enc_p1_f32(4, 0, 0, 0),
+        enc_p2_f32(4, 1, 0, 0),
+    ];
+    words.extend_from_slice(&enc_exp(0, 0xF, true, [4, 4, 4, 4]));
+    words.push(S_ENDPGM);
+    let isa: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let decoded = gfx10::decode(&isa).expect("decode");
+    let mut in_place = ir::build(&isa, false, 256).expect("ir build");
+    let none_covered = [false; FIRST_SPECIAL_SGPR as usize];
+    let reads = collect_real_source_reads_inner(
+        &in_place,
+        &decoded,
+        isa.len(),
+        ShaderStage::Fragment,
+        &[],
+        &none_covered,
+    );
+    assert_eq!(reads.prim_mask_m0_inits, vec![0]);
+
+    let mut patched_isa = isa.clone();
+    patched_isa[0..4].copy_from_slice(&S_NOP_0.to_le_bytes());
+    let reference = ir::build(&patched_isa, false, 256).expect("ir rebuild reference");
+
+    assert!(elide_prolog_insts_in_place(
+        &mut in_place,
+        &reads.prim_mask_m0_inits,
+        &[],
+    ));
+    assert!(
+        !in_place
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| i.name() == "s_mov_b32" && i.machine.offset == 0),
+        "no eligible prim_mask s_mov_b32 m0 may survive in-place elision"
+    );
+    assert!(
+        !in_place.inputs.iter().any(|&(r, _)| r == Reg::S(0)),
+        "dead prim_mask source SGPR must be pruned from inputs"
+    );
+
+    let io_from_prog = |prog: &ir::Program| -> Io {
+        let mut inputs = Vec::new();
+        for &(reg, val) in &prog.inputs {
+            match reg {
+                Reg::V(0) => inputs.push((
+                    val,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveCenter,
+                        index: 0,
+                    },
+                )),
+                Reg::V(1) => inputs.push((
+                    val,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveCenter,
+                        index: 1,
+                    },
+                )),
+                _ => {}
+            }
+        }
+        Io {
+            inputs,
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        }
+    };
+    let root = RootBlock::layout(&[], false).expect("empty root layout");
+    let widths = ParamWidths::default().with_raw_barycentrics(true);
+    let spv_in_place = emit_fragment_root_with_options(
+        &in_place,
+        &io_from_prog(&in_place),
+        &root,
+        &[],
+        &widths,
+        EmitOptions::default(),
+    )
+    .expect("emit in-place ps");
+    let spv_ref = emit_fragment_root_with_options(
+        &reference,
+        &io_from_prog(&reference),
+        &root,
+        &[],
+        &widths,
+        EmitOptions::default(),
+    )
+    .expect("emit reference ps");
+    assert_eq!(
+        spv_in_place.words, spv_ref.words,
+        "in-place PS prim_mask_m0 elision must emit byte-identical SPIR-V to patched rebuild"
+    );
+}
+
+#[test]
+fn in_place_elision_falls_back_when_invariant_violated() {
+    let s_swappc = |dst: u32, src: u32| -> u32 { 0xBE80_2100 | (dst << 16) | src };
+    let v_mov_sgpr = |vdst: u32, ssrc: u32| -> u32 { 0x7E00_0200 | (vdst << 17) | ssrc };
+    let s_mov = |dst: u32, src: u32| -> u32 { 0xBE80_0300 | (dst << 16) | src };
+    let to_bytes =
+        |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+
+    // (a) Written s_swappc_b64 dst value still has a consumer.
+    let isa_live = to_bytes(&[s_swappc(4, 4), v_mov_sgpr(0, 4), S_ENDPGM]);
+    let mut prog_live = ir::build(&isa_live, false, 256).expect("ir live");
+    let orig_live = prog_live.clone();
+    assert!(!elide_prolog_insts_in_place(&mut prog_live, &[], &[0]));
+    assert_eq!(prog_live, orig_live);
+
+    // (b) Offset missing from IR (or mismatched opcode/size).
+    let isa_plain = to_bytes(&[S_ENDPGM]);
+    let mut prog_plain = ir::build(&isa_plain, false, 256).expect("ir plain");
+    let orig_plain = prog_plain.clone();
+    assert!(!elide_prolog_insts_in_place(&mut prog_plain, &[0], &[]));
+    assert_eq!(prog_plain, orig_plain);
+
+    // (c) Reg::S(M0_SGPR) already present in program.inputs while elided m0 is live.
+    let enc_p1_f32 = |dst: u32, i_reg: u32, row: u32, chan: u32| -> u32 {
+        0xC800_0000 | (dst << 18) | (row << 10) | (chan << 8) | i_reg
+    };
+    let isa_m0 = to_bytes(&[s_mov(M0_SGPR as u32, 0), enc_p1_f32(4, 0, 0, 0), S_ENDPGM]);
+    let mut prog_m0 = ir::build(&isa_m0, false, 256).expect("ir m0");
+    prog_m0.inputs.push((Reg::S(M0_SGPR), Value(9999)));
+    let orig_m0 = prog_m0.clone();
+    assert!(!elide_prolog_insts_in_place(&mut prog_m0, &[0], &[]));
+    assert_eq!(prog_m0, orig_m0);
+}
+
+#[test]
+fn preselect_predicates_match_pure_gfx10_spv_gates_and_preserve_telemetry() {
+    let to_bytes =
+        |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let v_mov_imm = |dst: u32, imm: u32| -> u32 { 0x7E00_0200 | (dst << 17) | (128 + imm) };
+    // VOP1 `v_movrels_b32 v4, v5` (op = 0x43).
+    let v_movrels = 0x7E08_8705u32;
+    let prog_movrels = ir::build(&to_bytes(&[v_movrels, S_ENDPGM]), false, 256).expect("movrels");
+    assert_eq!(prog_movrels.blocks[0].insts[0].name(), "v_movrels_b32");
+    assert!(program_needs_helper_lane_approx(
+        &prog_movrels,
+        ShaderStage::Fragment
+    ));
+    assert!(!program_needs_helper_lane_approx(
+        &prog_movrels,
+        ShaderStage::Compute
+    ));
+    assert!(!program_needs_helper_lane_approx(
+        &prog_movrels,
+        ShaderStage::Vertex
+    ));
+    assert!(!program_needs_bvh_stub(&prog_movrels));
+
+    let prog_strict =
+        ir::build(&to_bytes(&[v_mov_imm(4, 0), S_ENDPGM]), false, 256).expect("strict");
+    assert!(!program_needs_helper_lane_approx(
+        &prog_strict,
+        ShaderStage::Fragment
+    ));
+    assert!(!program_needs_bvh_stub(&prog_strict));
+
+    // VOP1 `v_swap_b32 v4, v5` (op = 0x65).
+    let v_swap_b32 = 0x7E08_CB05u32;
+    let prog_swap = ir::build(&to_bytes(&[v_swap_b32, S_ENDPGM]), false, 256).expect("swap");
+    assert_eq!(prog_swap.blocks[0].insts[0].name(), "v_swap_b32");
+    assert!(program_needs_helper_lane_approx(
+        &prog_swap,
+        ShaderStage::Fragment
+    ));
+    assert!(!program_needs_helper_lane_approx(
+        &prog_swap,
+        ShaderStage::Compute
+    ));
+
+    // MIMG `image_bvh_intersect_ray v[12:15], v[1:11], s[8:11] dmask:0xf unorm r128`.
+    let bvh_words = [0xF198_9F01u32, 0x0002_0C01u32, S_ENDPGM];
+    let prog_bvh = ir::build(&to_bytes(&bvh_words), false, 256).expect("bvh");
+    assert_eq!(
+        prog_bvh.blocks[0].insts[0].name(),
+        "image_bvh_intersect_ray"
+    );
+    assert!(program_needs_bvh_stub(&prog_bvh));
+    assert!(!program_needs_helper_lane_approx(
+        &prog_bvh,
+        ShaderStage::Compute
+    ));
+
+    // Strict-only vertex shader increments `strict_ok` only.
+    let enc_exp = |target: u32, en: u32, done: bool, v: [u32; 4]| -> [u32; 2] {
+        [
+            0xF800_0000 | (u32::from(done) << 11) | (target << 4) | en,
+            v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24),
+        ]
+    };
+    let mut vs_words = vec![v_mov_imm(4, 0)];
+    vs_words.extend_from_slice(&enc_exp(12, 0xF, true, [4, 4, 4, 4]));
+    vs_words.push(S_ENDPGM);
+    let vs_dxbc = build_synthetic_nobc_table1_dxbc(1, &vs_words, None, &[]);
+    let container = crate::dxbc::parse_dxbc_container(&vs_dxbc).expect("parse vs");
+    let before = fssm_emit_counters();
+    let _ = compile_nobc_fssm_to_spirv_with_options_meta(
+        &container,
+        container.dxil_bytes.unwrap(),
+        ShaderStage::Vertex,
+        None,
+        ShaderCompileOptions::default(),
+    )
+    .expect("compile strict vs");
+    let after = fssm_emit_counters();
+    assert!(after.strict_ok > before.strict_ok);
+    assert_eq!(after.approx_fallback_ok, before.approx_fallback_ok);
+    assert_eq!(after.bvh_stub_fallback_ok, before.bvh_stub_fallback_ok);
+    assert_eq!(after.approx_and_bvh_stub_ok, before.approx_and_bvh_stub_ok);
+}

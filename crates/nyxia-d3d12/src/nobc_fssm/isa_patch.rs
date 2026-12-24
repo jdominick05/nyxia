@@ -155,6 +155,159 @@ pub fn detect_wave64(decoded: &[gfx10::Instruction]) -> Result<bool, ShaderBridg
     Ok(has_pair_w64)
 }
 
+fn is_vintrp_m0_user(inst: &ir::Inst) -> bool {
+    matches!(inst.fields, Fields::Vintrp { .. })
+        || matches!(
+            (&inst.fields, inst.name()),
+            (
+                Fields::Valu(_),
+                "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16"
+            )
+        )
+}
+
+/// Attempt in-place IR elision of proved-dead 4-byte `s_swappc_b64` and
+/// fragment `s_mov_b32 m0, s<N>` prolog instructions without running a second
+/// `ir::build`.
+///
+/// Matches instructions strictly by `machine.offset` (never byte-index
+/// arithmetic, guarding against synthetic `unspill` moves whose `offset` is
+/// borrowed from an 8-byte VALU instruction) and checks exact opcode and
+/// `words.len() == 1`. Because pinned `gfx10-spv` `StageEmit` rejects `s_nop`
+/// inside `block.insts` (only `ir::build` drops `s_nop`), eligible instructions
+/// are removed from `block.insts` only after verifying the equivalence invariant:
+/// - Every offset matches exactly once (loop-cloned blocks fall back).
+/// - Written values of elided `s_swappc_b64` instructions have zero reads
+///   anywhere in `program` (instructions or phis).
+/// - Written `m0` values of elided `s_mov_b32 m0, s<N>` instructions are read
+///   only by `v_interp_*` instructions (never phis or other instructions),
+///   `Reg::S(M0_SGPR)` is not already an entry input, and at most one distinct
+///   live `m0` value exists.
+/// - Entry inputs that become unreferenced after removal are pruned from
+///   `program.inputs` to match `ir::build(&patched_isa)`.
+///
+/// Returns `true` if in-place elision succeeded; returns `false` without
+/// mutating `program` when any invariant does not hold so the caller falls
+/// back cleanly to the existing patch-and-rebuild path.
+pub(super) fn elide_prolog_insts_in_place(
+    program: &mut ir::Program,
+    prim_mask_m0_inits: &[usize],
+    elided_swappcs: &[usize],
+) -> bool {
+    if prim_mask_m0_inits.is_empty() && elided_swappcs.is_empty() {
+        return true;
+    }
+    let m0_set: HashSet<usize> = prim_mask_m0_inits.iter().copied().collect();
+    let swappc_set: HashSet<usize> = elided_swappcs.iter().copied().collect();
+    if m0_set.len() != prim_mask_m0_inits.len()
+        || swappc_set.len() != elided_swappcs.len()
+        || m0_set.iter().any(|off| swappc_set.contains(off))
+    {
+        return false;
+    }
+
+    let mut matched_m0 = 0usize;
+    let mut matched_swappc = 0usize;
+    let mut elided_m0_vals: HashSet<Value> = HashSet::new();
+    let mut elided_swappc_vals: HashSet<Value> = HashSet::new();
+
+    for block in &program.blocks {
+        for inst in &block.insts {
+            let off = inst.machine.offset;
+            if m0_set.contains(&off) {
+                if inst.name() != "s_mov_b32"
+                    || inst.machine.words.len() != 1
+                    || inst.reads.len() != 1
+                    || inst.writes.len() != 1
+                    || inst.writes[0].0 != Reg::S(M0_SGPR)
+                {
+                    return false;
+                }
+                matched_m0 += 1;
+                elided_m0_vals.insert(inst.writes[0].1);
+            } else if swappc_set.contains(&off) {
+                if inst.name() != "s_swappc_b64"
+                    || inst.machine.words.len() != 1
+                    || inst.reads.len() != 2
+                    || inst.writes.len() != 2
+                {
+                    return false;
+                }
+                matched_swappc += 1;
+                for &(_, val) in &inst.writes {
+                    elided_swappc_vals.insert(val);
+                }
+            }
+        }
+    }
+
+    if matched_m0 != m0_set.len() || matched_swappc != swappc_set.len() {
+        return false;
+    }
+
+    // Validate equivalence invariant across all surviving instructions and phis.
+    let mut surviving_reads: HashSet<Value> = HashSet::new();
+    let mut live_m0_vals: HashSet<Value> = HashSet::new();
+    for block in &program.blocks {
+        for phi in &block.phis {
+            for &arg in &phi.args {
+                if elided_swappc_vals.contains(&arg) || elided_m0_vals.contains(&arg) {
+                    return false;
+                }
+                surviving_reads.insert(arg);
+            }
+        }
+        for inst in &block.insts {
+            let off = inst.machine.offset;
+            if m0_set.contains(&off) || swappc_set.contains(&off) {
+                continue;
+            }
+            let is_vintrp = is_vintrp_m0_user(inst);
+            for &(reg, val) in &inst.reads {
+                if elided_swappc_vals.contains(&val) {
+                    return false;
+                }
+                if elided_m0_vals.contains(&val) {
+                    if !is_vintrp || reg != Reg::S(M0_SGPR) {
+                        return false;
+                    }
+                    live_m0_vals.insert(val);
+                }
+                surviving_reads.insert(val);
+            }
+        }
+    }
+
+    let single_live_m0 = match live_m0_vals.len() {
+        0 => None,
+        1 => {
+            if program
+                .inputs
+                .iter()
+                .any(|&(reg, _)| reg == Reg::S(M0_SGPR))
+            {
+                return false;
+            }
+            live_m0_vals.into_iter().next()
+        }
+        _ => return false,
+    };
+
+    for block in &mut program.blocks {
+        block.insts.retain(|inst| {
+            let off = inst.machine.offset;
+            !m0_set.contains(&off) && !swappc_set.contains(&off)
+        });
+    }
+    program
+        .inputs
+        .retain(|&(_, val)| surviving_reads.contains(&val));
+    if let Some(m0_val) = single_live_m0 {
+        program.inputs.push((Reg::S(M0_SGPR), m0_val));
+    }
+    true
+}
+
 fn is_control_flow_name(name: &str) -> bool {
     name.starts_with("s_branch")
         || name.starts_with("s_cbranch")
@@ -598,16 +751,7 @@ pub(super) fn collect_real_source_reads_with_init(
         Other(&'static str),
     }
 
-    let is_vintrp_m0_user = |inst: &ir::Inst| -> bool {
-        matches!(inst.fields, Fields::Vintrp { .. })
-            || matches!(
-                (&inst.fields, inst.name()),
-                (
-                    Fields::Valu(_),
-                    "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16"
-                )
-            )
-    };
+    let is_vintrp_m0_user = is_vintrp_m0_user;
 
     let mut m0_consumers: HashMap<Value, Vec<M0Consumer>> = HashMap::new();
     if stage == ShaderStage::Fragment {

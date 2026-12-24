@@ -87,6 +87,8 @@ pub use unpack::{
 #[cfg(test)]
 use crate::shader::ParamWidthsSpec;
 #[cfg(test)]
+use diag::program_needs_bvh_stub;
+#[cfg(test)]
 use diag::{
     DiagDeduper, FSSM_T1_SAMPLE_MAX_DWORDS, MAX_FSSM_DIAG_ERR_CHARS, MAX_FSSM_DIAG_INSTS,
     SpvErrDiagDeduper, StagedDiagDeduper, collect_uncovered_sgpr_insts, extract_fssm_ext_diag,
@@ -97,7 +99,7 @@ use diag::{
     emit_compute_with_fallback, is_helper_lane_approx_refusal, is_recognized_preamble_hdr,
     maybe_emit_fssm_compute_hdr_diag, maybe_emit_fssm_hdr_diag, maybe_emit_fssm_mesh_hdr_diag,
     maybe_emit_fssm_sgpr_diag, maybe_emit_fssm_spv_err_diag, maybe_emit_fssm_vgpr_diag,
-    record_fssm_emit_success,
+    program_needs_helper_lane_approx, record_fssm_emit_success,
 };
 #[cfg(test)]
 use gfx10_spv::spirv::ParamWidths;
@@ -109,7 +111,7 @@ use isa_patch::collect_real_source_reads_inner;
 use isa_patch::{
     collect_elidable_vs_prolog_swappcs, collect_real_source_reads,
     collect_real_source_reads_with_init, compute_covered_sgprs, compute_initialized_sgprs,
-    movrel_window_has_write,
+    elide_prolog_insts_in_place, movrel_window_has_write,
 };
 use root_layout::{
     build_root_layout_and_bindings, build_root_layout_and_bindings_with_scratch,
@@ -472,7 +474,9 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
     //   shader via `Input::Attribute { row, channel }`, while any VGPR not
     //   declared in `ISG1` or `v0`/`v3` fails closed in `derive_stage_inputs`
     //   and any uncovered SGPR fails closed in `build_root_layout_and_bindings`.
-    if !prim_mask_m0_inits.is_empty() || !elided_swappcs.is_empty() {
+    if (!prim_mask_m0_inits.is_empty() || !elided_swappcs.is_empty())
+        && !elide_prolog_insts_in_place(&mut program, &prim_mask_m0_inits, &elided_swappcs)
+    {
         let mut patched_isa = unpacked.isa.clone();
         for off in prim_mask_m0_inits.into_iter().chain(elided_swappcs) {
             let end = off
@@ -571,18 +575,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             module
         }
         ShaderStage::Fragment => {
-            let has_movrel = program.blocks.iter().any(|b| {
-                b.insts.iter().any(|inst| {
-                    matches!(
-                        inst.name(),
-                        "v_movrels_b32"
-                            | "v_movreld_b32"
-                            | "v_movrelsd_b32"
-                            | "v_movrelsd_2_b32"
-                            | "v_swaprel_b32"
-                    )
-                })
-            });
+            let has_movrel = program_needs_helper_lane_approx(&program, expected_stage);
             let frag_widths = widths.with_raw_barycentrics(true);
             let base_opts = EmitOptions::default()
                 .with_static_sampler_sites(static_sampler_sites.iter().copied());
