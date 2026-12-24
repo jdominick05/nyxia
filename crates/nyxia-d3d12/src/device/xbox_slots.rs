@@ -6,7 +6,6 @@ use crate::com::{
     IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST, IID_ID3D12GRAPHICS_COMMAND_LIST, S_FALSE, S_OK,
 };
 use crate::exports::BackingAlias;
-use crate::heap::UavTextureSubresource;
 use crate::queue::new_command_queue_for_device;
 use crate::resource::{
     DualDepthUavState, ExternalHostImportBacking, GuestVaSync, ResourceHandle,
@@ -61,10 +60,11 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::descriptors::{
-    depth_stencil_plane_srv_format, format_name, resolve_descriptor_destination,
-    resolve_dual_uav_storage_format, resolve_non_dual_depth_srv_format,
-    resolve_or_auto_import_xbox_host_address, srv_aspect_for_format, write_shader_descriptor,
-    write_shader_descriptor_with_uav_subresource,
+    ResolvedUavSubresource, depth_stencil_plane_srv_format, format_name,
+    resolve_descriptor_destination, resolve_dual_uav_storage_format,
+    resolve_non_dual_depth_srv_format, resolve_or_auto_import_xbox_host_address,
+    resolve_uav_texture_subresource, resolve_uav_texture_view_dimension, srv_aspect_for_format,
+    write_shader_descriptor, write_shader_descriptor_with_uav_subresource,
 };
 use super::pipelines::{
     CreatePipelineStateTrace, create_compute_pipeline_state_object, create_pipeline_state_inner,
@@ -1621,13 +1621,9 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
         } else {
             trace.status = "host-write-failed";
         }
-    } else if let Some(view_dimension) = match (res_desc.dimension, uav_desc.view_dimension) {
-        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 2) => Some(TextureViewDimension::D1),
-        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 4) => Some(TextureViewDimension::D2),
-        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 5) => Some(TextureViewDimension::D2Array),
-        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 8) => Some(TextureViewDimension::D3),
-        _ => None,
-    } {
+    } else if let Some(view_dimension) =
+        resolve_uav_texture_view_dimension(res_desc.dimension, uav_desc.view_dimension)
+    {
         let should_trace_desc = is_depth_or_typeless_texture(res_desc.format, res_desc.flags);
         let emit_trace = |entry_is_depth: bool,
                           res_depth_or_array: u16,
@@ -1772,105 +1768,40 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             return;
         };
         let view_fmt_name = format_name(view_fmt);
-        let tex_mips = u32::from(entry.mip_levels).max(1);
-        let tex_layers = if entry.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-            1
-        } else {
-            u32::from(entry.depth_or_array).max(1)
-        };
-        let mip_slice = (uav_desc.first_element_or_mip & 0xFFFF_FFFF) as u32;
-        if mip_slice >= tex_mips {
-            emit_trace(
-                entry_is_depth,
-                entry.depth_or_array,
-                entry.mip_levels,
-                view_fmt_name,
-                mip_slice,
-                1,
-                0,
-                0,
-                "invalid_subresource",
-                dual.as_ref().map(|_| "storage"),
-            );
-            trace.status = "invalid-subresource";
-            return;
-        }
-        let (base_layer, layer_count, uav_sub) = match view_dimension {
-            TextureViewDimension::D1 | TextureViewDimension::D3 => (0u32, 1u32, None),
-            TextureViewDimension::D2 => (
-                0u32,
-                1u32,
-                Some(UavTextureSubresource {
-                    base_mip: mip_slice,
-                    base_layer: 0,
-                    layer_count: 1,
-                }),
-            ),
-            TextureViewDimension::D2Array => {
-                let first_layer = (uav_desc.first_element_or_mip >> 32) as u32;
-                if first_layer >= tex_layers {
-                    emit_trace(
-                        entry_is_depth,
-                        entry.depth_or_array,
-                        entry.mip_levels,
-                        view_fmt_name,
-                        mip_slice,
-                        1,
-                        first_layer,
-                        0,
-                        "invalid_subresource",
-                        dual.as_ref().map(|_| "storage"),
-                    );
-                    trace.status = "invalid-subresource";
-                    return;
-                }
-                let rem = tex_layers - first_layer;
-                let raw_count = uav_desc.num_elements_or_plane;
-                let count = if raw_count == 0 || raw_count == u32::MAX {
-                    rem
-                } else {
-                    raw_count.min(rem)
-                };
-                if count == 0 {
-                    emit_trace(
-                        entry_is_depth,
-                        entry.depth_or_array,
-                        entry.mip_levels,
-                        view_fmt_name,
-                        mip_slice,
-                        1,
-                        first_layer,
-                        0,
-                        "invalid_subresource",
-                        dual.as_ref().map(|_| "storage"),
-                    );
-                    trace.status = "invalid-subresource";
-                    return;
-                }
-                (
-                    first_layer,
-                    count,
-                    Some(UavTextureSubresource {
-                        base_mip: mip_slice,
-                        base_layer: first_layer,
-                        layer_count: count,
-                    }),
-                )
-            }
-            _ => {
+        let ResolvedUavSubresource {
+            mip_slice,
+            base_layer,
+            layer_count,
+            uav_sub,
+        } = match resolve_uav_texture_subresource(
+            entry.dimension,
+            view_dimension,
+            entry.depth_or_array,
+            entry.mip_levels,
+            uav_desc.first_element_or_mip,
+            uav_desc.num_elements_or_plane,
+        ) {
+            Ok(sub) => sub,
+            Err(status) => {
+                let raw_mip = (uav_desc.first_element_or_mip & 0xFFFF_FFFF) as u32;
+                let raw_first_layer = (uav_desc.first_element_or_mip >> 32) as u32;
                 emit_trace(
                     entry_is_depth,
                     entry.depth_or_array,
                     entry.mip_levels,
                     view_fmt_name,
-                    mip_slice,
+                    raw_mip,
                     1,
+                    raw_first_layer,
                     0,
-                    0,
-                    "unsupported_dimension",
+                    status,
                     dual.as_ref().map(|_| "storage"),
                 );
-                trace.status = "unsupported_dimension";
+                trace.status = if status == "invalid_subresource" {
+                    "invalid-subresource"
+                } else {
+                    status
+                };
                 return;
             }
         };

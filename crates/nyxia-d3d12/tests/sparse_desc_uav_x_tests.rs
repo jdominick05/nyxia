@@ -847,7 +847,14 @@ fn xbox_uav_x_texture_dimensions_subresources_and_failure_cleanup() {
         read_slot(hp, 3),
         CpuDescriptorSlot::Shader(Descriptor::StorageTexture(_))
     ));
-    assert_eq!(read_uav_sub(hp, 3), None);
+    assert_eq!(
+        read_uav_sub(hp, 3),
+        Some(UavTextureSubresource {
+            base_mip: 0,
+            base_layer: 0,
+            layer_count: 1,
+        })
+    );
     let inline_1d_desc = host.tex_creates.lock().unwrap()[1].1;
     assert!(inline_1d_desc.usage.unordered_access);
 
@@ -875,7 +882,14 @@ fn xbox_uav_x_texture_dimensions_subresources_and_failure_cleanup() {
         read_slot(hp, 4),
         CpuDescriptorSlot::Shader(Descriptor::StorageTexture(_))
     ));
-    assert_eq!(read_uav_sub(hp, 4), None);
+    assert_eq!(
+        read_uav_sub(hp, 4),
+        Some(UavTextureSubresource {
+            base_mip: 0,
+            base_layer: 0,
+            layer_count: 1,
+        })
+    );
     let inline_3d_desc = host.tex_creates.lock().unwrap()[2].1;
     assert!(inline_3d_desc.usage.unordered_access);
 

@@ -12,11 +12,11 @@ use crate::types::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_GPU_DESCRIPTOR_HANDLE,
     D3D12_RECT, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_TEXTURE_COPY_LOCATION,
-    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, DXGI_FORMAT, DXGI_FORMAT_B4G4R4A4_UNORM,
-    DXGI_FORMAT_UNKNOWN, dxgi_to_format, unpack_b4g4r4a4_to_b8g8r8a8,
+    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, DXGI_FORMAT,
+    DXGI_FORMAT_B4G4R4A4_UNORM, DXGI_FORMAT_UNKNOWN, dxgi_to_format, unpack_b4g4r4a4_to_b8g8r8a8,
 };
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferFill, BufferRange, BufferTextureCopy, ClearColor, CommandListKind,
@@ -1983,23 +1983,42 @@ unsafe fn record_clear_uav(
             },
             ResourceHandle::Texture { id: tex_id, format },
         ) => {
-            if res.state.inner.desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                || format.is_block_compressed()
+            let res_dim = res.state.inner.desc.dimension;
+            if !matches!(
+                res_dim,
+                D3D12_RESOURCE_DIMENSION_TEXTURE1D
+                    | D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    | D3D12_RESOURCE_DIMENSION_TEXTURE3D
+            ) || format.is_block_compressed()
             {
                 return;
             }
             let Some(sub) = subresource else {
                 return;
             };
-            if sub.layer_count != 1 {
+            if sub.layer_count == 0 {
                 return;
             }
             let mip_levels = u32::from(res.state.inner.desc.mip_levels).max(1);
-            let array_layers = u32::from(res.state.inner.desc.depth_or_array_size).max(1);
-            if sub.base_mip >= mip_levels || sub.base_layer >= array_layers {
+            let array_layers = if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                1
+            } else {
+                u32::from(res.state.inner.desc.depth_or_array_size).max(1)
+            };
+            if sub.base_mip >= mip_levels
+                || sub
+                    .base_layer
+                    .checked_add(sub.layer_count)
+                    .is_none_or(|end| end > array_layers)
+            {
                 return;
             }
             let dual = res.state.inner.dual_depth_uav.as_ref();
+            if dual.is_some()
+                && (res_dim != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sub.layer_count != 1)
+            {
+                return;
+            }
             let (tex_id, format, dual_aspect) = if let Some(dual) = dual {
                 let Some((aspect, storage_id, storage_fmt)) = dual.storage_for_view(view_id) else {
                     return;
@@ -2064,7 +2083,7 @@ unsafe fn record_clear_uav(
                 base_mip: sub.base_mip,
                 mip_count: 1,
                 base_layer: sub.base_layer,
-                layer_count: 1,
+                layer_count: sub.layer_count,
             };
             // Zero-staging fast path via RFC 0025 `clear_color_texture` (takes precedence over
             // `clear_render_target` so any uncompressed color UAV texture clears without a render
@@ -2139,6 +2158,11 @@ unsafe fn record_clear_uav(
                     }
                     return;
                 }
+            }
+            // Keep RT-clear and staging-buffer fallbacks scoped strictly to single-layer 2D
+            // textures (the staging path derives row/slice sizes from `desc.height`).
+            if res_dim != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sub.layer_count != 1 {
+                return;
             }
             // Fast path: full-view float clear on an RT-capable texture.
             if rects.is_empty()

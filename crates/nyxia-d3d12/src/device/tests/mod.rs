@@ -251,6 +251,8 @@ macro_rules! forward_hostgpu_rest {
     };
 }
 
+mod uav_dimensions;
+
 struct ProxyHost {
     inner: MockHost,
     features: Features,
