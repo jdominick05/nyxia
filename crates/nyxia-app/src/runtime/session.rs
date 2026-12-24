@@ -10,8 +10,9 @@ use crate::boot_summary::{BootFaultSummary, PipelineCacheSummary, VkPipelineFeed
 use crate::native_surface::{NativePresentStatus, present_mode_label};
 use crate::pipeline_cache::{
     PipelineCacheInitInfo, PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
-    format_pipeline_cache_init_diagnostic, format_shader_cache_load_diagnostic,
-    load_pipeline_cache_bytes_with_outcome,
+    UsageJournalSaver, format_pipeline_cache_init_diagnostic, format_shader_cache_load_diagnostic,
+    format_usage_journal_load_diagnostic, load_pipeline_cache_bytes_with_outcome,
+    load_usage_journal, resolve_usage_journal_path,
 };
 use anyhow::{Context as AnyhowContext, Result, anyhow, ensure};
 use gantry_host::context::{Context as GantryContext, validation_errors};
@@ -301,10 +302,16 @@ pub(super) fn run_session_thread(
         title_path,
         entry_override,
         move || {
-            let (host_res, shader_loaded) = std::thread::scope(|s| {
+            let usage_path = resolve_usage_journal_path(pipeline_cache_path.as_deref());
+            let (host_res, shader_loaded, usage_loaded) = std::thread::scope(|s| {
                 let sc_handle = shader_cache_path
                     .as_deref()
                     .map(|sp| s.spawn(move || nyxia_d3d12::ShaderCache::load_from_path(sp)));
+                // The usage journal is a tiny sibling file; load it beside the spvcache so it
+                // never extends the critical path.
+                let uj_handle = usage_path
+                    .as_deref()
+                    .map(|up| s.spawn(move || load_usage_journal(up)));
                 let host_res = (|| -> Result<_> {
                     let requested_target = wiring_target
                         .as_ref()
@@ -448,9 +455,27 @@ pub(super) fn run_session_thread(
                         )
                     })
                 });
-                (host_res, shader_loaded)
+                // A panicked load thread just means no journal this session (hint only).
+                let usage_loaded = uj_handle.and_then(|h| h.join().ok());
+                (host_res, shader_loaded, usage_loaded)
             });
             let (raw_host, vk_host, pipeline_cache_saver, renderdoc_target_guard) = host_res?;
+            let (usage_journal, usage_saver) = match (usage_path, usage_loaded) {
+                (Some(up), Some((journal, outcome))) => {
+                    let diag = format_usage_journal_load_diagnostic(outcome);
+                    if std::env::var_os("NYXIA_TRACE").is_none() {
+                        eprintln!("{diag}");
+                    }
+                    push_log(&logs_for_shader_cache, diag);
+                    let logs_for_saver = Arc::clone(&logs_for_shader_cache);
+                    let saver =
+                        UsageJournalSaver::with_warn(up, Arc::clone(&journal), move |msg| {
+                            push_log(&logs_for_saver, format!("Pipeline usage warning: {msg}"));
+                        });
+                    (Some(journal), Some(saver))
+                }
+                _ => (None, None),
+            };
             let (shader_cache, shader_cache_saver) = match (shader_cache_path, shader_loaded) {
                 (Some(sp), Some((loaded, outcome))) => {
                     telemetry_for_pipeline
@@ -478,6 +503,8 @@ pub(super) fn run_session_thread(
                 pipeline_cache_saver,
                 shader_cache,
                 shader_cache_saver,
+                usage_journal,
+                usage_saver,
                 renderdoc_target_guard,
             })
         },
@@ -502,6 +529,8 @@ struct SessionHostInit {
     pipeline_cache_saver: Option<PipelineCacheSaver>,
     shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
     shader_cache_saver: Option<ShaderCacheSaver>,
+    usage_journal: Option<Arc<nyxia_d3d12::PipelineUsageJournal>>,
+    usage_saver: Option<UsageJournalSaver>,
     renderdoc_target_guard: Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
 }
 
@@ -531,6 +560,8 @@ pub(super) fn run_session_with_host(
                 pipeline_cache_saver: None,
                 shader_cache: None,
                 shader_cache_saver: None,
+                usage_journal: None,
+                usage_saver: None,
                 renderdoc_target_guard: None,
             })
         },
@@ -748,6 +779,8 @@ where
         pipeline_cache_saver,
         shader_cache,
         shader_cache_saver,
+        usage_journal,
+        usage_saver,
         renderdoc_target_guard,
     } = init_host()?;
     telemetry
@@ -763,6 +796,9 @@ where
     }
     if let Some(saver) = shader_cache_saver {
         cache_savers.set_shader(saver);
+    }
+    if let Some(saver) = usage_saver {
+        cache_savers.set_usage(saver);
     }
     if let Some(vk_host) = vk_host {
         cache_savers.set_vk_pipeline_feedback_fn(move || {
@@ -912,6 +948,10 @@ where
     *shader_cache_slot.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(Arc::clone(&active_shader_cache));
     d3d_ctx = d3d_ctx.with_shader_cache(active_shader_cache);
+    if let Some(journal) = usage_journal {
+        // The device attaches the journal before the guest can create any pipeline.
+        d3d_ctx = d3d_ctx.with_usage_journal(journal);
+    }
 
     let _kernel_guard = KernelContext::enter(&kernel);
     let _d3d_guard = d3d_ctx.enter();

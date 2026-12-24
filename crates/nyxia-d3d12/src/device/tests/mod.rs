@@ -2432,6 +2432,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             ),
             prewarm_mesh: std::sync::atomic::AtomicBool::new(false),
             eager_pipelines: std::sync::atomic::AtomicBool::new(false),
+            usage_journal: std::sync::OnceLock::new(),
             com_this: AtomicUsize::new(0),
         }
     };

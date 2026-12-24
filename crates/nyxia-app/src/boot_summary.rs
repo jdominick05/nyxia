@@ -311,6 +311,24 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// Prewarm jobs whose host compile failed.
     #[serde(default)]
     pub(crate) pso_prewarm_failed: u64,
+    /// Persistent usage-journal entries loaded at device attach (count only).
+    #[serde(default)]
+    pub(crate) usage_journal_loaded: u64,
+    /// Newly created canonical templates the usage journal had a record for.
+    #[serde(default)]
+    pub(crate) usage_journal_matched_on_create: u64,
+    /// Journal-driven prewarm jobs accepted into the bounded queue.
+    #[serde(default)]
+    pub(crate) usage_journal_prewarm_enqueued: u64,
+    /// Journal-prewarmed pipelines already compiled when first bound.
+    #[serde(default)]
+    pub(crate) usage_journal_prewarmed_before_bind: u64,
+    /// Journal-prewarmed pipelines compiled but not (yet) bound (live gauge).
+    #[serde(default)]
+    pub(crate) usage_journal_prewarmed_unused: u64,
+    /// Demand compiles of pipelines the loaded (non-empty) journal did not predict.
+    #[serde(default)]
+    pub(crate) usage_journal_unexpected_demand_compiles: u64,
 }
 
 /// Live, peak, and cumulative lifecycle counters for a single host resource kind.
@@ -1813,6 +1831,12 @@ mod tests {
                     "unavailable_psos_created",
                     "unbounded_psb_bitcast_dispatches_skipped",
                     "unbounded_psb_bitcast_draws_skipped",
+                    "usage_journal_loaded",
+                    "usage_journal_matched_on_create",
+                    "usage_journal_prewarm_enqueued",
+                    "usage_journal_prewarmed_before_bind",
+                    "usage_journal_prewarmed_unused",
+                    "usage_journal_unexpected_demand_compiles",
                 ]
             );
             assert_eq!(
@@ -2044,6 +2068,12 @@ mod tests {
             pso_prewarm_deduped_or_already_ready: 3,
             pso_prewarm_dropped: 1,
             pso_prewarm_failed: 0,
+            usage_journal_loaded: 40,
+            usage_journal_matched_on_create: 12,
+            usage_journal_prewarm_enqueued: 14,
+            usage_journal_prewarmed_before_bind: 10,
+            usage_journal_prewarmed_unused: 3,
+            usage_journal_unexpected_demand_compiles: 2,
         };
         let rich_json = render_boot_summary_json(&rich).unwrap();
         let rich_decoded: BootProbeSummary = serde_json::from_str(&rich_json).unwrap();

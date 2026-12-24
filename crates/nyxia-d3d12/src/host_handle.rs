@@ -364,6 +364,10 @@ pub struct OwnedRootSignature {
     id: RootSignatureId,
     reaper: Arc<DeferredHostHandleReaper>,
     owner_registry: Option<Weak<RootSignatureOwnerMap>>,
+    /// Session-independent content digest of the effective layout (base encoding plus any inline
+    /// static samplers). Keys the persistent pipeline usage history so identities agree across
+    /// launches even though `id` is a per-session handle.
+    content_digest: Option<[u8; 32]>,
 }
 
 impl OwnedRootSignature {
@@ -379,7 +383,21 @@ impl OwnedRootSignature {
             id,
             reaper,
             owner_registry: None,
+            content_digest: None,
         }
+    }
+
+    /// Attach the session-independent content digest of this root signature's layout.
+    #[must_use]
+    pub(crate) fn with_content_digest(mut self, digest: [u8; 32]) -> Self {
+        self.content_digest = Some(digest);
+        self
+    }
+
+    /// Session-independent content digest of the effective layout, when known.
+    #[must_use]
+    pub(crate) const fn content_digest(&self) -> Option<[u8; 32]> {
+        self.content_digest
     }
 
     /// Attach a weak device owner-map reference so the dead entry is pruned on drop.

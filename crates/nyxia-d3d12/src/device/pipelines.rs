@@ -9,6 +9,7 @@ use crate::pipeline::{
     new_mesh_pipeline_with_shared_template, new_unavailable_pipeline,
     parse_compute_spirv_meta_with_roots,
 };
+use crate::pipeline_usage::root_signature_content_digest;
 use crate::root_sig::{
     ID3D12RootSignature, NyrsRootSignature, RootParamMeta, is_live_root_signature,
     new_root_signature,
@@ -122,6 +123,7 @@ pub(super) unsafe extern "win64" fn dev_create_root_signature(
             id,
             Arc::clone(&dev.state.deferred_host_handle_reaper),
         )
+        .with_content_digest(root_signature_content_digest(&nyrs.encode(), &[]))
         .with_owner_registry(Arc::downgrade(&dev.state.root_sig_owners)),
     );
     dev.state
@@ -274,11 +276,15 @@ pub(super) fn get_or_create_augmented_root_signature(
         return Ok((owned.id(), Some(Arc::clone(owned))));
     }
     let id = rs_meta.create_augmented_on_host(dev.state.host.as_ref(), inline_samplers)?;
-    let owned = Arc::new(OwnedRootSignature::new(
-        Arc::clone(&dev.state.host),
-        id,
-        Arc::clone(&dev.state.deferred_host_handle_reaper),
-    ));
+    let content_digest = root_signature_content_digest(&key.0, inline_samplers);
+    let owned = Arc::new(
+        OwnedRootSignature::new(
+            Arc::clone(&dev.state.host),
+            id,
+            Arc::clone(&dev.state.deferred_host_handle_reaper),
+        )
+        .with_content_digest(content_digest),
+    );
     cache.insert(key, Arc::clone(&owned));
     Ok((id, Some(owned)))
 }
@@ -447,7 +453,8 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
     );
     // Canonical dedup: identical translated compute PSOs share one template (and its host
     // pipeline). The registry lock covers only the map operation, never a host pipeline create.
-    let (template, is_new_canonical) = candidate.intern(&dev.state.compute_pso_registry);
+    let (template, is_new_canonical) =
+        candidate.intern_with_usage(&dev.state.compute_pso_registry, dev.state.usage_journal());
 
     // Default: deferred (Option B). Translation, validation and dedup above already ran eagerly,
     // so descriptor/translation errors stay deterministic; the host pipeline is materialized
@@ -482,6 +489,12 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
     // returned above and must not inflate `unique_canonical`.
     if is_new_canonical {
         record_pso_unique_canonical(PsoStageKind::Compute);
+        // Persistent-usage prewarm: enqueue only what a previous session actually bound.
+        crate::pipeline_usage::prewarm_compute_from_journal(
+            &dev.state.prewarm,
+            &template,
+            dev.state.eager_pipelines.load(Ordering::Relaxed),
+        );
     }
     // `successful_compute_psos` counts successful guest creates; it does not imply the host
     // pipeline exists yet (see `pso_materialized_compute`).
@@ -1564,7 +1577,10 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     };
     // Canonical dedup: identical translated PSOs share one template (and its host pipelines).
     // The registry lock covers only the map operation, never a host pipeline create.
-    let (template, is_new_canonical) = dev.state.graphics_pso_registry.intern(candidate);
+    let (template, is_new_canonical) = dev
+        .state
+        .graphics_pso_registry
+        .intern_with_usage(candidate, dev.state.usage_journal());
 
     // Default: deferred (Option B). SPIR-V translation, validation and dedup above already ran
     // eagerly, so descriptor/translation errors stay deterministic; the host `VkPipeline` for the
@@ -1626,6 +1642,12 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     // returned above and must not inflate `unique_canonical`.
     if is_new_canonical {
         record_pso_unique_canonical(PsoStageKind::Graphics);
+        // Persistent-usage prewarm: enqueue only the topology variants a previous session bound.
+        crate::pipeline_usage::prewarm_graphics_from_journal(
+            &dev.state.prewarm,
+            &template,
+            dev.state.eager_pipelines.load(Ordering::Relaxed),
+        );
     }
 
     // `successful_graphics_psos` counts successful guest `Create*PipelineState` calls; it does
@@ -2204,7 +2226,8 @@ unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
     );
     // Canonical dedup: identical translated mesh PSOs share one template (and its host
     // pipeline). The registry lock covers only the map operation, never a host pipeline create.
-    let (template, is_new_canonical) = candidate.intern(&dev.state.mesh_pso_registry);
+    let (template, is_new_canonical) =
+        candidate.intern_with_usage(&dev.state.mesh_pso_registry, dev.state.usage_journal());
 
     // Default: deferred (Option B). Translation, validation and dedup above already ran eagerly,
     // so descriptor/translation errors stay deterministic; the host pipeline is materialized
@@ -2255,6 +2278,8 @@ unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
     // returned above and must not inflate `unique_canonical`.
     if is_new_canonical {
         record_pso_unique_canonical(PsoStageKind::Mesh);
+        // Persistent-usage prewarm: enqueue only what a previous session actually bound.
+        crate::pipeline_usage::prewarm_mesh_from_journal(&dev.state.prewarm, &template, eager);
     }
     // `successful_mesh_psos` counts successful guest creates; it does not imply the host
     // pipeline exists yet (see `pso_materialized_mesh`).

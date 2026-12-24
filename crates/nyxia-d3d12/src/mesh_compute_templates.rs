@@ -35,6 +35,7 @@ use crate::host_handle::{
 };
 use crate::pipeline::{MaterializeKind, create_host_mesh_pipeline};
 use crate::pipeline_flight::{FlightRole, SingleFlightMap};
+use crate::pipeline_usage::{UsageDigestBuilder, UsageStage, UsageTracker, note_usage_event};
 use crate::trace::{PsoPhaseTimer, PsoStageKind};
 
 /// Record the caller-observed stall of a demand materialization that had to compile or wait.
@@ -89,6 +90,36 @@ impl MeshPsoCanonicalKey {
             ps_subgroup_size: t.ps_subgroup_size,
         }
     }
+
+    /// Cross-session-stable usage digest: every field except the session-local
+    /// `RootSignatureId` handle, which is replaced by the root signature's content digest.
+    #[must_use]
+    pub(crate) fn usage_digest(&self, rs_content_digest: &[u8; 32]) -> [u8; 32] {
+        let Self {
+            root_signature: _,
+            ms_digest,
+            ps_digest,
+            render_targets,
+            depth_format,
+            depth,
+            raster,
+            sample_count,
+            ms_subgroup_size,
+            ps_subgroup_size,
+        } = self;
+        let mut b = UsageDigestBuilder::new(UsageStage::Mesh);
+        b.field("root_signature", rs_content_digest)
+            .field("ms", ms_digest)
+            .field("ps", ps_digest)
+            .debug_field("render_targets", render_targets)
+            .debug_field("depth_format", depth_format)
+            .debug_field("depth", depth)
+            .debug_field("raster", raster)
+            .debug_field("sample_count", sample_count)
+            .debug_field("ms_subgroup_size", ms_subgroup_size)
+            .debug_field("ps_subgroup_size", ps_subgroup_size);
+        b.finish()
+    }
 }
 
 /// Registry drop guard stored inside a canonically registered [`MeshPipelineTemplate`].
@@ -129,6 +160,8 @@ pub struct MeshPipelineTemplate {
     bound: AtomicBool,
     /// Removes this template's canonical-registry entry when the template drops.
     registry_guard: Option<MeshPsoRegistryGuard>,
+    /// Persistent usage-history identity (canonical templates created with a journal attached).
+    usage: Option<UsageTracker>,
     /// Shared ownership of the effective root signature (`base` or augmented with inline static
     /// samplers), dropping strictly after `flight`.
     pub owned_root_signature: Option<Arc<OwnedRootSignature>>,
@@ -167,6 +200,7 @@ impl MeshPipelineTemplate {
             inspect_meta: Mutex::new(inspect_meta),
             bound: AtomicBool::new(false),
             registry_guard: None,
+            usage: None,
             owned_root_signature,
         }
     }
@@ -203,12 +237,55 @@ impl MeshPipelineTemplate {
 
     /// Intern this fully built candidate in `registry`: returns the live canonical template for
     /// its key (this candidate is discarded) or registers it. The `bool` is `true` on a miss.
+    #[cfg(test)]
     pub(crate) fn intern(
         self,
         registry: &CanonicalRegistry<MeshPsoCanonicalKey, Self>,
     ) -> (Arc<Self>, bool) {
+        self.intern_with_usage(registry, None)
+    }
+
+    /// [`Self::intern`], additionally attaching a persistent usage identity to a newly
+    /// registered canonical template when a journal is supplied and the effective root signature
+    /// carries a content digest.
+    pub(crate) fn intern_with_usage(
+        self,
+        registry: &CanonicalRegistry<MeshPsoCanonicalKey, Self>,
+        journal: Option<&Arc<crate::pipeline_usage::PipelineUsageJournal>>,
+    ) -> (Arc<Self>, bool) {
         let key = MeshPsoCanonicalKey::from_template(&self);
-        registry.intern(key, self, |t, guard| t.set_registry_guard(guard))
+        let usage_key = journal.map(|_| key.clone());
+        let journal = journal.cloned();
+        registry.intern(key, self, move |t, guard| {
+            t.set_registry_guard(guard);
+            if let (Some(journal), Some(usage_key), Some(rs)) =
+                (journal, usage_key, t.root_signature_content_digest())
+            {
+                t.usage = Some(UsageTracker::new(
+                    &journal,
+                    usage_key.usage_digest(&rs),
+                    UsageStage::Mesh,
+                ));
+            }
+        })
+    }
+
+    pub(crate) fn usage_tracker(&self) -> Option<&UsageTracker> {
+        self.usage.as_ref()
+    }
+
+    /// Content digest of the effective root signature, when its owner carries one.
+    #[must_use]
+    pub(crate) fn root_signature_content_digest(&self) -> Option<[u8; 32]> {
+        self.owned_root_signature
+            .as_ref()
+            .and_then(|owner| owner.content_digest())
+    }
+
+    fn note_usage(&self, kind: MaterializeKind, role: FlightRole) {
+        if let Some(tracker) = self.usage.as_ref() {
+            note_usage_event(tracker, 0, kind, role);
+        }
     }
 
     /// Whether the host pipeline has been materialized.
@@ -245,6 +322,7 @@ impl MeshPipelineTemplate {
     /// owner (standalone lists or unit tests) should use [`Self::get_or_create_owned`].
     pub fn get_or_create(&self, host: &dyn HostGpu) -> GpuResult<GraphicsPipelineId> {
         if let Some(owned) = self.flight.get(&()) {
+            self.note_usage(MaterializeKind::Demand, FlightRole::Hit);
             return Ok(owned.id());
         }
         let Some(rs_owner) = self.owned_root_signature.as_ref() else {
@@ -309,6 +387,9 @@ impl MeshPipelineTemplate {
             )))
         });
         record_demand_stall(kind, started, &result);
+        if let Ok((_, role)) = &result {
+            self.note_usage(kind, *role);
+        }
         result
     }
 
@@ -356,6 +437,22 @@ impl ComputePsoCanonicalKey {
             cs_subgroup_size: t.cs_subgroup_size,
         }
     }
+
+    /// Cross-session-stable usage digest: every field except the session-local
+    /// `RootSignatureId` handle, which is replaced by the root signature's content digest.
+    #[must_use]
+    pub(crate) fn usage_digest(&self, rs_content_digest: &[u8; 32]) -> [u8; 32] {
+        let Self {
+            root_signature: _,
+            cs_digest,
+            cs_subgroup_size,
+        } = self;
+        let mut b = UsageDigestBuilder::new(UsageStage::Compute);
+        b.field("root_signature", rs_content_digest)
+            .field("cs", cs_digest)
+            .debug_field("cs_subgroup_size", cs_subgroup_size);
+        b.finish()
+    }
 }
 
 /// Registry drop guard stored inside a canonically registered [`ComputePipelineTemplate`].
@@ -381,6 +478,8 @@ pub struct ComputePipelineTemplate {
     bound: AtomicBool,
     /// Removes this template's canonical-registry entry when the template drops.
     registry_guard: Option<ComputePsoRegistryGuard>,
+    /// Persistent usage-history identity (canonical templates created with a journal attached).
+    usage: Option<UsageTracker>,
     /// Shared ownership of the effective root signature, dropping strictly after `flight`.
     pub owned_root_signature: Option<Arc<OwnedRootSignature>>,
 }
@@ -403,6 +502,7 @@ impl ComputePipelineTemplate {
             inspect_ordinal,
             bound: AtomicBool::new(false),
             registry_guard: None,
+            usage: None,
             owned_root_signature,
         }
     }
@@ -431,12 +531,55 @@ impl ComputePipelineTemplate {
 
     /// Intern this fully built candidate in `registry`: returns the live canonical template for
     /// its key (this candidate is discarded) or registers it. The `bool` is `true` on a miss.
+    #[cfg(test)]
     pub(crate) fn intern(
         self,
         registry: &CanonicalRegistry<ComputePsoCanonicalKey, Self>,
     ) -> (Arc<Self>, bool) {
+        self.intern_with_usage(registry, None)
+    }
+
+    /// [`Self::intern`], additionally attaching a persistent usage identity to a newly
+    /// registered canonical template when a journal is supplied and the effective root signature
+    /// carries a content digest.
+    pub(crate) fn intern_with_usage(
+        self,
+        registry: &CanonicalRegistry<ComputePsoCanonicalKey, Self>,
+        journal: Option<&Arc<crate::pipeline_usage::PipelineUsageJournal>>,
+    ) -> (Arc<Self>, bool) {
         let key = ComputePsoCanonicalKey::from_template(&self);
-        registry.intern(key, self, |t, guard| t.set_registry_guard(guard))
+        let usage_key = journal.map(|_| key.clone());
+        let journal = journal.cloned();
+        registry.intern(key, self, move |t, guard| {
+            t.set_registry_guard(guard);
+            if let (Some(journal), Some(usage_key), Some(rs)) =
+                (journal, usage_key, t.root_signature_content_digest())
+            {
+                t.usage = Some(UsageTracker::new(
+                    &journal,
+                    usage_key.usage_digest(&rs),
+                    UsageStage::Compute,
+                ));
+            }
+        })
+    }
+
+    pub(crate) fn usage_tracker(&self) -> Option<&UsageTracker> {
+        self.usage.as_ref()
+    }
+
+    /// Content digest of the effective root signature, when its owner carries one.
+    #[must_use]
+    pub(crate) fn root_signature_content_digest(&self) -> Option<[u8; 32]> {
+        self.owned_root_signature
+            .as_ref()
+            .and_then(|owner| owner.content_digest())
+    }
+
+    fn note_usage(&self, kind: MaterializeKind, role: FlightRole) {
+        if let Some(tracker) = self.usage.as_ref() {
+            note_usage_event(tracker, 0, kind, role);
+        }
     }
 
     /// Whether the host pipeline has been materialized.
@@ -501,6 +644,9 @@ impl ComputePipelineTemplate {
             )))
         });
         record_demand_stall(kind, started, &result);
+        if let Ok((_, role)) = &result {
+            self.note_usage(kind, *role);
+        }
         result
     }
 

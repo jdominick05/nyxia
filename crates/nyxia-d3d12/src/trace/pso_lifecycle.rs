@@ -30,6 +30,12 @@
 //!   pipeline already materialized (or being compiled by a demand bind) and so coalesced into
 //!   one compile, `dropped` jobs were refused because the bounded queue was full (or shut down),
 //!   and `failed` jobs hit a host compile error (a later demand bind retries and latches it).
+//! * `usage_journal_*`: persistent usage-history accounting (counts only, no digests or paths).
+//!   `loaded` entries were read from the journal file, `matched_on_create` newly created canonical
+//!   templates had a record, `prewarm_enqueued` journal-driven jobs entered the prewarm queue,
+//!   `prewarmed_before_bind` journal-prewarmed pipelines were already compiled at their first bind,
+//!   `prewarmed_unused` is the live gauge of journal-prewarmed pipelines not (yet) bound, and
+//!   `unexpected_demand_compiles` counts demand compiles the non-empty journal did not predict.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -123,6 +129,12 @@ pub struct PsoLifecycleCounters {
     prewarm_deduped_or_already_ready: AtomicU64,
     prewarm_dropped: AtomicU64,
     prewarm_failed: AtomicU64,
+    usage_journal_loaded: AtomicU64,
+    usage_journal_matched_on_create: AtomicU64,
+    usage_journal_prewarm_enqueued: AtomicU64,
+    usage_journal_prewarmed_before_bind: AtomicU64,
+    usage_journal_prewarmed_unused: AtomicU64,
+    usage_journal_unexpected_demand_compiles: AtomicU64,
 }
 
 /// Plain-data snapshot of [`PsoLifecycleCounters`]. Per-stage arrays are indexed
@@ -161,6 +173,18 @@ pub struct PsoLifecycleSnapshot {
     pub prewarm_dropped: u64,
     /// Prewarm jobs whose host compile failed.
     pub prewarm_failed: u64,
+    /// Usage-journal entries loaded from the persisted file at device attach.
+    pub usage_journal_loaded: u64,
+    /// Newly created canonical templates the journal had a record for.
+    pub usage_journal_matched_on_create: u64,
+    /// Journal-driven prewarm jobs accepted into the bounded queue.
+    pub usage_journal_prewarm_enqueued: u64,
+    /// Journal-prewarmed pipelines that were already compiled when first bound.
+    pub usage_journal_prewarmed_before_bind: u64,
+    /// Journal-prewarmed pipelines compiled but not (yet) bound this session (live gauge).
+    pub usage_journal_prewarmed_unused: u64,
+    /// Demand compiles of pipelines the loaded (non-empty) journal did not predict.
+    pub usage_journal_unexpected_demand_compiles: u64,
 }
 
 const fn sub3(a: [u64; 3], b: [u64; 3]) -> [u64; 3] {
@@ -224,6 +248,23 @@ impl PsoLifecycleSnapshot {
                 .prewarm_dropped
                 .saturating_sub(baseline.prewarm_dropped),
             prewarm_failed: self.prewarm_failed.saturating_sub(baseline.prewarm_failed),
+            usage_journal_loaded: self
+                .usage_journal_loaded
+                .saturating_sub(baseline.usage_journal_loaded),
+            usage_journal_matched_on_create: self
+                .usage_journal_matched_on_create
+                .saturating_sub(baseline.usage_journal_matched_on_create),
+            usage_journal_prewarm_enqueued: self
+                .usage_journal_prewarm_enqueued
+                .saturating_sub(baseline.usage_journal_prewarm_enqueued),
+            usage_journal_prewarmed_before_bind: self
+                .usage_journal_prewarmed_before_bind
+                .saturating_sub(baseline.usage_journal_prewarmed_before_bind),
+            // Live gauge: the delta keeps the current value like `demand_compile_us_max`.
+            usage_journal_prewarmed_unused: self.usage_journal_prewarmed_unused,
+            usage_journal_unexpected_demand_compiles: self
+                .usage_journal_unexpected_demand_compiles
+                .saturating_sub(baseline.usage_journal_unexpected_demand_compiles),
         }
     }
 }
@@ -253,6 +294,12 @@ impl PsoLifecycleCounters {
             prewarm_deduped_or_already_ready: AtomicU64::new(0),
             prewarm_dropped: AtomicU64::new(0),
             prewarm_failed: AtomicU64::new(0),
+            usage_journal_loaded: AtomicU64::new(0),
+            usage_journal_matched_on_create: AtomicU64::new(0),
+            usage_journal_prewarm_enqueued: AtomicU64::new(0),
+            usage_journal_prewarmed_before_bind: AtomicU64::new(0),
+            usage_journal_prewarmed_unused: AtomicU64::new(0),
+            usage_journal_unexpected_demand_compiles: AtomicU64::new(0),
         }
     }
 
@@ -326,6 +373,66 @@ impl PsoLifecycleCounters {
         self.prewarm_failed.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Add `n` entries loaded from the persisted usage journal.
+    pub fn add_usage_journal_loaded(&self, n: u64) {
+        self.usage_journal_loaded.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Count one newly created canonical template matched by the usage journal.
+    pub fn add_usage_journal_matched_on_create(&self) {
+        self.usage_journal_matched_on_create
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one journal-driven prewarm job accepted into the bounded queue.
+    pub fn add_usage_journal_prewarm_enqueued(&self) {
+        self.usage_journal_prewarm_enqueued
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A journal-enqueued prewarm job led a compile that no bind has used yet: raise the
+    /// prewarmed-but-unused gauge.
+    pub fn add_usage_journal_prewarm_compiled(&self) {
+        self.usage_journal_prewarmed_unused
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A journal-prewarmed pipeline was bound for the first time: count it as prewarmed before
+    /// bind and lower the prewarmed-but-unused gauge.
+    pub fn add_usage_journal_prewarmed_before_bind(&self) {
+        self.usage_journal_prewarmed_before_bind
+            .fetch_add(1, Ordering::Relaxed);
+        self.sub_usage_journal_prewarmed_unused();
+    }
+
+    /// Take back one speculative [`Self::add_usage_journal_prewarm_compiled`] increment (the
+    /// compile turned out to be a repeat, or the pipeline was already bound).
+    pub fn add_usage_journal_prewarm_revoked(&self) {
+        self.sub_usage_journal_prewarmed_unused();
+    }
+
+    /// Saturating decrement of the prewarmed-but-unused gauge.
+    fn sub_usage_journal_prewarmed_unused(&self) {
+        let mut current = self.usage_journal_prewarmed_unused.load(Ordering::Relaxed);
+        while current > 0 {
+            match self.usage_journal_prewarmed_unused.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(seen) => current = seen,
+            }
+        }
+    }
+
+    /// Count one demand compile the loaded journal did not predict.
+    pub fn add_usage_journal_unexpected_demand_compile(&self) {
+        self.usage_journal_unexpected_demand_compiles
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Capture a plain-data snapshot.
     #[must_use]
     pub fn snapshot(&self) -> PsoLifecycleSnapshot {
@@ -350,6 +457,22 @@ impl PsoLifecycleCounters {
                 .load(Ordering::Acquire),
             prewarm_dropped: self.prewarm_dropped.load(Ordering::Acquire),
             prewarm_failed: self.prewarm_failed.load(Ordering::Acquire),
+            usage_journal_loaded: self.usage_journal_loaded.load(Ordering::Acquire),
+            usage_journal_matched_on_create: self
+                .usage_journal_matched_on_create
+                .load(Ordering::Acquire),
+            usage_journal_prewarm_enqueued: self
+                .usage_journal_prewarm_enqueued
+                .load(Ordering::Acquire),
+            usage_journal_prewarmed_before_bind: self
+                .usage_journal_prewarmed_before_bind
+                .load(Ordering::Acquire),
+            usage_journal_prewarmed_unused: self
+                .usage_journal_prewarmed_unused
+                .load(Ordering::Acquire),
+            usage_journal_unexpected_demand_compiles: self
+                .usage_journal_unexpected_demand_compiles
+                .load(Ordering::Acquire),
         }
     }
 
@@ -380,6 +503,16 @@ impl PsoLifecycleCounters {
             .store(0, Ordering::Release);
         self.prewarm_dropped.store(0, Ordering::Release);
         self.prewarm_failed.store(0, Ordering::Release);
+        for c in [
+            &self.usage_journal_loaded,
+            &self.usage_journal_matched_on_create,
+            &self.usage_journal_prewarm_enqueued,
+            &self.usage_journal_prewarmed_before_bind,
+            &self.usage_journal_prewarmed_unused,
+            &self.usage_journal_unexpected_demand_compiles,
+        ] {
+            c.store(0, Ordering::Release);
+        }
     }
 }
 
@@ -458,6 +591,53 @@ pub fn record_pso_prewarm_dropped() {
 /// Count one failed prewarm compile on the process-global counters.
 pub fn record_pso_prewarm_failed() {
     gpu_execution_milestones().pso.add_prewarm_failed();
+}
+
+/// Add `n` loaded usage-journal entries on the process-global counters.
+pub fn record_usage_journal_loaded(n: u64) {
+    gpu_execution_milestones().pso.add_usage_journal_loaded(n);
+}
+
+/// Count one newly created canonical template matched by the usage journal.
+pub fn record_usage_journal_matched_on_create() {
+    gpu_execution_milestones()
+        .pso
+        .add_usage_journal_matched_on_create();
+}
+
+/// Count one journal-driven prewarm job accepted into the bounded queue.
+pub fn record_usage_journal_prewarm_enqueued() {
+    gpu_execution_milestones()
+        .pso
+        .add_usage_journal_prewarm_enqueued();
+}
+
+/// A journal-enqueued prewarm job led a compile that no bind has used yet.
+pub fn record_usage_journal_prewarm_compiled() {
+    gpu_execution_milestones()
+        .pso
+        .add_usage_journal_prewarm_compiled();
+}
+
+/// Take back one speculative prewarm-compiled gauge increment.
+pub fn record_usage_journal_prewarm_revoked() {
+    gpu_execution_milestones()
+        .pso
+        .add_usage_journal_prewarm_revoked();
+}
+
+/// A journal-prewarmed pipeline was bound for the first time.
+pub fn record_usage_journal_prewarmed_before_bind() {
+    gpu_execution_milestones()
+        .pso
+        .add_usage_journal_prewarmed_before_bind();
+}
+
+/// Count one demand compile the loaded journal did not predict.
+pub fn record_usage_journal_unexpected_demand_compile() {
+    gpu_execution_milestones()
+        .pso
+        .add_usage_journal_unexpected_demand_compile();
 }
 
 /// Which timer a [`PsoPhaseTimer`] feeds.

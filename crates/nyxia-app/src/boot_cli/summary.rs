@@ -10,7 +10,7 @@ use crate::boot_summary::{
     UploadFlushSummary, VkPipelineFeedbackSummary, Wave67StderrTelemetry, XboxExtSlotSummary,
     dstorage_telemetry_delta, xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
 };
-use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver};
+use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver, UsageJournalSaver};
 use nyxia_d3d12::SessionHostGpu;
 use nyxia_hle::lookup_module_base_for_pc;
 
@@ -87,6 +87,7 @@ pub(super) struct SessionHostShutdownGuard {
     pub(super) renderdoc_target_guard: Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
     pub(super) pipeline_cache_saver: Option<PipelineCacheSaver>,
     pub(super) shader_cache_saver: Option<ShaderCacheSaver>,
+    pub(super) usage_saver: Option<UsageJournalSaver>,
     pub(super) shader_cache_out: Option<Arc<std::sync::Mutex<Option<ShaderCacheSummary>>>>,
     pub(super) quiesce: bool,
 }
@@ -102,6 +103,10 @@ impl SessionHostShutdownGuard {
             } else {
                 host.shutdown_quiesce(quiesce);
             }
+        }
+        if let Some(mut saver) = self.usage_saver.take() {
+            // Tiny and GPU-independent: persist the bind history before the larger caches.
+            saver.save_once();
         }
         if let Some(mut saver) = self.shader_cache_saver.take() {
             saver.save_once();
@@ -394,6 +399,14 @@ pub(crate) fn milestones_summary_from_snapshot(
         pso_prewarm_deduped_or_already_ready: snapshot.pso.prewarm_deduped_or_already_ready,
         pso_prewarm_dropped: snapshot.pso.prewarm_dropped,
         pso_prewarm_failed: snapshot.pso.prewarm_failed,
+        usage_journal_loaded: snapshot.pso.usage_journal_loaded,
+        usage_journal_matched_on_create: snapshot.pso.usage_journal_matched_on_create,
+        usage_journal_prewarm_enqueued: snapshot.pso.usage_journal_prewarm_enqueued,
+        usage_journal_prewarmed_before_bind: snapshot.pso.usage_journal_prewarmed_before_bind,
+        usage_journal_prewarmed_unused: snapshot.pso.usage_journal_prewarmed_unused,
+        usage_journal_unexpected_demand_compiles: snapshot
+            .pso
+            .usage_journal_unexpected_demand_compiles,
     }
 }
 
@@ -730,6 +743,7 @@ mod tests {
             renderdoc_target_guard: None,
             pipeline_cache_saver: Some(pipeline_saver),
             shader_cache_saver: Some(shader_saver),
+            usage_saver: None,
             shader_cache_out: Some(Arc::clone(&shader_out)),
             quiesce: true,
         };

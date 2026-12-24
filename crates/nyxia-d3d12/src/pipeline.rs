@@ -26,6 +26,7 @@ use crate::host_handle::{
 };
 pub use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
 use crate::pipeline_flight::{FlightRole, SingleFlightMap};
+use crate::pipeline_usage::{UsageTracker, note_usage_event, topology_code};
 use crate::root_sig::RootParamMeta;
 use crate::trace::{
     PsoPhaseTimer, PsoStageKind, PsoTraceStage, record_vertex_subgroup_fallback,
@@ -221,6 +222,9 @@ pub struct GraphicsVariantCache {
     bound: AtomicBool,
     /// Removes this template's canonical-registry entry when the template drops.
     registry_guard: Option<GraphicsPsoRegistryGuard>,
+    /// Persistent usage-history identity (only for canonically registered templates created
+    /// while a usage journal is attached).
+    usage: Option<UsageTracker>,
 }
 
 impl Default for GraphicsVariantCache {
@@ -238,6 +242,7 @@ impl GraphicsVariantCache {
             inspect: Mutex::new(InspectRegistration::default()),
             bound: AtomicBool::new(false),
             registry_guard: None,
+            usage: None,
         }
     }
 
@@ -261,11 +266,20 @@ impl GraphicsVariantCache {
             }),
             bound: AtomicBool::new(false),
             registry_guard: None,
+            usage: None,
         }
     }
 
     pub(crate) fn set_registry_guard(&mut self, guard: GraphicsPsoRegistryGuard) {
         self.registry_guard = Some(guard);
+    }
+
+    pub(crate) fn set_usage_tracker(&mut self, tracker: UsageTracker) {
+        self.usage = Some(tracker);
+    }
+
+    pub(crate) fn usage_tracker(&self) -> Option<&UsageTracker> {
+        self.usage.as_ref()
     }
 
     /// Number of host pipeline variants materialized so far.
@@ -314,6 +328,7 @@ impl GraphicsPipelineTemplate {
         topology: PrimitiveTopology,
     ) -> GpuResult<GraphicsPipelineId> {
         if let Some(owned) = self.variants.flights.get(&topology) {
+            self.note_usage(topology, MaterializeKind::Demand, FlightRole::Hit);
             return Ok(owned.id());
         }
         let Some(rs_owner) = self.owned_root_signature.as_ref() else {
@@ -412,7 +427,26 @@ impl GraphicsPipelineTemplate {
                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             );
         }
+        if let Ok((_, role)) = &result {
+            self.note_usage(topology, kind, *role);
+        }
         result
+    }
+
+    /// Feed the persistent usage journal after a successful materialization (no journal or
+    /// template lock is held here, and the host create has already finished).
+    fn note_usage(&self, topology: PrimitiveTopology, kind: MaterializeKind, role: FlightRole) {
+        if let Some(tracker) = self.variants.usage_tracker() {
+            note_usage_event(tracker, topology_code(topology), kind, role);
+        }
+    }
+
+    /// Content digest of the effective root signature, when its owner carries one.
+    #[must_use]
+    pub(crate) fn root_signature_content_digest(&self) -> Option<[u8; 32]> {
+        self.owned_root_signature
+            .as_ref()
+            .and_then(|owner| owner.content_digest())
     }
 
     /// Create the host pipeline for `topology` (never called with any lock held).
