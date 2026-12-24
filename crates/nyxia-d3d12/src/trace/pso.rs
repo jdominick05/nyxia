@@ -549,10 +549,24 @@ pub fn classify_shader_bridge_error(
         crate::shader::ShaderBridgeError::UnsupportedDxil(msg) => {
             (PsoFailureCategory::UnsupportedDxil, *msg)
         }
-        crate::shader::ShaderBridgeError::Gfx10Spv(_) => {
-            // Static string only: avoids leaking dynamic internal IR/register/offset text.
-            (PsoFailureCategory::Gfx10SpvError, "gfx10_spv_error")
-        }
+        crate::shader::ShaderBridgeError::Gfx10Spv(inner) => (
+            PsoFailureCategory::Gfx10SpvError,
+            gfx10_shader_error_label(inner),
+        ),
+    }
+}
+
+/// Static, privacy-safe label for a `gfx10-spv` translator error.
+///
+/// Returns only the upstream `&'static str` sentence (never the byte offset or any dynamic
+/// text), so the result is safe for trace lines and `frame_inspect.json`.
+#[must_use]
+pub(crate) fn gfx10_shader_error_label(err: &gfx10_spv::ShaderError) -> &'static str {
+    match err {
+        gfx10_spv::ShaderError::NotDxbc => "not a DXBC container",
+        gfx10_spv::ShaderError::Malformed(msg) => msg,
+        gfx10_spv::ShaderError::Isa { reason, .. } => reason,
+        gfx10_spv::ShaderError::Unsupported { what, .. } => what,
     }
 }
 

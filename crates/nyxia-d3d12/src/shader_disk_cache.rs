@@ -47,16 +47,16 @@
 //! - `chunk_blake3: [u8; 32]`
 //! followed by a single zstd level-1 frame of v4-encoded entries.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::shader::{
-    CachedShaderEntry, CachedShaderErrorKind, InlineStaticSampler, ParamWidthsSpec, ShaderCache,
-    ShaderCacheKey, WalFileState,
+    CachedGfx10Error, CachedShaderEntry, CachedShaderErrorKind, InlineStaticSampler,
+    ParamWidthsSpec, ShaderCache, ShaderCacheKey, WalFileState,
 };
 
 include!(concat!(env!("OUT_DIR"), "/shader_cache_fingerprint.rs"));
@@ -117,6 +117,16 @@ const DECOMPRESS_SCRATCH_BYTES: usize = 64 * 1024;
 
 /// Maximum cached error message length stored per `Failed` entry.
 const MAX_CACHED_ERROR_MSG_BYTES: usize = 4096;
+
+/// Maximum distinct recovered failure labels interned process-wide (bounds leaks from
+/// tampered cache files; upstream literal sets are in the hundreds).
+const MAX_INTERNED_FAILURE_LABELS: usize = 512;
+
+/// Maximum byte length of one recoverable failure label.
+const MAX_FAILURE_LABEL_BYTES: usize = 256;
+
+/// Maximum hex digits accepted for the `GFX10 code at 0x<hex>` offset prefix.
+const MAX_GFX10_OFFSET_HEX_DIGITS: usize = 16;
 
 /// Maximum inline static samplers stored per `Compiled` entry.
 const MAX_INLINE_STATIC_SAMPLERS: usize = 4096;
@@ -1395,7 +1405,7 @@ fn decode_chunk_entries(
                 let Ok(message) = std::str::from_utf8(msg_bytes) else {
                     return Err(ShaderDiskCacheLoadStatus::Corrupt);
                 };
-                CachedShaderEntry::from_disk_failure(kind, message.to_owned())
+                recover_failed_entry(kind, message)
             }
             _ => return Err(ShaderDiskCacheLoadStatus::Corrupt),
         };
@@ -1410,6 +1420,102 @@ fn decode_chunk_entries(
     }
 
     Ok(entries)
+}
+
+/// Process-wide registry of recovered failure labels.
+fn failure_label_registry() -> &'static Mutex<HashSet<&'static str>> {
+    static REGISTRY: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Intern `label` into `set`, returning the `'static` copy.
+///
+/// Rejects empty, oversized, or control-character-bearing labels and refuses new distinct
+/// labels once `cap` entries exist, so a tampered cache cannot grow the leak unboundedly.
+fn intern_label_in(
+    set: &mut HashSet<&'static str>,
+    label: &str,
+    cap: usize,
+) -> Option<&'static str> {
+    if label.is_empty()
+        || label.len() > MAX_FAILURE_LABEL_BYTES
+        || label.chars().any(char::is_control)
+    {
+        return None;
+    }
+    if let Some(existing) = set.get(label) {
+        return Some(*existing);
+    }
+    if set.len() >= cap {
+        return None;
+    }
+    let leaked: &'static str = Box::leak(label.to_owned().into_boxed_str());
+    set.insert(leaked);
+    Some(leaked)
+}
+
+fn intern_failure_label(label: &str) -> Option<&'static str> {
+    let mut guard = failure_label_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    intern_label_in(&mut guard, label, MAX_INTERNED_FAILURE_LABELS)
+}
+
+/// Recover a [`CachedGfx10Error`] from the pinned `gfx10_spv::ShaderError` `Display` text.
+///
+/// The offset is discarded (`0`); unrecognized shapes return `None`.
+fn parse_gfx10_display(
+    message: &str,
+    intern: &mut dyn FnMut(&str) -> Option<&'static str>,
+) -> Option<CachedGfx10Error> {
+    if message == "not a DXBC container" {
+        return Some(CachedGfx10Error::NotDxbc);
+    }
+    if let Some(rest) = message.strip_prefix("malformed shader: ") {
+        return intern(rest).map(CachedGfx10Error::Malformed);
+    }
+    let rest = message.strip_prefix("GFX10 code at 0x")?;
+    let (digits, rest) = rest.split_once(": ")?;
+    if digits.is_empty()
+        || digits.len() > MAX_GFX10_OFFSET_HEX_DIGITS
+        || !digits.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    if let Some(what) = rest.strip_suffix(" is not supported") {
+        return intern(what).map(|what| CachedGfx10Error::Unsupported { offset: 0, what });
+    }
+    intern(rest).map(|reason| CachedGfx10Error::Isa { offset: 0, reason })
+}
+
+/// Rebuild a disk-loaded `Failed` entry, recovering the exact static label when the stored
+/// message has a recognized shape and falling back to the generic cached labels otherwise.
+fn recover_failed_entry(kind: CachedShaderErrorKind, message: &str) -> CachedShaderEntry {
+    match kind {
+        CachedShaderErrorKind::Malformed
+        | CachedShaderErrorKind::Unsupported
+        | CachedShaderErrorKind::UnsupportedDxil => {
+            if let Some(label) = intern_failure_label(message) {
+                return CachedShaderEntry::Failed {
+                    kind,
+                    message: message.to_owned(),
+                    static_label: Some(label),
+                    gfx10_error: None,
+                };
+            }
+        }
+        CachedShaderErrorKind::Gfx10Spv => {
+            if let Some(err) = parse_gfx10_display(message, &mut intern_failure_label) {
+                return CachedShaderEntry::Failed {
+                    kind,
+                    message: message.to_owned(),
+                    static_label: None,
+                    gfx10_error: Some(err),
+                };
+            }
+        }
+    }
+    CachedShaderEntry::from_disk_failure(kind, message.to_owned())
 }
 
 fn copy_le_bytes_to_u32_vec(word_bytes: &[u8], word_count: usize, out: &mut Vec<u32>) {
@@ -2499,6 +2605,286 @@ mod tests {
             &compressed,
             uncompressed_len,
         )
+    }
+
+    #[test]
+    fn gfx10_shader_error_display_shapes_are_pinned() {
+        // Disk recovery parses these exact `Display` shapes; a pinned Gantry bump that changes
+        // them must fail here instead of silently degrading to generic cached labels.
+        assert_eq!(
+            gfx10_spv::ShaderError::NotDxbc.to_string(),
+            "not a DXBC container"
+        );
+        assert_eq!(
+            gfx10_spv::ShaderError::Malformed("pinned malformed msg").to_string(),
+            "malformed shader: pinned malformed msg"
+        );
+        assert_eq!(
+            gfx10_spv::ShaderError::Isa {
+                offset: 0xDEAD_BEEF,
+                reason: "pinned isa reason",
+            }
+            .to_string(),
+            "GFX10 code at 0xdeadbeef: pinned isa reason"
+        );
+        assert_eq!(
+            gfx10_spv::ShaderError::Unsupported {
+                offset: 0xDEAD_BEEF,
+                what: "pinned feature",
+            }
+            .to_string(),
+            "GFX10 code at 0xdeadbeef: pinned feature is not supported"
+        );
+    }
+
+    #[test]
+    fn intern_label_in_rejects_bad_labels_and_enforces_cap() {
+        let mut set = HashSet::new();
+        assert_eq!(intern_label_in(&mut set, "", 4), None);
+        assert_eq!(intern_label_in(&mut set, "bad\nlabel", 4), None);
+        assert_eq!(intern_label_in(&mut set, "bad\u{7f}label", 4), None);
+        let oversized = "x".repeat(MAX_FAILURE_LABEL_BYTES + 1);
+        assert_eq!(intern_label_in(&mut set, &oversized, 4), None);
+        let max_ok = "y".repeat(MAX_FAILURE_LABEL_BYTES);
+        assert_eq!(intern_label_in(&mut set, &max_ok, 4), Some(max_ok.as_str()));
+        assert!(set.len() == 1);
+
+        let first = intern_label_in(&mut set, "label one", 4).expect("interned");
+        let again = intern_label_in(&mut set, "label one", 4).expect("existing");
+        assert!(std::ptr::eq(first, again), "re-interning reuses the leak");
+        intern_label_in(&mut set, "label two", 4).expect("interned");
+        intern_label_in(&mut set, "label three", 4).expect("interned");
+        assert_eq!(set.len(), 4);
+        assert_eq!(intern_label_in(&mut set, "label four", 4), None);
+        // Existing labels still resolve once the cap is reached.
+        assert!(intern_label_in(&mut set, "label two", 4).is_some());
+        assert_eq!(set.len(), 4);
+    }
+
+    fn failed_parts(entry: &CachedShaderEntry) -> (Option<&'static str>, Option<CachedGfx10Error>) {
+        match entry {
+            CachedShaderEntry::Failed {
+                static_label,
+                gfx10_error,
+                ..
+            } => (*static_label, gfx10_error.clone()),
+            _ => panic!("expected Failed entry"),
+        }
+    }
+
+    #[test]
+    fn recover_failed_entry_parses_gfx10_display_shapes() {
+        let kind = CachedShaderErrorKind::Gfx10Spv;
+        let recovered = |msg: &str| failed_parts(&recover_failed_entry(kind, msg)).1;
+        assert_eq!(
+            recovered("not a DXBC container"),
+            Some(CachedGfx10Error::NotDxbc)
+        );
+        match recovered("malformed shader: recover malformed one") {
+            Some(CachedGfx10Error::Malformed(msg)) => assert_eq!(msg, "recover malformed one"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match recovered("GFX10 code at 0xdeadbeef: recover isa reason") {
+            Some(CachedGfx10Error::Isa { offset, reason }) => {
+                assert_eq!(offset, 0);
+                assert_eq!(reason, "recover isa reason");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match recovered("GFX10 code at 0x0: recover feature is not supported") {
+            Some(CachedGfx10Error::Unsupported { offset, what }) => {
+                assert_eq!(offset, 0);
+                assert_eq!(what, "recover feature");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recover_failed_entry_falls_back_to_generic_for_unrecognized_messages() {
+        let gfx10_bad = [
+            "",
+            "gfx10_spv_error",
+            "not a DXBC container ",
+            "malformed shader: ",
+            "malformed shader: bad\nline",
+            "GFX10 code at 0x: no digits",
+            "GFX10 code at 0xzz: not hex",
+            "GFX10 code at 1234: missing 0x",
+            "GFX10 code at 0x1ffffffffffffffff: too many digits",
+            "GFX10 code at 0xab: ",
+            "GFX10 code at 0xab:  is not supported",
+            "GFX10 code at 0xab: ctl\u{1b}char",
+            "GFX10 code at 0xab no separator",
+        ];
+        for msg in gfx10_bad {
+            let entry = recover_failed_entry(CachedShaderErrorKind::Gfx10Spv, msg);
+            assert_eq!(failed_parts(&entry), (None, None), "msg={msg:?}");
+            // Original message is preserved verbatim for the generic fallback.
+            match &entry {
+                CachedShaderEntry::Failed { message, .. } => assert_eq!(message, msg),
+                _ => unreachable!(),
+            }
+        }
+        let oversized = "z".repeat(MAX_FAILURE_LABEL_BYTES + 1);
+        for kind in [
+            CachedShaderErrorKind::Malformed,
+            CachedShaderErrorKind::Unsupported,
+            CachedShaderErrorKind::UnsupportedDxil,
+        ] {
+            for msg in ["", "tab\there", "nl\nhere", oversized.as_str()] {
+                let entry = recover_failed_entry(kind, msg);
+                assert_eq!(failed_parts(&entry), (None, None), "msg={msg:?}");
+            }
+        }
+        let oversized_gfx10 = format!("malformed shader: {oversized}");
+        let entry = recover_failed_entry(CachedShaderErrorKind::Gfx10Spv, &oversized_gfx10);
+        assert_eq!(failed_parts(&entry), (None, None));
+    }
+
+    #[test]
+    fn failed_entries_round_trip_exact_static_labels_through_disk() {
+        use crate::shader::{ShaderCompileOptions, ShaderCompileResult};
+        use crate::trace::{PsoFailureCategory, PsoTraceStage, classify_shader_bridge_error};
+
+        let cases: Vec<(ShaderBridgeError, PsoFailureCategory, &'static str)> = vec![
+            (
+                ShaderBridgeError::Malformed("rt malformed label"),
+                PsoFailureCategory::MalformedShader,
+                "rt malformed label",
+            ),
+            (
+                ShaderBridgeError::Unsupported("rt unsupported label"),
+                PsoFailureCategory::UnsupportedShader,
+                "rt unsupported label",
+            ),
+            (
+                ShaderBridgeError::UnsupportedDxil("rt unsupported dxil label"),
+                PsoFailureCategory::UnsupportedDxil,
+                "rt unsupported dxil label",
+            ),
+            (
+                ShaderBridgeError::Gfx10Spv(gfx10_spv::ShaderError::NotDxbc),
+                PsoFailureCategory::Gfx10SpvError,
+                "not a DXBC container",
+            ),
+            (
+                ShaderBridgeError::Gfx10Spv(gfx10_spv::ShaderError::Malformed(
+                    "rt gfx10 malformed",
+                )),
+                PsoFailureCategory::Gfx10SpvError,
+                "rt gfx10 malformed",
+            ),
+            (
+                ShaderBridgeError::Gfx10Spv(gfx10_spv::ShaderError::Isa {
+                    offset: 0xDEAD_BEEF,
+                    reason: "rt gfx10 isa reason",
+                }),
+                PsoFailureCategory::Gfx10SpvError,
+                "rt gfx10 isa reason",
+            ),
+            (
+                ShaderBridgeError::Gfx10Spv(gfx10_spv::ShaderError::Unsupported {
+                    offset: 0xDEAD_BEEF,
+                    what: "rt gfx10 feature",
+                }),
+                PsoFailureCategory::Gfx10SpvError,
+                "rt gfx10 feature",
+            ),
+        ];
+
+        let dir = unique_temp_dir("failed-label-roundtrip");
+        let path = dir.join("shaders.spvcache");
+        let blob = |i: usize| vec![0xA0 + i as u8, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let translate_with = |cache: &ShaderCache, i: usize, err: Option<ShaderBridgeError>| {
+            cache.get_or_compile_with_translator(
+                &blob(i),
+                ShaderStage::Compute,
+                None,
+                ShaderCompileOptions::default(),
+                1024,
+                |_| match err {
+                    Some(e) => Err(e),
+                    None => panic!("reloaded failure must be served from cache"),
+                },
+            )
+        };
+
+        let cache = ShaderCache::new();
+        let mut fresh_labels = Vec::new();
+        for (i, (err, cat, label)) in cases.into_iter().enumerate() {
+            let res: Result<ShaderCompileResult, ShaderBridgeError> =
+                translate_with(&cache, i, Some(err));
+            let err = res.err().expect("fresh failure");
+            assert_eq!(classify_shader_bridge_error(&err), (cat, label));
+            fresh_labels.push((cat, label));
+        }
+        cache.save_to_path(&path).expect("save cache");
+
+        let (reloaded, outcome) = ShaderCache::load_from_path(&path);
+        assert_eq!(outcome.status, ShaderDiskCacheLoadStatus::Loaded);
+        assert_eq!(outcome.loaded_failed as usize, fresh_labels.len());
+        for (i, (cat, label)) in fresh_labels.into_iter().enumerate() {
+            let err = translate_with(&reloaded, i, None)
+                .err()
+                .expect("cached failure");
+            assert_eq!(classify_shader_bridge_error(&err), (cat, label), "case {i}");
+            let (_, reason) = classify_shader_bridge_error(&err);
+            let info = crate::pipeline::UnavailablePsoInfo {
+                stage: PsoTraceStage::Compute,
+                ordinal: Some(1),
+                reason,
+            };
+            assert_eq!(info.reason, label, "case {i}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tampered_failed_labels_round_trip_to_generic_cached_labels() {
+        use crate::shader::ShaderCompileOptions;
+        use crate::trace::classify_shader_bridge_error;
+
+        let oversized: &'static str = "q".repeat(MAX_FAILURE_LABEL_BYTES + 1).leak();
+        let bad_labels: [&'static str; 3] = ["bad\nlabel", "ctl\u{1b}[0mlabel", oversized];
+        let dir = unique_temp_dir("failed-label-tamper");
+        let path = dir.join("shaders.spvcache");
+        let cache = ShaderCache::new();
+        for (i, label) in bad_labels.iter().enumerate() {
+            let blob = vec![0xB0 + i as u8, 0x01, 0x02, 0x03, 0x04];
+            let res = cache.get_or_compile_with_translator(
+                &blob,
+                ShaderStage::Compute,
+                None,
+                ShaderCompileOptions::default(),
+                1024,
+                |_| Err(ShaderBridgeError::Malformed(label)),
+            );
+            assert!(res.is_err());
+        }
+        cache.save_to_path(&path).expect("save cache");
+        let (reloaded, outcome) = ShaderCache::load_from_path(&path);
+        assert_eq!(outcome.status, ShaderDiskCacheLoadStatus::Loaded);
+        for i in 0..bad_labels.len() {
+            let blob = vec![0xB0 + i as u8, 0x01, 0x02, 0x03, 0x04];
+            let err = reloaded
+                .get_or_compile_with_translator(
+                    &blob,
+                    ShaderStage::Compute,
+                    None,
+                    ShaderCompileOptions::default(),
+                    1024,
+                    |_| panic!("reloaded failure must be served from cache"),
+                )
+                .err()
+                .expect("cached failure");
+            assert_eq!(
+                classify_shader_bridge_error(&err).1,
+                "cached malformed shader error",
+                "case {i}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
