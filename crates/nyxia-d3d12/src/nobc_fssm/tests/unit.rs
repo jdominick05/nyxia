@@ -83,12 +83,12 @@ fn spv_err_diag_deduper_isolates_stages_and_caps_samples_per_sig() {
     assert_eq!(MAX_FSSM_SPV_ERR_DIAG_LINES, 64);
     assert_eq!(MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG, 4);
 
-    let mk = |stage: ShaderStage, phase: &'static str, err: &str, sec: u32| {
+    let mk = |stage: ShaderStage, phase: &'static str, err: &str, op: &str, sec: u32| {
         let norm = normalize_spv_err_for_dedup(err);
         let s = stage_label(Some(stage));
         (
             (s, phase, err.to_string(), (sec, 0x100, 0x120, 0, 0, None)),
-            (s, phase, norm),
+            (s, phase, norm, op.to_string()),
         )
     };
 
@@ -96,7 +96,7 @@ fn spv_err_diag_deduper_isolates_stages_and_caps_samples_per_sig() {
     for sig in 0..16u32 {
         for sample in 1..=MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG {
             let err = format!("GFX10 code at 0x{:x}: cs_err_{sig}", sample * 0x10);
-            let (exact, sig_key) = mk(ShaderStage::Compute, "emit_compute", &err, sample);
+            let (exact, sig_key) = mk(ShaderStage::Compute, "emit_compute", &err, "s_nop", sample);
             assert_eq!(
                 deduper.try_acquire(Some(ShaderStage::Compute), exact, sig_key),
                 Some((sample, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG))
@@ -112,6 +112,7 @@ fn spv_err_diag_deduper_isolates_stages_and_caps_samples_per_sig() {
         ShaderStage::Compute,
         "emit_compute",
         "GFX10 code at 0x8: overflow",
+        "s_nop",
         1,
     );
     assert_eq!(
@@ -120,12 +121,12 @@ fn spv_err_diag_deduper_isolates_stages_and_caps_samples_per_sig() {
     );
 
     // Fragment still gets its full 64-line budget; 10 errors with the same
-    // normalized signature at different PCs cap at 4, leaving room for others.
+    // normalized signature and err_op at different PCs cap at 4, leaving room for others.
     assert!(!deduper.is_full(Some(ShaderStage::Fragment)));
     let mut emitted_same_sig = 0u32;
     for i in 1..=10u32 {
         let err = format!("GFX10 code at 0x{:x}: pc pointer read as data", i * 0x10);
-        let (exact, sig_key) = mk(ShaderStage::Fragment, "ir_build", &err, i);
+        let (exact, sig_key) = mk(ShaderStage::Fragment, "ir_build", &err, "s_mov_b64", i);
         let res = deduper.try_acquire(Some(ShaderStage::Fragment), exact.clone(), sig_key.clone());
         if i <= MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG {
             assert_eq!(res, Some((i, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG)));
@@ -145,11 +146,25 @@ fn spv_err_diag_deduper_isolates_stages_and_caps_samples_per_sig() {
         MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG
     );
 
+    // Same normalized message with a different err_op gets its own sample bucket.
+    let (diff_op_exact, diff_op_sig) = mk(
+        ShaderStage::Fragment,
+        "ir_build",
+        "GFX10 code at 0x10: pc pointer read as data",
+        "s_swappc_b64",
+        50,
+    );
+    assert_eq!(
+        deduper.try_acquire(Some(ShaderStage::Fragment), diff_op_exact, diff_op_sig),
+        Some((1, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG))
+    );
+
     // A distinct signature in Fragment emits cleanly with sample 1/4.
     let (distinct_exact, distinct_sig) = mk(
         ShaderStage::Fragment,
         "emit_fragment",
         "GFX10 code at 0x200: distinct fragment failure",
+        "v_add_f32",
         99,
     );
     assert_eq!(
@@ -164,7 +179,7 @@ fn spv_err_diag_deduper_isolates_stages_and_caps_samples_per_sig() {
             break;
         }
         let err = format!("GFX10 code at 0x4: frag_other_{sig}");
-        let (exact, sig_key) = mk(ShaderStage::Fragment, "emit_fragment", &err, sig);
+        let (exact, sig_key) = mk(ShaderStage::Fragment, "emit_fragment", &err, "s_nop", sig);
         if deduper
             .try_acquire(Some(ShaderStage::Fragment), exact, sig_key)
             .is_some()
@@ -177,7 +192,7 @@ fn spv_err_diag_deduper_isolates_stages_and_caps_samples_per_sig() {
 
     for i in 0..MAX_FSSM_SPV_ERR_DIAG_LINES {
         let err = format!("GFX10 code at 0x4: vert_err_{i}");
-        let (exact, sig_key) = mk(ShaderStage::Vertex, "emit_vertex", &err, i);
+        let (exact, sig_key) = mk(ShaderStage::Vertex, "emit_vertex", &err, "s_nop", i);
         assert_eq!(
             deduper.try_acquire(Some(ShaderStage::Vertex), exact, sig_key),
             Some((1, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG))
@@ -4093,4 +4108,403 @@ fn preselect_predicates_match_pure_gfx10_spv_gates_and_preserve_telemetry() {
     assert_eq!(after.approx_fallback_ok, before.approx_fallback_ok);
     assert_eq!(after.bvh_stub_fallback_ok, before.bvh_stub_fallback_ok);
     assert_eq!(after.approx_and_bvh_stub_ok, before.approx_and_bvh_stub_ok);
+}
+
+#[test]
+fn extract_fssm_ext_diag_hdr_100_160_clamps_to_code_off_and_0x160() {
+    let make_raw = |code_off: usize, total_len: usize| -> Vec<u8> {
+        let mut raw = vec![0u8; total_len];
+        for off in (0x100..total_len.min(0x180)).step_by(4) {
+            let val = 0x5000_0000u32 + ((off - 0x100) / 4) as u32;
+            raw[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        if code_off + 4 <= total_len {
+            raw[code_off..code_off + 4].copy_from_slice(&0xDEAD_C0DEu32.to_le_bytes());
+        }
+        raw
+    };
+
+    // Minimal 0xF0 and 0x100 headers yield an empty window and never read ISA.
+    for code_off in [0xF0usize, 0x100usize] {
+        let raw = make_raw(code_off, 0x140);
+        let hdr = FssmDiagHeader::from_raw(&raw, 2, code_off, code_off + 4);
+        let ext = extract_fssm_ext_diag(hdr, &raw);
+        assert!(ext.hdr_100_160.is_empty(), "code_off=0x{code_off:x}");
+        assert!(!ext.hdr_100_160.contains("0xdeadc0de"));
+    }
+
+    // code_off == 0x140 clamps strictly before 0x140 (16 dwords, no sentinel).
+    let raw_140 = make_raw(0x140, 0x180);
+    let hdr_140 = FssmDiagHeader::from_raw(&raw_140, 3, 0x140, 0x144);
+    let ext_140 = extract_fssm_ext_diag(hdr_140, &raw_140);
+    let words_140: Vec<&str> = ext_140.hdr_100_160.split(',').collect();
+    assert_eq!(words_140.len(), 16);
+    assert_eq!(words_140[0], "0x50000000");
+    assert_eq!(words_140[15], "0x5000000f");
+    assert!(!ext_140.hdr_100_160.contains("0xdeadc0de"));
+
+    // code_off == 0x180 caps at 0x160 (24 dwords).
+    let raw_180 = make_raw(0x180, 0x1A0);
+    let hdr_180 = FssmDiagHeader::from_raw(&raw_180, 4, 0x180, 0x184);
+    let ext_180 = extract_fssm_ext_diag(hdr_180, &raw_180);
+    let words_180: Vec<&str> = ext_180.hdr_100_160.split(',').collect();
+    assert_eq!(words_180.len(), 24);
+    assert_eq!(words_180[0], "0x50000000");
+    assert_eq!(words_180[23], "0x50000017");
+
+    // raw.len() == 0x120 clamps to raw.len() even if code_off > 0x160.
+    let raw_short = make_raw(0x180, 0x120);
+    let hdr_short = FssmDiagHeader::from_raw(&raw_short, 4, 0x180, 0x184);
+    let ext_short = extract_fssm_ext_diag(hdr_short, &raw_short);
+    let words_short: Vec<&str> = ext_short.hdr_100_160.split(',').collect();
+    assert_eq!(words_short.len(), 8);
+    assert_eq!(words_short[7], "0x50000007");
+}
+
+#[test]
+fn collect_unmapped_vgpr_insts_tracks_direct_phi_and_movrel() {
+    let to_bytes =
+        |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let vop1 =
+        |op: u32, dst: u32, src0: u32| -> u32 { 0x7E00_0000 | (dst << 17) | (op << 9) | src0 };
+    let vop2 = |op: u32, dst: u32, vsrc1: u32, src0: u32| -> u32 {
+        (op << 25) | (dst << 17) | (vsrc1 << 9) | src0
+    };
+    let enc_exp = |target: u32, en: u32, done: bool, v: [u32; 4]| -> [u32; 2] {
+        [
+            0xF800_0000 | (u32::from(done) << 11) | (target << 4) | en,
+            v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24),
+        ]
+    };
+
+    // Direct read of unmapped v5, mapped v0 untouched, overwrite-only v6 ignored,
+    // and exp reading unmapped v7.
+    let mut isa = vec![
+        vop1(1, 6, 128),        // v_mov_b32 v6, 0 (dst old value is NOT a source read)
+        vop2(0x03, 10, 5, 256), // v_add_f32 v10, v0, v5
+    ];
+    isa.extend_from_slice(&enc_exp(0, 0x1, true, [7, 0, 0, 0]));
+    isa.push(S_ENDPGM);
+    let prog = ir::build(&to_bytes(&isa), false, 256).expect("build direct");
+    let insts = collect_unmapped_vgpr_insts(&prog, &[5, 6, 7]);
+    assert!(insts.contains(&"v_add_f32(v5)".to_string()), "{insts:?}");
+    assert!(insts.contains(&"exp(v7)".to_string()), "{insts:?}");
+    assert!(
+        !insts.iter().any(|s| s.contains("v6")),
+        "inactive-lane dst write should not appear: {insts:?}"
+    );
+    assert!(
+        !insts.iter().any(|s| s.contains("v0")),
+        "mapped v0 should not appear: {insts:?}"
+    );
+
+    // Phi-propagated read of unmapped v4 across a branch.
+    let phi_isa = [
+        0xBF84_0002u32,            // s_branch +2 (actually conditional via s_cbranch_scc0)
+        vop1(1, 4, 129),           // v_mov_b32 v4, 1
+        vop2(0x03, 8, 4, 256 + 4), // v_add_f32 v8, v4, v4
+        S_ENDPGM,
+    ];
+    let mut cbranch_isa = phi_isa;
+    cbranch_isa[0] = 0xBF84_0001u32; // s_cbranch_scc0 +1 -> skips v_mov_b32 v4, 1
+    let phi_prog = ir::build(&to_bytes(&cbranch_isa), false, 256).expect("build phi");
+    let phi_insts = collect_unmapped_vgpr_insts(&phi_prog, &[4]);
+    assert_eq!(phi_insts, vec!["v_add_f32(v4)".to_string()]);
+
+    // Indirect v_movrels_b32 reading unmapped v5 window element.
+    let movrel_isa = [
+        0x7E00_8705u32, // v_movrels_b32 v0, v5
+        S_ENDPGM,
+    ];
+    let movrel_prog = ir::build(&to_bytes(&movrel_isa), false, 256).expect("build movrel");
+    let movrel_insts = collect_unmapped_vgpr_insts(&movrel_prog, &[5]);
+    assert!(
+        movrel_insts
+            .iter()
+            .any(|s| s.starts_with("v_movrels_b32(") && s.contains("v5")),
+        "expected v_movrels_b32 referencing v5, got {movrel_insts:?}"
+    );
+}
+
+#[test]
+fn format_fssm_vgpr_diag_with_details_formats_mapped_unmapped_insts_and_bary() {
+    let mut raw = vec![0u8; 0x120];
+    raw[0x100..0x104].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    raw[0x110..0x114].copy_from_slice(&0xDEAD_C0DEu32.to_le_bytes());
+    let hdr = FssmDiagHeader::from_raw(&raw, 5, 0x110, 0x118);
+    let read: BTreeSet<u8> = [0, 1, 2, 5].into_iter().collect();
+    let inputs = vec![DxbcSignatureElement {
+        semantic_name: "TEXCOORD".to_string(),
+        semantic_index: 0,
+        system_value_type: 0,
+        component_type: 3,
+        register: 0,
+        mask: 0x3,
+        read_write_mask: 0x3,
+    }];
+    let mut mapped = HashMap::new();
+    mapped.insert(
+        0,
+        Input::Barycentric {
+            kind: Barycentric::PerspectiveCenter,
+            index: 0,
+        },
+    );
+    mapped.insert(
+        1,
+        Input::Barycentric {
+            kind: Barycentric::PerspectiveCenter,
+            index: 1,
+        },
+    );
+    let mapped_summary = format_mapped_vgprs_summary(&mapped);
+    assert_eq!(mapped_summary, "v0:Bary(PC,0),v1:Bary(PC,1)");
+    let insts = vec!["v_add_f32(v5)".to_string()];
+
+    // Vertex omits bary_i / bary_j.
+    let vs_line = format_fssm_vgpr_diag_with_details(
+        ShaderStage::Vertex,
+        "vertex_vgpr_unmapped",
+        &read,
+        &inputs,
+        hdr,
+        &raw,
+        &[2, 5],
+        "v0:VertexId",
+        &insts,
+        None,
+    );
+    assert!(vs_line.contains("hdr_100_160=[0x11223344,0x00000000,0x00000000,0x00000000]"));
+    assert!(!vs_line.contains("0xdeadc0de"));
+    assert!(vs_line.contains("unmapped=[v2,v5] mapped=[v0:VertexId] vgpr_insts=[v_add_f32(v5)]"));
+    assert!(!vs_line.contains("bary_i=") && !vs_line.contains("bary_j="));
+
+    // Fragment includes bary_i / bary_j.
+    let bi: BTreeSet<u8> = [0].into_iter().collect();
+    let bj: BTreeSet<u8> = [1].into_iter().collect();
+    let ps_line = format_fssm_vgpr_diag_with_details(
+        ShaderStage::Fragment,
+        "fragment_vgpr_unmapped",
+        &read,
+        &inputs,
+        hdr,
+        &raw,
+        &[2, 5],
+        &mapped_summary,
+        &insts,
+        Some((&bi, &bj)),
+    );
+    assert!(ps_line.contains("bary_i=[v0] bary_j=[v1]"));
+}
+
+#[test]
+fn extract_spv_err_op_window_center_and_boundary_edges() {
+    // Verify typed offset extraction for all ShaderError variants.
+    assert_eq!(
+        spv_err_offset(&gfx10_spv::ShaderError::Isa {
+            offset: 0x18,
+            reason: "bad"
+        }),
+        Some(0x18)
+    );
+    assert_eq!(
+        spv_err_offset(&gfx10_spv::ShaderError::Unsupported {
+            offset: 0x24,
+            what: "pc pointer read as data"
+        }),
+        Some(0x24)
+    );
+    assert_eq!(spv_err_offset(&gfx10_spv::ShaderError::NotDxbc), None);
+    assert_eq!(
+        spv_err_offset(&gfx10_spv::ShaderError::Malformed("x")),
+        None
+    );
+
+    // 12 instructions where index 5 is an 8-byte `exp` instruction.
+    let mut words = Vec::new();
+    for i in 0..5u32 {
+        words.push(S_NOP_0 + i);
+    }
+    let exp_off = words.len() * 4;
+    words.extend_from_slice(&[0xF800_08C1u32, 0x0000_0000u32]); // exp pos0, done
+    for i in 0..5u32 {
+        words.push(S_NOP_0 + i);
+    }
+    words.push(S_ENDPGM);
+    let isa: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let decoded = gfx10::decode(&isa).expect("decode 12 insts");
+    assert_eq!(decoded.len(), 12);
+
+    // Start boundary (center 0): [0..=4] -> 5 entries.
+    let w0 = extract_spv_err_op_window_from_decoded(&decoded, decoded[0].offset).unwrap();
+    assert_eq!(w0.err_op, "s_nop@0x0");
+    assert_eq!(w0.err_win.split(',').count(), 5);
+    assert!(w0.err_win.starts_with("s_nop@0x0,"));
+
+    // Middle + interior byte of 8-byte exp instruction (center 5): [1..=9] -> 9 entries.
+    let w5 = extract_spv_err_op_window_from_decoded(&decoded, exp_off + 4).unwrap();
+    assert_eq!(w5.err_op, format!("exp@0x{exp_off:x}"));
+    let w5_items: Vec<&str> = w5.err_win.split(',').collect();
+    assert_eq!(w5_items.len(), 9);
+    assert_eq!(w5_items[4], w5.err_op);
+
+    // End boundary (center 11): [7..=11] -> 5 entries.
+    let last_off = decoded[11].offset;
+    let w11 = extract_spv_err_op_window(&isa, Some(last_off)).unwrap();
+    assert_eq!(w11.err_op, format!("s_endpgm@0x{last_off:x}"));
+    let w11_items: Vec<&str> = w11.err_win.split(',').collect();
+    assert_eq!(w11_items.len(), 5);
+    assert_eq!(*w11_items.last().unwrap(), w11.err_op);
+
+    // Out-of-bounds offset and None yield None.
+    assert!(extract_spv_err_op_window(&isa, Some(isa.len() + 4)).is_none());
+    assert!(extract_spv_err_op_window(&isa, None).is_none());
+}
+
+#[test]
+fn format_fssm_exp_target_diag_and_fail_closed_validation() {
+    let mut raw = vec![0u8; 0x120];
+    raw[0x100..0x104].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+    raw[0x110..0x114].copy_from_slice(&0xDEAD_C0DEu32.to_le_bytes());
+    let hdr = FssmDiagHeader::from_raw(&raw, 6, 0x110, 0x118);
+    let osg = vec![DxbcSignatureElement {
+        semantic_name: "SV_Position".to_string(),
+        semantic_index: 0,
+        system_value_type: 1,
+        component_type: 3,
+        register: 0,
+        mask: 0xF,
+        read_write_mask: 0,
+    }];
+    let osg_summary = format_osg_summary(&osg);
+    let line = format_fssm_exp_target_diag(ShaderStage::Vertex, 13, &osg_summary, hdr, &raw);
+    assert_eq!(
+        line,
+        "[nyxia-d3d12] fssm_exp_target_diag stage=vertex target=13 osg=[SV_Position0:sv=1:r0:m0xf:rw0x0] hdr={sec=6,code_off=0x110,ud_off=0x0,ud_cnt=0} hdr_100_160=[0xcafebabe,0x00000000,0x00000000,0x00000000]"
+    );
+    assert!(!line.contains("0xdeadc0de"));
+
+    // Validation stays strictly fail-closed for vertex targets 9, 13, 14, 15.
+    let enc_exp = |target: u32| -> Vec<u8> {
+        [0xF800_0801u32 | (target << 4), 0x0000_0000u32, S_ENDPGM]
+            .into_iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect()
+    };
+    let dummy_unpacked = UnpackedFssm {
+        stage: Some(ShaderStage::Vertex),
+        xbch_version: XBCH_VERSION,
+        fssm_version: FSSM_VERSION,
+        body_len: raw.len().saturating_sub(16) as u32,
+        section_count: 6,
+        code_off: 0x110,
+        code_size: 0x0C,
+        code_end: 0x11C,
+        user_data: Vec::new(),
+        table1: Vec::new(),
+        raw: raw.clone(),
+        isa: Vec::new(),
+    };
+    for bad_target in [9u32, 13, 14, 15] {
+        let prog = ir::build(&enc_exp(bad_target), false, 256).expect("build bad exp");
+        let err = validate_stage_exports(&prog, ShaderStage::Vertex, &dummy_unpacked, &osg_summary);
+        assert!(
+            matches!(
+                err,
+                Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM unsupported exp target for stage"
+                ))
+            ),
+            "target {bad_target} should fail closed, got {err:?}"
+        );
+    }
+    for ok_target in [12u32, 32] {
+        let prog = ir::build(&enc_exp(ok_target), false, 256).expect("build ok exp");
+        assert!(
+            validate_stage_exports(&prog, ShaderStage::Vertex, &dummy_unpacked, &osg_summary)
+                .is_ok(),
+            "target {ok_target} should be accepted"
+        );
+    }
+}
+
+const FSSM_EXP_TARGET_CHILD_ENV: &str = "NYXIA_FSSM_EXP_TARGET_CHILD";
+
+#[test]
+fn fssm_exp_target_diag_child_runner() {
+    if std::env::var_os(FSSM_EXP_TARGET_CHILD_ENV).is_none() {
+        return;
+    }
+    let raw = vec![0u8; 0x110];
+    let dummy = UnpackedFssm {
+        stage: Some(ShaderStage::Vertex),
+        xbch_version: XBCH_VERSION,
+        fssm_version: FSSM_VERSION,
+        body_len: raw.len().saturating_sub(16) as u32,
+        section_count: 3,
+        code_off: 0x110,
+        code_size: 0,
+        code_end: 0x110,
+        user_data: Vec::new(),
+        table1: Vec::new(),
+        raw,
+        isa: Vec::new(),
+    };
+    let osg = "SV_Position0:sv=1:r0:m0xf:rw0x0";
+    // Emit target 13 twice (dedups to 1), target 9 once, and fragment target 10 once.
+    maybe_emit_fssm_exp_target_diag(ShaderStage::Vertex, 13, osg, &dummy);
+    maybe_emit_fssm_exp_target_diag(ShaderStage::Vertex, 13, osg, &dummy);
+    maybe_emit_fssm_exp_target_diag(ShaderStage::Vertex, 9, osg, &dummy);
+    maybe_emit_fssm_exp_target_diag(ShaderStage::Fragment, 10, osg, &dummy);
+}
+
+#[test]
+fn fssm_exp_target_diag_trace_enabled_dedups_and_disabled_emits_nothing() {
+    let exe = std::env::current_exe().expect("current test executable");
+    let disabled = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "nobc_fssm::tests::fssm_exp_target_diag_child_runner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FSSM_EXP_TARGET_CHILD_ENV, "1")
+        .env_remove("NYXIA_TRACE_D3D12")
+        .output()
+        .expect("spawn disabled child");
+    assert!(disabled.status.success());
+    let disabled_stderr = String::from_utf8_lossy(&disabled.stderr);
+    assert!(
+        !disabled_stderr.contains("fssm_exp_target_diag"),
+        "disabled trace emitted exp target diag:\n{disabled_stderr}"
+    );
+
+    let enabled = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "nobc_fssm::tests::fssm_exp_target_diag_child_runner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FSSM_EXP_TARGET_CHILD_ENV, "1")
+        .env("NYXIA_TRACE_D3D12", "1")
+        .output()
+        .expect("spawn enabled child");
+    assert!(enabled.status.success());
+    let enabled_stderr = String::from_utf8_lossy(&enabled.stderr);
+    let lines: Vec<&str> = enabled_stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_exp_target_diag "))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected 3 deduped lines:\n{enabled_stderr}"
+    );
+    assert!(lines[0].contains("stage=vertex target=13 osg=[SV_Position0:sv=1:r0:m0xf:rw0x0]"));
+    assert!(lines[1].contains("stage=vertex target=9 "));
+    assert!(lines[2].contains("stage=fragment target=10 "));
+    for line in lines {
+        assert!(line.contains("hdr_100_160=[0x00000000,0x00000000,0x00000000,0x00000000]"));
+    }
 }

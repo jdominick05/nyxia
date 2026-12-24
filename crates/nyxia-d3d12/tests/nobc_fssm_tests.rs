@@ -4111,7 +4111,7 @@ fn format_fssm_vgpr_diag_sanitizes_isg_and_formats_t1_skip_and_sample() {
     assert_eq!(
         line,
         format!(
-            "[nyxia-d3d12] fssm_vgpr_diag stage=vertex reason=vertex_vgpr_unmapped read_vgprs=[v0,v2,v5] isg=[POSITION0:sv=0:r0:m0xf:rw0xf,TEXCOORDbadname2:sv=0:r1:m0x3:rw0x1,?0:sv=6:r2:m0x1:rw0x1,ABCDEFGHIJKLMNOPQRSTUVWXYZ_012341:sv=0:r3:m0x7:rw0x3] hdr={{sec=4,code_off=0x110,ud_off=0x{ud_off:x},ud_cnt=1}} t1_cnt=1 t1_skip=3 t1_sample=[0x00006100,0x00006101,0x00006102,0x00006103,0x00006104]"
+            "[nyxia-d3d12] fssm_vgpr_diag stage=vertex reason=vertex_vgpr_unmapped read_vgprs=[v0,v2,v5] isg=[POSITION0:sv=0:r0:m0xf:rw0xf,TEXCOORDbadname2:sv=0:r1:m0x3:rw0x1,?0:sv=6:r2:m0x1:rw0x1,ABCDEFGHIJKLMNOPQRSTUVWXYZ_012341:sv=0:r3:m0x7:rw0x3] hdr={{sec=4,code_off=0x110,ud_off=0x{ud_off:x},ud_cnt=1}} hdr_100_160=[0x00000000,0x00000000,0x00000000,0x00000000] t1_cnt=1 t1_skip=3 t1_sample=[0x00006100,0x00006101,0x00006102,0x00006103,0x00006104]"
         )
     );
 
@@ -4238,7 +4238,9 @@ fn fssm_vgpr_diag_trace_enabled_dedups_and_caps_and_disabled_emits_nothing() {
     assert!(
         vgpr_lines[0].contains(
             "stage=vertex reason=vertex_vgpr_unmapped read_vgprs=[v1] isg=[POSITION0:sv=0:r0:m0xf:rw0xf] "
-        ),
+        ) && vgpr_lines[0].contains("unmapped=[v1] mapped=[v0:VertexId,v3:InstanceId")
+            && vgpr_lines[0].contains("vgpr_insts=[v_mov_b32(v1)]")
+            && !vgpr_lines[0].contains("bary_i="),
         "unexpected first vgpr diag line:\n{}",
         vgpr_lines[0]
     );
@@ -4253,7 +4255,7 @@ fn fssm_vgpr_diag_trace_enabled_dedups_and_caps_and_disabled_emits_nothing() {
     assert!(
         vgpr_lines.iter().any(|l| l.contains(
             "stage=fragment reason=fragment_vgpr_unmapped read_vgprs=[v2] isg=[TEXCOORD0:sv=0:r0:m0x3:rw0x3] "
-        )),
+        ) && l.contains("unmapped=[v2] mapped=[] vgpr_insts=[exp(v2)] bary_i=[] bary_j=[]")),
         "missing fragment vgpr diag line:\n{}",
         vgpr_lines.join("\n")
     );
@@ -6601,12 +6603,14 @@ fn fssm_spv_err_diag_trace_emits_deduped_sanitized_lines() {
         );
     }
     assert!(
-        err_lines[0].contains("stage=fragment phase=ir_build err=GFX10 code at 0x0: s_movrels_b32 is not supported hdr={"),
+        err_lines[0].contains("stage=fragment phase=ir_build err=GFX10 code at 0x0: s_movrels_b32 is not supported hdr={")
+            && err_lines[0].contains(" err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] sig_sample="),
         "unexpected ir_build line: {}",
         err_lines[0]
     );
     assert!(
-        err_lines[1].contains("stage=fragment phase=decode err=GFX10 code at 0x0:"),
+        err_lines[1].contains("stage=fragment phase=decode err=GFX10 code at 0x0:")
+            && !err_lines[1].contains(" err_op="),
         "unexpected decode line: {}",
         err_lines[1]
     );
@@ -7362,7 +7366,10 @@ fn fssm_compute_spv_err_diag_trace_emits_w64_probe_and_no_isa_dwords() {
     }
     assert!(
         err_lines[0].contains("stage=compute phase=ir_build ")
-            && err_lines[0].contains("local=[64,1,1] rsrc2=0x0000008a w64_ir=err("),
+            && err_lines[0].contains("local=[64,1,1] rsrc2=0x0000008a w64_ir=err(")
+            && err_lines[0].contains(
+                " err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] sig_sample="
+            ),
         "unexpected compute ir_build line: {}",
         err_lines[0]
     );
