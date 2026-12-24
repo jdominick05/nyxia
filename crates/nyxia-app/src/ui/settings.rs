@@ -1178,6 +1178,18 @@ impl NyxiaApp {
                         changed = true;
                     }
                     if ui
+                        .checkbox(
+                            &mut self.config.game_window.show_compilation_indicator,
+                            "Show shader compilation indicator",
+                        )
+                        .on_hover_text(
+                            "Live in-game pill while new shaders compile. The startup progress screen is always shown.",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
                         .checkbox(&mut self.config.game_window.always_on_top, "Always on top")
                         .changed()
                     {

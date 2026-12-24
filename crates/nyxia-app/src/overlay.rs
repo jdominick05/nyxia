@@ -13,6 +13,7 @@ use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS};
 
 use crate::bench::{BenchPage, BenchSuiteReport};
 use crate::config::MouseReleaseShortcut;
+use crate::game_window::CompilationPillState;
 use crate::input_mapping::InputMapping;
 use crate::native_surface::NativePresentStatus;
 use crate::perf_hud::PerfOverlayLevel;
@@ -93,6 +94,7 @@ pub struct OverlayAction {
     pub toggle_always_on_top: bool,
     pub toggle_preserve_aspect: bool,
     pub toggle_native_vulkan_present: bool,
+    pub toggle_compilation_indicator: bool,
     pub toggle_mouse_capture: bool,
     pub toggle_pause: bool,
     pub take_screenshot: bool,
@@ -119,6 +121,7 @@ pub struct OverlayParams<'a> {
     pub always_on_top: bool,
     pub preserve_aspect_ratio: bool,
     pub native_vulkan_present_enabled: bool,
+    pub show_compilation_indicator: bool,
     pub native_present_status: NativePresentStatus,
     pub mouse_capture_enabled: bool,
     pub mouse_captured: bool,
@@ -594,6 +597,14 @@ fn render_display_page(
     {
         action.toggle_native_vulkan_present = true;
     }
+    ui.add_space(4.0);
+    let mut pill = params.show_compilation_indicator;
+    if ui
+        .checkbox(&mut pill, "Show shader compilation indicator (in-game)")
+        .changed()
+    {
+        action.toggle_compilation_indicator = true;
+    }
     ui.label(
         RichText::new(format!("Status: {}", params.native_present_status.label()))
             .size(11.0)
@@ -1007,9 +1018,76 @@ pub fn render_toast(
         });
 }
 
+/// Format the compilation pill detail line, e.g. `+12 pipelines created`.
+#[must_use]
+pub fn format_compilation_pill_detail(created_in_burst: u64, total_created: u64) -> String {
+    let noun = if created_in_burst == 1 {
+        "pipeline"
+    } else {
+        "pipelines"
+    };
+    format!("+{created_in_burst} {noun} created · {total_created} total")
+}
+
+/// Render the live bottom-left shader compilation pill.
+///
+/// Unlike [`render_toast`] it has no fixed expiry: the caller shows it for exactly as long as
+/// the compilation tracker reports activity plus its idle grace. The count reflects completed
+/// creations (there is no in-flight gauge), so it is labelled "created", never "in flight".
+pub(crate) fn render_compilation_pill(
+    ctx: &egui::Context,
+    session_id: u64,
+    palette: &ThemePalette,
+    pill: &CompilationPillState,
+) {
+    let headline = if pill.active {
+        "Compiling shaders…"
+    } else {
+        "Shaders ready"
+    };
+    Area::new(egui::Id::new(("nyxia_compilation_pill", session_id)))
+        .order(Order::Tooltip)
+        .interactable(false)
+        .anchor(Align2::LEFT_BOTTOM, Vec2::new(16.0, -16.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(12, 16, 22, 200))
+                .stroke(Stroke::new(1.0, palette.accent))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(headline)
+                            .size(12.0)
+                            .strong()
+                            .color(Color32::from_rgb(238, 243, 248)),
+                    );
+                    ui.label(
+                        RichText::new(format_compilation_pill_detail(
+                            pill.created_in_burst,
+                            pill.total_created,
+                        ))
+                        .size(10.5)
+                        .color(palette.text_muted),
+                    );
+                });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compilation_pill_detail_counts_created_pipelines_not_in_flight() {
+        assert_eq!(
+            format_compilation_pill_detail(1, 9),
+            "+1 pipeline created · 9 total"
+        );
+        let text = format_compilation_pill_detail(12, 40);
+        assert_eq!(text, "+12 pipelines created · 40 total");
+        assert!(!text.contains("in-flight") && !text.contains("in flight"));
+    }
 
     #[test]
     fn format_elapsed_mm_ss_formats_zero_seconds_and_long_runs() {

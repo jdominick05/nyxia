@@ -74,6 +74,9 @@ pub enum NativePresentStatus {
     NativeStartup,
     /// Presenter is attached, temporarily hidden while a corner toast notification is visible.
     ReadbackToast,
+    /// Presenter is attached, temporarily hidden while the in-game compilation pill is visible
+    /// (interim readback compositing until native overlay compositing lands).
+    ReadbackCompilationPill,
     /// Presenter is attached and visible; continuous readback temporarily armed for `F12` capture.
     ReadbackScreenshot,
     /// Presenter is attached, hidden while a CPU upscaler mode is active.
@@ -97,6 +100,7 @@ impl NativePresentStatus {
             Self::ReadbackStartup => "Readback (preparing pipelines)",
             Self::NativeStartup => "Native Vulkan (preparing pipelines)",
             Self::ReadbackToast => "Readback (toast active)",
+            Self::ReadbackCompilationPill => "Readback (compiling shaders)",
             Self::ReadbackScreenshot => "Native + one-shot readback (F12)",
             Self::ReadbackUpscaler => "Readback (software upscaler)",
             Self::ReadbackRuntimeState => "Readback (session inactive)",
@@ -124,6 +128,9 @@ pub struct ReadbackGateInputs {
     pub overlay_open: bool,
     pub perf_hud_visible: bool,
     pub toast_active: bool,
+    /// `true` only while the live in-game compilation pill is visible (never during the
+    /// startup barrier screen, which keeps its own zero-readback `NativeStartup` status).
+    pub compilation_indicator_active: bool,
     pub screenshot_pending: bool,
     pub session_uses_cpu_upscaler: bool,
     pub fallback_reason: Option<NativePresentStatus>,
@@ -208,13 +215,21 @@ pub const fn evaluate_native_present_gate(inputs: &ReadbackGateInputs) -> Native
         };
     }
     if !inputs.capture_first_nonblack
-        && (inputs.frames_presented == 0
-            || (inputs.frames_presented == 1 && inputs.startup_compiling_pipelines))
+        && (inputs.frames_presented == 0 || inputs.startup_compiling_pipelines)
     {
         return NativePresentDecision {
             show_native_surface: false,
             hold_readback_guard: false,
             status: NativePresentStatus::NativeStartup,
+        };
+    }
+    // Interim: the egui pill is composited over the readback texture, so readback is held only
+    // while it is visible; once it hides the gate returns to zero-readback native present.
+    if inputs.compilation_indicator_active {
+        return NativePresentDecision {
+            show_native_surface: false,
+            hold_readback_guard: true,
+            status: NativePresentStatus::ReadbackCompilationPill,
         };
     }
     NativePresentDecision {
@@ -922,6 +937,7 @@ mod tests {
             overlay_open: false,
             perf_hud_visible: false,
             toast_active: false,
+            compilation_indicator_active: false,
             screenshot_pending: false,
             session_uses_cpu_upscaler: false,
             fallback_reason: None,
@@ -1072,16 +1088,28 @@ mod tests {
         assert!(!frame1_settled.hold_readback_guard);
         assert_eq!(frame1_settled.status, NativePresentStatus::Active);
 
-        // Frame >= 2 flips immediately to Active even if compiling flag is true.
-        let frame2 = evaluate_native_present_gate(&ReadbackGateInputs {
+        // Frame >= 2 while startup compilation is still advancing stays NativeStartup with
+        // zero readback (no blank black native surface).
+        let frame2_compiling = evaluate_native_present_gate(&ReadbackGateInputs {
             frames_presented: 2,
             startup_compiling_pipelines: true,
             first_nonblack_seen: false,
             ..active_inputs()
         });
-        assert!(frame2.show_native_surface);
-        assert!(!frame2.hold_readback_guard);
-        assert_eq!(frame2.status, NativePresentStatus::Active);
+        assert!(!frame2_compiling.show_native_surface);
+        assert!(!frame2_compiling.hold_readback_guard);
+        assert_eq!(frame2_compiling.status, NativePresentStatus::NativeStartup);
+
+        // Frame >= 2 once compilation settles flips to Active.
+        let frame2_settled = evaluate_native_present_gate(&ReadbackGateInputs {
+            frames_presented: 2,
+            startup_compiling_pipelines: false,
+            first_nonblack_seen: false,
+            ..active_inputs()
+        });
+        assert!(frame2_settled.show_native_surface);
+        assert!(!frame2_settled.hold_readback_guard);
+        assert_eq!(frame2_settled.status, NativePresentStatus::Active);
 
         // Opening overlay or F3 HUD during startup still takes precedence cleanly.
         let overlay = evaluate_native_present_gate(&ReadbackGateInputs {
@@ -1113,6 +1141,47 @@ mod tests {
         assert!(!capture.show_native_surface);
         assert!(capture.hold_readback_guard);
         assert_eq!(capture.status, NativePresentStatus::ReadbackStartup);
+    }
+
+    #[test]
+    fn gate_holds_readback_only_while_compilation_pill_is_visible() {
+        assert_eq!(
+            NativePresentStatus::ReadbackCompilationPill.label(),
+            "Readback (compiling shaders)"
+        );
+        for frames in [2_u64, 50] {
+            let visible = evaluate_native_present_gate(&ReadbackGateInputs {
+                frames_presented: frames,
+                compilation_indicator_active: true,
+                ..active_inputs()
+            });
+            assert!(!visible.show_native_surface);
+            assert!(visible.hold_readback_guard);
+            assert_eq!(visible.status, NativePresentStatus::ReadbackCompilationPill);
+            assert!(!visible.status.is_native_active());
+
+            // Pill hidden after idle grace: immediate return to zero-readback native present.
+            let hidden = evaluate_native_present_gate(&ReadbackGateInputs {
+                frames_presented: frames,
+                compilation_indicator_active: false,
+                ..active_inputs()
+            });
+            assert!(hidden.show_native_surface);
+            assert!(!hidden.hold_readback_guard);
+            assert_eq!(hidden.status, NativePresentStatus::Active);
+        }
+
+        // Startup barrier keeps zero-readback NativeStartup even if a pill flag leaks through.
+        for frames in [0_u64, 1, 2] {
+            let startup = evaluate_native_present_gate(&ReadbackGateInputs {
+                frames_presented: frames,
+                startup_compiling_pipelines: true,
+                compilation_indicator_active: true,
+                ..active_inputs()
+            });
+            assert!(!startup.hold_readback_guard);
+            assert_eq!(startup.status, NativePresentStatus::NativeStartup);
+        }
     }
 
     #[test]

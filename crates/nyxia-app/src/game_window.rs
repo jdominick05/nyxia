@@ -40,7 +40,7 @@ use crate::native_surface::{
 };
 use crate::overlay::{
     self, OverlayParams, OverlayState, StartupPipelineProgress, ToastNotification,
-    render_in_game_overlay, render_startup_pipeline_screen, render_toast,
+    render_compilation_pill, render_in_game_overlay, render_startup_pipeline_screen, render_toast,
 };
 use crate::perf_hud::{
     FrameTimeHistory, PerfHudSnapshot, fssm_counters_delta, query_memory_snapshot, render_perf_hud,
@@ -1051,6 +1051,24 @@ pub fn show_launch_viewports(
                 win.session.pipeline_creations_count(),
                 Instant::now(),
             );
+            let startup_screen_visible = should_show_startup_screen(
+                &runtime_state,
+                first_nonblack_seen,
+                win.session.captures_first_nonblack(),
+                frame_count,
+                startup_compiling_pipelines,
+            );
+            // In-game pill: only the pill honours the toggle; the startup screen never does.
+            let pill_now = Instant::now();
+            let raw_pill = win.startup_pipeline_tracker.compilation_pill(pill_now);
+            let compilation_pill = raw_pill.filter(|_| {
+                matches!(runtime_state, RuntimeState::Running { .. })
+                    && compilation_pill_visible(
+                        env.game_window_cfg.show_compilation_indicator,
+                        startup_screen_visible,
+                        raw_pill,
+                    )
+            });
             let res_stats = win.session.resource_stats();
             let cache_stats = win.session.shader_cache_stats();
             let val_errs = win.session.validation_errors.load(Ordering::Acquire);
@@ -1155,13 +1173,7 @@ pub fn show_launch_viewports(
                             });
                         });
                     }
-                    _ if should_show_startup_screen(
-                        &runtime_state,
-                        first_nonblack_seen,
-                        win.session.captures_first_nonblack(),
-                        frame_count,
-                        startup_compiling_pipelines,
-                    ) => {
+                    _ if startup_screen_visible => {
                         let (gfx_psos, comp_psos) = res_stats.map_or_else(
                             || {
                                 let m = snapshot_gpu_execution_milestones()
@@ -1263,6 +1275,7 @@ pub fn show_launch_viewports(
                 always_on_top: win.game_window.always_on_top,
                 preserve_aspect_ratio: env.game_window_cfg.preserve_aspect_ratio,
                 native_vulkan_present_enabled: env.game_window_cfg.native_vulkan_present,
+                show_compilation_indicator: env.game_window_cfg.show_compilation_indicator,
                 native_present_status: win.native_present_status,
                 mouse_capture_enabled: env.game_window_cfg.mouse_capture,
                 mouse_captured: win.game_window.mouse_captured,
@@ -1376,6 +1389,12 @@ pub fn show_launch_viewports(
                 }
             }
 
+            // Live compilation pill (distinct from the fixed-duration toast).
+            if let Some(pill) = compilation_pill {
+                render_compilation_pill(vp_ctx, win.session_id, palette, &pill);
+                vp_ctx.request_repaint_after(Duration::from_millis(100));
+            }
+
             // Gate native Vulkan presentation visibility and zero-readback demand.
             let toast_active = win.game_window.toast.as_ref().is_some_and(|t| t.is_active(now));
             let gate = evaluate_native_present_gate(&ReadbackGateInputs {
@@ -1393,6 +1412,7 @@ pub fn show_launch_viewports(
                 perf_hud_visible: env.game_window_cfg.perf_overlay
                     != crate::perf_hud::PerfOverlayLevel::Off,
                 toast_active,
+                compilation_indicator_active: compilation_pill.is_some(),
                 screenshot_pending: win.pending_screenshot.is_some(),
                 session_uses_cpu_upscaler: win.session.uses_cpu_upscaler(),
                 fallback_reason: win.session.native_present_fallback(),
@@ -1549,6 +1569,11 @@ fn apply_overlay_actions(
         env.game_window_cfg.native_vulkan_present = !env.game_window_cfg.native_vulkan_present;
         outcome.config_dirty = true;
     }
+    if act.toggle_compilation_indicator {
+        env.game_window_cfg.show_compilation_indicator =
+            !env.game_window_cfg.show_compilation_indicator;
+        outcome.config_dirty = true;
+    }
     if act.toggle_mouse_capture {
         env.game_window_cfg.mouse_capture = !env.game_window_cfg.mouse_capture;
         if !env.game_window_cfg.mouse_capture {
@@ -1695,13 +1720,37 @@ fn sync_upscaler_settings(
 /// zero-readback startup progress screen when `frames_presented == 1`.
 pub(crate) const STARTUP_PIPELINE_ACTIVITY_WINDOW: Duration = Duration::from_secs(2);
 
-/// Tracks whether startup shader/PSO creation is still actively advancing while
-/// `frames_presented <= 1`.
+/// Idle grace after the last pipeline creation before the in-game compilation pill hides.
+pub(crate) const COMPILATION_PILL_IDLE_GRACE: Duration = Duration::from_millis(1500);
+
+/// Quiet period within the pill grace window after which the pill reads as "settling".
+const COMPILATION_PILL_SETTLING_AFTER: Duration = Duration::from_millis(500);
+
+/// Live snapshot rendered by the in-game compilation pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompilationPillState {
+    /// Pipelines created since the current compilation burst began.
+    pub created_in_burst: u64,
+    /// Total pipelines created by the session so far.
+    pub total_created: u64,
+    /// `true` while creations are still arriving; `false` during the idle grace window.
+    pub active: bool,
+}
+
+/// Tracks shader/PSO creation activity at every frame count.
+///
+/// Drives two surfaces: the startup progress screen (while the first compilation burst is
+/// still advancing) and the in-game compilation pill (`idle -> compiling -> idle grace ->
+/// hidden`) for bursts after startup has settled.
 #[derive(Debug, Clone)]
 pub(crate) struct StartupPipelineTracker {
     last_pipeline_count: u64,
     last_activity_at: Option<Instant>,
     frame_one_seen_at: Option<Instant>,
+    /// Latched once the startup burst has gone idle after the first presented frame.
+    startup_over: bool,
+    /// Pipeline count when the current compilation burst began.
+    burst_base_count: u64,
 }
 
 impl Default for StartupPipelineTracker {
@@ -1717,34 +1766,67 @@ impl StartupPipelineTracker {
             last_pipeline_count: 0,
             last_activity_at: None,
             frame_one_seen_at: None,
+            startup_over: false,
+            burst_base_count: 0,
         }
     }
 
-    /// Update compilation activity from `(frames_presented, pipeline_count)` and return `true`
-    /// while startup pipeline compilation should keep the progress screen visible.
+    fn activity_within(&self, now: Instant, window: Duration) -> bool {
+        self.last_activity_at
+            .is_some_and(|t| now.saturating_duration_since(t) < window)
+    }
+
+    /// Record `(frames_presented, pipeline_count)` at every frame count and return `true`
+    /// while the *startup* compilation burst should keep the progress screen visible.
+    ///
+    /// Startup ends (latched) the first time the burst goes idle after the first presented
+    /// frame; later bursts are reported through [`Self::compilation_pill`] instead.
     pub(crate) fn update(
         &mut self,
         frames_presented: u64,
         pipeline_count: u64,
         now: Instant,
     ) -> bool {
-        if frames_presented >= 2 {
-            return false;
-        }
         if pipeline_count > self.last_pipeline_count {
+            if !self.activity_within(now, COMPILATION_PILL_IDLE_GRACE) {
+                self.burst_base_count = self.last_pipeline_count;
+            }
             self.last_pipeline_count = pipeline_count;
             self.last_activity_at = Some(now);
         }
         if frames_presented == 0 {
-            return true;
+            return !self.startup_over;
         }
-        let grace_start = *self.frame_one_seen_at.get_or_insert(now);
-        let recent_pso = self
-            .last_activity_at
-            .is_some_and(|t| now.saturating_duration_since(t) < STARTUP_PIPELINE_ACTIVITY_WINDOW);
-        let in_initial_grace = self.last_pipeline_count == 0
-            && now.saturating_duration_since(grace_start) < STARTUP_PIPELINE_ACTIVITY_WINDOW;
-        recent_pso || in_initial_grace
+        if frames_presented == 1 {
+            self.frame_one_seen_at.get_or_insert(now);
+        }
+        let recent_pso = self.activity_within(now, STARTUP_PIPELINE_ACTIVITY_WINDOW);
+        let in_initial_grace = frames_presented == 1
+            && self.last_pipeline_count == 0
+            && self.frame_one_seen_at.is_some_and(|t| {
+                now.saturating_duration_since(t) < STARTUP_PIPELINE_ACTIVITY_WINDOW
+            });
+        let compiling = recent_pso || in_initial_grace;
+        if !compiling {
+            self.startup_over = true;
+        }
+        compiling && !self.startup_over
+    }
+
+    /// Live in-game pill state, or `None` while idle (before a burst, or once the idle grace
+    /// has elapsed) and during the startup burst, which the startup screen already covers.
+    #[must_use]
+    pub(crate) fn compilation_pill(&self, now: Instant) -> Option<CompilationPillState> {
+        if !self.startup_over || !self.activity_within(now, COMPILATION_PILL_IDLE_GRACE) {
+            return None;
+        }
+        Some(CompilationPillState {
+            created_in_burst: self
+                .last_pipeline_count
+                .saturating_sub(self.burst_base_count),
+            total_created: self.last_pipeline_count,
+            active: self.activity_within(now, COMPILATION_PILL_SETTLING_AFTER),
+        })
     }
 }
 
@@ -1753,7 +1835,8 @@ impl StartupPipelineTracker {
 /// - When `capture_first_nonblack` is `true`, stays visible across all-black initial `Present`
 ///   frames until a non-black frame has been latched by [`nyxia_d3d12::FrameSink`].
 /// - Otherwise (zero-readback native startup), stays visible while `frames_presented == 0` or
-///   while `frames_presented == 1` and startup pipeline compilation is still advancing.
+///   while the startup compilation burst is still advancing, at any frame count. Callers pass
+///   [`StartupPipelineTracker::update`], which latches off once startup has settled.
 #[must_use]
 pub(crate) fn should_show_startup_screen(
     runtime_state: &RuntimeState,
@@ -1771,8 +1854,21 @@ pub(crate) fn should_show_startup_screen(
     if capture_first_nonblack {
         !first_nonblack_seen
     } else {
-        frames_presented == 0 || (frames_presented == 1 && startup_compiling_pipelines)
+        frames_presented == 0 || startup_compiling_pipelines
     }
+}
+
+/// Decide whether the in-game compilation pill is shown.
+///
+/// Only the pill honours `show_compilation_indicator`; the startup barrier screen is
+/// unconditional so disabling the pill can never recreate a blank black startup screen.
+#[must_use]
+pub(crate) fn compilation_pill_visible(
+    show_compilation_indicator: bool,
+    startup_screen_visible: bool,
+    pill: Option<CompilationPillState>,
+) -> bool {
+    show_compilation_indicator && !startup_screen_visible && pill.is_some()
 }
 
 #[allow(non_snake_case)]
@@ -1804,7 +1900,9 @@ mod tests {
         assert!(!should_show_startup_screen(
             &running, false, false, 1, false
         ));
-        assert!(!should_show_startup_screen(&running, false, false, 2, true));
+        // Compilation still advancing past frame 2 keeps the barrier screen (zero readback).
+        assert!(should_show_startup_screen(&running, false, false, 2, true));
+        assert!(should_show_startup_screen(&running, false, false, 90, true));
         assert!(!should_show_startup_screen(
             &running, false, false, 2, false
         ));
@@ -1839,27 +1937,118 @@ mod tests {
     }
 
     #[test]
-    fn startup_pipeline_tracker_tolerates_frame_zero_present_and_clears_after_settle_or_frame_two()
-    {
+    fn startup_pipeline_tracker_keeps_startup_screen_past_frame_two_until_idle() {
         let t0 = Instant::now();
+        let ms = Duration::from_millis;
         let mut tracker = StartupPipelineTracker::new();
 
         // Frame 0 always reports compiling.
         assert!(tracker.update(0, 0, t0));
         // Frame 1 with zero PSOs stays true during the initial 2s grace window.
-        assert!(tracker.update(1, 0, t0 + Duration::from_millis(500)));
+        assert!(tracker.update(1, 0, t0 + ms(500)));
         // Advancing PSO count refreshes the 2s activity window.
-        assert!(tracker.update(1, 42, t0 + Duration::from_millis(1800)));
-        assert!(tracker.update(1, 42, t0 + Duration::from_millis(3700)));
-        // Once idle for >= 2s, clears cleanly.
-        assert!(!tracker.update(1, 42, t0 + Duration::from_millis(3800)));
-        // Frame >= 2 always clears immediately even when PSO count is advancing.
-        assert!(!tracker.update(2, 100, t0 + Duration::from_millis(3900)));
+        assert!(tracker.update(1, 42, t0 + ms(1800)));
+        // Frame >= 2 keeps recording activity: still startup while the burst advances.
+        assert!(tracker.update(2, 100, t0 + ms(3000)));
+        assert!(tracker.update(5, 160, t0 + ms(4500)));
+        assert!(tracker.update(5, 160, t0 + ms(6400)));
+        // Idle for >= 2s at any frame count clears startup and latches it off.
+        assert!(!tracker.update(5, 160, t0 + ms(6500)));
+        assert!(!tracker.update(5, 200, t0 + ms(7000)));
 
         // Frame 1 with no PSOs ever also clears after the 2s grace window.
         let mut idle_tracker = StartupPipelineTracker::new();
         assert!(idle_tracker.update(1, 0, t0));
         assert!(!idle_tracker.update(1, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
+        // No initial grace once past frame 1 without any activity.
+        let mut late = StartupPipelineTracker::new();
+        assert!(!late.update(2, 0, t0));
+    }
+
+    #[test]
+    fn compilation_pill_follows_idle_compiling_grace_hidden_past_frame_two() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut tracker = StartupPipelineTracker::new();
+
+        // Startup burst: no pill, startup screen owns the display.
+        assert!(tracker.update(0, 0, t0));
+        assert!(tracker.update(1, 10, t0 + ms(100)));
+        assert_eq!(tracker.compilation_pill(t0 + ms(100)), None);
+        assert!(!tracker.update(3, 10, t0 + ms(3000)));
+        // Idle after startup: hidden.
+        assert_eq!(tracker.compilation_pill(t0 + ms(3000)), None);
+
+        // New in-game burst: idle -> compiling.
+        let b0 = t0 + ms(10_000);
+        assert!(!tracker.update(600, 15, b0));
+        assert_eq!(
+            tracker.compilation_pill(b0),
+            Some(CompilationPillState {
+                created_in_burst: 5,
+                total_created: 15,
+                active: true,
+            })
+        );
+        assert!(!tracker.update(601, 22, b0 + ms(300)));
+        let live = tracker.compilation_pill(b0 + ms(300)).expect("live pill");
+        assert_eq!((live.created_in_burst, live.total_created), (12, 22));
+        assert!(live.active);
+
+        // Idle grace: still visible but settling, count retained.
+        let grace = tracker.compilation_pill(b0 + ms(1000)).expect("grace pill");
+        assert_eq!(grace.created_in_burst, 12);
+        assert!(!grace.active);
+        // Hidden once the grace elapses; no startup screen is re-armed.
+        assert_eq!(
+            tracker.compilation_pill(b0 + ms(300) + COMPILATION_PILL_IDLE_GRACE),
+            None
+        );
+        assert!(!tracker.update(700, 22, b0 + ms(4000)));
+        assert_eq!(tracker.compilation_pill(b0 + ms(4000)), None);
+
+        // A later burst restarts the delta from the current total.
+        let b1 = t0 + ms(20_000);
+        assert!(!tracker.update(900, 25, b1));
+        let second = tracker.compilation_pill(b1).expect("second burst pill");
+        assert_eq!((second.created_in_burst, second.total_created), (3, 25));
+    }
+
+    #[test]
+    fn compilation_pill_is_suppressed_when_disabled_but_startup_screen_stays() {
+        let t0 = Instant::now();
+        let running = RuntimeState::Running {
+            adapter_name: "Test GPU".to_string(),
+        };
+        let mut tracker = StartupPipelineTracker::new();
+        let startup = tracker.update(2, 5, t0);
+        // Startup screen is independent of the pill toggle (no setting is consulted).
+        assert!(should_show_startup_screen(
+            &running, false, false, 2, startup
+        ));
+        assert!(!compilation_pill_visible(
+            false,
+            startup,
+            tracker.compilation_pill(t0)
+        ));
+        assert!(!compilation_pill_visible(
+            true,
+            startup,
+            tracker.compilation_pill(t0)
+        ));
+
+        // After startup settles: toggle on shows the pill, toggle off suppresses it.
+        let later = t0 + Duration::from_secs(5);
+        assert!(!tracker.update(300, 5, later));
+        assert!(!tracker.update(300, 9, later + Duration::from_millis(10)));
+        let pill = tracker.compilation_pill(later + Duration::from_millis(10));
+        assert!(pill.is_some());
+        assert!(compilation_pill_visible(true, false, pill));
+        assert!(!compilation_pill_visible(false, false, pill));
+        // Startup screen stays active during a startup burst whatever the toggle says.
+        assert!(should_show_startup_screen(
+            &running, false, false, 300, true
+        ));
     }
 
     #[test]
