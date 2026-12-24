@@ -18,7 +18,8 @@ use gantry_host_api::{
 
 use super::decode::{
     DecodedStats, FormatClass, clamp_patch_region, convert_raw_to_export_rgba8,
-    decode_region_stats, inspect_format_spec, sample_patch_regions,
+    decode_r9g9b9e5_word, decode_region_stats, inspect_format_spec, merge_integer_stats,
+    sample_patch_regions,
 };
 use super::graph::{
     CapturedSkipEvent, PassRecord, SkipCounterDeltas, build_producer_consumer_graph,
@@ -377,8 +378,9 @@ fn decoders_handle_hdr_f16_nan_inf_r11g11b10f_and_f32() {
     assert_eq!(h32.inf_count, 0);
 
     // Ensure HDR tonemapping produces valid opaque RGBA8 without panicking on NaN/Inf.
-    let tm = convert_raw_to_export_rgba8(&raw_f16, 2, 1, 256, Format::R16G16B16A16Float, None)
-        .expect("tonemap rgba16f");
+    let tm =
+        convert_raw_to_export_rgba8(&raw_f16, 2, 1, 256, Format::R16G16B16A16Float, None, None)
+            .expect("tonemap rgba16f");
     assert_eq!(tm.len(), 8);
     assert_eq!(tm[3], 255);
     assert_eq!(tm[7], 255);
@@ -586,6 +588,7 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
                 skip_reason: None,
             }],
             depth_summary: None,
+            integer_summary: None,
             png_file: None,
             png_skip_reason: Some("budget_exceeded"),
         }],
@@ -630,6 +633,9 @@ fn skip_counter_deltas_use_saturating_sub() {
     assert_eq!(d.unbounded_psb_bitcast_dispatches, 6);
 }
 
+/// `(width, bytes_per_texel, tightly packed rows)` of a texture's simulated contents.
+type TextureFixture = (u32, u32, Vec<u8>);
+
 /// Recording wrapper around `MockHost` that asserts zero transfers inside render passes and logs
 /// texture barriers and fence waits.
 struct TrackingMockHost {
@@ -639,6 +645,10 @@ struct TrackingMockHost {
     fence_waits: AtomicUsize,
     barriers: Mutex<Vec<(TextureId, TextureAspect, ResourceState, ResourceState)>>,
     copy_aspects: Mutex<Vec<(TextureId, TextureAspect, Offset3, Extent3)>>,
+    /// Texel contents (`width`, `bytes_per_texel`, tightly packed rows) injected into the staging
+    /// buffer when a registered texture is copied out, simulating compute-written UAV data that
+    /// `MockHost` does not model.
+    fixtures: Mutex<HashMap<TextureId, TextureFixture>>,
 }
 
 impl TrackingMockHost {
@@ -650,6 +660,7 @@ impl TrackingMockHost {
             fence_waits: AtomicUsize::new(0),
             barriers: Mutex::new(Vec::new()),
             copy_aspects: Mutex::new(Vec::new()),
+            fixtures: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -828,7 +839,26 @@ impl HostGpu for TrackingMockHost {
             copy.texture.offset,
             copy.extent,
         ));
-        self.inner.copy_texture_to_buffer(id, copy)
+        self.inner.copy_texture_to_buffer(id, copy)?;
+        if let Some((tex_w, bpt, data)) = self
+            .fixtures
+            .lock()
+            .unwrap()
+            .get(&copy.texture.texture)
+            .cloned()
+        {
+            let row_bytes = (copy.extent.width * bpt) as usize;
+            let total = u64::from(copy.slice_pitch);
+            let mut mapped = self.inner.map_buffer(copy.buffer, 0, total)?;
+            for y in 0..copy.extent.height {
+                let src =
+                    (((copy.texture.offset.y + y) * tex_w + copy.texture.offset.x) * bpt) as usize;
+                let dst = copy.buffer_offset + u64::from(y) * u64::from(copy.row_pitch);
+                mapped.write(dst, &data[src..src + row_bytes])?;
+            }
+            self.inner.unmap_buffer(mapped);
+        }
+        Ok(())
     }
     fn clear_render_target(
         &self,
@@ -1955,4 +1985,651 @@ fn collect_bound_uav_views_caps_and_bounds_scan() {
     let empty = super::collect_bound_uav_views(std::iter::empty());
     assert!(empty.is_empty());
     compute_test_cleanup(&host, &views);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Packed, shared-exponent and integer lighting-buffer formats (#785).
+// ---------------------------------------------------------------------------------------------
+
+fn pack_r9g9b9e5(r: u32, g: u32, b: u32, e: u32) -> u32 {
+    (r & 0x1FF) | ((g & 0x1FF) << 9) | ((b & 0x1FF) << 18) | ((e & 0x1F) << 27)
+}
+
+/// Lay out `texels` (one byte slice per texel, row-major) into a `pitch`-padded buffer.
+fn padded_rows(texels: &[&[u8]], width: usize, pitch: usize) -> Vec<u8> {
+    let height = texels.len() / width;
+    let bpt = texels[0].len();
+    let mut raw = vec![0xEEu8; pitch * height];
+    for (i, t) in texels.iter().enumerate() {
+        let (x, y) = (i % width, i / width);
+        raw[y * pitch + x * bpt..y * pitch + (x + 1) * bpt].copy_from_slice(t);
+    }
+    raw
+}
+
+fn expect_integer_stats(
+    raw: &[u8],
+    w: u32,
+    h: u32,
+    pitch: usize,
+    format: Format,
+) -> super::decode::IntegerStats {
+    match decode_region_stats(raw, w, h, pitch, format).expect("integer stats") {
+        DecodedStats::Integer(s) => s,
+        other => panic!("expected integer stats, got {other:?}"),
+    }
+}
+
+#[test]
+fn r9g9b9e5_decode_follows_vulkan_shared_exponent_rules() {
+    assert_eq!(decode_r9g9b9e5_word(0), [0.0, 0.0, 0.0, 1.0]);
+
+    // E == 0 is the linear range `mantissa * 2^-24`, including the smallest non-zero value.
+    let tiny = decode_r9g9b9e5_word(pack_r9g9b9e5(1, 0, 511, 0));
+    assert_eq!(f64::from(tiny[0]), 2f64.powi(-24));
+    assert_eq!(tiny[1], 0.0);
+    assert_eq!(f64::from(tiny[2]), 511.0 * 2f64.powi(-24));
+    assert_eq!(tiny[3], 1.0);
+
+    // Exponent bias 15 with 9 mantissa bits: E == 15 -> `mantissa * 2^-9`.
+    let mid = decode_r9g9b9e5_word(pack_r9g9b9e5(256, 511, 1, 15));
+    assert_eq!(&mid[..3], &[0.5, 511.0 / 512.0, 1.0 / 512.0]);
+
+    // E == 24 -> scale 1: mantissas read back as integers.
+    assert_eq!(
+        decode_r9g9b9e5_word(pack_r9g9b9e5(1, 2, 3, 24)),
+        [1.0, 2.0, 3.0, 1.0]
+    );
+
+    // E == 31 is finite (`mantissa * 2^7`): this format has no infinity or NaN encodings.
+    let top = decode_r9g9b9e5_word(pack_r9g9b9e5(511, 0, 1, 31));
+    assert_eq!(&top[..3], &[65_408.0, 0.0, 128.0]);
+    assert_eq!(
+        decode_r9g9b9e5_word(u32::MAX),
+        [65_408.0, 65_408.0, 65_408.0, 1.0]
+    );
+
+    for e in 0..32u32 {
+        for m in [0u32, 1, 255, 256, 511] {
+            let d = decode_r9g9b9e5_word(pack_r9g9b9e5(m, m, m, e));
+            let expect = f64::from(m) * 2f64.powi(e as i32 - 24);
+            for c in &d[..3] {
+                assert!(c.is_finite());
+                assert_eq!(f64::from(*c), expect, "E={e} m={m}");
+            }
+        }
+    }
+}
+
+#[test]
+fn inspect_specs_cover_packed_integer_and_float_formats_but_not_block_compressed() {
+    use FormatClass::{HdrFloat, Integer, Ldr};
+    let cases: &[(Format, FormatClass, u32, u8)] = &[
+        (Format::R9G9B9E5Ufloat, HdrFloat, 4, 3),
+        (Format::R32G32Float, HdrFloat, 8, 2),
+        (Format::R32G32B32Float, HdrFloat, 12, 3),
+        (Format::R8Unorm, Ldr, 1, 1),
+        (Format::A8Unorm, Ldr, 1, 4),
+        (Format::R8Snorm, Ldr, 1, 1),
+        (Format::R8G8Unorm, Ldr, 2, 2),
+        (Format::R8G8Snorm, Ldr, 2, 2),
+        (Format::R8G8B8A8Snorm, Ldr, 4, 4),
+        (Format::R16Unorm, Ldr, 2, 1),
+        (Format::R16Snorm, Ldr, 2, 1),
+        (Format::R16G16Unorm, Ldr, 4, 2),
+        (Format::R16G16Snorm, Ldr, 4, 2),
+        (Format::R16G16B16A16Unorm, Ldr, 8, 4),
+        (Format::R16G16B16A16Snorm, Ldr, 8, 4),
+        (Format::B5G6R5Unorm, Ldr, 2, 3),
+        (Format::B5G5R5A1Unorm, Ldr, 2, 4),
+        (Format::R8Uint, Integer, 1, 1),
+        (Format::R8Sint, Integer, 1, 1),
+        (Format::R8G8Uint, Integer, 2, 2),
+        (Format::R8G8Sint, Integer, 2, 2),
+        (Format::R8G8B8A8Uint, Integer, 4, 4),
+        (Format::R8G8B8A8Sint, Integer, 4, 4),
+        (Format::R16Uint, Integer, 2, 1),
+        (Format::R16Sint, Integer, 2, 1),
+        (Format::R16G16Uint, Integer, 4, 2),
+        (Format::R16G16Sint, Integer, 4, 2),
+        (Format::R16G16B16A16Uint, Integer, 8, 4),
+        (Format::R16G16B16A16Sint, Integer, 8, 4),
+        (Format::R32Uint, Integer, 4, 1),
+        (Format::R32Sint, Integer, 4, 1),
+        (Format::R32G32Uint, Integer, 8, 2),
+        (Format::R32G32Sint, Integer, 8, 2),
+        (Format::R32G32B32A32Uint, Integer, 16, 4),
+        (Format::R32G32B32A32Sint, Integer, 16, 4),
+        (Format::R10G10B10A2Uint, Integer, 4, 4),
+    ];
+    for &(format, class, bpt, channels) in cases {
+        let spec = inspect_format_spec(format).unwrap_or_else(|| panic!("{format:?} unsupported"));
+        assert_eq!(spec.class, class, "{format:?}");
+        assert_eq!(spec.aspect, TextureAspect::Color, "{format:?}");
+        assert_eq!(spec.bytes_per_texel, bpt, "{format:?}");
+        assert_eq!(spec.channel_count, channels, "{format:?}");
+    }
+    for format in [
+        Format::Bc1Unorm,
+        Format::Bc3UnormSrgb,
+        Format::Bc5Snorm,
+        Format::Bc6hUfloat,
+        Format::Bc7UnormSrgb,
+    ] {
+        assert!(inspect_format_spec(format).is_none(), "{format:?}");
+        // Block-compressed formats keep their exact token in JSON and file names.
+        assert_eq!(super::decode::format_token(format), format!("{format:?}"));
+    }
+    assert_eq!(
+        super::decode::format_token(Format::R9G9B9E5Ufloat),
+        "R9G9B9E5Ufloat"
+    );
+    assert_eq!(super::decode::format_token(Format::R32Uint), "R32Uint");
+}
+
+#[test]
+fn integer_decoders_are_exact_beyond_f32_precision() {
+    // 2^24 + 1 is not representable as f32: an f32 stats path would corrupt it.
+    assert_ne!(16_777_217i64 as f32 as i64, 16_777_217);
+
+    // R32Uint with row padding; center texel is (1, 1).
+    let vals: [u32; 4] = [0, 16_777_217, u32::MAX, 7];
+    let bytes: Vec<[u8; 4]> = vals.iter().map(|v| v.to_le_bytes()).collect();
+    let texels: Vec<&[u8]> = bytes.iter().map(|b| &b[..]).collect();
+    let raw = padded_rows(&texels, 2, 256);
+    let s = expect_integer_stats(&raw, 2, 2, 256, Format::R32Uint);
+    assert_eq!(s.pixel_count, 4);
+    assert_eq!(s.min, [0, 0, 0, 0]);
+    assert_eq!(s.max, [i64::from(u32::MAX), 0, 0, 0]);
+    assert_eq!(s.center_px, [7, 0, 0, 0]);
+    assert_eq!(s.nonzero_count, 3);
+    assert_eq!(s.nonzero_pct, 75.0);
+    assert_eq!(s.mean[0], (16_777_217.0 + f64::from(u32::MAX) + 7.0) / 4.0);
+    assert_eq!(s.max_abs(), [u64::from(u32::MAX), 0, 0, 0]);
+
+    // R32Sint sign-extends.
+    let neg = [i32::MIN.to_le_bytes(), (-5i32).to_le_bytes()];
+    let texels: Vec<&[u8]> = neg.iter().map(|b| &b[..]).collect();
+    let raw = padded_rows(&texels, 2, 256);
+    let s = expect_integer_stats(&raw, 2, 1, 256, Format::R32Sint);
+    assert_eq!(s.min[0], i64::from(i32::MIN));
+    assert_eq!(s.max[0], -5);
+    assert_eq!(s.max_abs()[0], 1 << 31);
+
+    // R32G32Uint.
+    let mut a = [0u8; 8];
+    a[..4].copy_from_slice(&1u32.to_le_bytes());
+    a[4..].copy_from_slice(&2u32.to_le_bytes());
+    let mut b = [0u8; 8];
+    b[..4].copy_from_slice(&3u32.to_le_bytes());
+    b[4..].copy_from_slice(&4_000_000_000u32.to_le_bytes());
+    let raw = padded_rows(&[&a, &b], 2, 256);
+    let s = expect_integer_stats(&raw, 2, 1, 256, Format::R32G32Uint);
+    assert_eq!(s.min, [1, 2, 0, 0]);
+    assert_eq!(s.max, [3, 4_000_000_000, 0, 0]);
+    assert_eq!(s.center_px, [3, 4_000_000_000, 0, 0]);
+
+    // R16G16B16A16Uint.
+    let mut px = [0u8; 8];
+    for (i, v) in [1u16, 65_535, 0, 40_000].iter().enumerate() {
+        px[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    let s = expect_integer_stats(&px, 1, 1, 8, Format::R16G16B16A16Uint);
+    assert_eq!(s.center_px, [1, 65_535, 0, 40_000]);
+    assert_eq!(s.nonzero_pct, 100.0);
+
+    // R10G10B10A2Uint packed fields: R 0..10, G 10..20, B 20..30, A 30..32.
+    let word: u32 = 1023 | (5 << 10) | (512 << 20) | (3 << 30);
+    let s = expect_integer_stats(&word.to_le_bytes(), 1, 1, 4, Format::R10G10B10A2Uint);
+    assert_eq!(s.center_px, [1023, 5, 512, 3]);
+
+    // R8G8B8A8Sint sign-extends each byte.
+    let s = expect_integer_stats(&[0x80, 0x7F, 0xFF, 0x01], 1, 1, 4, Format::R8G8B8A8Sint);
+    assert_eq!(s.center_px, [-128, 127, -1, 1]);
+    assert_eq!(s.min, [-128, 127, -1, 1]);
+
+    // An all-zero integer region reports zero non-zero texels.
+    let s = expect_integer_stats(&[0u8; 8], 2, 1, 8, Format::R32Uint);
+    assert_eq!((s.nonzero_count, s.nonzero_pct), (0, 0.0));
+}
+
+#[test]
+fn integer_stats_merge_exactly_across_patches() {
+    let a = expect_integer_stats(&1u32.to_le_bytes(), 1, 1, 4, Format::R32Uint);
+    let b = expect_integer_stats(&[0u8; 4], 1, 1, 4, Format::R32Uint);
+    let c = expect_integer_stats(&u32::MAX.to_le_bytes(), 1, 1, 4, Format::R32Uint);
+    let m = merge_integer_stats(&[&a, &b, &c]).expect("merged");
+    assert_eq!(m.pixel_count, 3);
+    assert_eq!(m.min[0], 0);
+    assert_eq!(m.max[0], i64::from(u32::MAX));
+    assert_eq!(m.nonzero_count, 2);
+    assert!(merge_integer_stats(&[]).is_none());
+}
+
+#[test]
+fn unorm_snorm_packed_and_wide_float_decoders_follow_graphics_api_conversions() {
+    use super::decode::decode_color_texel as dec;
+
+    // R16G16Unorm: (r/65535, g/65535, 0, 1).
+    assert_eq!(
+        dec(Format::R16G16Unorm, &[0xFF, 0xFF, 0x00, 0x80]),
+        [1.0, 32_768.0 / 65_535.0, 0.0, 1.0]
+    );
+    // R8G8B8A8Snorm: max(c/127, -1), so -128 clamps to exactly -1.
+    assert_eq!(
+        dec(Format::R8G8B8A8Snorm, &[0x80, 0x81, 0x7F, 0x00]),
+        [-1.0, -1.0, 1.0, 0.0]
+    );
+    assert_eq!(
+        dec(Format::R8G8B8A8Snorm, &[0xC0, 0, 0, 0])[0],
+        -64.0 / 127.0
+    );
+    // B5G6R5Unorm: blue bits 0..5, green 5..11, red 11..16.
+    assert_eq!(
+        dec(Format::B5G6R5Unorm, &0xF800u16.to_le_bytes()),
+        [1.0, 0.0, 0.0, 1.0]
+    );
+    assert_eq!(
+        dec(Format::B5G6R5Unorm, &0x07E0u16.to_le_bytes()),
+        [0.0, 1.0, 0.0, 1.0]
+    );
+    assert_eq!(
+        dec(Format::B5G6R5Unorm, &0x001Fu16.to_le_bytes()),
+        [0.0, 0.0, 1.0, 1.0]
+    );
+    let mixed: u16 = (16 << 11) | (32 << 5) | 8;
+    assert_eq!(
+        dec(Format::B5G6R5Unorm, &mixed.to_le_bytes()),
+        [16.0 / 31.0, 32.0 / 63.0, 8.0 / 31.0, 1.0]
+    );
+    // B5G5R5A1Unorm: blue 0..5, green 5..10, red 10..15, alpha bit 15.
+    assert_eq!(
+        dec(Format::B5G5R5A1Unorm, &0x8000u16.to_le_bytes()),
+        [0.0, 0.0, 0.0, 1.0]
+    );
+    assert_eq!(
+        dec(Format::B5G5R5A1Unorm, &0x7C00u16.to_le_bytes()),
+        [1.0, 0.0, 0.0, 0.0]
+    );
+    assert_eq!(
+        dec(Format::B5G5R5A1Unorm, &0x03E0u16.to_le_bytes()),
+        [0.0, 1.0, 0.0, 0.0]
+    );
+    assert_eq!(
+        dec(Format::B5G5R5A1Unorm, &0x001Fu16.to_le_bytes()),
+        [0.0, 0.0, 1.0, 0.0]
+    );
+    // A8Unorm: only alpha is stored.
+    assert_eq!(dec(Format::A8Unorm, &[255]), [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(dec(Format::A8Unorm, &[51]), [0.0, 0.0, 0.0, 51.0 / 255.0]);
+    // R32G32Float / R32G32B32Float (12-byte texel).
+    let mut rg = Vec::new();
+    rg.extend_from_slice(&1.5f32.to_le_bytes());
+    rg.extend_from_slice(&(-2.0f32).to_le_bytes());
+    assert_eq!(dec(Format::R32G32Float, &rg), [1.5, -2.0, 0.0, 1.0]);
+    let mut rgb = rg.clone();
+    rgb.extend_from_slice(&1.0e6f32.to_le_bytes());
+    assert_eq!(dec(Format::R32G32B32Float, &rgb), [1.5, -2.0, 1.0e6, 1.0]);
+    // R9G9B9E5Ufloat goes through the shared-exponent decoder.
+    assert_eq!(
+        dec(
+            Format::R9G9B9E5Ufloat,
+            &pack_r9g9b9e5(1, 2, 3, 24).to_le_bytes()
+        ),
+        [1.0, 2.0, 3.0, 1.0]
+    );
+
+    // Row-padded stats over a three-channel packed format use only the three real channels.
+    let w = pack_r9g9b9e5(0, 0, 0, 0).to_le_bytes();
+    let v = pack_r9g9b9e5(1, 2, 3, 24).to_le_bytes();
+    let raw = padded_rows(&[&w, &v], 2, 256);
+    let DecodedStats::Color(c) =
+        decode_region_stats(&raw, 2, 1, 256, Format::R9G9B9E5Ufloat).expect("rgb9e5 stats")
+    else {
+        panic!("expected color stats");
+    };
+    assert_eq!(c.max[..3], [1.0, 2.0, 3.0]);
+    assert_eq!(c.min[..3], [0.0, 0.0, 0.0]);
+    assert_eq!(c.nonzero_pct, 50.0);
+}
+
+#[test]
+fn integer_png_log_scales_against_observed_range_and_other_new_formats_export() {
+    // Zero stays black, any non-zero value is visible, and the observed maximum is full white.
+    let mut raw = Vec::new();
+    for v in [0u32, 1, 4_000_000, u32::MAX] {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    let rgba = convert_raw_to_export_rgba8(&raw, 4, 1, 16, Format::R32Uint, None, None)
+        .expect("integer png");
+    assert_eq!(rgba.len(), 16);
+    assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
+    let (g1, g2, g3) = (rgba[4], rgba[8], rgba[12]);
+    assert!(
+        g1 >= 16,
+        "single non-zero texel must stay visible, got {g1}"
+    );
+    assert!(g1 < g2 && g2 < g3);
+    assert_eq!(&rgba[12..16], &[255, 255, 255, 255]);
+    // An explicit observed range is honoured: a lower maximum brightens the same value.
+    let narrow = convert_raw_to_export_rgba8(
+        &raw,
+        4,
+        1,
+        16,
+        Format::R32Uint,
+        None,
+        Some([4_000_000, 0, 0, 0]),
+    )
+    .expect("integer png narrow");
+    assert!(narrow[4] > g1);
+    assert_eq!(&narrow[8..12], &[255, 255, 255, 255]);
+
+    // Two-channel formats map R/G; four-channel packed formats map R/G/B.
+    let mut rg = Vec::new();
+    rg.extend_from_slice(&9u32.to_le_bytes());
+    rg.extend_from_slice(&0u32.to_le_bytes());
+    let rgba = convert_raw_to_export_rgba8(&rg, 1, 1, 8, Format::R32G32Uint, None, None).unwrap();
+    assert_eq!(rgba, vec![255, 0, 0, 255]);
+    let mut packed = Vec::new();
+    packed.extend_from_slice(&(1023u32 | (1 << 10) | (512 << 20) | (3 << 30)).to_le_bytes());
+    packed.extend_from_slice(&1023u32.to_le_bytes());
+    let rgba =
+        convert_raw_to_export_rgba8(&packed, 2, 1, 8, Format::R10G10B10A2Uint, None, None).unwrap();
+    assert_eq!(rgba, vec![255, 255, 255, 255, 255, 0, 0, 255]);
+    // All-zero integer data is all black with opaque alpha.
+    let rgba =
+        convert_raw_to_export_rgba8(&[0u8; 4], 1, 1, 4, Format::R32Uint, None, None).unwrap();
+    assert_eq!(rgba, vec![0, 0, 0, 255]);
+
+    // Newly supported normalized formats export as viewable RGBA8 too.
+    let rgba = convert_raw_to_export_rgba8(&[255], 1, 1, 1, Format::R8Unorm, None, None).unwrap();
+    assert_eq!(rgba, vec![255, 255, 255, 255]);
+    let rgba = convert_raw_to_export_rgba8(&[255], 1, 1, 1, Format::A8Unorm, None, None).unwrap();
+    assert_eq!(rgba, vec![255, 255, 255, 255]);
+    let rgba = convert_raw_to_export_rgba8(
+        &[0x80, 0x7F, 0x00, 0x7F],
+        1,
+        1,
+        4,
+        Format::R8G8B8A8Snorm,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(rgba, vec![0, 255, 0, 255]);
+    // HDR shared exponent gets Reinhard tonemapping: finite non-zero maps above black.
+    let rgba = convert_raw_to_export_rgba8(
+        &pack_r9g9b9e5(1, 0, 0, 24).to_le_bytes(),
+        1,
+        1,
+        4,
+        Format::R9G9B9E5Ufloat,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(rgba[0] > 0 && rgba[1] == 0 && rgba[3] == 255);
+}
+
+fn decode_test_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    use std::io::Read;
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let mut pos = 8;
+    let (mut w, mut h) = (0u32, 0u32);
+    let mut idat = Vec::new();
+    while pos + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let tag = &bytes[pos + 4..pos + 8];
+        let payload = &bytes[pos + 8..pos + 8 + len];
+        match tag {
+            b"IHDR" => {
+                w = u32::from_be_bytes(payload[0..4].try_into().unwrap());
+                h = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+                assert_eq!(&payload[8..13], &[8, 6, 0, 0, 0]);
+            }
+            b"IDAT" => idat.extend_from_slice(payload),
+            _ => {}
+        }
+        pos += 12 + len;
+    }
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(&idat[..])
+        .read_to_end(&mut raw)
+        .expect("inflate idat");
+    let stride = w as usize * 4;
+    let mut rgba = Vec::new();
+    for row in raw.chunks(stride + 1) {
+        assert_eq!(row[0], 0, "encoder emits filter type 0");
+        rgba.extend_from_slice(&row[1..]);
+    }
+    assert_eq!(rgba.len(), stride * h as usize);
+    (w, h, rgba)
+}
+
+/// A UAV-capable texture plus its D3D12 resource; the opaque third element keeps the COM resource
+/// alive for the duration of the test.
+fn uav_test_resource(
+    host: &Arc<dyn HostGpu>,
+    tracker: &UploadTracker,
+    width: u32,
+    height: u32,
+    format: Format,
+    dxgi: crate::types::DXGI_FORMAT,
+    uav: bool,
+) -> (TextureId, Arc<crate::resource::ResourceInner>, impl Sized) {
+    let usage = TextureUsage {
+        unordered_access: uav,
+        render_target: !uav,
+        copy_source: true,
+        ..TextureUsage::NONE
+    };
+    let tex = host
+        .create_texture(
+            &TextureDesc::texture_2d(width, height, format, usage)
+                .in_memory(MemoryClass::Device)
+                .starting_in(ResourceState::Common),
+        )
+        .expect("create texture");
+    let flags = if uav {
+        crate::types::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    } else {
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+    };
+    let res = new_resource(
+        Arc::clone(host),
+        ResourceHandle::Texture { id: tex, format },
+        D3D12_RESOURCE_DESC::texture_2d(dxgi, u64::from(width), height, flags),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        tracker,
+    );
+    res.state
+        .inner
+        .set_tracked_texture_state(ResourceState::Common);
+    let inner = Arc::clone(&res.state.inner);
+    (tex, inner, res)
+}
+
+#[test]
+fn compute_written_integer_and_shared_exponent_uavs_are_inspected_end_to_end() {
+    const W: u32 = 64;
+    const H: u32 = 32;
+    let tracking = Arc::new(TrackingMockHost::new());
+    let host: Arc<dyn HostGpu> = tracking.clone();
+    let tracker = UploadTracker::default();
+
+    let (int_tex, int_inner, _int_res) = uav_test_resource(
+        &host,
+        &tracker,
+        W,
+        H,
+        Format::R32Uint,
+        crate::types::DXGI_FORMAT_R32_UINT,
+        true,
+    );
+    let (hdr_tex, hdr_inner, _hdr_res) = uav_test_resource(
+        &host,
+        &tracker,
+        W,
+        H,
+        Format::R9G9B9E5Ufloat,
+        crate::types::DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        true,
+    );
+    // A larger LDR render target that would win the area ordering if it shared the HDR tier.
+    let (ldr_tex, ldr_inner, _ldr_res) = uav_test_resource(
+        &host,
+        &tracker,
+        128,
+        128,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    );
+
+    // Compute-written contents: every fourth texel holds a value above 2^24, the rest are zero.
+    let value = |x: u32, y: u32| 16_777_217u32 + x + W * y;
+    let mut int_data = Vec::new();
+    let (mut nonzero, mut sum, mut max_v) = (0u64, 0u128, 0u32);
+    for y in 0..H {
+        for x in 0..W {
+            let v = if x % 4 == 0 { value(x, y) } else { 0 };
+            if v != 0 {
+                nonzero += 1;
+                sum += u128::from(v);
+                max_v = max_v.max(v);
+            }
+            int_data.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let hdr_word = pack_r9g9b9e5(1, 2, 3, 24);
+    let hdr_data: Vec<u8> = (0..W * H).flat_map(|_| hdr_word.to_le_bytes()).collect();
+    {
+        let mut f = tracking.fixtures.lock().unwrap();
+        f.insert(int_tex, (W, 4, int_data));
+        f.insert(hdr_tex, (W, 4, hdr_data));
+    }
+
+    let hkey = super::host_key(&host);
+    let mut cap = ActiveCapture::new(3, GpuExecutionMilestonesSnapshot::default());
+    // Retain the LDR target first so insertion order cannot explain the tiering.
+    cap.retain_texture_inner(hkey, ldr_tex, &ldr_inner, false, false);
+    cap.retain_texture_inner(hkey, int_tex, &int_inner, false, false);
+    cap.retain_texture_inner(hkey, hdr_tex, &hdr_inner, false, false);
+    cap.passes.push(PassRecord {
+        pass_ordinal: 0,
+        kind: "compute",
+        submission_index: 0,
+        rtvs: Vec::new(),
+        dsv: None,
+        writes: vec![
+            crate::trace::opaque_texture_id(int_tex),
+            crate::trace::opaque_texture_id(hdr_tex),
+        ],
+        reads: Vec::new(),
+        viewport: None,
+        scissor: None,
+        depth_test: None,
+        depth_write: None,
+        blend0_enabled: None,
+        write_mask0: None,
+        pso_ordinal: Some(1),
+        pso_stage: Some("compute"),
+        draw_count: 0,
+        indirect_count: 0,
+        dispatch_count: 1,
+    });
+
+    let dir = unique_temp_dir("integer_uav_e2e");
+    let cfg = FrameInspectConfig {
+        out_dir: dir.to_string_lossy().into_owned(),
+        trigger_file: None,
+        trigger_frame: Some(2),
+        max_bytes: DEFAULT_MAX_BYTES,
+        // Only two PNG slots: the two lighting UAVs must take them, not the larger LDR target.
+        png_targets: 2,
+        exit_after_capture: false,
+    };
+    let report = finalize_capture(&host, &cfg, cap, 3, None);
+    assert_eq!(report.targets.len(), 3);
+
+    // Priority tiering: HDR-tier integer/shared-exponent UAVs sort ahead of the LDR target.
+    let find = |t: TextureId| {
+        report
+            .targets
+            .iter()
+            .position(|r| r.tex_id == crate::trace::opaque_texture_id(t))
+            .expect("target report")
+    };
+    assert_eq!(find(ldr_tex), 2, "LDR target must sort last");
+    let int_rep = &report.targets[find(int_tex)];
+    let hdr_rep = &report.targets[find(hdr_tex)];
+    let ldr_rep = &report.targets[find(ldr_tex)];
+    assert_eq!(int_rep.role, "integer");
+    assert_eq!(hdr_rep.role, "hdr_color");
+    assert_eq!(ldr_rep.role, "color");
+    assert_eq!(int_rep.skip_reason, None);
+    assert_eq!(hdr_rep.skip_reason, None);
+    assert_eq!(ldr_rep.png_skip_reason, Some("png_target_limit"));
+    assert_eq!(report.png_exports_written, 2);
+
+    // Exact full-frame integer stats (no f32 rounding of values above 2^24).
+    let full = int_rep.integer_summary.as_ref().expect("integer summary");
+    assert_eq!(full.pixel_count, u64::from(W * H));
+    assert_eq!(full.min, [0, 0, 0, 0]);
+    assert_eq!(full.max, [i64::from(max_v), 0, 0, 0]);
+    assert_eq!(full.nonzero_count, nonzero);
+    assert_eq!(full.center_px, [i64::from(value(W / 2, H / 2)), 0, 0, 0]);
+    assert_eq!(full.mean[0], sum as f64 / f64::from(W * H));
+    assert!(full.nonzero_pct > 24.9 && full.nonzero_pct < 25.1);
+    assert!(
+        int_rep
+            .patches
+            .iter()
+            .all(|p| matches!(p.stats, Some(DecodedStats::Integer(_))))
+    );
+    assert!(hdr_rep.integer_summary.is_none());
+    let DecodedStats::Color(hdr_center) = hdr_rep.patches[0].stats.clone().expect("hdr patch")
+    else {
+        panic!("shared exponent targets use color stats");
+    };
+    assert_eq!(hdr_center.max[..3], [1.0, 2.0, 3.0]);
+    assert_eq!(hdr_center.nonzero_pct, 100.0);
+
+    // JSON: additive `kind: "integer"`, schema stays v1, other targets keep `integer_summary: null`.
+    let json = std::fs::read_to_string(dir.join("frame_inspect.json")).expect("json");
+    assert!(json.contains("\"schema_version\": 1"));
+    assert!(json.contains("\"format\":\"R32Uint\""));
+    assert!(json.contains("\"format\":\"R9G9B9E5Ufloat\""));
+    assert!(json.contains("\"role\":\"integer\""));
+    assert!(json.contains("\"kind\":\"integer\""));
+    assert!(json.contains(&format!("\"max\":[{max_v},0,0,0]")));
+    assert!(json.contains(&format!("\"nonzero_count\":{nonzero}")));
+    assert!(json.contains("\"integer_summary\":null"));
+    assert!(!json.contains("NaN") && !json.contains("Infinity"));
+
+    // PNG: valid, non-black, zero texels black and non-zero texels visible.
+    let png_name = int_rep.png_file.as_ref().expect("integer png");
+    assert!(png_name.contains("_integer_") && png_name.ends_with("_R32Uint.png"));
+    let (pw, ph, rgba) = decode_test_png(&std::fs::read(dir.join(png_name)).expect("png"));
+    assert_eq!((pw, ph), (W, H));
+    let px = |x: u32, y: u32| &rgba[((y * W + x) * 4) as usize..((y * W + x) * 4 + 4) as usize];
+    assert_eq!(px(1, 0), &[0, 0, 0, 255]);
+    assert!(px(0, 0)[0] >= 16, "non-zero texel must be visible");
+    assert!(rgba.chunks(4).any(|p| p[0] > 0));
+    let brightest = rgba.chunks(4).map(|p| p[0]).max().unwrap();
+    assert_eq!(brightest, 255, "observed maximum maps to full scale");
+
+    let hdr_png = hdr_rep.png_file.as_ref().expect("shared exponent png");
+    let (_, _, hdr_rgba) = decode_test_png(&std::fs::read(dir.join(hdr_png)).expect("png"));
+    assert!(
+        hdr_rgba
+            .chunks(4)
+            .all(|p| p[0] > 0 && p[1] > p[0] && p[2] > p[1])
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use gantry_host_api::resource::{Format, ResourceState};
 
-use super::decode::{ColorStats, DecodedStats, DepthStats, format_token};
+use super::decode::{ColorStats, DecodedStats, DepthStats, IntegerStats, format_token};
 
 /// Global skip-counter deltas across the captured single-frame window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -157,6 +157,9 @@ pub(crate) struct TargetReport {
     pub(crate) skip_reason: Option<&'static str>,
     pub(crate) patches: Vec<PatchSampleReport>,
     pub(crate) depth_summary: Option<DepthStats>,
+    /// Exact integer summary for `FormatClass::Integer` targets:
+    /// full-frame when the PNG export decoded the whole texture, otherwise merged from patches.
+    pub(crate) integer_summary: Option<IntegerStats>,
     pub(crate) png_file: Option<String>,
     pub(crate) png_skip_reason: Option<&'static str>,
 }
@@ -220,6 +223,28 @@ fn push_json_f32_arr4(out: &mut String, vals: [f32; 4]) {
             out.push(',');
         }
         push_json_f32(out, v);
+    }
+    out.push(']');
+}
+
+fn push_json_i64_arr4(out: &mut String, vals: [i64; 4]) {
+    out.push('[');
+    for (i, v) in vals.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+}
+
+fn push_json_f64_arr4(out: &mut String, vals: [f64; 4]) {
+    out.push('[');
+    for (i, v) in vals.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_f64(out, v);
     }
     out.push(']');
 }
@@ -338,6 +363,24 @@ fn push_depth_stats(out: &mut String, s: &DepthStats) {
     let _ = write!(out, "{}", s.nan_count);
     out.push_str(",\"inf_count\":");
     let _ = write!(out, "{}", s.inf_count);
+    out.push('}');
+}
+
+fn push_integer_stats(out: &mut String, s: &IntegerStats) {
+    out.push_str("{\"kind\":\"integer\",\"pixel_count\":");
+    let _ = write!(out, "{}", s.pixel_count);
+    out.push_str(",\"min\":");
+    push_json_i64_arr4(out, s.min);
+    out.push_str(",\"max\":");
+    push_json_i64_arr4(out, s.max);
+    out.push_str(",\"mean\":");
+    push_json_f64_arr4(out, s.mean);
+    out.push_str(",\"center_px\":");
+    push_json_i64_arr4(out, s.center_px);
+    out.push_str(",\"nonzero_count\":");
+    let _ = write!(out, "{}", s.nonzero_count);
+    out.push_str(",\"nonzero_pct\":");
+    push_json_f64(out, s.nonzero_pct);
     out.push('}');
 }
 
@@ -541,6 +584,7 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
             match &patch.stats {
                 Some(DecodedStats::Color(c)) => push_color_stats(&mut out, c),
                 Some(DecodedStats::Depth(d)) => push_depth_stats(&mut out, d),
+                Some(DecodedStats::Integer(i)) => push_integer_stats(&mut out, i),
                 None => out.push_str("null"),
             }
             out.push_str(",\"skip_reason\":");
@@ -550,6 +594,11 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         out.push_str("],\"depth_summary\":");
         match &t.depth_summary {
             Some(d) => push_depth_stats(&mut out, d),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"integer_summary\":");
+        match &t.integer_summary {
+            Some(i) => push_integer_stats(&mut out, i),
             None => out.push_str("null"),
         }
         out.push_str(",\"png_file\":");
