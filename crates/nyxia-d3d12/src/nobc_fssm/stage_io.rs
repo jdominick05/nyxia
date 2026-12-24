@@ -600,32 +600,14 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
             }
         }
         ShaderStage::Mesh => {
-            let mut vgpr_map: HashMap<u8, Input> = HashMap::new();
-            vgpr_map.insert(5, Input::MeshGroup);
-            let hw_vgprs: u32 = 6;
-            hardware_vgprs = Some(hw_vgprs);
-            let proven_scratch =
-                compute_proven_scratch_vgprs(program, real_vgpr_reads, &vgpr_map, hw_vgprs);
-            for &reg in real_vgpr_reads {
-                if let Some(&input) = vgpr_map.get(&reg) {
-                    if let Some(val) = find_input(Reg::V(reg)) {
-                        io_inputs.push((val, input));
-                    }
-                    continue;
-                }
-                if proven_scratch.contains(&reg) {
-                    continue;
-                }
-                maybe_emit_fssm_vgpr_diag(
-                    stage,
-                    "mesh_vgpr_unmapped",
-                    real_vgpr_reads,
-                    &container.inputs,
-                    unpacked,
-                );
-                return Err(ShaderBridgeError::Unsupported(
-                    "NOBC FSSM mesh VGPR input mapping unavailable",
-                ));
+            // Hardware supplies only v5 (MeshGroup) and s3 (MergedWaveInfo).
+            // Leave all other entry VGPRs (v0..v4, v6..) unmapped so `gfx10-spv`
+            // lowers uninitialized scratch/phi VGPRs identically to `Compute`
+            // (or fails closed downstream).
+            if real_vgpr_reads.contains(&5)
+                && let Some(val) = find_input(Reg::V(5))
+            {
+                io_inputs.push((val, Input::MeshGroup));
             }
             if real_sgpr_reads.contains(&3)
                 && let Some(val) = find_input(Reg::S(3))
