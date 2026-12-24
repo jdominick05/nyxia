@@ -2319,6 +2319,8 @@ fn create_graphics_pipeline_state_pairs_sgpr_vs_and_zero_sgpr_ps_with_shared_roo
 
     let host = Arc::new(CapturingHost::new());
     let dev = create_device(host.clone());
+    // This test inspects the SPIR-V handed to the host at create time (eager diagnostic mode).
+    dev.state.set_eager_pipelines(true);
     let dvt = unsafe { &*dev.vtbl };
 
     let rs_blob = shared_mixed_root_sig().encode();

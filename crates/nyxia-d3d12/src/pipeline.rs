@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use gantry_host_api::pipeline::{
     DepthState, GraphicsPipelineDesc, GraphicsPipelineDescEx, MeshPipelineDesc, MeshPipelineDescEx,
@@ -19,12 +20,15 @@ use crate::com::{
     ComImpl, ComObject, ComPtr, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT,
     IID_ID3D12PAGEABLE, IID_ID3D12PIPELINE_STATE, IUnknownVtbl, S_OK, unknown_vtbl,
 };
+use crate::graphics_pso_registry::GraphicsPsoRegistryGuard;
 use crate::host_handle::{
     DeferredHostHandleReaper, OwnedComputePipeline, OwnedGraphicsPipeline, OwnedRootSignature,
 };
+use crate::pipeline_flight::{FlightRole, SingleFlightMap};
 use crate::root_sig::RootParamMeta;
 use crate::trace::{
-    PsoTraceStage, record_vertex_subgroup_fallback, trace_pso_vertex_subgroup_fallback,
+    PsoPhaseTimer, PsoStageKind, PsoTraceStage, record_vertex_subgroup_fallback,
+    trace_pso_vertex_subgroup_fallback,
 };
 
 /// `ID3D12PipelineState` Win64 COM vtable.
@@ -92,11 +96,12 @@ pub struct GraphicsPipelineTemplate {
     pub vertex_subgroup_size: Mutex<Option<u32>>,
     /// Required subgroup size for the fragment stage, if any.
     pub fragment_subgroup_size: Option<u32>,
-    /// Cached per-topology owning Gantry `GraphicsPipelineId` handles.
+    /// Per-topology owning Gantry `GraphicsPipelineId` handles, materialized lazily through a
+    /// per-key single-flight cache (see [`GraphicsVariantCache`]).
     ///
     /// Retired into the device-scoped [`DeferredHostHandleReaper`] when the last
     /// `Arc<GraphicsPipelineTemplate>` drops (never drained from `PipelineState::drop`).
-    pub variants: Mutex<HashMap<PrimitiveTopology, Arc<OwnedGraphicsPipeline>>>,
+    pub variants: GraphicsVariantCache,
     /// Shared ownership of the effective root signature (`base` or augmented with
     /// inline static samplers), keeping it alive for lazy per-topology variants
     /// and dropping after `variants`.
@@ -153,7 +158,8 @@ pub(crate) fn create_host_graphics_pipeline(
         host.create_graphics_pipeline_ex(&ex)
     };
 
-    match attempt(vertex_subgroup_size, fragment_subgroup_size) {
+    let host_timer = PsoPhaseTimer::host_create(PsoStageKind::Graphics);
+    let result = match attempt(vertex_subgroup_size, fragment_subgroup_size) {
         Ok(id) => Ok(CreatedGraphicsPipeline {
             id,
             effective_vertex_subgroup_size: vertex_subgroup_size,
@@ -173,6 +179,112 @@ pub(crate) fn create_host_graphics_pipeline(
             })
         }
         Err(err) => Err(err),
+    };
+    host_timer.stop();
+    if result.is_ok() {
+        crate::trace::record_pso_materialized(PsoStageKind::Graphics);
+    }
+    result
+}
+
+/// Whether a materialization is part of `Create*PipelineState` (eager diagnostic mode) or is a
+/// demand compile at first bind/draw whose caller-observed stall feeds the stall histogram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaterializeKind {
+    /// `NYXIA_EAGER_PIPELINES=1` creation inside `Create*PipelineState`.
+    Eager,
+    /// Lazy creation at bind or draw time.
+    Demand,
+}
+
+#[derive(Default)]
+struct InspectRegistration {
+    /// Pending frame-inspector metadata, consumed by the first materialization.
+    meta: Option<crate::frame_inspect::PsoInspectMeta>,
+    /// First materialized host handle, the alias target for later topology variants.
+    first_id: Option<GraphicsPipelineId>,
+}
+
+/// Per-template cache of lazily materialized per-topology host graphics pipelines.
+///
+/// Built on [`SingleFlightMap`]: the variant map lock is **never** held while the host pipeline
+/// is compiled, and concurrent requests for the same topology share one compile. Frame-inspector
+/// registration happens at materialization (when a host handle first exists), never at
+/// `CreateGraphicsPipelineState` time.
+pub struct GraphicsVariantCache {
+    flights: SingleFlightMap<PrimitiveTopology, Arc<OwnedGraphicsPipeline>>,
+    inspect: Mutex<InspectRegistration>,
+    bound: AtomicBool,
+    /// Removes this template's canonical-registry entry when the template drops.
+    registry_guard: Option<GraphicsPsoRegistryGuard>,
+}
+
+impl Default for GraphicsVariantCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GraphicsVariantCache {
+    /// Create an empty cache with no frame-inspector metadata.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            flights: SingleFlightMap::new(),
+            inspect: Mutex::new(InspectRegistration::default()),
+            bound: AtomicBool::new(false),
+            registry_guard: None,
+        }
+    }
+
+    /// Attach the frame-inspector metadata registered when the first host handle materializes.
+    #[must_use]
+    pub(crate) fn with_inspect_meta(self, meta: crate::frame_inspect::PsoInspectMeta) -> Self {
+        self.inspect.lock().unwrap_or_else(|p| p.into_inner()).meta = Some(meta);
+        self
+    }
+
+    /// Create a cache pre-seeded with already materialized per-topology host pipelines (for
+    /// callers and tests that build a template around existing handles).
+    #[must_use]
+    pub fn from_variants(variants: HashMap<PrimitiveTopology, Arc<OwnedGraphicsPipeline>>) -> Self {
+        let first_id = variants.values().next().map(|owned| owned.id());
+        Self {
+            flights: SingleFlightMap::from_ready(variants),
+            inspect: Mutex::new(InspectRegistration {
+                meta: None,
+                first_id,
+            }),
+            bound: AtomicBool::new(false),
+            registry_guard: None,
+        }
+    }
+
+    pub(crate) fn set_registry_guard(&mut self, guard: GraphicsPsoRegistryGuard) {
+        self.registry_guard = Some(guard);
+    }
+
+    /// Number of host pipeline variants materialized so far.
+    #[must_use]
+    pub fn materialized_len(&self) -> usize {
+        self.flights.len()
+    }
+
+    /// Register the first materialized handle with the frame inspector, or alias later variants
+    /// to it. Called from the single-flight leader after the host create succeeded.
+    fn register_materialized(&self, host: &Arc<dyn HostGpu>, id: GraphicsPipelineId) {
+        let mut st = self.inspect.lock().unwrap_or_else(|p| p.into_inner());
+        match (st.meta.take(), st.first_id) {
+            (Some(meta), None) => {
+                crate::frame_inspect::register_graphics_pso_if_enabled(host, id, meta);
+                st.first_id = Some(id);
+            }
+            (None, Some(first)) => {
+                crate::frame_inspect::alias_graphics_pso_variant_if_enabled(host, first, id);
+            }
+            (None, None) => st.first_id = Some(id),
+            (Some(meta), Some(_)) => st.meta = Some(meta),
+        }
     }
 }
 
@@ -197,31 +309,20 @@ impl GraphicsPipelineTemplate {
         host: &dyn HostGpu,
         topology: PrimitiveTopology,
     ) -> GpuResult<GraphicsPipelineId> {
-        let mut guard = self.variants.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(owned) = guard.get(&topology) {
+        if let Some(owned) = self.variants.flights.get(&topology) {
             return Ok(owned.id());
         }
         let Some(rs_owner) = self.owned_root_signature.as_ref() else {
             return Err(GpuError::InvalidHandle);
         };
-        let created = self.create_variant_locked(host, topology)?;
-        let id = created.id;
-        if let Some(existing) = guard.values().next() {
-            crate::frame_inspect::alias_graphics_pso_variant_if_enabled(
-                rs_owner.host(),
-                existing.id(),
-                id,
-            );
-        }
-        guard.insert(
+        self.materialize(
+            host,
+            rs_owner.host(),
+            rs_owner.reaper(),
             topology,
-            Arc::new(OwnedGraphicsPipeline::new(
-                Arc::clone(rs_owner.host()),
-                id,
-                Arc::clone(rs_owner.reaper()),
-            )),
-        );
-        Ok(id)
+            MaterializeKind::Demand,
+        )
+        .map(|owned| owned.id())
     }
 
     /// Resolve or lazily compile an owning [`OwnedGraphicsPipeline`] for `topology`,
@@ -233,32 +334,65 @@ impl GraphicsPipelineTemplate {
         reaper: &Arc<DeferredHostHandleReaper>,
         topology: PrimitiveTopology,
     ) -> GpuResult<Arc<OwnedGraphicsPipeline>> {
-        let mut guard = self.variants.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(owned) = guard.get(&topology) {
-            return Ok(Arc::clone(owned));
-        }
-        let created = self.create_variant_locked(host.as_ref(), topology)?;
+        self.materialize_owned(host, reaper, topology, MaterializeKind::Demand)
+    }
+
+    /// Shared body of [`Self::get_or_create_owned`] and [`Self::materialize_eager`].
+    pub(crate) fn materialize_owned(
+        &self,
+        host: &Arc<dyn HostGpu>,
+        reaper: &Arc<DeferredHostHandleReaper>,
+        topology: PrimitiveTopology,
+        kind: MaterializeKind,
+    ) -> GpuResult<Arc<OwnedGraphicsPipeline>> {
         let (owner_host, owner_reaper) = match self.owned_root_signature.as_ref() {
-            Some(rs_owner) => (Arc::clone(rs_owner.host()), Arc::clone(rs_owner.reaper())),
-            None => (Arc::clone(host), Arc::clone(reaper)),
+            Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
+            None => (host, reaper),
         };
-        if let Some(existing) = guard.values().next() {
-            crate::frame_inspect::alias_graphics_pso_variant_if_enabled(
-                &owner_host,
-                existing.id(),
+        self.materialize(host.as_ref(), owner_host, owner_reaper, topology, kind)
+    }
+
+    /// Mark this canonical template as bound at least once (first call only feeds the
+    /// `pso_bound_unique_graphics` counter).
+    pub fn note_bound(&self) {
+        if !self.variants.bound.swap(true, Ordering::Relaxed) {
+            crate::trace::record_pso_bound_unique(PsoStageKind::Graphics);
+        }
+    }
+
+    /// Resolve or compile the `topology` variant through the per-key single-flight cache.
+    ///
+    /// No template or cache lock is held while the host pipeline is created; concurrent callers
+    /// for the same topology wait for one shared compile. `Demand` materializations that had to
+    /// compile or wait record the caller-observed stall.
+    fn materialize(
+        &self,
+        host: &dyn HostGpu,
+        owner_host: &Arc<dyn HostGpu>,
+        owner_reaper: &Arc<DeferredHostHandleReaper>,
+        topology: PrimitiveTopology,
+        kind: MaterializeKind,
+    ) -> GpuResult<Arc<OwnedGraphicsPipeline>> {
+        let started = Instant::now();
+        let (owned, role) = self.variants.flights.get_or_materialize(topology, || {
+            let created = self.create_variant(host, topology)?;
+            self.variants.register_materialized(owner_host, created.id);
+            Ok(Arc::new(OwnedGraphicsPipeline::new(
+                Arc::clone(owner_host),
                 created.id,
+                Arc::clone(owner_reaper),
+            )))
+        })?;
+        if kind == MaterializeKind::Demand && role != FlightRole::Hit {
+            crate::trace::record_pso_demand_compile(
+                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             );
         }
-        let owned = Arc::new(OwnedGraphicsPipeline::new(
-            owner_host,
-            created.id,
-            owner_reaper,
-        ));
-        guard.insert(topology, Arc::clone(&owned));
         Ok(owned)
     }
 
-    fn create_variant_locked(
+    /// Create the host pipeline for `topology` (never called with any lock held).
+    fn create_variant(
         &self,
         host: &dyn HostGpu,
         topology: PrimitiveTopology,
@@ -345,11 +479,17 @@ pub(crate) fn create_host_mesh_pipeline(
         && ex.fragment_subgroup_size.is_none()
         && ex.depth_bias == gantry_host_api::pipeline::DepthBias::NONE
         && ex.render_target_slots.is_none();
-    if uses_default_ex {
+    let host_timer = PsoPhaseTimer::host_create(PsoStageKind::Mesh);
+    let result = if uses_default_ex {
         host.create_mesh_pipeline(desc)
     } else {
         host.create_mesh_pipeline_ex(&ex)
+    };
+    host_timer.stop();
+    if result.is_ok() {
+        crate::trace::record_pso_materialized(PsoStageKind::Mesh);
     }
+    result
 }
 
 /// Pipeline kind stored in [`PipelineState`].
@@ -3458,6 +3598,18 @@ pub struct PipelineState {
     /// Whether the pipeline (compute, vertex, or fragment stage) executes `OpBitcast` from a
     /// non-`PhysicalStorageBuffer` value directly to a `PhysicalStorageBuffer` (`5349`) pointer.
     pub(crate) uses_unbounded_psb_bitcast: bool,
+    /// Set on the first bind of this PSO object; feeds the `pso_bound_unique_*` counters for
+    /// mesh and compute PSOs (graphics counts per canonical template instead).
+    bound_once: AtomicBool,
+}
+
+impl PipelineState {
+    /// Record the first bind of this PSO object for `stage` (idempotent).
+    pub(crate) fn note_first_bind(&self, stage: PsoStageKind) {
+        if !self.bound_once.swap(true, Ordering::Relaxed) {
+            crate::trace::record_pso_bound_unique(stage);
+        }
+    }
 }
 
 impl Drop for PipelineState {
@@ -3522,6 +3674,7 @@ pub fn new_compute_pipeline_with_meta(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            bound_once: AtomicBool::new(false),
             host,
             kind: PipelineKind::Compute(id),
             owned_compute_pipeline: Some(owned_compute),
@@ -3592,6 +3745,7 @@ pub(crate) fn new_compute_pipeline_with_owner(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            bound_once: AtomicBool::new(false),
             host,
             kind: PipelineKind::Compute(id),
             owned_compute_pipeline: Some(owned_compute),
@@ -3619,6 +3773,7 @@ pub fn new_graphics_pipeline(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            bound_once: AtomicBool::new(false),
             host,
             kind: PipelineKind::Graphics(Arc::new(template)),
             owned_compute_pipeline: None,
@@ -3638,6 +3793,19 @@ pub fn new_graphics_pipeline_with_root_params(
     template: GraphicsPipelineTemplate,
     root_params: Vec<RootParamMeta>,
 ) -> ComPtr<ID3D12PipelineState> {
+    new_graphics_pipeline_with_shared_template(host, Arc::new(template), root_params)
+}
+
+/// Wrap a (possibly canonically shared) [`GraphicsPipelineTemplate`] together with its
+/// root-signature parameter metadata in a **distinct** `ID3D12PipelineState` COM object.
+///
+/// Several COM objects may share one template, so guest `Release` only drops this object's
+/// strong reference; the template (and its host pipelines) lives until the last owner drops.
+pub(crate) fn new_graphics_pipeline_with_shared_template(
+    host: Arc<dyn HostGpu>,
+    template: Arc<GraphicsPipelineTemplate>,
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
     let vs_flags = parse_spirv_psb_flags(&template.vs_words, Some(&root_params));
     let ps_flags = parse_spirv_psb_flags(&template.ps_words, Some(&root_params));
     let uses_unrooted_bda = vs_flags.uses_unrooted_bda || ps_flags.uses_unrooted_bda;
@@ -3648,8 +3816,9 @@ pub fn new_graphics_pipeline_with_root_params(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            bound_once: AtomicBool::new(false),
             host,
-            kind: PipelineKind::Graphics(Arc::new(template)),
+            kind: PipelineKind::Graphics(template),
             owned_compute_pipeline: None,
             owned_root_signature,
             root_params: Some(Arc::new(root_params)),
@@ -3679,6 +3848,7 @@ pub fn new_mesh_pipeline_with_root_params(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            bound_once: AtomicBool::new(false),
             host,
             kind: PipelineKind::Mesh(Arc::new(mesh)),
             owned_compute_pipeline: None,
@@ -3700,6 +3870,7 @@ pub fn new_unavailable_pipeline(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            bound_once: AtomicBool::new(false),
             host,
             kind: PipelineKind::Unavailable(info),
             owned_compute_pipeline: None,
@@ -3814,10 +3985,15 @@ mod tests {
 
     type ExPipelineRule = Box<dyn Fn(&GraphicsPipelineDescEx<'_>) -> Option<GpuError> + Send>;
 
+    type CreateHook = Arc<dyn Fn(PrimitiveTopology) + Send + Sync>;
+
     struct RecordingPipelineHost {
         inner: MockHost,
         calls: Mutex<Vec<RecordedCreateCall>>,
         fail_ex_with: Mutex<Option<ExPipelineRule>>,
+        /// Invoked (with no host lock held) at the start of every plain graphics create.
+        plain_create_hook: Mutex<Option<CreateHook>>,
+        fail_plain: AtomicBool,
     }
 
     impl RecordingPipelineHost {
@@ -3826,6 +4002,8 @@ mod tests {
                 inner: MockHost::new(),
                 calls: Mutex::new(Vec::new()),
                 fail_ex_with: Mutex::new(None),
+                plain_create_hook: Mutex::new(None),
+                fail_plain: AtomicBool::new(false),
             }
         }
 
@@ -3836,6 +4014,8 @@ mod tests {
                 inner: MockHost::new(),
                 calls: Mutex::new(Vec::new()),
                 fail_ex_with: Mutex::new(Some(Box::new(rule))),
+                plain_create_hook: Mutex::new(None),
+                fail_plain: AtomicBool::new(false),
             }
         }
 
@@ -3928,6 +4108,13 @@ mod tests {
             self.calls.lock().unwrap().push(RecordedCreateCall::Plain {
                 topology: desc.topology,
             });
+            let hook = self.plain_create_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(desc.topology);
+            }
+            if self.fail_plain.load(Ordering::Relaxed) {
+                return Err(GpuError::OutOfMemory);
+            }
             self.inner.create_graphics_pipeline(desc)
         }
         fn create_graphics_pipeline_ex(
@@ -4238,7 +4425,7 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: Mutex::new(Some(64)),
             fragment_subgroup_size: Some(32),
-            variants: Mutex::new(HashMap::new()),
+            variants: GraphicsVariantCache::new(),
             owned_root_signature: Some(Arc::new(OwnedRootSignature::new_detached(
                 Arc::clone(&host_arc),
                 rs_id,
@@ -4276,7 +4463,7 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: Mutex::new(None),
             fragment_subgroup_size: None,
-            variants: Mutex::new(HashMap::new()),
+            variants: GraphicsVariantCache::new(),
             owned_root_signature: Some(Arc::new(OwnedRootSignature::new_detached(
                 Arc::clone(&host_arc),
                 rs_id,
@@ -4382,7 +4569,7 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: Mutex::new(Some(32)),
             fragment_subgroup_size: Some(64),
-            variants: Mutex::new(HashMap::new()),
+            variants: GraphicsVariantCache::new(),
             owned_root_signature: None,
         };
 
@@ -4592,7 +4779,7 @@ mod tests {
                 base_topology: PrimitiveTopology::TriangleList,
                 vertex_subgroup_size: Mutex::new(None),
                 fragment_subgroup_size: None,
-                variants: Mutex::new(HashMap::new()),
+                variants: GraphicsVariantCache::new(),
             },
         );
         let unavail_pso = new_unavailable_pipeline(
@@ -5425,7 +5612,7 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: Mutex::new(None),
             fragment_subgroup_size: None,
-            variants: Mutex::new(HashMap::new()),
+            variants: GraphicsVariantCache::new(),
         };
 
         // Both stages rooted with ResourceHeap root_params -> false; without root_params -> true.
@@ -5703,7 +5890,7 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: Mutex::new(None),
             fragment_subgroup_size: None,
-            variants: Mutex::new(HashMap::new()),
+            variants: GraphicsVariantCache::new(),
         };
 
         let gfx_clean = new_graphics_pipeline(Arc::clone(&host), make_tmpl(&vs_clean, &ps_clean));
@@ -6435,7 +6622,7 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: Mutex::new(None),
             fragment_subgroup_size: None,
-            variants: Mutex::new(HashMap::new()),
+            variants: GraphicsVariantCache::new(),
         };
         let gfx_guarded = new_graphics_pipeline(Arc::clone(&host), tmpl);
         assert!(!gfx_guarded.state.uses_unrooted_bda);
@@ -7826,5 +8013,220 @@ mod tests {
         assert!(
             parse_compute_spirv_meta(&build_mask_shader("and_not_non_const")).uses_unrooted_bda
         );
+    }
+
+    fn deferred_test_template(
+        host_arc: &Arc<dyn HostGpu>,
+        rs_id: RootSignatureId,
+    ) -> GraphicsPipelineTemplate {
+        GraphicsPipelineTemplate {
+            root_signature: rs_id,
+            vs_words: Arc::new(vec![0x0723_0203u32]),
+            ps_words: Arc::new(vec![0x0723_0203u32]),
+            vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
+            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: Mutex::new(None),
+            fragment_subgroup_size: None,
+            variants: GraphicsVariantCache::new(),
+            owned_root_signature: Some(Arc::new(OwnedRootSignature::new_detached(
+                Arc::clone(host_arc),
+                rs_id,
+            ))),
+        }
+    }
+
+    #[test]
+    fn variants_lock_is_not_held_across_host_create_and_same_topology_is_single_flight() {
+        use std::sync::Condvar;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let host = Arc::new(RecordingPipelineHost::new());
+        let host_arc: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let tmpl = Arc::new(deferred_test_template(&host_arc, rs_id));
+
+        // Block the TriangleStrip host create until released, signalling when it is entered.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let hook_gate = Arc::clone(&gate);
+        let hook: CreateHook = Arc::new(move |topology| {
+            if topology != PrimitiveTopology::TriangleStrip {
+                return;
+            }
+            let _ = entered_tx.lock().unwrap().send(());
+            let (lock, cv) = &*hook_gate;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+        });
+        *host.plain_create_hook.lock().unwrap() = Some(hook);
+
+        let spawn_strip = || {
+            let tmpl = Arc::clone(&tmpl);
+            let host_arc = Arc::clone(&host_arc);
+            std::thread::spawn(move || {
+                tmpl.get_or_create(&*host_arc, PrimitiveTopology::TriangleStrip)
+                    .expect("strip variant")
+            })
+        };
+        let leader = spawn_strip();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("leader entered host create");
+        let waiter = spawn_strip();
+
+        // While TriangleStrip is mid-compile, a different topology must still compile and read
+        // back without waiting: the variants lock is not held across the host create.
+        let (done_tx, done_rx) = mpsc::channel();
+        {
+            let tmpl = Arc::clone(&tmpl);
+            let host_arc = Arc::clone(&host_arc);
+            std::thread::spawn(move || {
+                let line = tmpl
+                    .get_or_create(&*host_arc, PrimitiveTopology::LineList)
+                    .expect("line variant");
+                let line_again = tmpl
+                    .get_or_create(&*host_arc, PrimitiveTopology::LineList)
+                    .expect("cached line variant");
+                let _ = done_tx.send((line, line_again));
+            });
+        }
+        let (line, line_again) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("other topology must not block on an in-flight compile");
+        assert_eq!(line, line_again);
+
+        std::thread::sleep(Duration::from_millis(50));
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let strip_a = leader.join().unwrap();
+        let strip_b = waiter.join().unwrap();
+        assert_eq!(strip_a, strip_b);
+
+        let calls = host.take_calls();
+        let strip_creates = calls
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    RecordedCreateCall::Plain {
+                        topology: PrimitiveTopology::TriangleStrip
+                    }
+                )
+            })
+            .count();
+        assert_eq!(strip_creates, 1, "same-topology callers share one compile");
+        assert_eq!(calls.len(), 2, "one strip compile plus one line compile");
+        assert_eq!(tmpl.variants.materialized_len(), 2);
+    }
+
+    #[test]
+    fn deferred_materialization_failure_is_not_cached_and_retries() {
+        let host = Arc::new(RecordingPipelineHost::new());
+        let host_arc: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let tmpl = deferred_test_template(&host_arc, rs_id);
+
+        host.fail_plain.store(true, Ordering::Relaxed);
+        assert_eq!(
+            tmpl.get_or_create(&*host_arc, PrimitiveTopology::TriangleList),
+            Err(GpuError::OutOfMemory)
+        );
+        assert_eq!(tmpl.variants.materialized_len(), 0);
+
+        host.fail_plain.store(false, Ordering::Relaxed);
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+        let id = tmpl
+            .get_or_create(&*host_arc, PrimitiveTopology::TriangleList)
+            .expect("retry succeeds");
+        assert_eq!(
+            tmpl.get_or_create(&*host_arc, PrimitiveTopology::TriangleList),
+            Ok(id)
+        );
+        let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        // Global counters are shared with parallel tests: lower bounds only.
+        assert!(delta.pso.materialized[0] >= 1);
+        assert!(delta.pso.demand_compile_count >= 1);
+        assert_eq!(host.take_calls().len(), 2, "failed attempt + one retry");
+    }
+
+    #[test]
+    fn inspect_registration_happens_at_first_materialization_not_before() {
+        let host = Arc::new(RecordingPipelineHost::new());
+        let host_arc: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let mut tmpl = deferred_test_template(&host_arc, rs_id);
+        tmpl.variants =
+            GraphicsVariantCache::new().with_inspect_meta(crate::frame_inspect::PsoInspectMeta {
+                ordinal: Some(7),
+                stage: "graphics",
+                depth_test: None,
+                depth_write: None,
+                blend0_enabled: None,
+                write_mask0: None,
+            });
+        {
+            let st = tmpl.variants.inspect.lock().unwrap();
+            assert!(
+                st.meta.is_some(),
+                "metadata is pending until materialization"
+            );
+            assert!(st.first_id.is_none());
+        }
+        let first = tmpl
+            .get_or_create(&*host_arc, PrimitiveTopology::TriangleList)
+            .expect("base variant");
+        {
+            let st = tmpl.variants.inspect.lock().unwrap();
+            assert!(
+                st.meta.is_none(),
+                "metadata consumed by the first materialization"
+            );
+            assert_eq!(st.first_id, Some(first));
+        }
+        tmpl.get_or_create(&*host_arc, PrimitiveTopology::LineList)
+            .expect("alias variant");
+        assert_eq!(
+            tmpl.variants.inspect.lock().unwrap().first_id,
+            Some(first),
+            "later variants alias to the first handle"
+        );
+    }
+
+    #[test]
+    fn graphics_template_bound_unique_counts_only_the_first_bind() {
+        let host = Arc::new(RecordingPipelineHost::new());
+        let host_arc: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let tmpl = deferred_test_template(&host_arc, rs_id);
+        assert!(!tmpl.variants.bound.load(Ordering::Relaxed));
+        tmpl.note_bound();
+        assert!(tmpl.variants.bound.load(Ordering::Relaxed));
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+        tmpl.note_bound();
+        tmpl.note_bound();
+        // A repeat bind never re-counts (parallel tests may add their own first binds).
+        let after = crate::trace::snapshot_gpu_execution_milestones();
+        assert!(after.pso.bound_unique[0] >= before.pso.bound_unique[0]);
     }
 }

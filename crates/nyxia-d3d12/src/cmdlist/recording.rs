@@ -1166,8 +1166,14 @@ impl Recording {
         match bound {
             BoundGraphicsPso::Vertex(tmpl) => {
                 let wanted_topo = self.topology.unwrap_or(tmpl.base_topology);
+                // Lock hierarchy: the (per-command-list) recording mutex is held by the caller
+                // here, then the template's single-flight cache (leaf locks only). The
+                // materializing leader never takes any recording lock, so this wait cannot
+                // deadlock. Base variants are already materialized at `SetPipelineState` (outside
+                // the recording lock); only topology-override variants can compile here.
                 match tmpl.get_or_create(host, wanted_topo) {
                     Ok(pipe_id) => {
+                        tmpl.note_bound();
                         if self.bound_graphics_variant != Some(pipe_id) {
                             let r = host.bind_graphics_pipeline(cmd, pipe_id);
                             if r.is_ok() {
@@ -1179,7 +1185,10 @@ impl Recording {
                             }
                         }
                     }
-                    Err(e) => self.record_err_for("SetPipelineState", Err(e)),
+                    Err(e) => {
+                        crate::trace::record_pso_deferred_create_error();
+                        self.record_err_for("SetPipelineState", Err(e));
+                    }
                 }
             }
             BoundGraphicsPso::Mesh(mesh) => {

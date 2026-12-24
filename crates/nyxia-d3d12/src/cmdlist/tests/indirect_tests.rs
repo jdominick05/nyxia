@@ -636,7 +636,7 @@ fn make_mock_graphics_pso(
         base_topology: PrimitiveTopology::TriangleList,
         vertex_subgroup_size: Mutex::new(None),
         fragment_subgroup_size: None,
-        variants: Mutex::new(std::collections::HashMap::new()),
+        variants: crate::pipeline::GraphicsVariantCache::new(),
     };
     new_graphics_pipeline(Arc::clone(host), tmpl)
 }
@@ -4184,7 +4184,7 @@ fn xbox_execute_indirect_unrooted_bda_guard_compute_graphics_and_desktop_unaffec
                 base_topology: PrimitiveTopology::TriangleList,
                 vertex_subgroup_size: Mutex::new(None),
                 fragment_subgroup_size: None,
-                variants: Mutex::new(std::collections::HashMap::new()),
+                variants: crate::pipeline::GraphicsVariantCache::new(),
             },
         )
     };
@@ -4680,7 +4680,7 @@ fn xbox_indirect_skips_unbounded_psb_bitcast_with_distinct_counter_and_passes_de
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: Mutex::new(None),
             fragment_subgroup_size: None,
-            variants: Mutex::new(std::collections::HashMap::new()),
+            variants: crate::pipeline::GraphicsVariantCache::new(),
         },
     );
     assert!(!bitcast_gfx_pso.state.uses_unrooted_bda);

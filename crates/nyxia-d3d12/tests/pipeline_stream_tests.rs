@@ -39,6 +39,7 @@ use nyxia_d3d12::com::{
     E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, GUID, HRESULT, IID_ID3D12DEVICE11,
     IID_ID3D12PIPELINE_STATE, IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
 };
+use nyxia_d3d12::device::ID3D12Device;
 use nyxia_d3d12::pipeline::{ID3D12PipelineState, PipelineKind};
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::trace::{guid_to_bytes, snapshot_gpu_execution_milestones};
@@ -652,6 +653,11 @@ fn with_device_host<R>(
         }
     };
     assert_eq!(hr, S_OK);
+    // These tests assert the descriptors forwarded to the host at create time, so they run the
+    // diagnostic eager mode (NYXIA_EAGER_PIPELINES=1 equivalent).
+    unsafe { &*(dev_ptr as *const ID3D12Device) }
+        .state
+        .set_eager_pipelines(true);
     let f47: Slot47Fn = slot_fn!(dev_ptr, 47usize, Slot47Fn);
     let cs_rs = create_root_sig(
         dev_ptr,

@@ -5,10 +5,11 @@ use crate::host_handle::{
     OwnedComputePipeline, OwnedGraphicsPipeline, OwnedRootSignature, RetiringRootSignatureHost,
 };
 use crate::pipeline::{
-    GraphicsPipelineTemplate, ID3D12PipelineState, MeshPipelineState, UnavailablePsoInfo,
-    create_host_graphics_pipeline, create_host_mesh_pipeline, new_compute_pipeline_with_owner,
-    new_graphics_pipeline_with_root_params, new_mesh_pipeline_with_root_params,
-    new_unavailable_pipeline, parse_compute_spirv_meta_with_roots,
+    GraphicsPipelineTemplate, GraphicsVariantCache, ID3D12PipelineState, MaterializeKind,
+    MeshPipelineState, UnavailablePsoInfo, create_host_mesh_pipeline,
+    new_compute_pipeline_with_owner, new_graphics_pipeline_with_shared_template,
+    new_mesh_pipeline_with_root_params, new_unavailable_pipeline,
+    parse_compute_spirv_meta_with_roots,
 };
 use crate::root_sig::{
     ID3D12RootSignature, NyrsRootSignature, RootParamMeta, is_live_root_signature,
@@ -16,11 +17,12 @@ use crate::root_sig::{
 };
 use crate::shader::{InlineStaticSampler, ParamWidthsSpec, ShaderCompileOptions};
 use crate::trace::{
-    PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoStreamRejectDetail, PsoTraceStage,
-    classify_host_pipeline_error, classify_shader_bridge_error, d3d12_trace_enabled,
-    next_pso_ordinal, record_mesh_as_hash, record_mesh_ms_hash, record_successful_compute_pso,
-    record_successful_graphics_pso, record_successful_mesh_pso, record_unavailable_pso_created,
-    snapshot_gpu_execution_milestones, trace_create_pipeline_state,
+    PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoPhaseTimer, PsoStageKind,
+    PsoStreamRejectDetail, PsoTraceStage, classify_host_pipeline_error,
+    classify_shader_bridge_error, d3d12_trace_enabled, next_pso_ordinal, record_mesh_as_hash,
+    record_mesh_ms_hash, record_pso_created, record_pso_unique_canonical,
+    record_successful_compute_pso, record_successful_graphics_pso, record_successful_mesh_pso,
+    record_unavailable_pso_created, snapshot_gpu_execution_milestones, trace_create_pipeline_state,
     trace_create_root_signature_failure, trace_device_slot, trace_pso_diag,
     trace_pso_host_err_detail, trace_pso_slow_compile, trace_pso_spirv_budget_exceeded,
     trace_pso_stream_reject,
@@ -63,13 +65,14 @@ use crate::types::{
 };
 use gantry_host_api::RootSignatureId;
 use gantry_host_api::pipeline::{
-    ComputePipelineDesc, DepthState, GraphicsPipelineDesc, RenderTargetState, ShaderCode,
-    ShaderDesc, ShaderStage, VertexElement,
+    ComputePipelineDesc, DepthState, RenderTargetState, ShaderCode, ShaderDesc, ShaderStage,
+    VertexElement,
 };
 use gantry_host_api::resource::Format;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::align_of;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::descriptors::format_name;
@@ -202,6 +205,30 @@ pub fn max_host_spirv_words() -> usize {
     })
 }
 
+/// Parse the optional `NYXIA_EAGER_PIPELINES` diagnostic override.
+///
+/// Only an explicit truthy value (`1`, `true`, `yes`, `on`, case-insensitive, whitespace trimmed)
+/// enables eager host pipeline creation inside `Create*PipelineState`; unset or anything else keeps
+/// the default deferred (demand materialization at first bind/draw) behavior.
+#[must_use]
+pub fn parse_eager_pipelines(raw: Option<&str>) -> bool {
+    raw.is_some_and(|text| {
+        matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Read `NYXIA_EAGER_PIPELINES` (default `false`: deferred graphics `VkPipeline` creation).
+///
+/// Read once per device so tests and probes can flip
+/// [`DeviceState::eager_pipelines`](super::DeviceState) after creation.
+#[must_use]
+pub(super) fn eager_pipelines_from_env() -> bool {
+    parse_eager_pipelines(std::env::var("NYXIA_EAGER_PIPELINES").ok().as_deref())
+}
+
 /// Returns `true` when `limit` is non-zero and `word_len` exceeds `limit`.
 #[inline]
 #[must_use]
@@ -278,6 +305,10 @@ fn lookup_root_signature_owner(
 /// failure into an observable `PipelineKind::Unavailable` COM object so guest
 /// inline `SetPipelineState` sequences never dereference `NULL`. Windows-origin
 /// devices remain strictly `E_FAIL`.
+///
+/// Graphics host-pipeline creation failures reach this path only in the eager diagnostic mode
+/// (`NYXIA_EAGER_PIPELINES=1`); by default the host pipeline is materialized at first bind and a
+/// failure there latches a command-list recording error instead.
 fn xbox_unavailable_or_fail(
     dev: &ID3D12Device,
     stage: PsoTraceStage,
@@ -313,6 +344,7 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
     let trace_on = d3d12_trace_enabled();
     let ordinal = (trace_on || crate::frame_inspect::is_enabled()).then(next_pso_ordinal);
     let started = trace_on.then(std::time::Instant::now);
+    let translate_timer = PsoPhaseTimer::translate(PsoStageKind::Compute);
     let compiled = match dev
         .state
         .shader_cache
@@ -383,6 +415,7 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
             COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
         );
     }
+    translate_timer.stop();
     let (effective_root_signature, augmented_rs) = match get_or_create_augmented_root_signature(
         dev,
         root_signature,
@@ -419,7 +452,13 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
     if let Some(size) = compiled.required_subgroup_size {
         pipe_desc = pipe_desc.with_subgroup_size(size);
     }
-    let id = match dev.state.host.create_compute_pipeline(&pipe_desc) {
+    let host_timer = PsoPhaseTimer::host_create(PsoStageKind::Compute);
+    let host_result = dev.state.host.create_compute_pipeline(&pipe_desc);
+    host_timer.stop();
+    if host_result.is_ok() {
+        crate::trace::record_pso_materialized(PsoStageKind::Compute);
+    }
+    let id = match host_result {
         Ok(id) => id,
         Err(err) => {
             let err_name = classify_host_pipeline_error(&err);
@@ -440,6 +479,8 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
         }
     };
     let ok_count = record_successful_compute_pso();
+    record_pso_created(PsoStageKind::Compute);
+    record_pso_unique_canonical(PsoStageKind::Compute);
     if let (Some(ord), Some(t0)) = (ordinal, started) {
         let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         trace_pso_diag(PsoDiagEvent {
@@ -999,6 +1040,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     };
     let trace_on = d3d12_trace_enabled();
     let ordinal = (trace_on || crate::frame_inspect::is_enabled()).then(next_pso_ordinal);
+    let translate_timer = PsoPhaseTimer::translate(PsoStageKind::Graphics);
     // Compile PS first (when present) so VS receives exact `force_sampler_table` and a
     // non-overlapping `inline_sampler_base_offset`; if PS had no sampler table
     // and VS discovers inline samplers, recompile PS with `force_sampler_table = true`
@@ -1428,6 +1470,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     let raster = d3d12_raster_to_gantry(&d.rasterizer_state);
     let sample_count = d.sample_desc.count.max(1);
 
+    translate_timer.stop();
     let (effective_root_signature, augmented_root_signature) =
         match get_or_create_augmented_root_signature(
             dev,
@@ -1477,35 +1520,64 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         }
     };
 
-    let pipe_desc = GraphicsPipelineDesc {
+    let effective_rs_owner =
+        augmented_root_signature.or_else(|| lookup_root_signature_owner(dev, rs.state.id));
+    let (blend0_enabled, write_mask0) = render_targets.first().map_or((None, None), |rt| {
+        (Some(rt.blend.enabled), Some(rt.write_mask.bits()))
+    });
+    // Frame-inspector registration is deferred to host materialization (when a handle exists).
+    let inspect_meta = crate::frame_inspect::PsoInspectMeta {
+        ordinal,
+        stage: "graphics",
+        depth_test: Some(depth.test),
+        depth_write: Some(depth.write),
+        blend0_enabled,
+        write_mask0,
+    };
+    let candidate = GraphicsPipelineTemplate {
         root_signature: effective_root_signature,
-        vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&vs_words), "main"),
-        fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&ps_words), "main"),
-        vertices: &vertices,
-        topology: base_topology,
-        render_targets: &render_targets,
+        vs_words,
+        ps_words,
+        vertices,
+        per_instance_slots,
+        render_targets,
         depth_format,
         depth,
         raster,
         sample_count,
+        base_topology,
+        vertex_subgroup_size: Mutex::new(vs_subgroup_size),
+        fragment_subgroup_size: ps_subgroup_size,
+        variants: GraphicsVariantCache::new().with_inspect_meta(inspect_meta),
+        owned_root_signature: effective_rs_owner,
     };
+    // Canonical dedup: identical translated PSOs share one template (and its host pipelines).
+    // The registry lock covers only the map operation, never a host pipeline create.
+    let (template, is_new_canonical) = dev.state.graphics_pso_registry.intern(candidate);
+    if is_new_canonical {
+        record_pso_unique_canonical(PsoStageKind::Graphics);
+    }
 
-    let created = match create_host_graphics_pipeline(
-        dev.state.host.as_ref(),
-        &pipe_desc,
-        vs_subgroup_size,
-        ps_subgroup_size,
-    ) {
-        Ok(created) => created,
-        Err(err) => {
+    // Default: deferred (Option B). SPIR-V translation, validation and dedup above already ran
+    // eagerly, so descriptor/translation errors stay deterministic; the host `VkPipeline` for the
+    // base topology is materialized single-flight at first bind or draw.
+    // `NYXIA_EAGER_PIPELINES=1` restores creation inside `Create*PipelineState`, which also
+    // restores create-time host-failure reporting (including the Xbox unavailable fallback).
+    if dev.state.eager_pipelines.load(Ordering::Relaxed) {
+        if let Err(err) = template.materialize_owned(
+            &dev.state.host,
+            &dev.state.deferred_host_handle_reaper,
+            base_topology,
+            MaterializeKind::Eager,
+        ) {
             let err_name = classify_host_pipeline_error(&err);
             if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                 let mut rt_fmt_names = [""; 8];
-                let rt_len = render_targets.len().min(rt_fmt_names.len());
+                let rt_len = template.render_targets.len().min(rt_fmt_names.len());
                 for (dst, rt) in rt_fmt_names[..rt_len]
                     .iter_mut()
-                    .zip(&render_targets[..rt_len])
+                    .zip(&template.render_targets[..rt_len])
                 {
                     *dst = format_name(rt.format);
                 }
@@ -1514,7 +1586,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                     vs_sg: vs_subgroup_size,
                     ps_sg: ps_subgroup_size,
                     rt_formats: &rt_fmt_names[..rt_len],
-                    dsv_format: depth_format.map(format_name),
+                    dsv_format: template.depth_format.map(format_name),
                     err: err_name,
                 });
                 trace_pso_diag(PsoDiagEvent {
@@ -1540,8 +1612,12 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             }
             return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, err_name);
         }
-    };
+    }
+
+    // `successful_graphics_psos` counts successful guest `Create*PipelineState` calls; it does
+    // not imply the host pipeline exists yet (see `pso_materialized_graphics`).
     let ok_count = record_successful_graphics_pso();
+    record_pso_created(PsoStageKind::Graphics);
     if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
         trace_pso_diag(PsoDiagEvent {
             ordinal: ord,
@@ -1564,50 +1640,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             });
         }
     }
-    let effective_rs_owner =
-        augmented_root_signature.or_else(|| lookup_root_signature_owner(dev, rs.state.id));
-    let mut variants = HashMap::new();
-    variants.insert(
-        base_topology,
-        Arc::new(OwnedGraphicsPipeline::new(
-            Arc::clone(&dev.state.host),
-            created.id,
-            Arc::clone(&dev.state.deferred_host_handle_reaper),
-        )),
-    );
-    let (blend0_enabled, write_mask0) = render_targets.first().map_or((None, None), |rt| {
-        (Some(rt.blend.enabled), Some(rt.write_mask.bits()))
-    });
-    crate::frame_inspect::register_graphics_pso_if_enabled(
-        &dev.state.host,
-        created.id,
-        crate::frame_inspect::PsoInspectMeta {
-            ordinal,
-            stage: "graphics",
-            depth_test: Some(depth.test),
-            depth_write: Some(depth.write),
-            blend0_enabled,
-            write_mask0,
-        },
-    );
-    let template = GraphicsPipelineTemplate {
-        root_signature: effective_root_signature,
-        vs_words,
-        ps_words,
-        vertices,
-        per_instance_slots,
-        render_targets,
-        depth_format,
-        depth,
-        raster,
-        sample_count,
-        base_topology,
-        vertex_subgroup_size: Mutex::new(created.effective_vertex_subgroup_size),
-        fragment_subgroup_size: ps_subgroup_size,
-        variants: Mutex::new(variants),
-        owned_root_signature: effective_rs_owner,
-    };
-    Ok(new_graphics_pipeline_with_root_params(
+    Ok(new_graphics_pipeline_with_shared_template(
         Arc::clone(&dev.state.host),
         template,
         rs_meta.parameters,
@@ -1710,6 +1743,7 @@ unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
     };
     let trace_on = d3d12_trace_enabled();
     let ordinal = (trace_on || crate::frame_inspect::is_enabled()).then(next_pso_ordinal);
+    let translate_timer = PsoPhaseTimer::translate(PsoStageKind::Mesh);
 
     let mut ps_compiled = None;
     let mut ps_duration_us = None;
@@ -2049,6 +2083,7 @@ unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
     let raster = d3d12_raster_to_gantry(rasterizer_state);
     let sample_count = sample_desc.count.max(1);
 
+    translate_timer.stop();
     let (effective_root_signature, augmented_root_signature) =
         match get_or_create_augmented_root_signature(
             dev,
@@ -2129,6 +2164,8 @@ unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
     };
 
     let ok_count = record_successful_mesh_pso();
+    record_pso_created(PsoStageKind::Mesh);
+    record_pso_unique_canonical(PsoStageKind::Mesh);
     if let (Some(ord), Some(ms_us)) = (ordinal, ms_duration_us) {
         trace_pso_diag(PsoDiagEvent {
             ordinal: ord,
@@ -3041,7 +3078,9 @@ mod tests {
     use crate::create_device;
     use crate::pipeline::PipelineKind;
     use crate::shader::{NyxsExport, NyxsExportTarget, NyxsShaderPackage};
-    use crate::types::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_UINT};
+    use crate::types::{
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_UINT,
+    };
     use gantry_host_api::command::{
         Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
         DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
@@ -3052,7 +3091,9 @@ mod tests {
     };
     use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
     use gantry_host_api::mock::MockHost;
-    use gantry_host_api::pipeline::{GraphicsPipelineDescEx, PrimitiveTopology, RootSignatureDesc};
+    use gantry_host_api::pipeline::{
+        GraphicsPipelineDesc, GraphicsPipelineDescEx, PrimitiveTopology, RootSignatureDesc,
+    };
     use gantry_host_api::resource::{
         BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, TextureDesc, TextureViewDesc,
     };
@@ -3668,7 +3709,22 @@ mod tests {
         assert_eq!(hr, S_OK);
         assert!(!pso_ptr.is_null());
 
-        // Initial creation tried (Some(64), Some(64)), hit Unsupported("subgroup size"),
+        // Deferred (default): `CreateGraphicsPipelineState` must not call the host pipeline API;
+        // the base topology materializes on demand at first bind/draw.
+        assert!(
+            host.take_calls().is_empty(),
+            "deferred creation must not touch the host"
+        );
+        {
+            let pso_obj = unsafe { &*(pso_ptr as *const ID3D12PipelineState) };
+            let PipelineKind::Graphics(tmpl) = &pso_obj.state.kind else {
+                panic!("expected graphics pipeline");
+            };
+            tmpl.get_or_create(dyn_host.as_ref(), tmpl.base_topology)
+                .expect("base variant");
+        }
+
+        // First materialization tried (Some(64), Some(64)), hit Unsupported("subgroup size"),
         // and retried once with (None, Some(64)).
         let calls = host.take_calls();
         assert_eq!(calls.len(), 2);
@@ -5281,6 +5337,189 @@ mod tests {
             (win_rs_vt.unknown.release)(win_rs);
             let nm_rs_vt = &*(*(xbox_nm_rs as *const ID3D12RootSignature)).vtbl;
             (nm_rs_vt.unknown.release)(xbox_nm_rs);
+        }
+    }
+
+    #[test]
+    fn parse_eager_pipelines_requires_an_explicit_truthy_value() {
+        assert!(!parse_eager_pipelines(None));
+        for off in ["", "0", "false", "no", "off", "2", "eager"] {
+            assert!(!parse_eager_pipelines(Some(off)), "{off:?}");
+        }
+        for on in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(parse_eager_pipelines(Some(on)), "{on:?}");
+        }
+    }
+
+    /// Create a minimal VS+PS graphics PSO (raw SPIR-V blobs) through the device vtable.
+    fn create_minimal_gfx_pso(
+        dev: &ComPtr<ID3D12Device>,
+        rs_ptr: *mut c_void,
+        rtv_format: DXGI_FORMAT,
+    ) -> *mut c_void {
+        let spirv: Vec<u8> = [0x0723_0203u32, 0x0001_0600, 0, 1, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut desc: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
+        desc.root_signature = rs_ptr;
+        desc.vs = D3D12_SHADER_BYTECODE {
+            shader_bytecode: spirv.as_ptr() as *const c_void,
+            byte_length: spirv.len(),
+        };
+        desc.ps = desc.vs;
+        desc.num_render_targets = 1;
+        desc.rtv_formats[0] = rtv_format;
+        desc.primitive_topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        desc.sample_desc = DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        };
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            ((*dev.vtbl).create_graphics_pipeline_state)(
+                dev.as_void_ptr(),
+                &desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut out,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert!(!out.is_null());
+        out
+    }
+
+    fn graphics_template_of(pso_ptr: *mut c_void) -> Arc<GraphicsPipelineTemplate> {
+        let pso = unsafe { &*(pso_ptr as *const ID3D12PipelineState) };
+        let PipelineKind::Graphics(tmpl) = &pso.state.kind else {
+            panic!("expected graphics pipeline");
+        };
+        Arc::clone(tmpl)
+    }
+
+    fn release_com(ptr: *mut c_void) {
+        unsafe {
+            let vt = &*(*(ptr as *const ID3D12PipelineState)).vtbl;
+            (vt.unknown.release)(ptr);
+        }
+    }
+
+    #[test]
+    fn deferred_graphics_pso_dedups_canonically_with_distinct_com_objects() {
+        let host = Arc::new(PipelineRecordingHost::new(false));
+        let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let dev = create_device(Arc::clone(&dyn_host));
+        assert!(!dev.state.eager_pipelines(), "deferred is the default");
+        let nyrs = NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+        }
+        .encode();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_root_signature)(
+                    dev.as_void_ptr(),
+                    0,
+                    nyrs.as_ptr() as *const c_void,
+                    nyrs.len(),
+                    &IID_ID3D12ROOT_SIGNATURE,
+                    &mut rs_ptr,
+                )
+            },
+            S_OK
+        );
+
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+        let a = create_minimal_gfx_pso(&dev, rs_ptr, DXGI_FORMAT_R8G8B8A8_UNORM);
+        let b = create_minimal_gfx_pso(&dev, rs_ptr, DXGI_FORMAT_R8G8B8A8_UNORM);
+        let c = create_minimal_gfx_pso(&dev, rs_ptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+        // Deferred Option B: translation/validation/dedup ran, but no host pipeline exists yet.
+        assert!(host.take_calls().is_empty());
+        // Every guest Create returns its own COM object ...
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        // ... but identical canonical state shares one template; different RT format does not.
+        let (ta, tb, tc) = (
+            graphics_template_of(a),
+            graphics_template_of(b),
+            graphics_template_of(c),
+        );
+        assert!(Arc::ptr_eq(&ta, &tb));
+        assert!(!Arc::ptr_eq(&ta, &tc));
+        assert_eq!(dev.state.graphics_pso_registry.entry_count(), 2);
+        assert_eq!(ta.variants.materialized_len(), 0);
+
+        // `successful_graphics_psos` counts successful guest creates, not host materializations.
+        let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert!(delta.successful_graphics_psos >= 3);
+        assert!(delta.pso.created_total[0] >= 3);
+        assert!(delta.pso.unique_canonical[0] >= 2);
+
+        // Materializing through either COM object's (shared) template creates ONE host pipeline.
+        let id_a = ta
+            .get_or_create(dyn_host.as_ref(), ta.base_topology)
+            .expect("materialize");
+        let id_b = tb
+            .get_or_create(dyn_host.as_ref(), tb.base_topology)
+            .expect("shared variant");
+        assert_eq!(id_a, id_b);
+        assert_eq!(host.take_calls().len(), 1);
+
+        // Guest Release semantics stay intact: releasing one object leaves the sharer valid.
+        release_com(a);
+        assert_eq!(tb.variants.materialized_len(), 1);
+        let still_b = graphics_template_of(b);
+        assert!(Arc::ptr_eq(&still_b, &tb));
+        drop((ta, tb, tc, still_b));
+        release_com(b);
+        release_com(c);
+        // Dead templates are removed from the registry, never leaked.
+        assert_eq!(dev.state.graphics_pso_registry.entry_count(), 0);
+        unsafe {
+            let rs_vt = &*(*(rs_ptr as *const ID3D12RootSignature)).vtbl;
+            (rs_vt.unknown.release)(rs_ptr);
+        }
+    }
+
+    #[test]
+    fn eager_override_creates_the_base_host_pipeline_inside_create() {
+        let host = Arc::new(PipelineRecordingHost::new(false));
+        let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let dev = create_device(Arc::clone(&dyn_host));
+        dev.state.set_eager_pipelines(true);
+        assert!(dev.state.eager_pipelines());
+        let nyrs = NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+        }
+        .encode();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_root_signature)(
+                    dev.as_void_ptr(),
+                    0,
+                    nyrs.as_ptr() as *const c_void,
+                    nyrs.len(),
+                    &IID_ID3D12ROOT_SIGNATURE,
+                    &mut rs_ptr,
+                )
+            },
+            S_OK
+        );
+        let a = create_minimal_gfx_pso(&dev, rs_ptr, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(host.take_calls().len(), 1, "eager mode creates at Create*");
+        assert_eq!(graphics_template_of(a).variants.materialized_len(), 1);
+        // A deduplicated twin reuses the already materialized pipeline: no second host create.
+        let b = create_minimal_gfx_pso(&dev, rs_ptr, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert!(host.take_calls().is_empty());
+        release_com(a);
+        release_com(b);
+        unsafe {
+            let rs_vt = &*(*(rs_ptr as *const ID3D12RootSignature)).vtbl;
+            (rs_vt.unknown.release)(rs_ptr);
         }
     }
 }

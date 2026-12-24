@@ -1044,7 +1044,7 @@ fn record_sample_graphics_commands(
             base_topology: gantry_host_api::pipeline::PrimitiveTopology::TriangleList,
             vertex_subgroup_size: std::sync::Mutex::new(None),
             fragment_subgroup_size: None,
-            variants: std::sync::Mutex::new(std::collections::HashMap::new()),
+            variants: crate::pipeline::GraphicsVariantCache::new(),
             owned_root_signature: None,
         },
     );

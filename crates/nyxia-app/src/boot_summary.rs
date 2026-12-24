@@ -226,6 +226,76 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// Number of `ExecuteIndirect(DispatchMesh)` draws skipped or rejected.
     #[serde(default)]
     pub(crate) mesh_draws_skipped: u64,
+    /// Microseconds spent translating guest shader bytecode to SPIR-V inside `Create*PipelineState` for graphics PSOs (includes shader-cache hits).
+    #[serde(default)]
+    pub(crate) shader_translate_us_graphics: u64,
+    /// Microseconds spent translating guest shader bytecode to SPIR-V inside `Create*PipelineState` for mesh PSOs (includes shader-cache hits).
+    #[serde(default)]
+    pub(crate) shader_translate_us_mesh: u64,
+    /// Microseconds spent translating guest shader bytecode to SPIR-V inside `Create*PipelineState` for compute PSOs (includes shader-cache hits).
+    #[serde(default)]
+    pub(crate) shader_translate_us_compute: u64,
+    /// Microseconds spent inside host Vulkan pipeline creation for graphics PSOs (eager at `Create*` or on demand at first bind).
+    #[serde(default)]
+    pub(crate) host_pipeline_create_us_graphics: u64,
+    /// Microseconds spent inside host Vulkan pipeline creation for mesh PSOs (eager at `Create*` or on demand at first bind).
+    #[serde(default)]
+    pub(crate) host_pipeline_create_us_mesh: u64,
+    /// Microseconds spent inside host Vulkan pipeline creation for compute PSOs (eager at `Create*` or on demand at first bind).
+    #[serde(default)]
+    pub(crate) host_pipeline_create_us_compute: u64,
+    /// Successful guest `Create*PipelineState` calls returning a live graphics PSO (independent of host materialization).
+    #[serde(default)]
+    pub(crate) pso_created_total_graphics: u64,
+    /// Successful guest `Create*PipelineState` calls returning a live mesh PSO (independent of host materialization).
+    #[serde(default)]
+    pub(crate) pso_created_total_mesh: u64,
+    /// Successful guest `Create*PipelineState` calls returning a live compute PSO (independent of host materialization).
+    #[serde(default)]
+    pub(crate) pso_created_total_compute: u64,
+    /// Distinct canonical graphics pipeline templates created (graphics deduplicates; mesh/compute currently equal `pso_created_total`).
+    #[serde(default)]
+    pub(crate) pso_unique_canonical_graphics: u64,
+    /// Distinct canonical mesh pipeline templates created (graphics deduplicates; mesh/compute currently equal `pso_created_total`).
+    #[serde(default)]
+    pub(crate) pso_unique_canonical_mesh: u64,
+    /// Distinct canonical compute pipeline templates created (graphics deduplicates; mesh/compute currently equal `pso_created_total`).
+    #[serde(default)]
+    pub(crate) pso_unique_canonical_compute: u64,
+    /// Host pipeline objects created for graphics PSOs (one per materialized topology variant).
+    #[serde(default)]
+    pub(crate) pso_materialized_graphics: u64,
+    /// Host pipeline objects created for mesh PSOs (one per materialized topology variant).
+    #[serde(default)]
+    pub(crate) pso_materialized_mesh: u64,
+    /// Host pipeline objects created for compute PSOs (one per materialized topology variant).
+    #[serde(default)]
+    pub(crate) pso_materialized_compute: u64,
+    /// Distinct graphics templates/PSOs bound at least once.
+    #[serde(default)]
+    pub(crate) pso_bound_unique_graphics: u64,
+    /// Distinct mesh templates/PSOs bound at least once.
+    #[serde(default)]
+    pub(crate) pso_bound_unique_mesh: u64,
+    /// Distinct compute templates/PSOs bound at least once.
+    #[serde(default)]
+    pub(crate) pso_bound_unique_compute: u64,
+    /// Host pipeline materializations performed on demand at first bind/draw.
+    #[serde(default)]
+    pub(crate) pso_demand_compile_count: u64,
+    /// Total caller-observed demand-compile stall in microseconds.
+    #[serde(default)]
+    pub(crate) pso_demand_compile_us_total: u64,
+    /// Largest caller-observed demand-compile stall in microseconds.
+    #[serde(default)]
+    pub(crate) pso_demand_compile_us_max: u64,
+    /// Log2 microsecond histogram of demand-compile stalls (bucket i is [2^i, 2^(i+1)) us;
+    /// the last bucket is unbounded) for computing first-use stall percentiles.
+    #[serde(default)]
+    pub(crate) pso_demand_compile_hist_buckets: [u64; 24],
+    /// Deferred host materialization failures latched as command-list recording errors.
+    #[serde(default)]
+    pub(crate) pso_deferred_create_errors: u64,
 }
 
 /// Live, peak, and cumulative lifecycle counters for a single host resource kind.
@@ -1606,6 +1676,9 @@ mod tests {
                     "draw_calls_attempted",
                     "draw_calls_rejected",
                     "execute_indirect_calls",
+                    "host_pipeline_create_us_compute",
+                    "host_pipeline_create_us_graphics",
+                    "host_pipeline_create_us_mesh",
                     "inline_va_dispatches_skipped",
                     "inline_va_draws_skipped",
                     "mesh_draws_recorded",
@@ -1614,13 +1687,33 @@ mod tests {
                     "mesh_pso_unique_as_hashes",
                     "mesh_pso_unique_ms_hashes",
                     "presented_frames",
+                    "pso_bound_unique_compute",
+                    "pso_bound_unique_graphics",
+                    "pso_bound_unique_mesh",
+                    "pso_created_total_compute",
+                    "pso_created_total_graphics",
+                    "pso_created_total_mesh",
+                    "pso_deferred_create_errors",
+                    "pso_demand_compile_count",
+                    "pso_demand_compile_hist_buckets",
+                    "pso_demand_compile_us_max",
+                    "pso_demand_compile_us_total",
+                    "pso_materialized_compute",
+                    "pso_materialized_graphics",
+                    "pso_materialized_mesh",
                     "pso_stream_rejects",
                     "pso_stream_rejects_amp_mesh",
                     "pso_stream_rejects_depth_bounds",
                     "pso_stream_rejects_mesh_only",
                     "pso_stream_rejects_mesh_stage",
                     "pso_stream_rejects_missing_ps",
+                    "pso_unique_canonical_compute",
+                    "pso_unique_canonical_graphics",
+                    "pso_unique_canonical_mesh",
                     "render_target_clears",
+                    "shader_translate_us_compute",
+                    "shader_translate_us_graphics",
+                    "shader_translate_us_mesh",
                     "successful_compute_psos",
                     "successful_graphics_psos",
                     "successful_mesh_psos",
@@ -1832,6 +1925,29 @@ mod tests {
             mesh_pso_binds: 32,
             mesh_draws_recorded: 33,
             mesh_draws_skipped: 34,
+            shader_translate_us_graphics: 101,
+            shader_translate_us_mesh: 102,
+            shader_translate_us_compute: 103,
+            host_pipeline_create_us_graphics: 104,
+            host_pipeline_create_us_mesh: 105,
+            host_pipeline_create_us_compute: 106,
+            pso_created_total_graphics: 107,
+            pso_created_total_mesh: 108,
+            pso_created_total_compute: 109,
+            pso_unique_canonical_graphics: 110,
+            pso_unique_canonical_mesh: 111,
+            pso_unique_canonical_compute: 112,
+            pso_materialized_graphics: 113,
+            pso_materialized_mesh: 114,
+            pso_materialized_compute: 115,
+            pso_bound_unique_graphics: 116,
+            pso_bound_unique_mesh: 117,
+            pso_bound_unique_compute: 118,
+            pso_demand_compile_count: 7,
+            pso_demand_compile_us_total: 8_000,
+            pso_demand_compile_us_max: 3_000,
+            pso_demand_compile_hist_buckets: std::array::from_fn(|i| i as u64),
+            pso_deferred_create_errors: 2,
         };
         let rich_json = render_boot_summary_json(&rich).unwrap();
         let rich_decoded: BootProbeSummary = serde_json::from_str(&rich_json).unwrap();
