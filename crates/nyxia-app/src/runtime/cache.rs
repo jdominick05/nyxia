@@ -2,15 +2,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::boot_summary::VkPipelineFeedbackSummary;
 use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver};
 use nyxia_d3d12::{FrameSink, SessionHostGpu};
 
 use super::launch::LaunchSessionTelemetry;
 
+type VkPipelineFeedbackFn = Box<dyn FnOnce() -> VkPipelineFeedbackSummary + Send>;
+
 #[derive(Default)]
 struct CacheSaverState {
     pipeline: Option<PipelineCacheSaver>,
     shader: Option<ShaderCacheSaver>,
+    vk_pipeline_feedback_fn: Option<VkPipelineFeedbackFn>,
     last_shader_checkpoint: Option<Arc<Mutex<Option<nyxia_d3d12::ShaderDiskCacheSaveOutcome>>>>,
     active_flushes: usize,
     teardown_owner_active: bool,
@@ -90,6 +94,21 @@ impl CacheSaverSlots {
         state.shader = Some(saver);
     }
 
+    /// Register a one-shot concrete `VkHost::pipeline_metrics()` snapshot callback invoked during
+    /// teardown flush (and dropped immediately after to release `Arc<VkHost>`).
+    ///
+    /// Deliberately does not affect [`Self::is_empty`] so sessions without disk cache savers do
+    /// not trigger pre-flush texture release.
+    pub(crate) fn set_vk_pipeline_feedback_fn<F>(&self, capture: F)
+    where
+        F: FnOnce() -> VkPipelineFeedbackSummary + Send + 'static,
+    {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .vk_pipeline_feedback_fn = Some(Box::new(capture));
+    }
+
     /// Snapshot the most recent background checkpoint (or teardown save) outcome for the shader cache.
     pub(crate) fn last_shader_checkpoint(&self) -> Option<nyxia_d3d12::ShaderDiskCacheSaveOutcome> {
         let handle = self
@@ -106,18 +125,19 @@ impl CacheSaverSlots {
         telemetry: Option<&Arc<Mutex<LaunchSessionTelemetry>>>,
         yield_to_owner: bool,
     ) {
-        let (shader_saver, pipeline_saver) = {
+        let (shader_saver, pipeline_saver, feedback_fn) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if yield_to_owner && state.teardown_owner_active {
                 return;
             }
             let shader = state.shader.take();
             let pipeline = state.pipeline.take();
-            if shader.is_none() && pipeline.is_none() {
+            let feedback = state.vk_pipeline_feedback_fn.take();
+            if shader.is_none() && pipeline.is_none() && feedback.is_none() {
                 return;
             }
             state.active_flushes += 1;
-            (shader, pipeline)
+            (shader, pipeline, feedback)
         };
         struct ActiveFlushGuard<'a>(&'a CacheSaverSlots);
         impl Drop for ActiveFlushGuard<'_> {
@@ -144,6 +164,17 @@ impl CacheSaverSlots {
         }
         if let Some(mut saver) = pipeline_saver {
             saver.save_once();
+        }
+        if let Some(capture) = feedback_fn {
+            if let Some(telemetry) = telemetry {
+                let summary = capture();
+                telemetry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .vk_pipeline_feedback = Some(summary);
+            } else {
+                drop(capture);
+            }
         }
     }
 
@@ -544,5 +575,38 @@ mod tests {
         assert!(raw_without_pipeline.texture_desc(tex2).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_captures_vk_pipeline_feedback_once_without_affecting_is_empty() {
+        let slots = CacheSaverSlots::new();
+        let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        let expected = VkPipelineFeedbackSummary {
+            physical_mesh_ok: 7,
+            physical_mesh_err: 1,
+            vk_create_mesh_pipelines_ns: 12_345,
+            feedback_valid_graphics: 20,
+            feedback_cache_hit_graphics: 15,
+            feedback_cache_miss_graphics: 5,
+            feedback_duration_ns_graphics: 99_000,
+            ..VkPipelineFeedbackSummary::default()
+        };
+        slots.set_vk_pipeline_feedback_fn(move || {
+            calls_bg.fetch_add(1, Ordering::AcqRel);
+            expected
+        });
+        assert!(
+            slots.is_empty(),
+            "feedback callback must not force pre-flush texture release"
+        );
+        slots.flush(Some(&telemetry));
+        slots.flush(Some(&telemetry));
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            telemetry.lock().unwrap().vk_pipeline_feedback,
+            Some(expected)
+        );
     }
 }

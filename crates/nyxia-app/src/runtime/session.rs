@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::boot_summary::{BootFaultSummary, PipelineCacheSummary};
+use crate::boot_summary::{BootFaultSummary, PipelineCacheSummary, VkPipelineFeedbackSummary};
 use crate::native_surface::{NativePresentStatus, present_mode_label};
 use crate::pipeline_cache::{
     PipelineCacheInitInfo, PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
@@ -396,7 +396,8 @@ pub(super) fn run_session_thread(
                         );
                         saver.set_init_info(cache_init_info);
                         Ok((
-                            vk_host as Arc<dyn HostGpu>,
+                            Arc::clone(&vk_host) as Arc<dyn HostGpu>,
+                            Some(vk_host),
                             Some(saver),
                             Some(renderdoc_target_guard),
                         ))
@@ -426,7 +427,8 @@ pub(super) fn run_session_thread(
                             push_log(&logs_for_cache, diag);
                         }
                         Ok((
-                            vk_host as Arc<dyn HostGpu>,
+                            Arc::clone(&vk_host) as Arc<dyn HostGpu>,
+                            Some(vk_host),
                             None,
                             Some(renderdoc_target_guard),
                         ))
@@ -448,7 +450,7 @@ pub(super) fn run_session_thread(
                 });
                 (host_res, shader_loaded)
             });
-            let (raw_host, pipeline_cache_saver, renderdoc_target_guard) = host_res?;
+            let (raw_host, vk_host, pipeline_cache_saver, renderdoc_target_guard) = host_res?;
             let (shader_cache, shader_cache_saver) = match (shader_cache_path, shader_loaded) {
                 (Some(sp), Some((loaded, outcome))) => {
                     telemetry_for_pipeline
@@ -472,6 +474,7 @@ pub(super) fn run_session_thread(
             };
             Ok(SessionHostInit {
                 raw_host,
+                vk_host,
                 pipeline_cache_saver,
                 shader_cache,
                 shader_cache_saver,
@@ -495,6 +498,7 @@ pub(super) fn run_session_thread(
 
 struct SessionHostInit {
     raw_host: Arc<dyn HostGpu>,
+    vk_host: Option<Arc<VkHost>>,
     pipeline_cache_saver: Option<PipelineCacheSaver>,
     shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
     shader_cache_saver: Option<ShaderCacheSaver>,
@@ -523,6 +527,7 @@ pub(super) fn run_session_with_host(
         move || {
             Ok(SessionHostInit {
                 raw_host,
+                vk_host: None,
                 pipeline_cache_saver: None,
                 shader_cache: None,
                 shader_cache_saver: None,
@@ -739,6 +744,7 @@ where
     push_log(logs, "Initializing GPU host...");
     let SessionHostInit {
         raw_host,
+        vk_host,
         pipeline_cache_saver,
         shader_cache,
         shader_cache_saver,
@@ -750,13 +756,18 @@ where
         .gpu_initialized = true;
     let session_host = Arc::new(SessionHostGpu::new(raw_host));
     // Populate shared cache savers BEFORE publishing `session_host_slot` so any `stop()` that
-    // observes the host also observes both savers.
+    // observes the host also observes both savers and the feedback callback.
     if let Some(mut saver) = pipeline_cache_saver {
         saver.set_pipeline_creations(session_host.pipeline_creations_counter());
         cache_savers.set_pipeline(saver);
     }
     if let Some(saver) = shader_cache_saver {
         cache_savers.set_shader(saver);
+    }
+    if let Some(vk_host) = vk_host {
+        cache_savers.set_vk_pipeline_feedback_fn(move || {
+            VkPipelineFeedbackSummary::from_metrics(vk_host.pipeline_metrics())
+        });
     }
     *session_host_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&session_host));
     let native_attached = native_wiring.as_ref().map(|w| Arc::clone(&w.attached_flag));

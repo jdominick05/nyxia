@@ -217,7 +217,7 @@ pub(crate) fn build_launch_probe_summary(
         dstorage,
         pipeline_cache: telemetry.pipeline_cache_summary.clone(),
         shader_cache: telemetry.shader_cache_summary.clone(),
-        vk_pipeline_feedback: None,
+        vk_pipeline_feedback: telemetry.vk_pipeline_feedback,
     }
 }
 
@@ -2484,6 +2484,12 @@ mod tests {
             pipeline_cache_summary: None,
             shader_cache_load_outcome: None,
             shader_cache_summary: None,
+            vk_pipeline_feedback: Some(crate::boot_summary::VkPipelineFeedbackSummary {
+                physical_mesh_ok: 4,
+                feedback_cache_hit_graphics: 9,
+                feedback_duration_ns_graphics: 55_000,
+                ..Default::default()
+            }),
         };
         let nonblack = FirstNonBlackFrameDumpOutcome {
             frames_presented: 4,
@@ -2567,6 +2573,22 @@ mod tests {
         assert_eq!(ok.execute_indirect.draw_indexed.recorded, 5);
         assert_eq!(ok.xbox_cmdlist_ext_slots.len(), 1);
         assert_eq!(ok.dstorage.signal_signaled, 2);
+        assert_eq!(
+            ok.vk_pipeline_feedback
+                .expect("vk_pipeline_feedback preserved")
+                .physical_mesh_ok,
+            4
+        );
+        assert_eq!(
+            ok.vk_pipeline_feedback.unwrap().feedback_cache_hit_graphics,
+            9
+        );
+        assert_eq!(
+            ok.vk_pipeline_feedback
+                .unwrap()
+                .feedback_duration_ns_graphics,
+            55_000
+        );
         let serialized = serde_json::to_string(&ok).unwrap();
         assert!(!serialized.contains("Secret GPU Name"));
 

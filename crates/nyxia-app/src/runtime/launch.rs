@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::boot_summary::{BootFaultSummary, PipelineCacheSummary, ShaderCacheSummary};
+use crate::boot_summary::{
+    BootFaultSummary, PipelineCacheSummary, ShaderCacheSummary, VkPipelineFeedbackSummary,
+};
 use crate::native_surface::{NativePresentStatus, NativeWindowTarget};
 use crate::pipeline_cache::resolve_gui_cache_paths;
 use nyxia_d3d12::{FrameSink, NativeSwapchainPresenter, SessionHostGpu};
@@ -64,6 +66,7 @@ pub(crate) struct LaunchSessionTelemetry {
     pub(crate) pipeline_cache_summary: Option<PipelineCacheSummary>,
     pub(crate) shader_cache_load_outcome: Option<nyxia_d3d12::ShaderDiskCacheLoadOutcome>,
     pub(crate) shader_cache_summary: Option<ShaderCacheSummary>,
+    pub(crate) vk_pipeline_feedback: Option<VkPipelineFeedbackSummary>,
 }
 
 /// Handle to a running (or completed) guest emulation session.
