@@ -96,8 +96,9 @@ use diag::{
     SpvErrDiagDeduper, StagedDiagDeduper, collect_uncovered_sgpr_insts,
     collect_unmapped_vgpr_insts, extract_fssm_ext_diag, extract_spv_err_op_window,
     extract_spv_err_op_window_from_decoded, format_fssm_io_from_builders,
-    format_fssm_vgpr_diag_with_details, format_mapped_vgprs_summary, sanitize_diag_error,
-    spv_err_offset, stage_label,
+    format_fssm_spv_err_cfg_summary, format_fssm_spv_err_cfg_summary_with_caps,
+    format_fssm_vgpr_diag_with_details, format_inst_operand_summary, format_mapped_vgprs_summary,
+    is_cfg_structurizer_refusal, sanitize_diag_error, spv_err_offset, stage_label,
 };
 use diag::{
     FSSM_T1_COUNT_OFFSET, FssmComputeW64EmitCtx, FssmEmitMode, FssmSgprDiagCtx, SGPR_DIAG_DEDUPER,
@@ -362,11 +363,15 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             compute_meta,
             false,
             None,
+            None,
         );
         ShaderBridgeError::Gfx10Spv(e)
     })?;
     let wave64 = detect_wave64(&decoded)?;
-    let spv_err = |phase: &'static str, err: gfx10_spv::ShaderError| -> ShaderBridgeError {
+    let spv_err = |phase: &'static str,
+                   err: gfx10_spv::ShaderError,
+                   program: Option<&ir::Program>|
+     -> ShaderBridgeError {
         maybe_emit_fssm_spv_err_diag(
             expected_stage,
             phase,
@@ -374,11 +379,13 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             &unpacked,
             compute_meta,
             wave64,
+            program,
             None,
         );
         ShaderBridgeError::Gfx10Spv(err)
     };
-    let mut program = ir::build(&unpacked.isa, wave64, 256).map_err(|e| spv_err("ir_build", e))?;
+    let mut program =
+        ir::build(&unpacked.isa, wave64, 256).map_err(|e| spv_err("ir_build", e, None))?;
 
     let osg_summary = if crate::trace::d3d12_trace_enabled() {
         format_osg_summary(&container.outputs)
@@ -500,8 +507,8 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                 ))?;
             patched_isa[off..end].copy_from_slice(&S_NOP_0.to_le_bytes());
         }
-        program =
-            ir::build(&patched_isa, wave64, 256).map_err(|e| spv_err("ir_build_patched", e))?;
+        program = ir::build(&patched_isa, wave64, 256)
+            .map_err(|e| spv_err("ir_build_patched", e, None))?;
     }
 
     let io_inputs = derive_stage_inputs(
@@ -589,7 +596,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                 &widths,
                 vs_opts,
             )
-            .map_err(|e| spv_err("emit_vertex", e))?;
+            .map_err(|e| spv_err("emit_vertex", e, Some(&program)))?;
             record_fssm_emit_success(expected_stage, FssmEmitMode::Strict, None);
             module
         }
@@ -640,7 +647,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                         &frag_widths,
                         approx_opts,
                     )
-                    .map_err(|e| spv_err("emit_fragment", e))?;
+                    .map_err(|e| spv_err("emit_fragment", e, Some(&program)))?;
                     record_fssm_emit_success(
                         expected_stage,
                         FssmEmitMode::Approx,
@@ -648,7 +655,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                     );
                     module
                 }
-                Err(err) => return Err(spv_err("emit_fragment", err)),
+                Err(err) => return Err(spv_err("emit_fragment", err, Some(&program))),
             }
         }
         ShaderStage::Mesh => {
@@ -698,7 +705,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                 &widths,
                 mesh_opts,
             )
-            .map_err(|e| spv_err("emit_mesh", e))?;
+            .map_err(|e| spv_err("emit_mesh", e, Some(&program)))?;
             record_fssm_emit_success(expected_stage, FssmEmitMode::Strict, None);
             module
         }
@@ -728,6 +735,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                     &unpacked,
                     compute_meta,
                     wave64,
+                    Some(&program),
                     Some(&probe_ctx),
                 );
                 ShaderBridgeError::Gfx10Spv(e)

@@ -76,6 +76,15 @@ pub(super) const MAX_FSSM_DIAG_ERR_CHARS: usize = 64;
 /// Maximum length of a sanitized `gfx10-spv` error string in `fssm_spv_err_diag`.
 const MAX_FSSM_SPV_ERR_CHARS: usize = 128;
 
+/// Maximum character length of `err_inst=...` in `fssm_spv_err_diag`.
+const MAX_FSSM_SPV_ERR_INST_CHARS: usize = 160;
+
+/// Maximum number of CFG blocks formatted in `cfg=...` in `fssm_spv_err_diag`.
+const MAX_FSSM_SPV_ERR_CFG_BLOCKS: usize = 96;
+
+/// Maximum character length of `cfg=...` in `fssm_spv_err_diag`.
+const MAX_FSSM_SPV_ERR_CFG_CHARS: usize = 1500;
+
 /// Maximum number of decoded instruction mnemonics formatted in `code_head=[...]`.
 const MAX_FSSM_CODE_HEAD_INSTS: usize = 16;
 
@@ -704,6 +713,27 @@ fn format_scalar_operand(code: u8, dwords: u8) -> String {
     }
 }
 
+fn format_const_operand(code: u8) -> String {
+    match code {
+        128..=192 => format!("const({})", i32::from(code) - 128),
+        193..=208 => format!("const({})", 192 - i32::from(code)),
+        240 => "const(0.5)".to_string(),
+        241 => "const(-0.5)".to_string(),
+        242 => "const(1.0)".to_string(),
+        243 => "const(-1.0)".to_string(),
+        244 => "const(2.0)".to_string(),
+        245 => "const(-2.0)".to_string(),
+        246 => "const(4.0)".to_string(),
+        247 => "const(-4.0)".to_string(),
+        248 => "const(0.15915494)".to_string(),
+        251 => "vccz".to_string(),
+        252 => "execz".to_string(),
+        253 => "scc".to_string(),
+        254 => "lds_direct".to_string(),
+        _ => format!("const(code{code})"),
+    }
+}
+
 fn format_diag_operand(op: Operand) -> String {
     match op {
         Operand::Scalar { code, dwords } => format_scalar_operand(code, dwords),
@@ -711,8 +741,301 @@ fn format_diag_operand(op: Operand) -> String {
         Operand::Vector { reg, dwords } => {
             format!("v[{reg}:{}]", reg.saturating_add(dwords - 1))
         }
-        _ => "?".to_string(),
+        Operand::Const(code) => format_const_operand(code),
+        Operand::Literal(value) => format!("lit(0x{value:08x})"),
+        Operand::Attr { index, chan, high } => {
+            let ch = ['x', 'y', 'z', 'w'][usize::from(chan & 3)];
+            if high {
+                format!("attr{index}.{ch}.hi")
+            } else {
+                format!("attr{index}.{ch}")
+            }
+        }
     }
+}
+
+fn truncate_diag_ascii(mut s: String, max_chars: usize) -> String {
+    if s.len() <= max_chars {
+        return s;
+    }
+    if max_chars <= 3 {
+        s.truncate(max_chars);
+        return s;
+    }
+    let mut cut = max_chars - 3;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
+    s.push_str("...");
+    s
+}
+
+/// Format a bounded, privacy-safe operand summary for a single decoded GFX10 instruction.
+///
+/// Mirrors the exhaustive `Fields` match in `isa_patch.rs`. Avoids spaces, path
+/// separators, and raw instruction words (only explicit `lit(0x...)` immediate operands
+/// are printed).
+pub(super) fn format_inst_operand_summary(inst: &gfx10::Instruction, wave64: bool) -> String {
+    let mnemonic = match inst.name() {
+        Some(name) => name.to_string(),
+        None => format!("{:?}:0x{:x}", inst.encoding, inst.opcode),
+    };
+    let mut dsts: Vec<String> = Vec::new();
+    let mut srcs: Vec<String> = Vec::new();
+    match inst.fields(wave64) {
+        Fields::Sop { dst, src, imm } => {
+            if let Some(d) = dst {
+                dsts.push(format_diag_operand(d));
+            }
+            srcs.extend(src.into_iter().map(format_diag_operand));
+            if let Some(v) = imm {
+                srcs.push(format!("imm(0x{v:04x})"));
+            }
+        }
+        Fields::Sopp { imm } => {
+            srcs.push(format!("imm(0x{imm:04x})"));
+        }
+        Fields::Smem {
+            data,
+            base,
+            offset,
+            soffset,
+            ..
+        } => {
+            if let Some(d) = data {
+                dsts.push(format_diag_operand(d));
+            }
+            srcs.push(format_diag_operand(base));
+            srcs.push(format_diag_operand(soffset));
+            if offset != 0 {
+                srcs.push(format!("off({offset})"));
+            }
+        }
+        Fields::Valu(v) => {
+            if let Some(d) = v.dst {
+                dsts.push(format_diag_operand(d));
+            }
+            if let Some(c) = v.carry {
+                dsts.push(format_diag_operand(c));
+            }
+            srcs.extend(v.src.into_iter().map(format_diag_operand));
+        }
+        Fields::Vintrp { dst, src, attr } => {
+            dsts.push(format_diag_operand(dst));
+            srcs.push(format_diag_operand(src));
+            srcs.push(format_diag_operand(attr));
+        }
+        Fields::Ds {
+            dst, addr, data, ..
+        } => {
+            if let Some(d) = dst {
+                dsts.push(format_diag_operand(d));
+            }
+            if let Some(a) = addr {
+                srcs.push(format_diag_operand(a));
+            }
+            srcs.extend(data.into_iter().map(format_diag_operand));
+        }
+        Fields::Buffer {
+            data,
+            addr,
+            rsrc,
+            soffset,
+            ..
+        } => {
+            if let Some(d) = data {
+                dsts.push(format_diag_operand(d));
+            }
+            srcs.push(format_diag_operand(addr));
+            srcs.push(format_diag_operand(rsrc));
+            srcs.push(format_diag_operand(soffset));
+        }
+        Fields::Image {
+            data,
+            addr,
+            rsrc,
+            sampler,
+            ..
+        } => {
+            dsts.push(format_diag_operand(data));
+            srcs.extend(addr.into_iter().map(format_diag_operand));
+            srcs.push(format_diag_operand(rsrc));
+            if let Some(s) = sampler {
+                srcs.push(format_diag_operand(s));
+            }
+        }
+        Fields::Flat {
+            dst,
+            addr,
+            data,
+            saddr,
+            ..
+        } => {
+            if let Some(d) = dst {
+                dsts.push(format_diag_operand(d));
+            }
+            if let Some(a) = addr {
+                srcs.push(format_diag_operand(a));
+            }
+            if let Some(d) = data {
+                srcs.push(format_diag_operand(d));
+            }
+            if let Some(sa) = saddr {
+                srcs.push(format_diag_operand(sa));
+            }
+        }
+        Fields::Exp { target, src, .. } => {
+            dsts.push(format!("exp{target}"));
+            for op in src.into_iter().flatten() {
+                srcs.push(format_diag_operand(op));
+            }
+        }
+    }
+    let summary = match (dsts.is_empty(), srcs.is_empty()) {
+        (false, false) => format!("{mnemonic}({}<-{})", dsts.join(","), srcs.join(",")),
+        (false, true) => format!("{mnemonic}({}<-)", dsts.join(",")),
+        (true, false) => format!("{mnemonic}(<-{})", srcs.join(",")),
+        (true, true) => mnemonic,
+    };
+    truncate_diag_ascii(summary, MAX_FSSM_SPV_ERR_INST_CHARS)
+}
+
+/// Structured predicate matching `gfx10-spv` CFG structurizer refusals.
+///
+/// Matches `ShaderError::Unsupported { what, .. }` rather than substrings on the
+/// sanitized/truncated display message.
+pub(super) fn is_cfg_structurizer_refusal(err: &gfx10_spv::ShaderError) -> bool {
+    let gfx10_spv::ShaderError::Unsupported { what, .. } = err else {
+        return false;
+    };
+    matches!(
+        *what,
+        "selection merge does not nest"
+            | "selection merge is shared"
+            | "selection merge is a loop exit"
+            | "selection merge is a loop header"
+            | "selection merge is a loop merge"
+            | "selection merge is a ladder step"
+            | "selection in a loop header"
+            | "unstructured acyclic selection"
+            | "unstructured control flow"
+            | "unreachable block"
+            | "block that never reaches an end"
+            | "indirect branch"
+            | "two edges from one block"
+            | "loop exit dispatch does not nest"
+            | "loop exit successor is shared"
+            | "loop exit from one block to several successors"
+            | "loop exit not dominated by its header"
+            | "loop exit owned by a nested loop"
+            | "loop without one exit"
+            | "loop continue from nested loop"
+            | "irreducible control flow"
+    ) || what.starts_with("selection merge")
+        || what.starts_with("loop exit dispatch")
+        || what.starts_with("loop continue")
+        || what.starts_with("irreducible")
+        || what.starts_with("switch")
+}
+
+fn find_first_block_for_offset(program: &ir::Program, offset: usize) -> Option<usize> {
+    program.blocks.iter().position(|block| {
+        block.offset == offset
+            || block.insts.iter().any(|inst| {
+                let byte_len = inst.machine.words.len().saturating_mul(4);
+                let end = inst.machine.offset.saturating_add(byte_len);
+                offset >= inst.machine.offset && offset < end
+            })
+    })
+}
+
+pub(super) fn format_fssm_spv_err_cfg_summary_with_caps(
+    program: &ir::Program,
+    err_offset: Option<usize>,
+    max_blocks: usize,
+    max_chars: usize,
+) -> String {
+    let total = program.blocks.len();
+    let err_block = err_offset.and_then(|off| find_first_block_for_offset(program, off));
+    let mut out = String::new();
+    let _ = write!(out, "blocks={total} err_b=");
+    match err_block {
+        Some(idx) => {
+            let _ = write!(out, "{idx}");
+        }
+        None => out.push_str("none"),
+    }
+    out.push_str(" [");
+
+    let limit = total.min(max_blocks);
+    let mut shown = 0usize;
+    for (i, block) in program.blocks.iter().take(limit).enumerate() {
+        let mark = if err_block == Some(i) { "*" } else { "" };
+        let succs = match block.exit {
+            ir::Exit::End => "end".to_string(),
+            ir::Exit::Indirect => "ind".to_string(),
+            ir::Exit::Jump(_) | ir::Exit::Branch { .. } => {
+                let mut s = String::new();
+                for (j, target) in block.exit.successors().into_iter().enumerate() {
+                    if j > 0 {
+                        s.push(',');
+                    }
+                    let _ = write!(s, "{target}");
+                }
+                s
+            }
+        };
+        let entry = format!(
+            "{mark}b{i}@0x{:x}p{}->{succs}",
+            block.offset,
+            block.preds.len()
+        );
+        let sep = if shown == 0 { "" } else { "; " };
+        let remaining = total.saturating_sub(i + 1);
+        let suffix_len = if remaining > 0 {
+            let mut tmp = String::new();
+            let _ = write!(tmp, "; ...(+{remaining})]");
+            tmp.len()
+        } else {
+            1 // "]"
+        };
+        if out.len() + sep.len() + entry.len() + suffix_len > max_chars {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(&entry);
+        shown += 1;
+    }
+
+    if shown < total {
+        let omitted = total - shown;
+        let sep = if shown == 0 { "" } else { "; " };
+        let tail = format!("{sep}...(+{omitted})]");
+        if out.len() + tail.len() <= max_chars {
+            out.push_str(&tail);
+        } else {
+            return truncate_diag_ascii(format!("{out}{tail}"), max_chars);
+        }
+    } else if out.len() < max_chars {
+        out.push(']');
+    } else {
+        return truncate_diag_ascii(format!("{out}]"), max_chars);
+    }
+    out
+}
+
+/// Format a compact, bounded block-edge CFG summary for `fssm_spv_err_diag`.
+pub(super) fn format_fssm_spv_err_cfg_summary(
+    program: &ir::Program,
+    err_offset: Option<usize>,
+) -> String {
+    format_fssm_spv_err_cfg_summary_with_caps(
+        program,
+        err_offset,
+        MAX_FSSM_SPV_ERR_CFG_BLOCKS,
+        MAX_FSSM_SPV_ERR_CFG_CHARS,
+    )
 }
 
 pub(super) fn collect_uncovered_sgpr_insts(program: &ir::Program, uncovered: &[u8]) -> Vec<String> {
@@ -1333,6 +1656,7 @@ fn format_inst_mnemonic_or_tag(inst: &gfx10::Instruction) -> String {
 pub(super) struct FssmErrOpWindow {
     pub(super) err_op: String,
     pub(super) err_win: String,
+    pub(super) center_inst: gfx10::Instruction,
 }
 
 pub(super) fn spv_err_offset(err: &gfx10_spv::ShaderError) -> Option<usize> {
@@ -1372,7 +1696,11 @@ pub(super) fn extract_spv_err_op_window_from_decoded(
         }
         err_win.push_str(&format_inst_mnemonic_or_tag(inst));
     }
-    Some(FssmErrOpWindow { err_op, err_win })
+    Some(FssmErrOpWindow {
+        err_op,
+        err_win,
+        center_inst: decoded[center].clone(),
+    })
 }
 
 pub(super) fn extract_spv_err_op_window(
@@ -2620,6 +2948,7 @@ pub(super) fn emit_compute_with_fallback(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_emit_fssm_spv_err_diag(
     stage: ShaderStage,
     phase: &'static str,
@@ -2627,6 +2956,7 @@ pub(super) fn maybe_emit_fssm_spv_err_diag(
     unpacked: &UnpackedFssm,
     compute_meta: Option<FssmComputeMeta>,
     compiled_wave64: bool,
+    program: Option<&ir::Program>,
     w64_emit_ctx: Option<&FssmComputeW64EmitCtx<'_>>,
 ) {
     if !crate::trace::d3d12_trace_enabled() || SPV_ERR_DIAG_DEDUPER.is_full(Some(stage)) {
@@ -2710,6 +3040,16 @@ pub(super) fn maybe_emit_fssm_spv_err_diag(
     };
     if let Some(ref win) = op_win {
         let _ = write!(line, " err_op={} err_win=[{}]", win.err_op, win.err_win);
+        if phase != "decode" {
+            let err_inst = format_inst_operand_summary(&win.center_inst, compiled_wave64);
+            let _ = write!(line, " err_inst={err_inst}");
+        }
+    }
+    if let Some(prog) = program
+        && is_cfg_structurizer_refusal(err)
+    {
+        let cfg = format_fssm_spv_err_cfg_summary(prog, err_offset);
+        let _ = write!(line, " cfg={cfg}");
     }
     let _ = write!(line, " sig_sample={sample}/{max_samples}");
     eprintln!("{line}");

@@ -6586,6 +6586,30 @@ fn fssm_spv_err_diag_child_runner() {
 #[test]
 fn fssm_spv_err_diag_trace_emits_deduped_sanitized_lines() {
     let exe = std::env::current_exe().expect("current test executable");
+
+    // When tracing is disabled, zero fssm_spv_err_diag lines are emitted.
+    let disabled_out = Command::new(&exe)
+        .args([
+            "--exact",
+            "fssm_spv_err_diag_child_runner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FSSM_SPV_ERR_CHILD_ENV, "1")
+        .env_remove("NYXIA_TRACE_D3D12")
+        .output()
+        .expect("spawn disabled child test");
+    let disabled_stderr = String::from_utf8_lossy(&disabled_out.stderr).into_owned();
+    assert!(
+        disabled_out.status.success(),
+        "disabled child failed:\nstdout:\n{}\nstderr:\n{disabled_stderr}",
+        String::from_utf8_lossy(&disabled_out.stdout),
+    );
+    assert!(
+        !disabled_stderr.contains("[nyxia-d3d12] fssm_spv_err_diag"),
+        "disabled path emitted fssm_spv_err_diag:\n{disabled_stderr}"
+    );
+
     let out = Command::new(exe)
         .args([
             "--exact",
@@ -6620,15 +6644,86 @@ fn fssm_spv_err_diag_trace_emits_deduped_sanitized_lines() {
     }
     assert!(
         err_lines[0].contains("stage=fragment phase=ir_build err=GFX10 code at 0x0: s_movrels_b32 is not supported hdr={")
-            && err_lines[0].contains(" err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] sig_sample="),
+            && err_lines[0].contains(" err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] err_inst=s_movrels_b32(s0<-s1) sig_sample="),
         "unexpected ir_build line: {}",
         err_lines[0]
     );
     assert!(
         err_lines[1].contains("stage=fragment phase=decode err=GFX10 code at 0x0:")
-            && !err_lines[1].contains(" err_op="),
+            && !err_lines[1].contains(" err_op=")
+            && !err_lines[1].contains(" err_inst=")
+            && !err_lines[1].contains(" cfg="),
         "unexpected decode line: {}",
         err_lines[1]
+    );
+}
+
+const FSSM_SPV_ERR_CFG_CHILD_ENV: &str = "NYXIA_FSSM_SPV_ERR_CFG_CHILD";
+
+#[test]
+fn fssm_spv_err_cfg_diag_child_runner() {
+    if std::env::var_os(FSSM_SPV_ERR_CFG_CHILD_ENV).is_none() {
+        return;
+    }
+    // Entry falls through into an unconditional self-loop at 0x4, triggering
+    // emit-stage CFG refusal ("loop without one exit") after ir::build succeeds.
+    let cfg_isa = [0xBF80_0000u32, 0xBF82_FFFFu32, S_ENDPGM]; // s_nop 0; s_branch -1 (loops to 0x4)
+    let cfg_fssm = build_compute_fssm_image(0x008A, 32, &cfg_isa, &[]);
+    let cfg_dxil = wrap_fssm_in_nobc_dxil(5, &cfg_fssm);
+    let cfg_dxbc = build_dxbc_container(&[(b"DXIL", &cfg_dxil)]);
+    let cfg_container = parse_dxbc_container(&cfg_dxbc).unwrap();
+    let res = compile_nobc_fssm_to_spirv(&cfg_container, &cfg_dxil, ShaderStage::Compute, None);
+    assert!(
+        matches!(
+            res,
+            Err(ShaderBridgeError::Gfx10Spv(
+                gfx10_spv::ShaderError::Unsupported {
+                    what: "loop without one exit",
+                    ..
+                }
+            ))
+        ),
+        "expected CFG structurizer refusal, got {res:?}"
+    );
+}
+
+#[test]
+fn fssm_spv_err_cfg_diag_trace_emits_cfg_summary() {
+    let exe = std::env::current_exe().expect("current test executable");
+    let out = Command::new(exe)
+        .args([
+            "--exact",
+            "fssm_spv_err_cfg_diag_child_runner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FSSM_SPV_ERR_CFG_CHILD_ENV, "1")
+        .env("NYXIA_TRACE_D3D12", "1")
+        .output()
+        .expect("spawn child test");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "child failed:\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&out.stdout),
+    );
+    let err_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_spv_err_diag "))
+        .collect();
+    assert_eq!(
+        err_lines.len(),
+        1,
+        "expected exactly 1 CFG fssm_spv_err_diag line:\n{stderr}"
+    );
+    let line = err_lines[0];
+    assert_spv_err_diag_line_with_sample(line);
+    assert!(
+        line.contains("stage=compute phase=emit_compute ")
+            && line.contains("loop without one exit")
+            && line.contains(" err_inst=s_branch(<-imm(0xffff))")
+            && line.contains(" cfg=blocks=2 err_b=1 [b0@0x0p0->1; *b1@0x4p2->1] sig_sample="),
+        "unexpected CFG diag line: {line}"
     );
 }
 
@@ -7384,7 +7479,7 @@ fn fssm_compute_spv_err_diag_trace_emits_w64_probe_and_no_isa_dwords() {
         err_lines[0].contains("stage=compute phase=ir_build ")
             && err_lines[0].contains("local=[64,1,1] rsrc2=0x0000008a w64_ir=err(")
             && err_lines[0].contains(
-                " err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] sig_sample="
+                " err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] err_inst=s_movrels_b32(s0<-s1) sig_sample="
             ),
         "unexpected compute ir_build line: {}",
         err_lines[0]
