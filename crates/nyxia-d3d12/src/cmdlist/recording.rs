@@ -947,6 +947,13 @@ pub(super) struct Recording {
     pub(super) closed: bool,
     pub(super) submitted_since_reset: bool,
     pub(super) in_pass: bool,
+    /// Optional device timeline used to pin an active recording epoch while this command list is
+    /// recording host commands or closed-unsubmitted.
+    pub(super) device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
+    /// Active recording epoch pinned on `device_timeline` once host commands are recorded; held
+    /// across `Close` and released on `Reset`, `Drop`, or transitioned to a submitted queue ticket
+    /// in `ExecuteCommandLists`.
+    pub(super) recording_epoch: Option<u64>,
     pub(super) bound_rtvs: Vec<TextureViewId>,
     pub(super) bound_rtv0_dims: Option<(u32, u32)>,
     pub(super) bound_rtv0_tex_id: Option<TextureId>,
@@ -1102,6 +1109,46 @@ impl Recording {
 
     pub(super) fn active_segment(&self) -> Option<&Segment> {
         self.segments.last()
+    }
+
+    pub(super) fn ensure_recording_epoch(&mut self) {
+        if self.closed {
+            return;
+        }
+        if self.recording_epoch.is_none()
+            && let Some(ref timeline) = self.device_timeline
+        {
+            self.recording_epoch = Some(timeline.pin_recording_epoch());
+        }
+    }
+
+    pub(super) fn release_recording_epoch(&mut self) {
+        if let Some(epoch) = self.recording_epoch.take()
+            && let Some(ref timeline) = self.device_timeline
+        {
+            timeline.release_recording_epoch(epoch);
+        }
+    }
+
+    pub(super) fn transition_recording_epoch_to_submitted(
+        &mut self,
+        reaper: &Arc<crate::queue::ScratchBufferReaper>,
+        ticket: u64,
+    ) {
+        if let Some(epoch) = self.recording_epoch.take()
+            && let Some(ref timeline) = self.device_timeline
+        {
+            timeline.transition_epoch_to_submitted(epoch, reaper, ticket);
+        }
+    }
+
+    pub(super) fn active_segment_id_pinned(&mut self) -> Option<CommandListId> {
+        if self.closed {
+            return None;
+        }
+        let id = self.segments.last()?.id;
+        self.ensure_recording_epoch();
+        Some(id)
     }
 
     pub(super) fn record_err_for(&mut self, op: &'static str, res: GpuResult<()>) {
@@ -1441,6 +1488,7 @@ impl Recording {
         if self.closed {
             return None;
         }
+        self.ensure_recording_epoch();
         if let Some(seg) = self.segments.last() {
             if seg.kind == wanted && !seg.ended {
                 return Some(seg.id);

@@ -993,7 +993,7 @@ pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
             return S_OK;
         }
         rec.end_pass_if_active(&*obj.state.host);
-        let Some(cmd) = rec.active_segment().map(|s| s.id) else {
+        let Some(cmd) = rec.active_segment_id_pinned() else {
             trace_xbox_copymem("no_segment", size, flags, E_FAIL);
             return E_FAIL;
         };
@@ -1140,13 +1140,17 @@ pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_70(
         && !seg.ended
         && seg.kind == CommandListKind::Graphics
         && obj.state.host.features().depth_bounds
-        && obj
+    {
+        let cmd = seg.id;
+        rec.ensure_recording_epoch();
+        if obj
             .state
             .host
-            .set_depth_bounds(seg.id, min_depth, max_depth)
+            .set_depth_bounds(cmd, min_depth, max_depth)
             .is_ok()
-    {
-        rec.push_replay_op(ReplayOp::SetDepthBounds(min_depth, max_depth));
+        {
+            rec.push_replay_op(ReplayOp::SetDepthBounds(min_depth, max_depth));
+        }
     }
 }
 }

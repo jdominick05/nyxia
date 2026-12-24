@@ -2,7 +2,8 @@
 
 use crate::allocator::new_command_allocator_for_origin;
 use crate::cmdlist::{
-    new_command_list_with_reaper, new_xbox_command_list_with_uma_allocator_and_reaper,
+    new_command_list_with_reaper_and_timeline,
+    new_xbox_command_list_with_uma_allocator_reaper_and_timeline,
 };
 use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, E_POINTER, GUID, HRESULT, S_OK};
 use crate::command_signature::{
@@ -120,15 +121,16 @@ pub(super) unsafe extern "win64" fn dev_create_command_list(
         return E_INVALIDARG;
     };
     let cl_res = match dev.state.device_origin {
-        DeviceOrigin::Windows => new_command_list_with_reaper(
+        DeviceOrigin::Windows => new_command_list_with_reaper_and_timeline(
             Arc::clone(&dev.state.host),
             Arc::clone(&dev.state.descriptors),
             Arc::clone(&dev.state.buffer_addrs),
             Arc::clone(&dev.state.deferred_host_handle_reaper),
+            Some(Arc::clone(&dev.state.device_timeline)),
             ty,
             initial_state,
         ),
-        DeviceOrigin::Xbox => new_xbox_command_list_with_uma_allocator_and_reaper(
+        DeviceOrigin::Xbox => new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
             Arc::clone(&dev.state.host),
             Arc::clone(&dev.state.descriptors),
             Arc::clone(&dev.state.buffer_addrs),
@@ -136,6 +138,7 @@ pub(super) unsafe extern "win64" fn dev_create_command_list(
             Some(Arc::clone(&dev.state.uma_importer)),
             dev.state.resource_allocator.clone(),
             Arc::clone(&dev.state.deferred_host_handle_reaper),
+            Some(Arc::clone(&dev.state.device_timeline)),
             ty,
             initial_state,
         ),

@@ -133,10 +133,9 @@ pub(super) unsafe extern "win64" fn cmd_copy_buffer_region(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(seg) = rec.active_segment() else {
+    let Some(cmd) = rec.active_segment_id_pinned() else {
         return;
     };
-    let cmd = seg.id;
     let (Some(dst_off), Some(src_off)) = (
         dst_offset.checked_add(dst.state.inner.host_buffer_offset()),
         src_offset.checked_add(src.state.inner.host_buffer_offset()),
@@ -189,10 +188,9 @@ pub(super) unsafe extern "win64" fn cmd_copy_texture_region(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(seg) = rec.active_segment() else {
+    let Some(cmd) = rec.active_segment_id_pinned() else {
         return;
     };
-    let cmd = seg.id;
 
     let box_extent = if src_box.is_null() {
         None
@@ -792,10 +790,9 @@ pub(super) unsafe extern "win64" fn cmd_copy_resource(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(seg) = rec.active_segment() else {
+    let Some(cmd) = rec.active_segment_id_pinned() else {
         return;
     };
-    let cmd = seg.id;
     match (dst.state.inner.handle, src.state.inner.handle) {
         (ResourceHandle::Buffer(dst_buf), ResourceHandle::Buffer(src_buf)) => {
             let size = dst.state.inner.desc.width.min(src.state.inner.desc.width);
@@ -1022,7 +1019,7 @@ pub(super) unsafe extern "win64" fn cmd_clear_depth_stencil_view(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(seg) = rec.active_segment() else {
+    let Some(cmd) = rec.active_segment_id_pinned() else {
         crate::trace::trace_cmdlist_rt_rejected(
             "ClearDepthStencilView",
             "no_segment",
@@ -1032,7 +1029,6 @@ pub(super) unsafe extern "win64" fn cmd_clear_depth_stencil_view(
         );
         return;
     };
-    let cmd = seg.id;
     let dual = obj
         .state
         .dual_depth_uav_textures
@@ -1227,7 +1223,7 @@ pub(super) unsafe extern "win64" fn cmd_clear_render_target_view(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(seg) = rec.active_segment() else {
+    let Some(cmd) = rec.active_segment_id_pinned() else {
         crate::trace::trace_cmdlist_rt_rejected(
             "ClearRenderTargetView",
             "no_segment",
@@ -1237,7 +1233,6 @@ pub(super) unsafe extern "win64" fn cmd_clear_render_target_view(
         );
         return;
     };
-    let cmd = seg.id;
     let r = obj.state.host.clear_render_target(cmd, view, color);
     match &r {
         Ok(()) => {
@@ -1877,10 +1872,9 @@ unsafe fn record_clear_uav(
                     fill_bytes[3],
                 ]);
                 rec.end_pass_if_active(&*obj.state.host);
-                let Some(seg) = rec.active_segment() else {
+                let Some(cmd) = rec.active_segment_id_pinned() else {
                     return;
                 };
-                let cmd = seg.id;
                 let barrier_to_dst = Barrier::buffer(
                     dst_buf,
                     ResourceState::UnorderedAccess,
@@ -1947,10 +1941,9 @@ unsafe fn record_clear_uav(
             }
             rec.scratch_buffers.push(staging_id);
             rec.end_pass_if_active(&*obj.state.host);
-            let Some(seg) = rec.active_segment() else {
+            let Some(cmd) = rec.active_segment_id_pinned() else {
                 return;
             };
-            let cmd = seg.id;
             let barrier_to_dst = Barrier::buffer(
                 dst_buf,
                 ResourceState::UnorderedAccess,
@@ -2033,10 +2026,9 @@ unsafe fn record_clear_uav(
             }
             if let (Some(dual), Some(aspect)) = (dual, dual_aspect) {
                 rec.end_pass_if_active(&*obj.state.host);
-                let Some(seg) = rec.active_segment() else {
+                let Some(cmd) = rec.active_segment_id_pinned() else {
                     return;
                 };
-                let cmd = seg.id;
                 sync_dual_plane_depth_to_storage(
                     &*obj.state.host,
                     &mut rec,
@@ -2100,10 +2092,9 @@ unsafe fn record_clear_uav(
                 };
                 if let Some(color) = clear_color {
                     rec.end_pass_if_active(&*obj.state.host);
-                    let Some(seg) = rec.active_segment() else {
+                    let Some(cmd) = rec.active_segment_id_pinned() else {
                         return;
                     };
-                    let cmd = seg.id;
                     let barrier_to_dst = Barrier::texture(
                         tex_id,
                         range,
@@ -2155,10 +2146,9 @@ unsafe fn record_clear_uav(
                 && let UavClearValue::Float(color) = value
             {
                 rec.end_pass_if_active(&*obj.state.host);
-                let Some(seg) = rec.active_segment() else {
+                let Some(cmd) = rec.active_segment_id_pinned() else {
                     return;
                 };
-                let cmd = seg.id;
                 let barrier_to_rt = Barrier::texture(
                     tex_id,
                     range,
@@ -2324,10 +2314,9 @@ unsafe fn record_clear_uav(
                 return;
             }
             rec.end_pass_if_active(&*obj.state.host);
-            let Some(seg) = rec.active_segment() else {
+            let Some(cmd) = rec.active_segment_id_pinned() else {
                 return;
             };
-            let cmd = seg.id;
             let barrier_to_dst = Barrier::texture(
                 tex_id,
                 range,
@@ -2561,10 +2550,9 @@ pub(super) unsafe extern "win64" fn cmd_resolve_subresource(
     let dst_samples = dst_desc.sample_desc.count.max(1);
     if src_samples == 1 && dst_samples == 1 {
         rec.end_pass_if_active(&*obj.state.host);
-        let Some(seg) = rec.active_segment() else {
+        let Some(cmd) = rec.active_segment_id_pinned() else {
             return;
         };
-        let cmd = seg.id;
         let copy = TextureCopy {
             src: TextureSubresource {
                 texture: src_tex,

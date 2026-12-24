@@ -901,6 +901,7 @@ pub(super) unsafe extern "win64" fn cmd_rs_set_viewports(
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
+            rec.ensure_recording_epoch();
             let r = obj.state.host.set_viewports(cmd, &rec.viewports);
             if r.is_ok() {
                 let vps = rec.viewports.clone();
@@ -948,6 +949,7 @@ pub(super) unsafe extern "win64" fn cmd_rs_set_scissor_rects(
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
+            rec.ensure_recording_epoch();
             let r = obj.state.host.set_scissors(cmd, &rec.scissors);
             if r.is_ok() {
                 let scs = rec.scissors.clone();
@@ -979,7 +981,9 @@ pub(super) unsafe extern "win64" fn cmd_om_set_blend_factor(this: *mut c_void, f
     rec.blend_factor = Some(f);
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics && obj.state.host.features().blend_factor {
-            if obj.state.host.set_blend_factor(seg.id, f).is_ok() {
+            let cmd = seg.id;
+            rec.ensure_recording_epoch();
+            if obj.state.host.set_blend_factor(cmd, f).is_ok() {
                 rec.push_replay_op(ReplayOp::SetBlendFactor(f));
             }
         }
@@ -1001,10 +1005,12 @@ pub(super) unsafe extern "win64" fn cmd_om_set_stencil_ref(this: *mut c_void, st
     rec.stencil_ref = Some(stencil_ref);
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics && obj.state.host.features().stencil_reference {
+            let cmd = seg.id;
+            rec.ensure_recording_epoch();
             if obj
                 .state
                 .host
-                .set_stencil_reference(seg.id, stencil_ref)
+                .set_stencil_reference(cmd, stencil_ref)
                 .is_ok()
             {
                 rec.push_replay_op(ReplayOp::SetStencilReference(stencil_ref));
@@ -1391,6 +1397,7 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_index_buffer(
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
+            rec.ensure_recording_epoch();
             let r = obj.state.host.set_index_buffer(cmd, ib_view);
             rec.record_op(r, ReplayOp::SetIndexBuffer(ib_view));
         }
@@ -1471,6 +1478,7 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
+            rec.ensure_recording_epoch();
             let r = obj.state.host.set_vertex_buffers(cmd, start_slot, &mapped);
             rec.record_op(
                 r,
@@ -1770,8 +1778,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
             .get(&texture)
             .cloned();
         if let Some(dual) = dual {
-            if let Some(seg) = rec.active_segment() {
-                let cmd = seg.id;
+            if let Some(cmd) = rec.active_segment_id_pinned() {
                 let dummy_desc = D3D12_RESOURCE_DESC {
                     format: res_dxgi_fmt,
                     flags: res_flags,

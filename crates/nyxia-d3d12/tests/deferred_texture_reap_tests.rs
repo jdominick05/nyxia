@@ -1719,9 +1719,33 @@ fn live_threshold_drain_scrubs_bindless_descriptors_and_xbox_tokens_without_inva
     assert!(host.destroyed_textures().is_empty());
     assert!(allocator.frees().is_empty());
 
-    // Release `tex_b`: hits count watermark (2 >= 2), triggering automatic timeline-deferred
-    // `drain_live` with zero mid-frame `host.wait_idle()` calls!
+    // Release `tex_b`: hits count watermark (2 >= 2), but open `cl1` pins its recording epoch so
+    // live reclamation temporarily defers instead of poisoning `cl1` with `InvalidHandle`.
     assert_eq!(unsafe { com_release(tex_b) }, 0);
+    assert_eq!(host.wait_idle_calls(), 0);
+    assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 2);
+    assert!(dev.state.deferred_texture_reaper.pending_bytes() > 0);
+    assert!(host.destroyed_textures().is_empty());
+    assert!(allocator.frees().is_empty());
+
+    // Already-open `cl1` continues and closes cleanly; still pinned while closed-unsubmitted.
+    unsafe {
+        (cvt1.set_pipeline_state)(cl1, pso2);
+        (cvt1.dispatch)(cl1, 2, 1, 1);
+        assert_eq!((cvt1.close)(cl1), S_OK);
+    }
+    assert_eq!(cmdlist_obj(cl1).state.last_recorded_error_op(), None);
+    assert_eq!(cmdlist_obj(cl1).state.last_recorded_error_reason(), None);
+    assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 2);
+    assert!(host.destroyed_textures().is_empty());
+
+    // Submitting `cl1` (which completes immediately on MockHost) releases its epoch pin and
+    // triggers deferred scrub + destruction of `tex_a` and `tex_b` with zero `wait_idle()` calls.
+    let qvt = unsafe { &*queue_obj(queue).vtbl };
+    let lists1 = [cl1];
+    unsafe {
+        (qvt.execute_command_lists)(queue, 1, lists1.as_ptr());
+    }
     assert_eq!(host.wait_idle_calls(), 0);
     assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 0);
     assert_eq!(dev.state.deferred_texture_reaper.pending_bytes(), 0);
@@ -1740,15 +1764,6 @@ fn live_threshold_drain_scrubs_bindless_descriptors_and_xbox_tokens_without_inva
         );
     }
 
-    // Already-open `cl1` must continue cleanly without `InvalidHandle`.
-    unsafe {
-        (cvt1.set_pipeline_state)(cl1, pso2);
-        (cvt1.dispatch)(cl1, 2, 1, 1);
-        assert_eq!((cvt1.close)(cl1), S_OK);
-    }
-    assert_eq!(cmdlist_obj(cl1).state.last_recorded_error_op(), None);
-    assert_eq!(cmdlist_obj(cl1).state.last_recorded_error_reason(), None);
-
     // A brand-new command list `cl2` binding the same bindless range (including stale raw token in
     // slot 3) must ALSO record, close, and submit cleanly with zero `InvalidHandle`.
     let cvt2 = unsafe { &*cmdlist_obj(cl2).vtbl };
@@ -1762,10 +1777,9 @@ fn live_threshold_drain_scrubs_bindless_descriptors_and_xbox_tokens_without_inva
     }
     assert_eq!(cmdlist_obj(cl2).state.last_recorded_error_op(), None);
 
-    let qvt = unsafe { &*queue_obj(queue).vtbl };
-    let lists = [cl1, cl2];
+    let lists2 = [cl2];
     unsafe {
-        (qvt.execute_command_lists)(queue, 2, lists.as_ptr());
+        (qvt.execute_command_lists)(queue, 1, lists2.as_ptr());
     }
     assert_eq!(host.dispatches_recorded().len(), 3);
 
@@ -1902,19 +1916,39 @@ fn committed_create_retries_after_drain_live_on_guest_allocator_oom() {
     assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 1);
     assert_eq!(pool.free_calls.load(Ordering::Acquire), 0);
 
-    // Creating T3 hits GuestAllocationOutcome::Failed on attempt 1 -> triggers drain_live_for_oom
-    // -> scrubs T1's descriptor, frees T1's pool slot, and succeeds on retry!
-    let t3 = create_committed_texture(
-        dev_ptr,
+    // While open `cl` pins its recording epoch, `drain_live_for_oom` must skip T1 rather than
+    // destroying it out from under the active command list. Creating T3 therefore returns
+    // E_OUTOFMEMORY without poisoning `cl` or issuing `wait_idle()`.
+    let hp_oom = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+    let tdesc_oom = D3D12_RESOURCE_DESC::texture_2d(
         DXGI_FORMAT_R8G8B8A8_UNORM,
+        16,
+        16,
         D3D12_RESOURCE_FLAG_NONE,
-        D3D12_RESOURCE_STATE_COMMON,
     );
+    let mut t3_pinned = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_committed_resource)(
+                dev_ptr,
+                &hp_oom,
+                D3D12_HEAP_FLAG_NONE,
+                &tdesc_oom,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut t3_pinned,
+            )
+        },
+        E_OUTOFMEMORY
+    );
+    assert!(t3_pinned.is_null());
     assert_eq!(host.wait_idle_calls(), 0);
-    assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 0);
-    assert_eq!(pool.free_calls.load(Ordering::Acquire), 1);
+    assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 1);
+    assert_eq!(pool.free_calls.load(Ordering::Acquire), 0);
 
-    // Open bindless command list `cl` stays 100% valid after OOM live reclaim.
+    // Open bindless command list `cl` stays 100% valid, closes cleanly, and submitting it
+    // completes on the queue so T1 is reclaimed cleanly without `wait_idle()`.
     unsafe {
         (cvt.set_pipeline_state)(cl, pso2);
         (cvt.dispatch)(cl, 2, 1, 1);
@@ -1927,6 +1961,17 @@ fn committed_create_retries_after_drain_live_on_guest_allocator_oom() {
         (qvt.execute_command_lists)(queue, 1, lists.as_ptr());
     }
     assert_eq!(host.dispatches_recorded().len(), 2);
+    assert_eq!(host.wait_idle_calls(), 0);
+    assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 0);
+    assert_eq!(pool.free_calls.load(Ordering::Acquire), 1);
+
+    // With T1 reclaimed and no open command list pinning it, creating T3 now succeeds!
+    let t3 = create_committed_texture(
+        dev_ptr,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
 
     // Release T2, then create a committed buffer B1: buffer path also drains retired textures on
     // guest-allocator OOM and succeeds on retry.
