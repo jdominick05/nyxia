@@ -1210,6 +1210,11 @@ impl Recording {
                 match tmpl.get_or_create(host, wanted_topo) {
                     Ok(pipe_id) => {
                         tmpl.note_bound();
+                        if let Some(meta) = tmpl.resolved_meta() {
+                            self.graphics_pso_uses_unrooted_bda = meta.uses_unrooted_bda;
+                            self.graphics_pso_uses_unbounded_psb_bitcast =
+                                meta.uses_unbounded_psb_bitcast;
+                        }
                         if self.bound_graphics_variant != Some(pipe_id) {
                             let r = host.bind_graphics_pipeline(cmd, pipe_id);
                             if r.is_ok() {

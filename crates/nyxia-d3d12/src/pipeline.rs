@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -20,12 +20,16 @@ use crate::com::{
     ComImpl, ComObject, ComPtr, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT,
     IID_ID3D12PAGEABLE, IID_ID3D12PIPELINE_STATE, IUnknownVtbl, S_OK, unknown_vtbl,
 };
-use crate::graphics_pso_registry::GraphicsPsoRegistryGuard;
+use crate::compute_translation::raw_bytecode_digest;
+use crate::graphics_pso_registry::{GraphicsPsoRegistryGuard, spirv_digest};
+use crate::graphics_translation::{
+    PendingGraphicsTranslation, ResolvedGraphics, translate_graphics_with_stage,
+};
 use crate::host_handle::{
     DeferredHostHandleReaper, OwnedComputePipeline, OwnedGraphicsPipeline, OwnedRootSignature,
 };
 pub use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
-use crate::pipeline_flight::{FlightRole, SingleFlightMap};
+use crate::pipeline_flight::{FlightRole, SingleFlightMap, is_deterministic_pipeline_error};
 use crate::pipeline_usage::{UsageTracker, note_usage_event, topology_code};
 use crate::root_sig::RootParamMeta;
 use crate::trace::{
@@ -61,19 +65,64 @@ pub struct ID3D12PipelineStateVtbl {
         nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT),
 }
 
+/// Fixed-function state and input layout a graphics template is created from (everything except
+/// the shaders themselves, the root signature, and `base_topology`).
+#[derive(Clone, Debug)]
+pub(crate) struct GraphicsPipelineState {
+    /// Vertex input elements.
+    pub(crate) vertices: Vec<VertexElement>,
+    /// Input-assembler buffer slots declared with per-instance step rate (`input_slot_class == 1`).
+    pub(crate) per_instance_slots: Vec<u32>,
+    /// Render target states.
+    pub(crate) render_targets: Vec<RenderTargetState>,
+    /// Optional depth format.
+    pub(crate) depth_format: Option<Format>,
+    /// Depth/stencil state (including `depth_bounds_test`).
+    pub(crate) depth: DepthState,
+    /// Rasterizer state.
+    pub(crate) raster: RasterState,
+    /// Sample count.
+    pub(crate) sample_count: u32,
+    /// Default topology from `PrimitiveTopologyType`.
+    pub(crate) base_topology: PrimitiveTopology,
+}
+
 /// Owned template for lazily creating per-topology graphics pipeline variants
 /// when `IASetPrimitiveTopology` overrides the PSO's `PrimitiveTopologyType`.
 ///
+/// A template is created either *pending* (raw guest bytecode retained, nothing translated yet;
+/// Xbox-origin default) or *born resolved* (translated words supplied). Translation resolves
+/// single-flight through `Self::resolve`; each topology variant materializes single-flight
+/// through `Self::materialize_owned`, resolving translation first so deterministic translation
+/// or budget failures latch before anything can bind.
+///
 /// Field declaration order guarantees `variants` drops (retiring every host
-/// `GraphicsPipelineId`) before `owned_root_signature` drops (retiring the
-/// effective host `RootSignatureId`).
+/// `GraphicsPipelineId`) before `resolve_flight` (retiring an augmented effective host
+/// `RootSignatureId`) and before the base `owned_root_signature`.
 pub struct GraphicsPipelineTemplate {
-    /// Root signature ID.
-    pub root_signature: RootSignatureId,
-    /// Compiled vertex shader SPIR-V words.
-    pub vs_words: Arc<Vec<u32>>,
-    /// Compiled fragment shader SPIR-V words.
-    pub ps_words: Arc<Vec<u32>>,
+    /// Per-topology owning Gantry `GraphicsPipelineId` handles, materialized lazily through a
+    /// per-key single-flight cache (see [`GraphicsVariantCache`]).
+    ///
+    /// Retired into the device-scoped [`DeferredHostHandleReaper`] when the last
+    /// `Arc<GraphicsPipelineTemplate>` drops (never drained from `PipelineState::drop`).
+    pub variants: GraphicsVariantCache,
+    /// Single-flight translation result: effective root signature, SPIR-V words, subgroup sizes
+    /// and BDA/PSB guard metadata.
+    resolve_flight: SingleFlightMap<(), Arc<ResolvedGraphics>>,
+    /// Pending translation inputs (the owned raw guest bytecode); `None` for born-resolved
+    /// templates and released once translation succeeded or latched a deterministic failure.
+    pending: Mutex<Option<Arc<PendingGraphicsTranslation>>>,
+    /// Base (guest-visible, pre-augmentation) root signature; part of the canonical key.
+    base_root_signature: RootSignatureId,
+    /// BLAKE3 digest of the raw guest vertex-shader bytecode (born-resolved templates use the
+    /// digest of their SPIR-V words as a stand-in identity).
+    vs_raw_digest: [u8; 32],
+    /// BLAKE3 digest of the raw guest pixel-shader bytecode, if one was supplied.
+    ps_raw_digest: Option<[u8; 32]>,
+    /// SPIR-V word budget the translation is checked against (`0` = unlimited).
+    max_spirv_words: usize,
+    /// Frame-inspector PSO ordinal used to correlate translation diagnostics.
+    ordinal: Option<u64>,
     /// Vertex input elements.
     pub vertices: Vec<VertexElement>,
     /// Input-assembler buffer slots declared with per-instance step rate (`input_slot_class == 1`).
@@ -90,23 +139,15 @@ pub struct GraphicsPipelineTemplate {
     pub sample_count: u32,
     /// Default topology from `PrimitiveTopologyType`.
     pub base_topology: PrimitiveTopology,
-    /// Effective required subgroup size for the vertex stage, if any.
-    ///
-    /// Stored behind a [`Mutex`] so lazy topology variants in
-    /// [`GraphicsPipelineTemplate::get_or_create`] persist a fallback to `None`
-    /// without repeatedly retrying an unsupported vertex subgroup-size request.
-    pub vertex_subgroup_size: Mutex<Option<u32>>,
-    /// Required subgroup size for the fragment stage, if any.
-    pub fragment_subgroup_size: Option<u32>,
-    /// Per-topology owning Gantry `GraphicsPipelineId` handles, materialized lazily through a
-    /// per-key single-flight cache (see [`GraphicsVariantCache`]).
-    ///
-    /// Retired into the device-scoped [`DeferredHostHandleReaper`] when the last
-    /// `Arc<GraphicsPipelineTemplate>` drops (never drained from `PipelineState::drop`).
-    pub variants: GraphicsVariantCache,
-    /// Shared ownership of the effective root signature (`base` or augmented with
-    /// inline static samplers), keeping it alive for lazy per-topology variants
-    /// and dropping after `variants`.
+    /// Set to `true` once a host create fell back from an explicit vertex subgroup size to `None`
+    /// so later topology variants do not retry the unsupported request.
+    vertex_subgroup_fallback: AtomicBool,
+    /// Exact failing stage of a translation error (`0` = none, `1` = vertex, `2` = pixel), used
+    /// by eager Xbox-origin `UnavailablePsoInfo` reporting.
+    failed_stage: AtomicU8,
+    /// Owner supplied at construction: the base root signature for a pending template, the
+    /// effective one for a born-resolved template. Dropping strictly after `variants` and
+    /// `resolve_flight`.
     pub owned_root_signature: Option<Arc<OwnedRootSignature>>,
 }
 
@@ -323,14 +364,274 @@ impl GraphicsVariantCache {
     }
 }
 
+const FAILED_STAGE_NONE: u8 = 0;
+const FAILED_STAGE_VERTEX: u8 = 1;
+const FAILED_STAGE_PIXEL: u8 = 2;
+
 impl GraphicsPipelineTemplate {
+    /// Create an unmaterialized, born-resolved template from post-translation host-creation
+    /// inputs (synthetic callers and tests; the guest `Create*` path uses `Self::new_pending`).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        root_signature: RootSignatureId,
+        vs_words: Arc<Vec<u32>>,
+        ps_words: Arc<Vec<u32>>,
+        vertices: Vec<VertexElement>,
+        per_instance_slots: Vec<u32>,
+        render_targets: Vec<RenderTargetState>,
+        depth_format: Option<Format>,
+        depth: DepthState,
+        raster: RasterState,
+        sample_count: u32,
+        base_topology: PrimitiveTopology,
+        vertex_subgroup_size: Option<u32>,
+        fragment_subgroup_size: Option<u32>,
+        variants: GraphicsVariantCache,
+        owned_root_signature: Option<Arc<OwnedRootSignature>>,
+    ) -> Self {
+        let vs_raw_digest = spirv_digest(&vs_words);
+        let ps_raw_digest = Some(spirv_digest(&ps_words));
+        let resolved = Arc::new(ResolvedGraphics {
+            root_signature,
+            owned_root_signature: owned_root_signature.clone(),
+            vs_words,
+            ps_words,
+            vs_subgroup_size: vertex_subgroup_size,
+            ps_subgroup_size: fragment_subgroup_size,
+            meta: None,
+            vs_cache_hit: false,
+            ps_cache_hit: false,
+            vs_duration_us: None,
+            ps_duration_us: None,
+        });
+        Self {
+            variants,
+            resolve_flight: SingleFlightMap::from_ready(std::iter::once(((), resolved)).collect()),
+            pending: Mutex::new(None),
+            base_root_signature: root_signature,
+            vs_raw_digest,
+            ps_raw_digest,
+            max_spirv_words: 0,
+            ordinal: None,
+            vertices,
+            per_instance_slots,
+            render_targets,
+            depth_format,
+            depth,
+            raster,
+            sample_count,
+            base_topology,
+            vertex_subgroup_fallback: AtomicBool::new(false),
+            failed_stage: AtomicU8::new(FAILED_STAGE_NONE),
+            owned_root_signature,
+        }
+    }
+
+    /// Create a *pending* template: the raw guest bytecode is retained and nothing is translated
+    /// until `Self::resolve` runs (at first demand bind, on a prewarm worker, or immediately
+    /// when translation is eager).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_pending(
+        base_root_signature: RootSignatureId,
+        base_owner: Option<Arc<OwnedRootSignature>>,
+        pending: PendingGraphicsTranslation,
+        vs_raw_digest: [u8; 32],
+        ps_raw_digest: Option<[u8; 32]>,
+        state: GraphicsPipelineState,
+        max_spirv_words: usize,
+        ordinal: Option<u64>,
+        inspect_meta: crate::frame_inspect::PsoInspectMeta,
+    ) -> Self {
+        debug_assert_eq!(vs_raw_digest, raw_bytecode_digest(&pending.vs_bytes));
+        debug_assert_eq!(
+            ps_raw_digest,
+            pending.ps_bytes.as_deref().map(raw_bytecode_digest)
+        );
+        Self {
+            variants: GraphicsVariantCache::new().with_inspect_meta(inspect_meta),
+            resolve_flight: SingleFlightMap::new(),
+            pending: Mutex::new(Some(Arc::new(pending))),
+            base_root_signature,
+            vs_raw_digest,
+            ps_raw_digest,
+            max_spirv_words,
+            ordinal,
+            vertices: state.vertices,
+            per_instance_slots: state.per_instance_slots,
+            render_targets: state.render_targets,
+            depth_format: state.depth_format,
+            depth: state.depth,
+            raster: state.raster,
+            sample_count: state.sample_count,
+            base_topology: state.base_topology,
+            vertex_subgroup_fallback: AtomicBool::new(false),
+            failed_stage: AtomicU8::new(FAILED_STAGE_NONE),
+            owned_root_signature: base_owner,
+        }
+    }
+
+    /// Base (pre-augmentation) root signature id (part of the canonical key).
+    #[must_use]
+    pub(crate) fn base_root_signature(&self) -> RootSignatureId {
+        self.base_root_signature
+    }
+
+    /// BLAKE3 digest of the raw guest vertex-shader bytecode.
+    #[must_use]
+    pub(crate) fn vs_raw_digest(&self) -> [u8; 32] {
+        self.vs_raw_digest
+    }
+
+    /// BLAKE3 digest of the raw guest pixel-shader bytecode (`None` for depth-only PSOs).
+    #[must_use]
+    pub(crate) fn ps_raw_digest(&self) -> Option<[u8; 32]> {
+        self.ps_raw_digest
+    }
+
+    /// SPIR-V word budget checked during translation (`0` = unlimited).
+    #[must_use]
+    pub(crate) fn max_spirv_words(&self) -> usize {
+        self.max_spirv_words
+    }
+
+    /// Whether translation has not run yet (nothing resolved and no latched failure).
+    #[must_use]
+    pub fn is_translation_pending(&self) -> bool {
+        self.resolve_flight.len() == 0 && self.resolve_flight.failed(&()).is_none()
+    }
+
+    /// The resolved translation state, if translation already succeeded (never triggers one).
+    #[must_use]
+    pub fn resolved(&self) -> Option<Arc<ResolvedGraphics>> {
+        self.resolve_flight.get(&())
+    }
+
+    /// SPIR-V-derived BDA/PSB guard flags of the translated modules, when this template
+    /// translated its own shaders. `None` before translation and for templates wrapping
+    /// caller-supplied words (the COM object carries those).
+    #[must_use]
+    pub fn resolved_meta(&self) -> Option<GraphicsSpirvMeta> {
+        self.resolved().and_then(|r| r.meta)
+    }
+
+    /// Exact failing stage recorded when translation failed (`None` if no translation failure).
+    #[must_use]
+    pub(crate) fn failed_stage(&self) -> Option<PsoTraceStage> {
+        match self.failed_stage.load(Ordering::Acquire) {
+            FAILED_STAGE_VERTEX => Some(PsoTraceStage::Vertex),
+            FAILED_STAGE_PIXEL => Some(PsoTraceStage::Pixel),
+            _ => None,
+        }
+    }
+
+    /// Compiled vertex-shader SPIR-V words, once resolved.
+    #[must_use]
+    pub fn vs_words(&self) -> Option<Arc<Vec<u32>>> {
+        self.resolved().map(|r| Arc::clone(&r.vs_words))
+    }
+
+    /// Compiled (adapted or synthesized) fragment-shader SPIR-V words, once resolved.
+    #[must_use]
+    pub fn ps_words(&self) -> Option<Arc<Vec<u32>>> {
+        self.resolved().map(|r| Arc::clone(&r.ps_words))
+    }
+
+    /// Effective (possibly inline-sampler augmented) host root signature, once resolved.
+    #[must_use]
+    pub fn effective_root_signature(&self) -> Option<RootSignatureId> {
+        self.resolved().map(|r| r.root_signature)
+    }
+
+    /// Owner of the effective root signature (augmented or base), once resolved.
+    #[must_use]
+    pub(crate) fn effective_root_signature_owner(&self) -> Option<Arc<OwnedRootSignature>> {
+        self.resolved()
+            .and_then(|r| r.owned_root_signature.clone())
+            .or_else(|| self.owned_root_signature.clone())
+    }
+
     /// Return the currently effective vertex-stage subgroup size for this template.
     #[must_use]
     pub fn effective_vertex_subgroup_size(&self) -> Option<u32> {
-        *self
-            .vertex_subgroup_size
+        if self.vertex_subgroup_fallback.load(Ordering::Acquire) {
+            return None;
+        }
+        self.resolved().and_then(|r| r.vs_subgroup_size)
+    }
+
+    /// Required subgroup size for the fragment stage, once resolved.
+    #[must_use]
+    pub fn fragment_subgroup_size(&self) -> Option<u32> {
+        self.resolved().and_then(|r| r.ps_subgroup_size)
+    }
+
+    /// Whether the owned raw guest bytecode is still retained (pending, or a transient failure
+    /// left it for a retry).
+    #[cfg(test)]
+    pub(crate) fn retains_raw_bytecode(&self) -> bool {
+        self.pending
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+
+    /// Resolve (translate) this template single-flight.
+    ///
+    /// The leader runs the shared translate + budget + inline-sampler augmentation + RT
+    /// adaptation + metadata sequence ([`translate_graphics_with_stage`]) with no lock held.
+    /// Deterministic failures (shader bridge errors, SPIR-V budget exceeded) latch in the
+    /// flight map and replay in O(1); transient host failures (for example an augmented
+    /// root-signature `OutOfMemory`) stay retryable using the retained bytecode.
+    pub(crate) fn resolve(
+        &self,
+        kind: MaterializeKind,
+    ) -> GpuResult<(Arc<ResolvedGraphics>, FlightRole)> {
+        if let Some(err) = self.resolve_flight.failed(&()) {
+            return Err(err);
+        }
+        self.resolve_flight.get_or_materialize((), || {
+            let pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let Some(pending) = pending else {
+                return Err(GpuError::InvalidHandle);
+            };
+            let result = translate_graphics_with_stage(
+                &pending,
+                self.base_root_signature,
+                self.owned_root_signature.as_ref(),
+                self.max_spirv_words,
+                self.ordinal,
+            )
+            .map(Arc::new)
+            .map_err(|(stage, err)| {
+                let code = match stage {
+                    PsoTraceStage::Vertex => FAILED_STAGE_VERTEX,
+                    PsoTraceStage::Pixel => FAILED_STAGE_PIXEL,
+                    _ => FAILED_STAGE_NONE,
+                };
+                self.failed_stage.store(code, Ordering::Release);
+                note_fresh_deferred_failure(kind, stage, &err);
+                err
+            });
+            // The raw bytecode is only needed for retries: release it as soon as the outcome is
+            // final so a resolved or permanently failed template does not retain the guest blob.
+            if result
+                .as_ref()
+                .err()
+                .is_none_or(is_deterministic_pipeline_error)
+            {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+            }
+            result
+        })
     }
 
     /// Resolve or lazily compile a `GraphicsPipelineId` for `topology`.
@@ -362,7 +663,7 @@ impl GraphicsPipelineTemplate {
     }
 
     /// Resolve or lazily compile an owning [`OwnedGraphicsPipeline`] for `topology`,
-    /// retiring the variant into `self.owned_root_signature`'s reaper if attached
+    /// retiring the variant into the effective (or base) root signature's reaper if attached
     /// or `reaper` otherwise when the last `Arc` drops.
     pub fn get_or_create_owned(
         &self,
@@ -373,7 +674,7 @@ impl GraphicsPipelineTemplate {
         self.materialize_owned(host, reaper, topology, MaterializeKind::Demand)
     }
 
-    /// Shared body of [`Self::get_or_create_owned`] and [`Self::materialize_eager`].
+    /// Shared body of [`Self::get_or_create_owned`] and eager creation.
     pub(crate) fn materialize_owned(
         &self,
         host: &Arc<dyn HostGpu>,
@@ -416,26 +717,38 @@ impl GraphicsPipelineTemplate {
 
     /// Resolve or compile the `topology` variant through the per-key single-flight cache.
     ///
-    /// No template or cache lock is held while the host pipeline is created; concurrent callers
-    /// for the same topology wait for one shared compile. `Demand` materializations that had to
-    /// compile or wait record the caller-observed stall.
+    /// No template or cache lock is held while translation or the host pipeline create runs;
+    /// concurrent callers for the same topology wait for one shared compile. `Demand`
+    /// materializations that had to translate, compile or wait record the caller-observed stall.
     fn materialize(
         &self,
         host: &dyn HostGpu,
-        owner_host: &Arc<dyn HostGpu>,
-        owner_reaper: &Arc<DeferredHostHandleReaper>,
+        fallback_host: &Arc<dyn HostGpu>,
+        fallback_reaper: &Arc<DeferredHostHandleReaper>,
         topology: PrimitiveTopology,
         kind: MaterializeKind,
     ) -> GpuResult<(Arc<OwnedGraphicsPipeline>, FlightRole)> {
-        // A latched deterministic failure replays in O(1) with no host work: no stall sample,
-        // no counter and no trace for the re-bind.
+        // A latched deterministic failure (variant or translation) replays in O(1) with no host
+        // work: no stall sample, no counter and no trace for the re-bind.
         if let Some(err) = self.variants.flights.failed(&topology) {
+            return Err(err);
+        }
+        if let Some(err) = self.resolve_flight.failed(&()) {
             return Err(err);
         }
         let started = Instant::now();
         let result = self.variants.flights.get_or_materialize(topology, || {
+            let (resolved, _) = self.resolve(kind)?;
+            let (owner_host, owner_reaper) = match resolved
+                .owned_root_signature
+                .as_ref()
+                .or(self.owned_root_signature.as_ref())
+            {
+                Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
+                None => (fallback_host, fallback_reaper),
+            };
             let created = self
-                .create_variant(host, topology)
+                .create_variant(host, &resolved, topology)
                 .inspect_err(|err| note_fresh_deferred_failure(kind, PsoTraceStage::Vertex, err))?;
             self.variants.register_materialized(owner_host, created.id);
             Ok(Arc::new(OwnedGraphicsPipeline::new(
@@ -465,7 +778,8 @@ impl GraphicsPipelineTemplate {
         }
     }
 
-    /// Content digest of the effective root signature, when its owner carries one.
+    /// Content digest of the root signature owner supplied at construction (the base root
+    /// signature for pending templates), when it carries one.
     #[must_use]
     pub(crate) fn root_signature_content_digest(&self) -> Option<[u8; 32]> {
         self.owned_root_signature
@@ -477,22 +791,24 @@ impl GraphicsPipelineTemplate {
     fn create_variant(
         &self,
         host: &dyn HostGpu,
+        resolved: &ResolvedGraphics,
         topology: PrimitiveTopology,
     ) -> GpuResult<CreatedGraphicsPipeline> {
-        let vs_sg = *self
-            .vertex_subgroup_size
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let vs_sg = if self.vertex_subgroup_fallback.load(Ordering::Acquire) {
+            None
+        } else {
+            resolved.vs_subgroup_size
+        };
         let desc = GraphicsPipelineDesc {
-            root_signature: self.root_signature,
+            root_signature: resolved.root_signature,
             vertex: ShaderDesc::new(
                 ShaderStage::Vertex,
-                ShaderCode::Spirv(&self.vs_words),
+                ShaderCode::Spirv(&resolved.vs_words),
                 "main",
             ),
             fragment: ShaderDesc::new(
                 ShaderStage::Fragment,
-                ShaderCode::Spirv(&self.ps_words),
+                ShaderCode::Spirv(&resolved.ps_words),
                 "main",
             ),
             vertices: &self.vertices,
@@ -503,13 +819,9 @@ impl GraphicsPipelineTemplate {
             raster: self.raster,
             sample_count: self.sample_count,
         };
-        let created =
-            create_host_graphics_pipeline(host, &desc, vs_sg, self.fragment_subgroup_size)?;
-        if created.effective_vertex_subgroup_size != vs_sg {
-            *self
-                .vertex_subgroup_size
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = created.effective_vertex_subgroup_size;
+        let created = create_host_graphics_pipeline(host, &desc, vs_sg, resolved.ps_subgroup_size)?;
+        if created.vertex_subgroup_fallback_used {
+            self.vertex_subgroup_fallback.store(true, Ordering::Release);
         }
         Ok(created)
     }
@@ -3721,16 +4033,24 @@ impl PipelineState {
     /// BDA/PSB guard flags `(uses_unrooted_bda, uses_unbounded_psb_bitcast)` to apply when this
     /// graphics-family PSO is bound.
     ///
-    /// A mesh template that translated its own shaders (eagerly, or lazily on Xbox-origin
-    /// devices, #783) is the source of truth, so a deferred mesh PSO can never bind with the
-    /// construction-time `false` placeholders. Other kinds, and templates wrapping caller
+    /// A graphics or mesh template that translated its own shaders (eagerly, or lazily on
+    /// Xbox-origin devices, #783) is the source of truth, so a deferred PSO can never bind with
+    /// the construction-time `false` placeholders. Other kinds, and templates wrapping caller
     /// supplied words, use the flags scanned into this COM object.
     #[must_use]
     pub(crate) fn graphics_guard_flags(&self) -> (bool, bool) {
-        if let PipelineKind::Mesh(template) = &self.kind
-            && let Some(meta) = template.resolved_meta()
-        {
-            return (meta.uses_unrooted_bda, meta.uses_unbounded_psb_bitcast);
+        match &self.kind {
+            PipelineKind::Graphics(template) => {
+                if let Some(meta) = template.resolved_meta() {
+                    return (meta.uses_unrooted_bda, meta.uses_unbounded_psb_bitcast);
+                }
+            }
+            PipelineKind::Mesh(template) => {
+                if let Some(meta) = template.resolved_meta() {
+                    return (meta.uses_unrooted_bda, meta.uses_unbounded_psb_bitcast);
+                }
+            }
+            _ => {}
         }
         (self.uses_unrooted_bda, self.uses_unbounded_psb_bitcast)
     }
@@ -3905,11 +4225,16 @@ pub fn new_graphics_pipeline(
     host: Arc<dyn HostGpu>,
     template: GraphicsPipelineTemplate,
 ) -> ComPtr<ID3D12PipelineState> {
-    let vs_flags = parse_spirv_psb_flags(&template.vs_words, None);
-    let ps_flags = parse_spirv_psb_flags(&template.ps_words, None);
-    let uses_unrooted_bda = vs_flags.uses_unrooted_bda || ps_flags.uses_unrooted_bda;
-    let uses_unbounded_psb_bitcast =
-        vs_flags.uses_unbounded_psb_bitcast || ps_flags.uses_unbounded_psb_bitcast;
+    let meta = match template.resolved() {
+        Some(resolved) => match resolved.meta {
+            Some(meta) => meta,
+            None => parse_graphics_spirv_meta_with_roots(
+                &[&resolved.vs_words, &resolved.ps_words],
+                None,
+            ),
+        },
+        None => GraphicsSpirvMeta::default(),
+    };
     let owned_root_signature = template.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
@@ -3920,8 +4245,8 @@ pub fn new_graphics_pipeline(
             owned_root_signature,
             root_params: None,
             workgroup_size: [1, 1, 1],
-            uses_unrooted_bda,
-            uses_unbounded_psb_bitcast,
+            uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
         },
     )
 }
@@ -3946,11 +4271,19 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
     template: Arc<GraphicsPipelineTemplate>,
     root_params: Vec<RootParamMeta>,
 ) -> ComPtr<ID3D12PipelineState> {
-    let vs_flags = parse_spirv_psb_flags(&template.vs_words, Some(&root_params));
-    let ps_flags = parse_spirv_psb_flags(&template.ps_words, Some(&root_params));
-    let uses_unrooted_bda = vs_flags.uses_unrooted_bda || ps_flags.uses_unrooted_bda;
-    let uses_unbounded_psb_bitcast =
-        vs_flags.uses_unbounded_psb_bitcast || ps_flags.uses_unbounded_psb_bitcast;
+    // A template that translated its own shaders already carries its scanned flags; a deferred
+    // (pending) template keeps `false` placeholders here because `SetPipelineState` reads the
+    // resolved flags back from the template (`PipelineState::graphics_guard_flags`).
+    let meta = match template.resolved() {
+        Some(resolved) => match resolved.meta {
+            Some(meta) => meta,
+            None => parse_graphics_spirv_meta_with_roots(
+                &[&resolved.vs_words, &resolved.ps_words],
+                Some(&root_params),
+            ),
+        },
+        None => GraphicsSpirvMeta::default(),
+    };
     let owned_root_signature = template.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
@@ -3961,8 +4294,8 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
             owned_root_signature,
             root_params: Some(Arc::new(root_params)),
             workgroup_size: [1, 1, 1],
-            uses_unrooted_bda,
-            uses_unbounded_psb_bitcast,
+            uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
         },
     )
 }
@@ -4647,26 +4980,26 @@ pub(crate) mod tests {
         let rs_id = host
             .create_root_signature(&RootSignatureDesc::new(&[]))
             .expect("rs");
-        let tmpl = GraphicsPipelineTemplate {
-            root_signature: rs_id,
-            vs_words: Arc::new(vec![0x0723_0203u32]),
-            ps_words: Arc::new(vec![0x0723_0203u32]),
-            vertices: Vec::new(),
-            per_instance_slots: Vec::new(),
-            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
-            depth_format: None,
-            depth: DepthState::default(),
-            raster: RasterState::default(),
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(Some(64)),
-            fragment_subgroup_size: Some(32),
-            variants: GraphicsVariantCache::new(),
-            owned_root_signature: Some(Arc::new(OwnedRootSignature::new_detached(
+        let tmpl = GraphicsPipelineTemplate::new(
+            rs_id,
+            Arc::new(vec![0x0723_0203u32]),
+            Arc::new(vec![0x0723_0203u32]),
+            Vec::new(),
+            Vec::new(),
+            vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            None,
+            DepthState::default(),
+            RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            Some(64),
+            Some(32),
+            GraphicsVariantCache::new(),
+            Some(Arc::new(OwnedRootSignature::new_detached(
                 Arc::clone(&host_arc),
                 rs_id,
             ))),
-        };
+        );
 
         let strip_id = tmpl
             .get_or_create(&*host_arc, PrimitiveTopology::TriangleStrip)
@@ -4685,26 +5018,26 @@ pub(crate) mod tests {
             }]
         );
 
-        let plain_tmpl = GraphicsPipelineTemplate {
-            root_signature: rs_id,
-            vs_words: Arc::new(vec![0x0723_0203u32]),
-            ps_words: Arc::new(vec![0x0723_0203u32]),
-            vertices: Vec::new(),
-            per_instance_slots: Vec::new(),
-            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
-            depth_format: None,
-            depth: DepthState::default(),
-            raster: RasterState::default(),
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(None),
-            fragment_subgroup_size: None,
-            variants: GraphicsVariantCache::new(),
-            owned_root_signature: Some(Arc::new(OwnedRootSignature::new_detached(
+        let plain_tmpl = GraphicsPipelineTemplate::new(
+            rs_id,
+            Arc::new(vec![0x0723_0203u32]),
+            Arc::new(vec![0x0723_0203u32]),
+            Vec::new(),
+            Vec::new(),
+            vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            None,
+            DepthState::default(),
+            RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            None,
+            None,
+            GraphicsVariantCache::new(),
+            Some(Arc::new(OwnedRootSignature::new_detached(
                 Arc::clone(&host_arc),
                 rs_id,
             ))),
-        };
+        );
         plain_tmpl
             .get_or_create(&*host_arc, PrimitiveTopology::LineList)
             .expect("plain line variant");
@@ -4791,23 +5124,23 @@ pub(crate) mod tests {
 
         // 3. GraphicsPipelineTemplate::get_or_create persists the fallen-back `None` across
         //    subsequent topology variants so the failed `Some(32)` request is not repeated.
-        let tmpl = GraphicsPipelineTemplate {
-            root_signature: rs_id,
-            vs_words: Arc::new(vec![0x0723_0203u32]),
-            ps_words: Arc::new(vec![0x0723_0203u32]),
-            vertices: Vec::new(),
-            per_instance_slots: Vec::new(),
-            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
-            depth_format: None,
-            depth: DepthState::default(),
-            raster: RasterState::default(),
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(Some(32)),
-            fragment_subgroup_size: Some(64),
-            variants: GraphicsVariantCache::new(),
-            owned_root_signature: None,
-        };
+        let tmpl = GraphicsPipelineTemplate::new(
+            rs_id,
+            Arc::new(vec![0x0723_0203u32]),
+            Arc::new(vec![0x0723_0203u32]),
+            Vec::new(),
+            Vec::new(),
+            vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            None,
+            DepthState::default(),
+            RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            Some(32),
+            Some(64),
+            GraphicsVariantCache::new(),
+            None,
+        );
 
         let host_arc: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
         let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
@@ -5000,23 +5333,23 @@ pub(crate) mod tests {
         let cs_pso = new_compute_pipeline(Arc::clone(&host), cs_id);
         let gfx_pso = new_graphics_pipeline(
             Arc::clone(&host),
-            GraphicsPipelineTemplate {
-                root_signature: rs_id,
-                owned_root_signature: None,
-                vs_words: Arc::new(words.to_vec()),
-                ps_words: Arc::new(words.to_vec()),
-                vertices: Vec::new(),
-                per_instance_slots: Vec::new(),
-                render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
-                depth_format: None,
-                depth: DepthState::default(),
-                raster: RasterState::default(),
-                sample_count: 1,
-                base_topology: PrimitiveTopology::TriangleList,
-                vertex_subgroup_size: Mutex::new(None),
-                fragment_subgroup_size: None,
-                variants: GraphicsVariantCache::new(),
-            },
+            GraphicsPipelineTemplate::new(
+                rs_id,
+                Arc::new(words.to_vec()),
+                Arc::new(words.to_vec()),
+                Vec::new(),
+                Vec::new(),
+                vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+                None,
+                DepthState::default(),
+                RasterState::default(),
+                1,
+                PrimitiveTopology::TriangleList,
+                None,
+                None,
+                GraphicsVariantCache::new(),
+                None,
+            ),
         );
         let unavail_pso = new_unavailable_pipeline(
             Arc::clone(&host),
@@ -5873,22 +6206,24 @@ pub(crate) mod tests {
         let rs_id = host
             .create_root_signature(&RootSignatureDesc::new(&[]))
             .expect("rs");
-        let make_tmpl = |vs: &[u32], ps: &[u32]| GraphicsPipelineTemplate {
-            root_signature: rs_id,
-            owned_root_signature: None,
-            vs_words: Arc::new(vs.to_vec()),
-            ps_words: Arc::new(ps.to_vec()),
-            vertices: Vec::new(),
-            per_instance_slots: Vec::new(),
-            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
-            depth_format: None,
-            depth: DepthState::default(),
-            raster: RasterState::default(),
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(None),
-            fragment_subgroup_size: None,
-            variants: GraphicsVariantCache::new(),
+        let make_tmpl = |vs: &[u32], ps: &[u32]| {
+            GraphicsPipelineTemplate::new(
+                rs_id,
+                Arc::new(vs.to_vec()),
+                Arc::new(ps.to_vec()),
+                Vec::new(),
+                Vec::new(),
+                vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+                None,
+                DepthState::default(),
+                RasterState::default(),
+                1,
+                PrimitiveTopology::TriangleList,
+                None,
+                None,
+                GraphicsVariantCache::new(),
+                None,
+            )
         };
 
         // Both stages rooted with ResourceHeap root_params -> false; without root_params -> true.
@@ -6151,22 +6486,24 @@ pub(crate) mod tests {
         let rs_id = host
             .create_root_signature(&RootSignatureDesc::new(&[]))
             .expect("rs");
-        let make_tmpl = |vs: &[u32], ps: &[u32]| GraphicsPipelineTemplate {
-            root_signature: rs_id,
-            owned_root_signature: None,
-            vs_words: Arc::new(vs.to_vec()),
-            ps_words: Arc::new(ps.to_vec()),
-            vertices: Vec::new(),
-            per_instance_slots: Vec::new(),
-            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
-            depth_format: None,
-            depth: DepthState::default(),
-            raster: RasterState::default(),
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(None),
-            fragment_subgroup_size: None,
-            variants: GraphicsVariantCache::new(),
+        let make_tmpl = |vs: &[u32], ps: &[u32]| {
+            GraphicsPipelineTemplate::new(
+                rs_id,
+                Arc::new(vs.to_vec()),
+                Arc::new(ps.to_vec()),
+                Vec::new(),
+                Vec::new(),
+                vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+                None,
+                DepthState::default(),
+                RasterState::default(),
+                1,
+                PrimitiveTopology::TriangleList,
+                None,
+                None,
+                GraphicsVariantCache::new(),
+                None,
+            )
         };
 
         let gfx_clean = new_graphics_pipeline(Arc::clone(&host), make_tmpl(&vs_clean, &ps_clean));
@@ -6883,23 +7220,23 @@ pub(crate) mod tests {
         let rs_id = host
             .create_root_signature(&RootSignatureDesc::new(&[]))
             .expect("rs");
-        let tmpl = GraphicsPipelineTemplate {
-            root_signature: rs_id,
-            owned_root_signature: None,
-            vs_words: Arc::new(vs_guarded),
-            ps_words: Arc::new(ps_guarded),
-            vertices: Vec::new(),
-            per_instance_slots: Vec::new(),
-            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
-            depth_format: None,
-            depth: DepthState::default(),
-            raster: RasterState::default(),
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(None),
-            fragment_subgroup_size: None,
-            variants: GraphicsVariantCache::new(),
-        };
+        let tmpl = GraphicsPipelineTemplate::new(
+            rs_id,
+            Arc::new(vs_guarded),
+            Arc::new(ps_guarded),
+            Vec::new(),
+            Vec::new(),
+            vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            None,
+            DepthState::default(),
+            RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            None,
+            None,
+            GraphicsVariantCache::new(),
+            None,
+        );
         let gfx_guarded = new_graphics_pipeline(Arc::clone(&host), tmpl);
         assert!(!gfx_guarded.state.uses_unrooted_bda);
         assert!(!gfx_guarded.state.uses_unbounded_psb_bitcast);
@@ -8295,26 +8632,26 @@ pub(crate) mod tests {
         host_arc: &Arc<dyn HostGpu>,
         rs_id: RootSignatureId,
     ) -> GraphicsPipelineTemplate {
-        GraphicsPipelineTemplate {
-            root_signature: rs_id,
-            vs_words: Arc::new(vec![0x0723_0203u32]),
-            ps_words: Arc::new(vec![0x0723_0203u32]),
-            vertices: Vec::new(),
-            per_instance_slots: Vec::new(),
-            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
-            depth_format: None,
-            depth: DepthState::default(),
-            raster: RasterState::default(),
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(None),
-            fragment_subgroup_size: None,
-            variants: GraphicsVariantCache::new(),
-            owned_root_signature: Some(Arc::new(OwnedRootSignature::new_detached(
+        GraphicsPipelineTemplate::new(
+            rs_id,
+            Arc::new(vec![0x0723_0203u32]),
+            Arc::new(vec![0x0723_0203u32]),
+            Vec::new(),
+            Vec::new(),
+            vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            None,
+            DepthState::default(),
+            RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            None,
+            None,
+            GraphicsVariantCache::new(),
+            Some(Arc::new(OwnedRootSignature::new_detached(
                 Arc::clone(host_arc),
                 rs_id,
             ))),
-        }
+        )
     }
 
     #[test]

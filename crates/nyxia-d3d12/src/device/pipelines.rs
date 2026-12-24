@@ -1,17 +1,22 @@
 //! Root signatures, compute/graphics PSOs, pipeline-state streams, and SPIR-V word-budget helpers.
 
 use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT};
+#[cfg(test)]
 use crate::compute_translation::{
-    COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR, ComputeMaterializerContext, PendingComputeTranslation,
-    get_or_create_augmented_root_signature_in, raw_bytecode_digest,
+    COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR, get_or_create_augmented_root_signature_in,
 };
+use crate::compute_translation::{
+    ComputeMaterializerContext, PendingComputeTranslation, raw_bytecode_digest,
+};
+use crate::graphics_pso_registry::GraphicsPsoCanonicalKey;
+use crate::graphics_translation::{GraphicsMaterializerContext, PendingGraphicsTranslation};
 use crate::host_handle::{OwnedRootSignature, RetiringRootSignatureHost};
 use crate::mesh_compute_templates::{
     ComputePsoCanonicalKey, MeshPipelineState, MeshPsoCanonicalKey,
 };
 use crate::mesh_translation::{MeshMaterializerContext, PendingMeshTranslation};
 use crate::pipeline::{
-    ComputePipelineTemplate, GraphicsPipelineTemplate, GraphicsVariantCache, ID3D12PipelineState,
+    ComputePipelineTemplate, GraphicsPipelineState, GraphicsPipelineTemplate, ID3D12PipelineState,
     MaterializeKind, MeshPipelineTemplate, UnavailablePsoInfo,
     new_compute_pipeline_with_shared_template, new_graphics_pipeline_with_shared_template,
     new_mesh_pipeline_with_shared_template, new_unavailable_pipeline,
@@ -21,16 +26,17 @@ use crate::root_sig::{
     ID3D12RootSignature, NyrsRootSignature, RootParamMeta, is_live_root_signature,
     new_root_signature,
 };
-use crate::shader::{InlineStaticSampler, ParamWidthsSpec, ShaderCompileOptions};
+#[cfg(test)]
+use crate::shader::InlineStaticSampler;
+use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
 use crate::trace::{
-    PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoPhaseTimer, PsoStageKind,
-    PsoStreamRejectDetail, PsoTraceStage, classify_host_pipeline_error,
-    classify_shader_bridge_error, d3d12_trace_enabled, next_pso_ordinal, record_mesh_as_hash,
-    record_mesh_ms_hash, record_pso_created, record_pso_unique_canonical,
+    PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoStageKind, PsoStreamRejectDetail,
+    PsoTraceStage, classify_host_pipeline_error, d3d12_trace_enabled, next_pso_ordinal,
+    record_mesh_as_hash, record_mesh_ms_hash, record_pso_created, record_pso_unique_canonical,
     record_successful_compute_pso, record_successful_graphics_pso, record_successful_mesh_pso,
     record_unavailable_pso_created, snapshot_gpu_execution_milestones, trace_create_pipeline_state,
     trace_create_root_signature_failure, trace_device_slot, trace_pso_diag,
-    trace_pso_host_err_detail, trace_pso_spirv_budget_exceeded, trace_pso_stream_reject,
+    trace_pso_host_err_detail, trace_pso_stream_reject,
 };
 use crate::types::{
     D3D12_APPEND_ALIGNED_ELEMENT, D3D12_BLEND_DESC, D3D12_CACHED_PIPELINE_STATE,
@@ -74,8 +80,10 @@ use gantry_host_api::resource::Format;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::align_of;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use super::descriptors::format_name;
 use super::{DeviceOrigin, ID3D12Device, is_active_device, return_com_interface};
@@ -279,6 +287,7 @@ pub(super) unsafe fn create_compute_pipeline_state_object(
 /// Resolve the base `RootSignatureId` or a device-cached augmented
 /// [`OwnedRootSignature`] when a compiled shader carries inline
 /// constant `SQ_IMG_SAMP` descriptors.
+#[cfg(test)]
 pub(super) fn get_or_create_augmented_root_signature(
     dev: &ID3D12Device,
     base_id: RootSignatureId,
@@ -992,375 +1001,15 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     let ps_bytes = (!ps_absent).then(|| unsafe {
         std::slice::from_raw_parts(d.ps.shader_bytecode as *const u8, d.ps.byte_length)
     });
-    let rs_meta = NyrsRootSignature {
-        parameters: rs.state.parameters.clone(),
-        static_samplers: rs.state.static_samplers.clone(),
-    };
     let trace_on = d3d12_trace_enabled();
     let ordinal = (trace_on || crate::frame_inspect::is_enabled()).then(next_pso_ordinal);
-    let translate_timer = PsoPhaseTimer::translate(PsoStageKind::Graphics);
-    // Compile PS first (when present) so VS receives exact `force_sampler_table` and a
-    // non-overlapping `inline_sampler_base_offset`. When PS is cold, peek VS widths first
-    // so a half-width VS lets PS compile once with the merged spec (avoiding a wasted
-    // default-width PS compile and dead cache entry). If PS had no sampler table and VS
-    // discovers inline samplers, recompile PS with `force_sampler_table = true` so both
-    // stages emit strictly identical push-constant blocks.
-    let mut ps_compiled = None;
-    let mut ps_duration_us = None;
-    let mut ps_cache_hit = false;
-    let mut ps_initial_pw = None;
-    if let Some(ps_bytes) = ps_bytes {
-        ps_initial_pw = peek_paired_ps_param_widths(
-            &dev.state.shader_cache,
-            vs_bytes,
-            ShaderStage::Vertex,
-            ps_bytes,
-            &rs_meta,
-        );
-        let ps_initial_opts = ShaderCompileOptions {
-            param_widths: ps_initial_pw,
-            ..ShaderCompileOptions::default()
-        };
-        let ps_started = trace_on.then(std::time::Instant::now);
-        let compiled = match dev
-            .state
-            .shader_cache
-            .get_or_compile_with_root_options_and_budget(
-                ps_bytes,
-                ShaderStage::Fragment,
-                Some(&rs_meta),
-                ps_initial_opts,
-                max_spirv_words,
-            ) {
-            Ok(res) => res,
-            Err(err) => {
-                let (category, error) = classify_shader_bridge_error(&err);
-                if let (Some(ord), Some(t0)) = (ordinal, ps_started) {
-                    let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-                    let ps_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    trace_pso_diag(PsoDiagEvent {
-                        ordinal: ord,
-                        stage: PsoTraceStage::Pixel,
-                        duration_us: ps_us,
-                        cache_hit: false,
-                        category,
-                        error,
-                        ok_count,
-                    });
-                }
-                return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, error);
-            }
-        };
-        ps_duration_us =
-            ps_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
-        ps_cache_hit = compiled.cache_hit;
-        let ps_exceeded = compiled.exceeded_budget_words.or_else(|| {
-            exceeds_host_spirv_word_budget(compiled.words.len(), max_spirv_words)
-                .then_some(compiled.words.len())
-        });
-        if let Some(word_count) = ps_exceeded {
-            if let (Some(ord), Some(ps_us)) = (ordinal, ps_duration_us) {
-                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-                trace_pso_spirv_budget_exceeded(
-                    ord,
-                    PsoTraceStage::Pixel,
-                    word_count,
-                    max_spirv_words,
-                );
-                trace_pso_diag(PsoDiagEvent {
-                    ordinal: ord,
-                    stage: PsoTraceStage::Pixel,
-                    duration_us: ps_us,
-                    cache_hit: ps_cache_hit,
-                    category: PsoFailureCategory::UnsupportedShader,
-                    error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
-                    ok_count,
-                });
-            }
-            return xbox_unavailable_or_fail(
-                dev,
-                PsoTraceStage::Pixel,
-                ordinal,
-                COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
-            );
-        }
-        ps_compiled = Some(compiled);
-    }
+    let started = trace_on.then(std::time::Instant::now);
+    let elapsed_us =
+        |t0: std::time::Instant| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
 
-    let ps_inline_len = ps_compiled
-        .as_ref()
-        .map_or(0, |c| c.inline_static_samplers.len());
-    let ps_has_table = !rs_meta.static_samplers.is_empty() || ps_inline_len != 0;
-    let Some(vs_base_offset) = rs_meta
-        .static_samplers
-        .len()
-        .checked_add(ps_inline_len)
-        .and_then(|n| u32::try_from(n).ok())
-    else {
-        return xbox_unavailable_or_fail(
-            dev,
-            PsoTraceStage::Vertex,
-            ordinal,
-            "inline_sampler_offset_overflow",
-        );
-    };
-    let ps_pw = match (&ps_compiled, ps_bytes) {
-        (Some(c), Some(bytes)) => match c.param_widths {
-            Some(pw) => pw,
-            None => match crate::dxbc::infer_dxbc_param_widths(bytes, ShaderStage::Fragment) {
-                Ok(pw) => {
-                    c.memoize_param_widths(pw);
-                    pw
-                }
-                Err(err) => {
-                    let (_, error) = classify_shader_bridge_error(&err);
-                    return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, error);
-                }
-            },
-        },
-        _ => ParamWidthsSpec::default(),
-    };
-    let ps_for_vs_pw = ps_pw.has_half().then_some(ps_pw);
-    let vs_opts = ShaderCompileOptions {
-        force_sampler_table: ps_has_table,
-        inline_sampler_base_offset: Some(vs_base_offset),
-        param_widths: ps_for_vs_pw,
-    };
-    let vs_started = trace_on.then(std::time::Instant::now);
-    let vs_compiled = match dev
-        .state
-        .shader_cache
-        .get_or_compile_with_root_options_and_budget(
-            vs_bytes,
-            ShaderStage::Vertex,
-            Some(&rs_meta),
-            vs_opts,
-            max_spirv_words,
-        ) {
-        Ok(res) => res,
-        Err(err) => {
-            let (category, error) = classify_shader_bridge_error(&err);
-            if let (Some(ord), Some(t0)) = (ordinal, vs_started) {
-                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-                let vs_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                if let Some(ps_us) = ps_duration_us {
-                    trace_pso_diag(PsoDiagEvent {
-                        ordinal: ord,
-                        stage: PsoTraceStage::Pixel,
-                        duration_us: ps_us,
-                        cache_hit: ps_cache_hit,
-                        category: PsoFailureCategory::Ok,
-                        error: "none",
-                        ok_count,
-                    });
-                }
-                trace_pso_diag(PsoDiagEvent {
-                    ordinal: ord,
-                    stage: PsoTraceStage::Vertex,
-                    duration_us: vs_us,
-                    cache_hit: false,
-                    category,
-                    error,
-                    ok_count,
-                });
-            }
-            return xbox_unavailable_or_fail(dev, PsoTraceStage::Vertex, ordinal, error);
-        }
-    };
-    let vs_duration_us =
-        vs_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
-    let vs_cache_hit = vs_compiled.cache_hit;
-    let vs_exceeded = vs_compiled.exceeded_budget_words.or_else(|| {
-        exceeds_host_spirv_word_budget(vs_compiled.words.len(), max_spirv_words)
-            .then_some(vs_compiled.words.len())
-    });
-    if let Some(word_count) = vs_exceeded {
-        if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
-            let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-            trace_pso_spirv_budget_exceeded(
-                ord,
-                PsoTraceStage::Vertex,
-                word_count,
-                max_spirv_words,
-            );
-            if let Some(ps_us) = ps_duration_us {
-                trace_pso_diag(PsoDiagEvent {
-                    ordinal: ord,
-                    stage: PsoTraceStage::Pixel,
-                    duration_us: ps_us,
-                    cache_hit: ps_cache_hit,
-                    category: PsoFailureCategory::Ok,
-                    error: "none",
-                    ok_count,
-                });
-            }
-            trace_pso_diag(PsoDiagEvent {
-                ordinal: ord,
-                stage: PsoTraceStage::Vertex,
-                duration_us: vs_us,
-                cache_hit: vs_cache_hit,
-                category: PsoFailureCategory::UnsupportedShader,
-                error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
-                ok_count,
-            });
-        }
-        return xbox_unavailable_or_fail(
-            dev,
-            PsoTraceStage::Vertex,
-            ordinal,
-            COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
-        );
-    }
-
-    let vs_effective_pw = match vs_compiled.param_widths {
-        Some(pw) => pw,
-        None => match crate::dxbc::infer_dxbc_param_widths(vs_bytes, ShaderStage::Vertex) {
-            Ok(vs_own) => {
-                let effective = ps_for_vs_pw.map_or(vs_own, |paired| paired.merge(vs_own));
-                vs_compiled.memoize_param_widths(effective);
-                effective
-            }
-            Err(err) => {
-                let (_, error) = classify_shader_bridge_error(&err);
-                return xbox_unavailable_or_fail(dev, PsoTraceStage::Vertex, ordinal, error);
-            }
-        },
-    };
-    let retry_force_sampler = !ps_has_table && !vs_compiled.inline_static_samplers.is_empty();
-    let retry_param_widths = if ps_bytes.is_some() && vs_effective_pw.has_half() {
-        let merged_pw = ps_pw.merge(vs_effective_pw);
-        let ps_gfx_pw = ps_pw.to_gfx10_param_widths();
-        let merged_gfx_pw = merged_pw.to_gfx10_param_widths();
-        match (ps_gfx_pw, merged_gfx_pw) {
-            (Ok(a), Ok(b)) if a != b => Some(merged_pw),
-            (Err(_), _) | (_, Err(_)) => Some(merged_pw),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    if let Some(ps_bytes) = ps_bytes
-        && (retry_force_sampler || retry_param_widths.is_some())
-    {
-        let ps_retry_started = trace_on.then(std::time::Instant::now);
-        let ps_retry_opts = ShaderCompileOptions {
-            force_sampler_table: ps_has_table || retry_force_sampler,
-            inline_sampler_base_offset: None,
-            param_widths: retry_param_widths.or(ps_initial_pw),
-        };
-        let compiled = match dev
-            .state
-            .shader_cache
-            .get_or_compile_with_root_options_and_budget(
-                ps_bytes,
-                ShaderStage::Fragment,
-                Some(&rs_meta),
-                ps_retry_opts,
-                max_spirv_words,
-            ) {
-            Ok(res) => res,
-            Err(err) => {
-                let (category, error) = classify_shader_bridge_error(&err);
-                if let (Some(ord), Some(vs_us), Some(t0)) =
-                    (ordinal, vs_duration_us, ps_retry_started)
-                {
-                    let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-                    let ps_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    trace_pso_diag(PsoDiagEvent {
-                        ordinal: ord,
-                        stage: PsoTraceStage::Vertex,
-                        duration_us: vs_us,
-                        cache_hit: vs_cache_hit,
-                        category: PsoFailureCategory::Ok,
-                        error: "none",
-                        ok_count,
-                    });
-                    trace_pso_diag(PsoDiagEvent {
-                        ordinal: ord,
-                        stage: PsoTraceStage::Pixel,
-                        duration_us: ps_us,
-                        cache_hit: false,
-                        category,
-                        error,
-                        ok_count,
-                    });
-                }
-                return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, error);
-            }
-        };
-        ps_duration_us =
-            ps_retry_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
-        ps_cache_hit = compiled.cache_hit;
-        let ps_retry_exceeded = compiled.exceeded_budget_words.or_else(|| {
-            exceeds_host_spirv_word_budget(compiled.words.len(), max_spirv_words)
-                .then_some(compiled.words.len())
-        });
-        if let Some(word_count) = ps_retry_exceeded {
-            if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us)
-            {
-                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-                trace_pso_spirv_budget_exceeded(
-                    ord,
-                    PsoTraceStage::Pixel,
-                    word_count,
-                    max_spirv_words,
-                );
-                trace_pso_diag(PsoDiagEvent {
-                    ordinal: ord,
-                    stage: PsoTraceStage::Vertex,
-                    duration_us: vs_us,
-                    cache_hit: vs_cache_hit,
-                    category: PsoFailureCategory::Ok,
-                    error: "none",
-                    ok_count,
-                });
-                trace_pso_diag(PsoDiagEvent {
-                    ordinal: ord,
-                    stage: PsoTraceStage::Pixel,
-                    duration_us: ps_us,
-                    cache_hit: ps_cache_hit,
-                    category: PsoFailureCategory::UnsupportedShader,
-                    error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
-                    ok_count,
-                });
-            }
-            return xbox_unavailable_or_fail(
-                dev,
-                PsoTraceStage::Pixel,
-                ordinal,
-                COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
-            );
-        }
-        ps_compiled = Some(compiled);
-    }
-
-    let mut combined_inline_samplers = Vec::with_capacity(
-        ps_compiled
-            .as_ref()
-            .map_or(0, |c| c.inline_static_samplers.len())
-            + vs_compiled.inline_static_samplers.len(),
-    );
-    if let Some(ps) = &ps_compiled {
-        combined_inline_samplers.extend_from_slice(&ps.inline_static_samplers);
-    }
-    combined_inline_samplers.extend_from_slice(&vs_compiled.inline_static_samplers);
-    let effective_has_sampler_table =
-        !rs_meta.static_samplers.is_empty() || !combined_inline_samplers.is_empty();
-
-    let vs_subgroup_size = vs_compiled.required_subgroup_size;
-    let vs_words = vs_compiled.words;
-    let (ps_subgroup_size, ps_words) = match ps_compiled {
-        Some(ps) => (ps.required_subgroup_size, ps.words),
-        None => (
-            None,
-            Arc::new(synthesize_empty_fragment_spirv(
-                &rs_meta,
-                effective_has_sampler_table,
-            )),
-        ),
-    };
-
+    // Every non-shader descriptor field is validated eagerly on every origin (#783): unsupported
+    // input layouts, render-target formats or depth formats keep returning `E_INVALIDARG` at
+    // create, before any translation could be deferred.
     let (vertices, per_instance_slots) =
         if d.input_layout.num_elements > 0 && !d.input_layout.input_element_descs.is_null() {
             // SAFETY: Caller passes `num_elements` valid `D3D12_INPUT_ELEMENT_DESC` structs.
@@ -1375,10 +1024,10 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                 Err(reason) => {
                     trace_graphics_pso_validation_failure(
                         ordinal,
-                        vs_duration_us,
-                        vs_cache_hit,
-                        ps_duration_us,
-                        ps_cache_hit,
+                        started.map(elapsed_us),
+                        false,
+                        None,
+                        false,
                         reason,
                     );
                     return Err(E_INVALIDARG);
@@ -1394,10 +1043,10 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         let Some(fmt) = dxgi_to_format(d.rtv_formats[i]) else {
             trace_graphics_pso_validation_failure(
                 ordinal,
-                vs_duration_us,
-                vs_cache_hit,
-                ps_duration_us,
-                ps_cache_hit,
+                started.map(elapsed_us),
+                false,
+                None,
+                false,
                 "unsupported_rtv_format",
             );
             return Err(E_INVALIDARG);
@@ -1423,10 +1072,10 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             None => {
                 trace_graphics_pso_validation_failure(
                     ordinal,
-                    vs_duration_us,
-                    vs_cache_hit,
-                    ps_duration_us,
-                    ps_cache_hit,
+                    started.map(elapsed_us),
+                    false,
+                    None,
+                    false,
                     "unsupported_dsv_format",
                 );
                 return Err(E_INVALIDARG);
@@ -1442,108 +1091,118 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     let raster = d3d12_raster_to_gantry(&d.rasterizer_state);
     let sample_count = d.sample_desc.count.max(1);
 
-    translate_timer.stop();
-    let (effective_root_signature, augmented_root_signature) =
-        match get_or_create_augmented_root_signature(
-            dev,
-            rs.state.id,
-            &rs_meta,
-            &combined_inline_samplers,
-        ) {
-            Ok(id) => id,
-            Err(err) => {
-                let err_name = classify_host_pipeline_error(&err);
-                if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
-                    let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-                    trace_pso_diag(PsoDiagEvent {
-                        ordinal: ord,
-                        stage: PsoTraceStage::Vertex,
-                        duration_us: vs_us,
-                        cache_hit: vs_cache_hit,
-                        category: PsoFailureCategory::Ok,
-                        error: "none",
-                        ok_count,
-                    });
-                    if let Some(ps_us) = ps_duration_us {
-                        trace_pso_diag(PsoDiagEvent {
-                            ordinal: ord,
-                            stage: PsoTraceStage::Pixel,
-                            duration_us: ps_us,
-                            cache_hit: ps_cache_hit,
-                            category: PsoFailureCategory::HostPipelineError,
-                            error: err_name,
-                            ok_count,
-                        });
-                    }
-                }
-                return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, err_name);
-            }
-        };
-
-    let ps_words = if ps_absent {
-        ps_words
-    } else {
-        match crate::spirv_rt_adapt::adapt_fragment_outputs_for_render_targets(
-            &ps_words,
-            &render_targets,
-        ) {
-            std::borrow::Cow::Borrowed(_) => ps_words,
-            std::borrow::Cow::Owned(adapted) => Arc::new(adapted),
-        }
-    };
-
-    let effective_rs_owner =
-        augmented_root_signature.or_else(|| lookup_root_signature_owner(dev, rs.state.id));
-    let (blend0_enabled, write_mask0) = render_targets.first().map_or((None, None), |rt| {
-        (Some(rt.blend.enabled), Some(rt.write_mask.bits()))
-    });
-    // Frame-inspector registration is deferred to host materialization (when a handle exists).
-    let inspect_meta = crate::frame_inspect::PsoInspectMeta {
-        ordinal,
-        stage: "graphics",
-        depth_test: Some(depth.test),
-        depth_write: Some(depth.write),
-        blend0_enabled,
-        write_mask0,
-    };
-    let candidate = GraphicsPipelineTemplate {
-        root_signature: effective_root_signature,
-        vs_words,
-        ps_words,
-        vertices,
-        per_instance_slots,
-        render_targets,
+    // Identity is pre-translation (#783 Option A): the template is keyed by the raw guest
+    // bytecode digests, the base root signature, the vertex layout and the fixed-function state,
+    // so a canonical hit never translates again and never copies the bytecode: the digests are
+    // hashed from the borrowed guest slices and looked up first. Only a miss retains owned
+    // copies (the guest slices cannot outlive this call). Translation itself runs through
+    // `GraphicsPipelineTemplate::resolve`: below for Windows-origin devices and the eager
+    // overrides, otherwise at first bind or in a prewarm job.
+    let vs_digest = raw_bytecode_digest(vs_bytes);
+    let ps_digest = ps_bytes.map(raw_bytecode_digest);
+    let key = GraphicsPsoCanonicalKey::new(
+        rs.state.id,
+        vs_digest,
+        ps_digest,
+        vertices.clone(),
+        per_instance_slots.clone(),
+        render_targets.clone(),
         depth_format,
         depth,
         raster,
         sample_count,
         base_topology,
-        vertex_subgroup_size: Mutex::new(vs_subgroup_size),
-        fragment_subgroup_size: ps_subgroup_size,
-        variants: GraphicsVariantCache::new().with_inspect_meta(inspect_meta),
-        owned_root_signature: effective_rs_owner,
+        max_spirv_words,
+    );
+    // Canonical dedup: identical raw graphics PSOs over the same base root signature share one
+    // template (and its host pipelines). The registry lock covers only the map operation, never
+    // a translation or a host pipeline create.
+    let (template, is_new_canonical) = match dev.state.graphics_pso_registry.get(&key) {
+        Some(existing) => (existing, false),
+        None => {
+            let (blend0_enabled, write_mask0) = render_targets.first().map_or((None, None), |rt| {
+                (Some(rt.blend.enabled), Some(rt.write_mask.bits()))
+            });
+            // Frame-inspector registration is deferred to host materialization (when a handle
+            // exists).
+            let inspect_meta = crate::frame_inspect::PsoInspectMeta {
+                ordinal,
+                stage: "graphics",
+                depth_test: Some(depth.test),
+                depth_write: Some(depth.write),
+                blend0_enabled,
+                write_mask0,
+            };
+            let pending = PendingGraphicsTranslation {
+                vs_bytes: Arc::from(vs_bytes),
+                ps_bytes: ps_bytes.map(Arc::from),
+                rs_meta: NyrsRootSignature {
+                    parameters: rs.state.parameters.clone(),
+                    static_samplers: rs.state.static_samplers.clone(),
+                },
+                render_targets: render_targets.clone(),
+                ctx: GraphicsMaterializerContext {
+                    shader_cache: Arc::clone(&dev.state.shader_cache),
+                    host: Arc::clone(&dev.state.host),
+                    reaper: Arc::clone(&dev.state.deferred_host_handle_reaper),
+                    inline_sampler_root_sigs: Arc::clone(&dev.state.inline_sampler_root_sigs),
+                },
+            };
+            let candidate = GraphicsPipelineTemplate::new_pending(
+                rs.state.id,
+                lookup_root_signature_owner(dev, rs.state.id),
+                pending,
+                vs_digest,
+                ps_digest,
+                GraphicsPipelineState {
+                    vertices,
+                    per_instance_slots,
+                    render_targets,
+                    depth_format,
+                    depth,
+                    raster,
+                    sample_count,
+                    base_topology,
+                },
+                max_spirv_words,
+                ordinal,
+                inspect_meta,
+            );
+            // A racing create may still win the intern; `intern_with_usage` re-checks under its
+            // lock.
+            dev.state
+                .graphics_pso_registry
+                .intern_with_usage(candidate, dev.state.usage_journal())
+        }
     };
-    // Canonical dedup: identical translated PSOs share one template (and its host pipelines).
-    // The registry lock covers only the map operation, never a host pipeline create.
-    let (template, is_new_canonical) = dev
-        .state
-        .graphics_pso_registry
-        .intern_with_usage(candidate, dev.state.usage_journal());
 
-    // Default: deferred (Option B). SPIR-V translation, validation and dedup above already ran
-    // eagerly, so descriptor/translation errors stay deterministic; the host `VkPipeline` for the
-    // base topology is materialized single-flight at first bind or draw.
-    // `NYXIA_EAGER_PIPELINES=1` restores creation inside `Create*PipelineState`, which also
-    // restores create-time host-failure reporting (including the Xbox unavailable fallback).
-    if dev.state.eager_pipelines.load(Ordering::Relaxed) {
-        if let Err(err) = template.materialize_owned(
-            &dev.state.host,
-            &dev.state.deferred_host_handle_reaper,
-            base_topology,
-            MaterializeKind::Eager,
-        ) {
+    // Windows-origin devices (and `NYXIA_EAGER_TRANSLATION=1` / `NYXIA_EAGER_PIPELINES=1`)
+    // translate inside `Create*PipelineState`, so malformed or over-budget shaders keep failing
+    // at create. `NYXIA_EAGER_PIPELINES=1` additionally creates the host pipeline for the base
+    // topology here and reports create-time host failures (including the Xbox unavailable
+    // fallback). Otherwise translation and host pipeline creation stay deferred until first
+    // bind/draw or a prewarm job.
+    let eager_pipelines = dev.state.eager_pipelines.load(Ordering::Relaxed);
+    if !dev.state.defers_translation() {
+        let outcome = if eager_pipelines {
+            template
+                .materialize_owned(
+                    &dev.state.host,
+                    &dev.state.deferred_host_handle_reaper,
+                    base_topology,
+                    MaterializeKind::Eager,
+                )
+                .map(|_| ())
+        } else {
+            template.resolve(MaterializeKind::Eager).map(|_| ())
+        };
+        if let Err(err) = outcome {
             let err_name = classify_host_pipeline_error(&err);
-            if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
+            let fail_stage = template.failed_stage().unwrap_or(PsoTraceStage::Pixel);
+            // Translation, budget and root-signature failures were already traced by the
+            // translation leader; a host pipeline failure after a successful translation is
+            // reported here.
+            if let (Some(ord), Some(resolved)) = (ordinal, template.resolved()) {
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                 let mut rt_fmt_names = [""; 8];
                 let rt_len = template.render_targets.len().min(rt_fmt_names.len());
@@ -1555,79 +1214,89 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                 }
                 trace_pso_host_err_detail(&PsoHostErrDetail {
                     ordinal: ord,
-                    vs_sg: vs_subgroup_size,
-                    ps_sg: ps_subgroup_size,
+                    vs_sg: resolved.vs_subgroup_size,
+                    ps_sg: resolved.ps_subgroup_size,
                     rt_formats: &rt_fmt_names[..rt_len],
                     dsv_format: template.depth_format.map(format_name),
                     err: err_name,
                 });
-                trace_pso_diag(PsoDiagEvent {
-                    ordinal: ord,
-                    stage: PsoTraceStage::Vertex,
-                    duration_us: vs_us,
-                    cache_hit: vs_cache_hit,
-                    category: PsoFailureCategory::Ok,
-                    error: "none",
-                    ok_count,
-                });
-                if let Some(ps_us) = ps_duration_us {
+                if let Some(vs_us) = resolved.vs_duration_us {
+                    trace_pso_diag(PsoDiagEvent {
+                        ordinal: ord,
+                        stage: PsoTraceStage::Vertex,
+                        duration_us: vs_us,
+                        cache_hit: resolved.vs_cache_hit,
+                        category: PsoFailureCategory::Ok,
+                        error: "none",
+                        ok_count,
+                    });
+                }
+                if let Some(ps_us) = resolved.ps_duration_us {
                     trace_pso_diag(PsoDiagEvent {
                         ordinal: ord,
                         stage: PsoTraceStage::Pixel,
                         duration_us: ps_us,
-                        cache_hit: ps_cache_hit,
+                        cache_hit: resolved.ps_cache_hit,
                         category: PsoFailureCategory::HostPipelineError,
                         error: err_name,
                         ok_count,
                     });
                 }
             }
-            return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, err_name);
+            return xbox_unavailable_or_fail(dev, fail_stage, ordinal, err_name);
         }
     }
 
-    // Count a new canonical template only once creation succeeded: a failed eager host create
-    // returned above and must not inflate `unique_canonical`.
+    // Count a new canonical template only once creation succeeded: a failed eager translation or
+    // host create returned above and must not inflate `unique_canonical`.
     if is_new_canonical {
         record_pso_unique_canonical(PsoStageKind::Graphics);
         // Persistent-usage prewarm: enqueue only the topology variants a previous session bound.
+        // A deferred template is translated and materialized by the prewarm worker, off the
+        // guest thread and ahead of its first bind.
         crate::pipeline_usage::prewarm_graphics_from_journal(
             &dev.state.prewarm,
             &template,
-            dev.state.eager_pipelines.load(Ordering::Relaxed),
+            eager_pipelines,
         );
     }
 
-    // `successful_graphics_psos` counts successful guest `Create*PipelineState` calls; it does
-    // not imply the host pipeline exists yet (see `pso_materialized_graphics`).
+    // `successful_graphics_psos` counts successful guest `Create*PipelineState` calls; it implies
+    // neither that the shaders were translated nor that the host pipeline exists yet (see
+    // `pso_materialized_graphics`).
     let ok_count = record_successful_graphics_pso();
     record_pso_created(PsoStageKind::Graphics);
-    if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
-        trace_pso_diag(PsoDiagEvent {
-            ordinal: ord,
-            stage: PsoTraceStage::Vertex,
-            duration_us: vs_us,
-            cache_hit: vs_cache_hit,
-            category: PsoFailureCategory::Ok,
-            error: "none",
-            ok_count,
-        });
-        if let Some(ps_us) = ps_duration_us {
+    if let (Some(ord), Some(resolved)) = (ordinal, template.resolved()) {
+        if let Some(vs_us) = resolved.vs_duration_us {
+            trace_pso_diag(PsoDiagEvent {
+                ordinal: ord,
+                stage: PsoTraceStage::Vertex,
+                duration_us: vs_us,
+                cache_hit: resolved.vs_cache_hit,
+                category: PsoFailureCategory::Ok,
+                error: "none",
+                ok_count,
+            });
+        }
+        if let Some(ps_us) = resolved.ps_duration_us {
             trace_pso_diag(PsoDiagEvent {
                 ordinal: ord,
                 stage: PsoTraceStage::Pixel,
                 duration_us: ps_us,
-                cache_hit: ps_cache_hit,
+                cache_hit: resolved.ps_cache_hit,
                 category: PsoFailureCategory::Ok,
                 error: "none",
                 ok_count,
             });
         }
     }
+    // SPIR-V-derived guard flags are known here only when translation already ran; a deferred
+    // PSO resolves them inside its single-flight leader and `SetPipelineState` reads them back
+    // from the template at bind, never from the constructor's placeholder defaults.
     Ok(new_graphics_pipeline_with_shared_template(
         Arc::clone(&dev.state.host),
         template,
-        rs_meta.parameters,
+        rs.state.parameters.clone(),
     ))
 }
 
@@ -3570,8 +3239,11 @@ mod tests {
             panic!("expected graphics pipeline");
         };
         assert_eq!(tmpl.effective_vertex_subgroup_size(), None);
-        assert_eq!(tmpl.fragment_subgroup_size, Some(64));
-        assert_eq!(tmpl.ps_words.as_slice(), calls[1].ps_words.as_slice());
+        assert_eq!(tmpl.fragment_subgroup_size(), Some(64));
+        assert_eq!(
+            tmpl.ps_words().expect("resolved ps").as_slice(),
+            calls[1].ps_words.as_slice()
+        );
 
         // Lazy topology variant must reuse BOTH the adapted PS words and persisted `None`
         // vertex subgroup size (1 host call, no repeated failing attempt).
@@ -4099,8 +3771,14 @@ mod tests {
         let PipelineKind::Graphics(tmpl_a) = &pso_a.state.kind else {
             panic!("expected graphics pipeline");
         };
-        assert_eq!(collect_locs(&tmpl_a.vs_words, 3), vec![0, 1, 2]);
-        assert_eq!(collect_locs(&tmpl_a.ps_words, 1), vec![0, 2]);
+        assert_eq!(
+            collect_locs(&tmpl_a.vs_words().expect("resolved vs"), 3),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            collect_locs(&tmpl_a.ps_words().expect("resolved ps"), 1),
+            vec![0, 2]
+        );
 
         // Case B: PS uses flat v_interp_mov_f32 on attr0.x (looks all-f32 standalone),
         // while VS exports param0 with `compr` (half). Pairing retries PS with half_mask = 0x1.
@@ -4125,8 +3803,14 @@ mod tests {
         let PipelineKind::Graphics(tmpl_b) = &pso_b.state.kind else {
             panic!("expected graphics pipeline");
         };
-        assert_eq!(collect_locs(&tmpl_b.vs_words, 3), vec![0]);
-        assert_eq!(collect_locs(&tmpl_b.ps_words, 1), vec![0]);
+        assert_eq!(
+            collect_locs(&tmpl_b.vs_words().expect("resolved vs"), 3),
+            vec![0]
+        );
+        assert_eq!(
+            collect_locs(&tmpl_b.ps_words().expect("resolved ps"), 1),
+            vec![0]
+        );
         let ps_mov_standalone = dev
             .state
             .shader_cache
@@ -4139,7 +3823,7 @@ mod tests {
             )
             .expect("standalone mov ps");
         assert_ne!(
-            tmpl_b.ps_words.as_slice(),
+            tmpl_b.ps_words().expect("resolved ps").as_slice(),
             ps_mov_standalone.words.as_slice()
         );
 
@@ -4266,8 +3950,14 @@ mod tests {
                 let PipelineKind::Graphics(tmpl_r) = &pso_reloaded.state.kind else {
                     panic!("expected graphics pipeline");
                 };
-                assert_eq!(collect_locs(&tmpl_r.vs_words, 3), vec![0, 1, 2]);
-                assert_eq!(collect_locs(&tmpl_r.ps_words, 1), vec![0, 2]);
+                assert_eq!(
+                    collect_locs(&tmpl_r.vs_words().expect("resolved vs"), 3),
+                    vec![0, 1, 2]
+                );
+                assert_eq!(
+                    collect_locs(&tmpl_r.ps_words().expect("resolved ps"), 1),
+                    vec![0, 2]
+                );
             }
         }
         assert_eq!(
@@ -4510,7 +4200,7 @@ mod tests {
             )
             .expect("standalone ps");
         assert_ne!(
-            tmpl.ps_words.as_slice(),
+            tmpl.ps_words().expect("resolved ps").as_slice(),
             ps_standalone.words.as_slice(),
             "paired PS must carry VS half-width param spec"
         );
@@ -6926,5 +6616,557 @@ mod tests {
         assert!(has_op_bitcast(&resolved_by_mode[2][0].1));
         let depth_only_ps = &resolved_by_mode[2][1].1;
         assert!(!has_op_bitcast(depth_only_ps) && !depth_only_ps.is_empty());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Deferred graphics SPIR-V translation (#783 Option A, stage 3)
+    // -----------------------------------------------------------------------------------------
+
+    fn try_create_gfx_pso_with_bytes(
+        dev: &ComPtr<ID3D12Device>,
+        rs_ptr: *mut c_void,
+        vs_bytes: &[u8],
+        ps_bytes: Option<&[u8]>,
+        rtv_formats: &[DXGI_FORMAT],
+        dsv_format: DXGI_FORMAT,
+        max_spirv_words: usize,
+    ) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
+        let mut desc: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
+        desc.root_signature = rs_ptr;
+        desc.vs = D3D12_SHADER_BYTECODE {
+            shader_bytecode: vs_bytes.as_ptr() as *const c_void,
+            byte_length: vs_bytes.len(),
+        };
+        if let Some(ps) = ps_bytes {
+            desc.ps = D3D12_SHADER_BYTECODE {
+                shader_bytecode: ps.as_ptr() as *const c_void,
+                byte_length: ps.len(),
+            };
+        }
+        desc.blend_state = D3D12_BLEND_DESC::default();
+        desc.sample_mask = u32::MAX;
+        desc.rasterizer_state = D3D12_RASTERIZER_DESC::default();
+        desc.depth_stencil_state = D3D12_DEPTH_STENCIL_DESC::default();
+        desc.primitive_topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        desc.num_render_targets = rtv_formats.len() as u32;
+        for (i, &fmt) in rtv_formats.iter().enumerate() {
+            desc.rtv_formats[i] = fmt;
+        }
+        desc.dsv_format = dsv_format;
+        desc.sample_desc = DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        };
+        unsafe { create_graphics_pipeline_state_object_with_budget(dev, &desc, max_spirv_words) }
+    }
+
+    fn gfx_template_of_pso(pso: &ComPtr<ID3D12PipelineState>) -> Arc<GraphicsPipelineTemplate> {
+        match &pso.state.kind {
+            PipelineKind::Graphics(t) => Arc::clone(t),
+            _ => panic!("expected graphics pipeline"),
+        }
+    }
+
+    fn vs_spirv_bytes(marker: u32) -> Vec<u8> {
+        [0x0723_0203u32, 0x0001_0600, marker, 1, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn xbox_many_create_few_bind_translates_only_the_bound_graphics_psos() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let host = Arc::new(PipelineRecordingHost::new(false));
+        let dev = device_with_origin(Arc::clone(&host) as Arc<dyn HostGpu>, DeviceOrigin::Xbox);
+        assert!(dev.state.defers_translation());
+        let rs_ptr = create_empty_rs(dev.as_void_ptr(), unsafe { &*dev.vtbl });
+
+        let before = snapshot_gpu_execution_milestones();
+        let psos: Vec<ComPtr<ID3D12PipelineState>> = (1..=20)
+            .map(|marker| {
+                let vs = vs_spirv_bytes(marker);
+                let ps = ps_spirv_bytes(marker + 100);
+                try_create_gfx_pso_with_bytes(
+                    &dev,
+                    rs_ptr,
+                    &vs,
+                    Some(&ps),
+                    &[DXGI_FORMAT_R8G8B8A8_UNORM],
+                    DXGI_FORMAT_UNKNOWN,
+                    0,
+                )
+                .expect("deferred create")
+            })
+            .collect();
+        let templates: Vec<_> = psos.iter().map(gfx_template_of_pso).collect();
+
+        // Fresh cache, 20 distinct creates: nothing translated, nothing materialized.
+        let stats = dev.state.shader_cache.stats();
+        assert_eq!((stats.misses, stats.hits, stats.entries), (0, 0, 0));
+        assert!(host.take_calls().is_empty());
+        assert!(templates.iter().all(|t| {
+            t.is_translation_pending()
+                && !t.is_variant_materialized(PrimitiveTopology::TriangleList)
+                && t.retains_raw_bytecode()
+        }));
+
+        // Duplicate create hits graphics_pso_registry copy-free without translating.
+        let dup_vs = vs_spirv_bytes(3);
+        let dup_ps = ps_spirv_bytes(103);
+        let dup = try_create_gfx_pso_with_bytes(
+            &dev,
+            rs_ptr,
+            &dup_vs,
+            Some(&dup_ps),
+            &[DXGI_FORMAT_R8G8B8A8_UNORM],
+            DXGI_FORMAT_UNKNOWN,
+            0,
+        )
+        .expect("dup create");
+        assert!(Arc::ptr_eq(&gfx_template_of_pso(&dup), &templates[2]));
+        assert_eq!(dev.state.shader_cache.stats().misses, 0);
+
+        // Bind/materialize only 2 of the 20 PSOs.
+        for &idx in &[2usize, 14] {
+            templates[idx]
+                .get_or_create_owned(
+                    &dev.state.host,
+                    &dev.state.deferred_host_handle_reaper,
+                    PrimitiveTopology::TriangleList,
+                )
+                .expect("materialize");
+            templates[idx].note_bound();
+            assert!(!templates[idx].is_translation_pending());
+            assert!(!templates[idx].retains_raw_bytecode());
+            assert!(templates[idx].resolved_meta().is_some());
+        }
+        // Topology variant on an already-resolved template reuses translation (zero new misses).
+        templates[2]
+            .get_or_create_owned(
+                &dev.state.host,
+                &dev.state.deferred_host_handle_reaper,
+                PrimitiveTopology::TriangleStrip,
+            )
+            .expect("strip variant");
+
+        let stats_after = dev.state.shader_cache.stats();
+        assert_eq!(
+            stats_after.misses, 4,
+            "only the 2 bound VS+PS pairs were translated"
+        );
+        assert_eq!(host.take_calls().len(), 3, "2 base + 1 strip variant");
+        assert_eq!(
+            templates
+                .iter()
+                .filter(|t| t.is_translation_pending())
+                .count(),
+            18
+        );
+
+        let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert!(delta.pso.created_total[0] >= 21);
+        assert!(delta.pso.unique_canonical[0] >= 20);
+        assert!(delta.pso.materialized[0] >= 3);
+        assert!(delta.pso.bound_unique[0] >= 2);
+        assert!(delta.pso.demand_compile_count >= 3);
+        assert!(delta.pso.shader_translate_us[0] > 0 || delta.pso.demand_compile_us_total > 0);
+        drop((dup, templates, psos));
+        release_rs(rs_ptr);
+    }
+
+    #[test]
+    fn xbox_graphics_eager_override_windows_origin_and_eager_validation() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let bad = b"not a shader blob";
+        let good_vs = vs_spirv_bytes(77);
+        let good_ps = ps_spirv_bytes(78);
+
+        // Windows-origin translates eagerly and rejects malformed VS/PS at create.
+        let win_host = Arc::new(PipelineRecordingHost::new(false));
+        let win = device_with_origin(win_host as Arc<dyn HostGpu>, DeviceOrigin::Windows);
+        let win_rs = create_empty_rs(win.as_void_ptr(), unsafe { &*win.vtbl });
+        assert_eq!(
+            try_create_gfx_pso_with_bytes(
+                &win,
+                win_rs,
+                bad,
+                Some(&good_ps),
+                &[DXGI_FORMAT_R8G8B8A8_UNORM],
+                DXGI_FORMAT_UNKNOWN,
+                0,
+            )
+            .err(),
+            Some(E_FAIL)
+        );
+        assert_eq!(
+            try_create_gfx_pso_with_bytes(
+                &win,
+                win_rs,
+                &good_vs,
+                Some(bad),
+                &[DXGI_FORMAT_R8G8B8A8_UNORM],
+                DXGI_FORMAT_UNKNOWN,
+                0,
+            )
+            .err(),
+            Some(E_FAIL)
+        );
+        release_rs(win_rs);
+
+        // Xbox-origin eager translation override restores create-time translation.
+        let xb_host = Arc::new(PipelineRecordingHost::new(false));
+        let xb = device_with_origin(xb_host as Arc<dyn HostGpu>, DeviceOrigin::Xbox);
+        xb.state.set_eager_translation(true);
+        let xb_rs = create_empty_rs(xb.as_void_ptr(), unsafe { &*xb.vtbl });
+        let eager_pso = try_create_gfx_pso_with_bytes(
+            &xb,
+            xb_rs,
+            &good_vs,
+            Some(&good_ps),
+            &[DXGI_FORMAT_R8G8B8A8_UNORM],
+            DXGI_FORMAT_UNKNOWN,
+            0,
+        )
+        .expect("eager xbox create");
+        assert!(!gfx_template_of_pso(&eager_pso).is_translation_pending());
+        assert_eq!(xb.state.shader_cache.stats().misses, 2);
+
+        // Eager non-shader validation on Xbox deferred create returns E_INVALIDARG with 0 misses.
+        xb.state.set_eager_translation(false);
+        let def_vs = vs_spirv_bytes(88);
+        let def_ps = ps_spirv_bytes(89);
+        assert_eq!(
+            try_create_gfx_pso_with_bytes(
+                &xb,
+                xb_rs,
+                &def_vs,
+                Some(&def_ps),
+                &[0xFFFF_FFFF],
+                DXGI_FORMAT_UNKNOWN,
+                0,
+            )
+            .err(),
+            Some(E_INVALIDARG)
+        );
+        assert_eq!(
+            try_create_gfx_pso_with_bytes(
+                &xb,
+                xb_rs,
+                &def_vs,
+                Some(&def_ps),
+                &[DXGI_FORMAT_R8G8B8A8_UNORM],
+                0xFFFF_FFFF,
+                0,
+            )
+            .err(),
+            Some(E_INVALIDARG)
+        );
+        let bad_layout = [D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"POSITION".as_ptr().cast(),
+            semantic_index: 0,
+            format: 0xFFFF_FFFF,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        }];
+        let mut bad_desc: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
+        bad_desc.root_signature = xb_rs;
+        bad_desc.vs = D3D12_SHADER_BYTECODE {
+            shader_bytecode: def_vs.as_ptr() as *const c_void,
+            byte_length: def_vs.len(),
+        };
+        bad_desc.ps = D3D12_SHADER_BYTECODE {
+            shader_bytecode: def_ps.as_ptr() as *const c_void,
+            byte_length: def_ps.len(),
+        };
+        bad_desc.input_layout = D3D12_INPUT_LAYOUT_DESC {
+            input_element_descs: bad_layout.as_ptr(),
+            num_elements: 1,
+        };
+        bad_desc.num_render_targets = 1;
+        bad_desc.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        bad_desc.primitive_topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        bad_desc.sample_desc = DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        };
+        assert_eq!(
+            unsafe { create_graphics_pipeline_state_object_with_budget(&xb, &bad_desc, 0) }.err(),
+            Some(E_INVALIDARG)
+        );
+        assert_eq!(
+            xb.state.shader_cache.stats().misses,
+            2,
+            "invalid descriptors must fail before translating"
+        );
+        drop(eager_pso);
+        release_rs(xb_rs);
+    }
+
+    #[test]
+    fn xbox_deferred_graphics_stream_create_shares_canonical_key_with_slot10() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let host = Arc::new(PipelineRecordingHost::new(false));
+        let dev = device_with_origin(host as Arc<dyn HostGpu>, DeviceOrigin::Xbox);
+        let rs_ptr = create_empty_rs(dev.as_void_ptr(), unsafe { &*dev.vtbl });
+        let vs = vs_spirv_bytes(301);
+        let ps = ps_spirv_bytes(302);
+        let rt_formats = D3D12_RT_FORMAT_ARRAY {
+            rt_formats: [DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 0, 0, 0, 0, 0],
+            num_render_targets: 1,
+        };
+        let mut stream = Vec::<u8>::new();
+        push_stream_subobj(
+            &mut stream,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            rs_ptr,
+        );
+        push_stream_subobj(
+            &mut stream,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+            D3D12_SHADER_BYTECODE {
+                shader_bytecode: vs.as_ptr() as *const c_void,
+                byte_length: vs.len(),
+            },
+        );
+        push_stream_subobj(
+            &mut stream,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+            D3D12_SHADER_BYTECODE {
+                shader_bytecode: ps.as_ptr() as *const c_void,
+                byte_length: ps.len(),
+            },
+        );
+        push_stream_subobj(
+            &mut stream,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            rt_formats,
+        );
+        push_stream_subobj(
+            &mut stream,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        );
+        push_stream_subobj(
+            &mut stream,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
+            DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+        );
+        let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+            size_in_bytes: stream.len(),
+            p_pipeline_state_subobject_stream: stream.as_mut_ptr().cast(),
+        };
+        let mut trace = CreatePipelineStateTrace::default();
+        let mut stream_pso_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            create_pipeline_state_inner(
+                dev.as_void_ptr(),
+                &desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut stream_pso_ptr,
+                &mut trace,
+                47,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let stream_tmpl = graphics_template_of(stream_pso_ptr);
+        assert!(stream_tmpl.is_translation_pending());
+        assert_eq!(dev.state.shader_cache.stats().misses, 0);
+
+        let slot10 = try_create_gfx_pso_with_bytes(
+            &dev,
+            rs_ptr,
+            &vs,
+            Some(&ps),
+            &[DXGI_FORMAT_R8G8B8A8_UNORM],
+            DXGI_FORMAT_UNKNOWN,
+            max_host_spirv_words(),
+        )
+        .expect("slot10 create");
+        assert!(Arc::ptr_eq(&stream_tmpl, &gfx_template_of_pso(&slot10)));
+        assert_eq!(dev.state.shader_cache.stats().misses, 0);
+        drop((slot10, stream_tmpl));
+        release_com(stream_pso_ptr);
+        release_rs(rs_ptr);
+    }
+
+    #[test]
+    fn deferred_graphics_matches_eager_for_rt_adapt_and_depth_only() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let vs = vs_spirv_bytes(401);
+        let ps = int_rt_ps_nyxs();
+        let rtvs = [
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            crate::types::DXGI_FORMAT_R32_UINT,
+        ];
+        let mut resolved_by_mode = Vec::new();
+        for (origin, eager) in [
+            (DeviceOrigin::Windows, false),
+            (DeviceOrigin::Xbox, true),
+            (DeviceOrigin::Xbox, false),
+        ] {
+            let host = Arc::new(PipelineRecordingHost::new(false));
+            let dev = device_with_origin(host as Arc<dyn HostGpu>, origin);
+            dev.state.set_eager_translation(eager);
+            let rs_ptr = create_empty_rs(dev.as_void_ptr(), unsafe { &*dev.vtbl });
+            let paired = try_create_gfx_pso_with_bytes(&dev, rs_ptr, &vs, Some(&ps), &rtvs, 0, 0)
+                .expect("paired graphics PSO");
+            let depth_only = try_create_gfx_pso_with_bytes(
+                &dev,
+                rs_ptr,
+                &vs,
+                None,
+                &[],
+                crate::types::DXGI_FORMAT_D32_FLOAT,
+                0,
+            )
+            .expect("depth-only graphics PSO");
+            let mut words = Vec::new();
+            for pso in [&paired, &depth_only] {
+                let tmpl = gfx_template_of_pso(pso);
+                tmpl.get_or_create_owned(
+                    &dev.state.host,
+                    &dev.state.deferred_host_handle_reaper,
+                    PrimitiveTopology::TriangleList,
+                )
+                .expect("materialize");
+                let r = tmpl.resolved().expect("resolved");
+                words.push((
+                    r.vs_words.to_vec(),
+                    r.ps_words.to_vec(),
+                    r.vs_subgroup_size,
+                    r.ps_subgroup_size,
+                    r.meta,
+                ));
+            }
+            resolved_by_mode.push(words);
+            drop((paired, depth_only));
+            release_rs(rs_ptr);
+        }
+        assert_eq!(resolved_by_mode[0], resolved_by_mode[1]);
+        assert_eq!(resolved_by_mode[0], resolved_by_mode[2]);
+        let has_op_bitcast = |words: &[u32]| {
+            let mut at = 5usize;
+            while at < words.len() {
+                let wc = (words[at] >> 16) as usize;
+                if words[at] & 0xFFFF == 124 {
+                    return true;
+                }
+                at += wc.max(1);
+            }
+            false
+        };
+        assert!(has_op_bitcast(&resolved_by_mode[2][0].1));
+        let depth_only_ps = &resolved_by_mode[2][1].1;
+        assert!(!has_op_bitcast(depth_only_ps) && !depth_only_ps.is_empty());
+    }
+
+    #[test]
+    fn usage_journal_prewarm_translates_and_materializes_deferred_graphics_variant() {
+        use crate::pipeline_usage::{
+            PipelineUsageJournal, PipelineUsageKey, UsageEntry, UsageFile,
+        };
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let new_journal = |entries: Vec<UsageEntry>| {
+            Arc::new(PipelineUsageJournal::from_file(
+                UsageFile {
+                    session: 4,
+                    entries,
+                },
+                8,
+            ))
+        };
+        let vs = vs_spirv_bytes(501);
+        let ps = ps_spirv_bytes(502);
+
+        // Session 1 learns the usage digest without translating anything.
+        let host1 = Arc::new(PipelineRecordingHost::new(false));
+        let dev1 = device_with_origin(host1 as Arc<dyn HostGpu>, DeviceOrigin::Xbox);
+        assert!(dev1.state.attach_usage_journal(new_journal(Vec::new())));
+        let rs1 = create_empty_rs(dev1.as_void_ptr(), unsafe { &*dev1.vtbl });
+        let pso1 = try_create_gfx_pso_with_bytes(
+            &dev1,
+            rs1,
+            &vs,
+            Some(&ps),
+            &[DXGI_FORMAT_R8G8B8A8_UNORM],
+            DXGI_FORMAT_UNKNOWN,
+            0,
+        )
+        .expect("create1");
+        let digest = gfx_template_of_pso(&pso1)
+            .variants
+            .usage_tracker()
+            .expect("tracked")
+            .digest();
+        assert_eq!(dev1.state.shader_cache.stats().misses, 0);
+        drop(pso1);
+        release_rs(rs1);
+
+        // Session 2 matches the recorded TriangleStrip variant and prewarms in background.
+        let host2 = Arc::new(PipelineRecordingHost::new(false));
+        let dev2 = device_with_origin(Arc::clone(&host2) as Arc<dyn HostGpu>, DeviceOrigin::Xbox);
+        assert!(
+            dev2.state
+                .attach_usage_journal(new_journal(vec![UsageEntry {
+                    key: PipelineUsageKey::graphics(digest, PrimitiveTopology::TriangleStrip),
+                    stage: crate::pipeline_usage::UsageStage::Graphics,
+                    min_first_bind_seq: 0,
+                    bind_count: 1,
+                    sessions_bound: 1,
+                    last_seen_session: 4,
+                }]))
+        );
+        let rs2 = create_empty_rs(dev2.as_void_ptr(), unsafe { &*dev2.vtbl });
+        let before = snapshot_gpu_execution_milestones();
+        let pso2 = try_create_gfx_pso_with_bytes(
+            &dev2,
+            rs2,
+            &vs,
+            Some(&ps),
+            &[DXGI_FORMAT_R8G8B8A8_UNORM],
+            DXGI_FORMAT_UNKNOWN,
+            0,
+        )
+        .expect("create2");
+        let tmpl = gfx_template_of_pso(&pso2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !tmpl.is_variant_materialized(PrimitiveTopology::TriangleStrip)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(tmpl.is_variant_materialized(PrimitiveTopology::TriangleStrip));
+        assert_eq!(dev2.state.shader_cache.stats().misses, 2);
+        assert_eq!(host2.take_calls().len(), 1);
+        assert!(tmpl.resolved_meta().is_some());
+
+        tmpl.get_or_create_owned(
+            &dev2.state.host,
+            &dev2.state.deferred_host_handle_reaper,
+            PrimitiveTopology::TriangleStrip,
+        )
+        .expect("hit");
+        assert!(host2.take_calls().is_empty(), "no second compile");
+        let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert!(delta.pso.usage_journal_prewarm_enqueued >= 1);
+        assert!(delta.pso.usage_journal_prewarmed_before_bind >= 1);
+        drop((tmpl, pso2));
+        release_rs(rs2);
     }
 }

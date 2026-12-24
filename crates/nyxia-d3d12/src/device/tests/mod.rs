@@ -4053,7 +4053,7 @@ fn graphics_pso_sanitizes_stencil_and_forwards_subgroup_sizes() {
         panic!("expected graphics pipeline");
     };
     assert_eq!(tmpl.effective_vertex_subgroup_size(), Some(64));
-    assert_eq!(tmpl.fragment_subgroup_size, Some(64));
+    assert_eq!(tmpl.fragment_subgroup_size(), Some(64));
     tmpl.get_or_create_owned(
         &dyn_host,
         &dev.state.deferred_host_handle_reaper,
@@ -14076,23 +14076,23 @@ fn augmented_root_signature_ex_fallback_space_collision_and_drop_cleanup() {
         );
     }
     // Build a GraphicsPipelineTemplate retaining the augmented RS past device drop.
-    let tmpl = GraphicsPipelineTemplate {
-        root_signature: aug1_id,
-        owned_root_signature: Some(Arc::clone(&aug1_owned)),
-        vs_words: Arc::new(vec![crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0]),
-        ps_words: Arc::new(vec![crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0]),
-        vertices: Vec::new(),
-        per_instance_slots: Vec::new(),
-        render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
-        depth_format: None,
-        depth: DepthState::default(),
-        raster: gantry_host_api::pipeline::RasterState::default(),
-        sample_count: 1,
-        base_topology: gantry_host_api::pipeline::PrimitiveTopology::TriangleList,
-        vertex_subgroup_size: Mutex::new(None),
-        fragment_subgroup_size: None,
-        variants: crate::pipeline::GraphicsVariantCache::new(),
-    };
+    let tmpl = GraphicsPipelineTemplate::new(
+        aug1_id,
+        Arc::new(vec![crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0]),
+        Arc::new(vec![crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0]),
+        Vec::new(),
+        Vec::new(),
+        vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+        None,
+        DepthState::default(),
+        gantry_host_api::pipeline::RasterState::default(),
+        1,
+        gantry_host_api::pipeline::PrimitiveTopology::TriangleList,
+        None,
+        None,
+        crate::pipeline::GraphicsVariantCache::new(),
+        Some(Arc::clone(&aug1_owned)),
+    );
     drop(aug1_owned);
     drop(aug2_owned);
     dev.state.host.destroy_root_signature(base_id);

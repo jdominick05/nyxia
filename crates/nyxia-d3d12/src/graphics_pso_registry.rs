@@ -1,17 +1,20 @@
 //! Canonical graphics PSO deduplication registry (one per `DeviceState`).
 //!
-//! Games routinely create many `ID3D12PipelineState` objects that are identical once translated:
-//! same effective root signature, same adapted SPIR-V, same fixed-function state. The registry
-//! interns those into one shared [`GraphicsPipelineTemplate`] (and therefore one set of host
-//! pipelines) while every guest `Create*PipelineState` still returns a **distinct** COM object,
-//! so guest `AddRef`/`Release` semantics are untouched.
+//! Games routinely create many `ID3D12PipelineState` objects that are identical: same base root
+//! signature, same raw guest bytecode, same input layout and fixed-function state. The registry
+//! interns those into one shared [`GraphicsPipelineTemplate`] (and therefore one translation and
+//! one set of host pipelines) while every guest `Create*PipelineState` still returns a
+//! **distinct** COM object, so guest `AddRef`/`Release` semantics are untouched.
 //!
-//! * The key uses the *effective* (post-augmentation) host root signature id and the
-//!   *post-render-target-adaptation* VS/PS SPIR-V digests, i.e. exactly what reaches the host.
+//! * The key is expressed **pre-translation** (#783 Option A): the base (guest-visible) root
+//!   signature id, the BLAKE3 digests of the raw guest vertex and optional pixel bytecode (the
+//!   same digest family `ShaderCache` keys on), the input layout and fixed-function state, and the
+//!   SPIR-V word budget. A lookup hits *before* the guest bytecode is copied or translated.
 //! * Entries are `Weak`: the registry never keeps a template alive. A drop guard stored inside the
 //!   template removes its entry when the last strong reference goes away, so dead templates are
 //!   never leaked.
-//! * The registry mutex only guards map operations. No host pipeline creation ever runs under it.
+//! * The registry mutex only guards map operations. No translation or host pipeline creation ever
+//!   runs under it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -39,12 +42,21 @@ pub(crate) fn spirv_digest(words: &[u32]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-/// Everything that determines the host pipelines a graphics template can materialize.
+/// Everything that determines the host pipelines a graphics template can materialize, expressed
+/// **pre-translation** (#783 Option A).
+///
+/// The budget is part of the in-session canonical key so a template that latched a
+/// budget-exceeded failure is never shared with a create that runs under a larger budget. It is
+/// deliberately **not** part of the cross-session [`usage_digest`](Self::usage_digest): raising
+/// `NYXIA_MAX_SPIRV_WORDS` must not orphan the persisted usage history. Translated state (SPIR-V
+/// digests, subgroup sizes, augmented root signature) is a function of these inputs and lives in
+/// the resolved template state instead.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct GraphicsPsoCanonicalKey {
     root_signature: RootSignatureId,
-    vs_digest: [u8; 32],
-    ps_digest: [u8; 32],
+    vs_raw_digest: [u8; 32],
+    /// `None` for depth-only graphics pipelines whose fragment stage is synthesized.
+    ps_raw_digest: Option<[u8; 32]>,
     vertices: Vec<VertexElement>,
     per_instance_slots: Vec<u32>,
     render_targets: Vec<RenderTargetState>,
@@ -53,40 +65,31 @@ pub(crate) struct GraphicsPsoCanonicalKey {
     raster: RasterState,
     sample_count: u32,
     base_topology: PrimitiveTopology,
-    vertex_subgroup_size: Option<u32>,
-    fragment_subgroup_size: Option<u32>,
+    max_spirv_words: usize,
 }
 
 impl GraphicsPsoCanonicalKey {
-    /// Build the canonical key for a fully constructed (not yet shared) template.
+    /// Key for raw guest shaders that have not been translated (or even copied) yet.
     #[must_use]
-    pub(crate) fn from_template(t: &GraphicsPipelineTemplate) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        root_signature: RootSignatureId,
+        vs_raw_digest: [u8; 32],
+        ps_raw_digest: Option<[u8; 32]>,
+        vertices: Vec<VertexElement>,
+        per_instance_slots: Vec<u32>,
+        render_targets: Vec<RenderTargetState>,
+        depth_format: Option<Format>,
+        depth: DepthState,
+        raster: RasterState,
+        sample_count: u32,
+        base_topology: PrimitiveTopology,
+        max_spirv_words: usize,
+    ) -> Self {
         Self {
-            root_signature: t.root_signature,
-            vs_digest: spirv_digest(&t.vs_words),
-            ps_digest: spirv_digest(&t.ps_words),
-            vertices: t.vertices.clone(),
-            per_instance_slots: t.per_instance_slots.clone(),
-            render_targets: t.render_targets.clone(),
-            depth_format: t.depth_format,
-            depth: t.depth,
-            raster: t.raster,
-            sample_count: t.sample_count,
-            base_topology: t.base_topology,
-            vertex_subgroup_size: t.effective_vertex_subgroup_size(),
-            fragment_subgroup_size: t.fragment_subgroup_size,
-        }
-    }
-
-    /// Cross-session-stable usage digest: every field except the session-local
-    /// `RootSignatureId` handle, which is replaced by the root signature's content digest.
-    /// The bound topology variant is *not* part of the digest (it is the key's variant byte).
-    #[must_use]
-    pub(crate) fn usage_digest(&self, rs_content_digest: &[u8; 32]) -> [u8; 32] {
-        let Self {
-            root_signature: _,
-            vs_digest,
-            ps_digest,
+            root_signature,
+            vs_raw_digest,
+            ps_raw_digest,
             vertices,
             per_instance_slots,
             render_targets,
@@ -95,13 +98,55 @@ impl GraphicsPsoCanonicalKey {
             raster,
             sample_count,
             base_topology,
-            vertex_subgroup_size,
-            fragment_subgroup_size,
+            max_spirv_words,
+        }
+    }
+
+    /// Build the canonical key for a fully constructed (not yet shared) template.
+    #[must_use]
+    pub(crate) fn from_template(t: &GraphicsPipelineTemplate) -> Self {
+        Self {
+            root_signature: t.base_root_signature(),
+            vs_raw_digest: t.vs_raw_digest(),
+            ps_raw_digest: t.ps_raw_digest(),
+            vertices: t.vertices.clone(),
+            per_instance_slots: t.per_instance_slots.clone(),
+            render_targets: t.render_targets.clone(),
+            depth_format: t.depth_format,
+            depth: t.depth,
+            raster: t.raster,
+            sample_count: t.sample_count,
+            base_topology: t.base_topology,
+            max_spirv_words: t.max_spirv_words(),
+        }
+    }
+
+    /// Cross-session-stable usage digest: every field except the session-local
+    /// `RootSignatureId` handle (replaced by the base root signature's content digest) and the
+    /// session-configurable SPIR-V word budget. The bound topology variant is *not* part of the
+    /// digest (it is the key's variant byte).
+    #[must_use]
+    pub(crate) fn usage_digest(&self, rs_content_digest: &[u8; 32]) -> [u8; 32] {
+        let Self {
+            root_signature: _,
+            vs_raw_digest,
+            ps_raw_digest,
+            vertices,
+            per_instance_slots,
+            render_targets,
+            depth_format,
+            depth,
+            raster,
+            sample_count,
+            base_topology,
+            max_spirv_words: _,
         } = self;
         let mut b = UsageDigestBuilder::new(UsageStage::Graphics);
+        // An absent pixel shader hashes as an empty field, which no 32-byte digest can collide
+        // with because every field is length-prefixed.
         b.field("root_signature", rs_content_digest)
-            .field("vs", vs_digest)
-            .field("ps", ps_digest)
+            .field("vs_raw", vs_raw_digest)
+            .field("ps_raw", ps_raw_digest.as_ref().map_or(&[][..], |d| &d[..]))
             .debug_field("vertices", vertices)
             .debug_field("per_instance_slots", per_instance_slots)
             .debug_field("render_targets", render_targets)
@@ -109,9 +154,7 @@ impl GraphicsPsoCanonicalKey {
             .debug_field("depth", depth)
             .debug_field("raster", raster)
             .debug_field("sample_count", sample_count)
-            .debug_field("base_topology", base_topology)
-            .debug_field("vertex_subgroup_size", vertex_subgroup_size)
-            .debug_field("fragment_subgroup_size", fragment_subgroup_size);
+            .debug_field("base_topology", base_topology);
         b.finish()
     }
 }
@@ -147,6 +190,19 @@ impl Drop for GraphicsPsoRegistryGuard {
 }
 
 impl GraphicsPsoRegistry {
+    /// Look up a live canonical template for `key` without constructing or copying anything.
+    #[must_use]
+    pub(crate) fn get(
+        &self,
+        key: &GraphicsPsoCanonicalKey,
+    ) -> Option<Arc<GraphicsPipelineTemplate>> {
+        self.map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .and_then(Weak::upgrade)
+    }
+
     /// Intern `candidate`: return the live shared template for its canonical key, or register
     /// `candidate` as the new canonical template. The `bool` is `true` for a registry miss.
     ///
@@ -163,7 +219,7 @@ impl GraphicsPsoRegistry {
     }
 
     /// [`Self::intern`], additionally attaching a persistent usage identity to a newly
-    /// registered canonical template when a journal is supplied and the effective root signature
+    /// registered canonical template when a journal is supplied and the base root signature
     /// carries a content digest.
     pub(crate) fn intern_with_usage(
         &self,
@@ -206,7 +262,6 @@ impl GraphicsPsoRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     use gantry_host_api::HostGpu;
     use gantry_host_api::mock::MockHost;
@@ -215,23 +270,23 @@ mod tests {
     use crate::pipeline::GraphicsVariantCache;
 
     fn template(rs: RootSignatureId, ps_marker: u32) -> GraphicsPipelineTemplate {
-        GraphicsPipelineTemplate {
-            root_signature: rs,
-            vs_words: Arc::new(vec![0x0723_0203, 1]),
-            ps_words: Arc::new(vec![0x0723_0203, ps_marker]),
-            vertices: Vec::new(),
-            per_instance_slots: Vec::new(),
-            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
-            depth_format: None,
-            depth: DepthState::default(),
-            raster: RasterState::default(),
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(None),
-            fragment_subgroup_size: None,
-            variants: GraphicsVariantCache::new(),
-            owned_root_signature: None,
-        }
+        GraphicsPipelineTemplate::new(
+            rs,
+            Arc::new(vec![0x0723_0203, 1]),
+            Arc::new(vec![0x0723_0203, ps_marker]),
+            Vec::new(),
+            Vec::new(),
+            vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            None,
+            DepthState::default(),
+            RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            None,
+            None,
+            GraphicsVariantCache::new(),
+            None,
+        )
     }
 
     #[test]
@@ -262,8 +317,13 @@ mod tests {
             "identical canonical state shares a template"
         );
         assert_eq!(registry.entry_count(), 1);
+        let key = GraphicsPsoCanonicalKey::from_template(&a);
+        assert!(
+            registry.get(&key).is_some_and(|hit| Arc::ptr_eq(&hit, &a)),
+            "copy-free lookup hits the live template"
+        );
 
-        // Different adapted pixel SPIR-V is a different canonical pipeline.
+        // Different pixel shader is a different canonical pipeline.
         let (c, c_new) = registry.intern(template(rs, 11));
         assert!(c_new && !Arc::ptr_eq(&a, &c));
         // Different fixed-function state too.
@@ -286,6 +346,7 @@ mod tests {
         drop(c);
         drop(d);
         assert_eq!(registry.entry_count(), 0);
+        assert!(registry.get(&key).is_none());
 
         // A fresh create after cleanup registers a new canonical template.
         let (e, e_new) = registry.intern(template(rs, 10));
@@ -323,5 +384,64 @@ mod tests {
         );
         drop(replacement);
         drop(a);
+    }
+
+    #[test]
+    fn usage_digest_excludes_word_budget_and_distinguishes_absent_ps() {
+        let rs = RootSignatureId::new(7, 0);
+        let rs_digest = [0x42u8; 32];
+        let k_unbounded = GraphicsPsoCanonicalKey::new(
+            rs,
+            [1u8; 32],
+            Some([2u8; 32]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            DepthState::default(),
+            RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            0,
+        );
+        let k_budgeted = GraphicsPsoCanonicalKey::new(
+            rs,
+            [1u8; 32],
+            Some([2u8; 32]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            DepthState::default(),
+            RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            4096,
+        );
+        let k_no_ps = GraphicsPsoCanonicalKey::new(
+            rs,
+            [1u8; 32],
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            DepthState::default(),
+            RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            0,
+        );
+        assert_ne!(k_unbounded, k_budgeted, "canonical key isolates budgets");
+        assert_eq!(
+            k_unbounded.usage_digest(&rs_digest),
+            k_budgeted.usage_digest(&rs_digest),
+            "usage digest survives budget changes"
+        );
+        assert_ne!(
+            k_unbounded.usage_digest(&rs_digest),
+            k_no_ps.usage_digest(&rs_digest),
+            "depth-only PSO must not collide with a PSO carrying a pixel shader"
+        );
     }
 }

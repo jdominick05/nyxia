@@ -38,6 +38,7 @@ mod format_name;
 pub mod frame_inspect;
 pub mod frame_pacer;
 pub(crate) mod graphics_pso_registry;
+pub(crate) mod graphics_translation;
 pub mod heap;
 pub mod host_handle;
 pub(crate) mod mesh_compute_templates;

@@ -927,37 +927,37 @@ fn recording_draw_diag_info_snapshots_bound_state() {
     rec.bound_rtv0_tex_id = Some(TextureId::new(11, 1));
     rec.stencil_ref = Some(0x5a);
     rec.graphics_pso = Some(BoundGraphicsPso::Vertex(Arc::new(
-        GraphicsPipelineTemplate {
-            root_signature: gantry_host_api::RootSignatureId::new(1, 0),
-            vs_words: Arc::new(Vec::new()),
-            ps_words: Arc::new(Vec::new()),
-            vertices: vec![gantry_host_api::pipeline::VertexElement {
+        GraphicsPipelineTemplate::new(
+            gantry_host_api::RootSignatureId::new(1, 0),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            vec![gantry_host_api::pipeline::VertexElement {
                 location: 0,
                 buffer_slot: 0,
                 offset: 0,
                 format: gantry_host_api::pipeline::VertexFormat::Uint32x2,
             }],
-            per_instance_slots: Vec::new(),
-            render_targets: vec![gantry_host_api::pipeline::RenderTargetState {
+            Vec::new(),
+            vec![gantry_host_api::pipeline::RenderTargetState {
                 format: Format::R8G8B8A8Unorm,
                 blend: gantry_host_api::pipeline::BlendState::alpha(),
                 write_mask: gantry_host_api::pipeline::ColorWriteMask::from_bits(0x7).unwrap(),
             }],
-            depth_format: Some(Format::D24UnormS8Uint),
-            depth: gantry_host_api::pipeline::DepthState::default()
+            Some(Format::D24UnormS8Uint),
+            gantry_host_api::pipeline::DepthState::default()
                 .with_stencil(gantry_host_api::pipeline::StencilState::default()),
-            raster: gantry_host_api::pipeline::RasterState {
+            gantry_host_api::pipeline::RasterState {
                 cull: gantry_host_api::pipeline::CullMode::Back,
                 front_face: gantry_host_api::pipeline::FrontFace::CounterClockwise,
                 ..Default::default()
             },
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(None),
-            fragment_subgroup_size: None,
-            owned_root_signature: None,
-            variants: crate::pipeline::GraphicsVariantCache::new(),
-        },
+            1,
+            PrimitiveTopology::TriangleList,
+            None,
+            None,
+            crate::pipeline::GraphicsVariantCache::new(),
+            None,
+        ),
     )));
     rec.bound_dsv = Some(TextureViewId::new(3, 0));
     rec.viewports.push(Viewport {
@@ -1821,25 +1821,25 @@ fn materialize_replay_copies_ops_and_cleans_up_on_error_and_reset() {
         .expect("rs");
     let vs_words = Arc::new(vec![0u32; 1]);
     let ps_words = Arc::new(vec![0u32; 1]);
-    let tmpl = GraphicsPipelineTemplate {
-        root_signature: rs_id,
+    let tmpl = GraphicsPipelineTemplate::new(
+        rs_id,
         vs_words,
         ps_words,
-        vertices: Vec::new(),
-        per_instance_slots: Vec::new(),
-        render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
+        Vec::new(),
+        Vec::new(),
+        vec![gantry_host_api::pipeline::RenderTargetState::new(
             Format::R8G8B8A8Unorm,
         )],
-        depth_format: None,
-        depth: gantry_host_api::pipeline::DepthState::default(),
-        raster: gantry_host_api::pipeline::RasterState::default(),
-        sample_count: 1,
-        base_topology: PrimitiveTopology::TriangleList,
-        vertex_subgroup_size: Mutex::new(None),
-        fragment_subgroup_size: None,
-        owned_root_signature: None,
-        variants: crate::pipeline::GraphicsVariantCache::new(),
-    };
+        None,
+        gantry_host_api::pipeline::DepthState::default(),
+        gantry_host_api::pipeline::RasterState::default(),
+        1,
+        PrimitiveTopology::TriangleList,
+        None,
+        None,
+        crate::pipeline::GraphicsVariantCache::new(),
+        None,
+    );
     let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
 
     let clear = [0.25f32, 0.5, 0.75, 1.0];
@@ -2797,25 +2797,25 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
     let vs_words = Arc::new(vec![0u32; 1]);
     let ps_words = Arc::new(vec![0u32; 1]);
     let cs_words = vec![0u32; 1];
-    let tmpl = GraphicsPipelineTemplate {
-        root_signature: rs_id,
+    let tmpl = GraphicsPipelineTemplate::new(
+        rs_id,
         vs_words,
         ps_words,
-        vertices: Vec::new(),
-        per_instance_slots: Vec::new(),
-        render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
+        Vec::new(),
+        Vec::new(),
+        vec![gantry_host_api::pipeline::RenderTargetState::new(
             Format::R8G8B8A8Unorm,
         )],
-        depth_format: None,
-        depth: gantry_host_api::pipeline::DepthState::default(),
-        raster: gantry_host_api::pipeline::RasterState::default(),
-        sample_count: 1,
-        base_topology: PrimitiveTopology::TriangleList,
-        vertex_subgroup_size: Mutex::new(None),
-        fragment_subgroup_size: None,
-        owned_root_signature: None,
-        variants: crate::pipeline::GraphicsVariantCache::new(),
-    };
+        None,
+        gantry_host_api::pipeline::DepthState::default(),
+        gantry_host_api::pipeline::RasterState::default(),
+        1,
+        PrimitiveTopology::TriangleList,
+        None,
+        None,
+        crate::pipeline::GraphicsVariantCache::new(),
+        None,
+    );
     let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
     let cs_pipe = host_dyn
         .create_compute_pipeline(&gantry_host_api::pipeline::ComputePipelineDesc::new(
@@ -6901,25 +6901,25 @@ fn make_topo_test_env(
     let rs_id = host_dyn
         .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
         .unwrap();
-    let tmpl = GraphicsPipelineTemplate {
-        root_signature: rs_id,
-        vs_words: Arc::new(vec![0u32; 1]),
-        ps_words: Arc::new(vec![0u32; 1]),
+    let tmpl = GraphicsPipelineTemplate::new(
+        rs_id,
+        Arc::new(vec![0u32; 1]),
+        Arc::new(vec![0u32; 1]),
         vertices,
         per_instance_slots,
-        render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
+        vec![gantry_host_api::pipeline::RenderTargetState::new(
             Format::R8G8B8A8Unorm,
         )],
-        depth_format: None,
-        depth: gantry_host_api::pipeline::DepthState::default(),
-        raster: gantry_host_api::pipeline::RasterState::default(),
-        sample_count: 1,
-        base_topology: PrimitiveTopology::TriangleList,
-        vertex_subgroup_size: Mutex::new(None),
-        fragment_subgroup_size: None,
-        owned_root_signature: None,
-        variants: crate::pipeline::GraphicsVariantCache::new(),
-    };
+        None,
+        gantry_host_api::pipeline::DepthState::default(),
+        gantry_host_api::pipeline::RasterState::default(),
+        1,
+        PrimitiveTopology::TriangleList,
+        None,
+        None,
+        crate::pipeline::GraphicsVariantCache::new(),
+        None,
+    );
     let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
     let rt_tex = host_dyn
         .create_texture(&gantry_host_api::resource::TextureDesc::texture_2d(
@@ -8474,25 +8474,25 @@ fn deferred_graphics_pipeline_failure_at_bind_latches_close_error_without_placeh
     let rs_id = host
         .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
         .expect("rs");
-    let tmpl = GraphicsPipelineTemplate {
-        root_signature: rs_id,
-        vs_words: Arc::new(vec![0u32; 1]),
-        ps_words: Arc::new(vec![0u32; 1]),
-        vertices: Vec::new(),
-        per_instance_slots: Vec::new(),
-        render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
+    let tmpl = GraphicsPipelineTemplate::new(
+        rs_id,
+        Arc::new(vec![0u32; 1]),
+        Arc::new(vec![0u32; 1]),
+        Vec::new(),
+        Vec::new(),
+        vec![gantry_host_api::pipeline::RenderTargetState::new(
             Format::R8G8B8A8Unorm,
         )],
-        depth_format: None,
-        depth: gantry_host_api::pipeline::DepthState::default(),
-        raster: gantry_host_api::pipeline::RasterState::default(),
-        sample_count: 1,
-        base_topology: PrimitiveTopology::TriangleList,
-        vertex_subgroup_size: Mutex::new(None),
-        fragment_subgroup_size: None,
-        owned_root_signature: None,
-        variants: crate::pipeline::GraphicsVariantCache::new(),
-    };
+        None,
+        gantry_host_api::pipeline::DepthState::default(),
+        gantry_host_api::pipeline::RasterState::default(),
+        1,
+        PrimitiveTopology::TriangleList,
+        None,
+        None,
+        crate::pipeline::GraphicsVariantCache::new(),
+        None,
+    );
     let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
     let PipelineKind::Graphics(shared) = &pso.state.kind else {
         panic!("expected graphics pipeline");
@@ -8783,29 +8783,29 @@ fn deferred_graphics_pso(
 ) -> ComPtr<crate::pipeline::ID3D12PipelineState> {
     crate::pipeline::new_graphics_pipeline(
         Arc::clone(host),
-        GraphicsPipelineTemplate {
-            root_signature: rs_id,
-            vs_words: Arc::new(vec![0x0723_0203, marker]),
-            ps_words: Arc::new(vec![0u32; 1]),
-            vertices: Vec::new(),
-            per_instance_slots: Vec::new(),
-            render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
+        GraphicsPipelineTemplate::new(
+            rs_id,
+            Arc::new(vec![0x0723_0203, marker]),
+            Arc::new(vec![0u32; 1]),
+            Vec::new(),
+            Vec::new(),
+            vec![gantry_host_api::pipeline::RenderTargetState::new(
                 Format::R8G8B8A8Unorm,
             )],
-            depth_format: None,
-            depth: gantry_host_api::pipeline::DepthState::default(),
-            raster: gantry_host_api::pipeline::RasterState::default(),
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(None),
-            fragment_subgroup_size: None,
+            None,
+            gantry_host_api::pipeline::DepthState::default(),
+            gantry_host_api::pipeline::RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            None,
+            None,
+            crate::pipeline::GraphicsVariantCache::new(),
             // An attached root-signature owner lets a topology-override variant compile at draw
             // time (ensure_graphics_variant).
-            owned_root_signature: Some(Arc::new(
+            Some(Arc::new(
                 crate::host_handle::OwnedRootSignature::new_detached(Arc::clone(host), rs_id),
             )),
-            variants: crate::pipeline::GraphicsVariantCache::new(),
-        },
+        ),
     )
 }
 
@@ -9805,6 +9805,359 @@ fn xbox_deferred_mesh_bda_and_psb_guards_use_resolved_metadata() {
         assert_eq!(pso.state.graphics_guard_flags(), (true, true));
     }
     // Rebinding the clean PSO clears them again (no stale flags from the previous binding).
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), clean.as_void_ptr()) };
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(!rec.graphics_pso_uses_unrooted_bda);
+        assert!(!rec.graphics_pso_uses_unbounded_psb_bitcast);
+    }
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deferred graphics SPIR-V translation (#783 Option A, stage 3)
+// ---------------------------------------------------------------------------------------------
+
+fn pending_graphics_pso(
+    host: &Arc<dyn HostGpu>,
+    cache: &Arc<crate::shader::ShaderCache>,
+    rs_id: gantry_host_api::RootSignatureId,
+    vs_bytes: &[u8],
+    ps_bytes: Option<&[u8]>,
+    max_spirv_words: usize,
+) -> ComPtr<crate::pipeline::ID3D12PipelineState> {
+    let rs_meta = crate::root_sig::NyrsRootSignature {
+        parameters: Vec::new(),
+        static_samplers: Vec::new(),
+    };
+    let rs_owner = Arc::new(crate::host_handle::OwnedRootSignature::new_detached(
+        Arc::clone(host),
+        rs_id,
+    ));
+    let render_targets = vec![gantry_host_api::pipeline::RenderTargetState::new(
+        Format::R8G8B8A8Unorm,
+    )];
+    let pending = crate::graphics_translation::PendingGraphicsTranslation {
+        vs_bytes: Arc::from(vs_bytes),
+        ps_bytes: ps_bytes.map(Arc::from),
+        rs_meta: rs_meta.clone(),
+        render_targets: render_targets.clone(),
+        ctx: crate::graphics_translation::GraphicsMaterializerContext {
+            shader_cache: Arc::clone(cache),
+            host: Arc::clone(host),
+            reaper: Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached()),
+            inline_sampler_root_sigs: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        },
+    };
+    let vs_digest = crate::compute_translation::raw_bytecode_digest(vs_bytes);
+    let ps_digest = ps_bytes.map(crate::compute_translation::raw_bytecode_digest);
+    crate::pipeline::new_graphics_pipeline_with_shared_template(
+        Arc::clone(host),
+        Arc::new(crate::pipeline::GraphicsPipelineTemplate::new_pending(
+            rs_id,
+            Some(rs_owner),
+            pending,
+            vs_digest,
+            ps_digest,
+            crate::pipeline::GraphicsPipelineState {
+                vertices: Vec::new(),
+                per_instance_slots: Vec::new(),
+                render_targets,
+                depth_format: None,
+                depth: gantry_host_api::pipeline::DepthState::default(),
+                raster: gantry_host_api::pipeline::RasterState::default(),
+                sample_count: 1,
+                base_topology: PrimitiveTopology::TriangleList,
+            },
+            max_spirv_words,
+            None,
+            crate::frame_inspect::PsoInspectMeta {
+                ordinal: None,
+                stage: "graphics",
+                depth_test: Some(false),
+                depth_write: Some(false),
+                blend0_enabled: Some(false),
+                write_mask0: Some(0xF),
+            },
+        )),
+        rs_meta.parameters,
+    )
+}
+
+fn graphics_template_of_pso(
+    pso: &crate::pipeline::ID3D12PipelineState,
+) -> Arc<crate::pipeline::GraphicsPipelineTemplate> {
+    match &pso.state.kind {
+        crate::pipeline::PipelineKind::Graphics(t) => Arc::clone(t),
+        _ => panic!("expected graphics pipeline"),
+    }
+}
+
+#[test]
+fn xbox_deferred_graphics_translation_failures_latch_skip_cleanly_and_recover() {
+    use crate::trace::{classify_shader_bridge_error, snapshot_gpu_execution_milestones};
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let cache = Arc::new(crate::shader::ShaderCache::new());
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+
+    let good_vs = spirv_bytes(&[0x0723_0203, 0x0001_0600, 1, 1, 0]);
+    let good_ps = spirv_bytes(&[0x0723_0203, 0x0001_0600, 9, 1, 0]);
+    let malformed = b"this is not a shader blob".to_vec();
+    let big = spirv_bytes(&[0x0723_0203, 0x0001_0600, 2, 1, 0, 0x0001_0000]);
+
+    let expected_malformed = |stage| {
+        crate::shader::ShaderCache::new()
+            .get_or_compile_with_root_info_and_budget(&malformed, stage, None, 0)
+            .err()
+            .map(|e| classify_shader_bridge_error(&e).1)
+            .expect("malformed shader must not translate")
+    };
+    let budget = crate::compute_translation::COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR;
+
+    let good = pending_graphics_pso(&host_dyn, &cache, rs_id, &good_vs, Some(&good_ps), 5);
+    let bad_vs = pending_graphics_pso(&host_dyn, &cache, rs_id, &malformed, Some(&good_ps), 5);
+    let bad_ps = pending_graphics_pso(&host_dyn, &cache, rs_id, &good_vs, Some(&malformed), 5);
+    let over_vs = pending_graphics_pso(&host_dyn, &cache, rs_id, &big, Some(&good_ps), 5);
+    let over_ps = pending_graphics_pso(&host_dyn, &cache, rs_id, &good_vs, Some(&big), 5);
+    let good_t = graphics_template_of_pso(&good);
+    assert_eq!(cache.stats().misses, 0);
+    assert!(good_t.is_translation_pending() && good_t.retains_raw_bytecode());
+
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        true,
+    );
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr()) };
+    assert_eq!(host.graphics_create_calls.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        cl.state.recording.lock().unwrap().graphics_pso,
+        Some(BoundGraphicsPso::Vertex(_))
+    ));
+    assert_eq!(cache.stats().misses, 2);
+    assert!(good_t.resolved().is_some());
+    assert!(!good_t.is_translation_pending());
+    assert!(!good_t.retains_raw_bytecode());
+
+    let before = snapshot_gpu_execution_milestones();
+    for (bad, reason) in [
+        (
+            &bad_vs,
+            expected_malformed(gantry_host_api::pipeline::ShaderStage::Vertex),
+        ),
+        (
+            &bad_ps,
+            expected_malformed(gantry_host_api::pipeline::ShaderStage::Fragment),
+        ),
+        (&over_vs, budget),
+        (&over_ps, budget),
+    ] {
+        let tmpl = graphics_template_of_pso(bad);
+        let mut after_first = None;
+        for round in 0..3 {
+            unsafe {
+                cmd_set_pipeline_state(cl.as_void_ptr(), bad.as_void_ptr());
+                cmd_draw_instanced(cl.as_void_ptr(), 3, 1, 0, 0);
+            }
+            {
+                let rec = cl.state.recording.lock().unwrap();
+                let info = rec.unavailable_graphics_pso.expect("unavailable PSO bound");
+                assert_eq!(info.stage, crate::trace::PsoTraceStage::Vertex);
+                assert_eq!(info.reason, reason);
+                assert!(rec.graphics_pso.is_none());
+                assert!(rec.bound_graphics_variant.is_none());
+                assert!(rec.graphics_root.pso_params.is_none());
+                assert!(rec.last_error.is_none());
+            }
+            if round == 0 {
+                after_first = Some(cache.stats());
+            }
+        }
+        let s0 = after_first.unwrap();
+        let s1 = cache.stats();
+        assert_eq!((s1.hits, s1.misses), (s0.hits, s0.misses));
+        assert!(!tmpl.is_variant_materialized(PrimitiveTopology::TriangleList));
+        assert!(tmpl.resolved().is_none());
+        assert!(!tmpl.is_translation_pending());
+        assert!(!tmpl.retains_raw_bytecode());
+    }
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(delta.unavailable_pso_draws_skipped >= 12);
+    assert!(delta.pso.deferred_create_errors >= 4);
+    assert_eq!(host.graphics_create_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(replay_draw_op_count(&host, &cl), 0);
+
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr()) };
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(rec.unavailable_graphics_pso.is_none());
+        assert!(matches!(
+            rec.graphics_pso,
+            Some(BoundGraphicsPso::Vertex(_))
+        ));
+    }
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+
+    // Windows-origin stays fail-closed.
+    let win = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        false,
+    );
+    unsafe { cmd_set_pipeline_state(win.as_void_ptr(), bad_vs.as_void_ptr()) };
+    assert_eq!(win.state.last_recorded_error_op(), Some("SetPipelineState"));
+    assert_eq!(unsafe { cmd_close(win.as_void_ptr()) }, E_FAIL);
+}
+
+#[test]
+fn xbox_deferred_graphics_ensure_variant_failure_degrades_cleanly() {
+    use crate::trace::snapshot_gpu_execution_milestones;
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let cache = Arc::new(crate::shader::ShaderCache::new());
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let big = spirv_bytes(&[0x0723_0203, 0x0001_0600, 3, 1, 0, 0x0001_0000]);
+    let good_ps = spirv_bytes(&[0x0723_0203, 0x0001_0600, 4, 1, 0]);
+    let over_vs = pending_graphics_pso(&host_dyn, &cache, rs_id, &big, Some(&good_ps), 5);
+    let tmpl = graphics_template_of_pso(&over_vs);
+
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        true,
+    );
+    let before = snapshot_gpu_execution_milestones();
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        let cmd = rec
+            .ensure_segment_kind(&*host_dyn, CommandListKind::Graphics)
+            .expect("segment");
+        rec.graphics_pso = Some(BoundGraphicsPso::Vertex(Arc::clone(&tmpl)));
+        rec.topology = Some(PrimitiveTopology::TriangleStrip);
+        assert!(!rec.ensure_graphics_variant(&*host_dyn, cmd));
+        let info = rec.unavailable_graphics_pso.expect("unavailable PSO");
+        assert_eq!(
+            info.reason,
+            crate::compute_translation::COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR
+        );
+        assert!(rec.graphics_pso.is_none());
+        assert!(rec.last_error.is_none());
+    }
+    assert!(!tmpl.is_translation_pending());
+    assert!(!tmpl.retains_raw_bytecode());
+    unsafe { cmd_draw_instanced(cl.as_void_ptr(), 3, 1, 0, 0) };
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(delta.unavailable_pso_draws_skipped >= 1);
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+}
+
+#[test]
+fn xbox_deferred_graphics_transient_host_failure_retries_without_retranslating() {
+    let host = Arc::new(ReplayTestHost::new());
+    host.pipeline_failure_transient
+        .store(true, Ordering::Relaxed);
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let cache = Arc::new(crate::shader::ShaderCache::new());
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let pso = pending_graphics_pso(
+        &host_dyn,
+        &cache,
+        rs_id,
+        &spirv_bytes(&[0x0723_0203, 0x0001_0600, 5, 1, 0]),
+        Some(&spirv_bytes(&[0x0723_0203, 0x0001_0600, 6, 1, 0])),
+        0,
+    );
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        true,
+    );
+
+    host.fail_graphics_pipeline.store(true, Ordering::Relaxed);
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+    let info = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .unavailable_graphics_pso
+        .expect("transient failure degrades on Xbox");
+    assert_eq!(info.reason, "out_of_memory");
+    assert_eq!(cache.stats().misses, 2);
+    let hits_after_first = cache.stats().hits;
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+    assert_eq!(host.graphics_create_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(cache.stats().misses, 2);
+    assert_eq!(cache.stats().hits, hits_after_first);
+
+    host.fail_graphics_pipeline.store(false, Ordering::Relaxed);
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+    assert_eq!(host.graphics_create_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(cache.stats().misses, 2);
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(rec.unavailable_graphics_pso.is_none());
+        assert!(matches!(
+            rec.graphics_pso,
+            Some(BoundGraphicsPso::Vertex(_))
+        ));
+    }
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+}
+
+#[test]
+fn xbox_deferred_graphics_bda_and_psb_guards_use_resolved_metadata() {
+    use crate::pipeline::tests::{
+        clean_compute_spirv_for_tests, unrooted_bda_compute_spirv_for_tests,
+    };
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let cache = Arc::new(crate::shader::ShaderCache::new());
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let clean_spv = spirv_bytes(&clean_compute_spirv_for_tests());
+    let bda = spirv_bytes(&unrooted_bda_compute_spirv_for_tests());
+    let clean = pending_graphics_pso(&host_dyn, &cache, rs_id, &clean_spv, Some(&clean_spv), 0);
+    let bda_ps = pending_graphics_pso(&host_dyn, &cache, rs_id, &clean_spv, Some(&bda), 0);
+    let bda_vs = pending_graphics_pso(&host_dyn, &cache, rs_id, &bda, Some(&clean_spv), 0);
+    for pso in [&clean, &bda_ps, &bda_vs] {
+        assert!(!pso.state.uses_unrooted_bda && !pso.state.uses_unbounded_psb_bitcast);
+        assert_eq!(pso.state.graphics_guard_flags(), (false, false));
+    }
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        true,
+    );
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), clean.as_void_ptr()) };
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(matches!(
+            rec.graphics_pso,
+            Some(BoundGraphicsPso::Vertex(_))
+        ));
+        assert!(!rec.graphics_pso_uses_unrooted_bda);
+        assert!(!rec.graphics_pso_uses_unbounded_psb_bitcast);
+    }
+    for pso in [&bda_ps, &bda_vs] {
+        unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(matches!(
+            rec.graphics_pso,
+            Some(BoundGraphicsPso::Vertex(_))
+        ));
+        assert!(rec.graphics_pso_uses_unrooted_bda);
+        assert!(rec.graphics_pso_uses_unbounded_psb_bitcast);
+        assert_eq!(pso.state.graphics_guard_flags(), (true, true));
+    }
     unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), clean.as_void_ptr()) };
     {
         let rec = cl.state.recording.lock().unwrap();

@@ -468,23 +468,23 @@ impl UsageFx {
     }
 
     fn graphics(&self, ps_marker: u32) -> GraphicsPipelineTemplate {
-        GraphicsPipelineTemplate {
-            root_signature: self.rs,
-            vs_words: Arc::new(vec![SPIRV_MAGIC, 1]),
-            ps_words: Arc::new(vec![SPIRV_MAGIC, ps_marker]),
-            vertices: Vec::new(),
-            per_instance_slots: Vec::new(),
-            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
-            depth_format: None,
-            depth: DepthState::default(),
-            raster: RasterState::default(),
-            sample_count: 1,
-            base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Mutex::new(None),
-            fragment_subgroup_size: None,
-            variants: crate::pipeline::GraphicsVariantCache::new(),
-            owned_root_signature: Some(Arc::clone(&self.owner)),
-        }
+        GraphicsPipelineTemplate::new(
+            self.rs,
+            Arc::new(vec![SPIRV_MAGIC, 1]),
+            Arc::new(vec![SPIRV_MAGIC, ps_marker]),
+            Vec::new(),
+            Vec::new(),
+            vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            None,
+            DepthState::default(),
+            RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            None,
+            None,
+            crate::pipeline::GraphicsVariantCache::new(),
+            Some(Arc::clone(&self.owner)),
+        )
     }
 }
 
@@ -594,7 +594,6 @@ fn usage_digest_covers_fixed_function_state_and_variant() {
         base,
         digest_of(&|t| t.depth_format = Some(Format::D32Float))
     );
-    assert_ne!(base, digest_of(&|t| t.fragment_subgroup_size = Some(32)));
     assert_ne!(base, digest_of(&|t| t.per_instance_slots = vec![1]));
 
     let k_list = PipelineUsageKey::graphics(base, PrimitiveTopology::TriangleList);
@@ -924,7 +923,11 @@ fn drain_order(pool: &PipelinePrewarmPool) -> Vec<String> {
     while let Some(job) = pool.pop_next_for_test() {
         order.push(match job {
             PrewarmTarget::Graphics(t, topology) => {
-                format!("gfx:{}:{}", t.ps_words[1], topology_code(topology))
+                format!(
+                    "gfx:{}:{}",
+                    t.ps_words().expect("born-resolved")[1],
+                    topology_code(topology)
+                )
             }
             PrewarmTarget::Mesh(t) => format!("mesh:{}", t.ms_words().expect("born-resolved")[1]),
             PrewarmTarget::Compute(t) => format!("compute:{}", t.cs_words().expect("resolved")[1]),
