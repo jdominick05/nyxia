@@ -550,9 +550,14 @@ impl UsageSlot {
     }
 
     fn note_prewarm_compiled(&self) {
-        // Prewarmed after the first bind (prev has BOUND) is not "before bind": count nothing.
-        if self.state.fetch_or(SLOT_PREWARMED, Ordering::AcqRel) == 0 {
-            crate::trace::record_usage_journal_prewarm_compiled();
+        // Raise the unused gauge BEFORE publishing the PREWARMED bit: a first bind that observes
+        // the bit then decrements a gauge that is already counted, so the saturating decrement
+        // can never run against a still-zero gauge and leak a +1.
+        crate::trace::record_usage_journal_prewarm_compiled();
+        if self.state.fetch_or(SLOT_PREWARMED, Ordering::AcqRel) != 0 {
+            // Already prewarmed (a repeat job) or already bound first: this compile is not a new
+            // "prewarmed, not yet bound" pipeline, so take the speculative increment back.
+            crate::trace::record_usage_journal_prewarm_revoked();
         }
     }
 }
@@ -687,11 +692,11 @@ impl PipelineUsageJournal {
     }
 
     /// Mark the journal dirty (also the recovery path after a failed save).
+    ///
+    /// The store is unconditional on purpose: skipping it when a stale relaxed load still reads
+    /// `true` could lose a bind that a racing checkpoint's `swap(false)` + snapshot did not see.
     pub fn mark_dirty(&self) {
-        // Load first: the common already-dirty case must not write the shared cache line.
-        if !self.dirty.load(Ordering::Relaxed) {
-            self.dirty.store(true, Ordering::Release);
-        }
+        self.dirty.store(true, Ordering::Release);
     }
 
     /// Record one bind of `key` directly (callers without a template: diagnostics and tests).
@@ -727,34 +732,48 @@ impl PipelineUsageJournal {
     /// Session-local observations (variants bound at least once).
     #[must_use]
     pub fn observations(&self) -> Vec<UsageObservation> {
+        self.collect_observations().0
+    }
+
+    /// Observations plus whether any bound slot is still between its first-bind counter
+    /// increment and its sequence-number store (so a snapshot cannot include it yet).
+    fn collect_observations(&self) -> (Vec<UsageObservation>, bool) {
         let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-        slots
+        let mut in_flight = false;
+        let observed = slots
             .iter()
             .filter_map(|(key, slot)| {
                 let binds = slot.binds.load(Ordering::Acquire);
                 let first_seq = slot.first_seq.load(Ordering::Acquire);
-                // A slot between its 0 -> 1 bind transition and its sequence store is picked up
-                // by the next checkpoint (the recorder re-marks the journal dirty afterwards).
-                (binds > 0 && first_seq != SEQ_UNSET).then_some(UsageObservation {
+                if binds > 0 && first_seq == SEQ_UNSET {
+                    in_flight = true;
+                    return None;
+                }
+                (binds > 0).then_some(UsageObservation {
                     key: *key,
                     stage: slot.stage,
                     first_seq,
                     binds,
                 })
             })
-            .collect()
+            .collect();
+        (observed, in_flight)
     }
 
     /// Serialize the merged history if anything changed since the last call, clearing the dirty
     /// flag. Callers persist the bytes atomically and call [`Self::mark_dirty`] if the write
     /// fails. Merging is always against the immutable loaded baseline, so repeated checkpoints
-    /// within a session never double count.
+    /// within a session never double count. A first bind that is still in flight re-marks the
+    /// journal dirty so the next checkpoint picks it up.
     #[must_use]
     pub fn take_save_bytes(&self) -> Option<Vec<u8>> {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return None;
         }
-        let observed = self.observations();
+        let (observed, in_flight) = self.collect_observations();
+        if in_flight {
+            self.mark_dirty();
+        }
         if observed.is_empty() {
             return None;
         }

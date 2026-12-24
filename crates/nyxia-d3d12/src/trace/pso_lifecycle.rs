@@ -402,6 +402,17 @@ impl PsoLifecycleCounters {
     pub fn add_usage_journal_prewarmed_before_bind(&self) {
         self.usage_journal_prewarmed_before_bind
             .fetch_add(1, Ordering::Relaxed);
+        self.sub_usage_journal_prewarmed_unused();
+    }
+
+    /// Take back one speculative [`Self::add_usage_journal_prewarm_compiled`] increment (the
+    /// compile turned out to be a repeat, or the pipeline was already bound).
+    pub fn add_usage_journal_prewarm_revoked(&self) {
+        self.sub_usage_journal_prewarmed_unused();
+    }
+
+    /// Saturating decrement of the prewarmed-but-unused gauge.
+    fn sub_usage_journal_prewarmed_unused(&self) {
         let mut current = self.usage_journal_prewarmed_unused.load(Ordering::Relaxed);
         while current > 0 {
             match self.usage_journal_prewarmed_unused.compare_exchange_weak(
@@ -606,6 +617,13 @@ pub fn record_usage_journal_prewarm_compiled() {
     gpu_execution_milestones()
         .pso
         .add_usage_journal_prewarm_compiled();
+}
+
+/// Take back one speculative prewarm-compiled gauge increment.
+pub fn record_usage_journal_prewarm_revoked() {
+    gpu_execution_milestones()
+        .pso
+        .add_usage_journal_prewarm_revoked();
 }
 
 /// A journal-prewarmed pipeline was bound for the first time.

@@ -1210,3 +1210,72 @@ fn runtime_context_attaches_the_journal_before_any_pipeline() {
         !usage_journal_disabled()
     );
 }
+
+#[test]
+fn in_flight_first_bind_keeps_the_journal_dirty_until_it_is_observable() {
+    let j = journal(Vec::new(), 8);
+    let slot = j.slot_for(key(1, 0), UsageStage::Compute).expect("slot");
+    j.mark_dirty();
+    // A racing recorder has incremented the bind counter (0 -> 1) but not yet stored the
+    // first-bind sequence number: the snapshot cannot include it, so it must not be lost.
+    slot.binds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    assert!(j.take_save_bytes().is_none());
+    assert!(
+        j.is_dirty(),
+        "an in-flight first bind re-marks the journal dirty"
+    );
+    slot.first_seq
+        .store(0, std::sync::atomic::Ordering::Release);
+    let saved = decode_usage_file(&j.take_save_bytes().expect("now observable")).unwrap();
+    assert_eq!(saved.entries.len(), 1);
+    assert_eq!(saved.entries[0].bind_count, 1);
+    assert!(!j.is_dirty());
+}
+
+#[test]
+fn mark_dirty_is_unconditional_so_a_racing_checkpoint_cannot_swallow_it() {
+    let j = journal(Vec::new(), 8);
+    assert!(j.record_bind(key(1, 0), UsageStage::Compute));
+    assert!(j.take_save_bytes().is_some());
+    assert!(!j.is_dirty());
+    // Every bind re-publishes the flag after a checkpoint cleared it.
+    assert!(j.record_bind(key(1, 0), UsageStage::Compute));
+    assert!(j.is_dirty());
+    assert!(j.take_save_bytes().is_some());
+}
+
+#[test]
+fn concurrent_prewarm_and_first_bind_never_leak_the_unused_gauge() {
+    let _guard = telemetry_guard();
+    let j = journal(Vec::new(), 8);
+    let before = pso_snapshot();
+    let rounds = 2000u64;
+    for _ in 0..rounds {
+        let slot = Arc::new(UsageSlot::new(UsageStage::Compute));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let prewarm = {
+            let (slot, barrier) = (Arc::clone(&slot), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                slot.note_prewarm_compiled();
+            })
+        };
+        let bind = {
+            let (slot, barrier, j) = (Arc::clone(&slot), Arc::clone(&barrier), Arc::clone(&j));
+            std::thread::spawn(move || {
+                barrier.wait();
+                slot.note_bind(&j);
+            })
+        };
+        prewarm.join().unwrap();
+        bind.join().unwrap();
+    }
+    let after = pso_snapshot();
+    assert_eq!(
+        after.usage_journal_prewarmed_unused, before.usage_journal_prewarmed_unused,
+        "whichever side won each race, the prewarmed-but-unused gauge settles back to its start"
+    );
+    let hits =
+        after.usage_journal_prewarmed_before_bind - before.usage_journal_prewarmed_before_bind;
+    assert!(hits <= rounds, "at most one prewarm hit per slot");
+}
