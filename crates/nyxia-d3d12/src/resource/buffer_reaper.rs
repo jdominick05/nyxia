@@ -130,21 +130,43 @@ impl DeviceTimeline {
         reaper: &Arc<ScratchBufferReaper>,
         ticket: u64,
     ) {
-        let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(count) = epochs.active.get_mut(&epoch) {
-            if *count <= 1 {
-                epochs.active.remove(&epoch);
-            } else {
-                *count -= 1;
+        let to_prune: Vec<(u64, Weak<ScratchBufferReaper>, u64)> = {
+            let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(count) = epochs.active.get_mut(&epoch) {
+                if *count <= 1 {
+                    epochs.active.remove(&epoch);
+                } else {
+                    *count -= 1;
+                }
             }
-        }
-        epochs
-            .in_flight
-            .retain(|(_, weak, _)| weak.strong_count() > 0);
-        if ticket > 0 {
             epochs
                 .in_flight
-                .push((epoch, Arc::downgrade(reaper), ticket));
+                .retain(|(_, weak, _)| weak.strong_count() > 0);
+            let snapshot = epochs.in_flight.clone();
+            if ticket > 0 {
+                epochs
+                    .in_flight
+                    .push((epoch, Arc::downgrade(reaper), ticket));
+            }
+            snapshot
+        };
+        if to_prune.is_empty() {
+            return;
+        }
+        let mut completed: Vec<(u64, u64)> = Vec::new();
+        for (e, weak, t) in to_prune {
+            let Some(r) = weak.upgrade() else {
+                continue;
+            };
+            if matches!(r.is_ticket_completed(t), Ok(true)) {
+                completed.push((e, t));
+            }
+        }
+        if !completed.is_empty() {
+            let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+            epochs.in_flight.retain(|(e, weak, t)| {
+                weak.strong_count() > 0 && !completed.iter().any(|(ce, ct)| *ce == *e && *ct == *t)
+            });
         }
     }
 
@@ -1810,5 +1832,57 @@ mod tests {
         assert_eq!(pins_dropped.load(Ordering::Acquire), expected_bufs);
         assert_eq!(allocs_freed.load(Ordering::Acquire), expected_bufs * 2);
         assert_eq!(host.wait_idles.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn transition_epoch_to_submitted_prunes_completed_entries_without_retirements() {
+        let host = Arc::new(CountingHost::new());
+        host.hold_fence_at_override.store(true, Ordering::Release);
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let fence = host.create_fence(0).unwrap();
+        let timeline = Arc::new(DeviceTimeline::new());
+        let reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&host_dyn), fence));
+        timeline.register_queue(&reaper);
+
+        // First two submissions remain in flight while fence is at 0.
+        let e1 = timeline.pin_recording_epoch();
+        reaper.record_submitted(1);
+        timeline.transition_epoch_to_submitted(e1, &reaper, 1);
+
+        let e2 = timeline.pin_recording_epoch();
+        reaper.record_submitted(2);
+        timeline.transition_epoch_to_submitted(e2, &reaper, 2);
+        assert_eq!(timeline.epochs.lock().unwrap().in_flight.len(), 2);
+
+        // Advance fence past ticket 1; transitioning e3 must opportunistically prune e1 while
+        // keeping uncompleted e2 and newly submitted e3.
+        host.advance_fence(fence, 1);
+        let e3 = timeline.pin_recording_epoch();
+        reaper.record_submitted(3);
+        timeline.transition_epoch_to_submitted(e3, &reaper, 3);
+        let remaining: Vec<u64> = timeline
+            .epochs
+            .lock()
+            .unwrap()
+            .in_flight
+            .iter()
+            .map(|(e, _, _)| *e)
+            .collect();
+        assert_eq!(remaining, vec![e2, e3]);
+
+        // Advance fence past tickets 2 and 3; transitioning e4 prunes both e2 and e3.
+        host.advance_fence(fence, 3);
+        let e4 = timeline.pin_recording_epoch();
+        reaper.record_submitted(4);
+        timeline.transition_epoch_to_submitted(e4, &reaper, 4);
+        let remaining: Vec<u64> = timeline
+            .epochs
+            .lock()
+            .unwrap()
+            .in_flight
+            .iter()
+            .map(|(e, _, _)| *e)
+            .collect();
+        assert_eq!(remaining, vec![e4]);
     }
 }
