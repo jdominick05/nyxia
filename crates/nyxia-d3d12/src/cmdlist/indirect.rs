@@ -377,7 +377,7 @@ fn execute_single_arg_graphics(
         );
         return;
     };
-    if let Err(reason) = rec.flush_graphics_root(host, cmd) {
+    if let Err(reason) = rec.flush_graphics_root(&obj.state.host, cmd) {
         if terminal == IndirectArgumentDesc::DispatchMesh {
             crate::trace::record_mesh_draw_skipped();
         }
@@ -567,7 +567,7 @@ fn execute_single_arg_dispatch(
         );
         return;
     };
-    if let Err(reason) = rec.flush_compute_root(host, cmd) {
+    if let Err(reason) = rec.flush_compute_root(&obj.state.host, cmd) {
         reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
         return;
     }
@@ -1311,7 +1311,7 @@ fn execute_multi_arg_cpu_expanded(
                         );
                         return;
                     };
-                    if let Err(reason) = rec.flush_graphics_root(host, cmd) {
+                    if let Err(reason) = rec.flush_graphics_root(&obj.state.host, cmd) {
                         crate::trace::record_mesh_draw_skipped();
                         reject_indirect(action_kind, reason, max_command_count, false);
                         return;

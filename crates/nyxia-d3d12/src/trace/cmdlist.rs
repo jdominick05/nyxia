@@ -886,6 +886,20 @@ pub struct RootFlushTableDiag {
     pub pso_ranges: Option<usize>,
     /// Total descriptor count declared on the bound pipeline's root signature, if a table.
     pub pso_descs: Option<u64>,
+    /// Bound PSO ordinal when known (opaque creation ordinal, never a pointer/address).
+    pub pso_ordinal: Option<u64>,
+    /// Number of empty descriptor slots scanned in the failing table range.
+    pub empty_slots: u32,
+    /// Number of buffer descriptor slots scanned in the failing table range.
+    pub buffer_slots: u32,
+    /// Number of texture SRV descriptor slots scanned in the failing table range.
+    pub tex_slots: u32,
+    /// Number of storage-texture UAV descriptor slots scanned in the failing table range.
+    pub storage_tex_slots: u32,
+    /// Number of sampler descriptor slots scanned in the failing table range.
+    pub sampler_slots: u32,
+    /// Table-relative index of the first texture or storage-texture slot, if any.
+    pub first_tex_slot: Option<u32>,
 }
 
 /// Pure formatter for a deferred root-flush error trace line.
@@ -931,6 +945,27 @@ pub fn format_cmdlist_root_flush_table_err_trace(
             let _ = write!(&mut out, " pso_descs={n}");
         }
         None => out.push_str(" pso_descs=none"),
+    }
+    match diag.pso_ordinal {
+        Some(n) => {
+            let _ = write!(&mut out, " pso_ord={n}");
+        }
+        None => out.push_str(" pso_ord=none"),
+    }
+    let _ = write!(
+        &mut out,
+        " empty={} buf={} tex={} stex={} samp={}",
+        diag.empty_slots,
+        diag.buffer_slots,
+        diag.tex_slots,
+        diag.storage_tex_slots,
+        diag.sampler_slots,
+    );
+    match diag.first_tex_slot {
+        Some(n) => {
+            let _ = write!(&mut out, " first_tex={n}");
+        }
+        None => out.push_str(" first_tex=none"),
     }
     out
 }

@@ -406,6 +406,67 @@ fn pso_param_table_diag(
     }
 }
 
+/// Privacy-safe bounded scan of descriptor-slot kinds inside a failing table range.
+///
+/// Called only when `d3d12_trace_enabled()` is true and a root-table flush fails. Counts slot
+/// kinds and records the table-relative index of the first texture or storage-texture slot; never
+/// inspects or emits absolute addresses.
+fn scan_table_slot_summary(
+    heap: &HeapEntry,
+    ranges: &[DescriptorRange],
+) -> (u32, u32, u32, u32, u32, Option<u32>) {
+    const MAX_SCAN: usize = 4096;
+    let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+    let mut empty = 0u32;
+    let mut buffer = 0u32;
+    let mut tex = 0u32;
+    let mut storage_tex = 0u32;
+    let mut sampler = 0u32;
+    let mut first_tex_slot: Option<u32> = None;
+    let mut budget = MAX_SCAN;
+    let mut table_slot = 0u32;
+    for r in ranges {
+        if budget == 0 {
+            break;
+        }
+        let start = r.first as usize;
+        let want = (r.count as usize).min(budget);
+        let end = start.saturating_add(want).min(slots.len());
+        if start < end {
+            for (i, slot) in slots[start..end].iter().enumerate() {
+                let rel = table_slot.saturating_add(i as u32);
+                match slot {
+                    CpuDescriptorSlot::Empty => empty = empty.saturating_add(1),
+                    CpuDescriptorSlot::Shader(Descriptor::Buffer(_)) => {
+                        buffer = buffer.saturating_add(1);
+                    }
+                    CpuDescriptorSlot::Shader(Descriptor::Texture(_)) => {
+                        tex = tex.saturating_add(1);
+                        if first_tex_slot.is_none() {
+                            first_tex_slot = Some(rel);
+                        }
+                    }
+                    CpuDescriptorSlot::Shader(Descriptor::StorageTexture(_)) => {
+                        storage_tex = storage_tex.saturating_add(1);
+                        if first_tex_slot.is_none() {
+                            first_tex_slot = Some(rel);
+                        }
+                    }
+                    CpuDescriptorSlot::Shader(
+                        Descriptor::Sampler(_) | Descriptor::SamplerEx(_),
+                    ) => {
+                        sampler = sampler.saturating_add(1);
+                    }
+                    _ => {}
+                }
+            }
+            budget -= end - start;
+        }
+        table_slot = table_slot.saturating_add(r.count);
+    }
+    (empty, buffer, tex, storage_tex, sampler, first_tex_slot)
+}
+
 #[derive(Default)]
 pub(super) struct PhaseRootState {
     pub(super) bound: bool,
@@ -444,7 +505,7 @@ impl PhaseRootState {
         phase_name: &'static str,
         replay_ops: &mut Vec<ReplayOp>,
     ) -> GpuResult<()> {
-        self.replay_with_bound_tables(host, cmd, phase_name, replay_ops, None)
+        self.replay_with_bound_tables(host, cmd, phase_name, replay_ops, None, None)
     }
 
     pub(super) fn replay_with_bound_tables(
@@ -454,6 +515,7 @@ impl PhaseRootState {
         phase_name: &'static str,
         replay_ops: &mut Vec<ReplayOp>,
         mut bound_table_ranges: Option<&mut Vec<(Arc<HeapEntry>, u32, u32)>>,
+        pso_ordinal: Option<u64>,
     ) -> GpuResult<()> {
         let mut first_err: Option<gantry_host_api::GpuError> = None;
         for (&param, words) in &self.constants {
@@ -533,30 +595,48 @@ impl PhaseRootState {
             } else {
                 Cow::Borrowed(&bound.ranges)
             };
-            let make_table_diag = || {
+            let emit_table_err = |e: &gantry_host_api::GpuError| {
+                if !crate::trace::d3d12_trace_enabled() {
+                    return;
+                }
                 let bound_descs: u64 = effective_ranges
                     .iter()
                     .fold(0u64, |acc, r| acc.saturating_add(u64::from(r.count)));
                 let (pso_kind, pso_ranges, pso_descs) = pso_param_table_diag(pso_params, param);
-                crate::trace::RootFlushTableDiag {
+                let (
+                    empty_slots,
+                    buffer_slots,
+                    tex_slots,
+                    storage_tex_slots,
+                    sampler_slots,
+                    first_tex_slot,
+                ) = scan_table_slot_summary(&bound.heap, effective_ranges.as_ref());
+                let diag = crate::trace::RootFlushTableDiag {
                     heap_kind: heap_kind_token(bound.heap.desc.ty),
                     bound_ranges: effective_ranges.len(),
                     bound_descs,
                     pso_kind,
                     pso_ranges,
                     pso_descs,
-                }
+                    pso_ordinal,
+                    empty_slots,
+                    buffer_slots,
+                    tex_slots,
+                    storage_tex_slots,
+                    sampler_slots,
+                    first_tex_slot,
+                };
+                crate::trace::trace_cmdlist_root_flush_table_err(
+                    phase_name,
+                    param,
+                    crate::trace::classify_host_pipeline_error(e),
+                    &diag,
+                );
             };
             if let Err(e) =
                 ensure_table_ranges_written(host, &bound.heap, effective_ranges.as_ref())
             {
-                let diag = make_table_diag();
-                crate::trace::trace_cmdlist_root_flush_table_err(
-                    phase_name,
-                    param,
-                    crate::trace::classify_host_pipeline_error(&e),
-                    &diag,
-                );
+                emit_table_err(&e);
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -570,13 +650,7 @@ impl PhaseRootState {
                     ranges: effective_ranges.into_owned(),
                 }),
                 Err(e) => {
-                    let diag = make_table_diag();
-                    crate::trace::trace_cmdlist_root_flush_table_err(
-                        phase_name,
-                        param,
-                        crate::trace::classify_host_pipeline_error(&e),
-                        &diag,
-                    );
+                    emit_table_err(&e);
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -1125,7 +1199,7 @@ impl Recording {
 
     pub(super) fn flush_graphics_root(
         &mut self,
-        host: &dyn HostGpu,
+        host: &Arc<dyn HostGpu>,
         cmd: CommandListId,
     ) -> Result<(), &'static str> {
         if self.graphics_pso.is_none() {
@@ -1134,13 +1208,20 @@ impl Recording {
         if !self.graphics_root.dirty {
             return Ok(());
         }
+        let pso_ordinal = if crate::trace::d3d12_trace_enabled() {
+            self.bound_graphics_variant
+                .and_then(|id| crate::frame_inspect::lookup_graphics_pso_ordinal(host, id))
+        } else {
+            None
+        };
         let mut ops = Vec::new();
         let res = self.graphics_root.replay_with_bound_tables(
-            host,
+            &**host,
             cmd,
             "graphics",
             &mut ops,
             Some(&mut self.bound_table_ranges),
+            pso_ordinal,
         );
         if let Some(seg) = self.segments.last_mut() {
             seg.replay_ops.extend(ops);
@@ -1157,7 +1238,7 @@ impl Recording {
 
     pub(super) fn flush_compute_root(
         &mut self,
-        host: &dyn HostGpu,
+        host: &Arc<dyn HostGpu>,
         cmd: CommandListId,
     ) -> Result<(), &'static str> {
         if self.compute_pso.is_none() {
@@ -1166,13 +1247,21 @@ impl Recording {
         if !self.compute_root.dirty {
             return Ok(());
         }
+        let pso_ordinal = if crate::trace::d3d12_trace_enabled() {
+            self.compute_pso
+                .as_ref()
+                .and_then(|p| crate::frame_inspect::lookup_compute_pso_ordinal(host, p.id()))
+        } else {
+            None
+        };
         let mut ops = Vec::new();
         let res = self.compute_root.replay_with_bound_tables(
-            host,
+            &**host,
             cmd,
             "compute",
             &mut ops,
             Some(&mut self.bound_table_ranges),
+            pso_ordinal,
         );
         if let Some(seg) = self.segments.last_mut() {
             seg.replay_ops.extend(ops);

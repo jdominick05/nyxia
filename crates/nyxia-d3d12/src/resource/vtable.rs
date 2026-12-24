@@ -772,6 +772,7 @@ pub(crate) fn new_guest_va_sync_buffer_inner_with_drop_hook(
         skip_deferred_texture_reap: AtomicBool::new(false),
     });
     crate::trace::resource_memory_profile().record_buffer_created(tracked_live_bytes, false);
+    crate::frame_inspect::register_buffer_if_enabled(&inner.host, buf_id);
     upload_tracker.register(&inner);
     inner
 }
@@ -886,9 +887,10 @@ fn new_resource_inner(
         skip_deferred_texture_reap: AtomicBool::new(false),
     });
     match handle {
-        ResourceHandle::Buffer(_) => {
+        ResourceHandle::Buffer(buf_id) => {
             crate::trace::resource_memory_profile()
                 .record_buffer_created(tracked_live_bytes, reserved);
+            crate::frame_inspect::register_buffer_if_enabled(&inner.host, buf_id);
         }
         ResourceHandle::Texture { id, .. } => {
             crate::trace::resource_memory_profile()

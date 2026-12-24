@@ -177,6 +177,8 @@ fn state_machine_runs_single_frame_window_and_stops_polling_after_armed() {
         png_targets: DEFAULT_PNG_TARGETS,
         exit_after_capture: false,
         watch_tex_ids: Vec::new(),
+        watch_desc_slots: Vec::new(),
+        watch_psos: Vec::new(),
     };
     let mut sm = InspectStateMachine::new();
     let mut polls = 0usize;
@@ -231,6 +233,8 @@ fn state_machine_triggers_on_frame_threshold() {
         png_targets: DEFAULT_PNG_TARGETS,
         exit_after_capture: true,
         watch_tex_ids: Vec::new(),
+        watch_desc_slots: Vec::new(),
+        watch_psos: Vec::new(),
     };
     let mut sm = InspectStateMachine::new();
     assert_eq!(sm.step(4, &cfg, || true), MachineAction::None);
@@ -601,11 +605,15 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             png_skip_reason: Some("budget_exceeded"),
         }],
         pass_boundary_samples: Vec::new(),
+        descriptor_slot_samples: Vec::new(),
+        buffer_samples: Vec::new(),
     };
     let json = serialize_report_json(&report);
     assert!(json.contains("\"pso_draws\":[]"));
     assert!(json.contains("\"pso_draws_truncated\":false"));
     assert!(json.contains("\"pass_boundary_samples\": []"));
+    assert!(json.contains("\"descriptor_slot_samples\": []"));
+    assert!(json.contains("\"buffer_samples\": []"));
     assert!(json.contains("\"sample_timing\": \"end_of_frame\""));
     assert!(json.contains("\"inline_va_draws\":3"));
     assert!(json.contains("\"enclosing_pass_ordinal\":0"));
@@ -669,6 +677,12 @@ struct TrackingMockHost {
     /// Fixture swapped in for a texture when `end_render_pass` runs, simulating a pass that
     /// overwrote the render target.
     fixture_on_end_pass: Mutex<Option<(TextureId, TextureFixture)>>,
+    /// Raw buffer contents injected on `copy_buffer` (flushed on `submit`) for readback tests.
+    buffer_fixtures: Mutex<HashMap<gantry_host_api::BufferId, Vec<u8>>>,
+    /// Deferred fixture writes recorded by `copy_buffer` and applied after `inner.submit`.
+    pending_buffer_copies: Mutex<Vec<(gantry_host_api::BufferId, u64, Vec<u8>)>>,
+    /// Optional host-BDA overrides returned by `buffer_address`.
+    buffer_addrs: Mutex<HashMap<gantry_host_api::BufferId, u64>>,
 }
 
 impl TrackingMockHost {
@@ -685,6 +699,9 @@ impl TrackingMockHost {
             buffers_created: AtomicUsize::new(0),
             buffers_destroyed: AtomicUsize::new(0),
             fixture_on_end_pass: Mutex::new(None),
+            buffer_fixtures: Mutex::new(HashMap::new()),
+            pending_buffer_copies: Mutex::new(Vec::new()),
+            buffer_addrs: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -720,6 +737,11 @@ impl HostGpu for TrackingMockHost {
         &self,
         id: gantry_host_api::BufferId,
     ) -> GpuResult<gantry_host_api::resource::GpuAddress> {
+        if let Some(&addr) = self.buffer_addrs.lock().unwrap().get(&id) {
+            // Confirm the buffer is still alive on `inner` (returns Err once destroyed).
+            let _ = self.inner.buffer_desc(id)?;
+            return Ok(addr);
+        }
         self.inner.buffer_address(id)
     }
     fn map_buffer(
@@ -845,7 +867,25 @@ impl HostGpu for TrackingMockHost {
         if self.in_pass.load(Ordering::Relaxed) {
             self.transfers_in_pass.fetch_add(1, Ordering::Relaxed);
         }
-        self.inner.copy_buffer(id, copy)
+        self.inner.copy_buffer(id, copy)?;
+        if let Some(data) = self
+            .buffer_fixtures
+            .lock()
+            .unwrap()
+            .get(&copy.src.buffer)
+            .cloned()
+        {
+            let start = copy.src.offset as usize;
+            let len = copy.src.size as usize;
+            if let Some(slice) = data.get(start..start + len) {
+                self.pending_buffer_copies.lock().unwrap().push((
+                    copy.dst_buffer,
+                    copy.dst_offset,
+                    slice.to_vec(),
+                ));
+            }
+        }
+        Ok(())
     }
     fn copy_texture(&self, id: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
         if self.in_pass.load(Ordering::Relaxed) {
@@ -1024,7 +1064,16 @@ impl HostGpu for TrackingMockHost {
         self.inner.fence_value(id)
     }
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
-        self.inner.submit(desc)
+        self.inner.submit(desc)?;
+        let pending = std::mem::take(&mut *self.pending_buffer_copies.lock().unwrap());
+        for (dst_buffer, dst_offset, bytes) in pending {
+            let mut mapped = self
+                .inner
+                .map_buffer(dst_buffer, dst_offset, bytes.len() as u64)?;
+            mapped.write(0, &bytes)?;
+            self.inner.unmap_buffer(mapped);
+        }
+        Ok(())
     }
     fn wait_fence(&self, id: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
         self.fence_waits.fetch_add(1, Ordering::Relaxed);
@@ -1334,6 +1383,8 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
         png_targets: 4,
         exit_after_capture: false,
         watch_tex_ids: Vec::new(),
+        watch_desc_slots: Vec::new(),
+        watch_psos: Vec::new(),
     };
     let report = finalize_capture(&host, &cfg, cap, 3, None);
 
@@ -1420,6 +1471,8 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
         png_targets: 4,
         exit_after_capture: false,
         watch_tex_ids: Vec::new(),
+        watch_desc_slots: Vec::new(),
+        watch_psos: Vec::new(),
     };
     let report_small = finalize_capture(&host, &cfg_small, cap_small, 3, None);
     assert!(report_small.bytes_used <= 5000);
@@ -2596,6 +2649,8 @@ fn compute_written_integer_and_shared_exponent_uavs_are_inspected_end_to_end() {
         png_targets: 2,
         exit_after_capture: false,
         watch_tex_ids: Vec::new(),
+        watch_desc_slots: Vec::new(),
+        watch_psos: Vec::new(),
     };
     let report = finalize_capture(&host, &cfg, cap, 3, None);
     assert_eq!(report.targets.len(), 3);
@@ -2789,6 +2844,8 @@ fn report_with(
         passes,
         targets: Vec::new(),
         pass_boundary_samples: samples,
+        descriptor_slot_samples: Vec::new(),
+        buffer_samples: Vec::new(),
     }
 }
 
@@ -3251,9 +3308,12 @@ fn boundary_injection_brackets_the_pass_and_decodes_pre_and_post_patches() {
         ]
     };
     let mut expected: Vec<String> = vec!["barriers:Common->RenderTarget".to_string()];
+    // 32x32 produces two distinct patches (`center` at (8,8) and `outer_top` at (8,0)).
+    expected.extend(copy_cycle("RenderTarget"));
     expected.extend(copy_cycle("RenderTarget"));
     expected.push("begin_pass".to_string());
     expected.push("end_pass".to_string());
+    expected.extend(copy_cycle("RenderTarget"));
     expected.extend(copy_cycle("RenderTarget"));
     expected.push("barriers:RenderTarget->ShaderResource".to_string());
     assert_eq!(events_of(&tracking), expected);
@@ -3262,22 +3322,25 @@ fn boundary_injection_brackets_the_pass_and_decodes_pre_and_post_patches() {
         0,
         "no copy may be recorded inside the render pass"
     );
-    assert_eq!(tracking.buffers_created.load(Ordering::Relaxed), 2);
-    // Identical center patch region pre and post.
+    assert_eq!(tracking.buffers_created.load(Ordering::Relaxed), 4);
+    // Matching center and outer_top patch regions pre and post.
     let copies = tracking.copy_aspects.lock().unwrap().clone();
-    assert_eq!(copies.len(), 2);
-    assert_eq!(copies[0], copies[1]);
+    assert_eq!(copies.len(), 4);
+    assert_eq!(copies[0], copies[2]);
+    assert_eq!(copies[1], copies[3]);
     assert_eq!(copies[0].2, Offset3::new(8, 8, 0));
     assert_eq!(copies[0].3, Extent3::new(16, 16, 1));
+    assert_eq!(copies[1].2, Offset3::new(8, 0, 0));
+    assert_eq!(copies[1].3, Extent3::new(16, 16, 1));
 
     // Harvest binds the FIFO samples to the harvested pass and submission.
     let mut cap = take_test_capture();
     harvest_into_capture_impl(&mut cap, &host, &ops, &[], &HeapLookup::new(), Some(group));
     assert_eq!(cap.passes.len(), 1);
-    assert_eq!(cap.boundary.bound_len(), 2);
+    assert_eq!(cap.boundary.bound_len(), 4);
     assert_eq!(cap.boundary.pending_len(), 0);
     let staged_buffers = cap.boundary.bound_staged_buffers();
-    assert_eq!(staged_buffers.len(), 2);
+    assert_eq!(staged_buffers.len(), 4);
 
     let dir = unique_temp_dir("boundary_e2e");
     let cfg = FrameInspectConfig {
@@ -3288,26 +3351,45 @@ fn boundary_injection_brackets_the_pass_and_decodes_pre_and_post_patches() {
         png_targets: 0,
         exit_after_capture: false,
         watch_tex_ids: vec![t.opaque],
+        watch_desc_slots: Vec::new(),
+        watch_psos: Vec::new(),
     };
     let report = finalize_capture(&host, &cfg, cap, 1, None);
-    assert_eq!(report.pass_boundary_samples.len(), 2);
-    let (before, after) = (
+    assert_eq!(report.pass_boundary_samples.len(), 4);
+    let (before_center, before_top, after_center, after_top) = (
         &report.pass_boundary_samples[0],
         &report.pass_boundary_samples[1],
+        &report.pass_boundary_samples[2],
+        &report.pass_boundary_samples[3],
     );
-    for s in [before, after] {
+    for s in [before_center, before_top, after_center, after_top] {
         assert_eq!(s.pass_ordinal, Some(0));
         assert_eq!(s.submission_index, 0);
         assert_eq!(s.tex_id, t.opaque);
-        assert_eq!(s.offset, [8, 8]);
         assert_eq!(s.extent, [16, 16]);
         assert_eq!(s.skip_reason, None);
     }
-    assert_eq!((before.phase, after.phase), ("before", "after"));
-    let Some(DecodedStats::Color(pre)) = &before.stats else {
+    assert_eq!(
+        (before_center.phase, before_center.patch),
+        ("before", "center")
+    );
+    assert_eq!(
+        (before_top.phase, before_top.patch),
+        ("before", "outer_top")
+    );
+    assert_eq!(
+        (after_center.phase, after_center.patch),
+        ("after", "center")
+    );
+    assert_eq!((after_top.phase, after_top.patch), ("after", "outer_top"));
+    assert_eq!(before_center.offset, [8, 8]);
+    assert_eq!(before_top.offset, [8, 0]);
+    assert_eq!(after_center.offset, [8, 8]);
+    assert_eq!(after_top.offset, [8, 0]);
+    let Some(DecodedStats::Color(pre)) = &before_center.stats else {
         panic!("expected decoded pre stats");
     };
-    let Some(DecodedStats::Color(post)) = &after.stats else {
+    let Some(DecodedStats::Color(post)) = &after_center.stats else {
         panic!("expected decoded post stats");
     };
     assert_eq!(pre.pixel_count, 256);
@@ -3315,8 +3397,8 @@ fn boundary_injection_brackets_the_pass_and_decodes_pre_and_post_patches() {
     assert!((pre.center_px[1] - 20.0 / 255.0).abs() < 1e-5);
     assert!((post.center_px[0] - 200.0 / 255.0).abs() < 1e-5);
     assert!((post.center_px[2] - 50.0 / 255.0).abs() < 1e-5);
-    // Two 16x16 RGBA8 patches (4096 bytes each at 256-byte row pitch) were charged up front.
-    assert!(report.bytes_used >= 8192);
+    // Four 16x16 RGBA8 patches (4096 bytes each at 256-byte row pitch) were charged up front.
+    assert!(report.bytes_used >= 16_384);
     // Every boundary staging buffer was released after decode.
     for buf in staged_buffers {
         assert!(
@@ -3329,6 +3411,8 @@ fn boundary_injection_brackets_the_pass_and_decodes_pre_and_post_patches() {
     assert!(json.contains("\"pass_boundary_samples\": ["));
     assert!(json.contains("\"phase\":\"before\""));
     assert!(json.contains("\"phase\":\"after\""));
+    assert!(json.contains("\"patch\":\"center\""));
+    assert!(json.contains("\"patch\":\"outer_top\""));
     assert!(json.contains(&format!("\"tex_id\":{}", t.opaque)));
     assert!(json.contains("\"schema_version\": 1"));
 
@@ -3565,6 +3649,8 @@ fn boundary_injection_records_skip_reasons_without_copying() {
         png_targets: 0,
         exit_after_capture: false,
         watch_tex_ids: watch,
+        watch_desc_slots: Vec::new(),
+        watch_psos: Vec::new(),
     };
     let report = finalize_capture(&host, &cfg, cap, 1, None);
     assert_eq!(report.pass_boundary_samples.len(), 8);
@@ -3597,11 +3683,12 @@ fn boundary_injection_enforces_sample_cap_and_byte_budget() {
         Default::default(),
     );
 
-    // Hard cap: 16 samples (8 before/after pairs); later passes record `cap_exceeded` skips.
+    // Hard cap: 48 samples (12 passes * 2 distinct patches * 2 phases on 32x32);
+    // later passes record `cap_exceeded` skips.
     install_test_capture();
     let mut injector = BoundaryInjector::begin(&host, &[t.opaque], DEFAULT_MAX_BYTES);
     let mut ops = Vec::new();
-    for _ in 0..10 {
+    for _ in 0..14 {
         ops.push(begin_pass_for(t.view));
         ops.push(ReplayOp::EndRenderPass);
     }
@@ -3623,11 +3710,11 @@ fn boundary_injection_enforces_sample_cap_and_byte_budget() {
         .into_iter()
         .filter(|(_, _, reason)| *reason == Some("cap_exceeded"))
         .count();
-    assert_eq!(skipped, 4, "passes 8 and 9 skip both phases");
-    assert_eq!(cap.boundary.pending_len(), 20);
-    assert_eq!(cap.boundary.reserved_bytes(), 16 * 4096);
+    assert_eq!(skipped, 8, "passes 12 and 13 skip both patches and phases");
+    assert_eq!(cap.boundary.pending_len(), 56);
+    assert_eq!(cap.boundary.reserved_bytes(), 48 * 4096);
 
-    // Byte budget: one pair needs 2 * 4096 bytes; 8191 cannot hold it, so both phases skip.
+    // Byte budget: one pair needs 2 * 4096 bytes; 8191 cannot hold it, so both patches skip.
     let tracking2 = Arc::new(TrackingMockHost::new());
     let host2: Arc<dyn HostGpu> = tracking2.clone();
     let t2 = make_boundary_tex(
@@ -3649,7 +3736,7 @@ fn boundary_injection_enforces_sample_cap_and_byte_budget() {
     assert_eq!(tracking2.buffers_created.load(Ordering::Relaxed), 0);
     let _ = tight.take().expect("injector").finish();
     let cap2 = take_test_capture();
-    assert_eq!(cap2.boundary.pending_len(), 2);
+    assert_eq!(cap2.boundary.pending_len(), 4);
     assert!(
         cap2.boundary
             .pending_view()
@@ -3736,4 +3823,505 @@ fn boundary_samples_are_released_when_the_replay_or_submit_fails() {
     assert_eq!(cap.boundary.bound_len(), 2);
 
     forget_boundary_tex(&host, &t);
+}
+
+#[test]
+fn watch_desc_slots_and_psos_parsers_dedup_trim_skip_invalid_and_cap() {
+    use super::{MAX_WATCH_DESC_SLOTS, MAX_WATCH_PSOS, parse_watch_desc_slots, parse_watch_psos};
+
+    assert_eq!(
+        parse_watch_desc_slots(
+            "0:21, 1:0 , 1:1 , 0 : 21 , bad, 1:, :2, 1:2:3, -1:0, 99999999999:0"
+        ),
+        vec![(0, 21), (1, 0), (1, 1)]
+    );
+    assert!(parse_watch_desc_slots("").is_empty());
+    assert!(parse_watch_desc_slots(",,,").is_empty());
+    let many_slots = (0..30)
+        .map(|i| format!("1:{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let capped_slots = parse_watch_desc_slots(&many_slots);
+    assert_eq!(capped_slots.len(), MAX_WATCH_DESC_SLOTS);
+    assert_eq!(
+        capped_slots,
+        (0..MAX_WATCH_DESC_SLOTS as u32)
+            .map(|i| (1, i))
+            .collect::<Vec<_>>()
+    );
+
+    assert_eq!(
+        parse_watch_psos(" 50614, 50612 , 50614, 4294967300 , bad, -1, 0x10,,"),
+        vec![50_614, 50_612, 4_294_967_300]
+    );
+    assert!(parse_watch_psos("").is_empty());
+    let many_psos = (0..50).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let capped_psos = parse_watch_psos(&many_psos);
+    assert_eq!(capped_psos.len(), MAX_WATCH_PSOS);
+    assert_eq!(capped_psos, (0..MAX_WATCH_PSOS as u64).collect::<Vec<_>>());
+
+    let base = [
+        ("NYXIA_FRAME_INSPECT_OUT", "out"),
+        ("NYXIA_FRAME_INSPECT_FRAME", "1"),
+    ];
+    let off = parse_frame_inspect_config(env_from(&base)).expect("config");
+    assert!(off.watch_desc_slots.is_empty());
+    assert!(off.watch_psos.is_empty());
+    let on = parse_frame_inspect_config(env_from(&[
+        base[0],
+        base[1],
+        ("NYXIA_FRAME_INSPECT_WATCH_DESC_SLOTS", "0:21, 1:2, 0:21"),
+        ("NYXIA_FRAME_INSPECT_WATCH_PSOS", "100, 200, 100"),
+    ]))
+    .expect("config");
+    assert_eq!(on.watch_desc_slots, vec![(0, 21), (1, 2)]);
+    assert_eq!(on.watch_psos, vec![100, 200]);
+
+    // Watch selectors alone must not enable the inspector.
+    assert!(
+        parse_frame_inspect_config(env_from(&[
+            ("NYXIA_FRAME_INSPECT_WATCH_DESC_SLOTS", "0:1"),
+            ("NYXIA_FRAME_INSPECT_WATCH_PSOS", "100"),
+        ]))
+        .is_none()
+    );
+}
+
+#[test]
+fn descriptor_slot_snapshot_covers_all_kinds_and_consumption_time_invalidation() {
+    use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorRange, SamplerDesc};
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let hkey = super::host_key(&host);
+    let rs = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let pso_watched = mock_gfx_pipeline(&host, rs);
+    let pso_other = mock_gfx_pipeline(&host, rs);
+    register_gfx_meta(hkey, pso_watched, Some(50_614), (true, true), false, 0xF);
+    register_gfx_meta(hkey, pso_other, Some(99_999), (true, true), false, 0xF);
+
+    let tex_desc = TextureDesc::texture_2d(
+        16,
+        16,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            unordered_access: true,
+            ..TextureUsage::NONE
+        },
+    )
+    .in_memory(MemoryClass::Device);
+    let tex_srv = host.create_texture(&tex_desc).expect("srv tex");
+    let tex_uav = host.create_texture(&tex_desc).expect("uav tex");
+    let srv_view = host
+        .create_texture_view(&TextureViewDesc {
+            texture: tex_srv,
+            format: Format::R8G8B8A8Unorm,
+            dimension: TextureViewDimension::D2,
+            aspect: TextureAspect::Color,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        })
+        .expect("srv view");
+    let uav_view = host
+        .create_texture_view(&TextureViewDesc {
+            texture: tex_uav,
+            format: Format::R8G8B8A8Unorm,
+            dimension: TextureViewDimension::D2,
+            aspect: TextureAspect::Color,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        })
+        .expect("uav view");
+    registries().views.write().unwrap().insert(
+        (hkey, srv_view),
+        TextureViewMeta {
+            kind: TextureViewKind::Srv,
+            tex_id: tex_srv,
+            width: 16,
+            height: 16,
+            format: Format::R8G8B8A8Unorm,
+            base_mip: 0,
+            base_layer: 0,
+            is_depth: false,
+        },
+    );
+    registries().views.write().unwrap().insert(
+        (hkey, uav_view),
+        TextureViewMeta {
+            kind: TextureViewKind::Uav,
+            tex_id: tex_uav,
+            width: 16,
+            height: 16,
+            format: Format::R8G8B8A8Unorm,
+            base_mip: 0,
+            base_layer: 0,
+            is_depth: false,
+        },
+    );
+
+    let srv_heap = new_test_heap_entry(&host, 8);
+    let srv_heap_id = srv_heap.host_heap_id().expect("srv heap");
+    let smp_heap = new_test_heap_entry(&host, 4);
+    let smp_heap_id = smp_heap.host_heap_id().expect("smp heap");
+    let bv = BufferView {
+        address: 0x2_0000_0000,
+        size: 64,
+        stride: 16,
+        format: Some(Format::R32G32B32A32Float),
+    };
+    {
+        let mut slots = srv_heap.slots.write().unwrap();
+        slots[0] = CpuDescriptorSlot::Shader(Descriptor::Buffer(bv));
+        slots[1] = CpuDescriptorSlot::Shader(Descriptor::Texture(srv_view));
+        slots[2] = CpuDescriptorSlot::Shader(Descriptor::StorageTexture(uav_view));
+        slots[3] = CpuDescriptorSlot::Empty;
+        // Rebound table starting at offset 4 with a different buffer view (never drawn after).
+        slots[4] =
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0x3_0000_0000, 32)));
+    }
+    {
+        let mut slots = smp_heap.slots.write().unwrap();
+        slots[0] = CpuDescriptorSlot::Shader(Descriptor::Sampler(SamplerDesc::default()));
+    }
+    let mut heaps = HeapLookup::new();
+    heaps.insert(srv_heap_id, srv_heap);
+    heaps.insert(smp_heap_id, smp_heap);
+
+    let tbl0 = DescriptorRange::new(srv_heap_id, 0, 4);
+    let tbl0_unused = DescriptorRange::new(srv_heap_id, 4, 4);
+    let tbl1 = DescriptorRange::new(smp_heap_id, 0, 1);
+
+    let ops = vec![
+        // Pass 0: watched PSO binds tables and issues two draws -> snapshot ONCE.
+        empty_begin_pass_op(),
+        ReplayOp::BindGraphicsPipeline(pso_watched),
+        ReplayOp::SetDescriptorTable {
+            parameter: 0,
+            ranges: vec![tbl0],
+        },
+        ReplayOp::SetDescriptorTable {
+            parameter: 1,
+            ranges: vec![tbl1],
+        },
+        draw_op(),
+        draw_op(),
+        // Rebind table without drawing -> must NOT snapshot at pass end.
+        ReplayOp::SetDescriptorTable {
+            parameter: 0,
+            ranges: vec![tbl0_unused],
+        },
+        // Rebind watched PSO without drawing -> still no unused snapshot.
+        ReplayOp::BindGraphicsPipeline(pso_other),
+        ReplayOp::EndRenderPass,
+        // Pass 1: unwatched PSO -> NO snapshots.
+        empty_begin_pass_op(),
+        ReplayOp::BindGraphicsPipeline(pso_other),
+        ReplayOp::SetDescriptorTable {
+            parameter: 0,
+            ranges: vec![tbl0],
+        },
+        draw_op(),
+        ReplayOp::EndRenderPass,
+    ];
+
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    cap.watch_desc_slots = vec![(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (9, 0)];
+    cap.watch_psos = vec![50_614];
+    harvest_into_capture(&mut cap, &host, &ops, &[], &heaps);
+
+    assert_eq!(cap.descriptor_slot_samples.len(), 6);
+    for s in &cap.descriptor_slot_samples {
+        assert_eq!(s.pass_ordinal, Some(0));
+        assert_eq!(s.pso_ordinal, Some(50_614));
+        assert_eq!(s.submission_index, 0);
+    }
+    let s_buf = &cap.descriptor_slot_samples[0];
+    assert_eq!(s_buf.kind, "buffer");
+    assert_eq!(s_buf.address, Some(0x2_0000_0000));
+    assert_eq!(s_buf.size, Some(64));
+    assert_eq!(s_buf.stride, Some(16));
+    assert_eq!(s_buf.format, Some("R32G32B32A32Float"));
+    assert_eq!(cap.descriptor_slot_samples[1].kind, "texture");
+    assert_eq!(
+        cap.descriptor_slot_samples[1].tex_id,
+        Some(opaque_texture_id(tex_srv))
+    );
+    assert_eq!(cap.descriptor_slot_samples[2].kind, "storage_texture");
+    assert_eq!(
+        cap.descriptor_slot_samples[2].tex_id,
+        Some(opaque_texture_id(tex_uav))
+    );
+    assert_eq!(cap.descriptor_slot_samples[3].kind, "empty");
+    assert_eq!(cap.descriptor_slot_samples[4].kind, "sampler");
+    assert_eq!(cap.descriptor_slot_samples[5].kind, "unbound");
+    assert_eq!(cap.watched_buffer_views, vec![(0x2_0000_0000, 64)]);
+
+    // Cleanup global registries.
+    registries()
+        .gfx_psos
+        .write()
+        .unwrap()
+        .remove(&(hkey, pso_watched));
+    registries()
+        .gfx_psos
+        .write()
+        .unwrap()
+        .remove(&(hkey, pso_other));
+    registries()
+        .views
+        .write()
+        .unwrap()
+        .remove(&(hkey, srv_view));
+    registries()
+        .views
+        .write()
+        .unwrap()
+        .remove(&(hkey, uav_view));
+}
+
+#[test]
+fn buffer_readback_resolves_host_bda_rejects_guest_va_decodes_nan_inf_and_caps() {
+    use gantry_host_api::descriptor::BufferView;
+    use gantry_host_api::resource::{BufferDesc, BufferUsage};
+
+    let _lock = ACTIVE_CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let tracking = Arc::new(TrackingMockHost::new());
+    let host: Arc<dyn HostGpu> = tracking.clone();
+    let hkey = super::host_key(&host);
+
+    let buf_desc = BufferDesc::new(
+        256,
+        BufferUsage {
+            copy_source: true,
+            shader_read: true,
+            ..Default::default()
+        },
+    )
+    .in_memory(MemoryClass::Device);
+    let live_buf = host.create_buffer(&buf_desc).expect("live buf");
+    let gone_buf = host.create_buffer(&buf_desc).expect("gone buf");
+    let host_bda = 0x1_0000_0000u64;
+    let gone_bda = 0x1_0001_0000u64;
+    let guest_va = 0x0000_0000_8000_1000u64;
+
+    tracking
+        .buffer_addrs
+        .lock()
+        .unwrap()
+        .insert(live_buf, host_bda);
+    tracking
+        .buffer_addrs
+        .lock()
+        .unwrap()
+        .insert(gone_buf, gone_bda);
+
+    // Prepare 256 bytes; at offset 16 write 4 words: 1.5f, NaN, +Inf, -Inf.
+    let mut raw = vec![0u8; 256];
+    let words: [u32; 4] = [
+        1.5_f32.to_bits(),
+        f32::NAN.to_bits(),
+        f32::INFINITY.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+    ];
+    for (i, w) in words.iter().enumerate() {
+        let base = 16 + i * 4;
+        raw[base..base + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    tracking
+        .buffer_fixtures
+        .lock()
+        .unwrap()
+        .insert(live_buf, raw);
+
+    // Exercise `register_buffer_if_enabled` while capturing.
+    super::with_capturing_phase_for_test(|| {
+        super::register_buffer_if_enabled(&host, live_buf);
+        super::register_buffer_if_enabled(&host, gone_buf);
+    });
+    // Destroy `gone_buf` before finalize to verify live re-verification rejects it.
+    host.destroy_buffer(gone_buf);
+
+    let heap = new_test_heap_entry(&host, 8);
+    let heap_id = heap.host_heap_id().expect("heap");
+    {
+        let mut slots = heap.slots.write().unwrap();
+        // Valid host-BDA view at offset 16 with size 18 (rounds down to 16 bytes = 4 words).
+        slots[0] =
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(host_bda + 16, 18)));
+        // Guest-VA address (must NOT resolve in host-BDA domain).
+        slots[1] = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(guest_va, 64)));
+        // Destroyed buffer view (must fail re-verification).
+        slots[2] = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(gone_bda, 64)));
+        // Tiny size (< 4 bytes -> zero_length after rounding down).
+        slots[3] = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(host_bda, 3)));
+    }
+    let mut heaps = HeapLookup::new();
+    heaps.insert(heap_id, heap);
+    let rs = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let pso = mock_gfx_pipeline(&host, rs);
+    register_gfx_meta(hkey, pso, Some(77), (true, true), false, 0xF);
+
+    let ops = vec![
+        empty_begin_pass_op(),
+        ReplayOp::BindGraphicsPipeline(pso),
+        ReplayOp::SetDescriptorTable {
+            parameter: 0,
+            ranges: vec![DescriptorRange::new(heap_id, 0, 4)],
+        },
+        draw_op(),
+        ReplayOp::EndRenderPass,
+    ];
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    cap.watch_desc_slots = vec![(0, 0), (0, 1), (0, 2), (0, 3)];
+    cap.watch_psos = vec![77];
+    harvest_into_capture(&mut cap, &host, &ops, &[], &heaps);
+
+    let dir = unique_temp_dir("buf_readback");
+    let cfg = FrameInspectConfig {
+        out_dir: dir.to_string_lossy().into_owned(),
+        trigger_file: None,
+        trigger_frame: Some(0),
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets: 0,
+        exit_after_capture: false,
+        watch_tex_ids: Vec::new(),
+        watch_desc_slots: vec![(0, 0), (0, 1), (0, 2), (0, 3)],
+        watch_psos: vec![77],
+    };
+    let report = finalize_capture(&host, &cfg, cap, 1, None);
+    assert_eq!(report.buffer_samples.len(), 4);
+
+    let ok_sample = &report.buffer_samples[0];
+    assert_eq!(ok_sample.skip_reason, None);
+    assert_eq!(ok_sample.address, host_bda + 16);
+    assert_eq!(ok_sample.offset, 16);
+    assert_eq!(ok_sample.byte_len, 16);
+    assert_eq!(ok_sample.words_u32, words);
+    assert_eq!(ok_sample.nan_mask, 0b0010);
+    assert_eq!(ok_sample.inf_mask, 0b1100);
+    assert_eq!(
+        report.descriptor_slot_samples[0].buffer_sample_index,
+        Some(0)
+    );
+
+    assert_eq!(
+        report.buffer_samples[1].skip_reason,
+        Some("buffer_unresolved"),
+        "guest VA must not resolve in host-BDA domain"
+    );
+    assert_eq!(
+        report.buffer_samples[2].skip_reason,
+        Some("buffer_unresolved"),
+        "destroyed buffer must fail re-verification"
+    );
+    assert_eq!(report.buffer_samples[3].skip_reason, Some("zero_length"));
+    assert_eq!(report.bytes_used, 16);
+
+    let json = serialize_report_json(&report);
+    assert!(json.contains("\"schema_version\": 1"));
+    assert!(json.contains("\"words_f32\":[1.5,null,null,null]"));
+    assert!(json.contains("\"nan_mask\":2,\"inf_mask\":12"));
+    assert!(json.contains("\"buffer_sample_index\":0"));
+    assert!(json.contains("\"skip_reason\":\"buffer_unresolved\""));
+
+    // Budget cap: max_bytes = 8 cannot hold a 16-byte buffer read.
+    // Re-register PSO + buffer because the prior `finalize_capture` clears registries.
+    register_gfx_meta(hkey, pso, Some(77), (true, true), false, 0xF);
+    let mut cap_tight = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    cap_tight.watch_desc_slots = vec![(0, 0)];
+    cap_tight.watch_psos = vec![77];
+    super::with_capturing_phase_for_test(|| {
+        super::register_buffer_if_enabled(&host, live_buf);
+    });
+    harvest_into_capture(&mut cap_tight, &host, &ops, &[], &heaps);
+    let cfg_tight = FrameInspectConfig {
+        max_bytes: 8,
+        ..cfg.clone()
+    };
+    let rep_tight = finalize_capture(&host, &cfg_tight, cap_tight, 1, None);
+    assert_eq!(
+        rep_tight.buffer_samples[0].skip_reason,
+        Some("budget_exceeded")
+    );
+    assert_eq!(rep_tight.bytes_used, 0);
+
+    // 64-read unique cap: pushing 66 unique views truncates at MAX_BUFFER_SAMPLES.
+    let mut cap_many = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    for i in 0..66u64 {
+        cap_many.record_watched_buffer_view(host_bda + i * 4, 4);
+    }
+    assert_eq!(
+        cap_many.watched_buffer_views.len(),
+        super::MAX_BUFFER_SAMPLES
+    );
+    assert!(cap_many.truncated);
+
+    registries().gfx_psos.write().unwrap().remove(&(hkey, pso));
+    registries()
+        .buffers
+        .write()
+        .unwrap()
+        .remove(&(hkey, live_buf));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boundary_multi_patch_deduplicates_small_textures() {
+    let _lock = ACTIVE_CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let tracking = Arc::new(TrackingMockHost::new());
+    let host: Arc<dyn HostGpu> = tracking.clone();
+    let tracker = UploadTracker::default();
+    let small = make_boundary_tex(
+        &host,
+        &tracker,
+        16,
+        ResourceState::RenderTarget,
+        Default::default(),
+    );
+
+    install_test_capture();
+    let mut injector = BoundaryInjector::begin(&host, &[small.opaque], DEFAULT_MAX_BYTES);
+    let ops = vec![begin_pass_for(small.view), ReplayOp::EndRenderPass];
+    replay_for_test(&host, &ops, &mut injector).expect("replay");
+    let group = injector.take().expect("injector").finish();
+    assert_eq!(
+        tracking.buffers_created.load(Ordering::Relaxed),
+        2,
+        "16x16 clamps center and outer_top to the same patch, so only 2 copies are emitted"
+    );
+    let mut cap = take_test_capture();
+    harvest_into_capture_impl(&mut cap, &host, &ops, &[], &HeapLookup::new(), Some(group));
+    let dir = unique_temp_dir("boundary_dedup");
+    let cfg = FrameInspectConfig {
+        out_dir: dir.to_string_lossy().into_owned(),
+        trigger_file: None,
+        trigger_frame: Some(0),
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets: 0,
+        exit_after_capture: false,
+        watch_tex_ids: vec![small.opaque],
+        watch_desc_slots: Vec::new(),
+        watch_psos: Vec::new(),
+    };
+    let report = finalize_capture(&host, &cfg, cap, 1, None);
+    assert_eq!(report.pass_boundary_samples.len(), 2);
+    assert!(
+        report
+            .pass_boundary_samples
+            .iter()
+            .all(|s| s.patch == "center")
+    );
+    forget_boundary_tex(&host, &small);
+    let _ = std::fs::remove_dir_all(&dir);
 }

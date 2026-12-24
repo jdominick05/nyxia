@@ -1724,11 +1724,18 @@ fn cmdlist_root_flush_err_and_clear_rt_color_trace_formatters_and_caps() {
             pso_kind: Some("cbv_srv_uav_table"),
             pso_ranges: Some(1),
             pso_descs: Some(8),
+            pso_ordinal: Some(50614),
+            empty_slots: 1,
+            buffer_slots: 2,
+            tex_slots: 1,
+            storage_tex_slots: 0,
+            sampler_slots: 0,
+            first_tex_slot: Some(3),
         },
     );
     assert_eq!(
         flush_tbl_diag,
-        "[nyxia-d3d12] cmdlist_root_flush_err phase=compute op=table param=1 reason=descriptor table does not match the signature heap_kind=cbv_srv_uav bound_ranges=1 bound_descs=4 pso_kind=cbv_srv_uav_table pso_ranges=1 pso_descs=8"
+        "[nyxia-d3d12] cmdlist_root_flush_err phase=compute op=table param=1 reason=descriptor table does not match the signature heap_kind=cbv_srv_uav bound_ranges=1 bound_descs=4 pso_kind=cbv_srv_uav_table pso_ranges=1 pso_descs=8 pso_ord=50614 empty=1 buf=2 tex=1 stex=0 samp=0 first_tex=3"
     );
     let flush_tbl_none = format_cmdlist_root_flush_table_err_trace(
         "graphics",
@@ -1741,11 +1748,18 @@ fn cmdlist_root_flush_err_and_clear_rt_color_trace_formatters_and_caps() {
             pso_kind: None,
             pso_ranges: None,
             pso_descs: None,
+            pso_ordinal: None,
+            empty_slots: 0,
+            buffer_slots: 0,
+            tex_slots: 0,
+            storage_tex_slots: 0,
+            sampler_slots: 2,
+            first_tex_slot: None,
         },
     );
     assert_eq!(
         flush_tbl_none,
-        "[nyxia-d3d12] cmdlist_root_flush_err phase=graphics op=table param=3 reason=root parameter does not exist heap_kind=sampler bound_ranges=1 bound_descs=2 pso_kind=none pso_ranges=none pso_descs=none"
+        "[nyxia-d3d12] cmdlist_root_flush_err phase=graphics op=table param=3 reason=root parameter does not exist heap_kind=sampler bound_ranges=1 bound_descs=2 pso_kind=none pso_ranges=none pso_descs=none pso_ord=none empty=0 buf=0 tex=0 stex=0 samp=2 first_tex=none"
     );
     let clear_col = format_cmdlist_clear_rt_color_trace(true, false);
     assert_eq!(
@@ -1810,6 +1824,13 @@ fn cmdlist_root_flush_err_and_clear_rt_color_trace_formatters_and_caps() {
             pso_kind: None,
             pso_ranges: None,
             pso_descs: None,
+            pso_ordinal: None,
+            empty_slots: 0,
+            buffer_slots: 0,
+            tex_slots: 0,
+            storage_tex_slots: 0,
+            sampler_slots: 0,
+            first_tex_slot: None,
         },
     );
     trace_cmdlist_clear_rt_color(false, true);

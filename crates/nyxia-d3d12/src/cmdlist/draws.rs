@@ -392,7 +392,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "ensure_pass_open_failed");
         return;
     };
-    if let Err(reason) = rec.flush_graphics_root(&*obj.state.host, cmd) {
+    if let Err(reason) = rec.flush_graphics_root(&obj.state.host, cmd) {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", reason);
         return;
@@ -574,7 +574,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
         );
         return;
     };
-    if let Err(reason) = rec.flush_graphics_root(&*obj.state.host, cmd) {
+    if let Err(reason) = rec.flush_graphics_root(&obj.state.host, cmd) {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", reason);
         return;
@@ -799,7 +799,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
         crate::trace::trace_cmdlist_dispatch_rejected("ensure_segment_failed");
         return;
     };
-    if let Err(reason) = rec.flush_compute_root(&*obj.state.host, cmd) {
+    if let Err(reason) = rec.flush_compute_root(&obj.state.host, cmd) {
         crate::trace::record_compute_dispatch_rejected();
         crate::trace::trace_cmdlist_dispatch_rejected(reason);
         return;

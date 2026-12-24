@@ -1022,6 +1022,7 @@ impl UmaAutoImporter {
                     });
                     self.buffer_addrs
                         .insert(clamped_start, clamped_size, buf_id);
+                    crate::frame_inspect::register_buffer_if_enabled(&self.host, buf_id);
                     return Ok((clamped_start, clamped_size, buf_id));
                 }
                 Err(GpuError::Unsupported(_)) => {

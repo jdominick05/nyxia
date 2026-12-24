@@ -1563,6 +1563,7 @@ pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_148(
     obj.state
         .buffer_addrs
         .insert(usable_base as u64, usable_size, buf_id);
+    crate::frame_inspect::register_buffer_if_enabled(&obj.state.host, buf_id);
     let mut rec = obj
         .state
         .recording
