@@ -162,6 +162,26 @@ pub fn format_pipeline_counts(gfx_pipelines: u64, compute_pipelines: u64) -> Str
     format!("{gfx_pipelines} graphics · {compute_pipelines} compute")
 }
 
+/// Format the startup host-pipeline line: `Host pipelines: <N> graphics · <M> compute`.
+///
+/// These are host (Vulkan) pipelines actually materialized; under deferred pipeline creation
+/// they stay at 0 until first bind. Never sum them with [`format_psos_prepared`].
+#[must_use]
+pub fn format_host_pipeline_counts(host_gfx: u64, host_compute: u64) -> String {
+    format!(
+        "Host pipelines: {}",
+        format_pipeline_counts(host_gfx, host_compute)
+    )
+}
+
+/// Format the startup prepared-PSO line: `PSOs prepared: <N>`.
+///
+/// Counts guest `Create*PipelineState` calls whose shaders were translated and validated.
+#[must_use]
+pub fn format_psos_prepared(prepared: u64) -> String {
+    format!("PSOs prepared: {prepared}")
+}
+
 /// Format a byte count for concise startup progress display.
 #[must_use]
 pub fn format_cache_bytes(bytes: u64) -> String {
@@ -228,8 +248,12 @@ pub fn startup_screen_headline(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StartupPipelineProgress {
     pub elapsed: Duration,
-    pub gfx_pipelines: u64,
-    pub compute_pipelines: u64,
+    /// Guest PSOs prepared (translated and validated) this session; advances under deferral.
+    pub psos_prepared: u64,
+    /// Host graphics pipelines materialized (0 until first bind under deferral).
+    pub host_gfx_pipelines: u64,
+    /// Host compute pipelines materialized (0 until first bind under deferral).
+    pub host_compute_pipelines: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub cache_load: Option<ShaderDiskCacheLoadOutcome>,
@@ -266,13 +290,20 @@ pub fn render_startup_pipeline_screen(
                     }
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new(format_pipeline_counts(
-                            progress.gfx_pipelines,
-                            progress.compute_pipelines,
+                        RichText::new(format_psos_prepared(progress.psos_prepared))
+                            .size(14.0)
+                            .monospace()
+                            .color(palette.accent_bright),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format_host_pipeline_counts(
+                            progress.host_gfx_pipelines,
+                            progress.host_compute_pipelines,
                         ))
-                        .size(14.0)
+                        .size(12.5)
                         .monospace()
-                        .color(palette.accent_bright),
+                        .color(text_dim),
                     );
                     ui.add_space(8.0);
                     let cache_line = if progress.cache_misses > 0 {
@@ -1018,22 +1049,64 @@ pub fn render_toast(
         });
 }
 
-/// Format the compilation pill detail line, e.g. `+12 pipelines created`.
+/// Format the prepared-PSO pill line, e.g. `+12 PSOs prepared · 40 total`.
 #[must_use]
-pub fn format_compilation_pill_detail(created_in_burst: u64, total_created: u64) -> String {
-    let noun = if created_in_burst == 1 {
-        "pipeline"
+pub fn format_compilation_pill_detail(prepared_in_burst: u64, total_prepared: u64) -> String {
+    let noun = if prepared_in_burst == 1 {
+        "PSO"
     } else {
-        "pipelines"
+        "PSOs"
+    };
+    format!("+{prepared_in_burst} {noun} prepared · {total_prepared} total")
+}
+
+/// Format the host-pipeline pill line, e.g. `+3 host pipelines created · 9 total`.
+///
+/// Always a separate line from [`format_compilation_pill_detail`]: prepared PSOs and host
+/// pipelines are different counters and are never summed.
+#[must_use]
+pub fn format_compilation_pill_host_detail(created_in_burst: u64, total_created: u64) -> String {
+    let noun = if created_in_burst == 1 {
+        "host pipeline"
+    } else {
+        "host pipelines"
     };
     format!("+{created_in_burst} {noun} created · {total_created} total")
+}
+
+/// Detail lines for the compilation pill, one per counter that has activity.
+///
+/// The prepared-PSO line is included only once a PSO has been prepared this session, and the
+/// host line only once the host has created a pipeline, so a purely host-driven pill never shows
+/// `+0 PSOs prepared` and a deferred pill never shows `+0 host pipelines created`. The two counts
+/// are never summed.
+#[must_use]
+pub fn compilation_pill_detail_lines(
+    psos_in_burst: u64,
+    psos_total: u64,
+    host_in_burst: u64,
+    host_total: u64,
+) -> Vec<String> {
+    let mut lines = Vec::with_capacity(2);
+    if psos_in_burst > 0 || psos_total > 0 {
+        lines.push(format_compilation_pill_detail(psos_in_burst, psos_total));
+    }
+    if host_in_burst > 0 || host_total > 0 {
+        lines.push(format_compilation_pill_host_detail(
+            host_in_burst,
+            host_total,
+        ));
+    }
+    lines
 }
 
 /// Render the live bottom-left shader compilation pill.
 ///
 /// Unlike [`render_toast`] it has no fixed expiry: the caller shows it for exactly as long as
 /// the compilation tracker reports activity plus its idle grace. The count reflects completed
-/// creations (there is no in-flight gauge), so it is labelled "created", never "in flight".
+/// creations (there is no in-flight gauge), so it is labelled "prepared"/"created", never "in
+/// flight". Prepared PSOs and host pipelines are shown on separate lines and never summed; the
+/// host line is omitted until the host has created any pipeline (deferred pipelines).
 pub(crate) fn render_compilation_pill(
     ctx: &egui::Context,
     session_id: u64,
@@ -1062,14 +1135,14 @@ pub(crate) fn render_compilation_pill(
                             .strong()
                             .color(Color32::from_rgb(238, 243, 248)),
                     );
-                    ui.label(
-                        RichText::new(format_compilation_pill_detail(
-                            pill.created_in_burst,
-                            pill.total_created,
-                        ))
-                        .size(10.5)
-                        .color(palette.text_muted),
-                    );
+                    for line in compilation_pill_detail_lines(
+                        pill.psos_prepared_in_burst,
+                        pill.psos_prepared_total,
+                        pill.created_in_burst,
+                        pill.total_created,
+                    ) {
+                        ui.label(RichText::new(line).size(10.5).color(palette.text_muted));
+                    }
                 });
         });
 }
@@ -1079,14 +1152,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compilation_pill_detail_counts_created_pipelines_not_in_flight() {
+    fn compilation_pill_detail_counts_prepared_and_host_separately_not_in_flight() {
         assert_eq!(
             format_compilation_pill_detail(1, 9),
-            "+1 pipeline created · 9 total"
+            "+1 PSO prepared · 9 total"
         );
-        let text = format_compilation_pill_detail(12, 40);
-        assert_eq!(text, "+12 pipelines created · 40 total");
-        assert!(!text.contains("in-flight") && !text.contains("in flight"));
+        let psos = format_compilation_pill_detail(12, 40);
+        assert_eq!(psos, "+12 PSOs prepared · 40 total");
+        assert_eq!(
+            format_compilation_pill_host_detail(1, 9),
+            "+1 host pipeline created · 9 total"
+        );
+        let host = format_compilation_pill_host_detail(3, 9);
+        assert_eq!(host, "+3 host pipelines created · 9 total");
+        for text in [&psos, &host] {
+            assert!(!text.contains("in-flight") && !text.contains("in flight"));
+        }
+        // Distinct wording: neither line can be mistaken for the other counter.
+        assert!(psos.contains("prepared") && !psos.contains("host") && !psos.contains("created"));
+        assert!(host.contains("host") && host.contains("created") && !host.contains("prepared"));
+    }
+
+    #[test]
+    fn pill_detail_lines_omit_zero_counters_and_never_sum() {
+        // Host-driven pill: no `+0 PSOs prepared` line.
+        assert_eq!(
+            compilation_pill_detail_lines(0, 0, 3, 9),
+            vec!["+3 host pipelines created \u{b7} 9 total".to_string()]
+        );
+        // Deferred (PSO-driven) pill: no `+0 host pipelines created` line.
+        assert_eq!(
+            compilation_pill_detail_lines(12, 40, 0, 0),
+            vec!["+12 PSOs prepared \u{b7} 40 total".to_string()]
+        );
+        // Both active: two separate lines, each with its own number.
+        let both = compilation_pill_detail_lines(12, 40, 3, 9);
+        assert_eq!(both.len(), 2);
+        assert!(both[0].contains("PSOs prepared") && both[1].contains("host pipelines"));
+        assert!(both.iter().all(|l| !l.contains("+15") && !l.contains("49")));
+        assert!(compilation_pill_detail_lines(0, 0, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn startup_lines_label_prepared_psos_and_host_pipelines_separately() {
+        let psos = format_psos_prepared(1840);
+        let host = format_host_pipeline_counts(0, 0);
+        assert_eq!(psos, "PSOs prepared: 1840");
+        assert_eq!(host, "Host pipelines: 0 graphics · 0 compute");
+        assert_eq!(
+            format_host_pipeline_counts(12, 4),
+            "Host pipelines: 12 graphics · 4 compute"
+        );
+        for text in [&psos, &host] {
+            assert!(!text.contains("in-flight") && !text.contains("in flight"));
+        }
     }
 
     #[test]
@@ -1193,8 +1312,9 @@ mod tests {
         let palette = crate::theme::ThemeId::EmeraldDark.palette();
         let progress = StartupPipelineProgress {
             elapsed: Duration::from_secs(75),
-            gfx_pipelines: 1200,
-            compute_pipelines: 340,
+            psos_prepared: 1540,
+            host_gfx_pipelines: 1200,
+            host_compute_pipelines: 340,
             cache_hits: 500,
             cache_misses: 800,
             cache_load: Some(ShaderDiskCacheLoadOutcome {
@@ -1237,7 +1357,8 @@ mod tests {
         for needle in [
             "Rebuilding shader cache (translator updated)...",
             "Cache status: fingerprint_mismatch",
-            "1200 graphics · 340 compute",
+            "PSOs prepared: 1540",
+            "Host pipelines: 1200 graphics · 340 compute",
             "Shader cache hits: 500 · new compiles: 800",
             "Checkpoint saved: 300 entries (512.0 KiB)",
             "Elapsed: 01:15",

@@ -9,6 +9,7 @@ use crate::boot_summary::{
 };
 use crate::native_surface::{NativePresentStatus, NativeWindowTarget};
 use crate::pipeline_cache::resolve_gui_cache_paths;
+use nyxia_d3d12::trace::snapshot_gpu_execution_milestones;
 use nyxia_d3d12::{FrameSink, NativeSwapchainPresenter, SessionHostGpu};
 use nyxia_os::{AudioPlaybackStream, HighResTimerGuard, RingBufferAudio, VirtualInput};
 
@@ -434,6 +435,22 @@ impl LaunchSession {
             .map_or(0, |h| {
                 h.pipeline_creations_counter().load(Ordering::Acquire)
             })
+    }
+
+    /// Return the process-global count of guest `Create*PipelineState` calls that translated and
+    /// validated successfully (graphics + mesh + compute `pso.created_total`).
+    ///
+    /// Unlike [`Self::pipeline_creations_count`] this advances during deferred (Option B)
+    /// pipeline creation, when host pipeline creation is postponed to first bind. The counter is
+    /// process-global, not per-session: callers must subtract a baseline seeded at their first
+    /// poll. It deliberately avoids `successful_*_psos`, which double-counts mesh PSOs.
+    #[must_use]
+    pub fn pso_created_count(&self) -> u64 {
+        snapshot_gpu_execution_milestones()
+            .pso
+            .created_total
+            .iter()
+            .fold(0u64, |acc, n| acc.saturating_add(*n))
     }
 
     /// Snapshot live [`nyxia_d3d12::ShaderCacheStats`] if the session's shader cache is attached.
