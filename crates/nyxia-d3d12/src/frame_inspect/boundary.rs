@@ -27,7 +27,9 @@ use gantry_host_api::resource::{
 };
 use gantry_host_api::{BufferId, CommandListId, GpuResult, HostGpu, TextureId};
 
-use super::decode::{FormatClass, decode_region_stats, inspect_format_spec, sample_patch_regions};
+use super::decode::{
+    FormatClass, PatchRegion, decode_region_stats, inspect_format_spec, sample_patch_regions,
+};
 use super::graph::PassBoundarySampleReport;
 use super::{
     ACTIVE_CAPTURE, ActiveCapture, TextureViewMeta, host_key, inspect_config, is_capturing,
@@ -40,11 +42,27 @@ use crate::trace::opaque_texture_id;
 use crate::types::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 
 /// Hard cap on boundary patch samples (each `before` or `after` copy counts as one) per frame.
-pub(super) const MAX_BOUNDARY_SAMPLES: usize = 16;
+pub(super) const MAX_BOUNDARY_SAMPLES: usize = 48;
 
 /// Hard cap on boundary records (copied or skipped) per frame, bounding the report size when
 /// many watched passes are skipped.
-pub(super) const MAX_BOUNDARY_RECORDS: usize = 64;
+pub(super) const MAX_BOUNDARY_RECORDS: usize = 128;
+
+const PATCH_CENTER_INDEX: usize = 0;
+const PATCH_OUTER_TOP_INDEX: usize = 2;
+
+/// Select the distinct boundary patches (`center`, plus `outer_top` when the clamped regions
+/// differ for the attachment dimensions).
+fn boundary_patch_regions(width: u32, height: u32) -> Vec<PatchRegion> {
+    let all = sample_patch_regions(width, height);
+    let center = all[PATCH_CENTER_INDEX];
+    let outer_top = all[PATCH_OUTER_TOP_INDEX];
+    if center.offset == outer_top.offset && center.extent == outer_top.extent {
+        vec![center]
+    } else {
+        vec![center, outer_top]
+    }
+}
 
 const PHASE_BEFORE: &str = "before";
 const PHASE_AFTER: &str = "after";
@@ -88,6 +106,7 @@ struct BoundaryRecord {
     local_pass_index: u32,
     tex_id: u64,
     phase: &'static str,
+    patch: &'static str,
     format: Format,
     offset: [u32; 2],
     extent: [u32; 2],
@@ -203,8 +222,6 @@ impl ActiveCapture {
 /// Per-attachment sampling decision made when the pass begins.
 #[derive(Clone, Copy, Debug)]
 enum AttachmentPlan {
-    /// Record cap reached: nothing is recorded for this attachment.
-    Dropped,
     Skip(&'static str),
     Copy {
         buffer_before: BufferId,
@@ -215,14 +232,20 @@ enum AttachmentPlan {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct OpenPatch {
+    name: &'static str,
+    offset: [u32; 2],
+    extent: [u32; 2],
+    plan: AttachmentPlan,
+}
+
+#[derive(Clone, Debug)]
 struct OpenAttachment {
     tex_id: TextureId,
     opaque: u64,
     format: Format,
-    offset: [u32; 2],
-    extent: [u32; 2],
     seed_state: ResourceState,
-    plan: AttachmentPlan,
+    patches: Vec<OpenPatch>,
 }
 
 struct OpenPass {
@@ -386,10 +409,10 @@ impl BoundaryInjector {
         });
         for vm in matched {
             let att = self.plan_attachment(&vm);
+            self.emit_phase(cmd, local_index, &att, PHASE_BEFORE)?;
             if let Some(open) = self.open.as_mut() {
                 open.attachments.push(att);
             }
-            self.emit_phase(cmd, local_index, &att, PHASE_BEFORE)?;
         }
         Ok(())
     }
@@ -410,10 +433,11 @@ impl BoundaryInjector {
             return;
         };
         for att in &open.attachments {
-            if !matches!(att.plan, AttachmentPlan::Dropped) {
+            for patch in &att.patches {
                 self.push_record(
                     open.local_index,
                     att,
+                    patch,
                     PHASE_AFTER,
                     RecordOutcome::Skipped("pass_not_closed"),
                 );
@@ -425,6 +449,7 @@ impl BoundaryInjector {
         &mut self,
         local_pass_index: u32,
         att: &OpenAttachment,
+        patch: &OpenPatch,
         phase: &'static str,
         outcome: RecordOutcome,
     ) {
@@ -434,35 +459,41 @@ impl BoundaryInjector {
             local_pass_index,
             tex_id: att.opaque,
             phase,
+            patch: patch.name,
             format: att.format,
-            offset: att.offset,
-            extent: att.extent,
+            offset: patch.offset,
+            extent: patch.extent,
             outcome,
         });
     }
 
-    /// Decide whether and how to sample `vm`, reserving cap budget and allocating the two staging
-    /// buffers (`before`/`after`) when a copy will be emitted.
+    /// Decide whether and how to sample `vm`, reserving cap budget and allocating before/after
+    /// staging buffers for each distinct patch (`center`, plus `outer_top` when distinct).
     fn plan_attachment(&mut self, vm: &TextureViewMeta) -> OpenAttachment {
         let mut att = OpenAttachment {
             tex_id: vm.tex_id,
             opaque: opaque_texture_id(vm.tex_id),
             format: vm.format,
-            offset: [0, 0],
-            extent: [0, 0],
             seed_state: ResourceState::Common,
-            plan: AttachmentPlan::Dropped,
+            patches: Vec::new(),
         };
-        // Reserve the `before` + `after` record slots first so skips are bounded as well.
-        if !self.reserve(Reservation {
-            records: 2,
-            copies: 0,
-            bytes: 0,
-        }) {
-            mark_truncated();
-            return att;
-        }
-        att.plan = AttachmentPlan::Skip("texture_unavailable");
+        let push_single_skip = |this: &mut Self, att: &mut OpenAttachment, reason: &'static str| {
+            // Reserve the `before` + `after` record slots first so skips are bounded as well.
+            if !this.reserve(Reservation {
+                records: 2,
+                copies: 0,
+                bytes: 0,
+            }) {
+                mark_truncated();
+                return;
+            }
+            att.patches.push(OpenPatch {
+                name: "center",
+                offset: [0, 0],
+                extent: [0, 0],
+                plan: AttachmentPlan::Skip(reason),
+            });
+        };
         let inner = registries()
             .textures
             .read()
@@ -470,94 +501,123 @@ impl BoundaryInjector {
             .get(&(self.hkey, vm.tex_id))
             .and_then(Weak::upgrade);
         let Some(inner) = inner else {
+            push_single_skip(self, &mut att, "texture_unavailable");
             return att;
         };
         let ResourceHandle::Texture { format, .. } = inner.handle else {
+            push_single_skip(self, &mut att, "texture_unavailable");
             return att;
         };
         att.format = format;
         att.seed_state = inner.current_texture_state();
         if inner.desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
-            att.plan = AttachmentPlan::Skip("not_2d_texture");
+            push_single_skip(self, &mut att, "not_2d_texture");
             return att;
         }
         if inner.desc.sample_desc.count > 1 {
-            att.plan = AttachmentPlan::Skip("msaa");
+            push_single_skip(self, &mut att, "msaa");
             return att;
         }
         let spec = match inspect_format_spec(format) {
             Some(spec) if spec.class != FormatClass::Depth => spec,
             _ => {
-                att.plan = AttachmentPlan::Skip("unsupported_format");
+                push_single_skip(self, &mut att, "unsupported_format");
                 return att;
             }
         };
         if vm.base_mip != 0 || vm.base_layer != 0 {
-            att.plan = AttachmentPlan::Skip("unsupported_subresource");
+            push_single_skip(self, &mut att, "unsupported_subresource");
             return att;
         }
         let width = u32::try_from(inner.desc.width).unwrap_or(u32::MAX).max(1);
         let height = inner.desc.height.max(1);
-        let region = sample_patch_regions(width, height)[0];
-        att.offset = [region.offset.x, region.offset.y];
-        att.extent = [region.extent.width, region.extent.height];
-        let Ok((_, row_pitch, slice_pitch)) = compute_readback_layout(
-            region.extent.width,
-            region.extent.height,
-            spec.bytes_per_texel,
-        ) else {
-            att.plan = AttachmentPlan::Skip("layout_overflow");
-            return att;
-        };
-        if !self
+        let copy_source = self
             .host
             .texture_desc(vm.tex_id)
-            .is_ok_and(|d| d.usage.copy_source)
-        {
-            att.plan = AttachmentPlan::Skip("not_copy_source");
-            return att;
-        }
-        // Charge both staging buffers (before + after) against the sample cap and byte budget.
-        let pair = Reservation {
-            records: 0,
-            copies: 2,
-            bytes: slice_pitch.saturating_mul(2),
-        };
-        match self.reserve_copies(pair) {
-            Ok(()) => {}
-            Err(reason) => {
-                att.plan = AttachmentPlan::Skip(reason);
-                return att;
+            .is_ok_and(|d| d.usage.copy_source);
+        for region in boundary_patch_regions(width, height) {
+            if !self.reserve(Reservation {
+                records: 2,
+                copies: 0,
+                bytes: 0,
+            }) {
+                mark_truncated();
+                break;
             }
-        }
-        let desc = BufferDesc::new(
-            slice_pitch,
-            BufferUsage {
-                copy_dest: true,
-                ..Default::default()
-            },
-        )
-        .in_memory(MemoryClass::Readback);
-        let before = self.host.create_buffer(&desc);
-        let after = self.host.create_buffer(&desc);
-        match (before, after) {
-            (Ok(buffer_before), Ok(buffer_after)) => {
-                self.created_buffers.push(buffer_before);
-                self.created_buffers.push(buffer_after);
-                att.plan = AttachmentPlan::Copy {
-                    buffer_before,
-                    buffer_after,
-                    row_pitch,
-                    slice_pitch,
-                };
+            let offset = [region.offset.x, region.offset.y];
+            let extent = [region.extent.width, region.extent.height];
+            let Ok((_, row_pitch, slice_pitch)) = compute_readback_layout(
+                region.extent.width,
+                region.extent.height,
+                spec.bytes_per_texel,
+            ) else {
+                att.patches.push(OpenPatch {
+                    name: region.name,
+                    offset,
+                    extent,
+                    plan: AttachmentPlan::Skip("layout_overflow"),
+                });
+                continue;
+            };
+            if !copy_source {
+                att.patches.push(OpenPatch {
+                    name: region.name,
+                    offset,
+                    extent,
+                    plan: AttachmentPlan::Skip("not_copy_source"),
+                });
+                continue;
             }
-            (b, a) => {
-                for buf in [b, a].into_iter().flatten() {
-                    self.host.destroy_buffer(buf);
+            // Charge both staging buffers (before + after) against the sample cap and byte budget.
+            let pair = Reservation {
+                records: 0,
+                copies: 2,
+                bytes: slice_pitch.saturating_mul(2),
+            };
+            if let Err(reason) = self.reserve_copies(pair) {
+                att.patches.push(OpenPatch {
+                    name: region.name,
+                    offset,
+                    extent,
+                    plan: AttachmentPlan::Skip(reason),
+                });
+                continue;
+            }
+            let desc = BufferDesc::new(
+                slice_pitch,
+                BufferUsage {
+                    copy_dest: true,
+                    ..Default::default()
+                },
+            )
+            .in_memory(MemoryClass::Readback);
+            let before = self.host.create_buffer(&desc);
+            let after = self.host.create_buffer(&desc);
+            let plan = match (before, after) {
+                (Ok(buffer_before), Ok(buffer_after)) => {
+                    self.created_buffers.push(buffer_before);
+                    self.created_buffers.push(buffer_after);
+                    AttachmentPlan::Copy {
+                        buffer_before,
+                        buffer_after,
+                        row_pitch,
+                        slice_pitch,
+                    }
                 }
-                self.release(pair);
-                att.plan = AttachmentPlan::Skip("out_of_memory");
-            }
+                (b, a) => {
+                    for buf in [b, a].into_iter().flatten() {
+                        self.host.destroy_buffer(buf);
+                    }
+                    self.release(pair);
+                    AttachmentPlan::Skip("out_of_memory")
+                }
+            };
+            att.patches.push(OpenPatch {
+                name: region.name,
+                offset,
+                extent,
+                plan,
+            });
         }
         att
     }
@@ -612,37 +672,44 @@ impl BoundaryInjector {
         att: &OpenAttachment,
         phase: &'static str,
     ) -> GpuResult<()> {
-        match att.plan {
-            AttachmentPlan::Dropped => Ok(()),
-            AttachmentPlan::Skip(reason) => {
-                self.push_record(local_index, att, phase, RecordOutcome::Skipped(reason));
-                Ok(())
-            }
-            AttachmentPlan::Copy {
-                buffer_before,
-                buffer_after,
-                row_pitch,
-                slice_pitch,
-            } => {
-                let buffer = if phase == PHASE_BEFORE {
-                    buffer_before
-                } else {
-                    buffer_after
-                };
-                self.emit_copy(cmd, att, buffer, row_pitch, slice_pitch)?;
-                self.push_record(
-                    local_index,
-                    att,
-                    phase,
-                    RecordOutcome::Staged(StagedPatch {
-                        buffer,
-                        row_pitch,
-                        slice_pitch,
-                    }),
-                );
-                Ok(())
+        for patch in &att.patches {
+            match patch.plan {
+                AttachmentPlan::Skip(reason) => {
+                    self.push_record(
+                        local_index,
+                        att,
+                        patch,
+                        phase,
+                        RecordOutcome::Skipped(reason),
+                    );
+                }
+                AttachmentPlan::Copy {
+                    buffer_before,
+                    buffer_after,
+                    row_pitch,
+                    slice_pitch,
+                } => {
+                    let buffer = if phase == PHASE_BEFORE {
+                        buffer_before
+                    } else {
+                        buffer_after
+                    };
+                    self.emit_copy(cmd, att, patch, buffer, row_pitch, slice_pitch)?;
+                    self.push_record(
+                        local_index,
+                        att,
+                        patch,
+                        phase,
+                        RecordOutcome::Staged(StagedPatch {
+                            buffer,
+                            row_pitch,
+                            slice_pitch,
+                        }),
+                    );
+                }
             }
         }
+        Ok(())
     }
 
     /// Emit `Barriers(-> CopySource) -> CopyTextureToBuffer -> Barriers(restore)` for one patch.
@@ -650,6 +717,7 @@ impl BoundaryInjector {
         &mut self,
         cmd: CommandListId,
         att: &OpenAttachment,
+        patch: &OpenPatch,
         buffer: BufferId,
         row_pitch: u32,
         slice_pitch: u64,
@@ -676,9 +744,9 @@ impl BoundaryInjector {
             row_pitch,
             slice_pitch: slice_pitch_u32,
             texture: TextureSubresource::whole(att.tex_id, TextureAspect::Color).at(
-                gantry_host_api::command::Offset3::new(att.offset[0], att.offset[1], 0),
+                gantry_host_api::command::Offset3::new(patch.offset[0], patch.offset[1], 0),
             ),
-            extent: gantry_host_api::command::Extent3::new(att.extent[0], att.extent[1], 1),
+            extent: gantry_host_api::command::Extent3::new(patch.extent[0], patch.extent[1], 1),
         };
         self.host.copy_texture_to_buffer(cmd, &copy)?;
         if state != ResourceState::CopySource {
@@ -874,6 +942,7 @@ pub(super) fn finalize_boundary_samples(
             submission_index: b.submission_index,
             tex_id: rec.tex_id,
             phase: rec.phase,
+            patch: rec.patch,
             format: rec.format,
             offset: rec.offset,
             extent: rec.extent,

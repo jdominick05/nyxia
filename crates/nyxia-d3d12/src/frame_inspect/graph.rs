@@ -212,10 +212,52 @@ pub(crate) struct PassBoundarySampleReport {
     pub(crate) tex_id: u64,
     /// `"before"` or `"after"`.
     pub(crate) phase: &'static str,
+    /// Clamped diagnostic patch name (e.g. `"center"` or `"outer_top"`).
+    pub(crate) patch: &'static str,
     pub(crate) format: Format,
     pub(crate) offset: [u32; 2],
     pub(crate) extent: [u32; 2],
     pub(crate) stats: Option<DecodedStats>,
+    pub(crate) skip_reason: Option<&'static str>,
+}
+
+/// One watched descriptor-slot snapshot captured at consumption time (draw/dispatch) when the
+/// pass writes a watched texture (`NYXIA_FRAME_INSPECT_WATCH_TEX_IDS`) or binds a watched PSO
+/// (`NYXIA_FRAME_INSPECT_WATCH_PSOS`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DescriptorSlotSampleReport {
+    /// Timeline ordinal of the graphics or compute pass, `None` when dropped by the pass cap.
+    pub(crate) pass_ordinal: Option<u32>,
+    pub(crate) submission_index: u32,
+    pub(crate) pso_ordinal: Option<u64>,
+    pub(crate) param: u32,
+    pub(crate) slot: u32,
+    /// `"unbound"` | `"empty"` | `"buffer"` | `"texture"` | `"storage_texture"` | `"sampler"`.
+    pub(crate) kind: &'static str,
+    /// Host-BDA buffer view address (present for `"buffer"` kind).
+    pub(crate) address: Option<u64>,
+    /// Buffer view byte size (present for `"buffer"` kind).
+    pub(crate) size: Option<u64>,
+    /// Buffer view element stride (present for `"buffer"` kind).
+    pub(crate) stride: Option<u32>,
+    /// Optional typed buffer view format name (present for `"buffer"` kind).
+    pub(crate) format: Option<&'static str>,
+    /// Optional index into [`FrameInspectReport::buffer_samples`] (for `"buffer"` kind).
+    pub(crate) buffer_sample_index: Option<usize>,
+    /// Opaque texture ID if registered (present for `"texture"` / `"storage_texture"` kinds).
+    pub(crate) tex_id: Option<u64>,
+}
+
+/// One bounded end-of-frame GPU buffer readback sample for a unique watched `BufferView`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BufferSampleReport {
+    pub(crate) address: u64,
+    pub(crate) offset: u64,
+    pub(crate) byte_len: u64,
+    pub(crate) words_u32: Vec<u32>,
+    pub(crate) words_f32: Vec<f32>,
+    pub(crate) nan_mask: u32,
+    pub(crate) inf_mask: u32,
     pub(crate) skip_reason: Option<&'static str>,
 }
 
@@ -235,6 +277,8 @@ pub(crate) struct FrameInspectReport {
     pub(crate) graph: Vec<TextureGraphNode>,
     pub(crate) targets: Vec<TargetReport>,
     pub(crate) pass_boundary_samples: Vec<PassBoundarySampleReport>,
+    pub(crate) descriptor_slot_samples: Vec<DescriptorSlotSampleReport>,
+    pub(crate) buffer_samples: Vec<BufferSampleReport>,
 }
 
 fn push_json_escaped(out: &mut String, s: &str) {
@@ -712,6 +756,8 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
             s.submission_index, s.tex_id
         );
         push_json_escaped(&mut out, s.phase);
+        out.push_str(",\"patch\":");
+        push_json_escaped(&mut out, s.patch);
         out.push_str(",\"format\":");
         push_json_escaped(&mut out, format_token(s.format));
         let _ = write!(
@@ -725,6 +771,83 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         out.push('}');
     }
     if !report.pass_boundary_samples.is_empty() {
+        out.push_str("\n  ");
+    }
+    out.push_str("],\n");
+
+    // Watched descriptor-slot snapshots (additive; `[]` unless watch desc slots were configured).
+    out.push_str("  \"descriptor_slot_samples\": [");
+    for (i, s) in report.descriptor_slot_samples.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("\n    {\"pass_ordinal\":");
+        push_json_opt_u32(&mut out, s.pass_ordinal);
+        let _ = write!(out, ",\"submission_index\":{}", s.submission_index);
+        out.push_str(",\"pso_ordinal\":");
+        push_json_opt_u64(&mut out, s.pso_ordinal);
+        let _ = write!(out, ",\"param\":{},\"slot\":{},\"kind\":", s.param, s.slot);
+        push_json_escaped(&mut out, s.kind);
+        match s.kind {
+            "buffer" => {
+                out.push_str(",\"address\":");
+                let addr_hex = format!("0x{:x}", s.address.unwrap_or(0));
+                push_json_escaped(&mut out, &addr_hex);
+                let _ = write!(
+                    out,
+                    ",\"size\":{},\"stride\":{}",
+                    s.size.unwrap_or(0),
+                    s.stride.unwrap_or(0)
+                );
+                out.push_str(",\"format\":");
+                push_json_opt_str(&mut out, s.format);
+                out.push_str(",\"buffer_sample_index\":");
+                push_json_opt_u64(&mut out, s.buffer_sample_index.map(|n| n as u64));
+            }
+            "texture" | "storage_texture" => {
+                out.push_str(",\"tex_id\":");
+                push_json_opt_u64(&mut out, s.tex_id);
+            }
+            _ => {}
+        }
+        out.push('}');
+    }
+    if !report.descriptor_slot_samples.is_empty() {
+        out.push_str("\n  ");
+    }
+    out.push_str("],\n");
+
+    // End-of-frame GPU buffer readback samples (additive; `[]` unless watched buffer views exist).
+    out.push_str("  \"buffer_samples\": [");
+    for (i, b) in report.buffer_samples.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("\n    {\"address\":");
+        let addr_hex = format!("0x{:x}", b.address);
+        push_json_escaped(&mut out, &addr_hex);
+        let _ = write!(
+            out,
+            ",\"offset\":{},\"byte_len\":{},\"words_u32\":",
+            b.offset, b.byte_len
+        );
+        push_json_u32_slice(&mut out, &b.words_u32);
+        out.push_str(",\"words_f32\":[");
+        for (wi, &fv) in b.words_f32.iter().enumerate() {
+            if wi > 0 {
+                out.push(',');
+            }
+            push_json_f32(&mut out, fv);
+        }
+        let _ = write!(
+            out,
+            "],\"nan_mask\":{},\"inf_mask\":{},\"skip_reason\":",
+            b.nan_mask, b.inf_mask
+        );
+        push_json_opt_str(&mut out, b.skip_reason);
+        out.push('}');
+    }
+    if !report.buffer_samples.is_empty() {
         out.push_str("\n  ");
     }
     out.push_str("]\n}\n");

@@ -8732,7 +8732,7 @@ fn deferred_mesh_pipeline_failure_at_bind_latches_close_error_and_gates_mesh_dra
             .create_command_list(CommandListKind::Graphics)
             .expect("scratch segment");
         assert_eq!(
-            rec.flush_graphics_root(&*host_dyn, cmd),
+            rec.flush_graphics_root(&host_dyn, cmd),
             Err("no_graphics_pipeline"),
             "DispatchMesh (direct and indirect) is gated on the bound graphics PSO"
         );
