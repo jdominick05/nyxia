@@ -955,7 +955,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
             vertex_subgroup_size: Mutex::new(None),
             fragment_subgroup_size: None,
             owned_root_signature: None,
-            variants: Mutex::new(HashMap::new()),
+            variants: crate::pipeline::GraphicsVariantCache::new(),
         },
     )));
     rec.bound_dsv = Some(TextureViewId::new(3, 0));
@@ -1039,6 +1039,7 @@ struct ReplayTestHost {
     live_lists: Mutex<HashSet<CommandListId>>,
     fail_draw_after_create: AtomicUsize,
     fail_next_draw: AtomicBool,
+    fail_graphics_pipeline: AtomicBool,
     wait_idle_calls: AtomicUsize,
     created_count: AtomicUsize,
     destroyed_count: AtomicUsize,
@@ -1075,6 +1076,7 @@ impl ReplayTestHost {
             live_lists: Mutex::new(HashSet::new()),
             fail_draw_after_create: AtomicUsize::new(0),
             fail_next_draw: AtomicBool::new(false),
+            fail_graphics_pipeline: AtomicBool::new(false),
             wait_idle_calls: AtomicUsize::new(0),
             created_count: AtomicUsize::new(0),
             destroyed_count: AtomicUsize::new(0),
@@ -1271,12 +1273,18 @@ impl HostGpu for ReplayTestHost {
         &self,
         desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
+        if self.fail_graphics_pipeline.load(Ordering::Relaxed) {
+            return Err(GpuError::Unsupported("synthetic graphics pipeline failure"));
+        }
         self.inner.create_graphics_pipeline(desc)
     }
     fn create_graphics_pipeline_ex(
         &self,
         desc: &gantry_host_api::pipeline::GraphicsPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
+        if self.fail_graphics_pipeline.load(Ordering::Relaxed) {
+            return Err(GpuError::Unsupported("synthetic graphics pipeline failure"));
+        }
         self.inner.create_graphics_pipeline_ex(desc)
     }
     fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
@@ -1772,7 +1780,7 @@ fn materialize_replay_copies_ops_and_cleans_up_on_error_and_reset() {
         vertex_subgroup_size: Mutex::new(None),
         fragment_subgroup_size: None,
         owned_root_signature: None,
-        variants: Mutex::new(HashMap::new()),
+        variants: crate::pipeline::GraphicsVariantCache::new(),
     };
     let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
 
@@ -2748,7 +2756,7 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
         vertex_subgroup_size: Mutex::new(None),
         fragment_subgroup_size: None,
         owned_root_signature: None,
-        variants: Mutex::new(HashMap::new()),
+        variants: crate::pipeline::GraphicsVariantCache::new(),
     };
     let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
     let cs_pipe = host_dyn
@@ -6852,7 +6860,7 @@ fn make_topo_test_env(
         vertex_subgroup_size: Mutex::new(None),
         fragment_subgroup_size: None,
         owned_root_signature: None,
-        variants: Mutex::new(HashMap::new()),
+        variants: crate::pipeline::GraphicsVariantCache::new(),
     };
     let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
     let rt_tex = host_dyn
@@ -8383,4 +8391,93 @@ fn compute_segment_splits_at_dispatch_budget_with_state_replay_reset_and_resubmi
     drop(rs_com);
     drop(srv_heap);
     host_dyn.destroy_buffer(cbv_buf);
+}
+
+#[test]
+fn deferred_graphics_pipeline_failure_at_bind_latches_close_error_without_placeholder() {
+    use crate::pipeline::PipelineKind;
+    use crate::trace::snapshot_gpu_execution_milestones;
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let new_list = || {
+        new_command_list(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            Arc::new(BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("create command list")
+    };
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let tmpl = GraphicsPipelineTemplate {
+        root_signature: rs_id,
+        vs_words: Arc::new(vec![0u32; 1]),
+        ps_words: Arc::new(vec![0u32; 1]),
+        vertices: Vec::new(),
+        per_instance_slots: Vec::new(),
+        render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
+            Format::R8G8B8A8Unorm,
+        )],
+        depth_format: None,
+        depth: gantry_host_api::pipeline::DepthState::default(),
+        raster: gantry_host_api::pipeline::RasterState::default(),
+        sample_count: 1,
+        base_topology: PrimitiveTopology::TriangleList,
+        vertex_subgroup_size: Mutex::new(None),
+        fragment_subgroup_size: None,
+        owned_root_signature: None,
+        variants: crate::pipeline::GraphicsVariantCache::new(),
+    };
+    let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
+    let PipelineKind::Graphics(shared) = &pso.state.kind else {
+        panic!("expected graphics pipeline");
+    };
+    assert_eq!(
+        shared.variants.materialized_len(),
+        0,
+        "base variant is deferred"
+    );
+
+    // Host failure at the deferred first bind: the recording error is latched and surfaces at
+    // `Close`; no placeholder pipeline is bound and nothing is materialized.
+    host.fail_graphics_pipeline.store(true, Ordering::Relaxed);
+    let before = snapshot_gpu_execution_milestones();
+    let failing = new_list();
+    unsafe {
+        cmd_set_pipeline_state(failing.as_void_ptr(), pso.as_void_ptr());
+        assert_ne!(cmd_close(failing.as_void_ptr()), S_OK);
+    }
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(delta.pso.deferred_create_errors >= 1);
+    assert_eq!(shared.variants.materialized_len(), 0);
+    assert!(
+        failing
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .bound_graphics_variant
+            .is_none(),
+        "no placeholder pipeline may be bound"
+    );
+
+    // Failures are not cached: once the host recovers the same PSO binds, compiles on demand,
+    // and the list closes cleanly.
+    host.fail_graphics_pipeline.store(false, Ordering::Relaxed);
+    let before = snapshot_gpu_execution_milestones();
+    let ok = new_list();
+    unsafe {
+        cmd_set_pipeline_state(ok.as_void_ptr(), pso.as_void_ptr());
+        assert_eq!(cmd_close(ok.as_void_ptr()), S_OK);
+    }
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(shared.variants.materialized_len(), 1);
+    assert!(delta.pso.demand_compile_count >= 1);
+    assert!(delta.pso.materialized[0] >= 1);
+    assert!(delta.pso.bound_unique[0] >= 1);
+    assert!(delta.pso.host_pipeline_create_us[0] > 0 || delta.pso.demand_compile_us_total > 0);
 }

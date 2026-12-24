@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use super::pso_lifecycle::{PsoLifecycleCounters, PsoLifecycleSnapshot};
 use super::{d3d12_trace_enabled, take_saturating_trace_budget};
 
 /// Hard upper bound on in-memory distinct shader digest sets tracked for mesh/amplification PSOs.
@@ -58,6 +59,13 @@ pub struct GpuExecutionMilestones {
     pub mesh_pso_binds: AtomicU64,
     pub mesh_draws_recorded: AtomicU64,
     pub mesh_draws_skipped: AtomicU64,
+    /// PSO lifecycle telemetry: translation vs. host creation timers, created / unique /
+    /// materialized / bound counters, and the demand-compile stall histogram.
+    ///
+    /// `successful_graphics_psos` / `successful_mesh_psos` / `successful_compute_psos` count
+    /// successful guest `Create*PipelineState` calls and are independent of when (or whether)
+    /// the backing host pipeline is materialized.
+    pub pso: PsoLifecycleCounters,
 }
 
 /// Plain-data snapshot of [`GpuExecutionMilestones`].
@@ -100,6 +108,8 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub mesh_pso_binds: u64,
     pub mesh_draws_recorded: u64,
     pub mesh_draws_skipped: u64,
+    /// Snapshot of the PSO lifecycle telemetry counters.
+    pub pso: PsoLifecycleSnapshot,
 }
 
 impl GpuExecutionMilestonesSnapshot {
@@ -214,6 +224,7 @@ impl GpuExecutionMilestonesSnapshot {
             mesh_draws_skipped: self
                 .mesh_draws_skipped
                 .saturating_sub(baseline.mesh_draws_skipped),
+            pso: self.pso.saturating_sub(baseline.pso),
         }
     }
 }
@@ -257,6 +268,7 @@ impl GpuExecutionMilestones {
             mesh_pso_binds: AtomicU64::new(0),
             mesh_draws_recorded: AtomicU64::new(0),
             mesh_draws_skipped: AtomicU64::new(0),
+            pso: PsoLifecycleCounters::new(),
         }
     }
 
@@ -312,6 +324,7 @@ impl GpuExecutionMilestones {
             mesh_pso_binds: self.mesh_pso_binds.load(Ordering::Acquire),
             mesh_draws_recorded: self.mesh_draws_recorded.load(Ordering::Acquire),
             mesh_draws_skipped: self.mesh_draws_skipped.load(Ordering::Acquire),
+            pso: self.pso.snapshot(),
         }
     }
 
@@ -361,6 +374,7 @@ impl GpuExecutionMilestones {
         self.mesh_pso_binds.store(0, Ordering::Release);
         self.mesh_draws_recorded.store(0, Ordering::Release);
         self.mesh_draws_skipped.store(0, Ordering::Release);
+        self.pso.reset();
     }
 }
 

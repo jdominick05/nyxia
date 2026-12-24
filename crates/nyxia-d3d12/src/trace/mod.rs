@@ -10,6 +10,7 @@ mod depth_uav;
 mod device;
 mod milestones;
 mod pso;
+mod pso_lifecycle;
 mod queue;
 mod resource;
 
@@ -21,6 +22,7 @@ pub use depth_uav::*;
 pub use device::*;
 pub use milestones::*;
 pub use pso::*;
+pub use pso_lifecycle::*;
 pub use queue::*;
 pub use resource::*;
 

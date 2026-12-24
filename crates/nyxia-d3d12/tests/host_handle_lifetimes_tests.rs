@@ -860,7 +860,9 @@ fn test2_psos_released_after_bind_before_root_calls_and_execute_succeeds() {
         .count();
     assert_eq!(cs_a_count, 1);
     assert_eq!(cs_b_count, 1);
-    assert_eq!(gfx_count, 2);
+    // gfx_a and gfx_b are identical translated PSOs: the canonical registry shares one
+    // template, so a single host pipeline is materialized (at first bind) and retired once.
+    assert_eq!(gfx_count, 1);
 }
 
 #[test]

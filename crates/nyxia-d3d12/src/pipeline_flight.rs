@@ -1,0 +1,313 @@
+//! Reusable per-key single-flight materializer for host pipeline objects.
+//!
+//! [`SingleFlightMap`] caches `K -> V` results of an expensive, fallible `create` closure (for
+//! example a host Vulkan pipeline compile keyed by primitive topology) with these guarantees:
+//!
+//! * **No lock is held across `create`.** The internal state mutex guards only map lookups and
+//!   inserts; the compile itself runs unlocked, so unrelated keys compile in parallel and
+//!   readers of already-materialized keys never wait on a compile.
+//! * **Per-key single flight.** Concurrent callers for the same missing key elect one *leader*
+//!   that runs `create`; the others block on a condvar-backed slot and receive the leader's
+//!   result (the `InFlightSlot` + `Condvar` pattern used by `ShaderCache`).
+//! * **Failures are not cached.** A failed `create` is delivered to every waiter of that flight
+//!   and then forgotten, so a later call retries.
+//! * **Leader panics unblock waiters.** If `create` unwinds, waiters receive
+//!   [`GpuError::InvalidArgument`] instead of hanging and the key is retried by the next caller.
+//!
+//! Lock hierarchy: callers may hold their own outer locks (for example a command-list recording
+//! mutex) while calling in, because the leader never acquires any caller-owned lock. The
+//! internal `state` mutex and per-flight slot mutex are leaf locks.
+
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::{Arc, Condvar, Mutex};
+
+use gantry_host_api::{GpuError, GpuResult};
+
+/// How a [`SingleFlightMap::get_or_materialize`] call obtained its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlightRole {
+    /// The value was already materialized; no waiting or creation happened.
+    Hit,
+    /// This caller ran `create` (and published the result).
+    Led,
+    /// This caller waited for another thread's in-flight `create`.
+    Waited,
+}
+
+enum SlotState<V> {
+    Pending,
+    Done(GpuResult<V>),
+}
+
+struct InFlightSlot<V> {
+    state: Mutex<SlotState<V>>,
+    ready: Condvar,
+}
+
+impl<V: Clone> InFlightSlot<V> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SlotState::Pending),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn resolve(&self, result: GpuResult<V>) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = SlotState::Done(result);
+        drop(guard);
+        self.ready.notify_all();
+    }
+
+    fn wait(&self) -> GpuResult<V> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            match &*guard {
+                SlotState::Pending => {
+                    guard = self.ready.wait(guard).unwrap_or_else(|p| p.into_inner());
+                }
+                SlotState::Done(result) => return result.clone(),
+            }
+        }
+    }
+}
+
+struct FlightState<K, V> {
+    ready: HashMap<K, V>,
+    in_flight: HashMap<K, Arc<InFlightSlot<V>>>,
+}
+
+/// Concurrent `K -> V` cache with per-key single-flight materialization.
+pub(crate) struct SingleFlightMap<K, V> {
+    state: Mutex<FlightState<K, V>>,
+}
+
+impl<K, V> Default for SingleFlightMap<K, V> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(FlightState {
+                ready: HashMap::new(),
+                in_flight: HashMap::new(),
+            }),
+        }
+    }
+}
+
+/// Removes the in-flight registration and wakes waiters if the leader unwinds.
+struct LeaderGuard<'a, K: Eq + Hash + Clone, V: Clone> {
+    map: &'a SingleFlightMap<K, V>,
+    key: K,
+    slot: Arc<InFlightSlot<V>>,
+    finished: bool,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> LeaderGuard<'_, K, V> {
+    /// Publish `result` (successes into `ready`), retire the flight, and wake waiters.
+    fn finish(mut self, result: GpuResult<V>) -> GpuResult<V> {
+        {
+            let mut state = self.map.lock_state();
+            if let Ok(value) = &result {
+                state.ready.insert(self.key.clone(), value.clone());
+            }
+            state.in_flight.remove(&self.key);
+        }
+        self.slot.resolve(result.clone());
+        // Only mark finished once the result is published and waiters are woken, so `Drop`
+        // still unwinds waiters if anything above panics.
+        self.finished = true;
+        result
+    }
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> Drop for LeaderGuard<'_, K, V> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.map.lock_state().in_flight.remove(&self.key);
+        self.slot.resolve(Err(GpuError::InvalidArgument(
+            "pipeline materialization panicked",
+        )));
+    }
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> SingleFlightMap<K, V> {
+    /// Create an empty map.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a map pre-seeded with already materialized entries.
+    pub(crate) fn from_ready(ready: HashMap<K, V>) -> Self {
+        Self {
+            state: Mutex::new(FlightState {
+                ready,
+                in_flight: HashMap::new(),
+            }),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, FlightState<K, V>> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Return the materialized value for `key`, if any.
+    pub(crate) fn get(&self, key: &K) -> Option<V> {
+        self.lock_state().ready.get(key).cloned()
+    }
+
+    /// Number of materialized entries.
+    pub(crate) fn len(&self) -> usize {
+        self.lock_state().ready.len()
+    }
+
+    /// Return the materialized value for `key`, or run `create` exactly once across all
+    /// concurrent callers of that key and return its result.
+    ///
+    /// `create` runs with **no** internal lock held.
+    pub(crate) fn get_or_materialize<F>(&self, key: K, create: F) -> GpuResult<(V, FlightRole)>
+    where
+        F: FnOnce() -> GpuResult<V>,
+    {
+        let slot = {
+            let mut state = self.lock_state();
+            if let Some(value) = state.ready.get(&key) {
+                return Ok((value.clone(), FlightRole::Hit));
+            }
+            if let Some(slot) = state.in_flight.get(&key) {
+                let slot = Arc::clone(slot);
+                drop(state);
+                return slot.wait().map(|value| (value, FlightRole::Waited));
+            }
+            let slot = Arc::new(InFlightSlot::new());
+            state.in_flight.insert(key.clone(), Arc::clone(&slot));
+            slot
+        };
+        let leader = LeaderGuard {
+            map: self,
+            key,
+            slot,
+            finished: false,
+        };
+        let result = create();
+        leader.finish(result).map(|value| (value, FlightRole::Led))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn hit_after_lead_and_failures_are_not_cached() {
+        let map: SingleFlightMap<u32, u64> = SingleFlightMap::new();
+        let (v, role) = map.get_or_materialize(1, || Ok(10)).unwrap();
+        assert_eq!((v, role), (10, FlightRole::Led));
+        let (v, role) = map
+            .get_or_materialize(1, || panic!("must not run"))
+            .unwrap();
+        assert_eq!((v, role), (10, FlightRole::Hit));
+        assert_eq!(map.get(&1), Some(10));
+
+        let err = map
+            .get_or_materialize(2, || Err(GpuError::OutOfMemory))
+            .unwrap_err();
+        assert_eq!(err, GpuError::OutOfMemory);
+        assert_eq!(map.get(&2), None);
+        let (v, role) = map.get_or_materialize(2, || Ok(20)).unwrap();
+        assert_eq!((v, role), (20, FlightRole::Led));
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn concurrent_same_key_runs_create_once_and_shares_result() {
+        let map: Arc<SingleFlightMap<u32, u64>> = Arc::new(SingleFlightMap::new());
+        let creates = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let map = Arc::clone(&map);
+                let creates = Arc::clone(&creates);
+                let started = Arc::clone(&started);
+                std::thread::spawn(move || {
+                    started.wait();
+                    map.get_or_materialize(7, || {
+                        creates.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        Ok(70)
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(creates.load(Ordering::SeqCst), 1);
+        assert!(results.iter().all(|(v, _)| *v == 70));
+        assert_eq!(
+            results
+                .iter()
+                .filter(|(_, r)| *r == FlightRole::Led)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn create_runs_without_holding_the_state_lock() {
+        let map: SingleFlightMap<u32, u64> = SingleFlightMap::new();
+        // Reading another key (and re-entering a hit) from inside `create` would deadlock if the
+        // state mutex were held across the compile.
+        map.get_or_materialize(1, || Ok(1)).unwrap();
+        let (v, _) = map
+            .get_or_materialize(2, || {
+                assert_eq!(map.get(&1), Some(1));
+                let (inner, role) = map.get_or_materialize(1, || panic!("hit")).unwrap();
+                assert_eq!(role, FlightRole::Hit);
+                Ok(inner + 1)
+            })
+            .unwrap();
+        assert_eq!(v, 2);
+    }
+
+    #[test]
+    fn leader_failure_reaches_waiters_and_panic_unblocks_them() {
+        let map: Arc<SingleFlightMap<u32, u64>> = Arc::new(SingleFlightMap::new());
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let leader = {
+            let map = Arc::clone(&map);
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                map.get_or_materialize(3, || {
+                    gate.wait();
+                    std::thread::sleep(Duration::from_millis(50));
+                    Err(GpuError::Unsupported("subgroup size"))
+                })
+            })
+        };
+        gate.wait();
+        // The leader is inside `create` now; this caller joins its flight.
+        let waited = map.get_or_materialize(3, || Ok(99));
+        let led = leader.join().unwrap();
+        assert_eq!(led.unwrap_err(), GpuError::Unsupported("subgroup size"));
+        // Either we joined the failing flight, or it had already retired and we led a retry.
+        match waited {
+            Err(e) => assert_eq!(e, GpuError::Unsupported("subgroup size")),
+            Ok((v, role)) => assert_eq!((v, role), (99, FlightRole::Led)),
+        }
+
+        let map2: Arc<SingleFlightMap<u32, u64>> = Arc::new(SingleFlightMap::new());
+        let panicked = {
+            let map2 = Arc::clone(&map2);
+            std::thread::spawn(move || {
+                let _ = map2.get_or_materialize(5, || panic!("boom"));
+            })
+            .join()
+        };
+        assert!(panicked.is_err());
+        let (v, role) = map2.get_or_materialize(5, || Ok(55)).unwrap();
+        assert_eq!((v, role), (55, FlightRole::Led));
+    }
+}

@@ -5,7 +5,7 @@ use crate::heap::CpuDescriptorSlot;
 use crate::pipeline::{ID3D12PipelineState, PipelineKind};
 use crate::resource::DirtyState;
 use crate::trace::{
-    PsoTraceStage, trace_cmdlist_set_pso_null, trace_cmdlist_topo_fallback,
+    PsoStageKind, PsoTraceStage, trace_cmdlist_set_pso_null, trace_cmdlist_topo_fallback,
     trace_va_translate_miss_with_span,
 };
 use crate::types::{
@@ -1025,6 +1025,30 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
         trace_cmdlist_set_pso_null(pso_ptr.is_null());
         return;
     };
+    // Deferred graphics host pipelines (Option B) compile here, at first bind, with NO command
+    // list recording lock held: resolve the effective topology under a brief lock, release it,
+    // then materialize single-flight. The materializing thread never takes any recording lock,
+    // so waiting on another thread's compile of the same template cannot form a lock cycle.
+    let mut prepared_gfx = if let PipelineKind::Graphics(tmpl) = &pso.state.kind {
+        let wanted_topo = {
+            let rec = obj
+                .state
+                .recording
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if rec.closed {
+                return;
+            }
+            rec.topology.unwrap_or(tmpl.base_topology)
+        };
+        Some(tmpl.get_or_create_owned(
+            &obj.state.host,
+            &obj.state.deferred_host_handle_reaper,
+            wanted_topo,
+        ))
+    } else {
+        None
+    };
     let mut rec = obj
         .state
         .recording
@@ -1044,6 +1068,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 }
                 rec.push_replay_op(ReplayOp::BindComputePipeline(id));
             }
+            pso.state.note_first_bind(PsoStageKind::Compute);
             rec.unavailable_compute_pso = None;
             rec.compute_root.pso_params = pso.state.root_params.clone();
             rec.compute_workgroup_size = pso.state.workgroup_size;
@@ -1069,20 +1094,25 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 rec.graphics_pso.as_ref(),
                 Some(BoundGraphicsPso::Vertex(cur)) if Arc::ptr_eq(cur, tmpl)
             );
+            // Consume the prepared materialization result BEFORE touching the segment so a
+            // failure is always counted and latched, even when no segment can be opened.
+            let pipe_id = match prepared_gfx.take() {
+                Some(Ok(owned)) => owned.id(),
+                Some(Err(e)) => {
+                    // Fail closed: latch the recording error (surfaces at `Close`), and drop
+                    // the previous PSO binding so a guest ignoring `Close()` can never draw
+                    // against a stale pipeline. Never bind a placeholder pipeline.
+                    crate::trace::record_pso_deferred_create_error();
+                    rec.record_err_for("SetPipelineState", Err(e));
+                    rec.graphics_pso = None;
+                    rec.bound_graphics_variant = None;
+                    return;
+                }
+                None => return,
+            };
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
             {
-                let wanted_topo = rec.topology.unwrap_or(tmpl.base_topology);
-                let pipe_id = match tmpl.get_or_create_owned(
-                    &obj.state.host,
-                    &obj.state.deferred_host_handle_reaper,
-                    wanted_topo,
-                ) {
-                    Ok(owned) => owned.id(),
-                    Err(e) => {
-                        rec.record_err_for("SetPipelineState", Err(e));
-                        return;
-                    }
-                };
+                tmpl.note_bound();
                 let variant_changed = rec.bound_graphics_variant != Some(pipe_id);
                 if pso_changed || variant_changed {
                     let r = obj.state.host.bind_graphics_pipeline(cmd, pipe_id);
@@ -1116,6 +1146,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 return;
             }
             crate::trace::record_mesh_pso_bind();
+            pso.state.note_first_bind(PsoStageKind::Mesh);
             let pipe_id = mesh.owned_pipeline.id();
             let pso_changed = !matches!(
                 rec.graphics_pso.as_ref(),

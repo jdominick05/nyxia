@@ -74,7 +74,7 @@ use gantry_host_api::resource::Format;
 use gantry_host_api::{HostGpu, TextureId, TextureViewId};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use vtable::{DEVICE_VTBL, XBOX_DEVICE_VTBL};
@@ -441,6 +441,13 @@ pub struct DeviceState {
     /// drops cannot invalidate lazy per-topology variants.
     pub(crate) inline_sampler_root_sigs:
         Mutex<HashMap<(Vec<u8>, Vec<InlineStaticSampler>), Arc<OwnedRootSignature>>>,
+    /// Canonical graphics PSO registry sharing one [`GraphicsPipelineTemplate`] among identical
+    /// translated PSOs (every guest `Create*` still gets a distinct COM object).
+    pub(crate) graphics_pso_registry: crate::graphics_pso_registry::GraphicsPsoRegistry,
+    /// `true` when `NYXIA_EAGER_PIPELINES=1` requested diagnostic eager host pipeline creation
+    /// inside `CreateGraphicsPipelineState` instead of deferred demand materialization at the
+    /// first bind/draw.
+    pub(crate) eager_pipelines: AtomicBool,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -544,6 +551,20 @@ impl Drop for DeviceState {
             // completed staging buffers now and defer fence destruction to Drop on the last Arc.
             reaper.reap_and_wait_all(&*self.host);
         }
+    }
+}
+
+impl DeviceState {
+    /// Whether graphics VkPipeline creation is eager (NYXIA_EAGER_PIPELINES=1) instead of the
+    /// default deferred demand materialization at first bind/draw.
+    #[must_use]
+    pub fn eager_pipelines(&self) -> bool {
+        self.eager_pipelines.load(Ordering::Relaxed)
+    }
+
+    /// Override eager graphics pipeline creation for this device (diagnostics and tests).
+    pub fn set_eager_pipelines(&self, eager: bool) {
+        self.eager_pipelines.store(eager, Ordering::Relaxed);
     }
 }
 
@@ -715,6 +736,8 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             backing_alias_resolver,
             active_host_imports,
             inline_sampler_root_sigs: Mutex::new(HashMap::new()),
+            graphics_pso_registry: crate::graphics_pso_registry::GraphicsPsoRegistry::default(),
+            eager_pipelines: AtomicBool::new(pipelines::eager_pipelines_from_env()),
             com_this: AtomicUsize::new(0),
         },
     );

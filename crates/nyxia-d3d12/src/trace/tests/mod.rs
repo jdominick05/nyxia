@@ -1147,6 +1147,7 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
             mesh_pso_binds: 0,
             mesh_draws_recorded: 0,
             mesh_draws_skipped: 0,
+            ..GpuExecutionMilestonesSnapshot::default()
         }
     );
     assert_eq!(delta.total_successful_psos(), 30);
@@ -3692,4 +3693,116 @@ fn unbounded_psb_bitcast_skip_traces_format_cleanly_and_cap_at_32() {
     // Disabled-path smoke calls are safe no-ops.
     trace_unbounded_psb_bitcast_dispatch_skipped(1, 1, 1, 0, 0);
     trace_unbounded_psb_bitcast_draw_skipped("draw", 3, 1, 0, 0);
+}
+
+#[test]
+fn pso_lifecycle_counters_split_stages_and_snapshot_delta() {
+    let m = GpuExecutionMilestones::new();
+    m.pso.add_shader_translate_us(PsoStageKind::Graphics, 100);
+    m.pso.add_shader_translate_us(PsoStageKind::Mesh, 200);
+    m.pso.add_shader_translate_us(PsoStageKind::Compute, 300);
+    m.pso.add_host_pipeline_create_us(PsoStageKind::Graphics, 7);
+    m.pso.add_host_pipeline_create_us(PsoStageKind::Mesh, 8);
+    m.pso.add_host_pipeline_create_us(PsoStageKind::Compute, 9);
+    for stage in [
+        PsoStageKind::Graphics,
+        PsoStageKind::Graphics,
+        PsoStageKind::Mesh,
+    ] {
+        m.pso.add_created(stage);
+    }
+    m.pso.add_unique_canonical(PsoStageKind::Graphics);
+    m.pso.add_materialized(PsoStageKind::Compute);
+    m.pso.add_bound_unique(PsoStageKind::Mesh);
+    m.pso.add_deferred_create_error();
+    let base = m.snapshot();
+    assert_eq!(base.pso.shader_translate_us, [100, 200, 300]);
+    assert_eq!(base.pso.host_pipeline_create_us, [7, 8, 9]);
+    assert_eq!(base.pso.created_total, [2, 1, 0]);
+    assert_eq!(base.pso.unique_canonical, [1, 0, 0]);
+    assert_eq!(base.pso.materialized, [0, 0, 1]);
+    assert_eq!(base.pso.bound_unique, [0, 1, 0]);
+    assert_eq!(base.pso.deferred_create_errors, 1);
+
+    m.pso.add_created(PsoStageKind::Graphics);
+    m.pso.add_demand_compile(500);
+    let delta = m.snapshot().saturating_sub(base);
+    assert_eq!(delta.pso.created_total, [1, 0, 0]);
+    assert_eq!(delta.pso.shader_translate_us, [0, 0, 0]);
+    assert_eq!(delta.pso.demand_compile_count, 1);
+    // The high-water mark is not differenced.
+    assert_eq!(delta.pso.demand_compile_us_max, 500);
+
+    m.reset();
+    assert_eq!(m.snapshot(), GpuExecutionMilestonesSnapshot::default());
+}
+
+#[test]
+fn pso_demand_compile_histogram_buckets_and_percentiles() {
+    assert_eq!(pso_demand_compile_bucket(0), 0);
+    assert_eq!(pso_demand_compile_bucket(1), 0);
+    assert_eq!(pso_demand_compile_bucket(2), 1);
+    assert_eq!(pso_demand_compile_bucket(3), 1);
+    assert_eq!(pso_demand_compile_bucket(1_000), 9);
+    assert_eq!(
+        pso_demand_compile_bucket(1 << 23),
+        PSO_DEMAND_COMPILE_HIST_BUCKETS - 1
+    );
+    assert_eq!(
+        pso_demand_compile_bucket(u64::MAX),
+        PSO_DEMAND_COMPILE_HIST_BUCKETS - 1
+    );
+
+    let m = GpuExecutionMilestones::new();
+    assert_eq!(
+        pso_demand_compile_percentile_upper_us(&m.snapshot().pso.demand_compile_hist, 0.99),
+        None
+    );
+    // 99 fast stalls (~100 us) and one slow stall (~40 ms).
+    for _ in 0..99 {
+        m.pso.add_demand_compile(100);
+    }
+    m.pso.add_demand_compile(40_000);
+    let snap = m.snapshot().pso;
+    assert_eq!(snap.demand_compile_count, 100);
+    assert_eq!(snap.demand_compile_us_total, 99 * 100 + 40_000);
+    assert_eq!(snap.demand_compile_us_max, 40_000);
+    assert_eq!(snap.demand_compile_hist.iter().sum::<u64>(), 100);
+    // P99 (rank 99 of 100) is still the fast bucket [64, 128); P100 is the slow bucket.
+    assert_eq!(
+        pso_demand_compile_percentile_upper_us(&snap.demand_compile_hist, 0.99),
+        Some(128)
+    );
+    assert_eq!(
+        pso_demand_compile_percentile_upper_us(&snap.demand_compile_hist, 1.0),
+        Some(65_536)
+    );
+}
+
+#[test]
+fn pso_phase_timer_feeds_global_translate_and_host_create_counters() {
+    let before = snapshot_gpu_execution_milestones();
+    let t = PsoPhaseTimer::translate(PsoStageKind::Compute);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    t.stop();
+    {
+        let _host = PsoPhaseTimer::host_create(PsoStageKind::Mesh);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    record_pso_created(PsoStageKind::Mesh);
+    record_pso_unique_canonical(PsoStageKind::Mesh);
+    record_pso_materialized(PsoStageKind::Mesh);
+    record_pso_bound_unique(PsoStageKind::Mesh);
+    record_pso_demand_compile(1234);
+    record_pso_deferred_create_error();
+    // Global counters are shared with parallel tests, so only lower bounds are stable.
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(delta.pso.shader_translate_us[2] >= 1_000);
+    assert!(delta.pso.host_pipeline_create_us[1] >= 1_000);
+    assert!(delta.pso.created_total[1] >= 1);
+    assert!(delta.pso.unique_canonical[1] >= 1);
+    assert!(delta.pso.materialized[1] >= 1);
+    assert!(delta.pso.bound_unique[1] >= 1);
+    assert!(delta.pso.demand_compile_count >= 1);
+    assert!(delta.pso.deferred_create_errors >= 1);
 }

@@ -497,7 +497,7 @@ fn make_gfx_pso(
         base_topology: PrimitiveTopology::TriangleList,
         vertex_subgroup_size: Mutex::new(None),
         fragment_subgroup_size: None,
-        variants: Mutex::new(variants),
+        variants: nyxia_d3d12::pipeline::GraphicsVariantCache::from_variants(variants),
         owned_root_signature: None,
     };
     (

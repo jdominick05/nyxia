@@ -1906,7 +1906,7 @@ fn xbox_direct_graphics_unrooted_bda_guard_and_desktop_unaffected() {
                 base_topology: PrimitiveTopology::TriangleList,
                 vertex_subgroup_size: Mutex::new(None),
                 fragment_subgroup_size: None,
-                variants: Mutex::new(HashMap::new()),
+                variants: crate::pipeline::GraphicsVariantCache::new(),
             },
         )
     };
@@ -2278,7 +2278,7 @@ fn xbox_unbounded_psb_bitcast_guard_skips_xbox_and_preserves_desktop() {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: Mutex::new(None),
             fragment_subgroup_size: None,
-            variants: Mutex::new(HashMap::new()),
+            variants: crate::pipeline::GraphicsVariantCache::new(),
         },
     );
     assert!(!bitcast_gfx_pso.state.uses_unrooted_bda);

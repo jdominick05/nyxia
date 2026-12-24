@@ -1159,15 +1159,29 @@ impl Recording {
         }
     }
 
-    pub(super) fn ensure_graphics_variant(&mut self, host: &dyn HostGpu, cmd: CommandListId) {
+    /// Bind the variant of the current graphics PSO for the effective topology.
+    ///
+    /// Returns `false` when deferred host materialization failed (the error is latched and the
+    /// PSO binding is dropped), so callers can fail closed instead of drawing without a pipeline.
+    pub(super) fn ensure_graphics_variant(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+    ) -> bool {
         let Some(bound) = &self.graphics_pso else {
-            return;
+            return true;
         };
         match bound {
             BoundGraphicsPso::Vertex(tmpl) => {
                 let wanted_topo = self.topology.unwrap_or(tmpl.base_topology);
+                // Lock hierarchy: the (per-command-list) recording mutex is held by the caller
+                // here, then the template's single-flight cache (leaf locks only). The
+                // materializing leader never takes any recording lock, so this wait cannot
+                // deadlock. Base variants are already materialized at `SetPipelineState` (outside
+                // the recording lock); only topology-override variants can compile here.
                 match tmpl.get_or_create(host, wanted_topo) {
                     Ok(pipe_id) => {
+                        tmpl.note_bound();
                         if self.bound_graphics_variant != Some(pipe_id) {
                             let r = host.bind_graphics_pipeline(cmd, pipe_id);
                             if r.is_ok() {
@@ -1179,7 +1193,13 @@ impl Recording {
                             }
                         }
                     }
-                    Err(e) => self.record_err_for("SetPipelineState", Err(e)),
+                    Err(e) => {
+                        crate::trace::record_pso_deferred_create_error();
+                        self.record_err_for("SetPipelineState", Err(e));
+                        self.graphics_pso = None;
+                        self.bound_graphics_variant = None;
+                        return false;
+                    }
                 }
             }
             BoundGraphicsPso::Mesh(mesh) => {
@@ -1196,6 +1216,7 @@ impl Recording {
                 }
             }
         }
+        true
     }
 
     fn replay_dynamic_om_state(&mut self, host: &dyn HostGpu, cmd: CommandListId) {
@@ -1400,7 +1421,10 @@ impl Recording {
 
     pub(super) fn ensure_pass_open(&mut self, host: &dyn HostGpu) -> Option<CommandListId> {
         let cmd = self.ensure_segment_kind(host, CommandListKind::Graphics)?;
-        self.ensure_graphics_variant(host, cmd);
+        if !self.ensure_graphics_variant(host, cmd) {
+            // Deferred materialization failed: fail closed, never draw with a stale pipeline.
+            return None;
+        }
         if !self.in_pass {
             if self.bound_rtvs.is_empty() && self.bound_dsv.is_none() {
                 return Some(cmd);

@@ -1605,7 +1605,7 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: std::sync::Mutex::new(None),
             fragment_subgroup_size: None,
-            variants: std::sync::Mutex::new(variants),
+            variants: nyxia_d3d12::pipeline::GraphicsVariantCache::from_variants(variants),
             owned_root_signature: None,
         };
         nyxia_d3d12::pipeline::new_graphics_pipeline(Arc::clone(&host) as Arc<dyn HostGpu>, tmpl)
@@ -1766,6 +1766,11 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             mesh_pso_binds: 0,
             mesh_draws_recorded: 0,
             mesh_draws_skipped: 0,
+            // One graphics template and one compute PSO were bound (first-bind accounting).
+            pso: nyxia_d3d12::trace::PsoLifecycleSnapshot {
+                bound_unique: [1, 0, 1],
+                ..Default::default()
+            },
         }
     );
 
@@ -3069,7 +3074,7 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
                 base_topology: PrimitiveTopology::TriangleList,
                 vertex_subgroup_size: std::sync::Mutex::new(None),
                 fragment_subgroup_size: None,
-                variants: std::sync::Mutex::new(variants),
+                variants: nyxia_d3d12::pipeline::GraphicsVariantCache::from_variants(variants),
                 owned_root_signature: None,
             };
             nyxia_d3d12::pipeline::new_graphics_pipeline(
@@ -3356,7 +3361,7 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: std::sync::Mutex::new(None),
             fragment_subgroup_size: None,
-            variants: std::sync::Mutex::new(variants),
+            variants: nyxia_d3d12::pipeline::GraphicsVariantCache::from_variants(variants),
             owned_root_signature: None,
         };
         nyxia_d3d12::pipeline::new_graphics_pipeline(
@@ -3895,7 +3900,7 @@ fn make_test_gfx_pso(
         base_topology: PrimitiveTopology::TriangleList,
         vertex_subgroup_size: std::sync::Mutex::new(None),
         fragment_subgroup_size: None,
-        variants: std::sync::Mutex::new(variants),
+        variants: nyxia_d3d12::pipeline::GraphicsVariantCache::from_variants(variants),
         owned_root_signature: None,
     };
     let host_dyn: Arc<dyn HostGpu> = host;

@@ -616,6 +616,11 @@ fn with_device<R>(
     };
     assert_eq!(hr, S_OK);
     assert!(!dev_ptr.is_null());
+    // Create-time host-failure reporting (including the Xbox unavailable fallback) is the
+    // eager diagnostic mode; deferred bind-time failures are covered in cmdlist tests.
+    unsafe { &*(dev_ptr as *const ID3D12Device) }
+        .state
+        .set_eager_pipelines(true);
 
     let dvt = unsafe { &*(*(dev_ptr as *const ID3D12Device)).vtbl };
     let cs_rs_blob = NyrsRootSignature {

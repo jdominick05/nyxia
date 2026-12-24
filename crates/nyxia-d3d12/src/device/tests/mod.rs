@@ -2415,6 +2415,8 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             backing_alias_resolver: None,
             active_host_imports,
             inline_sampler_root_sigs: Mutex::new(HashMap::new()),
+            graphics_pso_registry: crate::graphics_pso_registry::GraphicsPsoRegistry::default(),
+            eager_pipelines: std::sync::atomic::AtomicBool::new(false),
             com_this: AtomicUsize::new(0),
         }
     };
@@ -3300,6 +3302,8 @@ fn compute_and_graphics_psos_enforce_spirv_word_budget() {
     let host = Arc::new(CountingPipelineHost::new());
     let dyn_host: Arc<dyn HostGpu> = host.clone();
     let dev = create_device(Arc::clone(&dyn_host));
+    // Diagnostic eager mode: this test asserts the exact descriptors forwarded to the host at create time.
+    dev.state.eager_pipelines.store(true, Ordering::Relaxed);
     let dev_ref = unsafe { &*dev.as_ptr() };
     let rs_id = dyn_host
         .create_root_signature(&RootSignatureDesc::new(&[]))
@@ -3819,6 +3823,8 @@ fn graphics_pso_sanitizes_stencil_and_forwards_subgroup_sizes() {
     let host = Arc::new(GraphicsRecordingHost::new());
     let dyn_host: Arc<dyn HostGpu> = host.clone();
     let dev = create_device(Arc::clone(&dyn_host));
+    // Diagnostic eager mode: this test asserts the exact descriptors forwarded to the host at create time.
+    dev.state.eager_pipelines.store(true, Ordering::Relaxed);
     let rs_id = dyn_host
         .create_root_signature(&RootSignatureDesc::new(&[]))
         .expect("rs");
@@ -14064,7 +14070,7 @@ fn augmented_root_signature_ex_fallback_space_collision_and_drop_cleanup() {
         base_topology: gantry_host_api::pipeline::PrimitiveTopology::TriangleList,
         vertex_subgroup_size: Mutex::new(None),
         fragment_subgroup_size: None,
-        variants: Mutex::new(HashMap::new()),
+        variants: crate::pipeline::GraphicsVariantCache::new(),
     };
     drop(aug1_owned);
     drop(aug2_owned);
