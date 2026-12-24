@@ -23,13 +23,17 @@
 //! * `pso_bound_unique_*`: distinct canonical templates bound at least once.
 //! * `pso_demand_compile_*`: host materializations performed on demand at first bind or draw, with
 //!   the caller-observed stall (`count`, `us_total`, `us_max`, and a log2 microsecond histogram).
-//! * `pso_deferred_create_errors`: deferred host materialization failures latched as command-list
-//!   recording errors at bind time.
+//! * `pso_deferred_create_errors`: fresh deferred host materialization failures (demand or
+//!   prewarm), counted once by the single-flight leader. A memoized deterministic failure replayed
+//!   by a later bind is not counted again. At bind time a Windows-origin list latches the failure as
+//!   a recording error (failing `Close`); an Xbox-origin list binds a skipped `Unavailable` PSO
+//!   instead and `Close` stays `S_OK`.
 //! * `pso_prewarm_*`: background prewarm pool accounting. `enqueued` jobs were accepted into the
 //!   bounded queue, `completed` jobs led a host compile, `deduped_or_already_ready` jobs found the
 //!   pipeline already materialized (or being compiled by a demand bind) and so coalesced into
 //!   one compile, `dropped` jobs were refused because the bounded queue was full (or shut down),
-//!   and `failed` jobs hit a host compile error (a later demand bind retries and latches it).
+//!   and `failed` jobs hit a host compile error (a deterministic error is memoized so a later demand
+//!   bind replays it; a transient one is retried).
 //! * `usage_journal_*`: persistent usage-history accounting (counts only, no digests or paths).
 //!   `loaded` entries were read from the journal file, `matched_on_create` newly created canonical
 //!   templates had a record, `prewarm_enqueued` journal-driven jobs entered the prewarm queue,

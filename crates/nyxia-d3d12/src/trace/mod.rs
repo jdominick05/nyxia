@@ -43,7 +43,8 @@ use depth_uav::take_depth_uav_view_budget;
 use milestones::emit_slow_upload_flush_with;
 #[cfg(test)]
 use pso::{
-    MAX_ROOT_SIG_ERROR_DETAIL_LEN, emit_pso_host_err_detail_with, emit_pso_stream_reject_with,
+    MAX_ROOT_SIG_ERROR_DETAIL_LEN, emit_pso_deferred_create_error_with,
+    emit_pso_host_err_detail_with, emit_pso_stream_reject_with,
 };
 #[cfg(test)]
 use queue::QUEUE_CMDLIST_SKIPPED_TRACE_CAP;

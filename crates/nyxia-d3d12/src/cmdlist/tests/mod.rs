@@ -818,6 +818,7 @@ fn pack_uav_clear_texel_float_handles_float_unorm_snorm_and_refuses_int() {
 fn recording_draw_diag_info_snapshots_bound_state() {
     let mut rec = Recording {
         list_type: 0,
+        is_xbox: false,
         segments: Vec::new(),
         has_split_compute_segments: false,
         scratch_buffers: Vec::new(),
@@ -1042,6 +1043,12 @@ struct ReplayTestHost {
     fail_graphics_pipeline: AtomicBool,
     fail_compute_pipeline: AtomicBool,
     fail_mesh_pipeline: AtomicBool,
+    /// When set, injected pipeline failures are the transient `OutOfMemory`; otherwise they are
+    /// the deterministic `Unsupported` (which the single-flight cache latches).
+    pipeline_failure_transient: AtomicBool,
+    graphics_create_calls: AtomicUsize,
+    compute_create_calls: AtomicUsize,
+    mesh_create_calls: AtomicUsize,
     wait_idle_calls: AtomicUsize,
     created_count: AtomicUsize,
     destroyed_count: AtomicUsize,
@@ -1081,6 +1088,10 @@ impl ReplayTestHost {
             fail_graphics_pipeline: AtomicBool::new(false),
             fail_compute_pipeline: AtomicBool::new(false),
             fail_mesh_pipeline: AtomicBool::new(false),
+            pipeline_failure_transient: AtomicBool::new(false),
+            graphics_create_calls: AtomicUsize::new(0),
+            compute_create_calls: AtomicUsize::new(0),
+            mesh_create_calls: AtomicUsize::new(0),
             wait_idle_calls: AtomicUsize::new(0),
             created_count: AtomicUsize::new(0),
             destroyed_count: AtomicUsize::new(0),
@@ -1105,6 +1116,16 @@ impl ReplayTestHost {
             lifecycle_events: Mutex::new(Vec::new()),
             root_descriptor_calls: Mutex::new(Vec::new()),
             features,
+        }
+    }
+
+    /// The injected pipeline-create failure: transient `OutOfMemory` or deterministic
+    /// `Unsupported(what)`.
+    fn pipeline_failure(&self, what: &'static str) -> GpuError {
+        if self.pipeline_failure_transient.load(Ordering::Relaxed) {
+            GpuError::OutOfMemory
+        } else {
+            GpuError::Unsupported(what)
         }
     }
 
@@ -1277,8 +1298,9 @@ impl HostGpu for ReplayTestHost {
         &self,
         desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
+        self.graphics_create_calls.fetch_add(1, Ordering::Relaxed);
         if self.fail_graphics_pipeline.load(Ordering::Relaxed) {
-            return Err(GpuError::Unsupported("synthetic graphics pipeline failure"));
+            return Err(self.pipeline_failure("synthetic graphics pipeline failure"));
         }
         self.inner.create_graphics_pipeline(desc)
     }
@@ -1286,8 +1308,9 @@ impl HostGpu for ReplayTestHost {
         &self,
         desc: &gantry_host_api::pipeline::GraphicsPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
+        self.graphics_create_calls.fetch_add(1, Ordering::Relaxed);
         if self.fail_graphics_pipeline.load(Ordering::Relaxed) {
-            return Err(GpuError::Unsupported("synthetic graphics pipeline failure"));
+            return Err(self.pipeline_failure("synthetic graphics pipeline failure"));
         }
         self.inner.create_graphics_pipeline_ex(desc)
     }
@@ -1298,8 +1321,9 @@ impl HostGpu for ReplayTestHost {
         &self,
         desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
     ) -> GpuResult<ComputePipelineId> {
+        self.compute_create_calls.fetch_add(1, Ordering::Relaxed);
         if self.fail_compute_pipeline.load(Ordering::Relaxed) {
-            return Err(GpuError::Unsupported("synthetic compute pipeline failure"));
+            return Err(self.pipeline_failure("synthetic compute pipeline failure"));
         }
         self.inner.create_compute_pipeline(desc)
     }
@@ -1307,8 +1331,9 @@ impl HostGpu for ReplayTestHost {
         &self,
         desc: &gantry_host_api::pipeline::MeshPipelineDesc<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
+        self.mesh_create_calls.fetch_add(1, Ordering::Relaxed);
         if self.fail_mesh_pipeline.load(Ordering::Relaxed) {
-            return Err(GpuError::Unsupported("synthetic mesh pipeline failure"));
+            return Err(self.pipeline_failure("synthetic mesh pipeline failure"));
         }
         // The mock has no mesh pipelines: back the handle with an equivalent plain pipeline.
         self.inner
@@ -8431,6 +8456,9 @@ fn deferred_graphics_pipeline_failure_at_bind_latches_close_error_without_placeh
     use crate::pipeline::PipelineKind;
     use crate::trace::snapshot_gpu_execution_milestones;
     let host = Arc::new(ReplayTestHost::new());
+    // Transient host failure: not memoized, so the recovery leg below retries and succeeds.
+    host.pipeline_failure_transient
+        .store(true, Ordering::Relaxed);
     let host_dyn: Arc<dyn HostGpu> = host.clone();
     let descriptors = Arc::new(DescriptorRegistry::new());
     let new_list = || {
@@ -8523,6 +8551,9 @@ fn deferred_compute_pipeline_failure_at_bind_latches_close_error_and_gates_dispa
     };
     use crate::trace::snapshot_gpu_execution_milestones;
     let host = Arc::new(ReplayTestHost::new());
+    // Transient host failure: not memoized, so the recovery leg below retries and succeeds.
+    host.pipeline_failure_transient
+        .store(true, Ordering::Relaxed);
     let host_dyn: Arc<dyn HostGpu> = host.clone();
     let descriptors = Arc::new(DescriptorRegistry::new());
     let new_list = || {
@@ -8619,6 +8650,9 @@ fn deferred_mesh_pipeline_failure_at_bind_latches_close_error_and_gates_mesh_dra
     };
     use crate::trace::snapshot_gpu_execution_milestones;
     let host = Arc::new(ReplayTestHost::new());
+    // Transient host failure: not memoized, so the recovery leg below retries and succeeds.
+    host.pipeline_failure_transient
+        .store(true, Ordering::Relaxed);
     let host_dyn: Arc<dyn HostGpu> = host.clone();
     let descriptors = Arc::new(DescriptorRegistry::new());
     let new_list = || {
@@ -8714,4 +8748,427 @@ fn deferred_mesh_pipeline_failure_at_bind_latches_close_error_and_gates_mesh_dra
         assert_eq!(cmd_close(ok.as_void_ptr()), S_OK);
     }
     assert!(bad_t.is_materialized());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deferred pipeline failure parity: Xbox-origin lists degrade to a skipped `Unavailable` PSO (as
+// eager creation does) while Windows-origin lists stay fail-closed; deterministic host failures
+// are memoized so repeated binds never hit the host again.
+// ---------------------------------------------------------------------------------------------
+
+fn new_origin_test_list(
+    host: &Arc<dyn HostGpu>,
+    list_type: crate::types::D3D12_COMMAND_LIST_TYPE,
+    is_xbox: bool,
+) -> ComPtr<ID3D12GraphicsCommandList> {
+    new_command_list_with_vtbl(
+        &CMDLIST_VTBL,
+        Arc::clone(host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(DualDepthUavRegistry::default()),
+        None,
+        Arc::new(DeferredHostHandleReaper::new_detached()),
+        list_type,
+        std::ptr::null_mut(),
+        is_xbox,
+    )
+    .expect("create command list")
+}
+
+fn deferred_graphics_pso(
+    host: &Arc<dyn HostGpu>,
+    rs_id: gantry_host_api::RootSignatureId,
+    marker: u32,
+) -> ComPtr<crate::pipeline::ID3D12PipelineState> {
+    crate::pipeline::new_graphics_pipeline(
+        Arc::clone(host),
+        GraphicsPipelineTemplate {
+            root_signature: rs_id,
+            vs_words: Arc::new(vec![0x0723_0203, marker]),
+            ps_words: Arc::new(vec![0u32; 1]),
+            vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
+            render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
+                Format::R8G8B8A8Unorm,
+            )],
+            depth_format: None,
+            depth: gantry_host_api::pipeline::DepthState::default(),
+            raster: gantry_host_api::pipeline::RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: Mutex::new(None),
+            fragment_subgroup_size: None,
+            // An attached root-signature owner lets a topology-override variant compile at draw
+            // time (ensure_graphics_variant).
+            owned_root_signature: Some(Arc::new(
+                crate::host_handle::OwnedRootSignature::new_detached(Arc::clone(host), rs_id),
+            )),
+            variants: crate::pipeline::GraphicsVariantCache::new(),
+        },
+    )
+}
+
+fn deferred_mesh_pso(
+    host: &Arc<dyn HostGpu>,
+    rs_id: gantry_host_api::RootSignatureId,
+    marker: u32,
+) -> ComPtr<crate::pipeline::ID3D12PipelineState> {
+    use crate::pipeline::{MeshPipelineTemplate, new_mesh_pipeline_with_shared_template};
+    new_mesh_pipeline_with_shared_template(
+        Arc::clone(host),
+        Arc::new(MeshPipelineTemplate::new(
+            rs_id,
+            Arc::new(vec![0x0723_0203, marker]),
+            Arc::new(vec![0x0723_0203, 9]),
+            vec![gantry_host_api::pipeline::RenderTargetState::new(
+                Format::R8G8B8A8Unorm,
+            )],
+            None,
+            gantry_host_api::pipeline::DepthState::default(),
+            gantry_host_api::pipeline::RasterState::default(),
+            1,
+            None,
+            None,
+            None,
+            None,
+        )),
+        Vec::new(),
+    )
+}
+
+fn deferred_compute_pso(
+    host: &Arc<dyn HostGpu>,
+    rs_id: gantry_host_api::RootSignatureId,
+    marker: u32,
+) -> ComPtr<crate::pipeline::ID3D12PipelineState> {
+    use crate::pipeline::{
+        ComputePipelineTemplate, ComputeSpirvMeta, new_compute_pipeline_with_shared_template,
+    };
+    new_compute_pipeline_with_shared_template(
+        Arc::clone(host),
+        Arc::new(ComputePipelineTemplate::new(
+            rs_id,
+            Arc::new(vec![0x0723_0203, marker]),
+            None,
+            None,
+            None,
+        )),
+        Vec::new(),
+        ComputeSpirvMeta::default(),
+    )
+}
+
+fn replay_draw_op_count(host: &ReplayTestHost, cl: &ComPtr<ID3D12GraphicsCommandList>) -> usize {
+    let rec = cl.state.recording.lock().unwrap();
+    rec.segments
+        .iter()
+        .flat_map(|seg| host.ops_for(seg.id))
+        .filter(|op| *op == "draw")
+        .count()
+}
+
+#[test]
+fn xbox_deferred_graphics_failure_skips_draws_without_poisoning_close_and_latches() {
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let good = deferred_graphics_pso(&host_dyn, rs_id, 1);
+    let bad = deferred_graphics_pso(&host_dyn, rs_id, 2);
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        true,
+    );
+
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr()) };
+    assert_eq!(host.graphics_create_calls.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        cl.state.recording.lock().unwrap().graphics_pso,
+        Some(BoundGraphicsPso::Vertex(_))
+    ));
+
+    // Deterministic host failure: the first bind compiles once and fails; every later bind of
+    // the same PSO replays the memoized failure without touching the host.
+    host.fail_graphics_pipeline.store(true, Ordering::Relaxed);
+    for _ in 0..3 {
+        unsafe {
+            cmd_set_pipeline_state(cl.as_void_ptr(), bad.as_void_ptr());
+            super::draws::cmd_draw_instanced(cl.as_void_ptr(), 3, 1, 0, 0);
+        }
+        let rec = cl.state.recording.lock().unwrap();
+        let info = rec.unavailable_graphics_pso.expect("unavailable PSO bound");
+        assert_eq!(info.stage, crate::trace::PsoTraceStage::Vertex);
+        assert_eq!(info.reason, "synthetic graphics pipeline failure");
+        assert!(rec.graphics_pso.is_none(), "stale binding dropped");
+        assert!(rec.bound_graphics_variant.is_none());
+        assert!(rec.graphics_root.pso_params.is_none());
+        assert!(rec.last_error.is_none(), "Xbox parity: no Close poisoning");
+    }
+    assert_eq!(
+        host.graphics_create_calls.load(Ordering::Relaxed),
+        2,
+        "one good compile plus exactly one failing host create"
+    );
+    assert_eq!(replay_draw_op_count(&host, &cl), 0, "draws skipped cleanly");
+
+    // A subsequent valid PSO bind on the same list works and clears the unavailable state.
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr()) };
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(rec.unavailable_graphics_pso.is_none());
+        assert!(matches!(
+            rec.graphics_pso,
+            Some(BoundGraphicsPso::Vertex(_))
+        ));
+    }
+    assert_eq!(cl.state.last_recorded_error_op(), None);
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+}
+
+#[test]
+fn xbox_deferred_graphics_transient_failure_degrades_but_is_retried() {
+    let host = Arc::new(ReplayTestHost::new());
+    host.pipeline_failure_transient
+        .store(true, Ordering::Relaxed);
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let pso = deferred_graphics_pso(&host_dyn, rs_id, 1);
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        true,
+    );
+
+    host.fail_graphics_pipeline.store(true, Ordering::Relaxed);
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+    let info = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .unavailable_graphics_pso
+        .expect("transient failure also degrades on Xbox, matching eager creation");
+    assert_eq!(info.reason, "out_of_memory");
+    // Transient errors are never memoized: the next bind retries the host.
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+    assert_eq!(host.graphics_create_calls.load(Ordering::Relaxed), 2);
+
+    host.fail_graphics_pipeline.store(false, Ordering::Relaxed);
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+    assert_eq!(host.graphics_create_calls.load(Ordering::Relaxed), 3);
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(rec.unavailable_graphics_pso.is_none());
+        assert!(rec.graphics_pso.is_some());
+    }
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+}
+
+#[test]
+fn deferred_graphics_topology_variant_failure_xbox_skips_cleanly_windows_fails_closed() {
+    use crate::pipeline::PipelineKind;
+    for is_xbox in [true, false] {
+        let host = Arc::new(ReplayTestHost::new());
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let rs_id = host
+            .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let pso = deferred_graphics_pso(&host_dyn, rs_id, 1);
+        let PipelineKind::Graphics(shared) = &pso.state.kind else {
+            panic!("expected graphics pipeline");
+        };
+        let cl = new_origin_test_list(
+            &host_dyn,
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            is_xbox,
+        );
+        unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr()) };
+        assert_eq!(host.graphics_create_calls.load(Ordering::Relaxed), 1);
+
+        // The base variant is live; a topology override compiles a second variant at draw time
+        // (`ensure_graphics_variant`) and that deterministic host create fails.
+        host.fail_graphics_pipeline.store(true, Ordering::Relaxed);
+        let scratch = host_dyn
+            .create_command_list(CommandListKind::Graphics)
+            .expect("scratch segment");
+        for round in 0..3 {
+            let mut rec = cl.state.recording.lock().unwrap();
+            rec.topology = Some(PrimitiveTopology::LineList);
+            rec.graphics_pso = Some(BoundGraphicsPso::Vertex(Arc::clone(shared)));
+            assert!(
+                !rec.ensure_graphics_variant(&*host_dyn, scratch),
+                "the current draw is skipped (xbox={is_xbox}, round={round})"
+            );
+            assert!(rec.graphics_pso.is_none());
+            assert!(rec.bound_graphics_variant.is_none());
+            if is_xbox {
+                let info = rec.unavailable_graphics_pso.expect("unavailable PSO");
+                assert_eq!(info.stage, crate::trace::PsoTraceStage::Vertex);
+                assert!(rec.last_error.is_none(), "no Close poisoning on Xbox");
+            } else {
+                assert!(rec.unavailable_graphics_pso.is_none());
+                assert!(rec.last_error.is_some(), "Windows stays fail-closed");
+            }
+        }
+        assert_eq!(
+            host.graphics_create_calls.load(Ordering::Relaxed),
+            2,
+            "base compile plus one failing variant compile; re-binds hit the latch (xbox={is_xbox})"
+        );
+        host_dyn.destroy_command_list(scratch);
+        let hr = unsafe { cmd_close(cl.as_void_ptr()) };
+        if is_xbox {
+            assert_eq!(hr, S_OK);
+        } else {
+            assert_eq!(hr, E_FAIL);
+        }
+    }
+}
+
+#[test]
+fn windows_deferred_graphics_deterministic_failure_is_latched_and_still_fails_close() {
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let bad = deferred_graphics_pso(&host_dyn, rs_id, 2);
+    host.fail_graphics_pipeline.store(true, Ordering::Relaxed);
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        false,
+    );
+    for _ in 0..3 {
+        unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), bad.as_void_ptr()) };
+        assert_eq!(cl.state.last_recorded_error_op(), Some("SetPipelineState"));
+        assert!(
+            cl.state
+                .recording
+                .lock()
+                .unwrap()
+                .unavailable_graphics_pso
+                .is_none()
+        );
+    }
+    assert_eq!(
+        host.graphics_create_calls.load(Ordering::Relaxed),
+        1,
+        "the deterministic failure is memoized across repeated binds"
+    );
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, E_FAIL);
+    // A fresh list sees the same latched failure without another host compile.
+    let cl2 = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        false,
+    );
+    unsafe { cmd_set_pipeline_state(cl2.as_void_ptr(), bad.as_void_ptr()) };
+    assert_eq!(host.graphics_create_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(unsafe { cmd_close(cl2.as_void_ptr()) }, E_FAIL);
+}
+
+#[test]
+fn xbox_deferred_mesh_failure_skips_cleanly_and_latches_deterministic_errors() {
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let good = deferred_mesh_pso(&host_dyn, rs_id, 1);
+    let bad = deferred_mesh_pso(&host_dyn, rs_id, 2);
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        true,
+    );
+
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr()) };
+    assert_eq!(host.mesh_create_calls.load(Ordering::Relaxed), 1);
+    host.fail_mesh_pipeline.store(true, Ordering::Relaxed);
+    for _ in 0..3 {
+        unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), bad.as_void_ptr()) };
+        let rec = cl.state.recording.lock().unwrap();
+        let info = rec.unavailable_graphics_pso.expect("unavailable PSO bound");
+        assert_eq!(info.stage, crate::trace::PsoTraceStage::Mesh);
+        assert_eq!(info.reason, "synthetic mesh pipeline failure");
+        assert!(rec.graphics_pso.is_none());
+        assert!(rec.bound_graphics_variant.is_none());
+        assert!(rec.last_error.is_none());
+    }
+    assert_eq!(host.mesh_create_calls.load(Ordering::Relaxed), 2);
+
+    unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr()) };
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(rec.unavailable_graphics_pso.is_none());
+        assert!(matches!(rec.graphics_pso, Some(BoundGraphicsPso::Mesh(_))));
+    }
+    assert_eq!(cl.state.last_recorded_error_op(), None);
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+}
+
+#[test]
+fn xbox_deferred_compute_failure_skips_dispatches_cleanly_and_latches_deterministic_errors() {
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let good = deferred_compute_pso(&host_dyn, rs_id, 1);
+    let bad = deferred_compute_pso(&host_dyn, rs_id, 2);
+    let cl = new_origin_test_list(
+        &host_dyn,
+        crate::types::D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        true,
+    );
+
+    unsafe {
+        cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr());
+        super::draws::cmd_dispatch(cl.as_void_ptr(), 1, 1, 1);
+    }
+    assert_eq!(host.compute_create_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
+
+    host.fail_compute_pipeline.store(true, Ordering::Relaxed);
+    for _ in 0..3 {
+        unsafe {
+            cmd_set_pipeline_state(cl.as_void_ptr(), bad.as_void_ptr());
+            super::draws::cmd_dispatch(cl.as_void_ptr(), 2, 1, 1);
+        }
+        let rec = cl.state.recording.lock().unwrap();
+        let info = rec.unavailable_compute_pso.expect("unavailable PSO bound");
+        assert_eq!(info.stage, crate::trace::PsoTraceStage::Compute);
+        assert_eq!(info.reason, "synthetic compute pipeline failure");
+        assert!(rec.compute_pso.is_none());
+        assert!(rec.compute_root.pso_params.is_none());
+        assert!(rec.last_error.is_none());
+    }
+    assert_eq!(host.compute_create_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        host.captured_dispatches.lock().unwrap().len(),
+        1,
+        "dispatches against the unavailable PSO are skipped"
+    );
+
+    unsafe {
+        cmd_set_pipeline_state(cl.as_void_ptr(), good.as_void_ptr());
+        super::draws::cmd_dispatch(cl.as_void_ptr(), 3, 1, 1);
+    }
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .unavailable_compute_pso
+            .is_none()
+    );
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 2);
+    assert_eq!(cl.state.last_recorded_error_op(), None);
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
 }

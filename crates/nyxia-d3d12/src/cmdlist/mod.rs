@@ -886,6 +886,7 @@ fn new_command_list_with_vtbl_and_allocator(
     }
     let rec = Recording {
         list_type,
+        is_xbox,
         segments: vec![Segment {
             id,
             kind,

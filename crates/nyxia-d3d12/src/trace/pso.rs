@@ -140,7 +140,7 @@ pub fn trace_create_pipeline_state(
 }
 
 /// Shader stage token for opt-in PSO diagnostic lines.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PsoTraceStage {
     Compute,
     Vertex,
@@ -678,6 +678,60 @@ pub(crate) fn trace_pso_host_err_detail(detail: &PsoHostErrDetail<'_>) {
     static SEEN: OnceLock<Mutex<HashSet<PsoHostErrDetailKey>>> = OnceLock::new();
     let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
     emit_pso_host_err_detail_with(seen, detail, |l| eprintln!("{l}"));
+}
+
+/// Process-wide cap on unique `pso_deferred_create_error` signatures.
+pub(crate) const MAX_PSO_DEFERRED_CREATE_ERR_TRACE_SIGS: usize = 64;
+
+/// Pure formatter for a privacy-safe `pso_deferred_create_error` trace line.
+///
+/// Carries only the stage token and the classified reason string (no ordinal, handle or address).
+#[must_use]
+pub(crate) fn format_pso_deferred_create_error_trace(
+    stage: PsoTraceStage,
+    reason: &'static str,
+) -> String {
+    format!(
+        "[nyxia-d3d12] pso_deferred_create_error stage={} reason={reason}",
+        stage.as_str()
+    )
+}
+
+pub(super) fn emit_pso_deferred_create_error_with(
+    seen: &Mutex<HashSet<(PsoTraceStage, &'static str)>>,
+    stage: PsoTraceStage,
+    reason: &'static str,
+    emit: impl FnOnce(String),
+) {
+    let mut guard = seen.lock().unwrap_or_else(|p| p.into_inner());
+    if !try_insert_dedup_key(
+        &mut guard,
+        (stage, reason),
+        MAX_PSO_DEFERRED_CREATE_ERR_TRACE_SIGS,
+    ) {
+        return;
+    }
+    drop(guard);
+    emit(format_pso_deferred_create_error_trace(stage, reason));
+}
+
+/// Emit one `pso_deferred_create_error` trace line for a **fresh** deferred host materialization
+/// failure (demand or prewarm), deduplicated up to 64 unique `(stage, reason)` signatures.
+///
+/// Latched re-binds of an already-failed pipeline never reach this emitter. The disabled path
+/// returns before formatting, touching locks, or allocating.
+pub(crate) fn trace_pso_deferred_create_error(
+    stage: PsoTraceStage,
+    err: &gantry_host_api::GpuError,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static SEEN: OnceLock<Mutex<HashSet<(PsoTraceStage, &'static str)>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    emit_pso_deferred_create_error_with(seen, stage, classify_host_pipeline_error(err), |l| {
+        eprintln!("{l}");
+    });
 }
 
 /// Privacy-safe scalar detail payload for a rejected PSO creation or stream parse.
