@@ -2386,6 +2386,8 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
         let deferred_host_handle_reaper = Arc::new(DeferredHostHandleReaper::new());
         let prewarm_host = Arc::clone(&host);
         DeviceState {
+            xbox_inline_null_cbv_va: AtomicU64::new(0),
+            xbox_out_of_line_flags: std::array::from_fn(|i| AtomicU32::new(u32::from(i == 0))),
             host,
             shader_cache: Arc::new(ShaderCache::new()),
             descriptors: Arc::new(DescriptorRegistry::default()),
@@ -17284,4 +17286,53 @@ fn buffer_srv_uav_typed_element_sizing_clamping_and_oob_null_views() {
     drop(heap);
     host.destroy_buffer(slab_id);
     host.destroy_buffer(backing_buf);
+}
+
+#[test]
+fn device_com_layout_alignment_and_inline_abi_header_bytes() {
+    assert_eq!(std::mem::offset_of!(ID3D12Device, state), 0x10);
+    assert_eq!(
+        std::mem::offset_of!(DeviceState, xbox_inline_null_cbv_va),
+        0
+    );
+    assert_eq!(std::mem::offset_of!(DeviceState, xbox_out_of_line_flags), 8);
+    assert!(std::mem::align_of::<DeviceState>() >= 16);
+    assert!(std::mem::align_of::<ID3D12Device>() >= 16);
+
+    for (label, origin) in [
+        ("windows", DeviceOrigin::Windows),
+        ("xbox", DeviceOrigin::Xbox),
+    ] {
+        let dev = create_device_with_callbacks_and_origin(
+            Arc::new(MockHost::new()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            origin,
+        );
+        let ptr = dev.as_void_ptr();
+        assert_eq!(
+            (ptr as usize) % 16,
+            0,
+            "{label} device COM object must be 16-byte aligned"
+        );
+        // SAFETY: Live `ID3D12Device` whose `state` header occupies `+0x10..+0x58`.
+        let header = unsafe { std::slice::from_raw_parts((ptr as *const u8).add(0x10), 0x48) };
+        assert_eq!(
+            &header[..8],
+            &[0u8; 8],
+            "{label} null CBV VA at +0x10..+0x18 must be zero"
+        );
+        assert_eq!(
+            header[8], 1,
+            "{label} raw byte at +0x18 must be 1 (out-of-line dispatch)"
+        );
+        assert_eq!(
+            &header[9..],
+            &[0u8; 0x3f],
+            "{label} bytes +0x19..+0x58 must be zero"
+        );
+    }
 }
