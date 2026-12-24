@@ -140,6 +140,10 @@ pub struct GameWindowConfig {
     /// Present directly via a GPU-resident native Vulkan swapchain on Windows when supported.
     #[serde(default = "default_true")]
     pub native_vulkan_present: bool,
+    /// Show the live in-game shader/pipeline compilation pill. The startup progress screen is
+    /// unconditional and ignores this setting.
+    #[serde(default = "default_true")]
+    pub show_compilation_indicator: bool,
     /// Configurable title-neutral keyboard-to-gamepad input mapping and preset.
     #[serde(default)]
     pub input_mapping: InputMapping,
@@ -162,6 +166,7 @@ impl Default for GameWindowConfig {
             mouse_release_shortcut: MouseReleaseShortcut::default(),
             screenshots_dir: None,
             native_vulkan_present: true,
+            show_compilation_indicator: true,
             input_mapping: InputMapping::default(),
         }
     }
@@ -497,6 +502,7 @@ mod tests {
                 mouse_release_shortcut: MouseReleaseShortcut::F10,
                 screenshots_dir: Some(PathBuf::from("./shots")),
                 native_vulkan_present: false,
+                show_compilation_indicator: false,
                 input_mapping: crate::input_mapping::InputMapping::pc_action(),
             },
             user_profile: UserProfileConfig {
@@ -533,6 +539,24 @@ mod tests {
         assert_eq!(cfg.default_chunk_kib, 128);
         assert_eq!(cfg.default_zstd_level, 19);
         assert!(cfg.default_threads >= 1);
+    }
+
+    #[test]
+    fn show_compilation_indicator_defaults_true_and_round_trips() {
+        assert!(GameWindowConfig::default().show_compilation_indicator);
+        // Legacy configs without the key default to enabled.
+        let legacy: NyxiaConfig =
+            serde_json::from_str(r#"{"version":1,"game_window":{"width":1280.0}}"#)
+                .expect("parse legacy game_window");
+        assert!(legacy.game_window.show_compilation_indicator);
+
+        let mut cfg = NyxiaConfig::default();
+        cfg.game_window.show_compilation_indicator = false;
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        assert!(json.contains("\"show_compilation_indicator\":false"));
+        let back: NyxiaConfig = serde_json::from_str(&json).expect("deserialize");
+        assert!(!back.game_window.show_compilation_indicator);
+        assert_eq!(back, cfg);
     }
 
     #[test]
@@ -588,6 +612,7 @@ mod tests {
         assert_eq!(cfg.game_window.screenshots_dir, None);
         assert!(cfg.game_window.preserve_aspect_ratio);
         assert!(cfg.game_window.native_vulkan_present);
+        assert!(cfg.game_window.show_compilation_indicator);
         assert_eq!(cfg.game_window.perf_overlay, PerfOverlayLevel::Off);
 
         // Old config JSON with no `game_window` key loads cleanly.
