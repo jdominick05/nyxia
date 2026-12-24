@@ -1901,23 +1901,12 @@ impl ShaderCache {
         }
     }
 
-    pub(crate) fn get_or_compile_with_translator<F>(
-        &self,
+    fn make_cache_key(
         bytes: &[u8],
         expected_stage: ShaderStage,
         root_sig: Option<&crate::root_sig::NyrsRootSignature>,
         options: ShaderCompileOptions,
-        max_words: usize,
-        translate: F,
-    ) -> Result<ShaderCompileResult, ShaderBridgeError>
-    where
-        F: FnOnce(ShaderCompileOptions) -> Result<CompiledSpirv, ShaderBridgeError>,
-    {
-        if bytes.len() < 4 {
-            return Err(ShaderBridgeError::Malformed(
-                "shader blob shorter than 4 bytes",
-            ));
-        }
+    ) -> (ShaderCacheKey, ShaderCompileOptions) {
         let default_base = root_sig
             .and_then(|rs| u32::try_from(rs.static_samplers.len()).ok())
             .unwrap_or(0);
@@ -1963,6 +1952,42 @@ impl ShaderCache {
         }
         let digest: [u8; 32] = *hasher.finalize().as_bytes();
         let key = (digest, stage_key(expected_stage));
+        (key, norm_options)
+    }
+
+    pub(crate) fn contains_entry(
+        &self,
+        bytes: &[u8],
+        expected_stage: ShaderStage,
+        root_sig: Option<&crate::root_sig::NyrsRootSignature>,
+        options: ShaderCompileOptions,
+    ) -> bool {
+        if bytes.len() < 4 {
+            return false;
+        }
+        let (key, _) = Self::make_cache_key(bytes, expected_stage, root_sig, options);
+        let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
+        guard.contains_key(&key)
+    }
+
+    pub(crate) fn get_or_compile_with_translator<F>(
+        &self,
+        bytes: &[u8],
+        expected_stage: ShaderStage,
+        root_sig: Option<&crate::root_sig::NyrsRootSignature>,
+        options: ShaderCompileOptions,
+        max_words: usize,
+        translate: F,
+    ) -> Result<ShaderCompileResult, ShaderBridgeError>
+    where
+        F: FnOnce(ShaderCompileOptions) -> Result<CompiledSpirv, ShaderBridgeError>,
+    {
+        if bytes.len() < 4 {
+            return Err(ShaderBridgeError::Malformed(
+                "shader blob shorter than 4 bytes",
+            ));
+        }
+        let (key, norm_options) = Self::make_cache_key(bytes, expected_stage, root_sig, options);
         let in_flight_key = (key, max_words);
 
         // Fast path: cache hit without touching the in-flight mutex.

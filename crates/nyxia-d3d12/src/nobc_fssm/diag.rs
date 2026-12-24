@@ -2085,6 +2085,48 @@ pub(super) fn is_helper_lane_approx_refusal(err: &gfx10_spv::ShaderError) -> boo
     )
 }
 
+/// Pure name/field pre-selection predicate for shaders that are unconditionally
+/// refused under [`HelperLanePolicy::Strict`] by `gfx10-spv` (mirroring the
+/// emitter's pure opcode check in `emit_stage/mod.rs`).
+///
+/// Refusals that depend on emitter interference, region, or dataflow analyses
+/// (`dpp helper lane`, `masked image sample*`, `side effect in wqm`,
+/// `helper lane mask ballot`, `permlane*`, `unlaunched mask bits`,
+/// `old value is not defined`, `pc pointer read as data`) stay on the
+/// Strict-first fallback loop rather than being duplicated here.
+pub(super) fn program_needs_helper_lane_approx(program: &ir::Program, stage: ShaderStage) -> bool {
+    if stage != ShaderStage::Fragment {
+        return false;
+    }
+    program.blocks.iter().any(|b| {
+        b.insts.iter().any(|inst| {
+            matches!(
+                inst.name(),
+                "v_movrels_b32"
+                    | "v_movreld_b32"
+                    | "v_movrelsd_b32"
+                    | "v_movrelsd_2_b32"
+                    | "v_swaprel_b32"
+                    | "v_swap_b32"
+            )
+        })
+    })
+}
+
+/// Pure name pre-selection predicate for compute shaders containing
+/// `image_bvh*_intersect_ray`, which `gfx10-spv` unconditionally refuses under
+/// [`BvhMode::Refuse`].
+pub(super) fn program_needs_bvh_stub(program: &ir::Program) -> bool {
+    program.blocks.iter().any(|b| {
+        b.insts.iter().any(|inst| {
+            matches!(
+                inst.name(),
+                "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
+            )
+        })
+    })
+}
+
 pub(super) fn emit_compute_with_fallback(
     program: &ir::Program,
     io: &Io,
@@ -2097,6 +2139,16 @@ pub(super) fn emit_compute_with_fallback(
     let mut opts =
         EmitOptions::default().with_static_sampler_sites(static_sampler_sites.iter().copied());
     let mut first_strict_err: Option<String> = None;
+    if program_needs_bvh_stub(program) {
+        opts = opts.with_bvh_mode(BvhMode::StubMiss);
+        first_strict_err = Some("bvh_stub_preselect".to_string());
+    }
+    if program_needs_helper_lane_approx(program, ShaderStage::Compute) {
+        opts = opts.with_helper_lane_policy(HelperLanePolicy::Approximate);
+        if first_strict_err.is_none() {
+            first_strict_err = Some("movrel_preselect".to_string());
+        }
+    }
     loop {
         match emit_compute_root_with(
             program,
