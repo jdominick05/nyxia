@@ -43,6 +43,7 @@ use std::sync::{Mutex, OnceLock};
 use flate2::read::ZlibDecoder;
 use gantry_host_api::descriptor::DescriptorKind;
 use gantry_host_api::pipeline::ShaderStage;
+use gfx10_spv::PositionOutputs;
 use gfx10_spv::gfx10::{self, Fields, Operand};
 use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
@@ -124,7 +125,7 @@ use root_layout::{
 };
 #[cfg(test)]
 use stage_io::derive_stage_inputs_with_hw_vgprs;
-use stage_io::{derive_stage_inputs, validate_stage_exports};
+use stage_io::{derive_position_outputs, derive_stage_inputs, validate_stage_exports};
 use unpack::{
     FssmComputeMeta, compute_lds_bytes, has_unrecognized_fssm_preamble, parse_fssm_compute_meta,
     read_u32_le, trim_trailing_code_end, unpack_nobc_fssm_with_diag_ctx,
@@ -384,7 +385,9 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
     } else {
         String::new()
     };
-    validate_stage_exports(&program, expected_stage, &unpacked, &osg_summary)?;
+    let derived_pos_outputs = derive_position_outputs(&container.outputs, expected_stage)?;
+    let pos_slots = derived_pos_outputs.map_or([false; 3], |(_, slots)| slots);
+    validate_stage_exports(&program, expected_stage, &unpacked, &osg_summary, pos_slots)?;
 
     let mut covered_sgprs = compute_covered_sgprs(&unpacked.user_data, &unpacked.table1);
     if expected_stage == ShaderStage::Mesh && covered_sgprs[3] {
@@ -562,6 +565,12 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
     // partial-write flows through sparse unread slots below `hw_vgprs` (unread VS
     // `v1`/`v2`/`v3`, ISG1 channel gaps, unread PS `v0`/`v1` barycentrics).
     let widths = effective_param_widths.to_gfx10_param_widths()?;
+    let widths = match (expected_stage, derived_pos_outputs) {
+        (ShaderStage::Vertex | ShaderStage::Mesh, Some((pos_outputs, _))) => {
+            widths.with_position_outputs(pos_outputs)
+        }
+        _ => widths,
+    };
 
     let module = match expected_stage {
         ShaderStage::Vertex => {

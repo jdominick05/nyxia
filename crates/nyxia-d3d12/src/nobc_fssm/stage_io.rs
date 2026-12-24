@@ -1,10 +1,133 @@
 use super::*;
 
+/// Derive GFX10 `exp pos1..pos3` clip/cull position-output layout from `OSG1`.
+///
+/// Synthesizes the equivalent AMD GFX10 `PA_CL_VS_OUT_CNTL` bits (`clip_mask`
+/// in bits `0..8`, `cull_mask` in bits `8..16`, `ccdist0_ena` at bit `22`,
+/// `ccdist1_ena` at bit `23`) and delegates compaction, `ClipAndCull` overlap
+/// handling, and `clip + cull <= 8` validation to
+/// [`PositionOutputs::from_pa_cl_vs_out_cntl`].
+///
+/// Returns `Ok(None)` when no clip/cull semantics are present (and for stages
+/// other than `Vertex` / `Mesh`). Returns both the layout and the allocated
+/// `pos1..pos3` slot mask because `PositionOutputs` exposes no public slot
+/// accessor.
+pub(super) fn derive_position_outputs(
+    outputs: &[DxbcSignatureElement],
+    stage: ShaderStage,
+) -> Result<Option<(PositionOutputs, [bool; 3])>, ShaderBridgeError> {
+    if !matches!(stage, ShaderStage::Vertex | ShaderStage::Mesh) {
+        return Ok(None);
+    }
+
+    let mut clip_mask = 0u8;
+    let mut cull_mask = 0u8;
+    let mut seen: HashSet<(u32, u32)> = HashSet::new();
+    let mut saw_unsupported_pos_sv = false;
+
+    for el in outputs {
+        let (is_clip, is_cull, is_rt_or_vp) = match el.system_value_type {
+            2 => (true, false, false),
+            3 => (false, true, false),
+            4 | 5 => (false, false, true),
+            0 => (
+                el.semantic_name.eq_ignore_ascii_case("SV_CLIPDISTANCE"),
+                el.semantic_name.eq_ignore_ascii_case("SV_CULLDISTANCE"),
+                el.semantic_name
+                    .eq_ignore_ascii_case("SV_RENDERTARGETARRAYINDEX")
+                    || el
+                        .semantic_name
+                        .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX"),
+            ),
+            _ => (false, false, false),
+        };
+
+        if is_rt_or_vp {
+            // `OSG1` does not disambiguate discrete (.z/.w) vs side-bus packed
+            // `Layer`/`ViewportIndex`; keep these fail-closed until hardware
+            // state is available.
+            saw_unsupported_pos_sv = true;
+            continue;
+        }
+        if !is_clip && !is_cull {
+            continue;
+        }
+
+        let sv_type = if is_clip { 2u32 } else { 3u32 };
+        if el.semantic_index > 1 {
+            return Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM clip/cull semantic index out of range",
+            ));
+        }
+        if !seen.insert((sv_type, el.semantic_index)) {
+            return Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM duplicate clip/cull OSG1 semantic",
+            ));
+        }
+        // Use `el.mask & 0xF` (declared output mask), NOT `read_write_mask`
+        // (which records components never written in OSG1).
+        let mask = el.mask & 0xF;
+        // Require non-empty prefix-contiguous masks because
+        // `from_pa_cl_vs_out_cntl` densely compacts enabled channels.
+        if mask == 0 || (mask & (mask + 1)) != 0 {
+            return Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM clip/cull OSG1 mask must be non-empty prefix-contiguous",
+            ));
+        }
+        let shifted = mask << (el.semantic_index * 4);
+        if is_clip {
+            clip_mask |= shifted;
+        } else {
+            cull_mask |= shifted;
+        }
+    }
+
+    if clip_mask == 0 && cull_mask == 0 {
+        return Ok(None);
+    }
+    if saw_unsupported_pos_sv {
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM position output with array/viewport index unsupported",
+        ));
+    }
+    if clip_mask.count_ones() + cull_mask.count_ones() > 8 {
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM combined clip and cull distance count exceeds 8",
+        ));
+    }
+
+    let ccdist0_ena = (clip_mask & 0x0F) != 0 || (cull_mask & 0x0F) != 0;
+    let ccdist1_ena = (clip_mask & 0xF0) != 0 || (cull_mask & 0xF0) != 0;
+    let raw = u32::from(clip_mask)
+        | (u32::from(cull_mask) << 8)
+        | (u32::from(ccdist0_ena) << 22)
+        | (u32::from(ccdist1_ena) << 23);
+
+    // Mirror `PositionOutputs::from_pa_cl_vs_out_cntl` slot compaction:
+    // without `misc_ena`, `ccdist0` occupies `pos1` (slot 0) and `ccdist1`
+    // occupies the next slot (`pos2` when `ccdist0` is present, else `pos1`).
+    let mut allocated = [false; 3];
+    let mut next_slot = 0usize;
+    if ccdist0_ena {
+        allocated[next_slot] = true;
+        next_slot += 1;
+    }
+    if ccdist1_ena {
+        allocated[next_slot] = true;
+    }
+
+    Ok(Some((
+        PositionOutputs::from_pa_cl_vs_out_cntl(raw),
+        allocated,
+    )))
+}
+
 pub(super) fn validate_stage_exports(
     program: &ir::Program,
     stage: ShaderStage,
     unpacked: &UnpackedFssm,
     osg_summary: &str,
+    pos_slots: [bool; 3],
 ) -> Result<(), ShaderBridgeError> {
     for block in &program.blocks {
         for inst in &block.insts {
@@ -12,13 +135,16 @@ pub(super) fn validate_stage_exports(
                 continue;
             }
             if let Fields::Exp { target, .. } = inst.fields {
+                let pos_aux_ok = (13..=15).contains(&target) && pos_slots[(target - 13) as usize];
                 let valid = match stage {
-                    // Under `ParamWidths::default()`, `gfx10-spv` accepts `pos0` (12)
-                    // and `param0..31` (32..=63); reject `null` (9) and aux `pos1..3` (13..=15)
-                    // here rather than leaking an opaque emitter error.
-                    ShaderStage::Vertex => target == 12 || (32..=63).contains(&target),
+                    // `gfx10-spv` accepts `pos0` (12), allocated `pos1..3` (13..=15),
+                    // and `param0..31` (32..=63); reject `null` (9) and unconfigured
+                    // `pos1..3` here with `fssm_exp_target_diag`.
+                    ShaderStage::Vertex => {
+                        target == 12 || pos_aux_ok || (32..=63).contains(&target)
+                    }
                     ShaderStage::Mesh => {
-                        target == 12 || target == 20 || (32..=63).contains(&target)
+                        target == 12 || target == 20 || pos_aux_ok || (32..=63).contains(&target)
                     }
                     ShaderStage::Fragment => (0..=9).contains(&target),
                     _ => false,

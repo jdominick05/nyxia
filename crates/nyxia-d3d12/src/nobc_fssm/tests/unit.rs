@@ -4407,7 +4407,13 @@ fn format_fssm_exp_target_diag_and_fail_closed_validation() {
     };
     for bad_target in [9u32, 13, 14, 15] {
         let prog = ir::build(&enc_exp(bad_target), false, 256).expect("build bad exp");
-        let err = validate_stage_exports(&prog, ShaderStage::Vertex, &dummy_unpacked, &osg_summary);
+        let err = validate_stage_exports(
+            &prog,
+            ShaderStage::Vertex,
+            &dummy_unpacked,
+            &osg_summary,
+            [false; 3],
+        );
         assert!(
             matches!(
                 err,
@@ -4421,11 +4427,65 @@ fn format_fssm_exp_target_diag_and_fail_closed_validation() {
     for ok_target in [12u32, 32] {
         let prog = ir::build(&enc_exp(ok_target), false, 256).expect("build ok exp");
         assert!(
-            validate_stage_exports(&prog, ShaderStage::Vertex, &dummy_unpacked, &osg_summary)
-                .is_ok(),
+            validate_stage_exports(
+                &prog,
+                ShaderStage::Vertex,
+                &dummy_unpacked,
+                &osg_summary,
+                [false; 3],
+            )
+            .is_ok(),
             "target {ok_target} should be accepted"
         );
     }
+    // Allocated slot masks allow only their matching pos1..pos3 target and keep exp null closed.
+    let prog_pos1 = ir::build(&enc_exp(13), false, 256).expect("build pos1");
+    assert!(
+        validate_stage_exports(
+            &prog_pos1,
+            ShaderStage::Vertex,
+            &dummy_unpacked,
+            &osg_summary,
+            [true, false, false],
+        )
+        .is_ok()
+    );
+    let prog_pos2 = ir::build(&enc_exp(14), false, 256).expect("build pos2");
+    assert!(matches!(
+        validate_stage_exports(
+            &prog_pos2,
+            ShaderStage::Vertex,
+            &dummy_unpacked,
+            &osg_summary,
+            [true, false, false],
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM unsupported exp target for stage"
+        ))
+    ));
+    assert!(
+        validate_stage_exports(
+            &prog_pos2,
+            ShaderStage::Vertex,
+            &dummy_unpacked,
+            &osg_summary,
+            [true, true, false],
+        )
+        .is_ok()
+    );
+    let prog_null = ir::build(&enc_exp(9), false, 256).expect("build null");
+    assert!(matches!(
+        validate_stage_exports(
+            &prog_null,
+            ShaderStage::Vertex,
+            &dummy_unpacked,
+            &osg_summary,
+            [true, true, true],
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM unsupported exp target for stage"
+        ))
+    ));
 }
 
 const FSSM_EXP_TARGET_CHILD_ENV: &str = "NYXIA_FSSM_EXP_TARGET_CHILD";
@@ -5414,4 +5474,504 @@ fn fragment_copied_barycentric_resolves_emits_entry_and_rejects_bad_defs() {
             "NOBC FSSM fragment barycentric VGPR layout unexpected"
         ))
     ));
+}
+
+#[test]
+fn nobc_fssm_position_outputs_clip_cull_and_fail_closed() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+
+    use crate::dxbc::parse_dxbc_container;
+    use crate::shader::SPIRV_MAGIC;
+
+    // Element tuple: (name, semantic_index, sysval, comp_type, register, mask, rw_mask)
+    let build_sig_indexed = |elements: &[(&str, u32, u32, u32, u32, u8, u8)]| -> Vec<u8> {
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(elements.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(&8u32.to_le_bytes());
+        let mut str_table = Vec::new();
+        let table_start = 8 + elements.len() * 32;
+        for &(name, sem_idx, sysval, comp_type, register, mask, rw_mask) in elements {
+            let name_off = (table_start + str_table.len()) as u32;
+            str_table.extend_from_slice(name.as_bytes());
+            str_table.push(0);
+            chunk.extend_from_slice(&0u32.to_le_bytes()); // stream
+            chunk.extend_from_slice(&name_off.to_le_bytes());
+            chunk.extend_from_slice(&sem_idx.to_le_bytes());
+            chunk.extend_from_slice(&sysval.to_le_bytes());
+            chunk.extend_from_slice(&comp_type.to_le_bytes());
+            chunk.extend_from_slice(&register.to_le_bytes());
+            chunk.push(mask);
+            chunk.push(rw_mask);
+            chunk.extend_from_slice(&[0u8; 6]);
+        }
+        chunk.extend_from_slice(&str_table);
+        while chunk.len() % 4 != 0 {
+            chunk.push(0);
+        }
+        chunk
+    };
+
+    let build_dxbc = |stage: ShaderStage,
+                      isa_words: &[u32],
+                      osg1: &[(&str, u32, u32, u32, u32, u8, u8)],
+                      psv0: Option<&[u8]>|
+     -> Vec<u8> {
+        let isa = words_to_bytes(isa_words);
+        let code_off = FSSM_USER_DATA_HEADER_BYTES;
+        let code_size = isa.len();
+        let code_end = code_off + code_size;
+        let mut fssm = vec![0u8; code_end];
+        fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+        fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+        fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
+        fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+        fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+        fssm[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+        fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+        fssm[0xF0..0xF4].copy_from_slice(&FSSM_NO_USER_DATA_OFFSET.to_le_bytes());
+        fssm[code_off..code_end].copy_from_slice(&isa);
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&fssm).expect("zlib write");
+        let compressed = enc.finish().expect("zlib finish");
+
+        let mut xbch = vec![0u8; XBCH_HEADER_BYTES + compressed.len()];
+        xbch[0x00..0x04].copy_from_slice(&XBCH_MAGIC);
+        xbch[0x04..0x08].copy_from_slice(&XBCH_VERSION.to_le_bytes());
+        xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+        xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+        xbch[XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+        let stage_kind = match stage {
+            ShaderStage::Vertex => 1u32,
+            ShaderStage::Mesh => 13u32,
+            _ => panic!("unexpected stage"),
+        };
+        let program_version = (stage_kind << 16) | (6u32 << 4);
+        let total_dxil_len = 24 + NOBC_MAGIC.len() + xbch.len();
+        let mut dxil = Vec::with_capacity(total_dxil_len);
+        dxil.extend_from_slice(&program_version.to_le_bytes());
+        dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+        dxil.extend_from_slice(b"DXIL");
+        dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        dxil.extend_from_slice(&16u32.to_le_bytes());
+        dxil.extend_from_slice(&(NOBC_MAGIC.len() as u32).to_le_bytes());
+        dxil.extend_from_slice(&NOBC_MAGIC);
+        dxil.extend_from_slice(&xbch);
+
+        let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"DXIL", dxil)];
+        if !osg1.is_empty() {
+            chunks.push((b"OSG1", build_sig_indexed(osg1)));
+        }
+        if let Some(p) = psv0 {
+            chunks.push((b"PSV0", p.to_vec()));
+        }
+        let header_len = 32 + 4 * chunks.len();
+        let mut body = Vec::new();
+        let mut offsets = Vec::new();
+        for (fourcc, payload) in &chunks {
+            offsets.push((header_len + body.len()) as u32);
+            body.extend_from_slice(*fourcc);
+            body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            body.extend_from_slice(payload);
+        }
+        let total_len = header_len + body.len();
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 20]);
+        out.extend_from_slice(&(total_len as u32).to_le_bytes());
+        out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        for off in offsets {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out.extend_from_slice(&body);
+        out
+    };
+
+    let validate_spirv = |words: &[u32], label: &str| {
+        assert_eq!(words[0], SPIRV_MAGIC, "{label}: bad SPIR-V magic");
+        if let Ok(mut child) = Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(&words_to_bytes(words))
+                .expect("write spirv");
+            let out = child.wait_with_output().expect("wait spirv-val");
+            assert!(
+                out.status.success(),
+                "{label}: spirv-val failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    };
+
+    // Returns the array length of a decorated `BuiltIn` variable/member if present.
+    let find_builtin_array_len = |words: &[u32], builtin: u32| -> Option<u32> {
+        let mut const_u32: HashMap<u32, u32> = HashMap::new();
+        let mut array_len: HashMap<u32, u32> = HashMap::new();
+        let mut ptr_to_pointee: HashMap<u32, u32> = HashMap::new();
+        let mut var_to_type: HashMap<u32, u32> = HashMap::new();
+        let mut struct_members: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut found_var: Option<u32> = None;
+        let mut found_member: Option<(u32, u32)> = None;
+
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = words[i] & 0xFFFF;
+            if wc == 0 || i + wc > words.len() {
+                break;
+            }
+            match op {
+                // OpConstant
+                43 if wc >= 4 => {
+                    const_u32.insert(words[i + 2], words[i + 3]);
+                }
+                // OpTypeArray
+                28 if wc >= 4 => {
+                    if let Some(&len) = const_u32.get(&words[i + 3]) {
+                        array_len.insert(words[i + 1], len);
+                    }
+                }
+                // OpTypePointer
+                32 if wc >= 4 => {
+                    ptr_to_pointee.insert(words[i + 1], words[i + 3]);
+                }
+                // OpTypeStruct
+                30 if wc >= 2 => {
+                    struct_members.insert(words[i + 1], words[i + 2..i + wc].to_vec());
+                }
+                // OpVariable
+                59 if wc >= 4 => {
+                    var_to_type.insert(words[i + 2], words[i + 1]);
+                }
+                // OpDecorate <id> BuiltIn <builtin>
+                71 if wc >= 4 && words[i + 2] == 11 && words[i + 3] == builtin => {
+                    found_var = Some(words[i + 1]);
+                }
+                // OpMemberDecorate <struct_id> <member> BuiltIn <builtin>
+                72 if wc >= 5 && words[i + 3] == 11 && words[i + 4] == builtin => {
+                    found_member = Some((words[i + 1], words[i + 2]));
+                }
+                _ => {}
+            }
+            i += wc;
+        }
+        if let Some(vid) = found_var
+            && let Some(&ptr_ty) = var_to_type.get(&vid)
+            && let Some(&pointee) = ptr_to_pointee.get(&ptr_ty)
+        {
+            return array_len.get(&pointee).copied();
+        }
+        if let Some((sid, midx)) = found_member
+            && let Some(members) = struct_members.get(&sid)
+            && let Some(&mty) = members.get(midx as usize)
+        {
+            return array_len.get(&mty).copied();
+        }
+        None
+    };
+
+    let exp =
+        |target: u32, mask: u32, done: bool, v0: u32, v1: u32, v2: u32, v3: u32| -> [u32; 2] {
+            [
+                0xF800_0000 | (u32::from(done) << 11) | (target << 4) | (mask & 0xF),
+                (v3 << 24) | (v2 << 16) | (v1 << 8) | v0,
+            ]
+        };
+    let v_mov_1f = |vdst: u32| [0x7E00_02FF | (vdst << 17), 0x3F80_0000];
+    let elem = |name: &'static str, idx: u32, sv: u32, reg: u32, mask: u8, rw_mask: u8| {
+        (name, idx, sv, 3u32, reg, mask, rw_mask)
+    };
+    const BUILTIN_CLIP_DISTANCE: u32 = 3;
+    const BUILTIN_CULL_DISTANCE: u32 = 4;
+
+    // 1. Vertex SV_ClipDistance0 -> exp pos1 (target 13), BuiltIn ClipDistance[1],
+    // ignoring OSG1 read_write_mask (which marks never-written channels).
+    {
+        let mut isa = Vec::new();
+        isa.extend_from_slice(&v_mov_1f(0));
+        isa.extend_from_slice(&exp(13, 0x1, false, 0, 0, 0, 0));
+        isa.extend_from_slice(&exp(12, 0xF, true, 0, 0, 0, 0));
+        isa.push(S_ENDPGM);
+        let osg = [
+            elem("SV_Position", 0, 1, 0, 0xF, 0x0),
+            elem("SV_ClipDistance", 0, 2, 1, 0x1, 0xE),
+        ];
+        let dxbc = build_dxbc(ShaderStage::Vertex, &isa, &osg, None);
+        let c = parse_dxbc_container(&dxbc).expect("parse vs clip");
+        let spv = compile_nobc_fssm_to_spirv(&c, c.dxil_bytes.unwrap(), ShaderStage::Vertex, None)
+            .expect("compile vs clip");
+        validate_spirv(&spv, "vs_clip0");
+        assert_eq!(find_builtin_array_len(&spv, BUILTIN_CLIP_DISTANCE), Some(1));
+        assert_eq!(find_builtin_array_len(&spv, BUILTIN_CULL_DISTANCE), None);
+    }
+
+    // 2. Mesh SV_ClipDistance0 -> exp pos1 (target 13), MeshEXT + BuiltIn ClipDistance[1].
+    {
+        let mut isa = vec![
+            0xBEFC_03FF,
+            0x0000_1003, // s_mov_b32 m0, (1 << 12) | 3
+            0xBF90_0009, // s_sendmsg MSG_GS_ALLOC_REQ
+            0x7E00_02FF,
+            0x0002_0100, // v_mov_b32 v0, (0, 1, 2)
+            0x7E02_02FF,
+            0x3F80_0000, // v_mov_b32 v1, 1.0f
+        ];
+        isa.extend_from_slice(&exp(20, 0x1, false, 0, 0, 0, 0));
+        isa.extend_from_slice(&exp(13, 0x1, false, 1, 1, 1, 1));
+        isa.extend_from_slice(&exp(12, 0xF, true, 1, 1, 1, 1));
+        isa.push(S_ENDPGM);
+        let psv0 = make_synthetic_psv0_mesh(0, 3, 1, [32, 1, 1]);
+        let osg = [
+            elem("SV_Position", 0, 1, 0, 0xF, 0x0),
+            elem("SV_ClipDistance", 0, 2, 1, 0x1, 0x0),
+        ];
+        let dxbc = build_dxbc(ShaderStage::Mesh, &isa, &osg, Some(&psv0));
+        let c = parse_dxbc_container(&dxbc).expect("parse mesh clip");
+        let spv = compile_nobc_fssm_to_spirv(&c, c.dxil_bytes.unwrap(), ShaderStage::Mesh, None)
+            .expect("compile mesh clip");
+        validate_spirv(&spv, "mesh_clip0");
+        assert!(spirv_has_exec_model(&spv, 5365));
+        assert_eq!(find_builtin_array_len(&spv, BUILTIN_CLIP_DISTANCE), Some(1));
+    }
+
+    // 3. Vertex multi-vector SV_ClipDistance0 (mask 0xF) + SV_ClipDistance1 (mask 0x1) -> pos1 + pos2.
+    {
+        let mut isa = Vec::new();
+        isa.extend_from_slice(&v_mov_1f(0));
+        isa.extend_from_slice(&exp(13, 0xF, false, 0, 0, 0, 0));
+        isa.extend_from_slice(&exp(14, 0x1, false, 0, 0, 0, 0));
+        isa.extend_from_slice(&exp(12, 0xF, true, 0, 0, 0, 0));
+        isa.push(S_ENDPGM);
+        let osg = [
+            elem("SV_Position", 0, 1, 0, 0xF, 0x0),
+            elem("SV_ClipDistance", 0, 2, 1, 0xF, 0x0),
+            elem("SV_ClipDistance", 1, 2, 2, 0x1, 0x0),
+        ];
+        let dxbc = build_dxbc(ShaderStage::Vertex, &isa, &osg, None);
+        let c = parse_dxbc_container(&dxbc).expect("parse vs multi clip");
+        let spv = compile_nobc_fssm_to_spirv(&c, c.dxil_bytes.unwrap(), ShaderStage::Vertex, None)
+            .expect("compile vs multi clip");
+        validate_spirv(&spv, "vs_clip_multi");
+        assert_eq!(find_builtin_array_len(&spv, BUILTIN_CLIP_DISTANCE), Some(5));
+    }
+
+    // 4. Vertex ClipAndCull overlap: SV_ClipDistance0 (0x3) + SV_CullDistance0 (0x3) on pos1.
+    {
+        let mut isa = Vec::new();
+        isa.extend_from_slice(&v_mov_1f(0));
+        isa.extend_from_slice(&exp(13, 0x3, false, 0, 0, 0, 0));
+        isa.extend_from_slice(&exp(12, 0xF, true, 0, 0, 0, 0));
+        isa.push(S_ENDPGM);
+        let osg = [
+            elem("SV_Position", 0, 1, 0, 0xF, 0x0),
+            elem("SV_ClipDistance", 0, 2, 1, 0x3, 0x0),
+            elem("SV_CullDistance", 0, 3, 2, 0x3, 0x0),
+        ];
+        let dxbc = build_dxbc(ShaderStage::Vertex, &isa, &osg, None);
+        let c = parse_dxbc_container(&dxbc).expect("parse vs clip_and_cull");
+        let spv = compile_nobc_fssm_to_spirv(&c, c.dxil_bytes.unwrap(), ShaderStage::Vertex, None)
+            .expect("compile vs clip_and_cull");
+        validate_spirv(&spv, "vs_clip_and_cull");
+        assert_eq!(find_builtin_array_len(&spv, BUILTIN_CLIP_DISTANCE), Some(2));
+        assert_eq!(find_builtin_array_len(&spv, BUILTIN_CULL_DISTANCE), Some(2));
+    }
+
+    // 5. Vertex SV_CullDistance0 -> BuiltIn CullDistance[2].
+    {
+        let mut isa = Vec::new();
+        isa.extend_from_slice(&v_mov_1f(0));
+        isa.extend_from_slice(&exp(13, 0x3, false, 0, 0, 0, 0));
+        isa.extend_from_slice(&exp(12, 0xF, true, 0, 0, 0, 0));
+        isa.push(S_ENDPGM);
+        let osg = [
+            elem("SV_Position", 0, 1, 0, 0xF, 0x0),
+            elem("SV_CullDistance", 0, 3, 1, 0x3, 0x0),
+        ];
+        let dxbc = build_dxbc(ShaderStage::Vertex, &isa, &osg, None);
+        let c = parse_dxbc_container(&dxbc).expect("parse vs cull");
+        let spv = compile_nobc_fssm_to_spirv(&c, c.dxil_bytes.unwrap(), ShaderStage::Vertex, None)
+            .expect("compile vs cull");
+        validate_spirv(&spv, "vs_cull0");
+        assert_eq!(find_builtin_array_len(&spv, BUILTIN_CLIP_DISTANCE), None);
+        assert_eq!(find_builtin_array_len(&spv, BUILTIN_CULL_DISTANCE), Some(2));
+    }
+
+    // 6. Negative fail-closed cases.
+    let vs_pos1_isa: Vec<u32> = [
+        v_mov_1f(0),
+        exp(13, 0x1, false, 0, 0, 0, 0),
+        exp(12, 0xF, true, 0, 0, 0, 0),
+        [S_ENDPGM, S_ENDPGM],
+    ]
+    .concat();
+    let vs_pos2_isa: Vec<u32> = [
+        v_mov_1f(0),
+        exp(14, 0x1, false, 0, 0, 0, 0),
+        exp(12, 0xF, true, 0, 0, 0, 0),
+        [S_ENDPGM, S_ENDPGM],
+    ]
+    .concat();
+    let vs_null_isa: Vec<u32> = [
+        v_mov_1f(0),
+        exp(9, 0x1, false, 0, 0, 0, 0),
+        exp(12, 0xF, true, 0, 0, 0, 0),
+        [S_ENDPGM, S_ENDPGM],
+    ]
+    .concat();
+
+    // exp pos1 without OSG1 clip/cull
+    let dxbc_no_osg = build_dxbc(
+        ShaderStage::Vertex,
+        &vs_pos1_isa,
+        &[elem("SV_Position", 0, 1, 0, 0xF, 0x0)],
+        None,
+    );
+    let c = parse_dxbc_container(&dxbc_no_osg).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c, c.dxil_bytes.unwrap(), ShaderStage::Vertex, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM unsupported exp target for stage"
+        ))
+    ));
+
+    // exp pos2 when only pos1 is configured
+    let dxbc_pos2_unalloc = build_dxbc(
+        ShaderStage::Vertex,
+        &vs_pos2_isa,
+        &[
+            elem("SV_Position", 0, 1, 0, 0xF, 0x0),
+            elem("SV_ClipDistance", 0, 2, 1, 0x3, 0x0),
+        ],
+        None,
+    );
+    let c = parse_dxbc_container(&dxbc_pos2_unalloc).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c, c.dxil_bytes.unwrap(), ShaderStage::Vertex, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM unsupported exp target for stage"
+        ))
+    ));
+
+    // exp null (target 9) fails closed even with clip configured
+    let dxbc_null = build_dxbc(
+        ShaderStage::Vertex,
+        &vs_null_isa,
+        &[
+            elem("SV_Position", 0, 1, 0, 0xF, 0x0),
+            elem("SV_ClipDistance", 0, 2, 1, 0x1, 0x0),
+        ],
+        None,
+    );
+    let c = parse_dxbc_container(&dxbc_null).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c, c.dxil_bytes.unwrap(), ShaderStage::Vertex, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM unsupported exp target for stage"
+        ))
+    ));
+
+    // Sparse non-prefix masks fail closed.
+    for sparse_mask in [0x0u8, 0x2, 0x4, 0x5, 0x8] {
+        let osg = [
+            elem("SV_Position", 0, 1, 0, 0xF, 0x0),
+            elem("SV_ClipDistance", 0, 2, 1, sparse_mask, 0x0),
+        ];
+        let dxbc = build_dxbc(ShaderStage::Vertex, &vs_pos1_isa, &osg, None);
+        let c = parse_dxbc_container(&dxbc).unwrap();
+        assert!(
+            matches!(
+                compile_nobc_fssm_to_spirv(&c, c.dxil_bytes.unwrap(), ShaderStage::Vertex, None),
+                Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM clip/cull OSG1 mask must be non-empty prefix-contiguous"
+                ))
+            ),
+            "sparse mask {sparse_mask:#x} should fail closed"
+        );
+    }
+
+    // Duplicate semantic, semantic_index > 1, combined > 8, and RT/VP array index fail closed.
+    let err_cases: &[(&str, Vec<(&str, u32, u32, u32, u32, u8, u8)>, &str)] = &[
+        (
+            "duplicate",
+            vec![
+                elem("SV_ClipDistance", 0, 2, 1, 0x1, 0x0),
+                elem("SV_ClipDistance", 0, 2, 2, 0x1, 0x0),
+            ],
+            "NOBC FSSM duplicate clip/cull OSG1 semantic",
+        ),
+        (
+            "index_out_of_range",
+            vec![elem("SV_ClipDistance", 2, 2, 1, 0x1, 0x0)],
+            "NOBC FSSM clip/cull semantic index out of range",
+        ),
+        (
+            "combined_gt_8",
+            vec![
+                elem("SV_ClipDistance", 0, 2, 1, 0xF, 0x0),
+                elem("SV_ClipDistance", 1, 2, 2, 0x1, 0x0),
+                elem("SV_CullDistance", 0, 3, 3, 0xF, 0x0),
+            ],
+            "NOBC FSSM combined clip and cull distance count exceeds 8",
+        ),
+        (
+            "clip_with_rt_array_index",
+            vec![
+                elem("SV_ClipDistance", 0, 2, 1, 0x1, 0x0),
+                elem("SV_RenderTargetArrayIndex", 0, 4, 2, 0x1, 0x0),
+            ],
+            "NOBC FSSM position output with array/viewport index unsupported",
+        ),
+        (
+            "rt_array_index_only_exp_pos1",
+            vec![elem("SV_RenderTargetArrayIndex", 0, 4, 1, 0x1, 0x0)],
+            "NOBC FSSM unsupported exp target for stage",
+        ),
+        (
+            "viewport_array_index_only_exp_pos1",
+            vec![elem("SV_ViewportArrayIndex", 0, 5, 1, 0x1, 0x0)],
+            "NOBC FSSM unsupported exp target for stage",
+        ),
+    ];
+    for (label, osg, expected_msg) in err_cases {
+        let mut full_osg = vec![elem("SV_Position", 0, 1, 0, 0xF, 0x0)];
+        full_osg.extend_from_slice(osg);
+        let dxbc = build_dxbc(ShaderStage::Vertex, &vs_pos1_isa, &full_osg, None);
+        let c = parse_dxbc_container(&dxbc).unwrap();
+        let res = compile_nobc_fssm_to_spirv(&c, c.dxil_bytes.unwrap(), ShaderStage::Vertex, None);
+        assert!(
+            matches!(res, Err(ShaderBridgeError::Unsupported(msg)) if msg == *expected_msg),
+            "{label}: expected {expected_msg:?}, got {res:?}"
+        );
+    }
+
+    // Fragment returns None even if clip/cull semantics appear in outputs.
+    assert!(
+        derive_position_outputs(
+            &[DxbcSignatureElement {
+                semantic_name: "SV_ClipDistance".to_string(),
+                semantic_index: 0,
+                system_value_type: 2,
+                component_type: 3,
+                register: 1,
+                mask: 0x1,
+                read_write_mask: 0,
+            }],
+            ShaderStage::Fragment,
+        )
+        .unwrap()
+        .is_none()
+    );
 }
