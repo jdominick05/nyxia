@@ -3,7 +3,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::boot_summary::VkPipelineFeedbackSummary;
-use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver};
+use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver, UsageJournalSaver};
 use nyxia_d3d12::{FrameSink, SessionHostGpu};
 
 use super::launch::LaunchSessionTelemetry;
@@ -14,6 +14,7 @@ type VkPipelineFeedbackFn = Box<dyn FnOnce() -> VkPipelineFeedbackSummary + Send
 struct CacheSaverState {
     pipeline: Option<PipelineCacheSaver>,
     shader: Option<ShaderCacheSaver>,
+    usage: Option<UsageJournalSaver>,
     vk_pipeline_feedback_fn: Option<VkPipelineFeedbackFn>,
     last_shader_checkpoint: Option<Arc<Mutex<Option<nyxia_d3d12::ShaderDiskCacheSaveOutcome>>>>,
     active_flushes: usize,
@@ -94,6 +95,12 @@ impl CacheSaverSlots {
         state.shader = Some(saver);
     }
 
+    /// Register the pipeline usage journal saver. Like the feedback callback it does not affect
+    /// [`Self::is_empty`]: persisting the journal needs no GPU resource release first.
+    pub(crate) fn set_usage(&self, saver: UsageJournalSaver) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).usage = Some(saver);
+    }
+
     /// Register a one-shot concrete `VkHost::pipeline_metrics()` snapshot callback invoked during
     /// teardown flush (and dropped immediately after to release `Arc<VkHost>`).
     ///
@@ -125,19 +132,20 @@ impl CacheSaverSlots {
         telemetry: Option<&Arc<Mutex<LaunchSessionTelemetry>>>,
         yield_to_owner: bool,
     ) {
-        let (shader_saver, pipeline_saver, feedback_fn) = {
+        let (shader_saver, pipeline_saver, usage_saver, feedback_fn) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if yield_to_owner && state.teardown_owner_active {
                 return;
             }
             let shader = state.shader.take();
             let pipeline = state.pipeline.take();
+            let usage = state.usage.take();
             let feedback = state.vk_pipeline_feedback_fn.take();
-            if shader.is_none() && pipeline.is_none() && feedback.is_none() {
+            if shader.is_none() && pipeline.is_none() && usage.is_none() && feedback.is_none() {
                 return;
             }
             state.active_flushes += 1;
-            (shader, pipeline, feedback)
+            (shader, pipeline, usage, feedback)
         };
         struct ActiveFlushGuard<'a>(&'a CacheSaverSlots);
         impl Drop for ActiveFlushGuard<'_> {
@@ -150,6 +158,11 @@ impl CacheSaverSlots {
             }
         }
         let _active_guard = ActiveFlushGuard(self);
+        // The usage journal is tiny and needs no GPU quiesce: persist it before the larger caches
+        // so a slow or interrupted pipeline cache save cannot lose the session's bind history.
+        if let Some(mut saver) = usage_saver {
+            saver.save_once();
+        }
         // Save the smaller SPIR-V shader cache first (populating `shader_cache_summary` and
         // releasing its handle) before allocating the multi-GiB `VkPipelineCache` buffer.
         if let Some(mut saver) = shader_saver {

@@ -18,6 +18,7 @@ use crate::device::{
 };
 use crate::dxgi::{FrameSink, create_dxgi_factory4};
 use crate::fence::FenceEventSignaler;
+use crate::pipeline_usage::PipelineUsageJournal;
 use crate::root_sig::{
     create_root_signature_deserializer, create_versioned_root_signature_deserializer,
     serialize_root_signature_desc, serialize_versioned_root_signature_desc,
@@ -214,6 +215,8 @@ pub struct D3D12RuntimeContext {
     /// Optional live `UpdatePageMappingsX` backing-VA alias resolver used by `UmaAutoImporter`,
     /// `BufferAddressRegistry`, and `CreatePlacedResourceX`.
     pub backing_alias_resolver: Option<BackingAliasResolver>,
+    /// Optional persistent pipeline usage journal (recorder and predictive prewarm source).
+    pub usage_journal: Option<Arc<PipelineUsageJournal>>,
 }
 
 thread_local! {
@@ -259,6 +262,7 @@ impl D3D12RuntimeContext {
             shader_cache: None,
             xbox_vm_mapper: None,
             backing_alias_resolver: None,
+            usage_journal: None,
         })
     }
 
@@ -281,6 +285,7 @@ impl D3D12RuntimeContext {
             shader_cache: self.shader_cache.clone(),
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
+            usage_journal: self.usage_journal.clone(),
         })
     }
 
@@ -303,6 +308,7 @@ impl D3D12RuntimeContext {
             shader_cache: self.shader_cache.clone(),
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
+            usage_journal: self.usage_journal.clone(),
         })
     }
 
@@ -325,6 +331,7 @@ impl D3D12RuntimeContext {
             shader_cache: self.shader_cache.clone(),
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
+            usage_journal: self.usage_journal.clone(),
         })
     }
 
@@ -347,6 +354,7 @@ impl D3D12RuntimeContext {
             shader_cache: self.shader_cache.clone(),
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
+            usage_journal: self.usage_journal.clone(),
         })
     }
 
@@ -366,6 +374,7 @@ impl D3D12RuntimeContext {
             shader_cache: Some(shader_cache),
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
+            usage_journal: self.usage_journal.clone(),
         })
     }
 
@@ -387,6 +396,7 @@ impl D3D12RuntimeContext {
             shader_cache: self.shader_cache.clone(),
             xbox_vm_mapper: Some(mapper),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
+            usage_journal: self.usage_journal.clone(),
         })
     }
 
@@ -409,6 +419,27 @@ impl D3D12RuntimeContext {
             shader_cache: self.shader_cache.clone(),
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: Some(resolver),
+            usage_journal: self.usage_journal.clone(),
+        })
+    }
+
+    /// Return a new context sharing this context's existing callbacks and caches with the
+    /// persistent pipeline usage `journal` installed (recorder and prewarm source). Call before
+    /// `enter()`; the device attaches it before any pipeline is created.
+    #[must_use]
+    pub fn with_usage_journal(self: Arc<Self>, journal: Arc<PipelineUsageJournal>) -> Arc<Self> {
+        Arc::new(Self {
+            host: Arc::clone(&self.host),
+            frame_sink: Arc::clone(&self.frame_sink),
+            event_signaler: self.event_signaler.clone(),
+            virtual_allocation_query: self.virtual_allocation_query.clone(),
+            resource_allocator: self.resource_allocator.clone(),
+            memory_pinner: self.memory_pinner.clone(),
+            dirty_page_tracker: self.dirty_page_tracker.clone(),
+            shader_cache: self.shader_cache.clone(),
+            xbox_vm_mapper: self.xbox_vm_mapper.clone(),
+            backing_alias_resolver: self.backing_alias_resolver.clone(),
+            usage_journal: Some(journal),
         })
     }
 
@@ -443,7 +474,7 @@ impl D3D12RuntimeContext {
     }
 }
 
-fn create_runtime_device(
+pub(crate) fn create_runtime_device(
     ctx: &D3D12RuntimeContext,
     device_origin: DeviceOrigin,
 ) -> ComPtr<ID3D12Device> {
@@ -468,6 +499,10 @@ fn create_runtime_device(
         ctx.backing_alias_resolver.clone(),
         device_origin,
     );
+    if let Some(journal) = &ctx.usage_journal {
+        // Attach before the device is handed to the guest so no pipeline predates the journal.
+        dev.state.attach_usage_journal(Arc::clone(journal));
+    }
     let pacer_weak = Arc::downgrade(&dev.state.frame_pacer);
     let stop_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         if let Some(pacer) = pacer_weak.upgrade() {

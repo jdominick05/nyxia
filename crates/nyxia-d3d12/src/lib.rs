@@ -44,6 +44,7 @@ pub mod nobc_fssm;
 pub mod pipeline;
 pub(crate) mod pipeline_flight;
 pub(crate) mod pipeline_prewarm;
+pub mod pipeline_usage;
 mod placement;
 pub mod query_heap;
 pub mod queue;
@@ -84,6 +85,11 @@ pub use frame_inspect::{
 };
 pub use native_present::{NativeSwapchainPresenter, compute_letterbox_viewport};
 pub use nobc_fssm::{FssmEmitCounters, fssm_emit_counters};
+pub use pipeline_usage::{
+    MAX_USAGE_ENTRIES, MAX_USAGE_FILE_BYTES, PipelineUsageJournal, PipelineUsageKey,
+    UsageLoadOutcome, UsageLoadStatus, UsageStage, decode_usage_file, prewarm_usage_cap_from_env,
+    sibling_pipeline_usage_path, usage_journal_disabled,
+};
 pub use renderdoc::{
     RenderDocVulkanTargetGuard, clear_renderdoc_vulkan_target, init_renderdoc_capture_hook,
     register_renderdoc_vulkan_target,

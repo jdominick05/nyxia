@@ -479,6 +479,10 @@ pub struct DeviceState {
     /// inside `CreateGraphicsPipelineState` instead of deferred demand materialization at the
     /// first bind/draw.
     pub(crate) eager_pipelines: AtomicBool,
+    /// Persistent canonical PSO usage history (recorder and prewarm source). Attached once,
+    /// before the first guest `Create*PipelineState`, by the runtime that loaded the journal
+    /// file; stays empty when no journal is injected or `NYXIA_PIPELINE_USAGE_DISABLE=1`.
+    usage_journal: std::sync::OnceLock<Arc<crate::pipeline_usage::PipelineUsageJournal>>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -605,6 +609,41 @@ impl DeviceState {
     /// Override the `NYXIA_PREWARM_MESH` experiment hook for this device (diagnostics and tests).
     pub fn set_prewarm_mesh(&self, prewarm: bool) {
         self.prewarm_mesh.store(prewarm, Ordering::Relaxed);
+    }
+
+    /// The attached persistent usage journal, if any.
+    #[must_use]
+    pub(crate) fn usage_journal(
+        &self,
+    ) -> Option<&Arc<crate::pipeline_usage::PipelineUsageJournal>> {
+        self.usage_journal.get()
+    }
+
+    /// Attach the persistent usage journal. Only the first attach wins, and nothing is attached
+    /// when `NYXIA_PIPELINE_USAGE_DISABLE` is truthy (A/B diagnostic toggle). Call before any
+    /// `Create*PipelineState` so every canonical template gets a usage identity. Returns `true`
+    /// when the journal was attached.
+    pub fn attach_usage_journal(
+        &self,
+        journal: Arc<crate::pipeline_usage::PipelineUsageJournal>,
+    ) -> bool {
+        self.attach_usage_journal_unless(journal, crate::pipeline_usage::usage_journal_disabled())
+    }
+
+    pub(crate) fn attach_usage_journal_unless(
+        &self,
+        journal: Arc<crate::pipeline_usage::PipelineUsageJournal>,
+        disabled: bool,
+    ) -> bool {
+        if disabled {
+            return false;
+        }
+        let loaded = journal.loaded_entries() as u64;
+        let attached = self.usage_journal.set(journal).is_ok();
+        if attached {
+            crate::trace::record_usage_journal_loaded(loaded);
+        }
+        attached
     }
 }
 
@@ -802,6 +841,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
                 std::env::var("NYXIA_PREWARM_MESH").ok().as_deref(),
             )),
             eager_pipelines: AtomicBool::new(pipelines::eager_pipelines_from_env()),
+            usage_journal: std::sync::OnceLock::new(),
             com_this: AtomicUsize::new(0),
         },
     );

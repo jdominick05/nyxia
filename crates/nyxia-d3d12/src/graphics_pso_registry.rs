@@ -23,6 +23,7 @@ use gantry_host_api::pipeline::{
 use gantry_host_api::resource::Format;
 
 use crate::pipeline::GraphicsPipelineTemplate;
+use crate::pipeline_usage::{PipelineUsageJournal, UsageDigestBuilder, UsageStage, UsageTracker};
 
 /// BLAKE3 digest of SPIR-V words (little-endian byte order).
 #[must_use]
@@ -76,6 +77,43 @@ impl GraphicsPsoCanonicalKey {
             fragment_subgroup_size: t.fragment_subgroup_size,
         }
     }
+
+    /// Cross-session-stable usage digest: every field except the session-local
+    /// `RootSignatureId` handle, which is replaced by the root signature's content digest.
+    /// The bound topology variant is *not* part of the digest (it is the key's variant byte).
+    #[must_use]
+    pub(crate) fn usage_digest(&self, rs_content_digest: &[u8; 32]) -> [u8; 32] {
+        let Self {
+            root_signature: _,
+            vs_digest,
+            ps_digest,
+            vertices,
+            per_instance_slots,
+            render_targets,
+            depth_format,
+            depth,
+            raster,
+            sample_count,
+            base_topology,
+            vertex_subgroup_size,
+            fragment_subgroup_size,
+        } = self;
+        let mut b = UsageDigestBuilder::new(UsageStage::Graphics);
+        b.field("root_signature", rs_content_digest)
+            .field("vs", vs_digest)
+            .field("ps", ps_digest)
+            .debug_field("vertices", vertices)
+            .debug_field("per_instance_slots", per_instance_slots)
+            .debug_field("render_targets", render_targets)
+            .debug_field("depth_format", depth_format)
+            .debug_field("depth", depth)
+            .debug_field("raster", raster)
+            .debug_field("sample_count", sample_count)
+            .debug_field("base_topology", base_topology)
+            .debug_field("vertex_subgroup_size", vertex_subgroup_size)
+            .debug_field("fragment_subgroup_size", fragment_subgroup_size);
+        b.finish()
+    }
 }
 
 type RegistryMap = HashMap<Arc<GraphicsPsoCanonicalKey>, Weak<GraphicsPipelineTemplate>>;
@@ -114,9 +152,23 @@ impl GraphicsPsoRegistry {
     ///
     /// The registry lock is held only for the map lookup/insert; the caller (never this method)
     /// creates host pipelines afterwards, outside any registry lock.
+    /// Intern `candidate` with no usage identity (test convenience over
+    /// [`Self::intern_with_usage`]).
+    #[cfg(test)]
     pub(crate) fn intern(
         &self,
+        candidate: GraphicsPipelineTemplate,
+    ) -> (Arc<GraphicsPipelineTemplate>, bool) {
+        self.intern_with_usage(candidate, None)
+    }
+
+    /// [`Self::intern`], additionally attaching a persistent usage identity to a newly
+    /// registered canonical template when a journal is supplied and the effective root signature
+    /// carries a content digest.
+    pub(crate) fn intern_with_usage(
+        &self,
         mut candidate: GraphicsPipelineTemplate,
+        journal: Option<&Arc<PipelineUsageJournal>>,
     ) -> (Arc<GraphicsPipelineTemplate>, bool) {
         let key = Arc::new(GraphicsPsoCanonicalKey::from_template(&candidate));
         let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
@@ -130,6 +182,13 @@ impl GraphicsPsoRegistry {
                 map: Arc::downgrade(&self.map),
                 key: Arc::clone(&key),
             });
+        if let (Some(journal), Some(rs)) = (journal, candidate.root_signature_content_digest()) {
+            candidate.variants.set_usage_tracker(UsageTracker::new(
+                journal,
+                key.usage_digest(&rs),
+                UsageStage::Graphics,
+            ));
+        }
         let shared = Arc::new(candidate);
         map.insert(key, Arc::downgrade(&shared));
         drop(map);

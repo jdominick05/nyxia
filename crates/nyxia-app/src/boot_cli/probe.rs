@@ -14,8 +14,9 @@ use crate::boot_summary::{
 };
 use crate::pipeline_cache::{
     PipelineCacheInitInfo, PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
-    format_pipeline_cache_init_diagnostic, format_shader_cache_load_diagnostic,
-    load_pipeline_cache_bytes_with_outcome, resolve_shader_cache_path,
+    UsageJournalSaver, format_pipeline_cache_init_diagnostic, format_shader_cache_load_diagnostic,
+    format_usage_journal_load_diagnostic, load_pipeline_cache_bytes_with_outcome,
+    load_usage_journal, resolve_shader_cache_path, resolve_usage_journal_path,
 };
 use anyhow::{Result, bail};
 use gantry_host::context::Context as GantryContext;
@@ -288,6 +289,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         vk_host_for_metrics,
         pipeline_cache_saver,
         shader_cache_saver,
+        usage_saver,
         renderdoc_target_guard,
     ): (
         Option<Arc<D3D12RuntimeContext>>,
@@ -295,6 +297,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         Option<Arc<VkHost>>,
         Option<PipelineCacheSaver>,
         Option<ShaderCacheSaver>,
+        Option<UsageJournalSaver>,
         Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
     ) = if matches!(stage, BootStage::Init | BootStage::Entry) {
         nyxia_d3d12::init_renderdoc_capture_hook();
@@ -313,6 +316,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                 None,
                 None,
                 None,
+                None,
             )
         } else {
             let explicit_gpu = device.is_some() || validation;
@@ -327,6 +331,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         Some(init.vk_host),
                         init.pipeline_cache_saver,
                         init.shader_cache_saver,
+                        init.usage_saver,
                         init.renderdoc_target_guard,
                     )
                 }
@@ -335,7 +340,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
                     gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
-                    (None, None, None, None, None, None)
+                    (None, None, None, None, None, None, None)
                 }
             }
         }
@@ -353,6 +358,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         Some(init.vk_host),
                         init.pipeline_cache_saver,
                         init.shader_cache_saver,
+                        init.usage_saver,
                         init.renderdoc_target_guard,
                     )
                 }
@@ -361,12 +367,12 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
                     gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
-                    (None, None, None, None, None, None)
+                    (None, None, None, None, None, None, None)
                 }
             }
         }
     } else {
-        (None, None, None, None, None, None)
+        (None, None, None, None, None, None, None)
     };
     let shader_cache_slot: Arc<std::sync::Mutex<Option<ShaderCacheSummary>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -376,6 +382,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         renderdoc_target_guard,
         pipeline_cache_saver,
         shader_cache_saver,
+        usage_saver,
         shader_cache_out: Some(Arc::clone(&shader_cache_slot)),
         quiesce: true,
     };
@@ -1477,6 +1484,7 @@ struct InitializedD3d12Runtime {
     pipeline_cache_saver: Option<PipelineCacheSaver>,
     pipeline_cache: Option<PipelineCacheSummary>,
     shader_cache_saver: Option<ShaderCacheSaver>,
+    usage_saver: Option<UsageJournalSaver>,
     renderdoc_target_guard: Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
 }
 
@@ -1488,10 +1496,15 @@ fn init_d3d12_runtime(
     shader_cache: Option<&Path>,
 ) -> Result<InitializedD3d12Runtime> {
     let shader_cache_path = resolve_shader_cache_path(shader_cache, pipeline_cache);
-    let (host_res, shader_loaded) = std::thread::scope(|s| {
+    let usage_path = resolve_usage_journal_path(pipeline_cache);
+    let (host_res, shader_loaded, usage_loaded) = std::thread::scope(|s| {
         let sc_handle = shader_cache_path
             .as_deref()
             .map(|sp| s.spawn(move || nyxia_d3d12::ShaderCache::load_from_path(sp)));
+        // Loaded beside the spvcache so the tiny journal never extends the critical path.
+        let uj_handle = usage_path
+            .as_deref()
+            .map(|up| s.spawn(move || load_usage_journal(up)));
         let host_res = (|| -> Result<(
             Arc<dyn HostGpu>,
             Arc<VkHost>,
@@ -1570,7 +1583,9 @@ fn init_d3d12_runtime(
                 )
             })
         });
-        (host_res, shader_loaded)
+        // A panicked load thread just means no journal this session (hint only).
+        let usage_loaded = uj_handle.and_then(|h| h.join().ok());
+        (host_res, shader_loaded, usage_loaded)
     });
     let (host, vk_host, mut pipeline_cache_saver, pipeline_cache_summary, renderdoc_target_guard) =
         host_res?;
@@ -1588,6 +1603,14 @@ fn init_d3d12_runtime(
         }
         _ => None,
     };
+    let usage_saver = match (usage_path, usage_loaded) {
+        (Some(up), Some((journal, outcome))) => {
+            eprintln!("{}", format_usage_journal_load_diagnostic(outcome));
+            context = context.with_usage_journal(Arc::clone(&journal));
+            Some(UsageJournalSaver::new(up, journal))
+        }
+        _ => None,
+    };
     Ok(InitializedD3d12Runtime {
         context,
         session_host,
@@ -1596,6 +1619,7 @@ fn init_d3d12_runtime(
         pipeline_cache_saver,
         pipeline_cache: pipeline_cache_summary,
         shader_cache_saver,
+        usage_saver,
         renderdoc_target_guard,
     })
 }
