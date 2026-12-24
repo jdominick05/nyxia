@@ -121,6 +121,9 @@ impl TitleWindowSession {
                 } else {
                     NativePresentStatus::NativeStartup
                 });
+        // Baseline the process-global prepared-PSO counter at session construction, not at the
+        // first frame poll, so early PSOs are attributed to this session.
+        let pso_baseline = session.pso_created_count();
         Self {
             session_id,
             viewport_id: ViewportId::from_hash_of(("nyxia_title_viewport", session_id)),
@@ -131,7 +134,9 @@ impl TitleWindowSession {
             readback_guard,
             native_surface,
             native_present_status: initial_status,
-            startup_pipeline_tracker: crate::game_window::StartupPipelineTracker::new(),
+            startup_pipeline_tracker: crate::game_window::StartupPipelineTracker::with_pso_baseline(
+                pso_baseline,
+            ),
             pending_screenshot: None,
             last_surface_extent: None,
             last_surface_visible: None,

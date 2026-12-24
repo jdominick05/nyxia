@@ -1074,6 +1074,32 @@ pub fn format_compilation_pill_host_detail(created_in_burst: u64, total_created:
     format!("+{created_in_burst} {noun} created · {total_created} total")
 }
 
+/// Detail lines for the compilation pill, one per counter that has activity.
+///
+/// The prepared-PSO line is included only once a PSO has been prepared this session, and the
+/// host line only once the host has created a pipeline, so a purely host-driven pill never shows
+/// `+0 PSOs prepared` and a deferred pill never shows `+0 host pipelines created`. The two counts
+/// are never summed.
+#[must_use]
+pub fn compilation_pill_detail_lines(
+    psos_in_burst: u64,
+    psos_total: u64,
+    host_in_burst: u64,
+    host_total: u64,
+) -> Vec<String> {
+    let mut lines = Vec::with_capacity(2);
+    if psos_in_burst > 0 || psos_total > 0 {
+        lines.push(format_compilation_pill_detail(psos_in_burst, psos_total));
+    }
+    if host_in_burst > 0 || host_total > 0 {
+        lines.push(format_compilation_pill_host_detail(
+            host_in_burst,
+            host_total,
+        ));
+    }
+    lines
+}
+
 /// Render the live bottom-left shader compilation pill.
 ///
 /// Unlike [`render_toast`] it has no fixed expiry: the caller shows it for exactly as long as
@@ -1109,23 +1135,13 @@ pub(crate) fn render_compilation_pill(
                             .strong()
                             .color(Color32::from_rgb(238, 243, 248)),
                     );
-                    ui.label(
-                        RichText::new(format_compilation_pill_detail(
-                            pill.psos_prepared_in_burst,
-                            pill.psos_prepared_total,
-                        ))
-                        .size(10.5)
-                        .color(palette.text_muted),
-                    );
-                    if pill.total_created > 0 {
-                        ui.label(
-                            RichText::new(format_compilation_pill_host_detail(
-                                pill.created_in_burst,
-                                pill.total_created,
-                            ))
-                            .size(10.5)
-                            .color(palette.text_muted),
-                        );
+                    for line in compilation_pill_detail_lines(
+                        pill.psos_prepared_in_burst,
+                        pill.psos_prepared_total,
+                        pill.created_in_burst,
+                        pill.total_created,
+                    ) {
+                        ui.label(RichText::new(line).size(10.5).color(palette.text_muted));
                     }
                 });
         });
@@ -1155,6 +1171,26 @@ mod tests {
         // Distinct wording: neither line can be mistaken for the other counter.
         assert!(psos.contains("prepared") && !psos.contains("host") && !psos.contains("created"));
         assert!(host.contains("host") && host.contains("created") && !host.contains("prepared"));
+    }
+
+    #[test]
+    fn pill_detail_lines_omit_zero_counters_and_never_sum() {
+        // Host-driven pill: no `+0 PSOs prepared` line.
+        assert_eq!(
+            compilation_pill_detail_lines(0, 0, 3, 9),
+            vec!["+3 host pipelines created \u{b7} 9 total".to_string()]
+        );
+        // Deferred (PSO-driven) pill: no `+0 host pipelines created` line.
+        assert_eq!(
+            compilation_pill_detail_lines(12, 40, 0, 0),
+            vec!["+12 PSOs prepared \u{b7} 40 total".to_string()]
+        );
+        // Both active: two separate lines, each with its own number.
+        let both = compilation_pill_detail_lines(12, 40, 3, 9);
+        assert_eq!(both.len(), 2);
+        assert!(both[0].contains("PSOs prepared") && both[1].contains("host pipelines"));
+        assert!(both.iter().all(|l| !l.contains("+15") && !l.contains("49")));
+        assert!(compilation_pill_detail_lines(0, 0, 0, 0).is_empty());
     }
 
     #[test]

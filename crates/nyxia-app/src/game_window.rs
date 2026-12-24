@@ -1788,6 +1788,17 @@ impl StartupPipelineTracker {
         }
     }
 
+    /// Construct with the process-global prepared-PSO counter already baselined.
+    ///
+    /// Call this when the session is created so PSOs prepared between guest-thread spawn and the
+    /// first frame poll count toward this session instead of being folded into the baseline.
+    #[must_use]
+    pub(crate) const fn with_pso_baseline(pso_created_global: u64) -> Self {
+        let mut tracker = Self::new();
+        tracker.pso_baseline = Some(pso_created_global);
+        tracker
+    }
+
     fn activity_within(&self, now: Instant, window: Duration) -> bool {
         self.last_activity_at
             .is_some_and(|t| now.saturating_duration_since(t) < window)
@@ -2171,6 +2182,27 @@ mod tests {
         assert_eq!(
             (pill.psos_prepared_in_burst, pill.psos_prepared_total),
             (3, 3)
+        );
+    }
+
+    #[test]
+    fn construction_time_baseline_counts_psos_created_before_first_poll() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        // Global counter was 900 at session creation; 40 PSOs were prepared before the first poll.
+        let mut tracker = StartupPipelineTracker::with_pso_baseline(900);
+        assert!(tracker.update(0, 0, 940, t0));
+        assert_eq!(tracker.psos_prepared(), 40);
+        assert!(tracker.update(1, 0, 940, t0 + ms(1500)));
+        let pill = tracker.compilation_pill(t0 + ms(1400)).expect("early psos");
+        assert_eq!(pill.psos_prepared_total, 40);
+        // A baseline equal to the first poll behaves like the lazily seeded tracker.
+        let mut quiet = StartupPipelineTracker::with_pso_baseline(940);
+        assert!(quiet.update(1, 0, 940, t0));
+        assert!(!quiet.update(1, 0, 940, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
+        assert_eq!(
+            quiet.compilation_pill(t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW),
+            None
         );
     }
 
