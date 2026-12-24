@@ -543,12 +543,17 @@ impl CommandListState {
             .map(crate::trace::classify_host_pipeline_error)
     }
 
-    /// Snapshot recorded replay operations and local skip events for the opt-in frame inspector.
+    /// Snapshot recorded replay operations, local skip events, and the descriptor heaps referenced
+    /// by recorded `SetDescriptorTable` ops for the opt-in frame inspector.
     ///
     /// Callers must guard this behind [`crate::frame_inspect::is_capturing`].
     pub(crate) fn snapshot_for_frame_inspect(
         &self,
-    ) -> (Vec<ReplayOp>, Vec<crate::frame_inspect::LocalSkipEvent>) {
+    ) -> (
+        Vec<ReplayOp>,
+        Vec<crate::frame_inspect::LocalSkipEvent>,
+        crate::frame_inspect::HeapLookup,
+    ) {
         let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         let ops: Vec<ReplayOp> = guard
             .segments
@@ -556,7 +561,32 @@ impl CommandListState {
             .flat_map(|s| s.replay_ops.iter().cloned())
             .collect();
         let skips = guard.local_skip_events.clone();
-        (ops, skips)
+        let mut wanted: HashSet<gantry_host_api::DescriptorHeapId> = HashSet::new();
+        for op in &ops {
+            if let ReplayOp::SetDescriptorTable { ranges, .. } = op {
+                wanted.extend(ranges.iter().map(|r| r.heap));
+            }
+        }
+        let mut heaps = self.descriptors.heaps_by_host_ids(&wanted);
+        if heaps.len() < wanted.len() {
+            // Heaps released since recording are gone from the registry; the command list's own
+            // bound-table state may still keep them alive.
+            let bound = guard
+                .compute_root
+                .tables
+                .values()
+                .chain(guard.graphics_root.tables.values())
+                .map(|t| &t.heap)
+                .chain(guard.bound_table_ranges.iter().map(|(h, _, _)| h));
+            for heap in bound {
+                if let Some(id) = heap.host_heap_id()
+                    && wanted.contains(&id)
+                {
+                    heaps.entry(id).or_insert_with(|| Arc::clone(heap));
+                }
+            }
+        }
+        (ops, skips, heaps)
     }
 }
 

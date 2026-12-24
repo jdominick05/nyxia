@@ -20,13 +20,23 @@ pub(crate) struct SkipCounterDeltas {
 }
 
 /// Inspector-local per-draw/dispatch skip event recorded while `Capturing`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CapturedSkipEvent {
     pub(crate) class: &'static str,
     pub(crate) pso_ordinal: Option<u64>,
     pub(crate) reason: &'static str,
     pub(crate) enclosing_pass_ordinal: Option<u32>,
+    /// Zero-based index of the submitted command list within the captured frame window.
+    pub(crate) submission_index: u32,
+    /// Ordinal of the last timeline pass emitted before the skipped workload, if any.
+    pub(crate) preceding_pass_ordinal: Option<u32>,
+    /// Opaque texture IDs of UAV texture views bound at the skipped compute dispatch
+    /// (descriptor tables only; capped at [`MAX_SKIP_BOUND_UAVS`]).
+    pub(crate) bound_uavs: Vec<u64>,
 }
+
+/// Maximum UAV texture IDs recorded per skip event.
+pub(crate) const MAX_SKIP_BOUND_UAVS: usize = 16;
 
 /// Summary of one texture attachment or target reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -383,6 +393,11 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         push_json_escaped(&mut out, ev.reason);
         out.push_str(",\"enclosing_pass_ordinal\":");
         push_json_opt_u32(&mut out, ev.enclosing_pass_ordinal);
+        let _ = write!(out, ",\"submission_index\":{}", ev.submission_index);
+        out.push_str(",\"preceding_pass_ordinal\":");
+        push_json_opt_u32(&mut out, ev.preceding_pass_ordinal);
+        out.push_str(",\"bound_uavs\":");
+        push_json_u64_slice(&mut out, &ev.bound_uavs);
         out.push('}');
     }
     if !report.skip_events.is_empty() {

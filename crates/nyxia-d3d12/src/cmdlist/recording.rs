@@ -1073,12 +1073,34 @@ impl Recording {
             None
         };
         if self.local_skip_events.len() < 4096 {
+            let replay_op_index = u32::try_from(
+                self.segments
+                    .iter()
+                    .map(|s| s.replay_ops.len())
+                    .sum::<usize>(),
+            )
+            .unwrap_or(u32::MAX);
+            // Compute skip guards run before `flush_compute_root` emits `SetDescriptorTable` ops,
+            // so the bound UAVs must be read from the live compute root state here.
+            let bound_uav_views = if class.ends_with("_dispatches") {
+                let mut bound: Vec<(&u32, &BoundTable)> = self.compute_root.tables.iter().collect();
+                bound.sort_unstable_by_key(|(param, _)| **param);
+                crate::frame_inspect::collect_bound_uav_views(
+                    bound
+                        .iter()
+                        .map(|(_, t)| (t.heap.as_ref(), t.ranges.as_slice())),
+                )
+            } else {
+                Vec::new()
+            };
             self.local_skip_events
                 .push(crate::frame_inspect::LocalSkipEvent {
                     class,
                     pso_ordinal,
                     reason,
                     local_pass_index,
+                    replay_op_index,
+                    bound_uav_views,
                 });
         }
     }

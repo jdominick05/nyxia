@@ -1380,6 +1380,17 @@ pub(super) unsafe fn xbox_create_shader_resource_view_x_inner(
                     .deferred_texture_reaper
                     .register_child_view(target_id, view_id);
             }
+            crate::frame_inspect::register_shader_view_if_enabled(
+                &dev.state.host,
+                view_id,
+                target_id,
+                entry.width,
+                entry.height,
+                target_fmt,
+                base_mip,
+                base_layer,
+                false,
+            );
             emit_trace(
                 entry_is_depth,
                 entry.depth_or_array,
@@ -1935,6 +1946,17 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                     .deferred_texture_reaper
                     .register_child_view(target_id, view_id);
             }
+            crate::frame_inspect::register_shader_view_if_enabled(
+                &dev.state.host,
+                view_id,
+                target_id,
+                entry.width,
+                entry.height,
+                view_fmt,
+                mip_slice,
+                base_layer,
+                true,
+            );
             emit_trace(
                 entry_is_depth,
                 entry.depth_or_array,
