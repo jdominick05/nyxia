@@ -15,6 +15,7 @@
 //! - Zero hot-path overhead when `Off` or `Done`: one relaxed `AtomicU8` load.
 //! - Privacy-safe stderr logging: emits basename-only or scalar fields, never full host paths.
 
+mod boundary;
 mod decode;
 mod graph;
 mod png;
@@ -48,10 +49,15 @@ use decode::{
     sample_patch_regions,
 };
 use graph::{
-    CapturedSkipEvent, FrameInspectReport, MAX_SKIP_BOUND_UAVS, PassRecord, PatchSampleReport,
-    ScissorSummary, SkipCounterDeltas, TargetRef, TargetReport, ViewportSummary,
-    build_producer_consumer_graph, serialize_report_json,
+    CapturedSkipEvent, FrameInspectReport, MAX_PASS_PSO_DRAWS, MAX_SKIP_BOUND_UAVS,
+    PassPsoDrawSummary, PassRecord, PatchSampleReport, ScissorSummary, SkipCounterDeltas,
+    TargetRef, TargetReport, ViewportSummary, build_producer_consumer_graph, serialize_report_json,
 };
+
+pub(crate) use boundary::{
+    BoundaryInjector, PendingBoundaryGuard, begin_boundary_injection, has_watched_textures,
+};
+use boundary::{BoundaryState, finalize_boundary_samples};
 use png::{encode_rgba_png, estimate_rgba_png_bytes};
 
 /// Default hard memory ceiling across staging buffers and encoded PNG bytes (64 MiB).
@@ -65,6 +71,9 @@ const MAX_CAPTURED_PASSES: usize = 4096;
 
 /// Maximum number of inspector-local skip events captured before setting `truncated = true`.
 const MAX_CAPTURED_SKIP_EVENTS: usize = 4096;
+
+/// Maximum distinct texture IDs accepted by `NYXIA_FRAME_INSPECT_WATCH_TEX_IDS`.
+pub(crate) const MAX_WATCH_TEX_IDS: usize = 16;
 
 /// Maximum number of distinct textures strongly retained during one captured frame.
 const MAX_RETAINED_TEXTURES: usize = 512;
@@ -103,6 +112,32 @@ pub(crate) struct FrameInspectConfig {
     pub(crate) max_bytes: u64,
     pub(crate) png_targets: usize,
     pub(crate) exit_after_capture: bool,
+    /// Opaque texture IDs (as emitted in `targets[].tex_id`) whose render-target patches are
+    /// sampled immediately before and after every graphics pass that writes them. Empty
+    /// (the default) disables pass-boundary sampling entirely.
+    pub(crate) watch_tex_ids: Vec<u64>,
+}
+
+/// Parse `NYXIA_FRAME_INSPECT_WATCH_TEX_IDS`: a comma-separated list of opaque texture IDs.
+///
+/// Whitespace around tokens is ignored; empty and non-numeric tokens are skipped; duplicates are
+/// removed (first occurrence wins) and the list is capped at [`MAX_WATCH_TEX_IDS`].
+#[must_use]
+pub(crate) fn parse_watch_tex_ids(raw: &str) -> Vec<u64> {
+    let mut ids: Vec<u64> = Vec::new();
+    for token in raw.split(',') {
+        let Ok(id) = token.trim().parse::<u64>() else {
+            continue;
+        };
+        if ids.contains(&id) {
+            continue;
+        }
+        if ids.len() >= MAX_WATCH_TEX_IDS {
+            break;
+        }
+        ids.push(id);
+    }
+    ids
 }
 
 /// Parse frame-inspector configuration from an environment lookup closure.
@@ -135,6 +170,9 @@ pub(crate) fn parse_frame_inspect_config(
         let trimmed = v.trim();
         trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
     });
+    let watch_tex_ids = get_env("NYXIA_FRAME_INSPECT_WATCH_TEX_IDS")
+        .map(|v| parse_watch_tex_ids(&v))
+        .unwrap_or_default();
 
     Some(FrameInspectConfig {
         out_dir,
@@ -143,6 +181,7 @@ pub(crate) fn parse_frame_inspect_config(
         max_bytes,
         png_targets,
         exit_after_capture,
+        watch_tex_ids,
     })
 }
 
@@ -231,12 +270,13 @@ fn inspect_config() -> Option<&'static FrameInspectConfig> {
             PHASE.store(initial_phase, Ordering::Release);
             if let Some(ref c) = cfg {
                 emit_inspect_line(&format!(
-                    "[nyxia-d3d12] frame_inspect action=init trigger_frame={:?} trigger_file={} max_bytes={} png_targets={} exit_after_capture={}",
+                    "[nyxia-d3d12] frame_inspect action=init trigger_frame={:?} trigger_file={} max_bytes={} png_targets={} exit_after_capture={} watch_tex_ids={}",
                     c.trigger_frame,
                     c.trigger_file.is_some(),
                     c.max_bytes,
                     c.png_targets,
-                    c.exit_after_capture
+                    c.exit_after_capture,
+                    c.watch_tex_ids.len()
                 ));
             }
             cfg
@@ -776,6 +816,8 @@ struct ActiveCapture {
     skip_events: Vec<CapturedSkipEvent>,
     retained_textures: HashMap<(usize, TextureId), CapturedTexture>,
     truncated: bool,
+    /// Pass-boundary pre/post sample bookkeeping (`NYXIA_FRAME_INSPECT_WATCH_TEX_IDS`).
+    boundary: BoundaryState,
 }
 
 impl ActiveCapture {
@@ -789,6 +831,7 @@ impl ActiveCapture {
             skip_events: Vec::new(),
             retained_textures: HashMap::new(),
             truncated: false,
+            boundary: BoundaryState::default(),
         }
     }
 
@@ -910,11 +953,15 @@ fn push_unique_u64(vec: &mut Vec<u64>, val: u64) {
 
 /// Harvest replay operations and local skip events from one submitted command list while
 /// `is_capturing()` is true.
-pub(crate) fn harvest_submitted_command_list(
+/// Harvest replay operations and local skip events from one submitted command list while
+/// `is_capturing()` is true, binding the pass-boundary samples registered by `boundary_group`
+/// (see [`BoundaryInjector::finish`]) to the passes harvested from this command list.
+pub(crate) fn harvest_submitted_command_list_with_boundary(
     host: &Arc<dyn HostGpu>,
     ops: &[ReplayOp],
     local_skips: &[LocalSkipEvent],
     heaps: &HeapLookup,
+    boundary_group: Option<u64>,
 ) {
     if !is_capturing() {
         return;
@@ -923,7 +970,7 @@ pub(crate) fn harvest_submitted_command_list(
     let Some(cap) = cap_guard.as_mut() else {
         return;
     };
-    harvest_into_capture(cap, host, ops, local_skips, heaps);
+    harvest_into_capture_impl(cap, host, ops, local_skips, heaps, boundary_group);
 }
 
 /// Emit deduplicated `(reads, writes)` opaque texture IDs for one compute pass, retaining
@@ -946,12 +993,84 @@ fn compute_pass_binding_lists(
     (reads, writes)
 }
 
+/// Resolve the PSO summary tuple (all `None` for an unregistered pipeline) used to key per-pass
+/// draw attribution.
+fn pso_draw_key(meta: Option<PsoInspectMeta>) -> PassPsoDrawSummary {
+    PassPsoDrawSummary {
+        pso_ordinal: meta.and_then(|p| p.ordinal),
+        pso_stage: meta.map(|p| p.stage),
+        draw_count: 0,
+        indirect_count: 0,
+        depth_test: meta.and_then(|p| p.depth_test),
+        depth_write: meta.and_then(|p| p.depth_write),
+        blend0_enabled: meta.and_then(|p| p.blend0_enabled),
+        write_mask0: meta.and_then(|p| p.write_mask0),
+    }
+}
+
+/// Index of the `pass.pso_draws` entry for `meta`, creating it when absent. Returns `None` and
+/// sets `pso_draws_truncated` once [`MAX_PASS_PSO_DRAWS`] distinct summaries exist.
+fn resolve_pso_draw_entry(pass: &mut PassRecord, meta: Option<PsoInspectMeta>) -> Option<usize> {
+    let key = pso_draw_key(meta);
+    if let Some(idx) = pass.pso_draws.iter().position(|e| e.same_key(&key)) {
+        return Some(idx);
+    }
+    if pass.pso_draws.len() >= MAX_PASS_PSO_DRAWS {
+        pass.pso_draws_truncated = true;
+        return None;
+    }
+    pass.pso_draws.push(key);
+    Some(pass.pso_draws.len() - 1)
+}
+
+/// Tracks which `pso_draws` entry in-pass draws are attributed to.
+#[derive(Clone, Copy, Debug, Default)]
+struct PsoDrawCursor {
+    entry: Option<usize>,
+    /// `false` until the first in-pass bind or draw; the first draw then lazily resolves the PSO
+    /// seeded at `BeginRenderPass`.
+    resolved: bool,
+}
+
+impl PsoDrawCursor {
+    fn on_bind(&mut self, pass: &mut PassRecord, meta: Option<PsoInspectMeta>) {
+        self.entry = resolve_pso_draw_entry(pass, meta);
+        self.resolved = true;
+    }
+
+    fn on_draw(&mut self, pass: &mut PassRecord, current: Option<PsoInspectMeta>, indirect: bool) {
+        if !self.resolved {
+            self.on_bind(pass, current);
+        }
+        if let Some(entry) = self.entry.and_then(|i| pass.pso_draws.get_mut(i)) {
+            let counter = if indirect {
+                &mut entry.indirect_count
+            } else {
+                &mut entry.draw_count
+            };
+            *counter = counter.saturating_add(1);
+        }
+    }
+}
+
+#[cfg(test)]
 fn harvest_into_capture(
     cap: &mut ActiveCapture,
     host: &Arc<dyn HostGpu>,
     ops: &[ReplayOp],
     local_skips: &[LocalSkipEvent],
     heaps: &HeapLookup,
+) {
+    harvest_into_capture_impl(cap, host, ops, local_skips, heaps, None);
+}
+
+fn harvest_into_capture_impl(
+    cap: &mut ActiveCapture,
+    host: &Arc<dyn HostGpu>,
+    ops: &[ReplayOp],
+    local_skips: &[LocalSkipEvent],
+    heaps: &HeapLookup,
+    boundary_group: Option<u64>,
 ) {
     let submission_index = cap.next_submission_index;
     cap.next_submission_index = cap.next_submission_index.saturating_add(1);
@@ -972,6 +1091,7 @@ fn harvest_into_capture(
     let mut cur_viewport: Option<ViewportSummary> = None;
     let mut cur_scissor: Option<ScissorSummary> = None;
     let mut active_pass: Option<PassRecord> = None;
+    let mut pso_cursor = PsoDrawCursor::default();
     let mut local_pass_to_global: Vec<Option<u32>> = Vec::new();
     let mut cur_local_pass_idx: Option<usize> = None;
     let mut active_compute_idx: Option<usize> = None;
@@ -1020,15 +1140,16 @@ fn harvest_into_capture(
             }
             ReplayOp::BindGraphicsPipeline(id) => {
                 cur_gfx_pso = gfx_psos_guard.get(&(hkey, *id)).copied();
-                if let Some(pass) = active_pass.as_mut()
-                    && let Some(pso) = cur_gfx_pso
-                {
-                    pass.pso_ordinal = pso.ordinal;
-                    pass.pso_stage = Some(pso.stage);
-                    pass.depth_test = pso.depth_test;
-                    pass.depth_write = pso.depth_write;
-                    pass.blend0_enabled = pso.blend0_enabled;
-                    pass.write_mask0 = pso.write_mask0;
+                if let Some(pass) = active_pass.as_mut() {
+                    pso_cursor.on_bind(pass, cur_gfx_pso);
+                    if let Some(pso) = cur_gfx_pso {
+                        pass.pso_ordinal = pso.ordinal;
+                        pass.pso_stage = Some(pso.stage);
+                        pass.depth_test = pso.depth_test;
+                        pass.depth_write = pso.depth_write;
+                        pass.blend0_enabled = pso.blend0_enabled;
+                        pass.write_mask0 = pso.write_mask0;
+                    }
                 }
             }
             ReplayOp::BindComputePipeline(id) => {
@@ -1117,6 +1238,7 @@ fn harvest_into_capture(
                 let li = local_pass_to_global.len();
                 local_pass_to_global.push(None);
                 cur_local_pass_idx = Some(li);
+                pso_cursor = PsoDrawCursor::default();
                 active_pass = Some(PassRecord {
                     pass_ordinal: 0,
                     kind: "graphics_pass",
@@ -1136,6 +1258,8 @@ fn harvest_into_capture(
                     draw_count: 0,
                     indirect_count: 0,
                     dispatch_count: 0,
+                    pso_draws: Vec::new(),
+                    pso_draws_truncated: false,
                 });
             }
             ReplayOp::EndRenderPass => {
@@ -1149,6 +1273,7 @@ fn harvest_into_capture(
             ReplayOp::Draw(_) | ReplayOp::DrawIndexed(_) | ReplayOp::DrawMeshTasks(_) => {
                 if let Some(pass) = active_pass.as_mut() {
                     pass.draw_count = pass.draw_count.saturating_add(1);
+                    pso_cursor.on_draw(pass, cur_gfx_pso, false);
                 }
             }
             ReplayOp::DrawIndirect(_)
@@ -1156,6 +1281,7 @@ fn harvest_into_capture(
             | ReplayOp::DrawMeshTasksIndirect(_) => {
                 if let Some(pass) = active_pass.as_mut() {
                     pass.indirect_count = pass.indirect_count.saturating_add(1);
+                    pso_cursor.on_draw(pass, cur_gfx_pso, true);
                 }
             }
             ReplayOp::Dispatch(_) => {
@@ -1196,6 +1322,8 @@ fn harvest_into_capture(
                         draw_count: 0,
                         indirect_count: 0,
                         dispatch_count: 1,
+                        pso_draws: Vec::new(),
+                        pso_draws_truncated: false,
                     });
                     active_compute_idx = ord.map(|_| cap.passes.len() - 1);
                 }
@@ -1233,6 +1361,8 @@ fn harvest_into_capture(
                     draw_count: 0,
                     indirect_count: 1,
                     dispatch_count: 0,
+                    pso_draws: Vec::new(),
+                    pso_draws_truncated: false,
                 });
                 active_compute_idx = None;
             }
@@ -1269,6 +1399,8 @@ fn harvest_into_capture(
                     draw_count: 0,
                     indirect_count: 0,
                     dispatch_count: 0,
+                    pso_draws: Vec::new(),
+                    pso_draws_truncated: false,
                 });
             }
             ReplayOp::ClearRenderTarget { view, .. } => {
@@ -1300,6 +1432,8 @@ fn harvest_into_capture(
                             draw_count: 0,
                             indirect_count: 0,
                             dispatch_count: 0,
+                            pso_draws: Vec::new(),
+                            pso_draws_truncated: false,
                         });
                     }
                 }
@@ -1334,6 +1468,8 @@ fn harvest_into_capture(
                             draw_count: 0,
                             indirect_count: 0,
                             dispatch_count: 0,
+                            pso_draws: Vec::new(),
+                            pso_draws_truncated: false,
                         });
                     }
                 }
@@ -1371,6 +1507,8 @@ fn harvest_into_capture(
                     draw_count: 0,
                     indirect_count: 0,
                     dispatch_count: 0,
+                    pso_draws: Vec::new(),
+                    pso_draws_truncated: false,
                 });
             }
             ReplayOp::ResolveTexture(resolve) => {
@@ -1406,6 +1544,8 @@ fn harvest_into_capture(
                     draw_count: 0,
                     indirect_count: 0,
                     dispatch_count: 0,
+                    pso_draws: Vec::new(),
+                    pso_draws_truncated: false,
                 });
             }
             ReplayOp::CopyBufferToTexture(copy) => {
@@ -1438,6 +1578,8 @@ fn harvest_into_capture(
                     draw_count: 0,
                     indirect_count: 0,
                     dispatch_count: 0,
+                    pso_draws: Vec::new(),
+                    pso_draws_truncated: false,
                 });
             }
             ReplayOp::CopyTextureToBuffer(copy) => {
@@ -1470,6 +1612,8 @@ fn harvest_into_capture(
                     draw_count: 0,
                     indirect_count: 0,
                     dispatch_count: 0,
+                    pso_draws: Vec::new(),
+                    pso_draws_truncated: false,
                 });
             }
             _ => {}
@@ -1485,6 +1629,10 @@ fn harvest_into_capture(
         &mut local_pass_to_global,
         &mut cur_local_pass_idx,
     );
+
+    if let Some(group) = boundary_group {
+        cap.bind_boundary_group(group, submission_index, &local_pass_to_global);
+    }
 
     for (skip, preceding_pass_ordinal) in local_skips.iter().zip(skip_preceding) {
         let enclosing_pass_ordinal = skip
@@ -1617,10 +1765,18 @@ fn finalize_capture(
             draw_count: 0,
             indirect_count: 0,
             dispatch_count: 0,
+            pso_draws: Vec::new(),
+            pso_draws_truncated: false,
         });
     }
 
     let graph = build_producer_consumer_graph(&cap.passes);
+
+    // Decode pass-boundary pre/post patches first: this waits for the frame's GPU work, then
+    // releases every staging buffer. Their staging bytes were charged at registration.
+    let (pass_boundary_samples, boundary_bytes, boundary_truncated) =
+        finalize_boundary_samples(host, &mut cap.boundary);
+    cap.truncated |= boundary_truncated;
 
     // Order targets belonging to the finalizing host deterministically:
     // presented -> depth -> largest HDR -> largest color.
@@ -1634,7 +1790,7 @@ fn finalize_capture(
     let out_dir = Path::new(&config.out_dir);
     let dir_ok = std::fs::create_dir_all(out_dir).is_ok();
     let mut readback = StagingReadback::new(Arc::clone(host)).ok();
-    let mut bytes_used: u64 = 0;
+    let mut bytes_used: u64 = boundary_bytes;
     let mut png_written: usize = 0;
     let mut png_attempted_ids: HashSet<(usize, TextureId)> = HashSet::new();
     let mut reports: Vec<TargetReport> = Vec::with_capacity(ordered.len());
@@ -1999,6 +2155,7 @@ fn finalize_capture(
         passes: cap.passes,
         graph,
         targets: reports,
+        pass_boundary_samples,
     };
 
     if dir_ok {

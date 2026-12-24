@@ -70,6 +70,39 @@ pub(crate) struct ScissorSummary {
     pub(crate) height: u32,
 }
 
+/// Maximum distinct per-PSO draw summaries retained on one graphics pass before
+/// [`PassRecord::pso_draws_truncated`] is set.
+pub(crate) const MAX_PASS_PSO_DRAWS: usize = 64;
+
+/// Draw/indirect counts attributed to one distinct fixed-function PSO summary within a pass.
+///
+/// Entries are keyed by the full `(pso_ordinal, pso_stage, depth_test, depth_write,
+/// blend0_enabled, write_mask0)` tuple so unregistered PSOs (`pso_ordinal == None`) never
+/// collapse distinct fixed-function states into one entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PassPsoDrawSummary {
+    pub(crate) pso_ordinal: Option<u64>,
+    pub(crate) pso_stage: Option<&'static str>,
+    pub(crate) draw_count: u32,
+    pub(crate) indirect_count: u32,
+    pub(crate) depth_test: Option<bool>,
+    pub(crate) depth_write: Option<bool>,
+    pub(crate) blend0_enabled: Option<bool>,
+    pub(crate) write_mask0: Option<u8>,
+}
+
+impl PassPsoDrawSummary {
+    /// Whether `other` describes the same fixed-function summary tuple (counts ignored).
+    pub(crate) fn same_key(&self, other: &Self) -> bool {
+        self.pso_ordinal == other.pso_ordinal
+            && self.pso_stage == other.pso_stage
+            && self.depth_test == other.depth_test
+            && self.depth_write == other.depth_write
+            && self.blend0_enabled == other.blend0_enabled
+            && self.write_mask0 == other.write_mask0
+    }
+}
+
 /// Captured metadata for one timeline pass/action.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PassRecord {
@@ -91,6 +124,11 @@ pub(crate) struct PassRecord {
     pub(crate) draw_count: u32,
     pub(crate) indirect_count: u32,
     pub(crate) dispatch_count: u32,
+    /// Per-PSO breakdown of this pass's draws (graphics passes only; `[]` otherwise). The
+    /// top-level scalar PSO fields above keep last-bound-PSO semantics.
+    pub(crate) pso_draws: Vec<PassPsoDrawSummary>,
+    /// `true` when more than [`MAX_PASS_PSO_DRAWS`] distinct PSO summaries were bound.
+    pub(crate) pso_draws_truncated: bool,
 }
 
 /// Producer/consumer edges for one `TextureId` touched during the frame (v1: explicit replay ops).
@@ -164,6 +202,23 @@ pub(crate) struct TargetReport {
     pub(crate) png_skip_reason: Option<&'static str>,
 }
 
+/// One decoded pass-boundary patch (`NYXIA_FRAME_INSPECT_WATCH_TEX_IDS`), sampled immediately
+/// before (`"before"`) or after (`"after"`) a graphics pass's render-pass scope.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PassBoundarySampleReport {
+    /// Timeline ordinal of the graphics pass, `None` when the pass was dropped by the pass cap.
+    pub(crate) pass_ordinal: Option<u32>,
+    pub(crate) submission_index: u32,
+    pub(crate) tex_id: u64,
+    /// `"before"` or `"after"`.
+    pub(crate) phase: &'static str,
+    pub(crate) format: Format,
+    pub(crate) offset: [u32; 2],
+    pub(crate) extent: [u32; 2],
+    pub(crate) stats: Option<DecodedStats>,
+    pub(crate) skip_reason: Option<&'static str>,
+}
+
 /// Top-level JSON report emitted to `<out_dir>/frame_inspect.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FrameInspectReport {
@@ -179,6 +234,7 @@ pub(crate) struct FrameInspectReport {
     pub(crate) passes: Vec<PassRecord>,
     pub(crate) graph: Vec<TextureGraphNode>,
     pub(crate) targets: Vec<TargetReport>,
+    pub(crate) pass_boundary_samples: Vec<PassBoundarySampleReport>,
 }
 
 fn push_json_escaped(out: &mut String, s: &str) {
@@ -384,6 +440,16 @@ fn push_integer_stats(out: &mut String, s: &IntegerStats) {
     out.push('}');
 }
 
+/// Serialize optional decoded stats (`null` when absent).
+fn push_decoded_stats(out: &mut String, stats: &Option<DecodedStats>) {
+    match stats {
+        Some(DecodedStats::Color(c)) => push_color_stats(out, c),
+        Some(DecodedStats::Depth(d)) => push_depth_stats(out, d),
+        Some(DecodedStats::Integer(i)) => push_integer_stats(out, i),
+        None => out.push_str("null"),
+    }
+}
+
 /// Serialize a [`FrameInspectReport`] into valid, privacy-safe RFC 8259 JSON.
 #[must_use]
 pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
@@ -520,9 +586,34 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         push_json_opt_str(&mut out, p.pso_stage);
         let _ = write!(
             out,
-            ",\"draw_count\":{},\"indirect_count\":{},\"dispatch_count\":{}}}",
+            ",\"draw_count\":{},\"indirect_count\":{},\"dispatch_count\":{}",
             p.draw_count, p.indirect_count, p.dispatch_count
         );
+        out.push_str(",\"pso_draws\":[");
+        for (di, d) in p.pso_draws.iter().enumerate() {
+            if di > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"pso_ordinal\":");
+            push_json_opt_u64(&mut out, d.pso_ordinal);
+            out.push_str(",\"pso_stage\":");
+            push_json_opt_str(&mut out, d.pso_stage);
+            let _ = write!(
+                out,
+                ",\"draw_count\":{},\"indirect_count\":{}",
+                d.draw_count, d.indirect_count
+            );
+            out.push_str(",\"depth_test\":");
+            push_json_opt_bool(&mut out, d.depth_test);
+            out.push_str(",\"depth_write\":");
+            push_json_opt_bool(&mut out, d.depth_write);
+            out.push_str(",\"blend0_enabled\":");
+            push_json_opt_bool(&mut out, d.blend0_enabled);
+            out.push_str(",\"write_mask0\":");
+            push_json_opt_u32(&mut out, d.write_mask0.map(u32::from));
+            out.push('}');
+        }
+        let _ = write!(out, "],\"pso_draws_truncated\":{}}}", p.pso_draws_truncated);
     }
     if !report.passes.is_empty() {
         out.push_str("\n  ");
@@ -581,12 +672,7 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
                 ",\"offset\":[{},{}],\"extent\":[{},{}],\"stats\":",
                 patch.offset[0], patch.offset[1], patch.extent[0], patch.extent[1]
             );
-            match &patch.stats {
-                Some(DecodedStats::Color(c)) => push_color_stats(&mut out, c),
-                Some(DecodedStats::Depth(d)) => push_depth_stats(&mut out, d),
-                Some(DecodedStats::Integer(i)) => push_integer_stats(&mut out, i),
-                None => out.push_str("null"),
-            }
+            push_decoded_stats(&mut out, &patch.stats);
             out.push_str(",\"skip_reason\":");
             push_json_opt_str(&mut out, patch.skip_reason);
             out.push('}');
@@ -608,6 +694,37 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         out.push('}');
     }
     if !report.targets.is_empty() {
+        out.push_str("\n  ");
+    }
+    out.push_str("],\n");
+
+    // Pass-boundary pre/post patch samples (additive; `[]` unless watch ids were configured).
+    out.push_str("  \"pass_boundary_samples\": [");
+    for (i, s) in report.pass_boundary_samples.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("\n    {\"pass_ordinal\":");
+        push_json_opt_u32(&mut out, s.pass_ordinal);
+        let _ = write!(
+            out,
+            ",\"submission_index\":{},\"tex_id\":{},\"phase\":",
+            s.submission_index, s.tex_id
+        );
+        push_json_escaped(&mut out, s.phase);
+        out.push_str(",\"format\":");
+        push_json_escaped(&mut out, format_token(s.format));
+        let _ = write!(
+            out,
+            ",\"offset\":[{},{}],\"extent\":[{},{}],\"stats\":",
+            s.offset[0], s.offset[1], s.extent[0], s.extent[1]
+        );
+        push_decoded_stats(&mut out, &s.stats);
+        out.push_str(",\"skip_reason\":");
+        push_json_opt_str(&mut out, s.skip_reason);
+        out.push('}');
+    }
+    if !report.pass_boundary_samples.is_empty() {
         out.push_str("\n  ");
     }
     out.push_str("]\n}\n");

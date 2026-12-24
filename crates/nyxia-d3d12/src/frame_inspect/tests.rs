@@ -176,6 +176,7 @@ fn state_machine_runs_single_frame_window_and_stops_polling_after_armed() {
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: DEFAULT_PNG_TARGETS,
         exit_after_capture: false,
+        watch_tex_ids: Vec::new(),
     };
     let mut sm = InspectStateMachine::new();
     let mut polls = 0usize;
@@ -229,6 +230,7 @@ fn state_machine_triggers_on_frame_threshold() {
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: DEFAULT_PNG_TARGETS,
         exit_after_capture: true,
+        watch_tex_ids: Vec::new(),
     };
     let mut sm = InspectStateMachine::new();
     assert_eq!(sm.step(4, &cfg, || true), MachineAction::None);
@@ -481,6 +483,8 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             draw_count: 3,
             indirect_count: 1,
             dispatch_count: 0,
+            pso_draws: Vec::new(),
+            pso_draws_truncated: false,
         },
         PassRecord {
             pass_ordinal: 1,
@@ -501,6 +505,8 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             draw_count: 0,
             indirect_count: 0,
             dispatch_count: 0,
+            pso_draws: Vec::new(),
+            pso_draws_truncated: false,
         },
         PassRecord {
             pass_ordinal: 2,
@@ -521,6 +527,8 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             draw_count: 0,
             indirect_count: 0,
             dispatch_count: 0,
+            pso_draws: Vec::new(),
+            pso_draws_truncated: false,
         },
     ];
     let graph = build_producer_consumer_graph(&passes);
@@ -592,8 +600,12 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             png_file: None,
             png_skip_reason: Some("budget_exceeded"),
         }],
+        pass_boundary_samples: Vec::new(),
     };
     let json = serialize_report_json(&report);
+    assert!(json.contains("\"pso_draws\":[]"));
+    assert!(json.contains("\"pso_draws_truncated\":false"));
+    assert!(json.contains("\"pass_boundary_samples\": []"));
     assert!(json.contains("\"sample_timing\": \"end_of_frame\""));
     assert!(json.contains("\"inline_va_draws\":3"));
     assert!(json.contains("\"enclosing_pass_ordinal\":0"));
@@ -649,6 +661,14 @@ struct TrackingMockHost {
     /// buffer when a registered texture is copied out, simulating compute-written UAV data that
     /// `MockHost` does not model.
     fixtures: Mutex<HashMap<TextureId, TextureFixture>>,
+    /// Ordered log of barrier/copy/render-pass/draw host calls (`barriers:<before>-><after>`,
+    /// `copy_t2b`, `begin_pass`, `end_pass`, `draw`).
+    events: Mutex<Vec<String>>,
+    buffers_created: AtomicUsize,
+    buffers_destroyed: AtomicUsize,
+    /// Fixture swapped in for a texture when `end_render_pass` runs, simulating a pass that
+    /// overwrote the render target.
+    fixture_on_end_pass: Mutex<Option<(TextureId, TextureFixture)>>,
 }
 
 impl TrackingMockHost {
@@ -661,6 +681,10 @@ impl TrackingMockHost {
             barriers: Mutex::new(Vec::new()),
             copy_aspects: Mutex::new(Vec::new()),
             fixtures: Mutex::new(HashMap::new()),
+            events: Mutex::new(Vec::new()),
+            buffers_created: AtomicUsize::new(0),
+            buffers_destroyed: AtomicUsize::new(0),
+            fixture_on_end_pass: Mutex::new(None),
         }
     }
 }
@@ -679,9 +703,11 @@ impl HostGpu for TrackingMockHost {
         &self,
         desc: &gantry_host_api::resource::BufferDesc,
     ) -> GpuResult<gantry_host_api::BufferId> {
+        self.buffers_created.fetch_add(1, Ordering::Relaxed);
         self.inner.create_buffer(desc)
     }
     fn destroy_buffer(&self, id: gantry_host_api::BufferId) {
+        self.buffers_destroyed.fetch_add(1, Ordering::Relaxed);
         self.inner.destroy_buffer(id)
     }
     fn buffer_desc(
@@ -803,6 +829,10 @@ impl HostGpu for TrackingMockHost {
                     b.before,
                     b.after,
                 ));
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("barriers:{:?}->{:?}", b.before, b.after));
             }
         }
         self.inner.barriers(id, barriers)
@@ -839,6 +869,7 @@ impl HostGpu for TrackingMockHost {
             copy.texture.offset,
             copy.extent,
         ));
+        self.events.lock().unwrap().push("copy_t2b".to_string());
         self.inner.copy_texture_to_buffer(id, copy)?;
         if let Some((tex_w, bpt, data)) = self
             .fixtures
@@ -883,10 +914,15 @@ impl HostGpu for TrackingMockHost {
         desc: &gantry_host_api::command::RenderPassDesc<'_>,
     ) -> GpuResult<()> {
         self.in_pass.store(true, Ordering::Relaxed);
+        self.events.lock().unwrap().push("begin_pass".to_string());
         self.inner.begin_render_pass(id, desc)
     }
     fn end_render_pass(&self, id: CommandListId) -> GpuResult<()> {
         self.in_pass.store(false, Ordering::Relaxed);
+        self.events.lock().unwrap().push("end_pass".to_string());
+        if let Some((tex, fixture)) = self.fixture_on_end_pass.lock().unwrap().take() {
+            self.fixtures.lock().unwrap().insert(tex, fixture);
+        }
         self.inner.end_render_pass(id)
     }
     fn set_descriptor_heaps(
@@ -961,6 +997,7 @@ impl HostGpu for TrackingMockHost {
         self.inner.set_index_buffer(id, view)
     }
     fn draw(&self, id: CommandListId, args: gantry_host_api::command::DrawArgs) -> GpuResult<()> {
+        self.events.lock().unwrap().push("draw".to_string());
         self.inner.draw(id, args)
     }
     fn draw_indexed(
@@ -1281,6 +1318,8 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
         draw_count: 1,
         indirect_count: 0,
         dispatch_count: 0,
+        pso_draws: Vec::new(),
+        pso_draws_truncated: false,
     });
     let _ = (color_view, d24_view);
     // Simulate mid-frame release of `color_res` COM object while capture retains `Arc<ResourceInner>`.
@@ -1294,6 +1333,7 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 4,
         exit_after_capture: false,
+        watch_tex_ids: Vec::new(),
     };
     let report = finalize_capture(&host, &cfg, cap, 3, None);
 
@@ -1379,6 +1419,7 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
         max_bytes: 5000,
         png_targets: 4,
         exit_after_capture: false,
+        watch_tex_ids: Vec::new(),
     };
     let report_small = finalize_capture(&host, &cfg_small, cap_small, 3, None);
     assert!(report_small.bytes_used <= 5000);
@@ -2541,6 +2582,8 @@ fn compute_written_integer_and_shared_exponent_uavs_are_inspected_end_to_end() {
         draw_count: 0,
         indirect_count: 0,
         dispatch_count: 1,
+        pso_draws: Vec::new(),
+        pso_draws_truncated: false,
     });
 
     let dir = unique_temp_dir("integer_uav_e2e");
@@ -2552,6 +2595,7 @@ fn compute_written_integer_and_shared_exponent_uavs_are_inspected_end_to_end() {
         // Only two PNG slots: the two lighting UAVs must take them, not the larger LDR target.
         png_targets: 2,
         exit_after_capture: false,
+        watch_tex_ids: Vec::new(),
     };
     let report = finalize_capture(&host, &cfg, cap, 3, None);
     assert_eq!(report.targets.len(), 3);
@@ -2632,4 +2676,1064 @@ fn compute_written_integer_and_shared_exponent_uavs_are_inspected_end_to_end() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// #791: per-PSO draw breakdown, watch-id parsing, and pass-boundary pre/post patch samples.
+// ---------------------------------------------------------------------------------------------
+
+use super::graph::{FrameInspectReport, PassPsoDrawSummary};
+use super::{
+    BoundaryInjector, HeapLookup, MAX_WATCH_TEX_IDS, PendingBoundaryGuard, TextureViewKind,
+    TextureViewMeta, harvest_into_capture_impl, parse_watch_tex_ids,
+};
+use gantry_host_api::command::{DrawArgs, DrawIndexedArgs, IndirectArgs};
+use gantry_host_api::resource::SubresourceRange;
+use gantry_host_api::{GraphicsPipelineId, RootSignatureId};
+
+/// Serializes tests that install a capture in the process-global `ACTIVE_CAPTURE` (without ever
+/// touching `PHASE`, so unrelated tests never harvest into it).
+static ACTIVE_CAPTURE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn mock_gfx_pipeline(host: &Arc<dyn HostGpu>, rs: RootSignatureId) -> GraphicsPipelineId {
+    let vs_code = gantry_host_api::pipeline::ShaderCode::Spirv(&[0x0723_0203]);
+    let ps_code = gantry_host_api::pipeline::ShaderCode::Spirv(&[0x0723_0203]);
+    host.create_graphics_pipeline(&gantry_host_api::pipeline::GraphicsPipelineDesc {
+        root_signature: rs,
+        vertex: gantry_host_api::pipeline::ShaderDesc {
+            stage: gantry_host_api::pipeline::ShaderStage::Vertex,
+            code: vs_code,
+            entry_point: "main",
+        },
+        fragment: gantry_host_api::pipeline::ShaderDesc {
+            stage: gantry_host_api::pipeline::ShaderStage::Fragment,
+            code: ps_code,
+            entry_point: "main",
+        },
+        vertices: &[],
+        topology: gantry_host_api::pipeline::PrimitiveTopology::TriangleList,
+        render_targets: &[gantry_host_api::pipeline::RenderTargetState {
+            format: Format::R8G8B8A8Unorm,
+            blend: gantry_host_api::pipeline::BlendState::default(),
+            write_mask: gantry_host_api::pipeline::ColorWriteMask::ALL,
+        }],
+        depth_format: None,
+        depth: gantry_host_api::pipeline::DepthState::default(),
+        raster: gantry_host_api::pipeline::RasterState::default(),
+        sample_count: 1,
+    })
+    .expect("gfx pipe")
+}
+
+fn register_gfx_meta(
+    hkey: usize,
+    pipe: GraphicsPipelineId,
+    ordinal: Option<u64>,
+    (depth_test, depth_write): (bool, bool),
+    blend: bool,
+    mask: u8,
+) {
+    registries().gfx_psos.write().unwrap().insert(
+        (hkey, pipe),
+        PsoInspectMeta {
+            ordinal,
+            stage: "graphics",
+            depth_test: Some(depth_test),
+            depth_write: Some(depth_write),
+            blend0_enabled: Some(blend),
+            write_mask0: Some(mask),
+        },
+    );
+}
+
+fn draw_op() -> ReplayOp {
+    ReplayOp::Draw(DrawArgs {
+        vertex_count: 3,
+        instance_count: 1,
+        first_vertex: 0,
+        first_instance: 0,
+    })
+}
+
+fn indexed_draw_op() -> ReplayOp {
+    ReplayOp::DrawIndexed(DrawIndexedArgs::new(3))
+}
+
+fn indirect_draw_op() -> ReplayOp {
+    ReplayOp::DrawIndirect(IndirectArgs::draws(0x1000, 1))
+}
+
+fn empty_begin_pass_op() -> ReplayOp {
+    ReplayOp::BeginRenderPass {
+        colors: Vec::new(),
+        depth: None,
+        area: None,
+    }
+}
+
+fn report_with(
+    passes: Vec<PassRecord>,
+    samples: Vec<super::graph::PassBoundarySampleReport>,
+) -> FrameInspectReport {
+    FrameInspectReport {
+        start_frame: 0,
+        end_frame: 1,
+        truncated: false,
+        bytes_used: 0,
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets_limit: 0,
+        png_exports_written: 0,
+        skip_deltas: SkipCounterDeltas::default(),
+        skip_events: Vec::new(),
+        graph: build_producer_consumer_graph(&passes),
+        passes,
+        targets: Vec::new(),
+        pass_boundary_samples: samples,
+    }
+}
+
+fn pso_summary(
+    pso_ordinal: Option<u64>,
+    draws: u32,
+    indirect: u32,
+    (depth_test, depth_write): (bool, bool),
+    blend: bool,
+    mask: u8,
+) -> PassPsoDrawSummary {
+    PassPsoDrawSummary {
+        pso_ordinal,
+        pso_stage: Some("graphics"),
+        draw_count: draws,
+        indirect_count: indirect,
+        depth_test: Some(depth_test),
+        depth_write: Some(depth_write),
+        blend0_enabled: Some(blend),
+        write_mask0: Some(mask),
+    }
+}
+
+#[test]
+fn per_pso_draw_breakdown_attributes_seed_rebinds_and_unregistered_states() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let hkey = super::host_key(&host);
+    let rs = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let pipes: Vec<GraphicsPipelineId> = (0..6).map(|_| mock_gfx_pipeline(&host, rs)).collect();
+    let (seed, a, b, c, d, unregistered) =
+        (pipes[0], pipes[1], pipes[2], pipes[3], pipes[4], pipes[5]);
+    register_gfx_meta(hkey, seed, Some(1), (false, false), false, 0xF);
+    register_gfx_meta(hkey, a, Some(2), (true, true), false, 0xF);
+    register_gfx_meta(hkey, b, Some(3), (true, false), true, 0x7);
+    // Two unregistered-ordinal PSOs with distinct fixed-function state must not collapse.
+    register_gfx_meta(hkey, c, None, (true, false), true, 0xF);
+    register_gfx_meta(hkey, d, None, (true, false), false, 0x0);
+
+    let ops = vec![
+        // Bound before the pass: becomes the seeded PSO.
+        ReplayOp::BindGraphicsPipeline(seed),
+        empty_begin_pass_op(),
+        draw_op(),
+        draw_op(),
+        ReplayOp::BindGraphicsPipeline(a),
+        draw_op(),
+        indirect_draw_op(),
+        ReplayOp::BindGraphicsPipeline(b),
+        indexed_draw_op(),
+        indirect_draw_op(),
+        indirect_draw_op(),
+        // Rebinding `a` aggregates into its existing entry.
+        ReplayOp::BindGraphicsPipeline(a),
+        draw_op(),
+        ReplayOp::BindGraphicsPipeline(c),
+        draw_op(),
+        ReplayOp::BindGraphicsPipeline(d),
+        draw_op(),
+        ReplayOp::BindGraphicsPipeline(unregistered),
+        draw_op(),
+        ReplayOp::EndRenderPass,
+        // Second pass: no in-pass bind, so draws attribute to the seeded PSO (`a`).
+        ReplayOp::BindGraphicsPipeline(a),
+        empty_begin_pass_op(),
+        draw_op(),
+        draw_op(),
+        indexed_draw_op(),
+        ReplayOp::EndRenderPass,
+        dispatch_op(),
+    ];
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    harvest_into_capture(&mut cap, &host, &ops, &[], &HeapLookup::new());
+    assert_eq!(cap.passes.len(), 3);
+
+    let p0 = &cap.passes[0];
+    assert_eq!(p0.kind, "graphics_pass");
+    assert_eq!(
+        p0.pso_draws,
+        vec![
+            pso_summary(Some(1), 2, 0, (false, false), false, 0xF),
+            pso_summary(Some(2), 2, 1, (true, true), false, 0xF),
+            pso_summary(Some(3), 1, 2, (true, false), true, 0x7),
+            pso_summary(None, 1, 0, (true, false), true, 0xF),
+            pso_summary(None, 1, 0, (true, false), false, 0x0),
+            PassPsoDrawSummary {
+                pso_ordinal: None,
+                pso_stage: None,
+                draw_count: 1,
+                indirect_count: 0,
+                depth_test: None,
+                depth_write: None,
+                blend0_enabled: None,
+                write_mask0: None,
+            },
+        ]
+    );
+    assert!(!p0.pso_draws_truncated);
+    assert_eq!(p0.draw_count, 8);
+    assert_eq!(p0.indirect_count, 3);
+    // Top-level scalars keep last-bound-PSO semantics (an unregistered bind leaves the last
+    // registered PSO's fixed-function summary in place).
+    assert_eq!(p0.pso_ordinal, None);
+    assert_eq!(p0.depth_test, Some(true));
+    assert_eq!(p0.blend0_enabled, Some(false));
+    assert_eq!(p0.write_mask0, Some(0));
+
+    let p1 = &cap.passes[1];
+    assert_eq!(
+        p1.pso_draws,
+        vec![pso_summary(Some(2), 3, 0, (true, true), false, 0xF)]
+    );
+    assert_eq!(p1.pso_ordinal, Some(2));
+    assert_eq!(p1.draw_count, 3);
+
+    let p2 = &cap.passes[2];
+    assert_eq!(p2.kind, "compute");
+    assert!(p2.pso_draws.is_empty());
+    assert!(!p2.pso_draws_truncated);
+
+    let json = serialize_report_json(&report_with(cap.passes.clone(), Vec::new()));
+    assert!(json.contains(
+        "\"pso_draws\":[{\"pso_ordinal\":1,\"pso_stage\":\"graphics\",\"draw_count\":2,\"indirect_count\":0,\"depth_test\":false,\"depth_write\":false,\"blend0_enabled\":false,\"write_mask0\":15}"
+    ));
+    assert!(json.contains(
+        "{\"pso_ordinal\":null,\"pso_stage\":null,\"draw_count\":1,\"indirect_count\":0,\"depth_test\":null,\"depth_write\":null,\"blend0_enabled\":null,\"write_mask0\":null}"
+    ));
+    assert!(json.contains("\"pso_draws_truncated\":false}"));
+    assert!(json.contains("\"dispatch_count\":1,\"pso_draws\":[],\"pso_draws_truncated\":false}"));
+    assert!(json.contains("\"schema_version\": 1"));
+
+    for pipe in pipes {
+        registries().gfx_psos.write().unwrap().remove(&(hkey, pipe));
+    }
+}
+
+#[test]
+fn per_pso_draw_breakdown_caps_at_64_entries_and_flags_truncation() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let hkey = super::host_key(&host);
+    let rs = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let pipes: Vec<GraphicsPipelineId> = (0..66).map(|_| mock_gfx_pipeline(&host, rs)).collect();
+    for (i, pipe) in pipes.iter().enumerate() {
+        register_gfx_meta(hkey, *pipe, Some(i as u64), (true, true), false, 0xF);
+    }
+
+    let mut ops = vec![empty_begin_pass_op()];
+    for pipe in &pipes {
+        ops.push(ReplayOp::BindGraphicsPipeline(*pipe));
+        ops.push(draw_op());
+    }
+    ops.push(ReplayOp::EndRenderPass);
+    // A following pass starts with fresh per-pass state, seeded from the last bound PSO.
+    ops.push(ReplayOp::BindGraphicsPipeline(pipes[0]));
+    ops.push(empty_begin_pass_op());
+    ops.push(draw_op());
+    ops.push(ReplayOp::EndRenderPass);
+    // Exactly 64 distinct PSOs plus a rebind of an existing one must not truncate.
+    ops.push(empty_begin_pass_op());
+    for pipe in &pipes[..64] {
+        ops.push(ReplayOp::BindGraphicsPipeline(*pipe));
+        ops.push(draw_op());
+    }
+    ops.push(ReplayOp::BindGraphicsPipeline(pipes[0]));
+    ops.push(draw_op());
+    ops.push(ReplayOp::EndRenderPass);
+
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    harvest_into_capture(&mut cap, &host, &ops, &[], &HeapLookup::new());
+    assert_eq!(cap.passes.len(), 3);
+
+    let over = &cap.passes[0];
+    assert_eq!(over.pso_draws.len(), 64);
+    assert!(over.pso_draws_truncated);
+    assert_eq!(over.draw_count, 66, "top-level counts are never capped");
+    assert_eq!(over.pso_draws[0].pso_ordinal, Some(0));
+    assert_eq!(over.pso_draws[63].pso_ordinal, Some(63));
+    assert_eq!(over.pso_draws.iter().map(|e| e.draw_count).sum::<u32>(), 64);
+    assert_eq!(over.pso_ordinal, Some(65), "scalar fields stay last-bound");
+
+    let seeded = &cap.passes[1];
+    assert_eq!(seeded.pso_draws.len(), 1);
+    assert_eq!(seeded.pso_draws[0].pso_ordinal, Some(0));
+    assert!(!seeded.pso_draws_truncated);
+
+    let exact = &cap.passes[2];
+    assert_eq!(exact.pso_draws.len(), 64);
+    assert!(!exact.pso_draws_truncated);
+    assert_eq!(exact.pso_draws[0].draw_count, 2);
+
+    for pipe in pipes {
+        registries().gfx_psos.write().unwrap().remove(&(hkey, pipe));
+    }
+}
+
+#[test]
+fn watch_tex_ids_parser_dedupes_trims_skips_invalid_and_caps() {
+    assert_eq!(parse_watch_tex_ids("1,2,3"), vec![1, 2, 3]);
+    assert_eq!(
+        parse_watch_tex_ids(" 4294967307 , 9 ,\t9, 4294967307"),
+        vec![4_294_967_307, 9]
+    );
+    assert!(parse_watch_tex_ids("").is_empty());
+    assert!(parse_watch_tex_ids("   ").is_empty());
+    assert!(parse_watch_tex_ids(",,,").is_empty());
+    assert_eq!(
+        parse_watch_tex_ids("x,-1,1.5,0x10,18446744073709551616,7,,"),
+        vec![7]
+    );
+    let many = (0..40).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let capped = parse_watch_tex_ids(&many);
+    assert_eq!(capped.len(), MAX_WATCH_TEX_IDS);
+    assert_eq!(capped, (0..MAX_WATCH_TEX_IDS as u64).collect::<Vec<_>>());
+
+    let base = [
+        ("NYXIA_FRAME_INSPECT_OUT", "out"),
+        ("NYXIA_FRAME_INSPECT_FRAME", "1"),
+    ];
+    let off = parse_frame_inspect_config(env_from(&base)).expect("config");
+    assert!(off.watch_tex_ids.is_empty());
+    let on = parse_frame_inspect_config(env_from(&[
+        base[0],
+        base[1],
+        ("NYXIA_FRAME_INSPECT_WATCH_TEX_IDS", " 11, 12 ,11,bad"),
+    ]))
+    .expect("config");
+    assert_eq!(on.watch_tex_ids, vec![11, 12]);
+    // The selector alone never enables the inspector.
+    assert!(
+        parse_frame_inspect_config(env_from(&[("NYXIA_FRAME_INSPECT_WATCH_TEX_IDS", "1")]))
+            .is_none()
+    );
+}
+
+struct BoundaryTexOpts {
+    copy_source: bool,
+    msaa: bool,
+    dimension_3d: bool,
+    handle_format: Format,
+}
+
+impl Default for BoundaryTexOpts {
+    fn default() -> Self {
+        Self {
+            copy_source: true,
+            msaa: false,
+            dimension_3d: false,
+            handle_format: Format::R8G8B8A8Unorm,
+        }
+    }
+}
+
+struct BoundaryTex {
+    tex: TextureId,
+    view: TextureViewId,
+    opaque: u64,
+    _res: Box<dyn std::any::Any>,
+}
+
+fn make_boundary_tex(
+    host: &Arc<dyn HostGpu>,
+    tracker: &UploadTracker,
+    size: u32,
+    state: ResourceState,
+    opts: BoundaryTexOpts,
+) -> BoundaryTex {
+    let desc = TextureDesc::texture_2d(
+        size,
+        size,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            render_target: true,
+            copy_source: opts.copy_source,
+            copy_dest: true,
+            ..TextureUsage::NONE
+        },
+    )
+    .in_memory(MemoryClass::Device)
+    .starting_in(state);
+    let tex = host.create_texture(&desc).expect("boundary tex");
+    let view = host
+        .create_texture_view(&TextureViewDesc {
+            texture: tex,
+            format: Format::R8G8B8A8Unorm,
+            dimension: TextureViewDimension::D2,
+            aspect: TextureAspect::Color,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        })
+        .expect("boundary view");
+    let mut d3d = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        u64::from(size),
+        size,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    );
+    if opts.msaa {
+        d3d.sample_desc.count = 4;
+    }
+    if opts.dimension_3d {
+        d3d.dimension = crate::types::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    }
+    let res = new_resource(
+        Arc::clone(host),
+        ResourceHandle::Texture {
+            id: tex,
+            format: opts.handle_format,
+        },
+        d3d,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        tracker,
+    );
+    let inner = Arc::clone(&res.state.inner);
+    inner.set_tracked_texture_state(state);
+    super::insert_texture_entry(host, tex, &inner, true);
+    registries().views.write().unwrap().insert(
+        (super::host_key(host), view),
+        TextureViewMeta {
+            kind: TextureViewKind::Rtv,
+            tex_id: tex,
+            width: size,
+            height: size,
+            format: opts.handle_format,
+            base_mip: 0,
+            base_layer: 0,
+            is_depth: false,
+        },
+    );
+    BoundaryTex {
+        tex,
+        view,
+        opaque: crate::trace::opaque_texture_id(tex),
+        _res: Box::new(res),
+    }
+}
+
+fn forget_boundary_tex(host: &Arc<dyn HostGpu>, t: &BoundaryTex) {
+    let hkey = super::host_key(host);
+    registries().views.write().unwrap().remove(&(hkey, t.view));
+    registries()
+        .textures
+        .write()
+        .unwrap()
+        .remove(&(hkey, t.tex));
+}
+
+fn begin_pass_for(view: TextureViewId) -> ReplayOp {
+    ReplayOp::BeginRenderPass {
+        colors: vec![ColorAttachment {
+            view,
+            load: LoadOp::Load,
+            store: StoreOp::Store,
+            clear: [0.0; 4],
+        }],
+        depth: Option::<DepthAttachment>::None,
+        area: None,
+    }
+}
+
+fn rt_range() -> SubresourceRange {
+    SubresourceRange::whole(TextureAspect::Color, 1, 1)
+}
+
+fn tex_barrier(tex: TextureId, before: ResourceState, after: ResourceState) -> ReplayOp {
+    ReplayOp::Barriers(vec![Barrier::texture(tex, rt_range(), before, after)])
+}
+
+fn solid_rgba8(size: u32, px: [u8; 4]) -> TextureFixture {
+    let mut data = Vec::with_capacity((size * size * 4) as usize);
+    for _ in 0..size * size {
+        data.extend_from_slice(&px);
+    }
+    (size, 4, data)
+}
+
+fn install_test_capture() {
+    *super::ACTIVE_CAPTURE.lock().unwrap() = Some(ActiveCapture::new(
+        0,
+        GpuExecutionMilestonesSnapshot::default(),
+    ));
+}
+
+fn take_test_capture() -> ActiveCapture {
+    super::ACTIVE_CAPTURE
+        .lock()
+        .unwrap()
+        .take()
+        .expect("test capture installed")
+}
+
+fn replay_for_test(
+    host: &Arc<dyn HostGpu>,
+    ops: &[ReplayOp],
+    injector: &mut Option<BoundaryInjector>,
+) -> GpuResult<()> {
+    let cmd = host
+        .create_command_list(CommandListKind::Graphics)
+        .expect("cmdlist");
+    let res = crate::cmdlist::replay_ops_with_boundary(&**host, cmd, ops, injector);
+    host.destroy_command_list(cmd);
+    res
+}
+
+fn events_of(tracking: &TrackingMockHost) -> Vec<String> {
+    tracking.events.lock().unwrap().clone()
+}
+
+#[test]
+fn boundary_injection_brackets_the_pass_and_decodes_pre_and_post_patches() {
+    let _lock = ACTIVE_CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let tracking = Arc::new(TrackingMockHost::new());
+    let host: Arc<dyn HostGpu> = tracking.clone();
+    let tracker = UploadTracker::default();
+    let t = make_boundary_tex(
+        &host,
+        &tracker,
+        32,
+        ResourceState::Common,
+        Default::default(),
+    );
+    tracking
+        .fixtures
+        .lock()
+        .unwrap()
+        .insert(t.tex, solid_rgba8(32, [10, 20, 30, 255]));
+    *tracking.fixture_on_end_pass.lock().unwrap() =
+        Some((t.tex, solid_rgba8(32, [200, 100, 50, 255])));
+
+    install_test_capture();
+    let mut injector = BoundaryInjector::begin(&host, &[t.opaque], DEFAULT_MAX_BYTES);
+    assert!(injector.is_some());
+    let ops = vec![
+        tex_barrier(t.tex, ResourceState::Common, ResourceState::RenderTarget),
+        begin_pass_for(t.view),
+        ReplayOp::EndRenderPass,
+        tex_barrier(
+            t.tex,
+            ResourceState::RenderTarget,
+            ResourceState::ShaderResource,
+        ),
+    ];
+    replay_for_test(&host, &ops, &mut injector).expect("replay");
+    let group = injector.take().expect("injector").finish();
+
+    let copy_cycle = |state: &str| {
+        [
+            format!("barriers:{state}->CopySource"),
+            "copy_t2b".to_string(),
+            format!("barriers:CopySource->{state}"),
+        ]
+    };
+    let mut expected: Vec<String> = vec!["barriers:Common->RenderTarget".to_string()];
+    expected.extend(copy_cycle("RenderTarget"));
+    expected.push("begin_pass".to_string());
+    expected.push("end_pass".to_string());
+    expected.extend(copy_cycle("RenderTarget"));
+    expected.push("barriers:RenderTarget->ShaderResource".to_string());
+    assert_eq!(events_of(&tracking), expected);
+    assert_eq!(
+        tracking.transfers_in_pass.load(Ordering::Relaxed),
+        0,
+        "no copy may be recorded inside the render pass"
+    );
+    assert_eq!(tracking.buffers_created.load(Ordering::Relaxed), 2);
+    // Identical center patch region pre and post.
+    let copies = tracking.copy_aspects.lock().unwrap().clone();
+    assert_eq!(copies.len(), 2);
+    assert_eq!(copies[0], copies[1]);
+    assert_eq!(copies[0].2, Offset3::new(8, 8, 0));
+    assert_eq!(copies[0].3, Extent3::new(16, 16, 1));
+
+    // Harvest binds the FIFO samples to the harvested pass and submission.
+    let mut cap = take_test_capture();
+    harvest_into_capture_impl(&mut cap, &host, &ops, &[], &HeapLookup::new(), Some(group));
+    assert_eq!(cap.passes.len(), 1);
+    assert_eq!(cap.boundary.bound_len(), 2);
+    assert_eq!(cap.boundary.pending_len(), 0);
+    let staged_buffers = cap.boundary.bound_staged_buffers();
+    assert_eq!(staged_buffers.len(), 2);
+
+    let dir = unique_temp_dir("boundary_e2e");
+    let cfg = FrameInspectConfig {
+        out_dir: dir.to_string_lossy().into_owned(),
+        trigger_file: None,
+        trigger_frame: Some(0),
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets: 0,
+        exit_after_capture: false,
+        watch_tex_ids: vec![t.opaque],
+    };
+    let report = finalize_capture(&host, &cfg, cap, 1, None);
+    assert_eq!(report.pass_boundary_samples.len(), 2);
+    let (before, after) = (
+        &report.pass_boundary_samples[0],
+        &report.pass_boundary_samples[1],
+    );
+    for s in [before, after] {
+        assert_eq!(s.pass_ordinal, Some(0));
+        assert_eq!(s.submission_index, 0);
+        assert_eq!(s.tex_id, t.opaque);
+        assert_eq!(s.offset, [8, 8]);
+        assert_eq!(s.extent, [16, 16]);
+        assert_eq!(s.skip_reason, None);
+    }
+    assert_eq!((before.phase, after.phase), ("before", "after"));
+    let Some(DecodedStats::Color(pre)) = &before.stats else {
+        panic!("expected decoded pre stats");
+    };
+    let Some(DecodedStats::Color(post)) = &after.stats else {
+        panic!("expected decoded post stats");
+    };
+    assert_eq!(pre.pixel_count, 256);
+    assert!((pre.center_px[0] - 10.0 / 255.0).abs() < 1e-5);
+    assert!((pre.center_px[1] - 20.0 / 255.0).abs() < 1e-5);
+    assert!((post.center_px[0] - 200.0 / 255.0).abs() < 1e-5);
+    assert!((post.center_px[2] - 50.0 / 255.0).abs() < 1e-5);
+    // Two 16x16 RGBA8 patches (4096 bytes each at 256-byte row pitch) were charged up front.
+    assert!(report.bytes_used >= 8192);
+    // Every boundary staging buffer was released after decode.
+    for buf in staged_buffers {
+        assert!(
+            host.buffer_desc(buf).is_err(),
+            "staging buffer must be destroyed"
+        );
+    }
+
+    let json = serialize_report_json(&report);
+    assert!(json.contains("\"pass_boundary_samples\": ["));
+    assert!(json.contains("\"phase\":\"before\""));
+    assert!(json.contains("\"phase\":\"after\""));
+    assert!(json.contains(&format!("\"tex_id\":{}", t.opaque)));
+    assert!(json.contains("\"schema_version\": 1"));
+
+    forget_boundary_tex(&host, &t);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boundary_injection_promotes_undefined_to_common_and_tracks_barriers() {
+    let _lock = ACTIVE_CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let tracking = Arc::new(TrackingMockHost::new());
+    let host: Arc<dyn HostGpu> = tracking.clone();
+    let tracker = UploadTracker::default();
+    let t = make_boundary_tex(
+        &host,
+        &tracker,
+        8,
+        ResourceState::Undefined,
+        Default::default(),
+    );
+
+    install_test_capture();
+    let mut injector = BoundaryInjector::begin(&host, &[t.opaque], DEFAULT_MAX_BYTES);
+    let ops = vec![
+        // Pass 0 starts from the seeded `Undefined` state.
+        begin_pass_for(t.view),
+        ReplayOp::EndRenderPass,
+        // Replayed barriers move the effective state, so pass 1 restores to `CopyDest`.
+        tex_barrier(t.tex, ResourceState::Common, ResourceState::CopyDest),
+        begin_pass_for(t.view),
+        ReplayOp::EndRenderPass,
+    ];
+    replay_for_test(&host, &ops, &mut injector).expect("replay");
+    let _group = injector.take().expect("injector").finish();
+
+    let events = events_of(&tracking);
+    let expected: Vec<&str> = vec![
+        "barriers:Undefined->CopySource",
+        "copy_t2b",
+        "barriers:CopySource->Common",
+        "begin_pass",
+        "end_pass",
+        "barriers:Common->CopySource",
+        "copy_t2b",
+        "barriers:CopySource->Common",
+        "barriers:Common->CopyDest",
+        "barriers:CopyDest->CopySource",
+        "copy_t2b",
+        "barriers:CopySource->CopyDest",
+        "begin_pass",
+        "end_pass",
+        "barriers:CopyDest->CopySource",
+        "copy_t2b",
+        "barriers:CopySource->CopyDest",
+    ];
+    assert_eq!(events, expected);
+
+    // The next materialized list continues from the tracked state, not the stale tracked one.
+    let mut next = BoundaryInjector::begin(&host, &[t.opaque], DEFAULT_MAX_BYTES);
+    let before_len = events_of(&tracking).len();
+    replay_for_test(
+        &host,
+        &[begin_pass_for(t.view), ReplayOp::EndRenderPass],
+        &mut next,
+    )
+    .expect("replay next");
+    let events = events_of(&tracking);
+    assert_eq!(events[before_len], "barriers:CopyDest->CopySource");
+    let _ = next.take().map(BoundaryInjector::finish);
+
+    take_test_capture();
+    forget_boundary_tex(&host, &t);
+}
+
+#[test]
+fn boundary_injection_adds_zero_host_ops_without_an_injector() {
+    let tracking = Arc::new(TrackingMockHost::new());
+    let host: Arc<dyn HostGpu> = tracking.clone();
+    let tracker = UploadTracker::default();
+    let t = make_boundary_tex(
+        &host,
+        &tracker,
+        8,
+        ResourceState::Common,
+        Default::default(),
+    );
+    let ops = vec![
+        tex_barrier(t.tex, ResourceState::Common, ResourceState::RenderTarget),
+        begin_pass_for(t.view),
+        ReplayOp::EndRenderPass,
+    ];
+
+    // Empty watch list: no injector at all (and no capture lookup).
+    let mut none = BoundaryInjector::begin(&host, &[], DEFAULT_MAX_BYTES);
+    assert!(none.is_none());
+    replay_for_test(&host, &ops, &mut none).expect("replay");
+    assert_eq!(
+        events_of(&tracking),
+        vec!["barriers:Common->RenderTarget", "begin_pass", "end_pass"]
+    );
+    assert_eq!(tracking.buffers_created.load(Ordering::Relaxed), 0);
+
+    // No active capture: the injector is not created either.
+    let _lock = ACTIVE_CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    assert!(BoundaryInjector::begin(&host, &[t.opaque], DEFAULT_MAX_BYTES).is_none());
+
+    // A watched texture that no pass writes adds nothing either.
+    let other = make_boundary_tex(
+        &host,
+        &tracker,
+        8,
+        ResourceState::Common,
+        Default::default(),
+    );
+    install_test_capture();
+    let mut unrelated = BoundaryInjector::begin(&host, &[other.opaque], DEFAULT_MAX_BYTES);
+    let before = events_of(&tracking).len();
+    replay_for_test(&host, &ops, &mut unrelated).expect("replay");
+    assert_eq!(
+        events_of(&tracking)[before..],
+        ["barriers:Common->RenderTarget", "begin_pass", "end_pass"]
+    );
+    assert_eq!(tracking.buffers_created.load(Ordering::Relaxed), 0);
+    let _ = unrelated.take().map(BoundaryInjector::finish);
+    let cap = take_test_capture();
+    assert_eq!(cap.boundary.pending_len(), 0);
+
+    forget_boundary_tex(&host, &t);
+    forget_boundary_tex(&host, &other);
+}
+
+#[test]
+fn boundary_injection_records_skip_reasons_without_copying() {
+    let _lock = ACTIVE_CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let tracking = Arc::new(TrackingMockHost::new());
+    let host: Arc<dyn HostGpu> = tracking.clone();
+    let tracker = UploadTracker::default();
+    let msaa = make_boundary_tex(
+        &host,
+        &tracker,
+        8,
+        ResourceState::Common,
+        BoundaryTexOpts {
+            msaa: true,
+            ..Default::default()
+        },
+    );
+    let volume = make_boundary_tex(
+        &host,
+        &tracker,
+        8,
+        ResourceState::Common,
+        BoundaryTexOpts {
+            dimension_3d: true,
+            ..Default::default()
+        },
+    );
+    let block_compressed = make_boundary_tex(
+        &host,
+        &tracker,
+        8,
+        ResourceState::Common,
+        BoundaryTexOpts {
+            handle_format: Format::Bc1Unorm,
+            ..Default::default()
+        },
+    );
+    let no_copy = make_boundary_tex(
+        &host,
+        &tracker,
+        8,
+        ResourceState::Common,
+        BoundaryTexOpts {
+            copy_source: false,
+            ..Default::default()
+        },
+    );
+    let all = [&msaa, &volume, &block_compressed, &no_copy];
+    let watch: Vec<u64> = all.iter().map(|t| t.opaque).collect();
+
+    install_test_capture();
+    let mut injector = BoundaryInjector::begin(&host, &watch, DEFAULT_MAX_BYTES);
+    let mut ops = Vec::new();
+    for t in all {
+        ops.push(begin_pass_for(t.view));
+        ops.push(ReplayOp::EndRenderPass);
+    }
+    replay_for_test(&host, &ops, &mut injector).expect("replay");
+    let group = injector.take().expect("injector").finish();
+
+    // Only the begin/end pass events: skipped samples never emit barriers or copies.
+    assert_eq!(
+        events_of(&tracking),
+        ["begin_pass", "end_pass"].repeat(all.len())
+    );
+    assert_eq!(tracking.buffers_created.load(Ordering::Relaxed), 0);
+
+    let mut cap = take_test_capture();
+    let reasons: Vec<(usize, &str, &str)> = cap
+        .boundary
+        .pending_view()
+        .into_iter()
+        .map(|(pass, phase, reason)| (pass as usize, phase, reason.expect("skip record")))
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            (0, "before", "msaa"),
+            (0, "after", "msaa"),
+            (1, "before", "not_2d_texture"),
+            (1, "after", "not_2d_texture"),
+            (2, "before", "unsupported_format"),
+            (2, "after", "unsupported_format"),
+            (3, "before", "not_copy_source"),
+            (3, "after", "not_copy_source"),
+        ]
+    );
+    // Skipped samples charge no staging bytes.
+    assert_eq!(cap.boundary.reserved_bytes(), 0);
+
+    harvest_into_capture_impl(&mut cap, &host, &ops, &[], &HeapLookup::new(), Some(group));
+    let dir = unique_temp_dir("boundary_skips");
+    let cfg = FrameInspectConfig {
+        out_dir: dir.to_string_lossy().into_owned(),
+        trigger_file: None,
+        trigger_frame: Some(0),
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets: 0,
+        exit_after_capture: false,
+        watch_tex_ids: watch,
+    };
+    let report = finalize_capture(&host, &cfg, cap, 1, None);
+    assert_eq!(report.pass_boundary_samples.len(), 8);
+    for (i, s) in report.pass_boundary_samples.iter().enumerate() {
+        assert!(s.stats.is_none());
+        assert_eq!(s.pass_ordinal, Some((i / 2) as u32));
+        assert!(s.skip_reason.is_some());
+    }
+    assert!(serialize_report_json(&report).contains("\"skip_reason\":\"not_copy_source\""));
+
+    for t in all {
+        forget_boundary_tex(&host, t);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boundary_injection_enforces_sample_cap_and_byte_budget() {
+    let _lock = ACTIVE_CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let tracking = Arc::new(TrackingMockHost::new());
+    let host: Arc<dyn HostGpu> = tracking.clone();
+    let tracker = UploadTracker::default();
+    let t = make_boundary_tex(
+        &host,
+        &tracker,
+        32,
+        ResourceState::RenderTarget,
+        Default::default(),
+    );
+
+    // Hard cap: 16 samples (8 before/after pairs); later passes record `cap_exceeded` skips.
+    install_test_capture();
+    let mut injector = BoundaryInjector::begin(&host, &[t.opaque], DEFAULT_MAX_BYTES);
+    let mut ops = Vec::new();
+    for _ in 0..10 {
+        ops.push(begin_pass_for(t.view));
+        ops.push(ReplayOp::EndRenderPass);
+    }
+    replay_for_test(&host, &ops, &mut injector).expect("replay");
+    let copies = events_of(&tracking)
+        .iter()
+        .filter(|e| *e == "copy_t2b")
+        .count();
+    assert_eq!(copies, super::boundary::MAX_BOUNDARY_SAMPLES);
+    assert_eq!(
+        tracking.buffers_created.load(Ordering::Relaxed),
+        super::boundary::MAX_BOUNDARY_SAMPLES
+    );
+    let _ = injector.take().expect("injector").finish();
+    let cap = take_test_capture();
+    let skipped = cap
+        .boundary
+        .pending_view()
+        .into_iter()
+        .filter(|(_, _, reason)| *reason == Some("cap_exceeded"))
+        .count();
+    assert_eq!(skipped, 4, "passes 8 and 9 skip both phases");
+    assert_eq!(cap.boundary.pending_len(), 20);
+    assert_eq!(cap.boundary.reserved_bytes(), 16 * 4096);
+
+    // Byte budget: one pair needs 2 * 4096 bytes; 8191 cannot hold it, so both phases skip.
+    let tracking2 = Arc::new(TrackingMockHost::new());
+    let host2: Arc<dyn HostGpu> = tracking2.clone();
+    let t2 = make_boundary_tex(
+        &host2,
+        &tracker,
+        32,
+        ResourceState::RenderTarget,
+        Default::default(),
+    );
+    install_test_capture();
+    let mut tight = BoundaryInjector::begin(&host2, &[t2.opaque], 8191);
+    replay_for_test(
+        &host2,
+        &[begin_pass_for(t2.view), ReplayOp::EndRenderPass],
+        &mut tight,
+    )
+    .expect("replay");
+    assert_eq!(events_of(&tracking2), ["begin_pass", "end_pass"]);
+    assert_eq!(tracking2.buffers_created.load(Ordering::Relaxed), 0);
+    let _ = tight.take().expect("injector").finish();
+    let cap2 = take_test_capture();
+    assert_eq!(cap2.boundary.pending_len(), 2);
+    assert!(
+        cap2.boundary
+            .pending_view()
+            .iter()
+            .all(|(_, _, reason)| *reason == Some("budget_exceeded"))
+    );
+    assert_eq!(cap2.boundary.reserved_bytes(), 0);
+
+    forget_boundary_tex(&host, &t);
+    forget_boundary_tex(&host2, &t2);
+}
+
+#[test]
+fn boundary_samples_are_released_when_the_replay_or_submit_fails() {
+    let _lock = ACTIVE_CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let tracking = Arc::new(TrackingMockHost::new());
+    let host: Arc<dyn HostGpu> = tracking.clone();
+    let tracker = UploadTracker::default();
+    let t = make_boundary_tex(
+        &host,
+        &tracker,
+        16,
+        ResourceState::RenderTarget,
+        Default::default(),
+    );
+    let ops = vec![begin_pass_for(t.view), ReplayOp::EndRenderPass];
+
+    // Replay failure: dropping the unfinished injector destroys its never-submitted buffers and
+    // returns its cap reservation.
+    install_test_capture();
+    let mut aborted = BoundaryInjector::begin(&host, &[t.opaque], DEFAULT_MAX_BYTES);
+    replay_for_test(&host, &ops, &mut aborted).expect("replay");
+    assert_eq!(tracking.buffers_created.load(Ordering::Relaxed), 2);
+    assert_eq!(tracking.buffers_destroyed.load(Ordering::Relaxed), 0);
+    drop(aborted);
+    assert_eq!(tracking.buffers_destroyed.load(Ordering::Relaxed), 2);
+    let cap = take_test_capture();
+    assert_eq!(cap.boundary.pending_len(), 0);
+    assert_eq!(cap.boundary.reserved_bytes(), 0);
+
+    // Submit failure: the batch guard discards still-pending groups and frees their buffers.
+    install_test_capture();
+    let mut injector = BoundaryInjector::begin(&host, &[t.opaque], DEFAULT_MAX_BYTES);
+    replay_for_test(&host, &ops, &mut injector).expect("replay");
+    let group = injector.take().expect("injector").finish();
+    {
+        let cap = super::ACTIVE_CAPTURE.lock().unwrap();
+        assert_eq!(cap.as_ref().expect("capture").boundary.pending_len(), 2);
+    }
+    let destroyed_before = tracking.buffers_destroyed.load(Ordering::Relaxed);
+    {
+        let mut guard = PendingBoundaryGuard::new(Arc::clone(&host));
+        guard.push(group);
+    }
+    assert_eq!(
+        tracking.buffers_destroyed.load(Ordering::Relaxed),
+        destroyed_before + 2
+    );
+    let cap = take_test_capture();
+    assert_eq!(cap.boundary.pending_len(), 0);
+    assert_eq!(cap.boundary.bound_len(), 0);
+    assert_eq!(cap.boundary.reserved_bytes(), 0);
+
+    // Successful submit: harvested groups are bound, so the guard leaves them alone.
+    install_test_capture();
+    let mut injector = BoundaryInjector::begin(&host, &[t.opaque], DEFAULT_MAX_BYTES);
+    replay_for_test(&host, &ops, &mut injector).expect("replay");
+    let group = injector.take().expect("injector").finish();
+    let mut cap = take_test_capture();
+    harvest_into_capture_impl(&mut cap, &host, &ops, &[], &HeapLookup::new(), Some(group));
+    *super::ACTIVE_CAPTURE.lock().unwrap() = Some(cap);
+    let destroyed_before = tracking.buffers_destroyed.load(Ordering::Relaxed);
+    {
+        let mut guard = PendingBoundaryGuard::new(Arc::clone(&host));
+        guard.push(group);
+    }
+    assert_eq!(
+        tracking.buffers_destroyed.load(Ordering::Relaxed),
+        destroyed_before
+    );
+    let cap = take_test_capture();
+    assert_eq!(cap.boundary.bound_len(), 2);
+
+    forget_boundary_tex(&host, &t);
 }
