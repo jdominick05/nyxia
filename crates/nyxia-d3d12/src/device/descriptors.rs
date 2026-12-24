@@ -33,9 +33,11 @@ use crate::types::{
     D3D12_SAMPLER_DESC2, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SRV_DIMENSION_TEXTURE1D,
     D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SRV_DIMENSION_TEXTURE3D,
     D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT, DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
-    DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_X16_TYPELESS_G8_UINT, d3d12_sampler_desc2_to_gantry,
-    d3d12_sampler_to_gantry, dxgi_to_format,
+    D3D12_UAV_DIMENSION_TEXTURE1D, D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+    D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_UAV_DIMENSION_TEXTURE3D, D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT,
+    DXGI_FORMAT_R16_UNORM_X8_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_X16_TYPELESS_G8_UINT,
+    d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry, dxgi_to_format,
 };
 use gantry_host_api::descriptor::{
     BufferView, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
@@ -1052,6 +1054,127 @@ pub(super) unsafe extern "win64" fn dev_create_shader_resource_view(
 }
 }
 
+pub(super) struct ResolvedUavSubresource {
+    pub(super) mip_slice: u32,
+    pub(super) base_layer: u32,
+    pub(super) layer_count: u32,
+    pub(super) uav_sub: Option<UavTextureSubresource>,
+}
+
+/// Resolve a `(resource_dimension, uav_view_dimension)` pair for texture UAV creation.
+///
+/// Shared by public slot 19 (`CreateUnorderedAccessView`) and Xbox slot 71
+/// (`CreateUnorderedAccessViewX`) so both origins agree on supported shapes.
+pub(super) fn resolve_uav_texture_view_dimension(
+    res_dim: u32,
+    view_dim: u32,
+) -> Option<TextureViewDimension> {
+    match (res_dim, view_dim) {
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_UAV_DIMENSION_TEXTURE1D) => {
+            Some(TextureViewDimension::D1)
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_UAV_DIMENSION_TEXTURE1DARRAY) => {
+            Some(TextureViewDimension::D1Array)
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_UAV_DIMENSION_TEXTURE2D) => {
+            Some(TextureViewDimension::D2)
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_UAV_DIMENSION_TEXTURE2DARRAY) => {
+            Some(TextureViewDimension::D2Array)
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_UAV_DIMENSION_TEXTURE3D) => {
+            Some(TextureViewDimension::D3)
+        }
+        _ => None,
+    }
+}
+
+/// Validate and decode a texture UAV subresource window for both standard and Xbox paths.
+///
+/// For `Texture3D`, Vulkan `layer_count` is always `1` (never the W-slice extent). Only
+/// full-depth 3D views (`first_w_slice == 0 && (w_size == 0 || w_size == u32::MAX ||
+/// w_size >= mip_depth)`) populate `uav_sub`, preventing `ClearUnorderedAccessView*` from
+/// over-clearing partial-W views.
+pub(super) fn resolve_uav_texture_subresource(
+    res_dim: u32,
+    view_dimension: TextureViewDimension,
+    depth_or_array: u16,
+    mip_levels: u16,
+    first_element_or_mip: u64,
+    num_elements_or_plane: u32,
+) -> Result<ResolvedUavSubresource, &'static str> {
+    let tex_mips = u32::from(mip_levels).max(1);
+    let tex_layers = if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(depth_or_array).max(1)
+    };
+    let mip_slice = (first_element_or_mip & 0xFFFF_FFFF) as u32;
+    if mip_slice >= tex_mips {
+        return Err("invalid_subresource");
+    }
+    match view_dimension {
+        TextureViewDimension::D1 | TextureViewDimension::D2 => Ok(ResolvedUavSubresource {
+            mip_slice,
+            base_layer: 0,
+            layer_count: 1,
+            uav_sub: Some(UavTextureSubresource {
+                base_mip: mip_slice,
+                base_layer: 0,
+                layer_count: 1,
+            }),
+        }),
+        TextureViewDimension::D1Array | TextureViewDimension::D2Array => {
+            let first_layer = (first_element_or_mip >> 32) as u32;
+            if first_layer >= tex_layers {
+                return Err("invalid_subresource");
+            }
+            let rem = tex_layers - first_layer;
+            let count = if num_elements_or_plane == 0 || num_elements_or_plane == u32::MAX {
+                rem
+            } else {
+                num_elements_or_plane.min(rem)
+            };
+            if count == 0 {
+                return Err("invalid_subresource");
+            }
+            Ok(ResolvedUavSubresource {
+                mip_slice,
+                base_layer: first_layer,
+                layer_count: count,
+                uav_sub: Some(UavTextureSubresource {
+                    base_mip: mip_slice,
+                    base_layer: first_layer,
+                    layer_count: count,
+                }),
+            })
+        }
+        TextureViewDimension::D3 => {
+            let first_w_slice = (first_element_or_mip >> 32) as u32;
+            let w_size = num_elements_or_plane;
+            let depth = u32::from(depth_or_array).max(1);
+            let mip_depth = depth.checked_shr(mip_slice).unwrap_or(0).max(1);
+            if first_w_slice >= mip_depth {
+                return Err("invalid_subresource");
+            }
+            let full_depth =
+                first_w_slice == 0 && (w_size == 0 || w_size == u32::MAX || w_size >= mip_depth);
+            let uav_sub = full_depth.then_some(UavTextureSubresource {
+                base_mip: mip_slice,
+                base_layer: 0,
+                layer_count: 1,
+            });
+            Ok(ResolvedUavSubresource {
+                mip_slice,
+                base_layer: 0,
+                layer_count: 1,
+                uav_sub,
+            })
+        }
+        _ => Err("unsupported_dimension"),
+    }
+}
+
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn dev_create_unordered_access_view(
     this: *mut c_void,
@@ -1134,76 +1257,175 @@ pub(super) unsafe extern "win64" fn dev_create_unordered_access_view(
         ResourceHandle::Texture { id, format } => {
             let rd = res.state.inner.desc;
             let res_dim = rd.dimension;
-            let total_layers = u32::from(rd.depth_or_array_size).max(1);
-            let (view_fmt, view_dxgi_fmt, view_dim, base_mip, base_layer, layer_count, is_array, uav_sub) =
-                if desc.is_null() {
-                    let sub = (res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D).then_some(
-                        UavTextureSubresource {
+            let tex_layers = if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                1
+            } else {
+                u32::from(rd.depth_or_array_size).max(1)
+            };
+            let (
+                view_fmt,
+                view_dxgi_fmt,
+                view_dim,
+                view_dimension,
+                base_mip,
+                base_layer,
+                layer_count,
+                uav_sub,
+                sub_err,
+            ) = if desc.is_null() {
+                match res_dim {
+                    D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+                        let vdim = if tex_layers > 1 {
+                            TextureViewDimension::D1Array
+                        } else {
+                            TextureViewDimension::D1
+                        };
+                        let sub = UavTextureSubresource {
                             base_mip: 0,
                             base_layer: 0,
-                            layer_count: total_layers,
-                        },
-                    );
-                    (
+                            layer_count: tex_layers,
+                        };
+                        (
+                            format,
+                            DXGI_FORMAT_UNKNOWN,
+                            0,
+                            vdim,
+                            0,
+                            0,
+                            tex_layers,
+                            Some(sub),
+                            None,
+                        )
+                    }
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                        let vdim = if tex_layers > 1 {
+                            TextureViewDimension::D2Array
+                        } else {
+                            TextureViewDimension::D2
+                        };
+                        let sub = UavTextureSubresource {
+                            base_mip: 0,
+                            base_layer: 0,
+                            layer_count: tex_layers,
+                        };
+                        (
+                            format,
+                            DXGI_FORMAT_UNKNOWN,
+                            0,
+                            vdim,
+                            0,
+                            0,
+                            tex_layers,
+                            Some(sub),
+                            None,
+                        )
+                    }
+                    D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                        let sub = UavTextureSubresource {
+                            base_mip: 0,
+                            base_layer: 0,
+                            layer_count: 1,
+                        };
+                        (
+                            format,
+                            DXGI_FORMAT_UNKNOWN,
+                            0,
+                            TextureViewDimension::D3,
+                            0,
+                            0,
+                            1,
+                            Some(sub),
+                            None,
+                        )
+                    }
+                    _ => (
                         format,
                         DXGI_FORMAT_UNKNOWN,
                         0,
+                        TextureViewDimension::D2,
                         0,
                         0,
-                        total_layers,
-                        total_layers > 1,
-                        sub,
-                    )
+                        0,
+                        None,
+                        Some("unsupported_dimension"),
+                    ),
+                }
+            } else {
+                // SAFETY: Checked non-null.
+                let d = unsafe { &*desc };
+                let fmt = if d.format == DXGI_FORMAT_UNKNOWN {
+                    format
                 } else {
-                    // SAFETY: Checked non-null.
-                    let d = unsafe { &*desc };
-                    let fmt = if d.format == DXGI_FORMAT_UNKNOWN {
-                        format
-                    } else {
-                        dxgi_to_format(d.format).unwrap_or(format)
-                    };
-                    let mip_slice = (d.first_element_or_mip & 0xFFFF_FFFF) as u32;
-                    match d.view_dimension {
-                        4 if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
-                            let sub = UavTextureSubresource {
-                                base_mip: mip_slice,
-                                base_layer: 0,
-                                layer_count: 1,
-                            };
-                            (fmt, d.format, d.view_dimension, mip_slice, 0, 1, false, Some(sub))
-                        }
-                        5 if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
-                            let first_layer = (d.first_element_or_mip >> 32) as u32;
-                            let count = if d.num_elements_or_plane == u32::MAX
-                                || d.num_elements_or_plane == 0
-                            {
-                                total_layers.saturating_sub(first_layer).max(1)
-                            } else {
-                                d.num_elements_or_plane
-                            };
-                            let sub = UavTextureSubresource {
-                                base_mip: mip_slice,
-                                base_layer: first_layer,
-                                layer_count: count,
-                            };
-                            (
-                                fmt,
-                                d.format,
-                                d.view_dimension,
-                                mip_slice,
-                                first_layer,
-                                count,
-                                true,
-                                Some(sub),
-                            )
-                        }
-                        _ => (fmt, d.format, d.view_dimension, mip_slice, 0, 1, false, None),
-                    }
+                    dxgi_to_format(d.format).unwrap_or(format)
                 };
+                let raw_mip = (d.first_element_or_mip & 0xFFFF_FFFF) as u32;
+                let Some(vdim) = resolve_uav_texture_view_dimension(res_dim, d.view_dimension)
+                else {
+                    let dual = res.state.inner.dual_depth_uav.as_ref();
+                    if dual.is_some()
+                        || is_depth_or_typeless_texture(rd.format, rd.flags)
+                        || format.is_depth()
+                    {
+                        trace_depth_uav_view(&DepthUavViewDiag {
+                            slot: 19,
+                            method: "CreateUnorderedAccessView",
+                            res_dxgi_fmt: rd.format,
+                            res_flags: rd.flags,
+                            res_width: rd.width,
+                            res_height: rd.height,
+                            res_depth_or_array: rd.depth_or_array_size,
+                            res_mips: rd.mip_levels,
+                            view_dim: d.view_dimension,
+                            view_dxgi_fmt: d.format,
+                            resolved_fmt: format_name(fmt),
+                            base_mip: raw_mip,
+                            mip_count: 1,
+                            base_layer: 0,
+                            layer_count: 0,
+                            status: "unsupported_dimension",
+                            backing: dual.map(|_| "storage"),
+                        });
+                    }
+                    return;
+                };
+                match resolve_uav_texture_subresource(
+                    res_dim,
+                    vdim,
+                    rd.depth_or_array_size,
+                    rd.mip_levels,
+                    d.first_element_or_mip,
+                    d.num_elements_or_plane,
+                ) {
+                    Ok(resolved_sub) => (
+                        fmt,
+                        d.format,
+                        d.view_dimension,
+                        vdim,
+                        resolved_sub.mip_slice,
+                        resolved_sub.base_layer,
+                        resolved_sub.layer_count,
+                        resolved_sub.uav_sub,
+                        None,
+                    ),
+                    Err(err) => (
+                        fmt,
+                        d.format,
+                        d.view_dimension,
+                        vdim,
+                        raw_mip,
+                        0,
+                        0,
+                        None,
+                        Some(err),
+                    ),
+                }
+            };
             let dual = res.state.inner.dual_depth_uav.as_ref();
             let should_trace =
                 dual.is_some() || is_depth_or_typeless_texture(rd.format, rd.flags) || format.is_depth();
-            let (target_id, target_fmt, backing, route_err) = if let Some(dual) = dual {
+            let (target_id, target_fmt, backing, route_err) = if let Some(err) = sub_err {
+                (id, view_fmt, dual.map(|_| "storage"), Some(err))
+            } else if let Some(dual) = dual {
                 match resolve_dual_uav_storage_format(dual, view_dxgi_fmt) {
                     Err(e) => (dual.depth_id, view_fmt, Some("storage"), Some(e)),
                     Ok(rf) => match dual.ensure_storage(&*dev.state.host, rf) {
@@ -1219,11 +1441,9 @@ pub(super) unsafe extern "win64" fn dev_create_unordered_access_view(
             } else {
                 let mut view_desc =
                     TextureViewDesc::level_zero(target_id, target_fmt).with_mips(base_mip, 1);
+                view_desc.dimension = view_dimension;
                 view_desc.base_layer = base_layer;
                 view_desc.layer_count = layer_count;
-                if is_array {
-                    view_desc.dimension = TextureViewDimension::D2Array;
-                }
                 match dev.state.host.create_texture_view(&view_desc) {
                     Ok(view_id) => {
                         dev.state
