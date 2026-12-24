@@ -1045,7 +1045,7 @@ pub(crate) fn render_compilation_pill(
     } else {
         "Shaders ready"
     };
-    Area::new(egui::Id::new(("nyxia_compilation_pill", session_id)))
+    Area::new(egui::Id::unique(("nyxia_compilation_pill", session_id)))
         .order(Order::Tooltip)
         .interactable(false)
         .anchor(Align2::LEFT_BOTTOM, Vec2::new(16.0, -16.0))

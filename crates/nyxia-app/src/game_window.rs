@@ -1797,12 +1797,11 @@ impl StartupPipelineTracker {
         if frames_presented == 0 {
             return !self.startup_over;
         }
-        if frames_presented == 1 {
+        if frames_presented >= 1 {
             self.frame_one_seen_at.get_or_insert(now);
         }
         let recent_pso = self.activity_within(now, STARTUP_PIPELINE_ACTIVITY_WINDOW);
-        let in_initial_grace = frames_presented == 1
-            && self.last_pipeline_count == 0
+        let in_initial_grace = self.last_pipeline_count == 0
             && self.frame_one_seen_at.is_some_and(|t| {
                 now.saturating_duration_since(t) < STARTUP_PIPELINE_ACTIVITY_WINDOW
             });
@@ -1814,10 +1813,15 @@ impl StartupPipelineTracker {
     }
 
     /// Live in-game pill state, or `None` while idle (before a burst, or once the idle grace
-    /// has elapsed) and during the startup burst, which the startup screen already covers.
+    /// has elapsed).
+    ///
+    /// This does not consult the startup latch: the caller suppresses the pill while the startup
+    /// screen is visible (see [`compilation_pill_visible`]). That lets a compile burst that is
+    /// still advancing after the startup screen hides (first-nonblack capture launches) show the
+    /// pill immediately instead of waiting for a 2s idle gap.
     #[must_use]
     pub(crate) fn compilation_pill(&self, now: Instant) -> Option<CompilationPillState> {
-        if !self.startup_over || !self.activity_within(now, COMPILATION_PILL_IDLE_GRACE) {
+        if !self.activity_within(now, COMPILATION_PILL_IDLE_GRACE) {
             return None;
         }
         Some(CompilationPillState {
@@ -1960,9 +1964,12 @@ mod tests {
         let mut idle_tracker = StartupPipelineTracker::new();
         assert!(idle_tracker.update(1, 0, t0));
         assert!(!idle_tracker.update(1, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
-        // No initial grace once past frame 1 without any activity.
+        // Initial grace starts at the first poll at frame >= 1, even when frame 1 was skipped
+        // between polls (8ms poll vs 16ms presents).
         let mut late = StartupPipelineTracker::new();
-        assert!(!late.update(2, 0, t0));
+        assert!(late.update(2, 0, t0));
+        assert!(late.update(2, 0, t0 + ms(1900)));
+        assert!(!late.update(2, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
     }
 
     #[test]
@@ -1971,10 +1978,18 @@ mod tests {
         let ms = Duration::from_millis;
         let mut tracker = StartupPipelineTracker::new();
 
-        // Startup burst: no pill, startup screen owns the display.
+        // Startup burst: pill is suppressed by the caller while the startup screen is visible.
+        let running = RuntimeState::Running {
+            adapter_name: "Test GPU".to_string(),
+        };
         assert!(tracker.update(0, 0, t0));
-        assert!(tracker.update(1, 10, t0 + ms(100)));
-        assert_eq!(tracker.compilation_pill(t0 + ms(100)), None);
+        let startup = tracker.update(1, 10, t0 + ms(100));
+        assert!(startup);
+        assert!(!compilation_pill_visible(
+            true,
+            should_show_startup_screen(&running, false, false, 1, startup),
+            tracker.compilation_pill(t0 + ms(100))
+        ));
         assert!(!tracker.update(3, 10, t0 + ms(3000)));
         // Idle after startup: hidden.
         assert_eq!(tracker.compilation_pill(t0 + ms(3000)), None);
@@ -2012,6 +2027,32 @@ mod tests {
         assert!(!tracker.update(900, 25, b1));
         let second = tracker.compilation_pill(b1).expect("second burst pill");
         assert_eq!((second.created_in_burst, second.total_created), (3, 25));
+    }
+
+    #[test]
+    fn compilation_pill_shows_during_post_nonblack_burst_on_capture_launch() {
+        let t0 = Instant::now();
+        let running = RuntimeState::Running {
+            adapter_name: "Test GPU".to_string(),
+        };
+        let mut tracker = StartupPipelineTracker::new();
+        // Capture launch: startup screen is held until the first non-black frame is latched.
+        let compiling = tracker.update(3, 20, t0);
+        assert!(compiling);
+        let pill = tracker.compilation_pill(t0);
+        assert!(should_show_startup_screen(
+            &running, false, true, 3, compiling
+        ));
+        assert!(!compilation_pill_visible(true, true, pill));
+        // First non-black frame lands while the burst is still advancing (no idle gap yet):
+        // the startup screen hides and the pill takes over immediately.
+        let t1 = t0 + Duration::from_millis(400);
+        let compiling = tracker.update(4, 35, t1);
+        let startup_visible = should_show_startup_screen(&running, true, true, 4, compiling);
+        assert!(!startup_visible);
+        let pill = tracker.compilation_pill(t1);
+        assert!(compilation_pill_visible(true, startup_visible, pill));
+        assert_eq!(pill.map(|p| p.total_created), Some(35));
     }
 
     #[test]
