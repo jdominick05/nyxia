@@ -505,8 +505,8 @@ impl_com_vtable!(
     crate::xbox_device::ID3D12DeviceXboxDiscoveryVtbl,
 );
 
-/// Wrapper callback applied to each non-zero function-pointer slot of a COM vtable.
-pub type ComVtableSlotWrapper = fn(usize) -> usize;
+/// Batch wrapper callback applied once in-place to the function-pointer slots of a COM vtable.
+pub type ComVtableSlotWrapper = fn(&mut [usize]);
 
 static VTABLE_SLOT_WRAPPER: OnceLock<ComVtableSlotWrapper> = OnceLock::new();
 static WRAPPED_VTBL_CACHE: OnceLock<Mutex<HashMap<(usize, usize, usize), usize>>> = OnceLock::new();
@@ -548,15 +548,14 @@ fn wrap_vtbl_with<V: ComVtable>(vtbl: &'static V, wrapper: ComVtableSlotWrapper)
     // SAFETY: `V: ComVtable` is a static `#[repr(C)]` vtable of `count` `usize`-sized fn pointers,
     // verified above for non-zero `usize`-multiple size and `usize` alignment.
     let src = unsafe { std::slice::from_raw_parts((vtbl as *const V).cast::<usize>(), count) };
-    let mut slots = Vec::with_capacity(count);
-    for &raw_slot in src {
-        let wrapped = if raw_slot == 0 {
-            0
-        } else {
-            let candidate = wrapper(raw_slot);
-            if candidate == 0 { raw_slot } else { candidate }
-        };
-        slots.push(wrapped);
+    let mut slots = src.to_vec();
+    wrapper(&mut slots);
+    for (slot, &orig) in slots.iter_mut().zip(src.iter()) {
+        if orig == 0 {
+            *slot = 0;
+        } else if *slot == 0 {
+            *slot = orig;
+        }
     }
 
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -832,16 +831,39 @@ mod tests {
 
     static TEST_UNKNOWN_VTBL: IUnknownVtbl = unknown_vtbl::<IUnknownVtbl, DummyState>();
 
-    fn wrapper_add_one(slot: usize) -> usize {
-        slot.wrapping_add(1)
+    fn wrapper_add_one(slots: &mut [usize]) {
+        for slot in slots {
+            if *slot != 0 {
+                *slot = slot.wrapping_add(1);
+            }
+        }
     }
 
-    fn wrapper_xor_tag(slot: usize) -> usize {
-        slot ^ 0x1000
+    fn wrapper_xor_tag(slots: &mut [usize]) {
+        for slot in slots {
+            if *slot != 0 {
+                *slot ^= 0x1000;
+            }
+        }
     }
 
-    fn wrapper_returns_zero(_slot: usize) -> usize {
-        0
+    fn wrapper_returns_zero(slots: &mut [usize]) {
+        for slot in slots {
+            *slot = 0;
+        }
+    }
+
+    static BATCH_WRAP_CALLS: AtomicU32 = AtomicU32::new(0);
+    static BATCH_WRAP_LAST_LEN: AtomicU32 = AtomicU32::new(0);
+
+    fn counting_batch_wrapper(slots: &mut [usize]) {
+        BATCH_WRAP_CALLS.fetch_add(1, Ordering::SeqCst);
+        BATCH_WRAP_LAST_LEN.store(slots.len() as u32, Ordering::SeqCst);
+        for slot in slots {
+            if *slot != 0 {
+                *slot = slot.wrapping_add(0x20);
+            }
+        }
     }
 
     #[test]
@@ -872,8 +894,8 @@ mod tests {
             let first_slots = std::slice::from_raw_parts(first.cast::<usize>(), 3);
             let distinct_slots = std::slice::from_raw_parts(distinct.cast::<usize>(), 3);
             for i in 0..3 {
-                assert_eq!(first_slots[i], wrapper_add_one(orig_slots[i]));
-                assert_eq!(distinct_slots[i], wrapper_xor_tag(orig_slots[i]));
+                assert_eq!(first_slots[i], orig_slots[i].wrapping_add(1));
+                assert_eq!(distinct_slots[i], orig_slots[i] ^ 0x1000);
             }
         }
 
@@ -887,8 +909,42 @@ mod tests {
             let fallback_slots = std::slice::from_raw_parts(fallback.cast::<usize>(), 3);
             assert_eq!(
                 fallback_slots, orig_slots,
-                "zero return from wrapper must preserve original non-zero slot"
+                "zero output from batch wrapper must preserve original non-zero slots"
             );
+        }
+    }
+
+    #[test]
+    fn wrap_vtbl_with_invokes_batch_wrapper_once_per_vtable() {
+        BATCH_WRAP_CALLS.store(0, Ordering::SeqCst);
+        BATCH_WRAP_LAST_LEN.store(0, Ordering::SeqCst);
+
+        let first = wrap_vtbl_with(&TEST_FOUR_SLOT_VTBL, counting_batch_wrapper);
+        assert_eq!(
+            BATCH_WRAP_CALLS.load(Ordering::SeqCst),
+            1,
+            "batch wrapper must be invoked exactly once per vtable"
+        );
+        assert_eq!(BATCH_WRAP_LAST_LEN.load(Ordering::SeqCst), 4);
+
+        let second = wrap_vtbl_with(&TEST_FOUR_SLOT_VTBL, counting_batch_wrapper);
+        assert_eq!(first, second);
+        assert_eq!(
+            BATCH_WRAP_CALLS.load(Ordering::SeqCst),
+            1,
+            "cached vtable lookup must not re-invoke batch wrapper"
+        );
+
+        // SAFETY: `first` points to a valid boxed 4-slot vtable.
+        unsafe {
+            let orig_slots = std::slice::from_raw_parts(
+                (&TEST_FOUR_SLOT_VTBL as *const TestFourSlotVtbl).cast::<usize>(),
+                4,
+            );
+            let wrapped_slots = std::slice::from_raw_parts(first.cast::<usize>(), 4);
+            for i in 0..4 {
+                assert_eq!(wrapped_slots[i], orig_slots[i].wrapping_add(0x20));
+            }
         }
     }
 
@@ -915,10 +971,10 @@ mod tests {
             let wrapped_full = std::slice::from_raw_parts(full_wrapped.cast::<usize>(), 4);
             let wrapped_prefix = std::slice::from_raw_parts(prefix_wrapped.cast::<usize>(), 3);
             for i in 0..4 {
-                assert_eq!(wrapped_full[i], wrapper_add_one(orig_full[i]));
+                assert_eq!(wrapped_full[i], orig_full[i].wrapping_add(1));
             }
             for i in 0..3 {
-                assert_eq!(wrapped_prefix[i], wrapper_add_one(orig_full[i]));
+                assert_eq!(wrapped_prefix[i], orig_full[i].wrapping_add(1));
             }
         }
     }

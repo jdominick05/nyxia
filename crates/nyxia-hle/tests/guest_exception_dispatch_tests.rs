@@ -17,11 +17,11 @@ use nyxia_hle::{
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_MAXIMUM_PARAMETERS, EXCEPTION_NONCONTINUABLE,
     EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_SINGLE_STEP, EXCEPTION_STACK_OVERFLOW, ExceptionPointers,
     ExceptionRecord, ExportRegistry, HostExceptionDispatchGuard, KernelContext,
-    MAX_LOCK_FREE_MODULE_SPANS, MAX_VEH_HANDLERS, UnhandledExceptionFilterState,
-    Win64ContextPrefix, active_unhandled_exception_filter_state,
-    dispatch_synthetic_raise_exception, dispatch_unhandled_exception_filter,
-    dispatch_vectored_exception, register_kernel_exports, register_vectored_exception_handler,
-    unregister_vectored_exception_handler,
+    MAX_LOCK_FREE_MODULE_SPANS, MAX_VEH_HANDLERS, SehRegistrationGuard,
+    UnhandledExceptionFilterState, Win64ContextPrefix, active_unhandled_exception_filter_state,
+    clear_all_veh_slots, clear_veh_handlers_in_range, dispatch_synthetic_raise_exception,
+    dispatch_unhandled_exception_filter, dispatch_vectored_exception, register_kernel_exports,
+    register_vectored_exception_handler, unregister_vectored_exception_handler,
 };
 use nyxia_os::{default_clock, default_memory};
 use nyxia_vfs::LooseDirVfs;
@@ -440,6 +440,13 @@ unsafe extern "win64" fn span_handler(_ptrs: *mut ExceptionPointers) -> i32 {
 }
 }
 
+fn register_handler_spans(addrs: &[usize]) -> Vec<SehRegistrationGuard> {
+    addrs
+        .iter()
+        .map(|&addr| nyxia_hle::seh::register_module_span(addr, 0x100))
+        .collect()
+}
+
 fn new_record(code: u32, rip: usize) -> ExceptionRecord {
     ExceptionRecord {
         exception_code: code,
@@ -531,6 +538,13 @@ fn abi_layout_and_disposition_constants() {
 fn veh_registry_ordering_removal_and_capacity() {
     let _lock = test_lock();
     clear_events();
+    let _handler_spans = register_handler_spans(&[
+        record_1 as *const () as usize,
+        record_2 as *const () as usize,
+        record_3 as *const () as usize,
+        record_4 as *const () as usize,
+        capacity_handler as *const () as usize,
+    ]);
     let mut handles = RemoveGuard::new();
 
     let handle_a = handles.add(register_vectored_exception_handler(
@@ -636,6 +650,14 @@ fn veh_registry_ordering_removal_and_capacity() {
 fn veh_registry_concurrent_snapshot_and_self_mutation() {
     let _lock = test_lock();
     clear_events();
+    let _handler_spans = register_handler_spans(&[
+        record_1 as *const () as usize,
+        record_4 as *const () as usize,
+        self_mutating_handler as *const () as usize,
+        concurrent_base_handler as *const () as usize,
+        concurrent_transient_a_handler as *const () as usize,
+        concurrent_transient_b_handler as *const () as usize,
+    ]);
 
     // Snapshot semantics: a handler can register/remove handlers without deadlock; newly
     // registered handlers do not appear until the next dispatch and removal is one-shot.
@@ -727,6 +749,16 @@ fn veh_registry_concurrent_snapshot_and_self_mutation() {
 #[allow(unused_assignments)]
 fn synthetic_raise_exception_args_dispositions_and_reentrancy() {
     let _lock = test_lock();
+    let _handler_spans = register_handler_spans(&[
+        capture_and_continue as *const () as usize,
+        record_1 as *const () as usize,
+        record_2 as *const () as usize,
+        record_3 as *const () as usize,
+        record_continue_execution as *const () as usize,
+        record_execute_handler as *const () as usize,
+        record_unknown_disposition as *const () as usize,
+        nested_veh_handler as *const () as usize,
+    ]);
     let mut handles = RemoveGuard::new();
     CapturedRecord::reset();
     clear_events();
@@ -878,6 +910,15 @@ fn synthetic_raise_exception_args_dispositions_and_reentrancy() {
 #[allow(unused_assignments)]
 fn vectored_dispatch_gating_mapping_and_reentrancy() {
     let _lock = test_lock();
+    let _handler_spans = register_handler_spans(&[
+        veh_record_1 as *const () as usize,
+        record_2 as *const () as usize,
+        record_3 as *const () as usize,
+        record_continue_execution as *const () as usize,
+        record_execute_handler as *const () as usize,
+        record_unknown_disposition as *const () as usize,
+        veh_nested_handler as *const () as usize,
+    ]);
     let span_base = 0x2_1000_0000usize;
     let span_size = 0x1000usize;
     let span = nyxia_hle::seh::register_module_span(span_base, span_size);
@@ -1336,6 +1377,8 @@ fn filter_state_and_unhandled_filter_dispatch_mapping() {
 fn span_lookup_overflow_and_concurrent_dispatch() {
     let _lock = test_lock();
     SPAN_CALLS.store(0, Ordering::SeqCst);
+    let _handler_span =
+        nyxia_hle::seh::register_module_span(span_handler as *const () as usize, 0x100);
     let stable_base = 0x2_5000_0000usize;
     let stable_rip = stable_base + 0x40;
     let stable_span = nyxia_hle::seh::register_module_span(stable_base, 0x2000);
@@ -1362,8 +1405,10 @@ fn span_lookup_overflow_and_concurrent_dispatch() {
 
     // Overflowing the fixed lock-free span table fails closed for exception dispatch while
     // the public lookup still falls back to the locked authoritative registry.
-    let mut extra = Vec::with_capacity(MAX_LOCK_FREE_MODULE_SPANS + 1);
-    for index in 0..(MAX_LOCK_FREE_MODULE_SPANS + 1) {
+    // Two spans (`_handler_span` + `stable_span`) are already active, so adding
+    // `MAX_LOCK_FREE_MODULE_SPANS` more brings total to `MAX_LOCK_FREE_MODULE_SPANS + 2`.
+    let mut extra = Vec::with_capacity(MAX_LOCK_FREE_MODULE_SPANS);
+    for index in 0..MAX_LOCK_FREE_MODULE_SPANS {
         let base = 0x2_4000_0000usize + index * 0x1_0000;
         extra.push(nyxia_hle::seh::register_module_span(base, 0x1000));
     }
@@ -1434,6 +1479,8 @@ fn span_lookup_overflow_and_concurrent_dispatch() {
 fn span_lookup_higher_slot_survives_lower_slot_churn() {
     let _lock = test_lock();
     SPAN_CALLS.store(0, Ordering::SeqCst);
+    let _handler_span =
+        nyxia_hle::seh::register_module_span(span_handler as *const () as usize, 0x100);
 
     // Occupy lower slots first so `stable_span` lands at a higher slot index,
     // then drop the fillers so concurrent churn repeatedly mutates lower slots
@@ -1537,4 +1584,195 @@ fn host_exception_dispatch_guard_install_drop_and_deferred_exports() {
         resolve("RemoveVectoredContinueHandler").is_none(),
         "vectored continue exports are intentionally deferred"
     );
+}
+
+fn build_minimal_dll_pe64(image_base: u64) -> Vec<u8> {
+    // Minimal PE32+ DLL whose entry point returns TRUE (`mov eax, 1; ret`).
+    let code: &[u8] = &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
+    let mut pe = vec![0u8; 0x400];
+    pe[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes()); // MZ
+    pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+    pe[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes());
+    pe[0x96..0x98].copy_from_slice(&0x2022u16.to_le_bytes()); // IMAGE_FILE_DLL | EXECUTABLE_IMAGE
+    let opt = 0x98;
+    pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+    pe[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
+    pe[opt + 20..opt + 24].copy_from_slice(&0x1000u32.to_le_bytes()); // BaseOfCode
+    pe[opt + 24..opt + 32].copy_from_slice(&image_base.to_le_bytes());
+    pe[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+    pe[opt + 36..opt + 40].copy_from_slice(&0x0200u32.to_le_bytes()); // FileAlignment
+    pe[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+    pe[opt + 60..opt + 64].copy_from_slice(&0x0200u32.to_le_bytes()); // SizeOfHeaders
+    pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Subsystem
+    pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+    // DataDirectory[5] = IMAGE_DIRECTORY_ENTRY_BASERELOC (empty 8-byte block at RVA 0x1100)
+    // so the DLL can relocate to any host address cleanly on Windows and Linux.
+    pe[opt + 152..opt + 156].copy_from_slice(&0x1100u32.to_le_bytes());
+    pe[opt + 156..opt + 160].copy_from_slice(&8u32.to_le_bytes());
+    let sec = 0x188;
+    pe[sec..sec + 8].copy_from_slice(b".text\0\0\0");
+    pe[sec + 8..sec + 12].copy_from_slice(&0x0200u32.to_le_bytes());
+    pe[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    pe[sec + 16..sec + 20].copy_from_slice(&0x0200u32.to_le_bytes());
+    pe[sec + 20..sec + 24].copy_from_slice(&0x0200u32.to_le_bytes());
+    pe[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    pe[0x200..0x200 + code.len()].copy_from_slice(code);
+    // Empty IMAGE_BASE_RELOCATION block (VirtualAddress = 0x1000, SizeOfBlock = 8) at RVA 0x1100.
+    pe[0x300..0x304].copy_from_slice(&0x1000u32.to_le_bytes());
+    pe[0x304..0x308].copy_from_slice(&8u32.to_le_bytes());
+    pe
+}
+
+#[test]
+fn veh_skips_unmapped_handlers_and_scrubs_on_range_unload_and_teardown() {
+    let _lock = test_lock();
+    clear_all_veh_slots();
+    clear_events();
+
+    let mut handles = RemoveGuard::new();
+
+    // 1. Unmapped / unregistered handler addresses are skipped safely by both synthetic
+    //    RaiseException and vectored dispatch while valid registered-span handlers still run.
+    //    Use a 1-byte span at `record_1` so adjacent function `record_2` stays outside the span.
+    let valid_span = nyxia_hle::seh::register_module_span(record_1 as *const () as usize, 1);
+    let fault_span_base = 0x2_3100_0000usize;
+    let fault_span = nyxia_hle::seh::register_module_span(fault_span_base, 0x1000);
+    let unmapped_bogus = handles.add(register_vectored_exception_handler(
+        true,
+        0x0000_0000_DEAD_0000usize,
+    ));
+    let unregistered_fn = handles.add(register_vectored_exception_handler(
+        false,
+        record_2 as *const () as usize,
+    ));
+    let valid_handle = handles.add(register_vectored_exception_handler(
+        false,
+        record_1 as *const () as usize,
+    ));
+    assert_ne!(unmapped_bogus, 0);
+    assert_ne!(unregistered_fn, 0);
+    assert_ne!(valid_handle, 0);
+
+    let (result, events) = unsafe { synthetic_with_handler(0xE000_0830, 0, std::ptr::null(), 0) };
+    assert_eq!(result, EXCEPTION_CONTINUE_SEARCH);
+    assert_eq!(
+        events,
+        vec![1],
+        "unmapped and unregistered-span handlers must be skipped safely"
+    );
+
+    let mut record = new_record(EXCEPTION_BREAKPOINT, fault_span_base + 0x20);
+    let mut context = new_context(fault_span_base + 0x20);
+    let mut ptrs = ExceptionPointers {
+        exception_record: &raw mut record,
+        context_record: (&raw mut context).cast(),
+    };
+    clear_events();
+    let result = unsafe { dispatch_vectored_exception(&raw mut ptrs) };
+    assert_eq!(result, EXCEPTION_CONTINUE_SEARCH);
+    assert_eq!(take_events(), vec![1]);
+    drop(valid_span);
+    drop(fault_span);
+    clear_all_veh_slots();
+    handles.0.clear();
+
+    // 2. `clear_veh_handlers_in_range` boundary semantics and `clear_all_veh_slots`.
+    let range_base = 0x3_0000_1000usize;
+    let range_size = 0x2000usize;
+    let h_before = handles.add(register_vectored_exception_handler(false, range_base - 1));
+    let h_start = handles.add(register_vectored_exception_handler(false, range_base));
+    let h_end = handles.add(register_vectored_exception_handler(
+        false,
+        range_base + range_size - 1,
+    ));
+    let h_after = handles.add(register_vectored_exception_handler(
+        false,
+        range_base + range_size,
+    ));
+
+    assert_eq!(clear_veh_handlers_in_range(0, range_size), 0);
+    assert_eq!(clear_veh_handlers_in_range(range_base, 0), 0);
+    assert_eq!(clear_veh_handlers_in_range(usize::MAX - 8, 64), 0);
+    assert_eq!(clear_veh_handlers_in_range(range_base, range_size), 2);
+
+    assert!(!unregister_vectored_exception_handler(h_start));
+    assert!(!unregister_vectored_exception_handler(h_end));
+    assert!(unregister_vectored_exception_handler(h_before));
+    assert!(unregister_vectored_exception_handler(h_after));
+    handles.0.clear();
+
+    let h_keep = handles.add(register_vectored_exception_handler(false, 0x3_1000_0000));
+    assert_ne!(h_keep, 0);
+    clear_all_veh_slots();
+    assert!(!unregister_vectored_exception_handler(h_keep));
+    handles.0.clear();
+
+    // 3. Overlapping `HostExceptionDispatchGuard`s scrub `VEH_SLOTS` only on last-ref drop.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let g1 = HostExceptionDispatchGuard::install();
+        let g2 = HostExceptionDispatchGuard::install();
+        let h_session = register_vectored_exception_handler(false, 0x3_2000_0000);
+        assert_ne!(h_session, 0);
+        drop(g1);
+        // First drop must NOT clear slots while `g2` is still live.
+        let h_extra = register_vectored_exception_handler(false, 0x3_2000_0100);
+        assert_ne!(h_extra, 0);
+        assert!(unregister_vectored_exception_handler(h_extra));
+        drop(g2);
+        // Last drop must scrub remaining VEH slots.
+        assert!(
+            !unregister_vectored_exception_handler(h_session),
+            "last HostExceptionDispatchGuard drop must clear VEH_SLOTS"
+        );
+    }
+
+    // 4. `ModuleManager::free_library` and `unload_without_detach` scrub handlers in module span.
+    let tmp = TempDir::new("veh-module-unload");
+    let dll_bytes = build_minimal_dll_pe64(0x0000_0002_1800_0000);
+    fs::write(tmp.path().join("veh_mod.dll"), &dll_bytes).unwrap();
+    let ctx = make_ctx(tmp.path());
+    let _kernel_guard = KernelContext::enter(&ctx);
+
+    let img = unsafe { ctx.load_module("veh_mod.dll", None) }.unwrap();
+    let mod_base = img.base();
+    let mod_size = img.image_size();
+    let h_inside = register_vectored_exception_handler(false, mod_base + 0x1000);
+    let h_outside = handles.add(register_vectored_exception_handler(
+        false,
+        mod_base + mod_size + 0x1000,
+    ));
+    assert_ne!(h_inside, 0);
+    assert_ne!(h_outside, 0);
+
+    assert!(unsafe { ctx.modules().free_library(mod_base) }.unwrap());
+    assert!(
+        !unregister_vectored_exception_handler(h_inside),
+        "free_library must scrub VEH handlers inside the unloaded module range"
+    );
+    assert!(
+        unregister_vectored_exception_handler(h_outside),
+        "free_library must preserve VEH handlers outside the unloaded module range"
+    );
+    handles.forget(h_outside);
+
+    let img2 = unsafe { ctx.load_module("veh_mod.dll", None) }.unwrap();
+    let h_inside2 = register_vectored_exception_handler(false, img2.base() + 0x1000);
+    let h_outside2 = handles.add(register_vectored_exception_handler(
+        false,
+        img2.base() + img2.image_size() + 0x2000,
+    ));
+    ctx.modules().unload_without_detach();
+    assert!(
+        !unregister_vectored_exception_handler(h_inside2),
+        "unload_without_detach must scrub VEH handlers inside unloaded modules"
+    );
+    assert!(
+        unregister_vectored_exception_handler(h_outside2),
+        "unload_without_detach must preserve unrelated VEH handlers"
+    );
+    handles.forget(h_outside2);
 }

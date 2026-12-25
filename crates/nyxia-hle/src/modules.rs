@@ -863,6 +863,13 @@ impl ModuleManager {
             }
         }
 
+        for (_, image, _) in newly_loaded.iter().rev() {
+            crate::exception_dispatch::clear_veh_handlers_in_range(
+                image.base(),
+                image.image_size(),
+            );
+        }
+
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for (name, _, _) in newly_loaded.iter().rev() {
             guard.modules.remove(name);
@@ -1132,6 +1139,12 @@ impl ModuleManager {
         }
 
         if !to_detach.is_empty() {
+            for (_, image, _, _, _) in &to_detach {
+                crate::exception_dispatch::clear_veh_handlers_in_range(
+                    image.base(),
+                    image.image_size(),
+                );
+            }
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for (name, _, _, _, _) in &to_detach {
                 guard.modules.remove(name);
@@ -1229,6 +1242,12 @@ impl ModuleManager {
             guard.combined_exports = guard.base_exports.clone();
             guard.modules.drain().collect()
         };
+        for (_, rec) in &drained {
+            crate::exception_dispatch::clear_veh_handlers_in_range(
+                rec.image.base(),
+                rec.image.image_size(),
+            );
+        }
         drop(drained);
     }
 }
