@@ -364,6 +364,45 @@ pub fn unregister_vectored_exception_handler(handle: usize) -> bool {
     false
 }
 
+/// Clear all active guest vectored exception handler slots.
+///
+/// Invoked when the last [`HostExceptionDispatchGuard`] tears down host exception shims so
+/// stale guest handler pointers never outlive a session.
+pub fn clear_all_veh_slots() {
+    let _lock = VEH_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for slot in &VEH_SLOTS {
+        if slot.active.load(Ordering::Relaxed) {
+            clear_veh_slot(slot);
+        }
+    }
+}
+
+/// Clear all active guest vectored exception handlers whose entry point lies within
+/// `[base, base + image_size)`.
+///
+/// Returns the number of cleared slots. Called on module unload after detach callbacks run
+/// and before the module image is unmapped.
+pub fn clear_veh_handlers_in_range(base: usize, image_size: usize) -> usize {
+    if base == 0 || image_size == 0 {
+        return 0;
+    }
+    let _lock = VEH_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cleared = 0usize;
+    for slot in &VEH_SLOTS {
+        if slot.active.load(Ordering::Relaxed) {
+            let handler = slot.handler.load(Ordering::Relaxed);
+            if handler
+                .checked_sub(base)
+                .is_some_and(|offset| offset < image_size)
+            {
+                clear_veh_slot(slot);
+                cleared += 1;
+            }
+        }
+    }
+    cleared
+}
+
 #[derive(Clone, Copy)]
 struct VehEntry {
     handler: usize,
@@ -533,7 +572,10 @@ unsafe fn invoke_guest_veh_chain(exception_info: *mut ExceptionPointers) -> i32 
     };
     let snapshot = entries.get(..count).unwrap_or(&[]);
     for entry in snapshot {
-        if entry.handler == 0 || !crate::error::may_invoke_guest_callback(entry.handler) {
+        if entry.handler == 0
+            || !crate::error::may_invoke_guest_callback(entry.handler)
+            || crate::seh::lookup_module_base_for_pc_for_exception(entry.handler).is_none()
+        {
             continue;
         }
         // SAFETY: Registered guest VEH handlers follow `LONG (*)(PEXCEPTION_POINTERS)`.
@@ -1133,6 +1175,7 @@ fn uninstall_host_shims() {
     // entered just before the OS filter swap still chains the real previous host filter.
     // The next installation overwrites it with the newly captured previous filter.
     UEF_PHASE.store(UEF_PHASE_INACTIVE, Ordering::Release);
+    clear_all_veh_slots();
 }
 
 /// Reference-counted process-wide guard installing the Windows x64 host VEH and top-level
