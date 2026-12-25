@@ -1,0 +1,177 @@
+use serde::{Deserialize, Serialize};
+
+use crate::boot_cli::BootStage;
+
+use super::core::{
+    BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootGpuMilestonesSummary,
+    BootHleSummary, BootProbeStatus, GpuRuntimeKind,
+};
+use super::dstorage::{DStorageSummary, XboxExtSlotSummary};
+use super::execute_indirect::ExecuteIndirectSummary;
+use super::resources::{
+    FssmShaderCompilationSummary, HostResourcesSummary, ResourceMemoryProfileSummary,
+    UploadFlushSummary,
+};
+use super::telemetry::{PipelineCacheSummary, ShaderCacheSummary, VkPipelineFeedbackSummary};
+
+/// Privacy-safe summary entry for a single `--dump-frame-at <FRAME=PATH>` target.
+///
+/// Intentionally contains no host file path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FrameAtDumpSummary {
+    /// Requested minimum frame index (`FRAME` from `--dump-frame-at`).
+    pub(crate) target_frame: u64,
+    /// Whether this target was successfully persisted as a valid PNG.
+    pub(crate) dumped: bool,
+    /// Actual presented `frame_index` captured (`>= target_frame`), or `null` if not captured.
+    pub(crate) captured_frame_index: Option<u64>,
+    /// Pixel dimensions `[width, height]` of the captured frame, or `null` if not captured.
+    pub(crate) dimensions: Option<[u32; 2]>,
+}
+
+/// Deterministic, privacy-safe summary written by `--probe-summary-json <PATH>` (schema v1).
+///
+/// Field declaration order is the JSON serialization order. The summary intentionally contains
+/// only fixed enum tokens, requested numeric inputs, the VFS-internal entry path, counters, and
+/// elapsed time; no host paths, error strings, adapter names, addresses, handles, or raw logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BootProbeSummary {
+    /// Summary schema version (`BOOT_SUMMARY_SCHEMA_VERSION`).
+    pub(crate) schema_version: u32,
+    /// Requested boot-probe stage (`map`, `init`, or `entry`).
+    pub(crate) stage: BootStage,
+    /// Completed terminal status or `ERROR` on the CLI error path.
+    pub(crate) status: BootProbeStatus,
+    /// Guest exit code, present only for completed `EXITED` entry runs.
+    pub(crate) exit_code: Option<i32>,
+    /// Requested timeout value passed to the probe.
+    pub(crate) timeout_ms: u64,
+    /// Elapsed probe execution milliseconds (saturating conversion, the only varying field).
+    pub(crate) elapsed_ms: u64,
+    /// Resolved normalized VFS-internal entry executable path (`null` on `ERROR`).
+    pub(crate) entry: Option<String>,
+    /// Privacy-safe GPU runtime classification.
+    pub(crate) gpu_runtime: GpuRuntimeKind,
+    /// VEH fault counters (zeros for map/ERROR/non-Windows/non-x86_64).
+    pub(crate) faults: BootFaultSummary,
+    /// HLE trace summary.
+    pub(crate) hle: BootHleSummary,
+    /// D3D12 trace summary.
+    pub(crate) d3d12: BootD3d12Summary,
+    /// Total frames presented to the DXGI frame sink during the probe.
+    #[serde(default)]
+    pub(crate) frames_presented: u64,
+    /// Whether `--dump-first-frame` successfully persisted frame #0 as a valid PNG.
+    #[serde(default)]
+    pub(crate) first_frame_dumped: bool,
+    /// Pixel dimensions `[width, height]` of the dumped first frame, or `null` if none was dumped.
+    #[serde(default)]
+    pub(crate) first_frame_dimensions: Option<[u32; 2]>,
+    /// Whether `--dump-first-nonblack-frame` successfully persisted a non-black frame as a valid PNG.
+    #[serde(default)]
+    pub(crate) first_nonblack_frame_dumped: bool,
+    /// Pixel dimensions `[width, height]` of the dumped first non-black frame, or `null` if none was dumped.
+    #[serde(default)]
+    pub(crate) first_nonblack_frame_dimensions: Option<[u32; 2]>,
+    /// Zero-based presented frame index of the dumped first non-black frame, or `null` if none was dumped.
+    #[serde(default)]
+    pub(crate) first_nonblack_frame_index: Option<u64>,
+    /// Whether `--dump-last-frame` successfully persisted the final presented frame as a valid PNG.
+    #[serde(default)]
+    pub(crate) last_frame_dumped: bool,
+    /// Pixel dimensions `[width, height]` of the dumped final frame, or `null` if none was dumped.
+    #[serde(default)]
+    pub(crate) last_frame_dimensions: Option<[u32; 2]>,
+    /// Presented `frame_index` of the dumped final frame, or `null` if none was dumped.
+    #[serde(default)]
+    pub(crate) last_frame_index: Option<u64>,
+    /// Per-target privacy-safe outcomes for `--dump-frame-at <FRAME=PATH>` (no host file paths).
+    #[serde(default)]
+    pub(crate) frame_at_dumps: Vec<FrameAtDumpSummary>,
+    /// GPU execution milestone counters observed during the probe.
+    #[serde(default)]
+    pub(crate) gpu_milestones: BootGpuMilestonesSummary,
+    /// Live, peak, and cumulative host resource telemetry (`null` when no session host is active).
+    #[serde(default)]
+    pub(crate) host_resources: Option<HostResourcesSummary>,
+    /// `NOBC+FSSM` shader compilation counters by strict vs fallback policy during the probe.
+    #[serde(default)]
+    pub(crate) fssm_shader_compilation: FssmShaderCompilationSummary,
+    /// Mapped upload buffer flush telemetry counters observed during the probe.
+    #[serde(default)]
+    pub(crate) upload_flush: UploadFlushSummary,
+    /// Guest resource lifecycle/residency and CPU shadow memory profile observed during the probe.
+    #[serde(default)]
+    pub(crate) resource_memory_profile: ResourceMemoryProfileSummary,
+    /// Per-action-kind `ExecuteIndirect` recorded and rejected counts observed during the probe.
+    #[serde(default)]
+    pub(crate) execute_indirect: ExecuteIndirectSummary,
+    /// Sanitized (`slot` + `calls` only) Xbox command-list discovery slot counts observed during
+    /// the probe, sorted descending by `calls` then ascending by `slot`.
+    #[serde(default)]
+    pub(crate) xbox_cmdlist_ext_slots: Vec<XboxExtSlotSummary>,
+    /// DirectStorage completion-mechanism and BCPack telemetry observed during the probe.
+    #[serde(default)]
+    pub(crate) dstorage: DStorageSummary,
+    /// Privacy-safe `VkPipelineCache` initialization diagnostics (omitted when `--pipeline-cache` was not supplied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pipeline_cache: Option<PipelineCacheSummary>,
+    /// Privacy-safe persistent SPIR-V `ShaderCache` diagnostics (omitted when no shader cache path was active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shader_cache: Option<ShaderCacheSummary>,
+    /// Driver-side `VkPipelineCreationFeedback` and split mesh physical pipeline metrics captured
+    /// from concrete `VkHost::pipeline_metrics()` (omitted when no `VkHost` is active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) vk_pipeline_feedback: Option<VkPipelineFeedbackSummary>,
+}
+
+impl BootProbeSummary {
+    /// Construct the `ERROR`-status summary used when the probe returns an error to the CLI.
+    pub(crate) fn error(
+        stage: BootStage,
+        timeout_ms: u64,
+        elapsed_ms: u64,
+        trace_hle_requested: bool,
+        d3d12_trace_enabled: bool,
+    ) -> Self {
+        Self {
+            schema_version: BOOT_SUMMARY_SCHEMA_VERSION,
+            stage,
+            status: BootProbeStatus::Error,
+            exit_code: None,
+            timeout_ms,
+            elapsed_ms,
+            entry: None,
+            gpu_runtime: GpuRuntimeKind::Unknown,
+            faults: BootFaultSummary::default(),
+            hle: BootHleSummary {
+                trace_requested: trace_hle_requested,
+                recent_calls_retained: 0,
+            },
+            d3d12: BootD3d12Summary {
+                trace_enabled: d3d12_trace_enabled,
+            },
+            frames_presented: 0,
+            first_frame_dumped: false,
+            first_frame_dimensions: None,
+            first_nonblack_frame_dumped: false,
+            first_nonblack_frame_dimensions: None,
+            first_nonblack_frame_index: None,
+            last_frame_dumped: false,
+            last_frame_dimensions: None,
+            last_frame_index: None,
+            frame_at_dumps: Vec::new(),
+            gpu_milestones: BootGpuMilestonesSummary::default(),
+            host_resources: None,
+            fssm_shader_compilation: FssmShaderCompilationSummary::default(),
+            upload_flush: UploadFlushSummary::default(),
+            resource_memory_profile: ResourceMemoryProfileSummary::default(),
+            execute_indirect: ExecuteIndirectSummary::default(),
+            xbox_cmdlist_ext_slots: Vec::new(),
+            dstorage: DStorageSummary::default(),
+            pipeline_cache: None,
+            shader_cache: None,
+            vk_pipeline_feedback: None,
+        }
+    }
+}

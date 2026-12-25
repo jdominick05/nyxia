@@ -1,0 +1,43 @@
+//! Boot-probe verbosity rendering, structured summary JSON writer, and D3D12 trace env setup.
+
+mod core;
+mod dstorage;
+mod execute_indirect;
+mod io;
+mod probe;
+mod render;
+mod resources;
+mod telemetry;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use self::core::{
+    BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootGpuMilestonesSummary,
+    BootHleSummary, BootProbeStatus, BootVerbosity, D3D12_TRACE_ENV, GpuRuntimeKind,
+};
+#[allow(unused_imports)]
+pub(crate) use self::dstorage::{
+    DStorageBcPackModeSummary, DStorageSummary, XboxExtSlotSummary, dstorage_telemetry_delta,
+    xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
+};
+#[allow(unused_imports)]
+pub(crate) use self::execute_indirect::{
+    ExecuteIndirectKindSummary, ExecuteIndirectSummary, format_execute_indirect_summary,
+};
+pub(crate) use self::io::{ends_with_path_separator, write_bytes_atomic, write_summary_json};
+pub(crate) use self::probe::{BootProbeSummary, FrameAtDumpSummary};
+#[allow(unused_imports)]
+pub(crate) use self::render::{
+    apply_d3d12_trace_env, d3d12_trace_env_assignment, quiet_summary_line,
+    render_boot_probe_stdout, verbose_diagnostic_line,
+};
+pub(crate) use self::resources::{
+    FssmShaderCompilationSummary, HostResourcesSummary, ResourceCounterSummary,
+    ResourceMemoryProfileSummary, UploadFlushSummary,
+};
+#[allow(unused_imports)]
+pub(crate) use self::telemetry::{
+    PipelineCacheSummary, ShaderCacheSummary, VkPipelineFeedbackSummary, Wave67StderrTelemetry,
+    emit_wave67_telemetry_stderr, format_wave67_telemetry_stderr_lines,
+};

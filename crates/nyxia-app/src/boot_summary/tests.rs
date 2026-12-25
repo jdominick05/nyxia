@@ -1,0 +1,1352 @@
+use std::fs;
+use std::path::Path;
+
+use gantry_host::vkhost::PipelineCacheInitStatus;
+
+use crate::boot_cli::BootStage;
+use crate::pipeline_cache::PipelineCacheLoadOutcome;
+
+use super::io::{MAX_TEMP_ATTEMPTS, temp_sibling_path};
+use super::render::render_boot_summary_json;
+use super::*;
+
+fn sample_summary(
+    stage: BootStage,
+    status: BootProbeStatus,
+    exit_code: Option<i32>,
+    entry: Option<&str>,
+) -> BootProbeSummary {
+    BootProbeSummary {
+        schema_version: BOOT_SUMMARY_SCHEMA_VERSION,
+        stage,
+        status,
+        exit_code,
+        timeout_ms: 5000,
+        elapsed_ms: 17,
+        entry: entry.map(str::to_string),
+        gpu_runtime: GpuRuntimeKind::CpuOnlyHle,
+        faults: BootFaultSummary {
+            host_fault_logs: 1,
+            guest_faults: 2,
+            guest_breakpoints: 3,
+        },
+        hle: BootHleSummary {
+            trace_requested: true,
+            recent_calls_retained: 5,
+        },
+        d3d12: BootD3d12Summary {
+            trace_enabled: true,
+        },
+        frames_presented: 0,
+        first_frame_dumped: false,
+        first_frame_dimensions: None,
+        first_nonblack_frame_dumped: false,
+        first_nonblack_frame_dimensions: None,
+        first_nonblack_frame_index: None,
+        last_frame_dumped: false,
+        last_frame_dimensions: None,
+        last_frame_index: None,
+        frame_at_dumps: Vec::new(),
+        gpu_milestones: BootGpuMilestonesSummary::default(),
+        host_resources: None,
+        fssm_shader_compilation: FssmShaderCompilationSummary::default(),
+        upload_flush: UploadFlushSummary::default(),
+        resource_memory_profile: ResourceMemoryProfileSummary::default(),
+        execute_indirect: ExecuteIndirectSummary::default(),
+        xbox_cmdlist_ext_slots: Vec::new(),
+        dstorage: DStorageSummary::default(),
+        pipeline_cache: None,
+        shader_cache: None,
+        vk_pipeline_feedback: None,
+    }
+}
+
+fn sorted_object_keys(value: &serde_json::Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .expect("JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn summary_json_schema_statuses_and_key_order() {
+    let cases = [
+        (
+            BootStage::Map,
+            BootProbeStatus::MapOk,
+            None,
+            Some("app.exe"),
+            "map",
+            "MAP_OK",
+        ),
+        (
+            BootStage::Init,
+            BootProbeStatus::InitOk,
+            None,
+            Some("bin/app.exe"),
+            "init",
+            "INIT_OK",
+        ),
+        (
+            BootStage::Entry,
+            BootProbeStatus::Exited,
+            Some(42),
+            Some("app.exe"),
+            "entry",
+            "EXITED",
+        ),
+        (
+            BootStage::Entry,
+            BootProbeStatus::Timeout,
+            None,
+            Some("block_app.exe"),
+            "entry",
+            "TIMEOUT",
+        ),
+        (
+            BootStage::Entry,
+            BootProbeStatus::Faulted,
+            None,
+            Some("fault_app.exe"),
+            "entry",
+            "FAULTED",
+        ),
+    ];
+    for (stage, status, exit_code, entry, expected_stage, expected_status) in cases {
+        let summary = sample_summary(stage, status, exit_code, entry);
+        let json = render_boot_summary_json(&summary).unwrap();
+        assert!(json.ends_with('\n'), "missing trailing newline: {json}");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["stage"], expected_stage);
+        assert_eq!(value["status"], expected_status);
+        match exit_code {
+            Some(code) => assert_eq!(value["exit_code"], code),
+            None => assert!(value["exit_code"].is_null()),
+        }
+        assert_eq!(value["timeout_ms"], 5000);
+        assert_eq!(value["elapsed_ms"], 17);
+        assert_eq!(value["entry"], entry.unwrap());
+        assert_eq!(value["gpu_runtime"], "cpu_only_hle");
+        assert_eq!(value["faults"]["host_fault_logs"], 1);
+        assert_eq!(value["faults"]["guest_faults"], 2);
+        assert_eq!(value["faults"]["guest_breakpoints"], 3);
+        assert_eq!(value["hle"]["trace_requested"], true);
+        assert_eq!(value["hle"]["recent_calls_retained"], 5);
+        assert_eq!(value["d3d12"]["trace_enabled"], true);
+        assert_eq!(value["frames_presented"], 0);
+        assert_eq!(value["first_frame_dumped"], false);
+        assert!(value["first_frame_dimensions"].is_null());
+        assert_eq!(value["first_nonblack_frame_dumped"], false);
+        assert!(value["first_nonblack_frame_dimensions"].is_null());
+        assert!(value["first_nonblack_frame_index"].is_null());
+        assert_eq!(value["last_frame_dumped"], false);
+        assert!(value["last_frame_dimensions"].is_null());
+        assert!(value["last_frame_index"].is_null());
+        assert_eq!(value["frame_at_dumps"], serde_json::json!([]));
+        assert_eq!(value["gpu_milestones"]["successful_compute_psos"], 0);
+        assert_eq!(value["gpu_milestones"]["successful_graphics_psos"], 0);
+        assert_eq!(value["gpu_milestones"]["compute_dispatches"], 0);
+        assert_eq!(value["gpu_milestones"]["draw_calls"], 0);
+        assert_eq!(value["gpu_milestones"]["command_list_submissions"], 0);
+        assert_eq!(value["gpu_milestones"]["completed_gpu_submissions"], 0);
+        assert_eq!(value["gpu_milestones"]["presented_frames"], 0);
+        assert_eq!(value["gpu_milestones"]["draw_calls_attempted"], 0);
+        assert_eq!(value["gpu_milestones"]["draw_calls_rejected"], 0);
+        assert_eq!(value["gpu_milestones"]["compute_dispatches_attempted"], 0);
+        assert_eq!(value["gpu_milestones"]["compute_dispatches_rejected"], 0);
+        assert_eq!(value["gpu_milestones"]["execute_indirect_calls"], 0);
+        assert_eq!(value["gpu_milestones"]["render_target_clears"], 0);
+        assert_eq!(value["gpu_milestones"]["cmdlist_close_errors"], 0);
+        assert_eq!(value["gpu_milestones"]["cmdlist_reset_errors"], 0);
+        assert!(value["host_resources"].is_null());
+        assert_eq!(value["fssm_shader_compilation"]["strict_ok"], 0);
+        assert_eq!(value["fssm_shader_compilation"]["approx_fallback_ok"], 0);
+        assert_eq!(value["fssm_shader_compilation"]["bvh_stub_fallback_ok"], 0);
+        assert_eq!(
+            value["fssm_shader_compilation"]["approx_and_bvh_stub_ok"],
+            0
+        );
+        assert_eq!(
+            sorted_object_keys(&value),
+            vec![
+                "d3d12",
+                "dstorage",
+                "elapsed_ms",
+                "entry",
+                "execute_indirect",
+                "exit_code",
+                "faults",
+                "first_frame_dimensions",
+                "first_frame_dumped",
+                "first_nonblack_frame_dimensions",
+                "first_nonblack_frame_dumped",
+                "first_nonblack_frame_index",
+                "frame_at_dumps",
+                "frames_presented",
+                "fssm_shader_compilation",
+                "gpu_milestones",
+                "gpu_runtime",
+                "hle",
+                "host_resources",
+                "last_frame_dimensions",
+                "last_frame_dumped",
+                "last_frame_index",
+                "resource_memory_profile",
+                "schema_version",
+                "stage",
+                "status",
+                "timeout_ms",
+                "upload_flush",
+                "xbox_cmdlist_ext_slots",
+            ]
+        );
+        assert_eq!(
+            sorted_object_keys(&value["upload_flush"]),
+            vec![
+                "guest_va_sync_bytes",
+                "latency_buckets",
+                "max_submission_flush_buffers",
+                "max_submission_flush_bytes",
+                "max_submission_flush_us",
+                "shadow_bytes",
+                "submit_flush_calls",
+                "submit_flush_us",
+                "unmap_flush_calls",
+                "unmap_flush_us",
+                "upload_flush_buffers",
+                "upload_flush_bytes",
+                "upload_flush_calls",
+                "upload_flush_skipped_clean",
+                "upload_flush_us",
+                "worst_flush_buffers",
+                "worst_flush_bytes",
+                "worst_flush_us",
+                "worst_single_buffer_bytes",
+            ]
+        );
+        assert_eq!(
+            sorted_object_keys(&value["resource_memory_profile"]),
+            vec![
+                "buffer_cpu_shadow_bytes",
+                "buffer_cpu_shadow_peak_bytes",
+                "buffers_created",
+                "buffers_destroyed",
+                "buffers_live_bytes",
+                "buffers_peak_bytes",
+                "reserved_created",
+                "reserved_destroyed",
+                "texture_cpu_shadow_bytes",
+                "texture_cpu_shadow_peak_bytes",
+                "textures_created",
+                "textures_destroyed",
+                "textures_live_bytes",
+                "textures_peak_bytes",
+            ]
+        );
+        assert_eq!(
+            sorted_object_keys(&value["execute_indirect"]),
+            vec![
+                "dispatch",
+                "dispatch_mesh",
+                "dispatch_rays",
+                "draw",
+                "draw_indexed",
+                "unknown",
+                "xbox_ext",
+            ]
+        );
+        assert_eq!(value["xbox_cmdlist_ext_slots"], serde_json::json!([]));
+        assert_eq!(
+            sorted_object_keys(&value["dstorage"]),
+            vec![
+                "bcpack_distinct_destinations",
+                "bcpack_distinct_destinations_saturated",
+                "bcpack_modes",
+                "event_enqueued",
+                "event_failed",
+                "event_signaled",
+                "signal_enqueued",
+                "signal_failed",
+                "signal_signaled",
+                "status_completed_err",
+                "status_completed_ok",
+                "status_enqueued",
+            ]
+        );
+        assert_eq!(
+            sorted_object_keys(&value["fssm_shader_compilation"]),
+            vec![
+                "approx_and_bvh_stub_ok",
+                "approx_fallback_ok",
+                "bvh_stub_fallback_ok",
+                "strict_ok",
+            ]
+        );
+        assert_eq!(
+            sorted_object_keys(&value["gpu_milestones"]),
+            vec![
+                "cmdlist_close_errors",
+                "cmdlist_reset_errors",
+                "command_list_submissions",
+                "completed_gpu_submissions",
+                "compute_dispatches",
+                "compute_dispatches_attempted",
+                "compute_dispatches_rejected",
+                "draw_calls",
+                "draw_calls_attempted",
+                "draw_calls_rejected",
+                "execute_indirect_calls",
+                "host_pipeline_create_us_compute",
+                "host_pipeline_create_us_graphics",
+                "host_pipeline_create_us_mesh",
+                "inline_va_dispatches_skipped",
+                "inline_va_draws_skipped",
+                "mesh_draws_recorded",
+                "mesh_draws_skipped",
+                "mesh_pso_binds",
+                "mesh_pso_unique_as_hashes",
+                "mesh_pso_unique_ms_hashes",
+                "presented_frames",
+                "pso_bound_unique_compute",
+                "pso_bound_unique_graphics",
+                "pso_bound_unique_mesh",
+                "pso_created_total_compute",
+                "pso_created_total_graphics",
+                "pso_created_total_mesh",
+                "pso_deferred_create_errors",
+                "pso_demand_compile_count",
+                "pso_demand_compile_hist_buckets",
+                "pso_demand_compile_us_max",
+                "pso_demand_compile_us_total",
+                "pso_materialized_compute",
+                "pso_materialized_graphics",
+                "pso_materialized_mesh",
+                "pso_prewarm_completed",
+                "pso_prewarm_deduped_or_already_ready",
+                "pso_prewarm_dropped",
+                "pso_prewarm_enqueued",
+                "pso_prewarm_failed",
+                "pso_stream_rejects",
+                "pso_stream_rejects_amp_mesh",
+                "pso_stream_rejects_depth_bounds",
+                "pso_stream_rejects_mesh_only",
+                "pso_stream_rejects_mesh_stage",
+                "pso_stream_rejects_missing_ps",
+                "pso_unique_canonical_compute",
+                "pso_unique_canonical_graphics",
+                "pso_unique_canonical_mesh",
+                "render_target_clears",
+                "shader_translate_us_compute",
+                "shader_translate_us_graphics",
+                "shader_translate_us_mesh",
+                "successful_compute_psos",
+                "successful_graphics_psos",
+                "successful_mesh_psos",
+                "unavailable_pso_dispatches_skipped",
+                "unavailable_pso_draws_skipped",
+                "unavailable_psos_created",
+                "unbounded_psb_bitcast_dispatches_skipped",
+                "unbounded_psb_bitcast_draws_skipped",
+                "usage_journal_loaded",
+                "usage_journal_matched_on_create",
+                "usage_journal_prewarm_enqueued",
+                "usage_journal_prewarmed_before_bind",
+                "usage_journal_prewarmed_unused",
+                "usage_journal_unexpected_demand_compiles",
+            ]
+        );
+        assert_eq!(
+            sorted_object_keys(&value["faults"]),
+            vec!["guest_breakpoints", "guest_faults", "host_fault_logs"]
+        );
+        assert_eq!(
+            sorted_object_keys(&value["hle"]),
+            vec!["recent_calls_retained", "trace_requested"]
+        );
+        assert_eq!(sorted_object_keys(&value["d3d12"]), vec!["trace_enabled"]);
+    }
+
+    // ERROR summary constructor fields.
+    let err = BootProbeSummary::error(BootStage::Entry, 300, 9, true, true);
+    let err_json = render_boot_summary_json(&err).unwrap();
+    let err_value: serde_json::Value = serde_json::from_str(&err_json).unwrap();
+    assert_eq!(err_value["schema_version"], 1);
+    assert_eq!(err_value["stage"], "entry");
+    assert_eq!(err_value["status"], "ERROR");
+    assert!(err_value["exit_code"].is_null());
+    assert!(err_value["entry"].is_null());
+    assert_eq!(err_value["timeout_ms"], 300);
+    assert_eq!(err_value["elapsed_ms"], 9);
+    assert_eq!(err_value["gpu_runtime"], "unknown");
+    assert_eq!(err_value["faults"]["host_fault_logs"], 0);
+    assert_eq!(err_value["faults"]["guest_faults"], 0);
+    assert_eq!(err_value["faults"]["guest_breakpoints"], 0);
+    assert_eq!(err_value["hle"]["trace_requested"], true);
+    assert_eq!(err_value["hle"]["recent_calls_retained"], 0);
+    assert_eq!(err_value["d3d12"]["trace_enabled"], true);
+    assert_eq!(err_value["frames_presented"], 0);
+    assert_eq!(err_value["first_frame_dumped"], false);
+    assert!(err_value["first_frame_dimensions"].is_null());
+    assert_eq!(err_value["first_nonblack_frame_dumped"], false);
+    assert!(err_value["first_nonblack_frame_dimensions"].is_null());
+    assert!(err_value["first_nonblack_frame_index"].is_null());
+    assert_eq!(err_value["last_frame_dumped"], false);
+    assert!(err_value["last_frame_dimensions"].is_null());
+    assert!(err_value["last_frame_index"].is_null());
+    assert_eq!(err_value["frame_at_dumps"], serde_json::json!([]));
+    assert_eq!(err_value["gpu_milestones"]["successful_compute_psos"], 0);
+    assert_eq!(err_value["gpu_milestones"]["successful_graphics_psos"], 0);
+    assert_eq!(err_value["gpu_milestones"]["compute_dispatches"], 0);
+    assert_eq!(err_value["gpu_milestones"]["draw_calls"], 0);
+    assert_eq!(err_value["gpu_milestones"]["command_list_submissions"], 0);
+    assert_eq!(err_value["gpu_milestones"]["completed_gpu_submissions"], 0);
+    assert_eq!(err_value["gpu_milestones"]["presented_frames"], 0);
+    assert!(err_value["host_resources"].is_null());
+    assert_eq!(err_value["fssm_shader_compilation"]["strict_ok"], 0);
+    assert_eq!(
+        err_value["fssm_shader_compilation"]["approx_fallback_ok"],
+        0
+    );
+    assert_eq!(
+        err_value["fssm_shader_compilation"]["bvh_stub_fallback_ok"],
+        0
+    );
+    assert_eq!(
+        err_value["fssm_shader_compilation"]["approx_and_bvh_stub_ok"],
+        0
+    );
+
+    // Legacy v1 JSON lacking the three additive frame fields still deserializes cleanly.
+    let legacy_json = r#"{
+  "schema_version": 1,
+  "stage": "map",
+  "status": "MAP_OK",
+  "exit_code": null,
+  "timeout_ms": 5000,
+  "elapsed_ms": 12,
+  "entry": "app.exe",
+  "gpu_runtime": "skipped_map_stage",
+  "faults": {
+    "host_fault_logs": 0,
+    "guest_faults": 0,
+    "guest_breakpoints": 0
+  },
+  "hle": {
+    "trace_requested": false,
+    "recent_calls_retained": 0
+  },
+  "d3d12": {
+    "trace_enabled": false
+  }
+}
+"#;
+    let legacy: BootProbeSummary = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.frames_presented, 0);
+    assert!(!legacy.first_frame_dumped);
+    assert_eq!(legacy.first_frame_dimensions, None);
+    assert!(!legacy.first_nonblack_frame_dumped);
+    assert_eq!(legacy.first_nonblack_frame_dimensions, None);
+    assert_eq!(legacy.first_nonblack_frame_index, None);
+    assert!(!legacy.last_frame_dumped);
+    assert_eq!(legacy.last_frame_dimensions, None);
+    assert_eq!(legacy.last_frame_index, None);
+    assert!(legacy.frame_at_dumps.is_empty());
+    assert_eq!(legacy.gpu_milestones, BootGpuMilestonesSummary::default());
+    assert_eq!(legacy.host_resources, None);
+    assert_eq!(
+        legacy.fssm_shader_compilation,
+        FssmShaderCompilationSummary::default()
+    );
+    assert_eq!(legacy.upload_flush, UploadFlushSummary::default());
+    assert_eq!(
+        legacy.resource_memory_profile,
+        ResourceMemoryProfileSummary::default()
+    );
+    assert_eq!(legacy.execute_indirect, ExecuteIndirectSummary::default());
+    assert!(legacy.xbox_cmdlist_ext_slots.is_empty());
+    assert_eq!(legacy.dstorage, DStorageSummary::default());
+
+    // Legacy v1 JSON with the original 7 gpu_milestones fields still deserializes cleanly.
+    let legacy_milestones_json = r#"{
+  "schema_version": 1,
+  "stage": "entry",
+  "status": "EXITED",
+  "exit_code": 0,
+  "timeout_ms": 5000,
+  "elapsed_ms": 12,
+  "entry": "app.exe",
+  "gpu_runtime": "cpu_only_hle",
+  "faults": {
+    "host_fault_logs": 0,
+    "guest_faults": 0,
+    "guest_breakpoints": 0
+  },
+  "hle": {
+    "trace_requested": false,
+    "recent_calls_retained": 0
+  },
+  "d3d12": {
+    "trace_enabled": false
+  },
+  "gpu_milestones": {
+    "successful_compute_psos": 1,
+    "successful_graphics_psos": 2,
+    "compute_dispatches": 3,
+    "draw_calls": 4,
+    "command_list_submissions": 5,
+    "completed_gpu_submissions": 5,
+    "presented_frames": 6
+  }
+}
+"#;
+    let legacy_m: BootProbeSummary = serde_json::from_str(legacy_milestones_json).unwrap();
+    assert_eq!(
+        legacy_m.gpu_milestones,
+        BootGpuMilestonesSummary {
+            successful_compute_psos: 1,
+            successful_graphics_psos: 2,
+            compute_dispatches: 3,
+            draw_calls: 4,
+            command_list_submissions: 5,
+            completed_gpu_submissions: 5,
+            presented_frames: 6,
+            ..BootGpuMilestonesSummary::default()
+        }
+    );
+
+    // Non-zero values for all 8 new gpu_milestones fields round-trip cleanly.
+    let mut rich = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(0),
+        Some("app.exe"),
+    );
+    rich.gpu_milestones = BootGpuMilestonesSummary {
+        successful_compute_psos: 1,
+        successful_graphics_psos: 2,
+        compute_dispatches: 3,
+        draw_calls: 4,
+        command_list_submissions: 5,
+        completed_gpu_submissions: 6,
+        presented_frames: 7,
+        draw_calls_attempted: 8,
+        draw_calls_rejected: 9,
+        compute_dispatches_attempted: 10,
+        compute_dispatches_rejected: 11,
+        execute_indirect_calls: 12,
+        render_target_clears: 13,
+        cmdlist_close_errors: 14,
+        cmdlist_reset_errors: 15,
+        unavailable_psos_created: 16,
+        unavailable_pso_draws_skipped: 17,
+        unavailable_pso_dispatches_skipped: 18,
+        inline_va_dispatches_skipped: 19,
+        inline_va_draws_skipped: 20,
+        unbounded_psb_bitcast_dispatches_skipped: 21,
+        unbounded_psb_bitcast_draws_skipped: 22,
+        pso_stream_rejects: 23,
+        pso_stream_rejects_mesh_stage: 24,
+        pso_stream_rejects_mesh_only: 27,
+        pso_stream_rejects_amp_mesh: 28,
+        pso_stream_rejects_depth_bounds: 25,
+        pso_stream_rejects_missing_ps: 26,
+        successful_mesh_psos: 29,
+        mesh_pso_unique_ms_hashes: 30,
+        mesh_pso_unique_as_hashes: 31,
+        mesh_pso_binds: 32,
+        mesh_draws_recorded: 33,
+        mesh_draws_skipped: 34,
+        shader_translate_us_graphics: 101,
+        shader_translate_us_mesh: 102,
+        shader_translate_us_compute: 103,
+        host_pipeline_create_us_graphics: 104,
+        host_pipeline_create_us_mesh: 105,
+        host_pipeline_create_us_compute: 106,
+        pso_created_total_graphics: 107,
+        pso_created_total_mesh: 108,
+        pso_created_total_compute: 109,
+        pso_unique_canonical_graphics: 110,
+        pso_unique_canonical_mesh: 111,
+        pso_unique_canonical_compute: 112,
+        pso_materialized_graphics: 113,
+        pso_materialized_mesh: 114,
+        pso_materialized_compute: 115,
+        pso_bound_unique_graphics: 116,
+        pso_bound_unique_mesh: 117,
+        pso_bound_unique_compute: 118,
+        pso_demand_compile_count: 7,
+        pso_demand_compile_us_total: 8_000,
+        pso_demand_compile_us_max: 3_000,
+        pso_demand_compile_hist_buckets: std::array::from_fn(|i| i as u64),
+        pso_deferred_create_errors: 2,
+        pso_prewarm_enqueued: 9,
+        pso_prewarm_completed: 5,
+        pso_prewarm_deduped_or_already_ready: 3,
+        pso_prewarm_dropped: 1,
+        pso_prewarm_failed: 0,
+        usage_journal_loaded: 40,
+        usage_journal_matched_on_create: 12,
+        usage_journal_prewarm_enqueued: 14,
+        usage_journal_prewarmed_before_bind: 10,
+        usage_journal_prewarmed_unused: 3,
+        usage_journal_unexpected_demand_compiles: 2,
+    };
+    let rich_json = render_boot_summary_json(&rich).unwrap();
+    let rich_decoded: BootProbeSummary = serde_json::from_str(&rich_json).unwrap();
+    assert_eq!(rich_decoded.gpu_milestones, rich.gpu_milestones);
+
+    // Non-zero values for upload_flush round-trip cleanly.
+    let mut with_upload = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(0),
+        Some("app.exe"),
+    );
+    with_upload.upload_flush = UploadFlushSummary {
+        upload_flush_calls: 10,
+        submit_flush_calls: 7,
+        unmap_flush_calls: 3,
+        upload_flush_buffers: 8,
+        upload_flush_bytes: 32768,
+        shadow_bytes: 28672,
+        guest_va_sync_bytes: 4096,
+        upload_flush_us: 42,
+        max_submission_flush_bytes: 8192,
+        max_submission_flush_buffers: 2,
+        max_submission_flush_us: 11,
+        upload_flush_skipped_clean: 4,
+        submit_flush_us: 30,
+        unmap_flush_us: 12,
+        latency_buckets: [5, 3, 1, 1, 0, 0],
+        worst_flush_us: 15_000,
+        worst_flush_bytes: 16_384,
+        worst_flush_buffers: 3,
+        worst_single_buffer_bytes: 8_192,
+    };
+    let upload_json = render_boot_summary_json(&with_upload).unwrap();
+    let upload_decoded: BootProbeSummary = serde_json::from_str(&upload_json).unwrap();
+    assert_eq!(upload_decoded.upload_flush, with_upload.upload_flush);
+
+    // All GPU runtime enum tokens serialize exactly.
+    for (kind, token) in [
+        (GpuRuntimeKind::Vulkan13, "vulkan_1_3"),
+        (GpuRuntimeKind::CpuOnlyHle, "cpu_only_hle"),
+        (GpuRuntimeKind::SkippedMapStage, "skipped_map_stage"),
+        (GpuRuntimeKind::Unknown, "unknown"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), token);
+        assert_eq!(kind.as_str(), token);
+    }
+
+    // Deterministic top-level field order for a fixed summary.
+    let fixed = render_boot_summary_json(&sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(42),
+        Some("app.exe"),
+    ))
+    .unwrap();
+    let positions: Vec<usize> = [
+        "schema_version",
+        "stage",
+        "status",
+        "exit_code",
+        "timeout_ms",
+        "elapsed_ms",
+        "entry",
+        "gpu_runtime",
+        "faults",
+        "hle",
+        "d3d12",
+        "frames_presented",
+        "first_frame_dumped",
+        "first_frame_dimensions",
+        "first_nonblack_frame_dumped",
+        "first_nonblack_frame_dimensions",
+        "first_nonblack_frame_index",
+        "last_frame_dumped",
+        "last_frame_dimensions",
+        "last_frame_index",
+        "frame_at_dumps",
+        "gpu_milestones",
+        "host_resources",
+        "fssm_shader_compilation",
+        "upload_flush",
+        "resource_memory_profile",
+        "execute_indirect",
+        "xbox_cmdlist_ext_slots",
+        "dstorage",
+    ]
+    .iter()
+    .map(|key| fixed.find(&format!("  \"{key}\":")).unwrap())
+    .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
+fn summary_json_escapes_weird_entry_and_excludes_host_paths() {
+    let weird_entry = "dir/weird\"name\\sub\nfile.exe";
+    let summary = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(42),
+        Some(weird_entry),
+    );
+    let json = render_boot_summary_json(&summary).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["entry"], weird_entry);
+    assert!(json.contains("\\\""), "quote not escaped: {json}");
+    assert!(json.contains("\\\\"), "backslash not escaped: {json}");
+    assert!(json.contains("\\n"), "newline not escaped: {json}");
+
+    // Host-side only test locals must never appear in summary JSON.
+    let host_temp_dir = std::env::temp_dir();
+    let host_archive_name = "synthetic-host-archive.szvd";
+    assert!(!json.contains(&host_temp_dir.to_string_lossy().to_string()));
+    assert!(!json.contains(host_archive_name));
+    assert!(!json.contains(".szvd"));
+    assert!(json.contains(weird_entry.split('"').next().unwrap()));
+}
+
+#[test]
+fn rendering_normal_quiet_verbose_and_error() {
+    let exited = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(42),
+        Some("app.exe"),
+    );
+    let report_with_newline = "Boot Probe (Stage: entry):\nStatus: EXITED\n";
+    let report_without_newline = "Boot Probe (Stage: entry):\nStatus: EXITED";
+
+    assert_eq!(
+        render_boot_probe_stdout(report_with_newline, &exited, BootVerbosity::Normal),
+        report_with_newline
+    );
+    assert_eq!(
+        render_boot_probe_stdout(report_without_newline, &exited, BootVerbosity::Normal),
+        report_without_newline
+    );
+    assert_eq!(
+        render_boot_probe_stdout(report_with_newline, &exited, BootVerbosity::Quiet),
+        "[nyxia-boot] stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms=17\n"
+    );
+    let footer = "[nyxia-boot] diagnostic stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms=17 gpu_runtime=cpu_only_hle host_fault_logs=1 guest_faults=2 guest_breakpoints=3 d3d12_trace_enabled=true hle_trace_requested=true hle_recent_calls_retained=5 frames_presented=0 first_frame_dumped=false\n";
+    assert_eq!(
+        render_boot_probe_stdout(report_with_newline, &exited, BootVerbosity::Verbose),
+        format!("{report_with_newline}{footer}")
+    );
+    assert_eq!(
+        render_boot_probe_stdout(report_without_newline, &exited, BootVerbosity::Verbose),
+        format!("{report_without_newline}\n{footer}")
+    );
+    assert_eq!(
+        render_boot_probe_stdout("", &exited, BootVerbosity::Verbose),
+        footer
+    );
+
+    let mut dumped = exited.clone();
+    dumped.frames_presented = 3;
+    dumped.first_frame_dumped = true;
+    dumped.first_frame_dimensions = Some([64, 32]);
+    let dumped_footer = "[nyxia-boot] diagnostic stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms=17 gpu_runtime=cpu_only_hle host_fault_logs=1 guest_faults=2 guest_breakpoints=3 d3d12_trace_enabled=true hle_trace_requested=true hle_recent_calls_retained=5 frames_presented=3 first_frame_dumped=true first_frame_dims=64x32\n";
+    assert_eq!(
+        render_boot_probe_stdout("", &dumped, BootVerbosity::Verbose),
+        dumped_footer
+    );
+
+    let mut dumped_nb = dumped.clone();
+    dumped_nb.first_nonblack_frame_dumped = true;
+    dumped_nb.first_nonblack_frame_dimensions = Some([64, 32]);
+    dumped_nb.first_nonblack_frame_index = Some(2);
+    let dumped_nb_footer = "[nyxia-boot] diagnostic stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms=17 gpu_runtime=cpu_only_hle host_fault_logs=1 guest_faults=2 guest_breakpoints=3 d3d12_trace_enabled=true hle_trace_requested=true hle_recent_calls_retained=5 frames_presented=3 first_frame_dumped=true first_frame_dims=64x32 first_nonblack_frame_dumped=true first_nonblack_frame_dims=64x32 first_nonblack_frame_index=2\n";
+    assert_eq!(
+        render_boot_probe_stdout("", &dumped_nb, BootVerbosity::Verbose),
+        dumped_nb_footer
+    );
+
+    let mut dumped_late = dumped_nb.clone();
+    dumped_late.last_frame_dumped = true;
+    dumped_late.last_frame_dimensions = Some([128, 64]);
+    dumped_late.last_frame_index = Some(42);
+    dumped_late.frame_at_dumps = vec![
+        FrameAtDumpSummary {
+            target_frame: 10,
+            dumped: true,
+            captured_frame_index: Some(12),
+            dimensions: Some([128, 64]),
+        },
+        FrameAtDumpSummary {
+            target_frame: 50,
+            dumped: false,
+            captured_frame_index: None,
+            dimensions: None,
+        },
+    ];
+    let dumped_late_footer = "[nyxia-boot] diagnostic stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms=17 gpu_runtime=cpu_only_hle host_fault_logs=1 guest_faults=2 guest_breakpoints=3 d3d12_trace_enabled=true hle_trace_requested=true hle_recent_calls_retained=5 frames_presented=3 first_frame_dumped=true first_frame_dims=64x32 first_nonblack_frame_dumped=true first_nonblack_frame_dims=64x32 first_nonblack_frame_index=2 last_frame_dumped=true last_frame_dims=128x64 last_frame_index=42 frame_at_dumped=1/2\n";
+    assert_eq!(
+        render_boot_probe_stdout("", &dumped_late, BootVerbosity::Verbose),
+        dumped_late_footer
+    );
+
+    // Timeout/Map omit exit_code and render exact field order.
+    let timeout = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Timeout,
+        None,
+        Some("block_app.exe"),
+    );
+    assert_eq!(
+        render_boot_probe_stdout("body", &timeout, BootVerbosity::Quiet),
+        "[nyxia-boot] stage=entry status=TIMEOUT timeout_ms=5000 elapsed_ms=17\n"
+    );
+    let faulted = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Faulted,
+        None,
+        Some("fault_app.exe"),
+    );
+    assert_eq!(
+        render_boot_probe_stdout("body", &faulted, BootVerbosity::Quiet),
+        "[nyxia-boot] stage=entry status=FAULTED timeout_ms=5000 elapsed_ms=17\n"
+    );
+    let map_ok = sample_summary(
+        BootStage::Map,
+        BootProbeStatus::MapOk,
+        None,
+        Some("app.exe"),
+    );
+    assert_eq!(
+        render_boot_probe_stdout("body", &map_ok, BootVerbosity::Quiet),
+        "[nyxia-boot] stage=map status=MAP_OK timeout_ms=5000 elapsed_ms=17\n"
+    );
+
+    // ERROR summary via constructor renders the quiet line without exit_code.
+    let error = BootProbeSummary::error(BootStage::Map, 5000, 9, true, true);
+    assert_eq!(
+        render_boot_probe_stdout("body", &error, BootVerbosity::Quiet),
+        "[nyxia-boot] stage=map status=ERROR timeout_ms=5000 elapsed_ms=9\n"
+    );
+}
+
+#[test]
+fn write_summary_json_creates_parents_replaces_and_cleans_up_on_failure() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nyxia-boot-summary-write-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Nested parent dirs are created; output ends with newline and parses.
+    let target = tmp.join("nested").join("deeper").join("summary.json");
+    let first = sample_summary(
+        BootStage::Map,
+        BootProbeStatus::MapOk,
+        None,
+        Some("app.exe"),
+    );
+    write_summary_json(&target, &first).unwrap();
+    assert!(target.exists());
+    let first_raw = fs::read_to_string(&target).unwrap();
+    assert!(first_raw.ends_with('\n'));
+    let first_value: serde_json::Value = serde_json::from_str(&first_raw).unwrap();
+    assert_eq!(first_value["status"], "MAP_OK");
+
+    // Second write atomically replaces the existing destination.
+    let second = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(42),
+        Some("bin/app.exe"),
+    );
+    write_summary_json(&target, &second).unwrap();
+    let second_raw = fs::read_to_string(&target).unwrap();
+    let second_value: serde_json::Value = serde_json::from_str(&second_raw).unwrap();
+    assert_eq!(second_value["status"], "EXITED");
+    assert_eq!(second_value["exit_code"], 42);
+    assert_eq!(second_value["entry"], "bin/app.exe");
+    assert!(!second_raw.contains("\"MAP_OK\""));
+    // No temp sibling left behind on success.
+    let parent = target.parent().unwrap();
+    assert!(fs::read_dir(parent).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".summary.json.tmp-")
+    }));
+
+    // Parent component that is a regular file fails cleanly without panicking.
+    let blocker = tmp.join("blocker");
+    fs::write(&blocker, b"not a directory").unwrap();
+    let blocked_target = blocker.join("out.json");
+    let err = write_summary_json(&blocked_target, &first).unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert!(!blocked_target.exists());
+
+    // Rename failure (destination is a directory) leaves no temp sibling.
+    let dir_target = tmp.join("target_dir");
+    fs::create_dir_all(&dir_target).unwrap();
+    let err = write_summary_json(&dir_target, &first).unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert!(dir_target.is_dir());
+    let leftover_tmp = fs::read_dir(&tmp)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .any(|name| name.starts_with(".target_dir.tmp-"));
+    assert!(
+        !leftover_tmp,
+        "temp sibling should be cleaned up on failure"
+    );
+
+    // Empty path and root/no-file-name paths are rejected with the exact message.
+    let err = write_summary_json(Path::new(""), &first).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("--probe-summary-json path must name a file"),
+        "{err}"
+    );
+    let err = write_summary_json(Path::new(std::path::MAIN_SEPARATOR_STR), &first).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("--probe-summary-json path must name a file"),
+        "{err}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn write_summary_json_retries_on_temp_collision_without_touching_existing_files() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nyxia-boot-summary-collision-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let target = tmp.join("out.json");
+    let file_name = target.file_name().unwrap();
+    let planted = temp_sibling_path(&target, file_name, 0);
+    let planted_retry = temp_sibling_path(&target, file_name, 1);
+    fs::write(&planted, b"pre-planted collision").unwrap();
+    fs::write(&planted_retry, b"pre-planted retry collision").unwrap();
+
+    let summary = sample_summary(
+        BootStage::Map,
+        BootProbeStatus::MapOk,
+        None,
+        Some("app.exe"),
+    );
+    write_summary_json(&target, &summary).unwrap();
+
+    assert_eq!(fs::read(&planted).unwrap(), b"pre-planted collision");
+    assert_eq!(
+        fs::read(&planted_retry).unwrap(),
+        b"pre-planted retry collision"
+    );
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+    assert_eq!(written["status"], "MAP_OK");
+    let planted_names: Vec<String> = [&planted, &planted_retry]
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let remaining_temp_names: Vec<String> = fs::read_dir(&tmp)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".out.json.tmp-"))
+        .collect();
+    assert_eq!(remaining_temp_names.len(), 2);
+    assert!(
+        remaining_temp_names
+            .iter()
+            .all(|name| planted_names.contains(name))
+    );
+
+    // Exhausting the bounded retry range fails closed without overwriting planted files.
+    let exhausted_target = tmp.join("exhaust.json");
+    let exhaust_name = exhausted_target.file_name().unwrap();
+    for attempt in 0..MAX_TEMP_ATTEMPTS {
+        let path = temp_sibling_path(&exhausted_target, exhaust_name, attempt);
+        fs::write(&path, format!("planted-{attempt}")).unwrap();
+    }
+    let err = write_summary_json(&exhausted_target, &summary).unwrap_err();
+    assert!(err.to_string().contains("after 32 attempts"), "{err}");
+    assert!(!exhausted_target.exists());
+    assert_eq!(
+        fs::read(temp_sibling_path(&exhausted_target, exhaust_name, 0)).unwrap(),
+        b"planted-0"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn write_summary_json_does_not_follow_planted_temp_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "nyxia-boot-summary-symlink-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let target = tmp.join("out.json");
+    let victim = tmp.join("victim.txt");
+    fs::write(&victim, b"victim original").unwrap();
+    let planted = temp_sibling_path(&target, target.file_name().unwrap(), 0);
+    symlink(&victim, &planted).unwrap();
+
+    let summary = sample_summary(
+        BootStage::Map,
+        BootProbeStatus::MapOk,
+        None,
+        Some("app.exe"),
+    );
+    write_summary_json(&target, &summary).unwrap();
+
+    assert_eq!(fs::read(&victim).unwrap(), b"victim original");
+    assert!(
+        fs::symlink_metadata(&planted)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+    assert_eq!(written["status"], "MAP_OK");
+    let planted_name = planted.file_name().unwrap().to_string_lossy().into_owned();
+    let remaining_temp_names: Vec<String> = fs::read_dir(&tmp)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".out.json.tmp-"))
+        .collect();
+    assert_eq!(remaining_temp_names, vec![planted_name]);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn d3d12_trace_env_assignment_is_pure() {
+    assert_eq!(d3d12_trace_env_assignment(false), None);
+    assert_eq!(
+        d3d12_trace_env_assignment(true),
+        Some(("NYXIA_TRACE_D3D12", "1"))
+    );
+    assert_eq!(D3D12_TRACE_ENV, "NYXIA_TRACE_D3D12");
+}
+
+#[test]
+fn write_bytes_atomic_syncs_rejects_trailing_separators_and_cleans_up() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nyxia-write-bytes-atomic-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    for bad in ["", "out/dir/", "out\\dir\\", "/"] {
+        let err =
+            write_bytes_atomic(Path::new(bad), b"abc", "--dump-first-frame", true).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--dump-first-frame path must name a file"),
+            "for {bad:?}: {err}"
+        );
+    }
+
+    let target = tmp.join("nested").join("payload.bin");
+    write_bytes_atomic(&target, b"frame-bytes", "--dump-first-frame", true).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"frame-bytes");
+    let parent = target.parent().unwrap();
+    assert!(fs::read_dir(parent).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".payload.bin.tmp-")
+    }));
+
+    let dir_target = tmp.join("existing_dir");
+    fs::create_dir_all(&dir_target).unwrap();
+    let err =
+        write_bytes_atomic(&dir_target, b"frame-bytes", "--dump-first-frame", true).unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert!(dir_target.is_dir());
+    assert!(fs::read_dir(&tmp).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".existing_dir.tmp-")
+    }));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn apply_d3d12_trace_env_false_only_reads_presence() {
+    let before = std::env::var_os(D3D12_TRACE_ENV).is_some();
+    assert_eq!(apply_d3d12_trace_env(false), before);
+    assert_eq!(std::env::var_os(D3D12_TRACE_ENV).is_some(), before);
+}
+
+#[test]
+fn pipeline_cache_summary_json_is_backward_compatible_and_privacy_safe() {
+    use gantry_host::vkhost::PipelineCacheRejectReason;
+
+    // Omitted when `None` (backward compatibility).
+    let without_cache = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(0),
+        Some("app.exe"),
+    );
+    let without_json = render_boot_summary_json(&without_cache).unwrap();
+    let without_value: serde_json::Value = serde_json::from_str(&without_json).unwrap();
+    assert!(without_value.get("pipeline_cache").is_none());
+    let decoded_without: BootProbeSummary = serde_json::from_str(&without_json).unwrap();
+    assert_eq!(decoded_without.pipeline_cache, None);
+
+    // Present with warm accepted status; omits optional reject_reason / vk_result.
+    let mut with_warm = without_cache.clone();
+    with_warm.pipeline_cache = Some(PipelineCacheSummary::from_init_status(
+        PipelineCacheInitStatus::Accepted {
+            supplied_bytes: 4096,
+            post_init_bytes: Some(4096),
+            empty_baseline_bytes: Some(52),
+        },
+        PipelineCacheLoadOutcome::Loaded,
+    ));
+    let warm_json = render_boot_summary_json(&with_warm).unwrap();
+    let warm_value: serde_json::Value = serde_json::from_str(&warm_json).unwrap();
+    let pc = &warm_value["pipeline_cache"];
+    assert_eq!(pc["status"], "accepted");
+    assert_eq!(pc["load_outcome"], "loaded");
+    assert_eq!(pc["supplied_bytes"], 4096);
+    assert_eq!(pc["post_init_bytes"], 4096);
+    assert_eq!(pc["empty_baseline_bytes"], 52);
+    assert_eq!(pc["driver_retained_data"], true);
+    assert_eq!(pc["replaced_with_empty"], false);
+    assert!(pc.get("reject_reason").is_none());
+    assert!(pc.get("vk_result").is_none());
+    let decoded_warm: BootProbeSummary = serde_json::from_str(&warm_json).unwrap();
+    assert_eq!(decoded_warm.pipeline_cache, with_warm.pipeline_cache);
+
+    // Header rejection round-trips `reject_reason`.
+    let mut with_header_reject = without_cache.clone();
+    with_header_reject.pipeline_cache = Some(PipelineCacheSummary::from_init_status(
+        PipelineCacheInitStatus::HeaderRejectedFallback {
+            supplied_bytes: 16,
+            reason: PipelineCacheRejectReason::UuidMismatch,
+            post_init_bytes: Some(52),
+        },
+        PipelineCacheLoadOutcome::Loaded,
+    ));
+    let header_json = render_boot_summary_json(&with_header_reject).unwrap();
+    let header_value: serde_json::Value = serde_json::from_str(&header_json).unwrap();
+    assert_eq!(
+        header_value["pipeline_cache"]["status"],
+        "header_rejected_fallback"
+    );
+    assert_eq!(
+        header_value["pipeline_cache"]["reject_reason"],
+        "uuid_mismatch"
+    );
+    assert!(header_value["pipeline_cache"].get("vk_result").is_none());
+    assert_eq!(header_value["pipeline_cache"]["replaced_with_empty"], true);
+    let decoded_header: BootProbeSummary = serde_json::from_str(&header_json).unwrap();
+    assert_eq!(
+        decoded_header.pipeline_cache,
+        with_header_reject.pipeline_cache
+    );
+
+    // Driver rejection round-trips `vk_result`.
+    let mut with_driver_reject = without_cache;
+    with_driver_reject.pipeline_cache = Some(PipelineCacheSummary::from_init_status(
+        PipelineCacheInitStatus::DriverRejectedFallback {
+            supplied_bytes: 2048,
+            vk_result: -1,
+            post_init_bytes: Some(52),
+        },
+        PipelineCacheLoadOutcome::Loaded,
+    ));
+    let driver_json = render_boot_summary_json(&with_driver_reject).unwrap();
+    let driver_value: serde_json::Value = serde_json::from_str(&driver_json).unwrap();
+    assert_eq!(
+        driver_value["pipeline_cache"]["status"],
+        "driver_rejected_fallback"
+    );
+    assert_eq!(driver_value["pipeline_cache"]["vk_result"], -1);
+    assert!(
+        driver_value["pipeline_cache"]
+            .get("reject_reason")
+            .is_none()
+    );
+    let decoded_driver: BootProbeSummary = serde_json::from_str(&driver_json).unwrap();
+    assert_eq!(
+        decoded_driver.pipeline_cache,
+        with_driver_reject.pipeline_cache
+    );
+
+    // Verify no host path leakage in serialized JSON.
+    let host_temp_dir = std::env::temp_dir().to_string_lossy().to_string();
+    for json in [&warm_json, &header_json, &driver_json] {
+        assert!(!json.contains(&host_temp_dir));
+        assert!(!json.contains("vk_pipeline_cache.bin"));
+    }
+}
+
+#[test]
+fn shader_cache_summary_json_is_backward_compatible_and_privacy_safe() {
+    let without = sample_summary(BootStage::Entry, BootProbeStatus::Exited, Some(0), None);
+    let without_value = serde_json::to_value(&without).expect("serialize without");
+    assert!(without_value.get("shader_cache").is_none());
+    let decoded_without: BootProbeSummary =
+        serde_json::from_value(without_value).expect("deserialize without");
+    assert_eq!(decoded_without.shader_cache, None);
+
+    let mut with_sc = sample_summary(BootStage::Entry, BootProbeStatus::Exited, Some(0), None);
+    let load = nyxia_d3d12::ShaderDiskCacheLoadOutcome {
+        status: nyxia_d3d12::ShaderDiskCacheLoadStatus::Loaded,
+        loaded_compiled: 4,
+        loaded_exceeded_budget: 1,
+        loaded_failed: 2,
+        file_bytes: 1024,
+    };
+    let stats = nyxia_d3d12::ShaderCacheStats {
+        loaded_compiled: 4,
+        loaded_exceeded_budget: 1,
+        loaded_failed: 2,
+        hits: 10,
+        misses: 3,
+        negative_hits: 2,
+        budget_hits: 1,
+        entries: 10,
+        dirty: false,
+    };
+    let save = nyxia_d3d12::ShaderDiskCacheSaveOutcome {
+        saved: true,
+        saved_entries: 10,
+        saved_bytes: 2048,
+        truncated_at_cap: false,
+    };
+    with_sc.shader_cache = Some(ShaderCacheSummary::from_outcomes(load, stats, Some(save)));
+    let sc_json = serde_json::to_string(&with_sc).expect("serialize with shader_cache");
+    let sc_value: serde_json::Value = serde_json::from_str(&sc_json).expect("parse");
+    let sc = &sc_value["shader_cache"];
+    assert_eq!(sc["load_outcome"], "loaded");
+    assert_eq!(sc["loaded_compiled"], 4);
+    assert_eq!(sc["loaded_exceeded_budget"], 1);
+    assert_eq!(sc["loaded_failed"], 2);
+    assert_eq!(sc["hits"], 10);
+    assert_eq!(sc["misses"], 3);
+    assert_eq!(sc["negative_hits"], 2);
+    assert_eq!(sc["budget_hits"], 1);
+    assert_eq!(sc["saved"], true);
+    assert_eq!(sc["saved_entries"], 10);
+    assert_eq!(sc["saved_bytes"], 2048);
+    assert!(!sc_json.contains(".spvcache"));
+    let decoded: BootProbeSummary =
+        serde_json::from_str(&sc_json).expect("round-trip shader_cache summary");
+    assert_eq!(decoded.shader_cache, with_sc.shader_cache);
+}
+
+#[test]
+fn vk_pipeline_feedback_summary_json_is_backward_compatible_and_privacy_safe() {
+    let without = sample_summary(BootStage::Entry, BootProbeStatus::Exited, Some(0), None);
+    let without_value = serde_json::to_value(&without).expect("serialize without");
+    assert!(without_value.get("vk_pipeline_feedback").is_none());
+    let decoded_without: BootProbeSummary =
+        serde_json::from_value(without_value).expect("deserialize without");
+    assert_eq!(decoded_without.vk_pipeline_feedback, None);
+
+    // Old JSON omitting `vk_pipeline_feedback` deserializes cleanly to defaults.
+    let legacy_json = r#"{
+  "schema_version": 1,
+  "stage": "entry",
+  "status": "EXITED",
+  "exit_code": 0,
+  "timeout_ms": 5000,
+  "elapsed_ms": 17,
+  "entry": "app.exe",
+  "gpu_runtime": "vulkan_1_3",
+  "faults": { "host_fault_logs": 0, "guest_faults": 0, "guest_breakpoints": 0 },
+  "hle": { "trace_requested": false, "recent_calls_retained": 0 },
+  "d3d12": { "trace_enabled": false }
+}"#;
+    let legacy: BootProbeSummary = serde_json::from_str(legacy_json).expect("deserialize legacy");
+    assert_eq!(legacy.vk_pipeline_feedback, None);
+
+    let metrics = gantry_host::vkhost::PipelineMetricsSnapshot {
+        physical_mesh_ok: 11,
+        physical_mesh_err: 2,
+        vk_create_mesh_pipelines_ns: 33_000,
+        feedback_valid_graphics: 44,
+        feedback_valid_mesh: 13,
+        feedback_valid_compute: 55,
+        feedback_cache_hit_graphics: 30,
+        feedback_cache_hit_mesh: 9,
+        feedback_cache_hit_compute: 40,
+        feedback_cache_miss_graphics: 14,
+        feedback_cache_miss_mesh: 4,
+        feedback_cache_miss_compute: 15,
+        feedback_base_accel_count: 6,
+        feedback_duration_ns_graphics: 120_000,
+        feedback_duration_ns_mesh: 29_000,
+        feedback_duration_ns_compute: 80_000,
+        ..Default::default()
+    };
+    let mut with_fb = without;
+    with_fb.vk_pipeline_feedback = Some(VkPipelineFeedbackSummary::from_metrics(metrics));
+    let fb_json = render_boot_summary_json(&with_fb).expect("serialize with feedback");
+    let fb_value: serde_json::Value = serde_json::from_str(&fb_json).expect("parse");
+    let fb = &fb_value["vk_pipeline_feedback"];
+    assert_eq!(fb["physical_mesh_ok"], 11);
+    assert_eq!(fb["physical_mesh_err"], 2);
+    assert_eq!(fb["vk_create_mesh_pipelines_ns"], 33_000);
+    assert_eq!(fb["feedback_valid_graphics"], 44);
+    assert_eq!(fb["feedback_valid_mesh"], 13);
+    assert_eq!(fb["feedback_valid_compute"], 55);
+    assert_eq!(fb["feedback_cache_hit_graphics"], 30);
+    assert_eq!(fb["feedback_cache_hit_mesh"], 9);
+    assert_eq!(fb["feedback_cache_hit_compute"], 40);
+    assert_eq!(fb["feedback_cache_miss_graphics"], 14);
+    assert_eq!(fb["feedback_cache_miss_mesh"], 4);
+    assert_eq!(fb["feedback_cache_miss_compute"], 15);
+    assert_eq!(fb["feedback_base_accel_count"], 6);
+    assert_eq!(fb["feedback_duration_ns_graphics"], 120_000);
+    assert_eq!(fb["feedback_duration_ns_mesh"], 29_000);
+    assert_eq!(fb["feedback_duration_ns_compute"], 80_000);
+    assert_eq!(
+        sorted_object_keys(fb),
+        vec![
+            "feedback_base_accel_count",
+            "feedback_cache_hit_compute",
+            "feedback_cache_hit_graphics",
+            "feedback_cache_hit_mesh",
+            "feedback_cache_miss_compute",
+            "feedback_cache_miss_graphics",
+            "feedback_cache_miss_mesh",
+            "feedback_duration_ns_compute",
+            "feedback_duration_ns_graphics",
+            "feedback_duration_ns_mesh",
+            "feedback_valid_compute",
+            "feedback_valid_graphics",
+            "feedback_valid_mesh",
+            "physical_mesh_err",
+            "physical_mesh_ok",
+            "vk_create_mesh_pipelines_ns",
+        ]
+    );
+    let decoded: BootProbeSummary =
+        serde_json::from_str(&fb_json).expect("round-trip vk_pipeline_feedback");
+    assert_eq!(decoded.vk_pipeline_feedback, with_fb.vk_pipeline_feedback);
+}
