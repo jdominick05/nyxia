@@ -1928,6 +1928,14 @@ pub(crate) struct StartupPipelineTracker {
     last_in_flight_at: Option<Instant>,
     /// Live count of host pipeline creations and shader translations currently in flight.
     in_flight_compiles: u64,
+    /// Highest `frames_presented` count observed so far this session.
+    last_frames_presented: u64,
+    /// Most recent instant at which `frames_presented` increased.
+    ///
+    /// Used at `frames_presented >= 2` so only actively advancing frames allow background host
+    /// prewarm to hand off to the compilation pill, while a frozen frame during a synchronous
+    /// compile retains full startup-screen protection.
+    last_frame_advance_at: Option<Instant>,
     frame_one_seen_at: Option<Instant>,
     /// Latched once the startup burst has gone idle after the first presented frame.
     startup_over: bool,
@@ -1955,6 +1963,8 @@ impl StartupPipelineTracker {
             last_pso_activity_at: None,
             last_in_flight_at: None,
             in_flight_compiles: 0,
+            last_frames_presented: 0,
+            last_frame_advance_at: None,
             frame_one_seen_at: None,
             startup_over: false,
             burst_base_count: 0,
@@ -1980,6 +1990,11 @@ impl StartupPipelineTracker {
 
     fn pso_activity_within(&self, now: Instant, window: Duration) -> bool {
         self.last_pso_activity_at
+            .is_some_and(|t| now.saturating_duration_since(t) < window)
+    }
+
+    fn frame_advanced_within(&self, now: Instant, window: Duration) -> bool {
+        self.last_frame_advance_at
             .is_some_and(|t| now.saturating_duration_since(t) < window)
     }
 
@@ -2053,11 +2068,14 @@ impl StartupPipelineTracker {
     /// screen's slow-shader notice).
     ///
     /// At `frames_presented == 0`, startup stays active until latched off. At
-    /// `frames_presented == 1`, any recent host/PSO activity, initial grace, or in-flight compile
-    /// keeps the startup screen visible so synchronous first-frame compiles never flash black.
-    /// Once `frames_presented >= 2`, only recent guest PSO preparation (`last_pso_activity_at`) or
-    /// initial grace keeps the startup screen visible so ongoing background prewarm hands off to
-    /// [`Self::compilation_pill`] instead of locking the modal over the live surface.
+    /// `frames_presented == 1` — or whenever `frames_presented >= 2` has stalled without advancing
+    /// within [`STARTUP_PIPELINE_ACTIVITY_WINDOW`] — any recent host/PSO activity, initial grace,
+    /// or in-flight compile keeps the startup screen visible so synchronous compiles never flash
+    /// a frozen or black frame. Once `frames_presented >= 2` is actively advancing within
+    /// [`STARTUP_PIPELINE_ACTIVITY_WINDOW`], only recent guest PSO preparation
+    /// (`last_pso_activity_at`) or initial grace keeps the startup screen visible so ongoing
+    /// background prewarm hands off to [`Self::compilation_pill`] instead of locking the modal
+    /// over the live surface.
     ///
     /// Startup ends (latched) the first time the startup barrier goes idle after the first
     /// presented frame; later bursts are reported through [`Self::compilation_pill`] instead.
@@ -2096,6 +2114,10 @@ impl StartupPipelineTracker {
             self.last_in_flight_at = Some(now);
         }
         self.in_flight_compiles = in_flight_compiles;
+        if frames_presented > self.last_frames_presented {
+            self.last_frames_presented = frames_presented;
+            self.last_frame_advance_at = Some(now);
+        }
         if frames_presented == 0 {
             return !self.startup_over;
         }
@@ -2107,12 +2129,14 @@ impl StartupPipelineTracker {
             && self.frame_one_seen_at.is_some_and(|t| {
                 now.saturating_duration_since(t) < STARTUP_PIPELINE_ACTIVITY_WINDOW
             });
-        let compiling = if frames_presented == 1 {
-            let recent_activity = self.activity_within(now, STARTUP_PIPELINE_ACTIVITY_WINDOW);
-            recent_activity || in_initial_grace || is_in_flight
-        } else {
+        let frames_advancing = frames_presented >= 2
+            && self.frame_advanced_within(now, STARTUP_PIPELINE_ACTIVITY_WINDOW);
+        let compiling = if frames_advancing {
             let recent_pso = self.pso_activity_within(now, STARTUP_PIPELINE_ACTIVITY_WINDOW);
             recent_pso || in_initial_grace
+        } else {
+            let recent_activity = self.activity_within(now, STARTUP_PIPELINE_ACTIVITY_WINDOW);
+            recent_activity || in_initial_grace || is_in_flight
         };
         if !compiling {
             self.startup_over = true;
@@ -2800,6 +2824,81 @@ mod tests {
         assert!(!should_show_startup_screen(
             &running, false, false, 121, compiling
         ));
+    }
+
+    #[test]
+    fn frame_two_plus_stalled_in_flight_compile_holds_startup_until_frames_resume() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let running = RuntimeState::Running {
+            adapter_name: "Test GPU".to_string(),
+        };
+
+        // Case (a): Frame 2 arrives with the last PSO advance, then stalls across and well past
+        // STARTUP_PIPELINE_ACTIVITY_WINDOW while a long synchronous compile stays in flight.
+        let mut tracker = StartupPipelineTracker::new();
+        assert!(tracker.update(0, 0, 1000, 0, t0));
+        assert!(tracker.update(1, 0, 1050, 0, t0 + ms(100)));
+        let t_stall = t0 + ms(500);
+        assert!(tracker.update(2, 5, 1100, 1, t_stall));
+
+        // Verify zero 1-tick gap across the exact window boundary and throughout the stall.
+        for delta in [
+            ms(1500),
+            STARTUP_PIPELINE_ACTIVITY_WINDOW - ms(1),
+            STARTUP_PIPELINE_ACTIVITY_WINDOW,
+            STARTUP_PIPELINE_ACTIVITY_WINDOW + ms(1),
+            ms(5000),
+        ] {
+            let now = t_stall + delta;
+            let compiling = tracker.update(2, 5, 1100, 1, now);
+            assert!(
+                compiling,
+                "stalled frame 2 with in-flight compile must hold startup at +{delta:?}"
+            );
+            assert!(should_show_startup_screen(
+                &running, false, false, 2, compiling
+            ));
+        }
+
+        // Once frames resume advancing while guest PSOs remain quiet and prewarm stays in flight,
+        // startup_over latches true and hands off immediately to the active full-opacity pill.
+        let t_resume = t_stall + ms(5500);
+        let compiling = tracker.update(3, 12, 1100, 2, t_resume);
+        assert!(!compiling);
+        let startup_visible = should_show_startup_screen(&running, false, false, 3, compiling);
+        assert!(!startup_visible);
+        let pill = tracker
+            .compilation_pill(t_resume)
+            .expect("pill takes over when frames resume");
+        assert!(pill.active);
+        assert_eq!(pill.fade_alpha, 1.0);
+        assert_eq!(
+            (
+                pill.created_in_burst,
+                pill.total_created,
+                pill.psos_prepared_in_burst,
+                pill.psos_prepared_total,
+            ),
+            (12, 12, 100, 100)
+        );
+        assert!(compilation_pill_visible(true, startup_visible, Some(pill)));
+
+        // Case (b): Frame 2 arrives at t0 with PSO at t0, stays frozen at 2 through +2.0s with
+        // in_flight > 0, then advances to frame 3 at +2.5s while PSO stays quiet and in_flight > 0.
+        let mut quick = StartupPipelineTracker::with_pso_baseline(0);
+        assert!(quick.update(2, 0, 10, 1, t0));
+        assert!(quick.update(2, 0, 10, 1, t0 + ms(1500)));
+        assert!(quick.update(2, 0, 10, 1, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
+        let handoff_at = t0 + ms(2500);
+        let compiling = quick.update(3, 4, 10, 1, handoff_at);
+        assert!(!compiling);
+        let handoff_pill = quick
+            .compilation_pill(handoff_at)
+            .expect("immediate handoff pill on frame 3");
+        assert!(handoff_pill.active);
+        assert_eq!(handoff_pill.fade_alpha, 1.0);
+        assert!(compilation_pill_visible(true, false, Some(handoff_pill)));
     }
 
     #[test]
