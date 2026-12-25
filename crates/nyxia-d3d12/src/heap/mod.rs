@@ -1,0 +1,42 @@
+//! `ID3D12DescriptorHeap` COM object and device CPU/GPU descriptor handle tables.
+
+mod descriptor_heap;
+mod encoding;
+mod memory_heap;
+mod registry;
+mod storage;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+pub(crate) use descriptor_heap::new_descriptor_heap;
+pub(crate) use descriptor_heap::new_descriptor_heap_with_last_synced;
+pub use descriptor_heap::{DescriptorHeapState, ID3D12DescriptorHeap, ID3D12DescriptorHeapVtbl};
+pub use encoding::{
+    DESCRIPTOR_HANDLE_INCREMENT, MAX_DESCRIPTOR_GPU_HANDLE_SLOTS, MAX_DESCRIPTOR_HEAP_DESCRIPTORS,
+    MAX_XBOX_DESC_TOKENS, XBOX_DESC_TOKEN_MAGIC, decode_gpu_handle, encode_gpu_handle,
+};
+#[allow(unused_imports)]
+pub(crate) use encoding::{
+    decode_xbox_desc_token, encode_xbox_desc_token, xbox_desc_token_checksum,
+};
+pub use memory_heap::{
+    ID3D12Heap, ID3D12HeapVtbl, MemoryHeapState, is_active_memory_heap, new_memory_heap,
+};
+pub(crate) use registry::RegistryInsertError;
+#[cfg(test)]
+pub(crate) use registry::new_test_heap_entry;
+pub use registry::{DeferredTextureViewReaper, DescriptorRegistry, ResolvedCpuDescriptor};
+#[allow(unused_imports)]
+pub(crate) use storage::CpuDescriptorSlotStorage;
+pub use storage::{CpuDescriptorSlot, HeapEntry, UavTextureSubresource};
+pub(crate) use storage::{
+    HeapCpuBacking, OwnedHeapBacking, try_alloc_descriptor_heap_backing_or_release,
+    try_alloc_descriptor_heap_last_synced, try_alloc_descriptor_heap_mirror,
+    try_alloc_descriptor_heap_storage,
+};
+#[cfg(test)]
+pub(crate) use storage::{
+    record_test_alloc_event, take_test_alloc_events, try_alloc_descriptor_heap_storage_or_release,
+};
