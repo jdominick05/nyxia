@@ -177,6 +177,7 @@ impl NyxiaApp {
 
             ui.add_space(10.0);
 
+            let mut packer_opts_changed = false;
             if self.packer_mode != PackerMode::Verify {
                 let is_pack = self.packer_mode == PackerMode::Pack;
                 packer_labeled_row(ui, palette, "Chunk size", |ui| {
@@ -197,8 +198,10 @@ impl NyxiaApp {
                                         theme::animated_segment_button(rt, active, palette),
                                     )
                                     .clicked()
+                                    && self.packer_chunk_kib != kib
                                 {
                                     self.packer_chunk_kib = kib;
+                                    packer_opts_changed = true;
                                 }
                             }
                         });
@@ -229,14 +232,21 @@ impl NyxiaApp {
                                 if ui
                                     .add(theme::animated_segment_button(rt, active, palette))
                                     .clicked()
+                                    && self.packer_zstd_level != lvl
                                 {
                                     self.packer_zstd_level = lvl;
+                                    packer_opts_changed = true;
                                 }
                             }
                         });
                     });
                     ui.add_space(8.0);
-                    ui.add(egui::Slider::new(&mut self.packer_zstd_level, 1..=19));
+                    if ui
+                        .add(egui::Slider::new(&mut self.packer_zstd_level, 1..=19))
+                        .changed()
+                    {
+                        packer_opts_changed = true;
+                    }
                 });
 
                 ui.add_space(4.0);
@@ -252,18 +262,28 @@ impl NyxiaApp {
             let show_align = self.packer_mode != PackerMode::Verify;
 
             packer_labeled_row(ui, palette, "Worker threads", |ui| {
-                ui.add(
-                    egui::DragValue::new(&mut self.packer_threads)
-                        .range(1..=nyxia_vfs::MAX_THREADS)
-                        .speed(0.25),
-                );
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.packer_threads)
+                            .range(1..=nyxia_vfs::MAX_THREADS)
+                            .speed(0.25),
+                    )
+                    .changed()
+                {
+                    packer_opts_changed = true;
+                }
                 if show_align {
                     ui.add_space(12.0);
-                    ui.checkbox(
-                        &mut self.packer_align_4k,
-                        theme::text_body("Align physical chunks to 4 KiB"),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if ui
+                        .checkbox(
+                            &mut self.packer_align_4k,
+                            theme::text_body("Align physical chunks to 4 KiB"),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .changed()
+                    {
+                        packer_opts_changed = true;
+                    }
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -281,6 +301,10 @@ impl NyxiaApp {
                     }
                 });
             });
+
+            if packer_opts_changed && !self.deterministic {
+                self.persist_config();
+            }
 
             if cancel_clicked {
                 self.jobs.cancel_active();
