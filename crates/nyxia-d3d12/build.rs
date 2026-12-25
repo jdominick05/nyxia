@@ -15,7 +15,13 @@ use build_fingerprint::{FINGERPRINT_DOMAIN, Sha256, hash_lockfile_scope};
 const TRANSLATOR_FILES: &[&str] = &[
     "src/shader.rs",
     "src/nobc_fssm",
+    "src/pipeline/spirv_meta/bounds_guard.rs",
+    "src/pipeline/spirv_meta/entry.rs",
     "src/pipeline/spirv_meta/fssm_va_rewrite.rs",
+    "src/pipeline/spirv_meta/parse.rs",
+    "src/pipeline/spirv_meta/provenance.rs",
+    "src/pipeline/spirv_meta/psb_analysis.rs",
+    "src/pipeline/spirv_meta/va_table_guard.rs",
     "src/dxbc",
     "src/dxil",
     "src/dxil_cfg",

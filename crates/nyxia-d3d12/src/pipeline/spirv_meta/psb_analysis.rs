@@ -893,7 +893,10 @@ fn analyze_psb_core(
                             }
                         }
                         OP_SHIFT_LEFT_LOGICAL | OP_SHIFT_RIGHT_LOGICAL if ops.len() == 4 => {
-                            let o = if matches!(const_shift_amount(ops[3]), Some(0 | 32)) {
+                            let shift = const_shift_amount(ops[3]);
+                            let o = if shift == Some(0)
+                                || (shift == Some(32) && int64_types.contains_key(&ops[0]))
+                            {
                                 origin_of(&origins, ops[2])
                             } else {
                                 AddrOrigin::UNROOTED

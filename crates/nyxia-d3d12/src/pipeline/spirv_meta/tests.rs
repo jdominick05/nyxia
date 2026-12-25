@@ -738,4 +738,33 @@ fn arithmetic_right_shift_nonzero_drops_provenance() {
         parse_compute_spirv_meta_with_roots(&shl8_sra8, Some(&params)).uses_unrooted_bda,
         "((addr << 8) >>a 8) must drop provenance"
     );
+
+    // 32-bit `Shl`/`Shr` by 32 must NOT inherit rooted origin (only 64-bit shift-by-32 does).
+    for (label, op) in [
+        ("u32_shl_32", OP_SHIFT_LEFT_LOGICAL),
+        ("u32_lshr_32", OP_SHIFT_RIGHT_LOGICAL),
+    ] {
+        let spv = build_shift_test_module(|w, ids| {
+            let shifted32 = ids.next_id;
+            let hi64 = ids.next_id + 1;
+            let lo64 = ids.next_id + 2;
+            let hi_sh = ids.next_id + 3;
+            let addr = ids.next_id + 4;
+            emit_inst(w, op, &[ids.ty_u32, shifted32, ids.uav_hi, ids.c_u32_32]);
+            emit_inst(w, OP_U_CONVERT, &[ids.ty_u64, hi64, shifted32]);
+            emit_inst(w, OP_U_CONVERT, &[ids.ty_u64, lo64, ids.uav_lo]);
+            emit_inst(
+                w,
+                OP_SHIFT_LEFT_LOGICAL,
+                &[ids.ty_u64, hi_sh, hi64, ids.c_u32_32],
+            );
+            emit_inst(w, OP_BITWISE_OR, &[ids.ty_u64, addr, hi_sh, lo64]);
+            addr
+        });
+        validate_spirv_if_available(label, &spv);
+        assert!(
+            parse_compute_spirv_meta_with_roots(&spv, Some(&params)).uses_unrooted_bda,
+            "{label}: 32-bit shift by 32 must drop provenance to UNROOTED"
+        );
+    }
 }
