@@ -1,0 +1,913 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use nyxia_os::{ALLOCATION_GRANULARITY, MemoryProtection, VirtualRegion};
+
+use crate::error::{HleError, HleResult};
+use crate::kernel::{
+    ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_SUCCESS,
+    KernelContext, MEM_COALESCE_PLACEHOLDERS, MEM_COMMIT, MEM_DECOMMIT, MEM_PHYSICAL,
+    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_RESERVE, set_last_error,
+};
+
+use super::allocation::{GuestAllocation, PageState};
+use super::helpers::{
+    align_down_usize, align_up_usize, is_readable_win32_protection, is_writable_win32_protection,
+    win32_to_memory_protection,
+};
+use super::state::{PinnedRange, VirtualAllocationInfo, VirtualRangePin};
+
+impl KernelContext {
+    /// Guest `VirtualAlloc` implementation backed by [`nyxia_os::HostMemory`].
+    ///
+    /// Returns the base virtual address on success, or `0` on failure.
+    pub fn virtual_alloc(
+        &self,
+        addr: usize,
+        size: usize,
+        alloc_type: u32,
+        win32_protect: u32,
+    ) -> usize {
+        if size == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(prot) = win32_to_memory_protection(win32_protect) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let wants_reserve = (alloc_type & MEM_RESERVE) != 0;
+        let wants_commit = (alloc_type & MEM_COMMIT) != 0;
+        if !wants_reserve && !wants_commit {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+
+        let page_size = self.memory.page_size();
+
+        if wants_reserve || addr == 0 {
+            let reserve_size = match align_up_usize(size, ALLOCATION_GRANULARITY) {
+                Some(s) => s,
+                None => {
+                    set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return 0;
+                }
+            };
+            let hint = if addr != 0 { Some(addr) } else { None };
+            let region = match self
+                .memory
+                .reserve_at(hint, reserve_size, ALLOCATION_GRANULARITY)
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return 0;
+                }
+            };
+            let base = region.base();
+            let host_size = region.size();
+            let write_watch = region.is_write_watched();
+            let page_count = host_size / page_size;
+            let mut piece = GuestAllocation {
+                region: VirtualRegion::from_raw(base, host_size, write_watch),
+                reservation_base: base,
+                is_placeholder: false,
+                was_placeholder: false,
+                is_physical: false,
+                xmem_flags: 0,
+                page_count,
+                runs: GuestAllocation::new_runs(page_count, PageState::UNCOMMITTED),
+                physical_runs: BTreeMap::new(),
+                page_size,
+            };
+
+            if wants_commit {
+                let commit_size = match align_up_usize(size, page_size) {
+                    Some(s) => s.min(host_size),
+                    None => {
+                        let _ = self.memory.free(region);
+                        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                        return 0;
+                    }
+                };
+                if self
+                    .memory
+                    .commit(&piece.region, 0, commit_size, prot)
+                    .is_err()
+                {
+                    let _ = self.memory.free(region);
+                    set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return 0;
+                }
+                let committed_pages = commit_size / page_size;
+                piece.set_range_state(
+                    0..committed_pages,
+                    PageState {
+                        committed: true,
+                        protection: win32_protect,
+                    },
+                );
+            }
+
+            let mut guard = self
+                .virtual_memory
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert_reservation_and_piece(region, piece);
+            set_last_error(ERROR_SUCCESS);
+            return base;
+        }
+
+        // Commit inside an existing guest reservation piece.
+        let mut guard = self
+            .virtual_memory
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let (target_base, reservation_base, page_start, page_end, is_placeholder) = {
+            let Some(alloc) = guard.find_containing(addr, size) else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return 0;
+            };
+            let base = alloc.region.base();
+            let page_start = align_down_usize(addr - base, alloc.page_size);
+            let page_end = match align_up_usize((addr - base) + size, alloc.page_size) {
+                Some(e) if e <= alloc.region.size() => e,
+                _ => {
+                    set_last_error(ERROR_INVALID_ADDRESS);
+                    return 0;
+                }
+            };
+            (
+                base,
+                alloc.reservation_base,
+                page_start,
+                page_end,
+                alloc.is_placeholder,
+            )
+        };
+        if is_placeholder {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return 0;
+        }
+        if (!is_readable_win32_protection(win32_protect)
+            && guard.has_overlapping_pin(target_base + page_start, target_base + page_end))
+            || (!is_writable_win32_protection(win32_protect)
+                && guard
+                    .has_overlapping_writable_pin(target_base + page_start, target_base + page_end))
+        {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return 0;
+        }
+        let Some(host_region) = guard.host_region_for(reservation_base) else {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return 0;
+        };
+        let host_offset = (target_base - reservation_base) + page_start;
+        let commit_len = page_end - page_start;
+        if self
+            .memory
+            .commit(&host_region, host_offset, commit_len, prot)
+            .is_err()
+        {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        let Some(alloc) = guard.allocations.get_mut(&target_base) else {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return 0;
+        };
+        let first_idx = page_start / alloc.page_size;
+        let last_idx = page_end / alloc.page_size;
+        alloc.set_range_state(
+            first_idx..last_idx,
+            PageState {
+                committed: true,
+                protection: win32_protect,
+            },
+        );
+        set_last_error(ERROR_SUCCESS);
+        target_base + page_start
+    }
+
+    /// Reserve a placeholder address range for `XMemVirtualAlloc` with
+    /// `MEM_RESERVE | MEM_RESERVE_PLACEHOLDER`.
+    ///
+    /// Placeholder pages are reserved and uncommitted (`PAGE_NOACCESS`) until replaced.
+    pub fn virtual_alloc_placeholder(&self, addr: usize, size: usize, xmem_flags: u64) -> usize {
+        if size == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if addr != 0 && !addr.is_multiple_of(ALLOCATION_GRANULARITY) {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(reserve_size) = align_up_usize(size, ALLOCATION_GRANULARITY) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        };
+        let hint = if addr != 0 { Some(addr) } else { None };
+        let region =
+            match self
+                .memory
+                .reserve_physical_at(hint, reserve_size, ALLOCATION_GRANULARITY)
+            {
+                Ok(region) => region,
+                Err(_) => {
+                    set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return 0;
+                }
+            };
+        let base = region.base();
+        let host_size = region.size();
+        let write_watch = region.is_write_watched();
+        let page_size = self.memory.page_size();
+        let piece = GuestAllocation::placeholder(
+            VirtualRegion::from_raw(base, host_size, write_watch),
+            base,
+            page_size,
+            xmem_flags,
+        );
+        let mut guard = self
+            .virtual_memory
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert_reservation_and_piece(region, piece);
+        set_last_error(ERROR_SUCCESS);
+        base
+    }
+
+    /// Reserve a `MEM_PHYSICAL` virtual address range suitable for real physical-page
+    /// aliasing via `XMemMapPhysicalPages` / `XMemMapPhysicalPagesScatter`.
+    ///
+    /// Pages start reserved and uncommitted (`PAGE_NOACCESS`) until physical pages are mapped.
+    pub fn virtual_alloc_physical(&self, addr: usize, size: usize, xmem_flags: u64) -> usize {
+        if size == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if addr != 0 && !addr.is_multiple_of(ALLOCATION_GRANULARITY) {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(reserve_size) = align_up_usize(size, ALLOCATION_GRANULARITY) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        };
+        let hint = if addr != 0 { Some(addr) } else { None };
+        let region =
+            match self
+                .memory
+                .reserve_physical_at(hint, reserve_size, ALLOCATION_GRANULARITY)
+            {
+                Ok(region) => region,
+                Err(_) => {
+                    set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return 0;
+                }
+            };
+        let base = region.base();
+        let host_size = region.size();
+        let write_watch = region.is_write_watched();
+        let page_size = self.memory.page_size();
+        let page_count = host_size / page_size;
+        let piece = GuestAllocation {
+            region: VirtualRegion::from_raw(base, host_size, write_watch),
+            reservation_base: base,
+            is_placeholder: false,
+            was_placeholder: false,
+            is_physical: true,
+            xmem_flags,
+            page_count,
+            runs: GuestAllocation::new_runs(page_count, PageState::UNCOMMITTED),
+            physical_runs: BTreeMap::new(),
+            page_size,
+        };
+        let mut guard = self
+            .virtual_memory
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert_reservation_and_piece(region, piece);
+        set_last_error(ERROR_SUCCESS);
+        base
+    }
+
+    /// Replace an exact placeholder piece for `XMemVirtualAlloc` with
+    /// `MEM_REPLACE_PLACEHOLDER`. Returns the base address on success, or `0` on failure.
+    pub fn virtual_replace_placeholder(
+        &self,
+        addr: usize,
+        size: usize,
+        alloc_type: u32,
+        win32_protect: u32,
+        xmem_flags: u64,
+    ) -> usize {
+        if addr == 0 || size == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let wants_commit = (alloc_type & MEM_COMMIT) != 0;
+        let prot = if wants_commit {
+            match win32_to_memory_protection(win32_protect) {
+                Some(prot) => prot,
+                None => {
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                }
+            }
+        } else {
+            MemoryProtection::NoAccess
+        };
+        let mut guard = self
+            .virtual_memory
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some((reservation_base, is_placeholder, region_base, region_size, page_size)) =
+            guard.allocations.get(&addr).map(|a| {
+                (
+                    a.reservation_base,
+                    a.is_placeholder,
+                    a.region.base(),
+                    a.region.size(),
+                    a.page_size,
+                )
+            })
+        else {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return 0;
+        };
+        if !is_placeholder || region_base != addr || region_size != size {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return 0;
+        }
+        let is_physical = (alloc_type & MEM_PHYSICAL) != 0 && !wants_commit;
+        if wants_commit {
+            let Some(host_region) = guard.host_region_for(reservation_base) else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return 0;
+            };
+            let host_offset = addr - reservation_base;
+            if self
+                .memory
+                .commit(&host_region, host_offset, size, prot)
+                .is_err()
+            {
+                set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return 0;
+            }
+        }
+        let Some(alloc) = guard.allocations.get_mut(&addr) else {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return 0;
+        };
+        if wants_commit {
+            let pages = size / page_size;
+            alloc.set_range_state(
+                0..pages,
+                PageState {
+                    committed: true,
+                    protection: win32_protect,
+                },
+            );
+        }
+        alloc.is_placeholder = false;
+        alloc.was_placeholder = true;
+        alloc.is_physical = is_physical;
+        alloc.xmem_flags = xmem_flags;
+        set_last_error(ERROR_SUCCESS);
+        addr
+    }
+
+    /// Query the tracked virtual memory region containing `addr`.
+    ///
+    /// Returns `(region_base, allocation_base, region_size, is_committed, win32_protect)`
+    /// for the contiguous sub-range of pages sharing the same commit state and protection.
+    #[must_use]
+    pub fn query_virtual_region(&self, addr: usize) -> Option<(usize, usize, usize, bool, u32)> {
+        let guard = self
+            .virtual_memory
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let alloc = guard.find_containing(addr, 1)?;
+        let base = alloc.region.base();
+        let page_idx = (addr - base) / alloc.page_size;
+        let (start_idx, end_idx, state) = alloc.run_at(page_idx);
+        let region_base = base + start_idx * alloc.page_size;
+        let region_size = (end_idx - start_idx) * alloc.page_size;
+        Some((
+            region_base,
+            base,
+            region_size,
+            state.committed,
+            state.protection,
+        ))
+    }
+
+    /// Query the full tracked `VirtualAlloc` allocation containing `addr`.
+    ///
+    /// Returns `None` when `addr` is outside every live guest allocation.
+    #[must_use]
+    pub fn query_virtual_allocation(&self, addr: usize) -> Option<VirtualAllocationInfo> {
+        let guard = self
+            .virtual_memory
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let alloc = guard.find_containing(addr, 1)?;
+        let base = alloc.region.base();
+        let page_idx = (addr - base) / alloc.page_size;
+        let (start_idx, end_idx, state) = alloc.run_at(page_idx);
+        let region_base = base + start_idx * alloc.page_size;
+        let region_size = (end_idx - start_idx) * alloc.page_size;
+        Some(VirtualAllocationInfo {
+            allocation_base: base,
+            allocation_size: alloc.region.size(),
+            region_base,
+            region_size,
+            committed: state.committed,
+            protection: state.protection,
+            is_physical: alloc.is_physical,
+        })
+    }
+
+    /// Pin `[addr .. addr + size)` if it is completely covered by non-placeholder committed,
+    /// CPU-readable guest virtual pages.
+    ///
+    /// While the returned [`VirtualRangePin`] is alive, `virtual_free` (`MEM_DECOMMIT` /
+    /// `MEM_RELEASE` / `MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER`) and `virtual_protect` calls that
+    /// revoke CPU readability fail closed with `ERROR_INVALID_ADDRESS` for any overlapping range.
+    #[must_use]
+    pub fn pin_virtual_range(&self, addr: usize, size: usize) -> Option<VirtualRangePin> {
+        self.pin_virtual_range_inner(addr, size, false)
+    }
+
+    /// Pin `[addr .. addr + size)` if it is completely covered by committed, CPU-writable guest
+    /// virtual pages.
+    ///
+    /// While the returned [`VirtualRangePin`] is alive, `virtual_free`, `virtual_protect`, and
+    /// `virtual_alloc` recommit calls that decommit, release, or revoke writability fail closed
+    /// with `ERROR_INVALID_ADDRESS` for any overlapping range.
+    #[must_use]
+    pub fn pin_virtual_range_writable(&self, addr: usize, size: usize) -> Option<VirtualRangePin> {
+        self.pin_virtual_range_inner(addr, size, true)
+    }
+
+    fn pin_virtual_range_inner(
+        &self,
+        addr: usize,
+        size: usize,
+        writable: bool,
+    ) -> Option<VirtualRangePin> {
+        if addr == 0 || size == 0 {
+            return None;
+        }
+        let end = addr.checked_add(size)?;
+        let mut guard = self
+            .virtual_memory
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cursor = addr;
+        while cursor < end {
+            let alloc = guard.find_containing(cursor, 1)?;
+            if alloc.is_placeholder {
+                return None;
+            }
+            let base = alloc.region.base();
+            let alloc_end = base.checked_add(alloc.region.size())?;
+            let chunk_end = end.min(alloc_end);
+            let first_page = (cursor - base) / alloc.page_size;
+            let last_page = (chunk_end - base).div_ceil(alloc.page_size);
+            let valid = if writable {
+                alloc.is_range_committed_and_writable(first_page..last_page)
+            } else {
+                alloc.is_range_committed_and_readable(first_page..last_page)
+            };
+            if !valid {
+                return None;
+            }
+            if chunk_end <= cursor {
+                return None;
+            }
+            cursor = chunk_end;
+        }
+        guard.next_pin_id = guard.next_pin_id.wrapping_add(1);
+        if guard.next_pin_id == 0 {
+            guard.next_pin_id = 1;
+        }
+        let pin_id = guard.next_pin_id;
+        guard.pinned_ranges.push(PinnedRange {
+            id: pin_id,
+            start: addr,
+            end,
+            writable,
+        });
+        Some(VirtualRangePin {
+            state: Arc::clone(&self.virtual_memory),
+            pin_id,
+        })
+    }
+
+    /// Guest `VirtualProtect` implementation returning the previous Win32 protection bits.
+    pub fn virtual_protect(&self, addr: usize, size: usize, new_protect: u32) -> HleResult<u32> {
+        if size == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return Err(HleError::InvalidArgument(
+                "VirtualProtect size must be non-zero".into(),
+            ));
+        }
+        let Some(prot) = win32_to_memory_protection(new_protect) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return Err(HleError::InvalidArgument(format!(
+                "unsupported Win32 protection {new_protect:#x}"
+            )));
+        };
+
+        let mut guard = self
+            .virtual_memory
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let (target_base, reservation_base, page_start, page_end, is_placeholder) = {
+            let Some(alloc) = guard.find_containing(addr, size) else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return Err(HleError::InvalidArgument(
+                    "address range does not belong to any guest allocation".into(),
+                ));
+            };
+            let base = alloc.region.base();
+            let page_start = align_down_usize(addr - base, alloc.page_size);
+            let page_end = align_up_usize((addr - base) + size, alloc.page_size)
+                .filter(|&e| e <= alloc.region.size())
+                .ok_or_else(|| {
+                    set_last_error(ERROR_INVALID_ADDRESS);
+                    HleError::InvalidArgument("VirtualProtect range overflow".into())
+                })?;
+            (
+                base,
+                alloc.reservation_base,
+                page_start,
+                page_end,
+                alloc.is_placeholder,
+            )
+        };
+        if is_placeholder {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return Err(HleError::InvalidArgument(
+                "cannot protect placeholder pages before replacement".into(),
+            ));
+        }
+        if !is_readable_win32_protection(new_protect)
+            && guard.has_overlapping_pin(target_base + page_start, target_base + page_end)
+        {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return Err(HleError::InvalidArgument(
+                "cannot revoke readability on a pinned guest allocation".into(),
+            ));
+        }
+        if !is_writable_win32_protection(new_protect)
+            && guard.has_overlapping_writable_pin(target_base + page_start, target_base + page_end)
+        {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return Err(HleError::InvalidArgument(
+                "cannot revoke writability on a writable-pinned guest allocation".into(),
+            ));
+        }
+        let Some(host_region) = guard.host_region_for(reservation_base) else {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return Err(HleError::InvalidArgument(
+                "host reservation missing for guest allocation".into(),
+            ));
+        };
+        let host_offset = (target_base - reservation_base) + page_start;
+        self.memory
+            .protect(&host_region, host_offset, page_end - page_start, prot)?;
+        let Some(alloc) = guard.allocations.get_mut(&target_base) else {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return Err(HleError::InvalidArgument(
+                "address range does not belong to any guest allocation".into(),
+            ));
+        };
+        let first_idx = page_start / alloc.page_size;
+        let last_idx = page_end / alloc.page_size;
+        let old = alloc.set_range_protection(first_idx..last_idx, new_protect);
+        set_last_error(ERROR_SUCCESS);
+        Ok(old)
+    }
+
+    /// Guest `VirtualFree` implementation (`MEM_RELEASE`, `MEM_DECOMMIT`, and placeholder
+    /// split/coalesce/free-back modifiers).
+    pub fn virtual_free(&self, addr: usize, size: usize, free_type: u32) -> bool {
+        let mut guard = self
+            .virtual_memory
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if free_type == MEM_RELEASE {
+            if size != 0 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return false;
+            }
+            let Some((alloc_base, alloc_size, reservation_base, is_physical, needs_decommit)) =
+                guard.allocations.get(&addr).map(|a| {
+                    (
+                        a.region.base(),
+                        a.region.size(),
+                        a.reservation_base,
+                        a.is_physical,
+                        a.has_committed_pages(),
+                    )
+                })
+            else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            };
+            let alloc_end = alloc_base + alloc_size;
+            if guard.has_overlapping_pin(alloc_base, alloc_end) {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            }
+            let is_last_piece = guard
+                .reservations
+                .get(&reservation_base)
+                .is_some_and(|r| r.piece_count <= 1);
+            if !is_last_piece {
+                let Some(host_region) = guard.host_region_for(reservation_base) else {
+                    set_last_error(ERROR_INVALID_ADDRESS);
+                    return false;
+                };
+                let host_offset = alloc_base - reservation_base;
+                if is_physical {
+                    if self
+                        .memory
+                        .unmap_physical(&host_region, host_offset, alloc_size)
+                        .is_err()
+                    {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    }
+                } else if needs_decommit
+                    && self
+                        .memory
+                        .decommit(&host_region, host_offset, alloc_size)
+                        .is_err()
+                {
+                    set_last_error(ERROR_INVALID_ADDRESS);
+                    return false;
+                }
+            }
+            let Some((_alloc, host_region_to_free)) = guard.remove_piece_and_release_if_last(addr)
+            else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            };
+            guard
+                .page_mapping_aliases
+                .clear_range(alloc_base as u64, alloc_end as u64);
+            self.purge_sync_primitives_in_range(alloc_base, alloc_end);
+            drop(guard);
+            if let Some(region) = host_region_to_free
+                && self.memory.free(region).is_err()
+            {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            }
+            set_last_error(ERROR_SUCCESS);
+            return true;
+        }
+
+        if free_type == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) {
+            let Some(alloc) = guard.allocations.get(&addr) else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            };
+            if alloc.region.base() != addr {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            }
+            if alloc.is_placeholder {
+                if size == 0
+                    || !size.is_multiple_of(ALLOCATION_GRANULARITY)
+                    || size >= alloc.region.size()
+                {
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    return false;
+                }
+                let total_size = alloc.region.size();
+                let reservation_base = alloc.reservation_base;
+                let page_size = alloc.page_size;
+                let xmem_flags = alloc.xmem_flags;
+                let write_watch = alloc.region.is_write_watched();
+                let upper_base = addr + size;
+
+                guard.allocations.remove(&addr);
+                guard.allocations.insert(
+                    addr,
+                    GuestAllocation::placeholder(
+                        VirtualRegion::from_raw(addr, size, write_watch),
+                        reservation_base,
+                        page_size,
+                        xmem_flags,
+                    ),
+                );
+                guard.allocations.insert(
+                    upper_base,
+                    GuestAllocation::placeholder(
+                        VirtualRegion::from_raw(upper_base, total_size - size, write_watch),
+                        reservation_base,
+                        page_size,
+                        xmem_flags,
+                    ),
+                );
+                if let Some(reservation) = guard.reservations.get_mut(&reservation_base) {
+                    reservation.piece_count = reservation.piece_count.saturating_add(1);
+                }
+                set_last_error(ERROR_SUCCESS);
+                return true;
+            }
+            if size == 0 && alloc.was_placeholder {
+                let total_size = alloc.region.size();
+                let reservation_base = alloc.reservation_base;
+                let is_physical = alloc.is_physical;
+                let needs_decommit = alloc.has_committed_pages();
+                if guard.has_overlapping_pin(addr, addr + total_size) {
+                    set_last_error(ERROR_INVALID_ADDRESS);
+                    return false;
+                }
+                let Some(host_region) = guard.host_region_for(reservation_base) else {
+                    set_last_error(ERROR_INVALID_ADDRESS);
+                    return false;
+                };
+                let host_offset = addr - reservation_base;
+                if is_physical {
+                    if self
+                        .memory
+                        .unmap_physical(&host_region, host_offset, total_size)
+                        .is_err()
+                    {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    }
+                } else if needs_decommit
+                    && self
+                        .memory
+                        .decommit(&host_region, host_offset, total_size)
+                        .is_err()
+                {
+                    set_last_error(ERROR_INVALID_ADDRESS);
+                    return false;
+                }
+                if let Some(alloc_mut) = guard.allocations.get_mut(&addr) {
+                    alloc_mut.reset_uncommitted();
+                    alloc_mut.is_placeholder = true;
+                    alloc_mut.was_placeholder = false;
+                    alloc_mut.is_physical = false;
+                }
+                guard
+                    .page_mapping_aliases
+                    .clear_range(addr as u64, (addr + total_size) as u64);
+                set_last_error(ERROR_SUCCESS);
+                return true;
+            }
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+
+        if free_type == (MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) {
+            if size == 0 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return false;
+            }
+            let Some(first) = guard.allocations.get(&addr) else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            };
+            if !first.is_placeholder || first.region.base() != addr {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            }
+            let reservation_base = first.reservation_base;
+            let page_size = first.page_size;
+            let xmem_flags = first.xmem_flags;
+            let write_watch = first.region.is_write_watched();
+
+            let mut pieces: Vec<(usize, usize)> = Vec::new();
+            let mut cursor = addr;
+            let mut remaining = size;
+            while let Some(piece) = guard.allocations.get(&cursor) {
+                if !piece.is_placeholder || piece.reservation_base != reservation_base {
+                    break;
+                }
+                let piece_size = piece.region.size();
+                if piece_size > remaining {
+                    break;
+                }
+                pieces.push((cursor, piece_size));
+                if piece_size == remaining {
+                    remaining = 0;
+                    break;
+                }
+                remaining -= piece_size;
+                let Some(next) = cursor.checked_add(piece_size) else {
+                    remaining = usize::MAX;
+                    break;
+                };
+                cursor = next;
+            }
+            if remaining != 0 || pieces.len() < 2 {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            }
+            for &(piece_base, _) in &pieces {
+                guard.allocations.remove(&piece_base);
+            }
+            let combined = GuestAllocation::placeholder(
+                VirtualRegion::from_raw(addr, size, write_watch),
+                reservation_base,
+                page_size,
+                xmem_flags,
+            );
+            guard.allocations.insert(addr, combined);
+            if let Some(reservation) = guard.reservations.get_mut(&reservation_base) {
+                reservation.piece_count = reservation
+                    .piece_count
+                    .saturating_sub(pieces.len().saturating_sub(1));
+            }
+            set_last_error(ERROR_SUCCESS);
+            return true;
+        }
+
+        if free_type == MEM_DECOMMIT {
+            if size == 0 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return false;
+            }
+            let Some((base, reservation_base, page_start, page_end, is_placeholder)) =
+                guard.find_containing(addr, size).and_then(|alloc| {
+                    let base = alloc.region.base();
+                    let page_start = align_down_usize(addr - base, alloc.page_size);
+                    let page_end = align_up_usize((addr - base) + size, alloc.page_size)
+                        .filter(|&e| e <= alloc.region.size())?;
+                    Some((
+                        base,
+                        alloc.reservation_base,
+                        page_start,
+                        page_end,
+                        alloc.is_placeholder,
+                    ))
+                })
+            else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            };
+            if is_placeholder {
+                set_last_error(ERROR_SUCCESS);
+                return true;
+            }
+            if guard.has_overlapping_pin(base + page_start, base + page_end) {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            }
+            let (first_idx, last_idx) = {
+                let Some(alloc) = guard.allocations.get(&base) else {
+                    set_last_error(ERROR_INVALID_ADDRESS);
+                    return false;
+                };
+                let first_idx = page_start / alloc.page_size;
+                let last_idx = page_end / alloc.page_size;
+                if !alloc.has_committed_in_range(first_idx..last_idx) {
+                    set_last_error(ERROR_SUCCESS);
+                    return true;
+                }
+                (first_idx, last_idx)
+            };
+            let Some(host_region) = guard.host_region_for(reservation_base) else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            };
+            let host_offset = (base - reservation_base) + page_start;
+            if self
+                .memory
+                .decommit(&host_region, host_offset, page_end - page_start)
+                .is_err()
+            {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return false;
+            }
+            if let Some(alloc) = guard.allocations.get_mut(&base) {
+                alloc.set_range_state(first_idx..last_idx, PageState::UNCOMMITTED);
+                if alloc.is_physical
+                    && page_start.is_multiple_of(ALLOCATION_GRANULARITY)
+                    && page_end.is_multiple_of(ALLOCATION_GRANULARITY)
+                {
+                    alloc.clear_physical_range(page_start, page_end);
+                }
+            }
+            guard
+                .page_mapping_aliases
+                .clear_range((base + page_start) as u64, (base + page_end) as u64);
+            set_last_error(ERROR_SUCCESS);
+            return true;
+        }
+
+        set_last_error(ERROR_INVALID_PARAMETER);
+        false
+    }
+}
