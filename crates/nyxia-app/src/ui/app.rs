@@ -557,6 +557,10 @@ impl NyxiaApp {
     }
 
     pub(super) fn persist_config(&mut self) {
+        self.config.default_chunk_kib = self.packer_chunk_kib;
+        self.config.default_zstd_level = self.packer_zstd_level;
+        self.config.default_threads = self.packer_threads;
+        self.config.align_4k = self.packer_align_4k;
         self.config.user_profile.normalize();
         if !self.deterministic {
             Self::sync_user_profile_to_hle(&self.config.user_profile);
