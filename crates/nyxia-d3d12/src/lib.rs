@@ -95,7 +95,11 @@ pub use native_present::{
     MAX_NATIVE_OVERLAY_LAYERS, NativeOverlayLayer, NativeSwapchainPresenter,
     compute_letterbox_viewport,
 };
-pub use nobc_fssm::{FssmEmitCounters, fssm_emit_counters};
+pub use nobc_fssm::{
+    FssmEmitCounters, fssm_bvh_float_mode_requested, fssm_emit_counters,
+    fssm_force_bvh_stub_enabled, parse_bvh_float_mode, parse_force_bvh_stub,
+    resolve_bvh_float_mode,
+};
 pub use pipeline_usage::{
     MAX_USAGE_ENTRIES, MAX_USAGE_FILE_BYTES, PipelineUsageJournal, PipelineUsageKey,
     UsageLoadOutcome, UsageLoadStatus, UsageStage, decode_usage_file, prewarm_usage_cap_from_env,

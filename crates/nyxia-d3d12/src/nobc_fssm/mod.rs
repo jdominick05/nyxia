@@ -48,10 +48,10 @@ use gfx10_spv::gfx10::{self, Fields, Operand};
 use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
 use gfx10_spv::spirv::{
-    BvhAddressMode, BvhMode, BvhSpec, EmitOptions, HeapBinding, HeapKind, HelperLanePolicy,
-    MeshOptions, MeshShape, RootBlock, RootField, RootShape, SgprBinding, SpirvModule,
-    StaticSamplerSite, VertexOptions, emit_compute_root_with, emit_fragment_root_with_options,
-    emit_mesh_root_with_options, emit_vertex_root_with_options,
+    BvhAddressMode, BvhFloatMode, BvhMode, BvhSpec, EmitOptions, HeapBinding, HeapKind,
+    HelperLanePolicy, MeshOptions, MeshShape, RootBlock, RootField, RootShape, SgprBinding,
+    SpirvModule, StaticSamplerSite, VertexOptions, emit_compute_root_with,
+    emit_fragment_root_with_options, emit_mesh_root_with_options, emit_vertex_root_with_options,
 };
 
 use crate::dxbc::{DxbcContainer, DxbcSignatureElement, parse_dxbc_psv0_mesh_info};
@@ -74,8 +74,10 @@ pub use diag::{
     MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG, MAX_FSSM_VGPR_DIAG_LINES,
     collect_uncovered_sgpr_insts_from_isa, format_fssm_compute_hdr_diag,
     format_fssm_compute_spv_err_diag, format_fssm_exp_target_diag, format_fssm_hdr_diag,
-    format_fssm_sgpr_diag, format_fssm_spv_err_diag, format_fssm_vgpr_diag, fssm_emit_counters,
-    normalize_spv_err_for_dedup,
+    format_fssm_sgpr_diag, format_fssm_spv_err_diag, format_fssm_vgpr_diag,
+    fssm_bvh_float_mode_requested, fssm_emit_counters, fssm_force_bvh_stub_enabled,
+    normalize_spv_err_for_dedup, parse_bvh_float_mode, parse_force_bvh_stub,
+    resolve_bvh_float_mode,
 };
 pub use isa_patch::detect_wave64;
 pub(crate) use param_widths::infer_nobc_fssm_param_widths;
@@ -713,6 +715,9 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
         ShaderStage::Compute => {
             let meta = compute_meta.expect("compute metadata validated");
             let lds_bytes = compute_lds_bytes(&program, meta.rsrc2_lds_bytes)?;
+            let use_bvh_software_guest_va = root_sig.is_some()
+                && !options.force_bvh_stub
+                && (options.fssm_bvh_software_guest_va || !fssm_force_bvh_stub_enabled());
             let (mut module, mode, strict_err) = emit_compute_with_fallback(
                 &program,
                 &io,
@@ -721,7 +726,8 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                 meta.local_size,
                 lds_bytes,
                 &static_sampler_sites,
-                options.fssm_bvh_software_guest_va,
+                use_bvh_software_guest_va,
+                options.bvh_float_mode,
             )
             .map_err(|e| {
                 let probe_ctx = FssmComputeW64EmitCtx {

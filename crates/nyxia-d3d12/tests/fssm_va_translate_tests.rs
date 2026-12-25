@@ -598,7 +598,7 @@ fn build_bvh64_fssm_isa() -> Vec<u32> {
 }
 
 #[test]
-fn bvh64_fssm_keeps_stub_miss_by_default_and_rewrites_guest_va_hook_when_enabled() {
+fn bvh64_fssm_defaults_to_software_guest_va_hook_and_allows_stub_override() {
     let isa = build_bvh64_fssm_isa();
     let rs = NyrsRootSignature {
         parameters: vec![RootParamMeta::Uav {
@@ -610,30 +610,11 @@ fn bvh64_fssm_keeps_stub_miss_by_default_and_rewrites_guest_va_hook_when_enabled
     let (dxbc, dxil) = build_fssm_compute_dxbc(&isa, 1, 4, &[(0, 4, 0, 0)]);
     let container = parse_dxbc_container(&dxbc).expect("parse dxbc");
 
-    // Scope boundary (#935 vs #936): default option keeps `BvhMode::StubMiss` (rooted, no VA pass).
-    let default_compiled =
-        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
-            .expect("default bvh stub compile");
-    validate_spirv_if_available("bvh64_default_stub", &default_compiled.words);
-    let default_meta =
-        parse_compute_spirv_meta_with_roots(&default_compiled.words, Some(&rs.parameters));
-    assert!(!default_meta.uses_unrooted_bda);
-    assert!(!default_meta.uses_va_translated_bda);
-
-    // Opt-in `fssm_bvh_software_guest_va: true`: emits `BvhMode::Software` + `GuestVaHook`,
+    // Default production path (#936): `rs.is_some()` emits `BvhMode::Software` + `GuestVaHook`,
     // then `#935` replaces `gantry_bvh_translate_va` to call `F_va(..., false)` -> `valid ? bda : 0`.
-    let sw_opts = ShaderCompileOptions {
-        fssm_bvh_software_guest_va: true,
-        ..ShaderCompileOptions::default()
-    };
-    let sw_compiled = compile_nobc_fssm_to_spirv_with_options_meta(
-        &container,
-        &dxil,
-        ShaderStage::Compute,
-        Some(&rs),
-        sw_opts,
-    )
-    .expect("software bvh + va rewrite compile");
+    let sw_compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("default software bvh + va rewrite compile");
     validate_spirv_if_available("bvh64_software_va_rewritten", &sw_compiled.words);
 
     let sw_meta = parse_compute_spirv_meta_with_roots(&sw_compiled.words, Some(&rs.parameters));
@@ -647,6 +628,73 @@ fn bvh64_fssm_keeps_stub_miss_by_default_and_rewrites_guest_va_hook_when_enabled
         "rewritten BVH must require VA table"
     );
     assert_eq!(sw_meta.va_table_root_param, Some(1));
+
+    // Explicit `force_bvh_stub: true` override keeps `BvhMode::StubMiss` (rooted, no VA pass).
+    let stub_opts = ShaderCompileOptions {
+        force_bvh_stub: true,
+        ..ShaderCompileOptions::default()
+    };
+    let stub_compiled = compile_nobc_fssm_to_spirv_with_options_meta(
+        &container,
+        &dxil,
+        ShaderStage::Compute,
+        Some(&rs),
+        stub_opts,
+    )
+    .expect("force_bvh_stub compile");
+    validate_spirv_if_available("bvh64_force_stub", &stub_compiled.words);
+    let stub_meta = parse_compute_spirv_meta_with_roots(&stub_compiled.words, Some(&rs.parameters));
+    assert!(!stub_meta.uses_unrooted_bda);
+    assert!(!stub_meta.uses_va_translated_bda);
+    assert_ne!(
+        sw_compiled.words, stub_compiled.words,
+        "Software BVH and StubMiss must emit distinct SPIR-V modules"
+    );
+
+    // ShaderCache must keep Default (Software/CheckedPortable), StubMiss, and NativeFloatPreserve
+    // in disjoint cache entries so flipping options never serves stale modules.
+    let cache = nyxia_d3d12::ShaderCache::new();
+    let cached_sw = cache
+        .get_or_compile_with_root_options_and_budget(
+            &dxbc,
+            ShaderStage::Compute,
+            Some(&rs),
+            ShaderCompileOptions::default(),
+            0,
+        )
+        .expect("cache software default");
+    assert!(!cached_sw.cache_hit);
+    let cached_stub = cache
+        .get_or_compile_with_root_options_and_budget(
+            &dxbc,
+            ShaderStage::Compute,
+            Some(&rs),
+            stub_opts,
+            0,
+        )
+        .expect("cache force stub");
+    assert!(
+        !cached_stub.cache_hit,
+        "force_bvh_stub must miss Software cache entry"
+    );
+    assert_ne!(cached_sw.words.as_ref(), cached_stub.words.as_ref());
+    let cached_native = cache
+        .get_or_compile_with_root_options_and_budget(
+            &dxbc,
+            ShaderStage::Compute,
+            Some(&rs),
+            ShaderCompileOptions {
+                bvh_float_mode: gfx10_spv::spirv::BvhFloatMode::NativeFloatPreserve,
+                ..ShaderCompileOptions::default()
+            },
+            0,
+        )
+        .expect("cache native float preserve");
+    assert!(
+        !cached_native.cache_hit,
+        "NativeFloatPreserve must miss CheckedPortable cache entry"
+    );
+    assert_ne!(cached_sw.words.as_ref(), cached_native.words.as_ref());
 
     // Also measure raw pre-rewrite vs post-rewrite word counts directly.
     let prog = ir::build(&words_to_bytes(&isa), false, 256).expect("ir::build");

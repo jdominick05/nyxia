@@ -567,6 +567,12 @@ pub fn fssm_counters_delta(
         approx_fallback_ok: current
             .approx_fallback_ok
             .saturating_sub(baseline.approx_fallback_ok),
+        bvh_software_ok: current
+            .bvh_software_ok
+            .saturating_sub(baseline.bvh_software_ok),
+        approx_and_bvh_software_ok: current
+            .approx_and_bvh_software_ok
+            .saturating_sub(baseline.approx_and_bvh_software_ok),
         bvh_stub_fallback_ok: current
             .bvh_stub_fallback_ok
             .saturating_sub(baseline.bvh_stub_fallback_ok),
@@ -787,19 +793,30 @@ pub(crate) fn format_perf_hud_content(
         let f = snap.fssm_fallbacks;
         let approx_total = f
             .approx_fallback_ok
+            .saturating_add(f.approx_and_bvh_software_ok)
             .saturating_add(f.approx_and_bvh_stub_ok);
-        let bvh_total = f
+        let bvh_stub_total = f
             .bvh_stub_fallback_ok
             .saturating_add(f.approx_and_bvh_stub_ok);
+        let bvh_sw_total = f
+            .bvh_software_ok
+            .saturating_add(f.approx_and_bvh_software_ok);
         developer_rows.push(PerfHudRow {
             key: "Fallbacks",
-            value: format!("approx: {approx_total} · bvh_stub: {bvh_total}"),
-            tone: if approx_total > 0 || bvh_total > 0 {
+            value: format!("approx: {approx_total} · bvh_stub: {bvh_stub_total}"),
+            tone: if approx_total > 0 || bvh_stub_total > 0 {
                 PerfHudValueTone::Warn
             } else {
                 PerfHudValueTone::Normal
             },
         });
+        if bvh_sw_total > 0 {
+            developer_rows.push(PerfHudRow {
+                key: "Software BVH",
+                value: format!("{bvh_sw_total} ({} strict)", f.bvh_software_ok),
+                tone: PerfHudValueTone::Normal,
+            });
+        }
 
         developer_rows.push(PerfHudRow {
             key: "Presentation",
@@ -1206,18 +1223,24 @@ mod tests {
         let base = FssmEmitCounters {
             strict_ok: 10,
             approx_fallback_ok: 5,
+            bvh_software_ok: 4,
+            approx_and_bvh_software_ok: 2,
             bvh_stub_fallback_ok: 3,
             approx_and_bvh_stub_ok: 1,
         };
         let cur = FssmEmitCounters {
             strict_ok: 14,
             approx_fallback_ok: 4, // lower than base -> saturate to 0
+            bvh_software_ok: 9,
+            approx_and_bvh_software_ok: 1, // lower than base -> saturate to 0
             bvh_stub_fallback_ok: 5,
             approx_and_bvh_stub_ok: 3,
         };
         let d = fssm_counters_delta(cur, base);
         assert_eq!(d.strict_ok, 4);
         assert_eq!(d.approx_fallback_ok, 0);
+        assert_eq!(d.bvh_software_ok, 5);
+        assert_eq!(d.approx_and_bvh_software_ok, 0);
         assert_eq!(d.bvh_stub_fallback_ok, 2);
         assert_eq!(d.approx_and_bvh_stub_ok, 2);
     }

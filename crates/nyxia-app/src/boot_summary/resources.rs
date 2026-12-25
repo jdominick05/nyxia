@@ -57,7 +57,15 @@ pub(crate) struct FssmShaderCompilationSummary {
     pub(crate) strict_ok: u64,
     /// Successful emissions that required `HelperLanePolicy::Approximate`.
     pub(crate) approx_fallback_ok: u64,
-    /// Successful emissions that required `BvhMode::StubMiss`.
+    /// Successful emissions that lowered `image_bvh*_intersect_ray` via
+    /// `BvhMode::Software` under `HelperLanePolicy::Strict`.
+    #[serde(default)]
+    pub(crate) bvh_software_ok: u64,
+    /// Successful emissions that required `HelperLanePolicy::Approximate` and
+    /// lowered `image_bvh*_intersect_ray` via `BvhMode::Software`.
+    #[serde(default)]
+    pub(crate) approx_and_bvh_software_ok: u64,
+    /// Successful emissions that required `BvhMode::StubMiss` (traversal not performed).
     pub(crate) bvh_stub_fallback_ok: u64,
     /// Successful emissions that required both `Approximate` and `BvhMode::StubMiss`.
     pub(crate) approx_and_bvh_stub_ok: u64,

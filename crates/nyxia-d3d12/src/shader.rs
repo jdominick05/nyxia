@@ -967,12 +967,23 @@ pub struct ShaderCompileOptions {
     /// graphics stage. Normalized to `None` when no row has any 16-bit dword so
     /// all-f32 cache keys remain unchanged.
     pub param_widths: Option<ParamWidthsSpec>,
-    /// Opt-in software BVH lowering (`BvhMode::Software(BvhSpec::rdna2_public_spec())` +
-    /// `BvhAddressMode::GuestVaHook`) for `NOBC+FSSM` compute shaders (`#935`).
+    /// Explicit software BVH lowering request (`BvhMode::Software(BvhSpec::rdna2_public_spec())` +
+    /// `BvhAddressMode::GuestVaHook`) for `NOBC+FSSM` compute shaders.
     ///
-    /// Defaults to `false` (preserving `BvhMode::StubMiss` on the production compute path until
-    /// `#936` enables it globally with telemetry).
+    /// Software BVH + `GuestVaHook` is now the default whenever `root_sig.is_some()` and neither
+    /// [`Self::force_bvh_stub`] nor `NYXIA_FORCE_BVH_STUB=1` disables it; setting this field to
+    /// `true` forces software BVH even if `NYXIA_FORCE_BVH_STUB=1` is set in the environment
+    /// (unless [`Self::force_bvh_stub`] is also `true`).
     pub fssm_bvh_software_guest_va: bool,
+    /// Explicit diagnostic override forcing `BvhMode::StubMiss` for `NOBC+FSSM` compute BVH
+    /// shaders regardless of `NYXIA_FORCE_BVH_STUB`.
+    pub force_bvh_stub: bool,
+    /// Floating-point lowering mode for `NOBC+FSSM` software BVH (`BvhMode::Software`).
+    ///
+    /// Defaults to [`gfx10_spv::spirv::BvhFloatMode::CheckedPortable`]. Callers selecting
+    /// [`gfx10_spv::spirv::BvhFloatMode::NativeFloatPreserve`] must gate it on
+    /// `HostGpu::features().shader_signed_zero_inf_nan_preserve_float32 == true`.
+    pub bvh_float_mode: gfx10_spv::spirv::BvhFloatMode,
 }
 
 /// Compiled SPIR-V 1.6 words paired with optional required subgroup size,
@@ -1948,11 +1959,25 @@ impl ShaderCache {
             .param_widths
             .map(ParamWidthsSpec::canonicalized)
             .filter(ParamWidthsSpec::has_half);
+        let compute_with_rs = expected_stage == ShaderStage::Compute && root_sig.is_some();
+        let effective_force_bvh_stub = compute_with_rs
+            && (options.force_bvh_stub
+                || (!options.fssm_bvh_software_guest_va
+                    && crate::nobc_fssm::fssm_force_bvh_stub_enabled()));
+        let norm_bvh_float_mode = if compute_with_rs && !effective_force_bvh_stub {
+            options.bvh_float_mode
+        } else {
+            gfx10_spv::spirv::BvhFloatMode::CheckedPortable
+        };
         let norm_options = ShaderCompileOptions {
             force_sampler_table: norm_force,
             inline_sampler_base_offset: norm_base,
             param_widths: norm_param_widths,
-            fssm_bvh_software_guest_va: options.fssm_bvh_software_guest_va,
+            fssm_bvh_software_guest_va: compute_with_rs
+                && !effective_force_bvh_stub
+                && options.fssm_bvh_software_guest_va,
+            force_bvh_stub: effective_force_bvh_stub,
+            bvh_float_mode: norm_bvh_float_mode,
         };
         let mut hasher = blake3::Hasher::new();
         hasher.update(bytes);
@@ -1979,8 +2004,12 @@ impl ShaderCache {
                 hasher.update(&pw.present_mask.to_le_bytes());
                 hasher.update(&pw.rows);
             }
-            if norm_options.fssm_bvh_software_guest_va {
-                hasher.update(b"NYXIBVH\0\x01");
+            if norm_options.force_bvh_stub {
+                hasher.update(b"NYXIBVH\0STUB\x01");
+            } else if norm_options.bvh_float_mode
+                == gfx10_spv::spirv::BvhFloatMode::NativeFloatPreserve
+            {
+                hasher.update(b"NYXIBVH\0NATF\x01");
             }
         }
         let digest: [u8; 32] = *hasher.finalize().as_bytes();

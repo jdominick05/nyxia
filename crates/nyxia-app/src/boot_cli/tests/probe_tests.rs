@@ -678,6 +678,8 @@ fn boot_probe_entry_timeout_reports_bounded_status_thread_summary_and_recent_cal
     for key in [
         "strict_ok",
         "approx_fallback_ok",
+        "bvh_software_ok",
+        "approx_and_bvh_software_ok",
         "bvh_stub_fallback_ok",
         "approx_and_bvh_stub_ok",
     ] {
@@ -1180,6 +1182,8 @@ fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps
     for key in [
         "strict_ok",
         "approx_fallback_ok",
+        "bvh_software_ok",
+        "approx_and_bvh_software_ok",
         "bvh_stub_fallback_ok",
         "approx_and_bvh_stub_ok",
     ] {

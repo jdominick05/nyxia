@@ -775,7 +775,8 @@ fn probe_compute_w64_emit(
         meta.local_size,
         lds_bytes,
         &static_sampler_sites,
-        false,
+        ctx.root_sig.is_some() && !fssm_force_bvh_stub_enabled(),
+        BvhFloatMode::CheckedPortable,
     )
     .map(|_| ())
     .map_err(|e| e.to_string())

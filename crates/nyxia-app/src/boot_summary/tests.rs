@@ -168,6 +168,11 @@ fn summary_json_schema_statuses_and_key_order() {
         assert!(value["host_resources"].is_null());
         assert_eq!(value["fssm_shader_compilation"]["strict_ok"], 0);
         assert_eq!(value["fssm_shader_compilation"]["approx_fallback_ok"], 0);
+        assert_eq!(value["fssm_shader_compilation"]["bvh_software_ok"], 0);
+        assert_eq!(
+            value["fssm_shader_compilation"]["approx_and_bvh_software_ok"],
+            0
+        );
         assert_eq!(value["fssm_shader_compilation"]["bvh_stub_fallback_ok"], 0);
         assert_eq!(
             value["fssm_shader_compilation"]["approx_and_bvh_stub_ok"],
@@ -283,8 +288,10 @@ fn summary_json_schema_statuses_and_key_order() {
         assert_eq!(
             sorted_object_keys(&value["fssm_shader_compilation"]),
             vec![
+                "approx_and_bvh_software_ok",
                 "approx_and_bvh_stub_ok",
                 "approx_fallback_ok",
+                "bvh_software_ok",
                 "bvh_stub_fallback_ok",
                 "strict_ok",
             ]
@@ -412,6 +419,11 @@ fn summary_json_schema_statuses_and_key_order() {
     assert_eq!(err_value["fssm_shader_compilation"]["strict_ok"], 0);
     assert_eq!(
         err_value["fssm_shader_compilation"]["approx_fallback_ok"],
+        0
+    );
+    assert_eq!(err_value["fssm_shader_compilation"]["bvh_software_ok"], 0);
+    assert_eq!(
+        err_value["fssm_shader_compilation"]["approx_and_bvh_software_ok"],
         0
     );
     assert_eq!(

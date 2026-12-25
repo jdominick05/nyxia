@@ -34,7 +34,11 @@ pub use self::emit::{
 };
 #[allow(unused_imports)]
 pub(super) use self::fallback::program_needs_bvh_stub;
-pub use self::fallback::{FssmEmitCounters, MAX_FSSM_FALLBACK_DIAG_LINES, fssm_emit_counters};
+pub use self::fallback::{
+    FssmEmitCounters, MAX_FSSM_FALLBACK_DIAG_LINES, fssm_bvh_float_mode_requested,
+    fssm_emit_counters, fssm_force_bvh_stub_enabled, parse_bvh_float_mode, parse_force_bvh_stub,
+    resolve_bvh_float_mode,
+};
 pub(super) use self::fallback::{
     FssmEmitMode, emit_compute_with_fallback, is_helper_lane_approx_refusal,
     program_needs_helper_lane_approx, record_fssm_emit_success,

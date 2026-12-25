@@ -8067,10 +8067,12 @@ fn fssm_fallback_diag_and_counters_child_runner() {
         (
             before.strict_ok,
             before.approx_fallback_ok,
+            before.bvh_software_ok,
+            before.approx_and_bvh_software_ok,
             before.bvh_stub_fallback_ok,
             before.approx_and_bvh_stub_ok
         ),
-        (0, 0, 0, 0)
+        (0, 0, 0, 0, 0, 0)
     );
 
     // 1. Strict-passing Fragment (must NOT emit fssm_fallback_diag).
@@ -8095,7 +8097,7 @@ fn fssm_fallback_diag_and_counters_child_runner() {
         compile_ps_with_isg(&dpp_isg, &dpp_isa).expect("dpp PS approx");
     }
 
-    // 3. Compute BVH64 only -> bvh_stub.
+    // 3. Compute BVH64 with root_sig -> default BvhMode::Software (`bvh_software_ok`, NOT a fallback).
     let rs = NyrsRootSignature {
         parameters: vec![RootParamMeta::Table {
             shader_register: 0,
@@ -8119,7 +8121,7 @@ fn fssm_fallback_diag_and_counters_child_runner() {
     let bvh_dxbc = build_dxbc_container(&[(b"DXIL", &bvh_dxil)]);
     let bvh_container = parse_dxbc_container(&bvh_dxbc).unwrap();
     compile_nobc_fssm_to_spirv(&bvh_container, &bvh_dxil, ShaderStage::Compute, Some(&rs))
-        .expect("bvh CS");
+        .expect("bvh CS software");
 
     // 4. Compute permlane only -> approx.
     let perm_isa = [
@@ -8138,7 +8140,7 @@ fn fssm_fallback_diag_and_counters_child_runner() {
     compile_nobc_fssm_to_spirv(&perm_container, &perm_dxil, ShaderStage::Compute, None)
         .expect("perm CS");
 
-    // 5. Compute BVH64 + permlane -> approx+bvh_stub.
+    // 5. Compute BVH64 + permlane with root_sig -> approx+bvh_software.
     let mut both_isa = vec![s_mov_b32(8, 4), s_mov_b32(9, 0x80)];
     both_isa.extend_from_slice(&s_load_dwordx4(12, 8, 0));
     for reg in 0..=9u32 {
@@ -8156,15 +8158,134 @@ fn fssm_fallback_diag_and_counters_child_runner() {
     let both_dxbc = build_dxbc_container(&[(b"DXIL", &both_dxil)]);
     let both_container = parse_dxbc_container(&both_dxbc).unwrap();
     compile_nobc_fssm_to_spirv(&both_container, &both_dxil, ShaderStage::Compute, Some(&rs))
-        .expect("bvh+perm CS");
+        .expect("bvh+perm CS software");
+
+    // 6. Compute BVH64 without root_sig -> bvh_stub (no root sig for VA table -> StubMiss).
+    let mut bvh_no_rs_isa = vec![
+        s_mov_b32(12, 0x80),
+        s_mov_b32(13, 0x80),
+        s_mov_b32(14, 0x80),
+        s_mov_b32(15, 0xFF),
+        0x8000_0000,
+    ];
+    for reg in 1..=9u32 {
+        bvh_no_rs_isa.push(vop1(0x01, reg, 0x80));
+    }
+    bvh_no_rs_isa.push(0xF19C_9F01);
+    bvh_no_rs_isa.push(0x4003_1001);
+    bvh_no_rs_isa.push(S_ENDPGM);
+    bvh_no_rs_isa.push(S_CODE_END);
+    let bvh_no_rs_fssm = build_compute_fssm_image(0x0000, 32, &bvh_no_rs_isa, &[]);
+    let bvh_no_rs_dxil = wrap_fssm_in_nobc_dxil(5, &bvh_no_rs_fssm);
+    let bvh_no_rs_dxbc = build_dxbc_container(&[(b"DXIL", &bvh_no_rs_dxil)]);
+    let bvh_no_rs_container = parse_dxbc_container(&bvh_no_rs_dxbc).unwrap();
+    compile_nobc_fssm_to_spirv(
+        &bvh_no_rs_container,
+        &bvh_no_rs_dxil,
+        ShaderStage::Compute,
+        None,
+    )
+    .expect("bvh CS no root_sig -> stub");
+
+    // 7. Compute BVH64 + permlane with explicit force_bvh_stub -> approx+bvh_stub.
+    nyxia_d3d12::nobc_fssm::compile_nobc_fssm_to_spirv_with_options_meta(
+        &both_container,
+        &both_dxil,
+        ShaderStage::Compute,
+        Some(&rs),
+        nyxia_d3d12::shader::ShaderCompileOptions {
+            force_bvh_stub: true,
+            ..nyxia_d3d12::shader::ShaderCompileOptions::default()
+        },
+    )
+    .expect("bvh+perm CS forced stub");
 
     let after = fssm_emit_counters();
     assert_eq!(after.strict_ok, 1, "strict_ok count");
     assert_eq!(after.approx_fallback_ok, 3, "approx_fallback_ok count");
+    assert_eq!(after.bvh_software_ok, 1, "bvh_software_ok count");
+    assert_eq!(
+        after.approx_and_bvh_software_ok, 1,
+        "approx_and_bvh_software_ok count"
+    );
     assert_eq!(after.bvh_stub_fallback_ok, 1, "bvh_stub_fallback_ok count");
     assert_eq!(
         after.approx_and_bvh_stub_ok, 1,
         "approx_and_bvh_stub_ok count"
+    );
+}
+
+const FSSM_FORCE_BVH_STUB_CHILD_ENV: &str = "NYXIA_FSSM_FORCE_BVH_STUB_CHILD";
+
+#[test]
+fn fssm_force_bvh_stub_env_child_runner() {
+    if std::env::var_os(FSSM_FORCE_BVH_STUB_CHILD_ENV).is_none() {
+        return;
+    }
+    assert!(nyxia_d3d12::fssm_force_bvh_stub_enabled());
+    let before = fssm_emit_counters();
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+        }],
+        static_samplers: Vec::new(),
+    };
+    let t1_records = [[3, 0x00, 1, 0, 4]];
+    let mut bvh_isa = vec![s_mov_b32(8, 4), s_mov_b32(9, 0x80)];
+    bvh_isa.extend_from_slice(&s_load_dwordx4(12, 8, 0));
+    for reg in 1..=9u32 {
+        bvh_isa.push(vop1(0x01, reg, 0x80));
+    }
+    bvh_isa.push(0xF19C_9F01);
+    bvh_isa.push(0x4003_1001);
+    bvh_isa.push(S_ENDPGM);
+    bvh_isa.push(S_CODE_END);
+    let bvh_fssm = build_compute_fssm_image(0x008A, 32, &bvh_isa, &t1_records);
+    let bvh_dxil = wrap_fssm_in_nobc_dxil(5, &bvh_fssm);
+    let bvh_dxbc = build_dxbc_container(&[(b"DXIL", &bvh_dxil)]);
+    let bvh_container = parse_dxbc_container(&bvh_dxbc).unwrap();
+    let spv =
+        compile_nobc_fssm_to_spirv(&bvh_container, &bvh_dxil, ShaderStage::Compute, Some(&rs))
+            .expect("NYXIA_FORCE_BVH_STUB=1 compiles via StubMiss");
+    let meta =
+        nyxia_d3d12::pipeline::parse_compute_spirv_meta_with_roots(&spv, Some(&rs.parameters));
+    assert!(
+        !meta.uses_va_translated_bda,
+        "NYXIA_FORCE_BVH_STUB=1 must keep StubMiss without VA table rewrite"
+    );
+    let after = fssm_emit_counters();
+    assert_eq!(
+        after.bvh_software_ok, before.bvh_software_ok,
+        "StubMiss must NEVER increment bvh_software_ok"
+    );
+    assert_eq!(
+        after.bvh_stub_fallback_ok,
+        before.bvh_stub_fallback_ok + 1,
+        "NYXIA_FORCE_BVH_STUB=1 must increment bvh_stub_fallback_ok"
+    );
+}
+
+#[test]
+fn fssm_force_bvh_stub_env_overrides_software_default() {
+    let exe = std::env::current_exe().expect("current test executable");
+    let out = Command::new(exe)
+        .args([
+            "--exact",
+            "fssm_force_bvh_stub_env_child_runner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FSSM_FORCE_BVH_STUB_CHILD_ENV, "1")
+        .env("NYXIA_FORCE_BVH_STUB", "1")
+        .output()
+        .expect("spawn child test");
+    assert!(
+        out.status.success(),
+        "child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
     );
 }
 
@@ -8194,8 +8315,8 @@ fn fssm_fallback_diag_and_counters_track_strict_vs_fallback() {
         .collect();
     assert_eq!(
         lines.len(),
-        4,
-        "expected exactly 4 deduplicated fssm_fallback_diag lines:\n{stderr}"
+        5,
+        "expected exactly 5 deduplicated fssm_fallback_diag lines:\n{stderr}"
     );
     for line in &lines {
         assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_fallback_diag ");
@@ -8204,6 +8325,11 @@ fn fssm_fallback_diag_and_counters_track_strict_vs_fallback() {
         lines
             .iter()
             .any(|l| l.contains("stage=fragment mode=approx strict_err="))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("stage=compute mode=approx+bvh_software strict_err="))
     );
     assert!(
         lines
