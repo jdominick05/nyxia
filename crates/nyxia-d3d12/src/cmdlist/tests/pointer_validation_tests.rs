@@ -292,11 +292,11 @@ fn om_set_blend_factor_validates_alignment_preserves_state_and_handles_null_cont
     }
     assert_eq!(host.ops_for(cmd), ops_before);
 
-    // Public D3D12 contract: `BlendFactor == NULL` is valid and stores `{ 0, 0, 0, 0 }`.
+    // Public D3D12 contract: `BlendFactor == NULL` is valid and stores `{ 1, 1, 1, 1 }`.
     unsafe { cmd_om_set_blend_factor(cl_ptr, std::ptr::null()) };
     {
         let rec = cl.state.recording.lock().unwrap();
-        assert_eq!(rec.blend_factor, Some([0.0; 4]));
+        assert_eq!(rec.blend_factor, Some([1.0; 4]));
         assert!(
             rec.in_pass,
             "null blend factor must not end active render pass"

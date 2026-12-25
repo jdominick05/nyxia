@@ -14,7 +14,7 @@ Base verified: branch `fix/n171-cmdlist-pointer-validation`, clean worktree at `
 
 | Site | Live source at `ce08e45` | Finding |
 |---|---|---|
-| `OMSetBlendFactor` | `cmdlist/draws.rs` (`cmd_om_set_blend_factor`) | Null-checks `factor` (returning early instead of storing `{ 0, 0, 0, 0 }` per D3D12 public contract), then dereferences `*factor` with no alignment validation. A misaligned non-null pointer causes Rust UB before lock/mutation. |
+| `OMSetBlendFactor` | `cmdlist/draws.rs` (`cmd_om_set_blend_factor`) | Null-checks `factor` (returning early instead of storing `{ 1, 1, 1, 1 }` per D3D12 public contract), then dereferences `*factor` with no alignment validation. A misaligned non-null pointer causes Rust UB before lock/mutation. |
 | `IASetIndexBuffer` | `cmdlist/draws.rs` (`cmd_ia_set_index_buffer`) | Handles `view == NULL` (unbinds index buffer) and already enforces `rem >= size_in_bytes` in `resolve_cmdlist_buffer` (returning a local no-op on `span_exceeds_buffer`), but dereferences `*view` with no alignment validation. |
 | `ClearRenderTargetView` | `cmdlist/copy.rs` (`cmd_clear_render_target_view`) | Validates `color_rgba` non-null and uses single `read_unaligned` after RTV handle validation (from M8R), but completely ignores `_num_rects` / `_rects`. An invalid positive rect array (`NULL`, misaligned, or overflowing count) still clears the full target and ends an active render pass. |
 | `ClearDepthStencilView` | `cmdlist/copy.rs` (`cmd_clear_depth_stencil_view`) | Completely ignores `_num_rects` / `_rects`. An invalid positive rect array still resolves the DSV, ends an active render pass, syncs dual depth/UAV state, and clears the full target. |
@@ -26,7 +26,7 @@ Only public Microsoft Learn D3D12 documentation, public Windows SDK `um/d3d12.h`
 Gantry crates (`gantry-host-api`), and this repository are used:
 
 - `ID3D12GraphicsCommandList::OMSetBlendFactor(_In_reads_opt_(4) const FLOAT BlendFactor[4])`:
-  passing `NULL` is valid and stores `{ 0.0, 0.0, 0.0, 0.0 }`; non-null points to 4 `FLOAT` values
+  passing `NULL` is valid and stores `{ 1.0, 1.0, 1.0, 1.0 }`; non-null points to 4 `FLOAT` values
   (`align_of::<[f32; 4]>() == 4`). Returns `void`.
 - `ID3D12GraphicsCommandList::IASetIndexBuffer(_In_opt_ const D3D12_INDEX_BUFFER_VIEW *pView)`:
   passing `NULL` is valid and unbinds the index buffer; non-null points to a naturally aligned
@@ -52,8 +52,8 @@ call, and no `last_error` latch.
 
 ### 3.1 `OMSetBlendFactor`
 - `this` null: whole-call no-op.
-- `factor == NULL`: **valid per D3D12 public contract** — resolves to `[0.0, 0.0, 0.0, 0.0]`,
-  updates `rec.blend_factor = Some([0.0; 4])`, and forwards `set_blend_factor` on an active
+- `factor == NULL`: **valid per D3D12 public contract** — resolves to `[1.0, 1.0, 1.0, 1.0]`,
+  updates `rec.blend_factor = Some([1.0; 4])`, and forwards `set_blend_factor` on an active
   `Graphics` segment when `features().blend_factor` is enabled.
 - `factor` non-null and misaligned (`!(factor as usize).is_multiple_of(align_of::<[f32; 4]>())`):
   whole-call no-op before dereference, lock, mutation, or host call.
@@ -76,10 +76,10 @@ call, and no `last_error` latch.
 ### 3.3 `ClearRenderTargetView` and `ClearDepthStencilView`
 - `NumRects == 0`: **valid full-view clear**; `pRects` is ignored (both `NULL` and non-null /
   misaligned pointers are never dereferenced).
-- `NumRects > 0`: validated via `validate_clear_rects(num_rects, rects)` reusing
-  `super::roots::ffi_array(rects, num_rects, u32::MAX)` (which checks non-null, natural
-  `D3D12_RECT` alignment, and `checked_ffi_slice_len::<D3D12_RECT>`) **before** descriptor handle
-  resolution, `color_rgba` read (for RTV), dual-depth trace/sync (for DSV), recording lock,
+- `NumRects > 0`: validated via `validate_clear_rects(num_rects, rects)` checking non-null,
+  natural `D3D12_RECT` alignment, and `super::roots::checked_ffi_slice_len::<D3D12_RECT>` directly
+  without forming a `&[D3D12_RECT]` reference over unread guest memory, **before** descriptor
+  handle resolution, `color_rgba` read (for RTV), dual-depth trace/sync (for DSV), recording lock,
   `end_pass_if_active`, and host clear call. Failure logs trace reason `"invalid_rects"` and
   returns as a whole-call no-op.
 - `ClearRenderTargetView` preserves M8R's `color_rgba` contract: null `color_rgba` is a whole-call
@@ -148,8 +148,8 @@ Disjointness guarantee: zero edits to `Cargo.toml`, `Cargo.lock`, `nobc_fssm/`, 
 - Every raw pointer dereference in the five target methods is preceded by nullability and natural
   alignment checks (or `read_unaligned` for `ClearRenderTargetView`'s scalar color after null +
   rect + handle checks).
-- Counted `D3D12_RECT` validation reuses `ffi_array` / `checked_ffi_slice_len` with checked
-  multiplication and `<= isize::MAX` bounds before any slice construction.
+- Counted `D3D12_RECT` validation reuses `checked_ffi_slice_len` with checked multiplication and
+  `<= isize::MAX` bounds without forming a slice over unread guest memory.
 - `CopyTextureRegion` validates all three guest struct pointers before reading any of them, copies
   each once into an owned value, and completes all pointer/resource validation before locking
   `recording` or calling `rec.end_pass_if_active`.

@@ -968,10 +968,10 @@ pub(super) unsafe extern "win64" fn cmd_om_set_blend_factor(this: *mut c_void, f
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    // Public D3D12 contract: `BlendFactor == NULL` is valid and stores `{ 0, 0, 0, 0 }`.
+    // Public D3D12 contract: `BlendFactor == NULL` is valid and stores `{ 1, 1, 1, 1 }`.
     // Non-null pointers must be naturally aligned for `[f32; 4]` before dereferencing.
     let f = if factor.is_null() {
-        [0.0; 4]
+        [1.0; 4]
     } else {
         // SAFETY: Checked non-null; `ffi_read_aligned` verifies natural alignment before copying.
         let Some(f) = (unsafe { ffi_read_aligned(factor) }) else {

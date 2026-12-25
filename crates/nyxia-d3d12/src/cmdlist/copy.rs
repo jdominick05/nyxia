@@ -40,31 +40,27 @@ use super::barriers::{
 };
 use super::readback::PendingB4g4r4a4Readback;
 use super::recording::{Recording, ReplayOp};
-use super::roots::ffi_array;
+use super::roots::{checked_ffi_slice_len, ffi_array};
 use super::{
     ID3D12GraphicsCommandList, default_kind_for_type, ffi_read_aligned, ffi_read_opt_aligned,
     is_active_cmdlist,
 };
 
 /// Validate optional clear-rectangle array arguments (`NumRects`, `pRects`) before handle
-/// resolution, recording lock, render-pass ending, or host calls.
+/// resolution, recording lock, render-pass ending, or host calls without dereferencing memory.
 ///
 /// Public D3D12 permits `num_rects == 0` (ignoring `rects`, including `NULL`) for a full-view
 /// clear. Positive counts require a non-null, naturally aligned `D3D12_RECT` pointer and a
-/// checked slice-safe byte layout via [`ffi_array`]. Because `HostGpu` clear APIs take no
-/// sub-rectangle list, validated non-empty rect arrays currently still execute as a full clear.
-///
-/// # Safety
-///
-/// When `num_rects > 0` and `rects` is non-null and aligned for `D3D12_RECT`, the caller must
-/// guarantee that `rects` points to `num_rects` initialized, readable `D3D12_RECT` values.
-unsafe fn validate_clear_rects(num_rects: u32, rects: *const D3D12_RECT) -> bool {
+/// checked slice-safe byte layout via [`checked_ffi_slice_len`]. Because `HostGpu` clear APIs
+/// take no sub-rectangle list and element memory is never read, we validate pointer/layout
+/// metadata directly without forming a `&[D3D12_RECT]` slice over unread memory.
+fn validate_clear_rects(num_rects: u32, rects: *const D3D12_RECT) -> bool {
     if num_rects == 0 {
         return true;
     }
-    // SAFETY: Caller guarantees readable `D3D12_RECT` elements when non-null and aligned;
-    // `ffi_array` rejects null, misaligned, and overflowing layouts without dereferencing.
-    unsafe { ffi_array(rects, num_rects, u32::MAX) }.is_some()
+    !rects.is_null()
+        && (rects as usize).is_multiple_of(align_of::<D3D12_RECT>())
+        && checked_ffi_slice_len::<D3D12_RECT>(num_rects as usize).is_some()
 }
 
 fn subresource_plane(rd: &D3D12_RESOURCE_DESC, subresource_index: u32) -> u32 {
@@ -988,9 +984,7 @@ pub(super) unsafe extern "win64" fn cmd_clear_depth_stencil_view(
     // Validate rect array arguments before handle resolution, pass ending, or host calls.
     // Valid non-empty rect arrays still perform a full clear because `HostGpu` depth-stencil
     // clear APIs take no sub-rectangles.
-    // SAFETY: Caller guarantees `num_rects` readable `D3D12_RECT` values when non-null and
-    // aligned; invalid pointers/counts are rejected before dereferencing.
-    if !unsafe { validate_clear_rects(num_rects, rects) } {
+    if !validate_clear_rects(num_rects, rects) {
         crate::trace::trace_cmdlist_rt_rejected(
             "ClearDepthStencilView",
             "invalid_rects",
@@ -1234,9 +1228,7 @@ pub(super) unsafe extern "win64" fn cmd_clear_render_target_view(
     // Validate rect array arguments before handle resolution, reading `color_rgba`, pass ending,
     // or host calls. Valid non-empty rect arrays still perform a full clear because
     // `HostGpu::clear_render_target` takes no sub-rectangles.
-    // SAFETY: Caller guarantees `num_rects` readable `D3D12_RECT` values when non-null and
-    // aligned; invalid pointers/counts are rejected before dereferencing.
-    if !unsafe { validate_clear_rects(num_rects, rects) } {
+    if !validate_clear_rects(num_rects, rects) {
         crate::trace::trace_cmdlist_rt_rejected(
             "ClearRenderTargetView",
             "invalid_rects",
