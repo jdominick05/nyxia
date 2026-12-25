@@ -3995,8 +3995,17 @@ fn lazy_root_flush_switches_graphics_root_signatures_before_pso_without_mismatch
     let cl = cl_ptr.cast::<ID3D12GraphicsCommandList>();
     let v = unsafe { &*(*cl).vtbl };
     let words: [u32; 2] = [0x1122_3344, 0x5566_7788];
+    let vp = nyxia_d3d12::types::D3D12_VIEWPORT {
+        top_left_x: 0.0,
+        top_left_y: 0.0,
+        width: 16.0,
+        height: 16.0,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
 
     unsafe {
+        (v.rs_set_viewports)(cl_ptr, 1, &vp);
         (v.set_graphics_root_signature)(cl_ptr, rs_a.as_void_ptr());
         (v.set_pipeline_state)(cl_ptr, pso_a.as_void_ptr());
         (v.set_graphics_root_32bit_constants)(cl_ptr, 0, 2, words.as_ptr().cast(), 0);
@@ -4084,8 +4093,17 @@ fn lazy_root_flush_stages_graphics_constants_before_first_pso_and_draw_indexed()
     .expect("create command list");
     let v = unsafe { &*cl.vtbl };
     let words: [u32; 2] = [7, 9];
+    let vp = nyxia_d3d12::types::D3D12_VIEWPORT {
+        top_left_x: 0.0,
+        top_left_y: 0.0,
+        width: 16.0,
+        height: 16.0,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
 
     unsafe {
+        (v.rs_set_viewports)(cl.as_void_ptr(), 1, &vp);
         (v.set_graphics_root_signature)(cl.as_void_ptr(), rs_a.as_void_ptr());
         (v.set_graphics_root_32bit_constants)(cl.as_void_ptr(), 0, 2, words.as_ptr().cast(), 0);
         // Nothing flushed before PSO or draw.
@@ -4241,7 +4259,16 @@ fn lazy_root_flush_failure_fails_closed_retries_and_fails_close() {
     .expect("create graphics command list");
     let gv = unsafe { &*gfx_cl.vtbl };
     let before_gfx = snapshot_gpu_execution_milestones();
+    let vp = nyxia_d3d12::types::D3D12_VIEWPORT {
+        top_left_x: 0.0,
+        top_left_y: 0.0,
+        width: 16.0,
+        height: 16.0,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
     unsafe {
+        (gv.rs_set_viewports)(gfx_cl.as_void_ptr(), 1, &vp);
         (gv.set_graphics_root_signature)(gfx_cl.as_void_ptr(), rs_const.as_void_ptr());
         (gv.set_graphics_root_32bit_constant)(gfx_cl.as_void_ptr(), 0, 0xCAFE, 0);
         (gv.set_pipeline_state)(gfx_cl.as_void_ptr(), pso_b.as_void_ptr());

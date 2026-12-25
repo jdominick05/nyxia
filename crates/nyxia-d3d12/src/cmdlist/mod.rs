@@ -634,6 +634,16 @@ impl CommandListState {
             .map(crate::trace::classify_host_pipeline_error)
     }
 
+    /// Snapshot recorded indirect draw argument captures for the opt-in frame inspector.
+    ///
+    /// Callers must guard this behind [`crate::frame_inspect::is_capturing`].
+    pub(crate) fn snapshot_indirect_captures_for_frame_inspect(
+        &self,
+    ) -> Vec<crate::frame_inspect::LocalIndirectCapture> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.local_indirect_captures.clone()
+    }
+
     /// Snapshot recorded replay operations, local skip events, and the descriptor heaps referenced
     /// by recorded `SetDescriptorTable` ops for the opt-in frame inspector.
     ///
@@ -1133,6 +1143,7 @@ fn new_command_list_with_vtbl_and_allocator(
         ext_slot_131_accepted: 0,
         ext_slot_132_accepted: 0,
         local_skip_events: Vec::new(),
+        local_indirect_captures: Vec::new(),
     };
     let ptr = ComObject::new(
         vtbl,
@@ -1400,6 +1411,7 @@ unsafe fn cmd_reset_inner(
             rec.ext_slot_131_accepted = 0;
             rec.ext_slot_132_accepted = 0;
             rec.local_skip_events.clear();
+            rec.local_indirect_captures.clear();
             obj.state.zero_inline_header_scratch();
         }
         (

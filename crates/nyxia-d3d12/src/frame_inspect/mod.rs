@@ -22,6 +22,7 @@ mod descriptors;
 mod finalize;
 mod graph;
 mod harvest;
+mod indirect;
 mod png;
 mod registry;
 mod state;
@@ -37,25 +38,30 @@ pub(crate) use boundary::{
 };
 #[allow(unused_imports)]
 pub(crate) use config::{
-    FrameInspectConfig, MAX_BUFFER_READ_BYTES, MAX_BUFFER_SAMPLES, MAX_WATCH_DESC_SLOTS,
-    MAX_WATCH_PSOS, MAX_WATCH_TEX_IDS, parse_frame_inspect_config, parse_watch_desc_slots,
-    parse_watch_psos, parse_watch_tex_ids,
+    FrameInspectConfig, MAX_BUFFER_READ_BYTES, MAX_BUFFER_SAMPLES, MAX_INDIRECT_ARG_CAPTURES,
+    MAX_INDIRECT_TUPLES_PER_CAPTURE, MAX_WATCH_DESC_SLOTS, MAX_WATCH_PSOS, MAX_WATCH_TEX_IDS,
+    parse_frame_inspect_config, parse_watch_desc_slots, parse_watch_psos, parse_watch_tex_ids,
 };
 pub(crate) use descriptors::{HeapLookup, collect_bound_uav_views};
 #[allow(unused_imports)]
 pub(crate) use finalize::decode_buffer_words;
 pub(crate) use harvest::{LocalSkipEvent, harvest_submitted_command_list_with_boundary};
+#[allow(unused_imports)]
+pub(crate) use indirect::{
+    IndirectArgCaptureReport, IndirectCaptureSource, IndirectDrawKind, IndirectTuplePlan,
+    LocalIndirectCapture, decode_indirect_tuples, plan_indirect_tuples,
+};
 pub(crate) use registry::{
     PsoInspectMeta, alias_graphics_pso_variant_if_enabled, lookup_compute_pso_ordinal,
     lookup_graphics_pso_ordinal, register_buffer_if_enabled, register_compute_pso_if_enabled,
     register_graphics_pso_if_enabled, register_shader_view_if_enabled, register_texture_if_enabled,
     register_texture_view_if_enabled,
 };
-pub(crate) use state::notify_frame_presented;
 #[cfg(test)]
 pub(crate) use state::with_capturing_phase_for_test;
 #[allow(unused_imports)]
 pub(crate) use state::{compute_skip_counter_deltas, consume_trigger_file};
+pub(crate) use state::{notify_frame_presented, should_record_indirect_capture};
 
 // Internal re-exports consumed by `boundary.rs` and `tests.rs` via `super::`.
 use harvest::ActiveCapture;
@@ -69,7 +75,9 @@ use finalize::finalize_capture;
 #[cfg(test)]
 use graph::MAX_SKIP_BOUND_UAVS;
 #[cfg(test)]
-use harvest::{harvest_into_capture, harvest_into_capture_impl};
+use harvest::{
+    harvest_into_capture, harvest_into_capture_impl, harvest_into_capture_with_indirect,
+};
 #[cfg(test)]
 use registry::{TextureViewKind, insert_texture_entry, insert_texture_entry_with_cap};
 #[cfg(test)]

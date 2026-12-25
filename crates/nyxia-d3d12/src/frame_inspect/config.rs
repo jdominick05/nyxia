@@ -27,6 +27,12 @@ pub(super) const MAX_DESCRIPTOR_SLOT_SAMPLES: usize = 4096;
 /// Maximum unique watched `BufferView` readbacks performed per captured frame.
 pub(crate) const MAX_BUFFER_SAMPLES: usize = 64;
 
+/// Maximum indirect draw argument captures retained per captured frame (`#929`).
+pub(crate) const MAX_INDIRECT_ARG_CAPTURES: usize = 64;
+
+/// Maximum indirect argument tuples decoded per individual capture before truncating (`#929`).
+pub(crate) const MAX_INDIRECT_TUPLES_PER_CAPTURE: u32 = 64;
+
 /// Maximum bytes copied from any single watched buffer view (rounded down to 4 bytes).
 pub(crate) const MAX_BUFFER_READ_BYTES: u64 = 64;
 

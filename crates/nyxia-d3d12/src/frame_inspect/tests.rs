@@ -489,6 +489,7 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             dispatch_count: 0,
             pso_draws: Vec::new(),
             pso_draws_truncated: false,
+            indirect_args: Vec::new(),
         },
         PassRecord {
             pass_ordinal: 1,
@@ -511,6 +512,7 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             dispatch_count: 0,
             pso_draws: Vec::new(),
             pso_draws_truncated: false,
+            indirect_args: Vec::new(),
         },
         PassRecord {
             pass_ordinal: 2,
@@ -533,6 +535,7 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             dispatch_count: 0,
             pso_draws: Vec::new(),
             pso_draws_truncated: false,
+            indirect_args: Vec::new(),
         },
     ];
     let graph = build_producer_consumer_graph(&passes);
@@ -1369,6 +1372,7 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
         dispatch_count: 0,
         pso_draws: Vec::new(),
         pso_draws_truncated: false,
+        indirect_args: Vec::new(),
     });
     let _ = (color_view, d24_view);
     // Simulate mid-frame release of `color_res` COM object while capture retains `Arc<ResourceInner>`.
@@ -2637,6 +2641,7 @@ fn compute_written_integer_and_shared_exponent_uavs_are_inspected_end_to_end() {
         dispatch_count: 1,
         pso_draws: Vec::new(),
         pso_draws_truncated: false,
+        indirect_args: Vec::new(),
     });
 
     let dir = unique_temp_dir("integer_uav_e2e");
@@ -2974,8 +2979,10 @@ fn per_pso_draw_breakdown_attributes_seed_rebinds_and_unregistered_states() {
     assert!(json.contains(
         "{\"pso_ordinal\":null,\"pso_stage\":null,\"draw_count\":1,\"indirect_count\":0,\"depth_test\":null,\"depth_write\":null,\"blend0_enabled\":null,\"write_mask0\":null}"
     ));
-    assert!(json.contains("\"pso_draws_truncated\":false}"));
-    assert!(json.contains("\"dispatch_count\":1,\"pso_draws\":[],\"pso_draws_truncated\":false}"));
+    assert!(json.contains("\"pso_draws_truncated\":false,\"indirect_args\":[]}"));
+    assert!(json.contains(
+        "\"dispatch_count\":1,\"pso_draws\":[],\"pso_draws_truncated\":false,\"indirect_args\":[]}"
+    ));
     assert!(json.contains("\"schema_version\": 1"));
 
     for pipe in pipes {
@@ -3335,7 +3342,15 @@ fn boundary_injection_brackets_the_pass_and_decodes_pre_and_post_patches() {
 
     // Harvest binds the FIFO samples to the harvested pass and submission.
     let mut cap = take_test_capture();
-    harvest_into_capture_impl(&mut cap, &host, &ops, &[], &HeapLookup::new(), Some(group));
+    harvest_into_capture_impl(
+        &mut cap,
+        &host,
+        &ops,
+        &[],
+        &[],
+        &HeapLookup::new(),
+        Some(group),
+    );
     assert_eq!(cap.passes.len(), 1);
     assert_eq!(cap.boundary.bound_len(), 4);
     assert_eq!(cap.boundary.pending_len(), 0);
@@ -3639,7 +3654,15 @@ fn boundary_injection_records_skip_reasons_without_copying() {
     // Skipped samples charge no staging bytes.
     assert_eq!(cap.boundary.reserved_bytes(), 0);
 
-    harvest_into_capture_impl(&mut cap, &host, &ops, &[], &HeapLookup::new(), Some(group));
+    harvest_into_capture_impl(
+        &mut cap,
+        &host,
+        &ops,
+        &[],
+        &[],
+        &HeapLookup::new(),
+        Some(group),
+    );
     let dir = unique_temp_dir("boundary_skips");
     let cfg = FrameInspectConfig {
         out_dir: dir.to_string_lossy().into_owned(),
@@ -3808,7 +3831,15 @@ fn boundary_samples_are_released_when_the_replay_or_submit_fails() {
     replay_for_test(&host, &ops, &mut injector).expect("replay");
     let group = injector.take().expect("injector").finish();
     let mut cap = take_test_capture();
-    harvest_into_capture_impl(&mut cap, &host, &ops, &[], &HeapLookup::new(), Some(group));
+    harvest_into_capture_impl(
+        &mut cap,
+        &host,
+        &ops,
+        &[],
+        &[],
+        &HeapLookup::new(),
+        Some(group),
+    );
     *super::ACTIVE_CAPTURE.lock().unwrap() = Some(cap);
     let destroyed_before = tracking.buffers_destroyed.load(Ordering::Relaxed);
     {
@@ -4301,7 +4332,15 @@ fn boundary_multi_patch_deduplicates_small_textures() {
         "16x16 clamps center and outer_top to the same patch, so only 2 copies are emitted"
     );
     let mut cap = take_test_capture();
-    harvest_into_capture_impl(&mut cap, &host, &ops, &[], &HeapLookup::new(), Some(group));
+    harvest_into_capture_impl(
+        &mut cap,
+        &host,
+        &ops,
+        &[],
+        &[],
+        &HeapLookup::new(),
+        Some(group),
+    );
     let dir = unique_temp_dir("boundary_dedup");
     let cfg = FrameInspectConfig {
         out_dir: dir.to_string_lossy().into_owned(),
@@ -4323,5 +4362,434 @@ fn boundary_multi_patch_deduplicates_small_textures() {
             .all(|s| s.patch == "center")
     );
     forget_boundary_tex(&host, &small);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn indirect_args_plan_and_decode_bounds_stride_and_count_clamping() {
+    use super::{
+        IndirectDrawKind, IndirectTuplePlan, MAX_INDIRECT_TUPLES_PER_CAPTURE,
+        decode_indirect_tuples, plan_indirect_tuples,
+    };
+
+    // Stride smaller than record size fails closed per kind.
+    assert_eq!(
+        plan_indirect_tuples(IndirectDrawKind::Draw, 12, 1, None, 64, 64),
+        Err("stride_smaller_than_record")
+    );
+    assert_eq!(
+        plan_indirect_tuples(IndirectDrawKind::DrawIndexed, 16, 1, None, 64, 64),
+        Err("stride_smaller_than_record")
+    );
+    assert_eq!(
+        plan_indirect_tuples(IndirectDrawKind::DispatchMesh, 8, 1, None, 64, 64),
+        Err("stride_smaller_than_record")
+    );
+    // Unaligned stride fails closed.
+    assert_eq!(
+        plan_indirect_tuples(IndirectDrawKind::Draw, 18, 1, None, 64, 64),
+        Err("unaligned_stride")
+    );
+    // Buffer smaller than one record fails closed.
+    assert_eq!(
+        plan_indirect_tuples(IndirectDrawKind::DrawIndexed, 20, 2, None, 16, 64),
+        Err("buffer_too_small")
+    );
+    // Buffer bounds clamping: 48 bytes at stride 24 fits 2 Draw (16 B) records: [0..16), [24..40).
+    assert_eq!(
+        plan_indirect_tuples(IndirectDrawKind::Draw, 24, 5, None, 48, 64),
+        Ok(IndirectTuplePlan {
+            tuple_count: 2,
+            read_bytes: 40,
+            truncated: true,
+            truncation_reason: Some("buffer_bounds_clamped"),
+        })
+    );
+    // Count-buffer clamping: count_override = 2 clamps max_command_count = 8 with no truncation.
+    assert_eq!(
+        plan_indirect_tuples(IndirectDrawKind::DrawIndexed, 20, 8, Some(2), 256, 64),
+        Ok(IndirectTuplePlan {
+            tuple_count: 2,
+            read_bytes: 40,
+            truncated: false,
+            truncation_reason: None,
+        })
+    );
+    // Count-buffer zero produces 0 tuples and 0 read bytes cleanly.
+    assert_eq!(
+        plan_indirect_tuples(IndirectDrawKind::DispatchMesh, 12, 8, Some(0), 256, 64),
+        Ok(IndirectTuplePlan {
+            tuple_count: 0,
+            read_bytes: 0,
+            truncated: false,
+            truncation_reason: None,
+        })
+    );
+    // Tuple cap truncation when buffer fits more than MAX_INDIRECT_TUPLES_PER_CAPTURE.
+    assert_eq!(
+        plan_indirect_tuples(
+            IndirectDrawKind::DispatchMesh,
+            12,
+            100,
+            None,
+            4096,
+            MAX_INDIRECT_TUPLES_PER_CAPTURE
+        ),
+        Ok(IndirectTuplePlan {
+            tuple_count: MAX_INDIRECT_TUPLES_PER_CAPTURE,
+            read_bytes: u64::from(MAX_INDIRECT_TUPLES_PER_CAPTURE) * 12,
+            truncated: true,
+            truncation_reason: Some("tuple_cap_exceeded"),
+        })
+    );
+
+    // Decode Draw (4 u32s), DrawIndexed (5 u32s with negative i32 base vertex), and DispatchMesh
+    // (3 u32s) across padded stride.
+    let mut raw_draw = vec![0u8; 40];
+    for (i, w) in [3u32, 1, 0, 0].iter().enumerate() {
+        raw_draw[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    for (i, w) in [6u32, 2, 3, 1].iter().enumerate() {
+        raw_draw[24 + i * 4..24 + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    assert_eq!(
+        decode_indirect_tuples(IndirectDrawKind::Draw, 24, 2, &raw_draw),
+        vec![vec![3, 1, 0, 0], vec![6, 2, 3, 1]]
+    );
+
+    let mut raw_idx = vec![0u8; 20];
+    let neg_base = (-5i32) as u32;
+    for (i, w) in [36u32, 1, 0, neg_base, 2].iter().enumerate() {
+        raw_idx[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    assert_eq!(
+        decode_indirect_tuples(IndirectDrawKind::DrawIndexed, 20, 1, &raw_idx),
+        vec![vec![36, 1, 0, neg_base, 2]]
+    );
+
+    let mut raw_mesh = vec![0u8; 12];
+    for (i, w) in [8u32, 2, 1].iter().enumerate() {
+        raw_mesh[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    assert_eq!(
+        decode_indirect_tuples(IndirectDrawKind::DispatchMesh, 12, 1, &raw_mesh),
+        vec![vec![8, 2, 1]]
+    );
+}
+
+#[test]
+fn indirect_args_gpu_readback_count_clamp_budget_cap_and_json_serialization() {
+    use super::{
+        IndirectCaptureSource, IndirectDrawKind, LocalIndirectCapture, MAX_INDIRECT_ARG_CAPTURES,
+        harvest_into_capture_with_indirect, host_key,
+    };
+    use crate::resource::{ResourceHandle, ResourceInner, UploadTracker, new_resource};
+    use crate::types::{
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    };
+    use gantry_host_api::BufferId;
+    use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
+
+    let tracking = Arc::new(TrackingMockHost::new());
+    let host: Arc<dyn HostGpu> = tracking.clone();
+    let hkey = host_key(&host);
+    let tracker = UploadTracker::default();
+
+    let make_res =
+        |size: u64, usage: BufferUsage, bytes: Vec<u8>| -> (Arc<ResourceInner>, BufferId, u64) {
+            let buf_id = host
+                .create_buffer(&BufferDesc::new(size, usage).in_memory(MemoryClass::Device))
+                .expect("create buffer");
+            let bda = host.buffer_address(buf_id).expect("bda");
+            tracking
+                .buffer_fixtures
+                .lock()
+                .unwrap()
+                .insert(buf_id, bytes);
+            let com_res = new_resource(
+                Arc::clone(&host),
+                ResourceHandle::Buffer(buf_id),
+                D3D12_RESOURCE_DESC::buffer(size, 0),
+                D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                D3D12_HEAP_FLAG_NONE,
+                MemoryClass::Device,
+                bda,
+                &tracker,
+            );
+            (Arc::clone(&com_res.state.inner), buf_id, bda)
+        };
+
+    let copy_usage = BufferUsage {
+        indirect: true,
+        copy_source: true,
+        ..Default::default()
+    };
+
+    // DrawIndexed arg buffer with 3 tuples (stride 24, offset 8), clamped to 2 by count buffer.
+    let mut arg_bytes = vec![0u8; 128];
+    let t0 = [36u32, 1, 0, (-2i32) as u32, 0];
+    let t1 = [12u32, 4, 36, 10, 1];
+    let t2 = [99u32, 9, 0, 0, 0];
+    for (ti, tuple) in [t0, t1, t2].iter().enumerate() {
+        let base = 8 + ti * 24;
+        for (wi, &w) in tuple.iter().enumerate() {
+            arg_bytes[base + wi * 4..base + wi * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    let (arg_res, arg_buf, arg_bda) = make_res(128, copy_usage, arg_bytes);
+
+    let mut cnt_bytes = vec![0u8; 16];
+    cnt_bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+    let (cnt_res, cnt_buf, cnt_bda) = make_res(16, copy_usage, cnt_bytes);
+
+    // Non-copy-source buffer must report explicit skip_reason = "not_copy_source".
+    let (nocopy_res, nocopy_buf, nocopy_bda) = make_res(
+        64,
+        BufferUsage {
+            indirect: true,
+            ..Default::default()
+        },
+        vec![0u8; 64],
+    );
+
+    let rs = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let watched_pso = mock_gfx_pipeline(&host, rs);
+    let unwatched_pso = mock_gfx_pipeline(&host, rs);
+    register_gfx_meta(hkey, watched_pso, Some(91), (true, true), false, 0xF);
+    register_gfx_meta(hkey, unwatched_pso, Some(92), (true, true), false, 0xF);
+
+    let ops = vec![
+        empty_begin_pass_op(),
+        ReplayOp::BindGraphicsPipeline(watched_pso),
+        ReplayOp::DrawIndexedIndirect(
+            gantry_host_api::command::IndirectArgs::indexed_draws(arg_bda + 8, 3)
+                .with_stride(24)
+                .counted_by(cnt_bda + 4),
+        ),
+        ReplayOp::EndRenderPass,
+        empty_begin_pass_op(),
+        ReplayOp::BindGraphicsPipeline(unwatched_pso),
+        ReplayOp::DrawIndirect(gantry_host_api::command::IndirectArgs::draws(arg_bda, 1)),
+        ReplayOp::EndRenderPass,
+    ];
+    let local_indirects = vec![
+        // Watched GPU readback with count_address clamping.
+        LocalIndirectCapture {
+            kind: IndirectDrawKind::DrawIndexed,
+            pso_ordinal: Some(91),
+            local_pass_index: Some(0),
+            max_command_count: 3,
+            stride: 24,
+            source: IndirectCaptureSource::GpuBuffer {
+                arg_resource: Arc::clone(&arg_res),
+                arg_buf_id: arg_buf,
+                arg_host_offset: 8,
+                arg_address: arg_bda + 8,
+                count_resource: Some(Arc::clone(&cnt_res)),
+                count_buf_id: Some(cnt_buf),
+                count_host_offset: Some(4),
+                count_address: Some(cnt_bda + 4),
+            },
+        },
+        // Watched GPU capture with stride < record_bytes (16 < 20) -> skip_reason.
+        LocalIndirectCapture {
+            kind: IndirectDrawKind::DrawIndexed,
+            pso_ordinal: Some(91),
+            local_pass_index: Some(0),
+            max_command_count: 1,
+            stride: 16,
+            source: IndirectCaptureSource::GpuBuffer {
+                arg_resource: Arc::clone(&arg_res),
+                arg_buf_id: arg_buf,
+                arg_host_offset: 0,
+                arg_address: arg_bda,
+                count_resource: None,
+                count_buf_id: None,
+                count_host_offset: None,
+                count_address: None,
+            },
+        },
+        // Watched GPU capture whose buffer lacks copy_source -> skip_reason.
+        LocalIndirectCapture {
+            kind: IndirectDrawKind::Draw,
+            pso_ordinal: Some(91),
+            local_pass_index: Some(0),
+            max_command_count: 1,
+            stride: 16,
+            source: IndirectCaptureSource::GpuBuffer {
+                arg_resource: Arc::clone(&nocopy_res),
+                arg_buf_id: nocopy_buf,
+                arg_host_offset: 0,
+                arg_address: nocopy_bda,
+                count_resource: None,
+                count_buf_id: None,
+                count_host_offset: None,
+                count_address: None,
+            },
+        },
+        // Watched CPU-expanded multi-arg capture (DispatchMesh).
+        LocalIndirectCapture {
+            kind: IndirectDrawKind::DispatchMesh,
+            pso_ordinal: Some(91),
+            local_pass_index: Some(0),
+            max_command_count: 2,
+            stride: 28,
+            source: IndirectCaptureSource::CpuSnapshot {
+                arg_address: arg_bda,
+                arg_host_offset: 0,
+                tuples: vec![vec![4, 1, 1], vec![8, 2, 1]],
+                truncated: false,
+                truncation_reason: None,
+            },
+        },
+        // Unwatched pass/PSO must be completely ignored.
+        LocalIndirectCapture {
+            kind: IndirectDrawKind::Draw,
+            pso_ordinal: Some(92),
+            local_pass_index: Some(1),
+            max_command_count: 1,
+            stride: 16,
+            source: IndirectCaptureSource::GpuBuffer {
+                arg_resource: Arc::clone(&arg_res),
+                arg_buf_id: arg_buf,
+                arg_host_offset: 0,
+                arg_address: arg_bda,
+                count_resource: None,
+                count_buf_id: None,
+                count_host_offset: None,
+                count_address: None,
+            },
+        },
+    ];
+
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    cap.watch_psos = vec![91];
+    harvest_into_capture_with_indirect(
+        &mut cap,
+        &host,
+        &ops,
+        &[],
+        &local_indirects,
+        &HeapLookup::new(),
+    );
+
+    let dir = unique_temp_dir("indirect_args_capture");
+    let cfg = FrameInspectConfig {
+        out_dir: dir.to_string_lossy().into_owned(),
+        trigger_file: None,
+        trigger_frame: Some(0),
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets: 0,
+        exit_after_capture: false,
+        watch_tex_ids: Vec::new(),
+        watch_desc_slots: Vec::new(),
+        watch_psos: vec![91],
+    };
+    let report = finalize_capture(&host, &cfg, cap, 1, None);
+    assert_eq!(report.passes.len(), 2);
+    assert_eq!(report.passes[0].indirect_args.len(), 4);
+    assert!(
+        report.passes[1].indirect_args.is_empty(),
+        "unwatched PSO must not attach indirect_args"
+    );
+
+    let r0 = &report.passes[0].indirect_args[0];
+    assert_eq!(r0.kind, "draw_indexed");
+    assert_eq!(r0.source, "gpu_readback");
+    assert_eq!(r0.count_word, Some(2));
+    assert_eq!(r0.tuples, vec![t0.to_vec(), t1.to_vec()]);
+    assert!(!r0.truncated);
+    assert_eq!(r0.skip_reason, None);
+    // 4 bytes count word + (1 * 24 + 20) = 48 bytes charged.
+    assert_eq!(report.bytes_used, 48);
+
+    assert_eq!(
+        report.passes[0].indirect_args[1].skip_reason,
+        Some("stride_smaller_than_record")
+    );
+    assert_eq!(
+        report.passes[0].indirect_args[2].skip_reason,
+        Some("not_copy_source")
+    );
+    let r3 = &report.passes[0].indirect_args[3];
+    assert_eq!(r3.kind, "dispatch_mesh");
+    assert_eq!(r3.source, "cpu_expanded");
+    assert_eq!(r3.tuples, vec![vec![4, 1, 1], vec![8, 2, 1]]);
+
+    let json = serialize_report_json(&report);
+    assert!(json.contains("\"schema_version\": 1"));
+    assert!(json.contains("\"indirect_args\":["));
+    assert!(json.contains("\"kind\":\"draw_indexed\""));
+    assert!(json.contains("\"count_word\":2"));
+    assert!(json.contains("\"tuples\":[[36,1,0,4294967294,0],[12,4,36,10,1]]"));
+    assert!(json.contains("\"skip_reason\":\"stride_smaller_than_record\""));
+    assert!(json.contains("\"skip_reason\":\"not_copy_source\""));
+    assert!(json.contains("\"source\":\"cpu_expanded\""));
+
+    // Budget enforcement: max_bytes = 8 allows count word (4 B) but skips 44 B arg buffer read.
+    register_gfx_meta(hkey, watched_pso, Some(91), (true, true), false, 0xF);
+    let mut cap_tight = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    cap_tight.watch_psos = vec![91];
+    harvest_into_capture_with_indirect(
+        &mut cap_tight,
+        &host,
+        &ops[..4],
+        &[],
+        &local_indirects[..1],
+        &HeapLookup::new(),
+    );
+    let rep_tight = finalize_capture(
+        &host,
+        &FrameInspectConfig {
+            max_bytes: 8,
+            ..cfg.clone()
+        },
+        cap_tight,
+        1,
+        None,
+    );
+    assert_eq!(
+        rep_tight.passes[0].indirect_args[0].skip_reason,
+        Some("budget_exceeded")
+    );
+    assert!(rep_tight.truncated);
+    assert_eq!(rep_tight.bytes_used, 4);
+
+    // 64-capture frame cap: submitting 66 captures retains exactly 64 and sets truncated = true.
+    register_gfx_meta(hkey, watched_pso, Some(91), (true, true), false, 0xF);
+    let many_indirects: Vec<LocalIndirectCapture> = (0..66)
+        .map(|_| LocalIndirectCapture {
+            kind: IndirectDrawKind::Draw,
+            pso_ordinal: Some(91),
+            local_pass_index: Some(0),
+            max_command_count: 1,
+            stride: 16,
+            source: IndirectCaptureSource::CpuSnapshot {
+                arg_address: arg_bda,
+                arg_host_offset: 0,
+                tuples: vec![vec![3, 1, 0, 0]],
+                truncated: false,
+                truncation_reason: None,
+            },
+        })
+        .collect();
+    let mut cap_many = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    cap_many.watch_psos = vec![91];
+    harvest_into_capture_with_indirect(
+        &mut cap_many,
+        &host,
+        &ops[..4],
+        &[],
+        &many_indirects,
+        &HeapLookup::new(),
+    );
+    assert_eq!(
+        cap_many.passes[0].indirect_args.len(),
+        MAX_INDIRECT_ARG_CAPTURES
+    );
+    assert!(cap_many.truncated);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -513,10 +513,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         cl.state.apply_texture_state_transitions();
                         if crate::frame_inspect::is_capturing() {
                             let (ops, skips, heaps) = cl.state.snapshot_for_frame_inspect();
+                            let indirects = cl.state.snapshot_indirect_captures_for_frame_inspect();
                             crate::frame_inspect::harvest_submitted_command_list_with_boundary(
                                 &obj.state.host,
                                 &ops,
                                 &skips,
+                                &indirects,
                                 &heaps,
                                 boundary_groups.get(list_idx).copied().flatten(),
                             );
@@ -606,10 +608,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     cl.state.apply_texture_state_transitions();
                     if crate::frame_inspect::is_capturing() {
                         let (ops, skips, heaps) = cl.state.snapshot_for_frame_inspect();
+                        let indirects = cl.state.snapshot_indirect_captures_for_frame_inspect();
                         crate::frame_inspect::harvest_submitted_command_list_with_boundary(
                             &obj.state.host,
                             &ops,
                             &skips,
+                            &indirects,
                             &heaps,
                             boundary_groups.get(list_idx).copied().flatten(),
                         );

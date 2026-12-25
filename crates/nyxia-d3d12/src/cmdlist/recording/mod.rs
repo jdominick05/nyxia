@@ -3,6 +3,9 @@
 mod draw_dispatch;
 mod state;
 
+#[cfg(test)]
+pub(in crate::cmdlist) use state::derive_attachmentless_render_area;
+
 use crate::heap::{CpuDescriptorSlot, HeapEntry};
 use crate::host_handle::{OwnedComputePipeline, OwnedDescriptorHeap, OwnedRootSignature};
 use crate::pipeline::{GraphicsPipelineTemplate, UnavailablePsoInfo};
@@ -1066,6 +1069,10 @@ pub(super) struct Recording {
     /// Inspector-local skip events recorded strictly while `frame_inspect::is_capturing()` is true.
     /// Remains empty (zero heap allocation) during normal execution.
     pub(super) local_skip_events: Vec<crate::frame_inspect::LocalSkipEvent>,
+    /// Inspector-local indirect draw argument captures recorded strictly while
+    /// `frame_inspect::should_record_indirect_capture()` is true. Remains empty (zero heap
+    /// allocation) during normal execution.
+    pub(super) local_indirect_captures: Vec<crate::frame_inspect::LocalIndirectCapture>,
 }
 
 /// Bound graphics-phase pipeline state (`Vertex` template or `Mesh` pipeline).

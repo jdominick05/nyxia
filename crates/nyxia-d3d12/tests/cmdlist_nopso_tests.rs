@@ -921,7 +921,17 @@ fn draws_without_graphics_pso_do_not_flush_root_or_poison_close() {
             HostEvent::SetDescriptorTable { .. } | HostEvent::Draw | HostEvent::DrawIndexed
         )));
 
-        // Binding a valid graphics PSO lets the retained root table flush and draw succeed.
+        // Binding a valid graphics PSO (and a non-empty viewport for the attachment-less pass)
+        // lets the retained root table flush and draw succeed.
+        let vp = nyxia_d3d12::types::D3D12_VIEWPORT {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: 16.0,
+            height: 16.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        (cv.rs_set_viewports)(cl_ptr, 1, &vp);
         (cv.set_pipeline_state)(cl_ptr, gfx_pso.as_void_ptr());
         (cv.draw_instanced)(cl_ptr, 3, 1, 0, 0);
         assert_eq!((cv.close)(cl_ptr), S_OK);
@@ -938,12 +948,14 @@ fn draws_without_graphics_pso_do_not_flush_root_or_poison_close() {
         host.take_events(),
         vec![
             HostEvent::BindGfx(gfx_id),
+            HostEvent::BeginRenderPass,
             HostEvent::SetDescriptorTable {
                 has_pipeline: true,
                 param: 0,
                 first_slot: 0,
             },
             HostEvent::Draw,
+            HostEvent::EndRenderPass,
         ]
     );
 

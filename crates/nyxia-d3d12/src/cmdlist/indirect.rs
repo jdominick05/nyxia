@@ -439,6 +439,43 @@ fn execute_single_arg_graphics(
                 _ => unreachable!("non-graphics terminal passed to execute_single_arg_graphics"),
             };
             rec.push_replay_op(op);
+            if crate::frame_inspect::should_record_indirect_capture() {
+                let kind = match terminal {
+                    IndirectArgumentDesc::Draw => crate::frame_inspect::IndirectDrawKind::Draw,
+                    IndirectArgumentDesc::DrawIndexed => {
+                        crate::frame_inspect::IndirectDrawKind::DrawIndexed
+                    }
+                    IndirectArgumentDesc::DispatchMesh => {
+                        crate::frame_inspect::IndirectDrawKind::DispatchMesh
+                    }
+                    _ => {
+                        unreachable!("non-graphics terminal passed to execute_single_arg_graphics")
+                    }
+                };
+                let pso_ordinal = rec.bound_graphics_variant.and_then(|id| {
+                    crate::frame_inspect::lookup_graphics_pso_ordinal(&obj.state.host, id)
+                });
+                let local_pass_index = rec.current_local_pass_index();
+                rec.record_frame_inspect_indirect_capture(
+                    crate::frame_inspect::LocalIndirectCapture {
+                        kind,
+                        pso_ordinal,
+                        local_pass_index,
+                        max_command_count,
+                        stride: byte_stride,
+                        source: crate::frame_inspect::IndirectCaptureSource::GpuBuffer {
+                            arg_resource: Arc::clone(arg.inner),
+                            arg_buf_id: arg.buf_id,
+                            arg_host_offset: arg.host_offset,
+                            arg_address: arg.host_addr,
+                            count_resource: count.map(|c| Arc::clone(c.inner)),
+                            count_buf_id: count.map(|c| c.buf_id),
+                            count_host_offset: count.map(|c| c.host_offset),
+                            count_address: count.map(|c| c.host_addr),
+                        },
+                    },
+                );
+            }
             if d3d12_trace_enabled()
                 && let Some(tex_id) = rec.bound_rtv0_tex_id
             {
@@ -990,6 +1027,25 @@ fn execute_multi_arg_cpu_expanded(
             }
         };
 
+    let capture_multi_arg_kind =
+        if !is_compute && crate::frame_inspect::should_record_indirect_capture() {
+            match terminal {
+                IndirectArgumentDesc::Draw => Some(crate::frame_inspect::IndirectDrawKind::Draw),
+                IndirectArgumentDesc::DrawIndexed => {
+                    Some(crate::frame_inspect::IndirectDrawKind::DrawIndexed)
+                }
+                IndirectArgumentDesc::DispatchMesh => {
+                    Some(crate::frame_inspect::IndirectDrawKind::DispatchMesh)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+    let mut captured_tuples: Vec<Vec<u32>> = Vec::new();
+    let mut captured_truncated = false;
+    let mut captured_truncation_reason: Option<&'static str> = None;
+
     let stride = byte_stride as usize;
     for cmd_idx in 0..max_command_count {
         let Some(entry_base) = (cmd_idx as usize).checked_mul(stride) else {
@@ -1224,6 +1280,16 @@ fn execute_multi_arg_cpu_expanded(
                     };
                     // SAFETY: `this` is a live `ID3D12GraphicsCommandList`.
                     unsafe { cmd_draw_instanced(this, v_count, i_count, start_v, start_i) };
+                    if capture_multi_arg_kind.is_some() {
+                        if captured_tuples.len()
+                            < crate::frame_inspect::MAX_INDIRECT_TUPLES_PER_CAPTURE as usize
+                        {
+                            captured_tuples.push(vec![v_count, i_count, start_v, start_i]);
+                        } else {
+                            captured_truncated = true;
+                            captured_truncation_reason.get_or_insert("tuple_cap_exceeded");
+                        }
+                    }
                     cursor += 16;
                 }
                 IndirectArgumentDesc::DrawIndexed => {
@@ -1254,6 +1320,22 @@ fn execute_multi_arg_cpu_expanded(
                         cmd_draw_indexed_instanced(
                             this, idx_count, inst_count, start_idx, base_vtx, start_inst,
                         );
+                    }
+                    if capture_multi_arg_kind.is_some() {
+                        if captured_tuples.len()
+                            < crate::frame_inspect::MAX_INDIRECT_TUPLES_PER_CAPTURE as usize
+                        {
+                            captured_tuples.push(vec![
+                                idx_count,
+                                inst_count,
+                                start_idx,
+                                base_vtx as u32,
+                                start_inst,
+                            ]);
+                        } else {
+                            captured_truncated = true;
+                            captured_truncation_reason.get_or_insert("tuple_cap_exceeded");
+                        }
                     }
                     cursor += 20;
                 }
@@ -1348,6 +1430,16 @@ fn execute_multi_arg_cpu_expanded(
                         Ok(()) => {
                             crate::trace::record_mesh_draw_recorded();
                             rec.push_replay_op(ReplayOp::DrawMeshTasks(args));
+                            if capture_multi_arg_kind.is_some() {
+                                if captured_tuples.len()
+                                    < crate::frame_inspect::MAX_INDIRECT_TUPLES_PER_CAPTURE as usize
+                                {
+                                    captured_tuples.push(vec![x, y, z]);
+                                } else {
+                                    captured_truncated = true;
+                                    captured_truncation_reason.get_or_insert("tuple_cap_exceeded");
+                                }
+                            }
                         }
                         Err(GpuError::Unsupported(_)) => {
                             crate::trace::record_mesh_draw_skipped();
@@ -1392,6 +1484,40 @@ fn execute_multi_arg_cpu_expanded(
     if failed {
         reject_indirect(action_kind, "host_error", max_command_count, false);
     } else {
+        if let Some(kind) = capture_multi_arg_kind
+            && !captured_tuples.is_empty()
+        {
+            let arg_address = obj
+                .state
+                .host
+                .buffer_address(arg_buf_id)
+                .ok()
+                .and_then(|base| base.checked_add(arg_host_off))
+                .unwrap_or(0);
+            let mut rec = obj
+                .state
+                .recording
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let pso_ordinal = rec.bound_graphics_variant.and_then(|id| {
+                crate::frame_inspect::lookup_graphics_pso_ordinal(&obj.state.host, id)
+            });
+            let local_pass_index = rec.current_local_pass_index();
+            rec.record_frame_inspect_indirect_capture(crate::frame_inspect::LocalIndirectCapture {
+                kind,
+                pso_ordinal,
+                local_pass_index,
+                max_command_count,
+                stride: byte_stride,
+                source: crate::frame_inspect::IndirectCaptureSource::CpuSnapshot {
+                    arg_address,
+                    arg_host_offset: arg_host_off,
+                    tuples: captured_tuples,
+                    truncated: captured_truncated,
+                    truncation_reason: captured_truncation_reason,
+                },
+            });
+        }
         record_indirect_ok(action_kind, max_command_count, false, true);
     }
 }
