@@ -57,6 +57,7 @@ fn log_slow_wait_trace(
 struct SrwInner {
     readers: u32,
     writer: bool,
+    waiting_writers: u32,
 }
 
 #[derive(Debug, Default)]
@@ -68,8 +69,12 @@ pub(super) struct SrwLockState {
 impl SrwLockState {
     fn acquire_exclusive(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while g.writer || g.readers > 0 {
-            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        if g.writer || g.readers > 0 {
+            g.waiting_writers = g.waiting_writers.saturating_add(1);
+            while g.writer || g.readers > 0 {
+                g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            g.waiting_writers = g.waiting_writers.saturating_sub(1);
         }
         g.writer = true;
     }
@@ -92,7 +97,7 @@ impl SrwLockState {
 
     fn acquire_shared(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while g.writer {
+        while g.writer || g.waiting_writers > 0 {
             g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
         g.readers = g.readers.saturating_add(1);
@@ -100,7 +105,7 @@ impl SrwLockState {
 
     fn try_acquire_shared(&self) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.writer {
+        if g.writer || g.waiting_writers > 0 {
             false
         } else {
             g.readers = g.readers.saturating_add(1);
@@ -131,10 +136,17 @@ impl CondWaiter {
         }
     }
 
-    fn wake(&self) {
+    fn mark_woken(&self) {
         let mut g = self.woken.lock().unwrap_or_else(|e| e.into_inner());
         *g = true;
+    }
+
+    fn notify(&self) {
         self.cv.notify_one();
+    }
+
+    fn is_woken(&self) -> bool {
+        *self.woken.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn wait_timeout(&self, timeout: Option<Duration>) -> bool {
@@ -180,33 +192,49 @@ impl CondVarState {
         w
     }
 
-    fn remove_waiter(&self, waiter: &Arc<CondWaiter>) {
-        self.waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|entry| !Arc::ptr_eq(entry, waiter));
+    /// Remove `waiter` if it is still queued.
+    ///
+    /// Returns `true` if `waiter` was still queued and removed, or `false` if a concurrent
+    /// `wake_one`/`wake_all` already popped and flagged it under the queue lock.
+    fn remove_waiter(&self, waiter: &Arc<CondWaiter>) -> bool {
+        let mut guard = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|entry| !Arc::ptr_eq(entry, waiter));
+        guard.len() < before
+    }
+
+    /// Finalize a timed-out wait: remove `waiter` if still queued, otherwise treat an
+    /// already-popped-and-flagged waiter as woken so no wake token is lost.
+    fn resolve_timeout(&self, waiter: &Arc<CondWaiter>) -> bool {
+        let was_queued = self.remove_waiter(waiter);
+        !was_queued && waiter.is_woken()
     }
 
     fn wake_one(&self) {
-        let w = self
-            .waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front();
+        let w = {
+            let mut guard = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            let popped = guard.pop_front();
+            if let Some(ref waiter) = popped {
+                waiter.mark_woken();
+            }
+            popped
+        };
         if let Some(waiter) = w {
-            waiter.wake();
+            waiter.notify();
         }
     }
 
     fn wake_all(&self) {
-        let all: Vec<Arc<CondWaiter>> = self
-            .waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect();
+        let all: Vec<Arc<CondWaiter>> = {
+            let mut guard = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            let drained: Vec<Arc<CondWaiter>> = guard.drain(..).collect();
+            for waiter in &drained {
+                waiter.mark_woken();
+            }
+            drained
+        };
         for waiter in all {
-            waiter.wake();
+            waiter.notify();
         }
     }
 }
@@ -578,6 +606,28 @@ impl KernelContext {
         }
     }
 
+    /// Purge address-keyed synchronization primitives inside `[start, end)`.
+    ///
+    /// Called only on successful `VirtualFree(..., MEM_RELEASE)` so released VA ranges do not
+    /// leak map entries or leave stale lock/CV state across future VA reuse.
+    pub(super) fn purge_sync_primitives_in_range(&self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        self.critical_sections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&addr, _| addr < start || addr >= end);
+        self.srw_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&addr, _| addr < start || addr >= end);
+        self.cond_vars
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&addr, _| addr < start || addr >= end);
+    }
+
     /// Guest `SleepConditionVariableCS`.
     pub fn sleep_condition_variable_cs(
         &self,
@@ -599,15 +649,41 @@ impl KernelContext {
         }
         let cv = self.get_or_insert_cv(cv_addr);
         let cs = self.get_or_insert_cs(cs_addr);
+        if !cs.is_owned_by_current_thread() {
+            set_last_error(ERROR_ACCESS_DENIED);
+            if let Some(waited_us) = probe.finish() {
+                log_slow_wait_trace(waited_us, false, true, timeout_ms, || {
+                    format!(
+                        "SleepConditionVariableCS(cv={cv_addr:#x}, cs={cs_addr:#x}, timeout_ms={timeout_ms}) -> result=0 (waited_us={waited_us})"
+                    )
+                });
+            }
+            return false;
+        }
         let waiter = cv.register_waiter();
-        let _ = cs.release();
+        let Ok(recursion_count) = cs.release_all() else {
+            if !cv.remove_waiter(&waiter) {
+                // Defensive: if a concurrent wake popped our waiter before removal, forward it
+                // so a real sleeper cannot lose a wake token.
+                cv.wake_one();
+            }
+            set_last_error(ERROR_ACCESS_DENIED);
+            if let Some(waited_us) = probe.finish() {
+                log_slow_wait_trace(waited_us, false, true, timeout_ms, || {
+                    format!(
+                        "SleepConditionVariableCS(cv={cv_addr:#x}, cs={cs_addr:#x}, timeout_ms={timeout_ms}) -> result=0 (waited_us={waited_us})"
+                    )
+                });
+            }
+            return false;
+        };
         let timeout =
             (timeout_ms != INFINITE).then(|| Duration::from_millis(u64::from(timeout_ms)));
-        let woken = waiter.wait_timeout(timeout);
+        let mut woken = waiter.wait_timeout(timeout);
         if !woken {
-            cv.remove_waiter(&waiter);
+            woken = cv.resolve_timeout(&waiter);
         }
-        let _ = cs.wait();
+        cs.reacquire_count(recursion_count);
         if woken {
             set_last_error(ERROR_SUCCESS);
         } else {
@@ -655,9 +731,9 @@ impl KernelContext {
         }
         let timeout =
             (timeout_ms != INFINITE).then(|| Duration::from_millis(u64::from(timeout_ms)));
-        let woken = waiter.wait_timeout(timeout);
+        let mut woken = waiter.wait_timeout(timeout);
         if !woken {
-            cv.remove_waiter(&waiter);
+            woken = cv.resolve_timeout(&waiter);
         }
         if shared {
             srw.acquire_shared();
@@ -756,5 +832,216 @@ fn as_os_waitable(handle: &WaitableHandle) -> Waitable<'_> {
         WaitableHandle::Semaphore(sem) => Waitable::Semaphore(sem),
         WaitableHandle::Mutex(mtx) => Waitable::Mutex(mtx),
         WaitableHandle::Thread(th) => Waitable::Event(&th.done_event),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use nyxia_os::{ALLOCATION_GRANULARITY, default_clock, default_memory};
+    use nyxia_vfs::LooseDirVfs;
+
+    use super::{CondVarState, KernelContext, SrwLockState};
+    use crate::kernel::{
+        MEM_COALESCE_PLACEHOLDERS, MEM_COMMIT, MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+        MEM_RESERVE, PAGE_READWRITE,
+    };
+
+    fn make_test_ctx() -> Arc<KernelContext> {
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-hle-sync-unit-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let vfs = Arc::new(LooseDirVfs::open(&dir).unwrap());
+        KernelContext::new(vfs, default_memory().into(), default_clock().into())
+    }
+
+    #[test]
+    fn cond_var_resolve_timeout_preserves_popped_wake_one_and_all() {
+        let cv = CondVarState::default();
+        let w1 = cv.register_waiter();
+        let w2 = cv.register_waiter();
+
+        // Simulate `wake_one` popping and flagging `w1` right before `w1` finalizes a timeout.
+        cv.wake_one();
+        assert!(w1.is_woken());
+        assert!(!w2.is_woken());
+        assert!(cv.resolve_timeout(&w1));
+
+        // `w2` was still queued and unflagged, so its timeout removes it cleanly.
+        assert!(!cv.resolve_timeout(&w2));
+        assert!(cv.waiters.lock().unwrap().is_empty());
+
+        // Same linearization for `wake_all`.
+        let w3 = cv.register_waiter();
+        let w4 = cv.register_waiter();
+        cv.wake_all();
+        assert!(cv.resolve_timeout(&w3));
+        assert!(cv.resolve_timeout(&w4));
+        assert!(cv.waiters.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cond_var_stress_timeout_vs_wake_one_loses_zero_wakes() {
+        let cv = Arc::new(CondVarState::default());
+
+        for iter in 0..120u64 {
+            let short_timeout = Duration::from_micros(50 + (iter % 7) * 50);
+
+            let cv_a = Arc::clone(&cv);
+            let w_a = cv_a.register_waiter();
+            let h_a = thread::spawn(move || {
+                let mut woken = w_a.wait_timeout(Some(short_timeout));
+                if !woken {
+                    woken = cv_a.resolve_timeout(&w_a);
+                }
+                woken
+            });
+
+            let cv_b = Arc::clone(&cv);
+            let w_b = cv_b.register_waiter();
+            let h_b = thread::spawn(move || {
+                let mut woken = w_b.wait_timeout(Some(Duration::from_secs(2)));
+                if !woken {
+                    woken = cv_b.resolve_timeout(&w_b);
+                }
+                woken
+            });
+
+            cv.wake_one();
+
+            let woke_a = h_a.join().unwrap();
+            if woke_a {
+                cv.wake_all();
+                let _ = h_b.join().unwrap();
+            } else {
+                let woke_b = h_b.join().unwrap();
+                assert!(
+                    woke_b,
+                    "lost wake_one token on iteration {iter}: waiter A timed out and waiter B also timed out"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn srw_lock_writer_preference_gates_new_shared_acquires() {
+        let srw = Arc::new(SrwLockState::default());
+
+        // Reader 1 acquires shared.
+        srw.acquire_shared();
+        assert!(srw.try_acquire_shared());
+        srw.release_shared();
+
+        // Spawn writer attempting exclusive acquire while reader 1 holds shared.
+        let srw_writer = Arc::clone(&srw);
+        let writer_acquired = Arc::new(AtomicBool::new(false));
+        let writer_acquired_clone = Arc::clone(&writer_acquired);
+        let writer_thread = thread::spawn(move || {
+            srw_writer.acquire_exclusive();
+            writer_acquired_clone.store(true, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(15));
+            srw_writer.release_exclusive();
+        });
+
+        // Wait until the writer increments `waiting_writers`.
+        let start = Instant::now();
+        while srw.inner.lock().unwrap().waiting_writers == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "writer failed to queue"
+            );
+            thread::yield_now();
+        }
+
+        // While a writer is queued, new shared readers must be gated out.
+        assert!(!srw.try_acquire_shared());
+        assert!(!writer_acquired.load(Ordering::SeqCst));
+
+        // Releasing the existing reader lets the waiting writer proceed promptly.
+        srw.release_shared();
+        writer_thread.join().unwrap();
+        assert!(writer_acquired.load(Ordering::SeqCst));
+
+        // Once the writer finishes, shared acquisition works again.
+        assert!(srw.try_acquire_shared());
+        srw.release_shared();
+    }
+
+    #[test]
+    fn virtual_free_purges_sync_maps_only_on_mem_release() {
+        let ctx = make_test_ctx();
+        let g = ALLOCATION_GRANULARITY;
+
+        let base_a = ctx.virtual_alloc(0, 2 * g, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        let base_b = ctx.virtual_alloc(0, g, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert_ne!(base_a, 0);
+        assert_ne!(base_b, 0);
+
+        let cs_a = base_a + 0x40;
+        let srw_a = base_a + 0x100;
+        let cv_a = base_a + 0x200;
+        let cs_b = base_b + 0x40;
+        let srw_b = base_b + 0x100;
+        let cv_b = base_b + 0x200;
+
+        ctx.initialize_critical_section(cs_a);
+        ctx.initialize_srw_lock(srw_a);
+        ctx.initialize_condition_variable(cv_a);
+        ctx.initialize_critical_section(cs_b);
+        ctx.initialize_srw_lock(srw_b);
+        ctx.initialize_condition_variable(cv_b);
+
+        // MEM_DECOMMIT must preserve sync entries because the VA reservation still exists.
+        assert!(ctx.virtual_free(base_a, g, MEM_DECOMMIT));
+        assert!(ctx.critical_sections.lock().unwrap().contains_key(&cs_a));
+        assert!(ctx.srw_locks.lock().unwrap().contains_key(&srw_a));
+        assert!(ctx.cond_vars.lock().unwrap().contains_key(&cv_a));
+
+        // MEM_RELEASE must purge all sync entries in [base_a, base_a + 2*g) and keep base_b.
+        assert!(ctx.virtual_free(base_a, 0, MEM_RELEASE));
+        assert!(!ctx.critical_sections.lock().unwrap().contains_key(&cs_a));
+        assert!(!ctx.srw_locks.lock().unwrap().contains_key(&srw_a));
+        assert!(!ctx.cond_vars.lock().unwrap().contains_key(&cv_a));
+        assert!(ctx.critical_sections.lock().unwrap().contains_key(&cs_b));
+        assert!(ctx.srw_locks.lock().unwrap().contains_key(&srw_b));
+        assert!(ctx.cond_vars.lock().unwrap().contains_key(&cv_b));
+
+        // Placeholder split and coalesce keep the range reserved and must NOT purge sync entries.
+        let ph = ctx.virtual_alloc_placeholder(0, 2 * g, 0);
+        assert_ne!(ph, 0);
+        let ph_cs = ph + 0x80;
+        let ph_srw = ph + g + 0x80;
+        let ph_cv = ph + g + 0x100;
+        ctx.initialize_critical_section(ph_cs);
+        ctx.initialize_srw_lock(ph_srw);
+        ctx.initialize_condition_variable(ph_cv);
+
+        assert!(ctx.virtual_free(ph, g, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+        assert!(ctx.critical_sections.lock().unwrap().contains_key(&ph_cs));
+        assert!(ctx.srw_locks.lock().unwrap().contains_key(&ph_srw));
+        assert!(ctx.cond_vars.lock().unwrap().contains_key(&ph_cv));
+
+        assert!(ctx.virtual_free(ph, 2 * g, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
+        assert!(ctx.critical_sections.lock().unwrap().contains_key(&ph_cs));
+        assert!(ctx.srw_locks.lock().unwrap().contains_key(&ph_srw));
+        assert!(ctx.cond_vars.lock().unwrap().contains_key(&ph_cv));
+
+        // Full MEM_RELEASE of the placeholder purges its sync entries.
+        assert!(ctx.virtual_free(ph, 0, MEM_RELEASE));
+        assert!(!ctx.critical_sections.lock().unwrap().contains_key(&ph_cs));
+        assert!(!ctx.srw_locks.lock().unwrap().contains_key(&ph_srw));
+        assert!(!ctx.cond_vars.lock().unwrap().contains_key(&ph_cv));
+
+        assert!(ctx.virtual_free(base_b, 0, MEM_RELEASE));
+        assert!(!ctx.critical_sections.lock().unwrap().contains_key(&cs_b));
+        assert!(!ctx.srw_locks.lock().unwrap().contains_key(&srw_b));
+        assert!(!ctx.cond_vars.lock().unwrap().contains_key(&cv_b));
     }
 }

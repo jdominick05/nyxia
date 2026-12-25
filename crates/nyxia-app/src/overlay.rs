@@ -4,7 +4,8 @@
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, Area, Color32, CornerRadius, Margin, Order, RichText, ScrollArea, Sense, Stroke, Vec2,
+    Align2, Area, Color32, CornerRadius, Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense,
+    Stroke, Vec2,
 };
 use nyxia_d3d12::{
     ShaderDiskCacheLoadOutcome, ShaderDiskCacheLoadStatus, ShaderDiskCacheSaveOutcome,
@@ -244,6 +245,113 @@ pub fn startup_screen_headline(
     }
 }
 
+/// Minimum idle duration before the startup screen displays a slow-shader notice.
+pub const STARTUP_IDLE_NOTICE_AFTER: Duration = Duration::from_secs(3);
+
+/// Modest animation repaint interval used while the startup progress screen is visible.
+const STARTUP_SCREEN_REPAINT_INTERVAL: Duration = Duration::from_millis(66);
+
+/// Stable minimum width for the in-game compilation pill so incrementing digits do not jitter.
+const COMPILATION_PILL_MIN_WIDTH: f32 = 248.0;
+
+/// Format a rolling guest-PSO throughput value for the startup screen (e.g. `42.5 PSOs/s`).
+#[must_use]
+pub fn format_psos_per_sec(rate: Option<f64>) -> Option<String> {
+    let r = rate.filter(|v| v.is_finite() && *v > 0.0)?;
+    Some(format!("{r:.1} PSOs/s"))
+}
+
+/// Format a compact throughput suffix for the active in-game compilation pill (e.g. `· 18.4/s`).
+#[must_use]
+pub fn format_pill_rate_suffix(rate: Option<f64>) -> Option<String> {
+    let r = rate.filter(|v| v.is_finite() && *v > 0.0)?;
+    Some(format!("· {r:.1}/s"))
+}
+
+/// Format the startup shader-lookup cache line with a true hit percentage
+/// (`hits / (hits + misses)`) whenever at least one lookup has occurred.
+///
+/// Labelled explicitly as shader lookups so it is never confused with guest PSO counts.
+#[must_use]
+pub fn format_shader_cache_line(hits: u64, misses: u64) -> String {
+    if hits == 0 && misses == 0 {
+        return "Shader lookups: 0 hits".to_string();
+    }
+    let total = hits as f64 + misses as f64;
+    let pct = ((hits as f64 / total) * 100.0).round().clamp(0.0, 100.0) as u64;
+    if misses > 0 {
+        format!("Shader lookups: {pct}% cached · {hits} hits · {misses} new")
+    } else {
+        format!("Shader lookups: {pct}% cached · {hits} hits")
+    }
+}
+
+/// Format the subtle slow-compile sub-line shown on the startup screen once no pipeline/PSO
+/// counter has ticked for at least [`STARTUP_IDLE_NOTICE_AFTER`].
+#[must_use]
+pub fn format_startup_idle_line(idle_for: Option<Duration>) -> Option<String> {
+    let idle = idle_for?;
+    if idle < STARTUP_IDLE_NOTICE_AFTER {
+        return None;
+    }
+    Some(format!(
+        "Compiling large shader… (idle {}s)",
+        idle.as_secs()
+    ))
+}
+
+/// Compute the normalized `(start, end)` span in `0.0..=1.0` for an indeterminate sweeping
+/// activity bar at animation time `time_secs`.
+#[must_use]
+pub(crate) fn indeterminate_sweep_span(time_secs: f64, segment_fraction: f32) -> (f32, f32) {
+    let seg = segment_fraction.clamp(0.05, 0.95);
+    let t = if time_secs.is_finite() {
+        time_secs
+    } else {
+        0.0
+    };
+    let phase = (0.5 - 0.5 * (t * 2.4).cos()) as f32;
+    let start = phase * (1.0 - seg);
+    (start, (start + seg).min(1.0))
+}
+
+/// Multiply a premultiplied egui [`Color32`] by an opacity factor clamped to `0.0..=1.0`.
+#[must_use]
+fn scale_color_alpha(color: Color32, alpha: f32) -> Color32 {
+    color.gamma_multiply(alpha.clamp(0.0, 1.0))
+}
+
+/// Paint a slim rounded activity bar, either sweeping across `sweep_span` (indeterminate)
+/// or filled solidly across the full track when `sweep_span` is `None`.
+fn paint_activity_bar(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    track_color: Color32,
+    fill_color: Color32,
+    sweep_span: Option<(f32, f32)>,
+) {
+    let (rect, _resp) =
+        ui.allocate_exact_size(Vec2::new(width.max(1.0), height.max(1.0)), Sense::hover());
+    let radius = CornerRadius::same(((height * 0.5).ceil() as u8).max(1));
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, track_color);
+    let fill_rect = match sweep_span {
+        Some((start, end)) => {
+            let s = start.clamp(0.0, 1.0);
+            let e = end.clamp(s, 1.0);
+            Rect::from_min_max(
+                Pos2::new(rect.left() + rect.width() * s, rect.top()),
+                Pos2::new(rect.left() + rect.width() * e, rect.bottom()),
+            )
+        }
+        None => rect,
+    };
+    if fill_rect.width() > 0.0 {
+        painter.rect_filled(fill_rect, radius, fill_color);
+    }
+}
+
 /// Live progress snapshot displayed by [`render_startup_pipeline_screen`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StartupPipelineProgress {
@@ -258,6 +366,10 @@ pub struct StartupPipelineProgress {
     pub cache_misses: u64,
     pub cache_load: Option<ShaderDiskCacheLoadOutcome>,
     pub checkpoint: Option<ShaderDiskCacheSaveOutcome>,
+    /// Rolling guest-PSO preparation throughput (`PSOs/s`) over the recent sample window.
+    pub psos_per_sec: Option<f64>,
+    /// Elapsed time since the last pipeline/PSO counter tick, if any activity has occurred.
+    pub idle_for: Option<Duration>,
 }
 
 /// Render the clean centered startup pipeline-preparation screen until the first non-black frame.
@@ -266,22 +378,36 @@ pub fn render_startup_pipeline_screen(
     palette: &ThemePalette,
     progress: &StartupPipelineProgress,
 ) {
+    // Request modest repaints only while the startup progress screen is visible.
+    ui.ctx()
+        .request_repaint_after(STARTUP_SCREEN_REPAINT_INTERVAL);
+
     let card_bg = Color32::from_rgb(12, 15, 22);
     let text_dim = Color32::from_rgb(156, 168, 186);
     let text_hi = Color32::from_rgb(238, 243, 248);
+    let bar_track = Color32::from_rgba_unmultiplied(156, 168, 186, 36);
+    let time_secs = ui.ctx().input(|i| i.time);
+    let sweep = indeterminate_sweep_span(time_secs, 0.30);
+
     let (headline, subtitle) = startup_screen_headline(progress.cache_load);
     let checkpoint_line = format_checkpoint_line(progress.checkpoint);
+    let pso_line = match format_psos_per_sec(progress.psos_per_sec) {
+        Some(rate) => format!("{} · {rate}", format_psos_prepared(progress.psos_prepared)),
+        None => format_psos_prepared(progress.psos_prepared),
+    };
+    let cache_line = format_shader_cache_line(progress.cache_hits, progress.cache_misses);
+    let idle_line = format_startup_idle_line(progress.idle_for);
 
     ui.vertical_centered(|ui| {
         let avail_h = ui.available_height();
-        ui.add_space((avail_h * 0.5 - 104.0).max(16.0));
+        ui.add_space((avail_h * 0.5 - 118.0).max(16.0));
         egui::Frame::NONE
             .fill(card_bg)
             .stroke(Stroke::new(1.0, palette.border_subtle))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(36, 28))
             .show(ui, |ui| {
-                ui.set_min_width(340.0);
+                ui.set_min_width(380.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(headline).size(19.0).strong().color(text_hi));
                     if let Some(sub) = subtitle {
@@ -289,8 +415,10 @@ pub fn render_startup_pipeline_screen(
                         ui.label(RichText::new(sub).size(12.0).monospace().color(text_dim));
                     }
                     ui.add_space(12.0);
+                    paint_activity_bar(ui, 320.0, 5.0, bar_track, palette.accent, Some(sweep));
+                    ui.add_space(12.0);
                     ui.label(
-                        RichText::new(format_psos_prepared(progress.psos_prepared))
+                        RichText::new(pso_line)
                             .size(14.0)
                             .monospace()
                             .color(palette.accent_bright),
@@ -306,14 +434,6 @@ pub fn render_startup_pipeline_screen(
                         .color(text_dim),
                     );
                     ui.add_space(8.0);
-                    let cache_line = if progress.cache_misses > 0 {
-                        format!(
-                            "Shader cache hits: {} · new compiles: {}",
-                            progress.cache_hits, progress.cache_misses
-                        )
-                    } else {
-                        format!("Shader cache hits: {}", progress.cache_hits)
-                    };
                     ui.label(
                         RichText::new(cache_line)
                             .size(12.5)
@@ -339,6 +459,15 @@ pub fn render_startup_pipeline_screen(
                         .monospace()
                         .color(text_dim),
                     );
+                    if let Some(idle_text) = idle_line {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(idle_text)
+                                .size(11.5)
+                                .monospace()
+                                .color(Color32::from_rgb(184, 194, 210)),
+                        );
+                    }
                 });
             });
     });
@@ -1113,36 +1242,111 @@ pub(crate) fn render_compilation_pill(
     palette: &ThemePalette,
     pill: &CompilationPillState,
 ) {
+    let alpha = pill.fade_alpha.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
+
+    let time_secs = ctx.input(|i| i.time);
+    let (fill_base, border_base, headline_base, detail_base, bar_fill_base, bar_track_base) =
+        if pill.active {
+            (
+                Color32::from_rgba_unmultiplied(12, 16, 22, 208),
+                palette.accent,
+                Color32::from_rgb(238, 243, 248),
+                palette.text_muted,
+                palette.accent,
+                Color32::from_rgba_unmultiplied(156, 168, 186, 40),
+            )
+        } else {
+            let ok_bg = Color32::from_rgba_unmultiplied(
+                palette.badge_ok_bg.r(),
+                palette.badge_ok_bg.g(),
+                palette.badge_ok_bg.b(),
+                220,
+            );
+            (
+                ok_bg,
+                palette.badge_ok_fg,
+                palette.badge_ok_fg,
+                palette.text_secondary,
+                palette.badge_ok_fg,
+                Color32::from_rgba_unmultiplied(156, 168, 186, 36),
+            )
+        };
+
+    let fill = scale_color_alpha(fill_base, alpha);
+    let border = scale_color_alpha(border_base, alpha);
+    let headline_color = scale_color_alpha(headline_base, alpha);
+    let detail_color = scale_color_alpha(detail_base, alpha);
+    let bar_fill = scale_color_alpha(bar_fill_base, alpha);
+    let bar_track = scale_color_alpha(bar_track_base, alpha);
+
+    let dot_color = if pill.active {
+        let pulse = 0.55 + 0.45 * (0.5 + 0.5 * (time_secs * 5.0).sin()) as f32;
+        scale_color_alpha(palette.accent_bright, alpha * pulse)
+    } else {
+        scale_color_alpha(palette.badge_ok_fg, alpha)
+    };
+    let rate_color = scale_color_alpha(palette.accent_bright, alpha);
     let headline = if pill.active {
         "Compiling shaders…"
     } else {
         "Shaders ready"
     };
+    let rate_suffix = if pill.active {
+        format_pill_rate_suffix(pill.psos_per_sec)
+    } else {
+        None
+    };
+    let sweep = pill
+        .active
+        .then(|| indeterminate_sweep_span(time_secs, 0.34));
+
     Area::new(egui::Id::unique(("nyxia_compilation_pill", session_id)))
         .order(Order::Tooltip)
         .interactable(false)
         .anchor(Align2::LEFT_BOTTOM, Vec2::new(16.0, -16.0))
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(12, 16, 22, 200))
-                .stroke(Stroke::new(1.0, palette.accent))
+                .fill(fill)
+                .stroke(Stroke::new(1.0, border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(12, 7))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(headline)
-                            .size(12.0)
-                            .strong()
-                            .color(Color32::from_rgb(238, 243, 248)),
-                    );
+                    ui.set_min_width(COMPILATION_PILL_MIN_WIDTH);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 3.5, dot_color);
+                        ui.label(
+                            RichText::new(headline)
+                                .size(12.0)
+                                .strong()
+                                .color(headline_color),
+                        );
+                        if let Some(rate) = rate_suffix {
+                            ui.label(RichText::new(rate).size(11.0).monospace().color(rate_color));
+                        }
+                    });
                     for line in compilation_pill_detail_lines(
                         pill.psos_prepared_in_burst,
                         pill.psos_prepared_total,
                         pill.created_in_burst,
                         pill.total_created,
                     ) {
-                        ui.label(RichText::new(line).size(10.5).color(palette.text_muted));
+                        ui.label(
+                            RichText::new(line)
+                                .size(10.5)
+                                .monospace()
+                                .color(detail_color),
+                        );
                     }
+                    ui.add_space(4.0);
+                    let bar_width = ui.min_rect().width().max(COMPILATION_PILL_MIN_WIDTH);
+                    paint_activity_bar(ui, bar_width, 3.0, bar_track, bar_fill, sweep);
                 });
         });
 }
@@ -1307,6 +1511,73 @@ mod tests {
     }
 
     #[test]
+    fn format_shader_cache_line_computes_true_lookup_hit_ratio() {
+        assert_eq!(format_shader_cache_line(0, 0), "Shader lookups: 0 hits");
+        assert!(!format_shader_cache_line(0, 0).contains('%'));
+        assert_eq!(
+            format_shader_cache_line(500, 0),
+            "Shader lookups: 100% cached · 500 hits"
+        );
+        assert_eq!(
+            format_shader_cache_line(0, 80),
+            "Shader lookups: 0% cached · 0 hits · 80 new"
+        );
+        assert_eq!(
+            format_shader_cache_line(1240, 82),
+            "Shader lookups: 94% cached · 1240 hits · 82 new"
+        );
+        assert!(
+            format_shader_cache_line(u64::MAX, u64::MAX).starts_with("Shader lookups: 50% cached")
+        );
+    }
+
+    #[test]
+    fn format_rate_idle_and_sweep_helpers_guard_boundaries() {
+        for bad in [
+            None,
+            Some(0.0),
+            Some(-5.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            assert_eq!(format_psos_per_sec(bad), None);
+            assert_eq!(format_pill_rate_suffix(bad), None);
+        }
+        assert_eq!(
+            format_psos_per_sec(Some(42.5)).as_deref(),
+            Some("42.5 PSOs/s")
+        );
+        assert_eq!(
+            format_pill_rate_suffix(Some(18.4)).as_deref(),
+            Some("· 18.4/s")
+        );
+
+        assert_eq!(format_startup_idle_line(None), None);
+        assert_eq!(
+            format_startup_idle_line(Some(Duration::from_millis(2999))),
+            None
+        );
+        assert_eq!(
+            format_startup_idle_line(Some(Duration::from_secs(3))).as_deref(),
+            Some("Compiling large shader… (idle 3s)")
+        );
+        assert_eq!(
+            format_startup_idle_line(Some(Duration::from_secs(12))).as_deref(),
+            Some("Compiling large shader… (idle 12s)")
+        );
+
+        for t in [0.0, 0.5, 1.3, 10.0, f64::NAN, f64::INFINITY] {
+            let (s, e) = indeterminate_sweep_span(t, 0.30);
+            assert!((0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&e) && e > s);
+        }
+
+        let base = Color32::from_rgba_unmultiplied(16, 185, 129, 200);
+        assert_eq!(scale_color_alpha(base, 1.0), base);
+        assert_eq!(scale_color_alpha(base, 0.0), Color32::TRANSPARENT);
+        assert!(scale_color_alpha(base, 0.5).a() < base.a());
+    }
+
+    #[test]
     fn render_startup_pipeline_screen_renders_without_panic() {
         let ctx = egui::Context::default();
         let palette = crate::theme::ThemeId::EmeraldDark.palette();
@@ -1330,6 +1601,8 @@ mod tests {
                 saved_bytes: 512 * 1024,
                 truncated_at_cap: false,
             }),
+            psos_per_sec: Some(42.5),
+            idle_for: Some(Duration::from_secs(4)),
         };
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -1338,7 +1611,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut output = ctx.run_pass(raw_input, |c| {
+        let mut output = ctx.run_pass(raw_input.clone(), |c| {
             c.root_ui(|ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     render_startup_pipeline_screen(ui, &palette, &progress);
@@ -1347,6 +1620,13 @@ mod tests {
         });
         output.textures_delta.clear();
         assert!(!output.shapes.is_empty());
+        let repaint_delay = output
+            .viewport_output
+            .values()
+            .map(|v| v.repaint_delay)
+            .min()
+            .expect("viewport repaint delay");
+        assert!(repaint_delay <= Duration::from_millis(100));
         let mut texts = Vec::new();
         for clipped in &output.shapes {
             if let egui::Shape::Text(t) = &clipped.shape {
@@ -1357,17 +1637,164 @@ mod tests {
         for needle in [
             "Rebuilding shader cache (translator updated)...",
             "Cache status: fingerprint_mismatch",
-            "PSOs prepared: 1540",
+            "PSOs prepared: 1540 · 42.5 PSOs/s",
             "Host pipelines: 1200 graphics · 340 compute",
-            "Shader cache hits: 500 · new compiles: 800",
+            "Shader lookups: 38% cached · 500 hits · 800 new",
             "Checkpoint saved: 300 entries (512.0 KiB)",
             "Elapsed: 01:15",
+            "Compiling large shader… (idle 4s)",
         ] {
             assert!(
                 joined.contains(needle),
                 "missing `{needle}` in startup screen text:\n{joined}"
             );
         }
+        assert!(!joined.contains("in flight") && !joined.contains("in-flight"));
+
+        // Idle sub-line must stay hidden below the 3s threshold.
+        let active_progress = StartupPipelineProgress {
+            idle_for: Some(Duration::from_secs(2)),
+            ..progress
+        };
+        let mut active_out = ctx.run_pass(raw_input, |c| {
+            c.root_ui(|ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_startup_pipeline_screen(ui, &palette, &active_progress);
+                });
+            });
+        });
+        active_out.textures_delta.clear();
+        let active_joined = active_out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!active_joined.contains("Compiling large shader"));
+    }
+
+    fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_shape_texts(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn render_compilation_pill_renders_active_settling_and_faded_states() {
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+
+        // Active pill with rate and both counters kept separate.
+        let active_pill = CompilationPillState {
+            created_in_burst: 3,
+            total_created: 9,
+            psos_prepared_in_burst: 12,
+            psos_prepared_total: 40,
+            active: true,
+            psos_per_sec: Some(18.4),
+            fade_alpha: 1.0,
+        };
+        let dark = crate::theme::ThemeId::EmeraldDark.palette();
+        // Run two passes so anchored Area layout stabilizes.
+        let mut warmup = ctx.run_pass(raw_input.clone(), |c| {
+            render_compilation_pill(c, 1, &dark, &active_pill);
+        });
+        warmup.textures_delta.clear();
+        let mut active_out = ctx.run_pass(raw_input.clone(), |c| {
+            render_compilation_pill(c, 1, &dark, &active_pill);
+        });
+        active_out.textures_delta.clear();
+        assert!(!active_out.shapes.is_empty());
+        let mut texts = Vec::new();
+        for clipped in &active_out.shapes {
+            collect_shape_texts(&clipped.shape, &mut texts);
+        }
+        let active_texts = texts.join("\n");
+        for needle in [
+            "Compiling shaders…",
+            "· 18.4/s",
+            "+12 PSOs prepared · 40 total",
+            "+3 host pipelines created · 9 total",
+        ] {
+            assert!(
+                active_texts.contains(needle),
+                "missing `{needle}` in active pill:\n{active_texts}"
+            );
+        }
+        assert!(!active_texts.contains("in flight") && !active_texts.contains("+15"));
+        // Verify pill width stays compact (never balloons to full viewport width).
+        let max_shape_w = active_out
+            .shapes
+            .iter()
+            .map(|s| s.shape.visual_bounding_rect().width())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_shape_w >= COMPILATION_PILL_MIN_WIDTH && max_shape_w < 600.0,
+            "unexpected pill width: {max_shape_w}"
+        );
+
+        // Settling pill mid-fade (both dark and light themes).
+        let settling_pill = CompilationPillState {
+            active: false,
+            fade_alpha: 0.5,
+            ..active_pill
+        };
+        for (idx, theme_id) in [
+            crate::theme::ThemeId::EmeraldDark,
+            crate::theme::ThemeId::EmeraldLight,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pal = theme_id.palette();
+            let sid = 10 + idx as u64;
+            let mut warm = ctx.run_pass(raw_input.clone(), |c| {
+                render_compilation_pill(c, sid, &pal, &settling_pill);
+            });
+            warm.textures_delta.clear();
+            let mut settling_out = ctx.run_pass(raw_input.clone(), |c| {
+                render_compilation_pill(c, sid, &pal, &settling_pill);
+            });
+            settling_out.textures_delta.clear();
+            let mut s_texts = Vec::new();
+            for clipped in &settling_out.shapes {
+                collect_shape_texts(&clipped.shape, &mut s_texts);
+            }
+            let joined = s_texts.join("\n");
+            assert!(
+                joined.contains("Shaders ready"),
+                "missing `Shaders ready` for {theme_id:?}:\n{joined}"
+            );
+            assert!(!joined.contains("· 18.4/s"));
+            assert!(!joined.contains('✓'));
+        }
+
+        // Zero fade_alpha emits no shapes.
+        let hidden_pill = CompilationPillState {
+            active: false,
+            fade_alpha: 0.0,
+            ..active_pill
+        };
+        let mut hidden_out = ctx.run_pass(raw_input, |c| {
+            render_compilation_pill(c, 3, &dark, &hidden_pill);
+        });
+        hidden_out.textures_delta.clear();
+        assert!(hidden_out.shapes.is_empty());
     }
 
     #[test]
