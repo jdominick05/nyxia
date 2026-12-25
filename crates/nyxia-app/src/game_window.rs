@@ -44,7 +44,8 @@ use crate::overlay::{
     render_compilation_pill, render_in_game_overlay, render_startup_pipeline_screen, render_toast,
 };
 use crate::perf_hud::{
-    FrameTimeHistory, PerfHudSnapshot, fssm_counters_delta, query_memory_snapshot, render_perf_hud,
+    FrameTimeHistory, PerfHudSnapshot, VramSampleCache, fssm_counters_delta, query_memory_snapshot,
+    render_perf_hud,
 };
 use crate::runtime::{LaunchSession, LaunchSessionTelemetry, RuntimeState};
 use crate::theme::{self, ThemePalette};
@@ -383,6 +384,7 @@ pub enum LaunchTarget {
 pub struct GameWindowState {
     pub overlay: OverlayState,
     pub frame_history: FrameTimeHistory,
+    pub vram_cache: VramSampleCache,
     pub baseline_milestones: GpuExecutionMilestonesSnapshot,
     pub baseline_fssm: FssmEmitCounters,
     pub initial_pos: Option<Pos2>,
@@ -408,6 +410,7 @@ impl GameWindowState {
         Self {
             overlay: OverlayState::default(),
             frame_history: FrameTimeHistory::default(),
+            vram_cache: VramSampleCache::default(),
             baseline_milestones: snapshot_gpu_execution_milestones(),
             baseline_fssm: fssm_emit_counters(),
             initial_pos,
@@ -1049,10 +1052,14 @@ pub fn show_launch_viewports(
             let frame_count = win.session.frame_sink.frame_count();
             let first_nonblack_seen = win.session.frame_sink.has_first_nonblack_frame();
             let tracker_now = Instant::now();
+            // Poll in-flight compiles before completed counters so Release->Acquire ordering
+            // prevents a 1-frame gap when a compile increments completed and drops its guard.
+            let in_flight_compiles = win.session.in_flight_shader_compiles();
             let startup_compiling_pipelines = win.startup_pipeline_tracker.update(
                 frame_count,
                 win.session.pipeline_creations_count(),
                 win.session.pso_created_count(),
+                in_flight_compiles,
                 tracker_now,
             );
             let startup_screen_visible = should_show_startup_screen(
@@ -1222,6 +1229,18 @@ pub fn show_launch_viewports(
             // 3-tier F3 performance HUD
             let perf_level = env.game_window_cfg.perf_overlay;
             if perf_level != crate::perf_hud::PerfOverlayLevel::Off {
+                let detailed_or_dev = matches!(
+                    perf_level,
+                    crate::perf_hud::PerfOverlayLevel::Detailed
+                        | crate::perf_hud::PerfOverlayLevel::Developer
+                );
+                if detailed_or_dev {
+                    win.game_window.vram_cache.refresh_if_due(
+                        tracker_now,
+                        || win.session.memory_budget_usage(),
+                        || win.session.device_memory_budget(),
+                    );
+                }
                 let milestones = snapshot_gpu_execution_milestones()
                     .saturating_sub(win.game_window.baseline_milestones);
                 let fssm = fssm_counters_delta(fssm_emit_counters(), win.game_window.baseline_fssm);
@@ -1235,14 +1254,27 @@ pub fn show_launch_viewports(
                     one_percent_low_fps: win.game_window.frame_history.one_percent_low_fps(),
                     cpu_frame_ms: (!win.game_window.frame_history.is_empty())
                         .then_some(win.game_window.frame_history.mean_ms()),
-                    gpu_frame_ms: None,
+                    gpu_frame_ms: detailed_or_dev
+                        .then(|| win.session.gpu_frame_ms())
+                        .flatten(),
                     gpu_util_pct: None,
-                    system_mem: query_memory_snapshot(),
+                    dedicated_vram: win.game_window.vram_cache.live_budget_usage(),
+                    device_memory_budget: win.game_window.vram_cache.device_memory_budget(),
+                    system_mem: if detailed_or_dev {
+                        query_memory_snapshot()
+                    } else {
+                        Default::default()
+                    },
                     milestones,
                     resources: res_stats,
                     shader_cache: cache_stats,
                     fssm_fallbacks: fssm,
                     validation_errors: val_errs,
+                    guest_faults: if perf_level == crate::perf_hud::PerfOverlayLevel::Developer {
+                        win.session.guest_faults()
+                    } else {
+                        None
+                    },
                     present_mode_label: win.native_present_status.label(),
                     nyxia_sha: version::GIT_SHA,
                     gantry_sha: version::GANTRY_GIT_SHA,
@@ -1723,14 +1755,12 @@ fn sync_upscaler_settings(
 /// zero-readback startup progress screen when `frames_presented == 1`.
 pub(crate) const STARTUP_PIPELINE_ACTIVITY_WINDOW: Duration = Duration::from_secs(2);
 
-/// Idle grace after the last pipeline creation before the in-game compilation pill hides.
-pub(crate) const COMPILATION_PILL_IDLE_GRACE: Duration = Duration::from_millis(1500);
-
-/// Quiet period within the pill grace window after which the pill reads as "settling".
-const COMPILATION_PILL_SETTLING_AFTER: Duration = Duration::from_millis(500);
+/// Idle grace after the last pipeline creation or in-flight compile before the in-game
+/// compilation pill hides.
+pub(crate) const COMPILATION_PILL_IDLE_GRACE: Duration = Duration::from_millis(3500);
 
 /// Linear fade-out tail at the end of [`COMPILATION_PILL_IDLE_GRACE`].
-pub(crate) const COMPILATION_PILL_FADE_DURATION: Duration = Duration::from_millis(400);
+pub(crate) const COMPILATION_PILL_FADE_DURATION: Duration = Duration::from_millis(750);
 
 /// Rolling window retained for guest-PSO preparation throughput (`PSOs/s`).
 pub(crate) const PIPELINE_RATE_WINDOW: Duration = Duration::from_secs(3);
@@ -1819,20 +1849,22 @@ pub(crate) struct CompilationPillState {
     pub psos_prepared_in_burst: u64,
     /// Total guest PSOs prepared by this session so far (per-session delta, not the global).
     pub psos_prepared_total: u64,
-    /// `true` while creations are still arriving; `false` during the idle grace window.
+    /// `true` while compilation is in flight or before the fade-out tail begins; `false` during
+    /// the final [`COMPILATION_PILL_FADE_DURATION`] fade-out.
     pub active: bool,
     /// Rolling guest-PSO preparation throughput (`PSOs/s`) over [`PIPELINE_RATE_WINDOW`].
     pub psos_per_sec: Option<f64>,
-    /// Opacity factor (`0.0..=1.0`): `1.0` until the final 400ms of [`COMPILATION_PILL_IDLE_GRACE`],
-    /// then smoothly fading to `0.0`.
+    /// Opacity factor (`0.0..=1.0`): `1.0` while in flight or before the final
+    /// [`COMPILATION_PILL_FADE_DURATION`] of [`COMPILATION_PILL_IDLE_GRACE`], then smoothly fading
+    /// to `0.0`.
     pub fade_alpha: f32,
 }
 
 /// Tracks shader/PSO creation activity at every frame count.
 ///
 /// Drives two surfaces: the startup progress screen (while the first compilation burst is
-/// still advancing) and the in-game compilation pill (`idle -> compiling -> idle grace ->
-/// hidden`) for bursts after startup has settled.
+/// still advancing) and the in-game compilation pill (`idle -> compiling -> fade-out -> hidden`)
+/// for bursts after startup has settled.
 #[derive(Debug, Clone)]
 pub(crate) struct StartupPipelineTracker {
     last_pipeline_count: u64,
@@ -1844,6 +1876,10 @@ pub(crate) struct StartupPipelineTracker {
     /// Short rolling window of `(timestamp, psos_prepared_total)` pruned to [`PIPELINE_RATE_WINDOW`].
     pso_samples: VecDeque<(Instant, u64)>,
     last_activity_at: Option<Instant>,
+    /// Most recent instant at which compilation was observed in flight (or just finished).
+    last_in_flight_at: Option<Instant>,
+    /// Live count of host pipeline creations and shader translations currently in flight.
+    in_flight_compiles: u64,
     frame_one_seen_at: Option<Instant>,
     /// Latched once the startup burst has gone idle after the first presented frame.
     startup_over: bool,
@@ -1868,6 +1904,8 @@ impl StartupPipelineTracker {
             last_pso_count: 0,
             pso_samples: VecDeque::new(),
             last_activity_at: None,
+            last_in_flight_at: None,
+            in_flight_compiles: 0,
             frame_one_seen_at: None,
             startup_over: false,
             burst_base_count: 0,
@@ -1888,6 +1926,20 @@ impl StartupPipelineTracker {
 
     fn activity_within(&self, now: Instant, window: Duration) -> bool {
         self.last_activity_at
+            .is_some_and(|t| now.saturating_duration_since(t) < window)
+    }
+
+    fn last_pill_activity_at(&self) -> Option<Instant> {
+        match (self.last_activity_at, self.last_in_flight_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn pill_activity_within(&self, now: Instant, window: Duration) -> bool {
+        self.last_pill_activity_at()
             .is_some_and(|t| now.saturating_duration_since(t) < window)
     }
 
@@ -1934,14 +1986,16 @@ impl StartupPipelineTracker {
             .map(|t| now.saturating_duration_since(t))
     }
 
-    /// Record `(frames_presented, host pipeline_count, global pso_created_count)` at every frame
-    /// count and return `true` while the *startup* compilation burst should keep the progress
-    /// screen visible.
+    /// Record `(frames_presented, host pipeline_count, global pso_created_count, in_flight_compiles)`
+    /// at every frame count and return `true` while the *startup* compilation burst should keep
+    /// the progress screen visible.
     ///
     /// `pso_created_global` is the process-global prepared-PSO counter; the first call seeds its
     /// baseline and only later advancement counts as activity. Activity is refreshed when either
     /// the host pipeline count or the prepared-PSO count advances (deferred pipelines keep the
-    /// host count at 0 while PSOs are still being prepared).
+    /// host count at 0 while PSOs are still being prepared). While `in_flight_compiles > 0`, the
+    /// pill stays active at full opacity and burst baselines are preserved without disturbing
+    /// `idle_for` (which tracks completed ticks for the startup screen's slow-shader notice).
     ///
     /// Startup ends (latched) the first time the burst goes idle after the first presented
     /// frame; later bursts are reported through [`Self::compilation_pill`] instead.
@@ -1950,26 +2004,35 @@ impl StartupPipelineTracker {
         frames_presented: u64,
         pipeline_count: u64,
         pso_created_global: u64,
+        in_flight_compiles: u64,
         now: Instant,
     ) -> bool {
         let baseline = *self.pso_baseline.get_or_insert(pso_created_global);
         let pso_count = pso_created_global.saturating_sub(baseline);
         let host_advanced = pipeline_count > self.last_pipeline_count;
         let pso_advanced = pso_count > self.last_pso_count;
+        let was_in_flight = self.in_flight_compiles > 0;
+        let is_in_flight = in_flight_compiles > 0;
         self.record_pso_sample(pso_count, pso_advanced, now);
+        let burst_active =
+            was_in_flight || self.pill_activity_within(now, COMPILATION_PILL_IDLE_GRACE);
+        if (host_advanced || pso_advanced || is_in_flight) && !burst_active {
+            self.burst_base_count = self.last_pipeline_count;
+            self.burst_base_pso = self.last_pso_count;
+        }
+        if host_advanced {
+            self.last_pipeline_count = pipeline_count;
+        }
+        if pso_advanced {
+            self.last_pso_count = pso_count;
+        }
         if host_advanced || pso_advanced {
-            if !self.activity_within(now, COMPILATION_PILL_IDLE_GRACE) {
-                self.burst_base_count = self.last_pipeline_count;
-                self.burst_base_pso = self.last_pso_count;
-            }
-            if host_advanced {
-                self.last_pipeline_count = pipeline_count;
-            }
-            if pso_advanced {
-                self.last_pso_count = pso_count;
-            }
             self.last_activity_at = Some(now);
         }
+        if is_in_flight || was_in_flight {
+            self.last_in_flight_at = Some(now);
+        }
+        self.in_flight_compiles = in_flight_compiles;
         if frames_presented == 0 {
             return !self.startup_over;
         }
@@ -1982,7 +2045,7 @@ impl StartupPipelineTracker {
             && self.frame_one_seen_at.is_some_and(|t| {
                 now.saturating_duration_since(t) < STARTUP_PIPELINE_ACTIVITY_WINDOW
             });
-        let compiling = recent_pso || in_initial_grace;
+        let compiling = recent_pso || in_initial_grace || is_in_flight;
         if !compiling {
             self.startup_over = true;
         }
@@ -1990,7 +2053,7 @@ impl StartupPipelineTracker {
     }
 
     /// Live in-game pill state, or `None` while idle (before a burst, or once the idle grace
-    /// has elapsed).
+    /// has elapsed with nothing in flight).
     ///
     /// This does not consult the startup latch: the caller suppresses the pill while the startup
     /// screen is visible (see [`compilation_pill_visible`]). That lets a compile burst that is
@@ -1998,10 +2061,17 @@ impl StartupPipelineTracker {
     /// pill immediately instead of waiting for a 2s idle gap.
     #[must_use]
     pub(crate) fn compilation_pill(&self, now: Instant) -> Option<CompilationPillState> {
-        let idle = self.idle_for(now)?;
-        if idle >= COMPILATION_PILL_IDLE_GRACE {
-            return None;
-        }
+        let (active, fade_alpha) = if self.in_flight_compiles > 0 {
+            (true, 1.0)
+        } else {
+            let idle = now.saturating_duration_since(self.last_pill_activity_at()?);
+            if idle >= COMPILATION_PILL_IDLE_GRACE {
+                return None;
+            }
+            let fade_start =
+                COMPILATION_PILL_IDLE_GRACE.saturating_sub(COMPILATION_PILL_FADE_DURATION);
+            (idle <= fade_start, compilation_pill_fade_alpha(idle))
+        };
         Some(CompilationPillState {
             created_in_burst: self
                 .last_pipeline_count
@@ -2009,9 +2079,9 @@ impl StartupPipelineTracker {
             total_created: self.last_pipeline_count,
             psos_prepared_in_burst: self.last_pso_count.saturating_sub(self.burst_base_pso),
             psos_prepared_total: self.last_pso_count,
-            active: idle < COMPILATION_PILL_SETTLING_AFTER,
+            active,
             psos_per_sec: self.psos_per_sec(now),
-            fade_alpha: compilation_pill_fade_alpha(idle),
+            fade_alpha,
         })
     }
 }
@@ -2129,33 +2199,33 @@ mod tests {
         let mut tracker = StartupPipelineTracker::new();
 
         // Frame 0 always reports compiling.
-        assert!(tracker.update(0, 0, 0, t0));
+        assert!(tracker.update(0, 0, 0, 0, t0));
         // Frame 1 with zero PSOs stays true during the initial 2s grace window.
-        assert!(tracker.update(1, 0, 0, t0 + ms(500)));
+        assert!(tracker.update(1, 0, 0, 0, t0 + ms(500)));
         // Advancing PSO count refreshes the 2s activity window.
-        assert!(tracker.update(1, 42, 0, t0 + ms(1800)));
+        assert!(tracker.update(1, 42, 0, 0, t0 + ms(1800)));
         // Frame >= 2 keeps recording activity: still startup while the burst advances.
-        assert!(tracker.update(2, 100, 0, t0 + ms(3000)));
-        assert!(tracker.update(5, 160, 0, t0 + ms(4500)));
-        assert!(tracker.update(5, 160, 0, t0 + ms(6400)));
+        assert!(tracker.update(2, 100, 0, 0, t0 + ms(3000)));
+        assert!(tracker.update(5, 160, 0, 0, t0 + ms(4500)));
+        assert!(tracker.update(5, 160, 0, 0, t0 + ms(6400)));
         // Idle for >= 2s at any frame count clears startup and latches it off.
-        assert!(!tracker.update(5, 160, 0, t0 + ms(6500)));
-        assert!(!tracker.update(5, 200, 0, t0 + ms(7000)));
+        assert!(!tracker.update(5, 160, 0, 0, t0 + ms(6500)));
+        assert!(!tracker.update(5, 200, 0, 0, t0 + ms(7000)));
 
         // Frame 1 with no PSOs ever also clears after the 2s grace window.
         let mut idle_tracker = StartupPipelineTracker::new();
-        assert!(idle_tracker.update(1, 0, 0, t0));
-        assert!(!idle_tracker.update(1, 0, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
+        assert!(idle_tracker.update(1, 0, 0, 0, t0));
+        assert!(!idle_tracker.update(1, 0, 0, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
         // Initial grace starts at the first poll at frame >= 1, even when frame 1 was skipped
         // between polls (8ms poll vs 16ms presents).
         let mut late = StartupPipelineTracker::new();
-        assert!(late.update(2, 0, 0, t0));
-        assert!(late.update(2, 0, 0, t0 + ms(1900)));
-        assert!(!late.update(2, 0, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
+        assert!(late.update(2, 0, 0, 0, t0));
+        assert!(late.update(2, 0, 0, 0, t0 + ms(1900)));
+        assert!(!late.update(2, 0, 0, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
     }
 
     #[test]
-    fn compilation_pill_follows_idle_compiling_grace_hidden_past_frame_two() {
+    fn compilation_pill_follows_idle_compiling_fade_hidden_past_frame_two() {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         let mut tracker = StartupPipelineTracker::new();
@@ -2164,21 +2234,24 @@ mod tests {
         let running = RuntimeState::Running {
             adapter_name: "Test GPU".to_string(),
         };
-        assert!(tracker.update(0, 0, 0, t0));
-        let startup = tracker.update(1, 10, 0, t0 + ms(100));
+        assert!(tracker.update(0, 0, 0, 0, t0));
+        let startup = tracker.update(1, 10, 0, 0, t0 + ms(100));
         assert!(startup);
         assert!(!compilation_pill_visible(
             true,
             should_show_startup_screen(&running, false, false, 1, startup),
             tracker.compilation_pill(t0 + ms(100))
         ));
-        assert!(!tracker.update(3, 10, 0, t0 + ms(3000)));
+        assert!(!tracker.update(3, 10, 0, 0, t0 + ms(100) + COMPILATION_PILL_IDLE_GRACE));
         // Idle after startup: hidden.
-        assert_eq!(tracker.compilation_pill(t0 + ms(3000)), None);
+        assert_eq!(
+            tracker.compilation_pill(t0 + ms(100) + COMPILATION_PILL_IDLE_GRACE),
+            None
+        );
 
         // New in-game burst: idle -> compiling.
         let b0 = t0 + ms(10_000);
-        assert!(!tracker.update(600, 15, 0, b0));
+        assert!(!tracker.update(600, 15, 0, 0, b0));
         assert_eq!(
             tracker.compilation_pill(b0),
             Some(CompilationPillState {
@@ -2191,28 +2264,121 @@ mod tests {
                 fade_alpha: 1.0,
             })
         );
-        assert!(!tracker.update(601, 22, 0, b0 + ms(300)));
+        assert!(!tracker.update(601, 22, 0, 0, b0 + ms(300)));
         let live = tracker.compilation_pill(b0 + ms(300)).expect("live pill");
         assert_eq!((live.created_in_burst, live.total_created), (12, 22));
         assert!(live.active);
 
-        // Idle grace: still visible but settling, count retained.
-        let grace = tracker.compilation_pill(b0 + ms(1000)).expect("grace pill");
-        assert_eq!(grace.created_in_burst, 12);
-        assert!(!grace.active);
-        // Hidden once the grace elapses; no startup screen is re-armed.
+        // 2.0s after the last completion: STILL active at full alpha (no 500ms settling flip).
+        let still_active = tracker
+            .compilation_pill(b0 + ms(2300))
+            .expect("pill active at 2s idle");
+        assert_eq!(still_active.created_in_burst, 12);
+        assert!(still_active.active);
+        assert_eq!(still_active.fade_alpha, 1.0);
+
+        // Inside the final 750ms fade tail: fading smoothly, count retained.
+        let fade_start = COMPILATION_PILL_IDLE_GRACE - COMPILATION_PILL_FADE_DURATION;
+        let fading = tracker
+            .compilation_pill(b0 + ms(300) + fade_start + COMPILATION_PILL_FADE_DURATION / 2)
+            .expect("fading pill");
+        assert_eq!(fading.created_in_burst, 12);
+        assert!(!fading.active);
+        assert!((fading.fade_alpha - 0.5).abs() < 1e-5);
+
+        // Hidden once the 3.5s grace elapses; no startup screen is re-armed.
         assert_eq!(
             tracker.compilation_pill(b0 + ms(300) + COMPILATION_PILL_IDLE_GRACE),
             None
         );
-        assert!(!tracker.update(700, 22, 0, b0 + ms(4000)));
-        assert_eq!(tracker.compilation_pill(b0 + ms(4000)), None);
+        assert!(!tracker.update(700, 22, 0, 0, b0 + ms(5000)));
+        assert_eq!(tracker.compilation_pill(b0 + ms(5000)), None);
 
         // A later burst restarts the delta from the current total.
         let b1 = t0 + ms(20_000);
-        assert!(!tracker.update(900, 25, 0, b1));
+        assert!(!tracker.update(900, 25, 0, 0, b1));
         let second = tracker.compilation_pill(b1).expect("second burst pill");
         assert_eq!((second.created_in_burst, second.total_created), (3, 25));
+    }
+
+    #[test]
+    fn slow_two_second_compile_and_in_flight_hold_pill_without_strobe_or_burst_reset() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut tracker = StartupPipelineTracker::new();
+
+        // Settle past startup first.
+        assert!(tracker.update(1, 10, 0, 0, t0));
+        let start = t0 + ms(5000);
+        assert!(!tracker.update(120, 10, 0, 0, start));
+        assert_eq!(tracker.compilation_pill(start), None);
+
+        // Start a burst with 1 host pipeline, then a 2.0s pause before the next completion.
+        let b0 = start + ms(5000);
+        assert!(!tracker.update(200, 11, 0, 0, b0));
+        for elapsed_ms in [500u64, 1000, 1500, 2000] {
+            let p = tracker
+                .compilation_pill(b0 + ms(elapsed_ms))
+                .expect("pill must stay visible across 2s compile");
+            assert!(
+                p.active,
+                "pill must NOT flip out of active state at {elapsed_ms}ms"
+            );
+            assert_eq!(p.fade_alpha, 1.0);
+            assert_eq!((p.created_in_burst, p.total_created), (1, 11));
+        }
+        // Next completion at +2.0s extends the same burst without resetting burst_base_count.
+        assert!(!tracker.update(260, 12, 0, 0, b0 + ms(2000)));
+        let p2 = tracker
+            .compilation_pill(b0 + ms(2000))
+            .expect("extended burst pill");
+        assert_eq!((p2.created_in_burst, p2.total_created), (2, 12));
+        assert!(p2.active);
+        assert_eq!(p2.fade_alpha, 1.0);
+
+        // A long single compile in flight holds the pill active at full alpha well past the 3.5s
+        // grace window and preserves burst_base_count when it eventually completes.
+        assert!(!tracker.update(261, 12, 0, 1, b0 + ms(2100)));
+        let past_grace = b0 + ms(2100) + COMPILATION_PILL_IDLE_GRACE + ms(2500);
+        assert!(!tracker.update(400, 12, 0, 1, past_grace));
+        let held = tracker
+            .compilation_pill(past_grace + ms(1000))
+            .expect("in_flight > 0 must hold pill past 3.5s grace");
+        assert!(held.active);
+        assert_eq!(held.fade_alpha, 1.0);
+        assert_eq!((held.created_in_burst, held.total_created), (2, 12));
+
+        // Completion drops in_flight back to 0 without resetting burst_base_count.
+        let done = past_grace + ms(1200);
+        assert!(!tracker.update(401, 13, 0, 0, done));
+        let after_done = tracker
+            .compilation_pill(done)
+            .expect("post-in-flight completion");
+        assert_eq!(
+            (after_done.created_in_burst, after_done.total_created),
+            (3, 13)
+        );
+        assert!(after_done.active);
+        assert_eq!(after_done.fade_alpha, 1.0);
+
+        // Once completely idle and hidden, a new in-flight compile starts with 0 completed in the
+        // new burst (never carrying stale counts from the prior burst).
+        let later = done + COMPILATION_PILL_IDLE_GRACE + ms(1000);
+        assert_eq!(tracker.compilation_pill(later), None);
+        assert!(!tracker.update(600, 13, 0, 1, later));
+        let fresh_in_flight = tracker
+            .compilation_pill(later)
+            .expect("fresh in-flight compile opens pill");
+        assert!(fresh_in_flight.active);
+        assert_eq!(fresh_in_flight.fade_alpha, 1.0);
+        assert_eq!(
+            (
+                fresh_in_flight.created_in_burst,
+                fresh_in_flight.total_created,
+                fresh_in_flight.psos_prepared_in_burst,
+            ),
+            (0, 13, 0)
+        );
     }
 
     #[test]
@@ -2225,12 +2391,12 @@ mod tests {
         let mut tracker = StartupPipelineTracker::new();
         // Deferred pipelines: host count pinned at 0, global PSO counter has a nonzero baseline.
         let base = 5_000;
-        assert!(tracker.update(0, 0, base, t0));
-        assert!(tracker.update(1, 0, base + 30, t0 + ms(1500)));
+        assert!(tracker.update(0, 0, base, 0, t0));
+        assert!(tracker.update(1, 0, base + 30, 0, t0 + ms(1500)));
         // Past frame 2 the PSO burst alone keeps the startup screen alive.
         for (i, frames) in [2u64, 3, 10, 40].into_iter().enumerate() {
             let at = t0 + ms(3000 + 1500 * i as u64);
-            let compiling = tracker.update(frames, 0, base + 60 + 30 * i as u64, at);
+            let compiling = tracker.update(frames, 0, base + 60 + 30 * i as u64, 0, at);
             assert!(compiling, "frame {frames} must stay on the startup screen");
             assert!(should_show_startup_screen(
                 &running, false, false, frames, compiling
@@ -2239,11 +2405,17 @@ mod tests {
         }
         // Startup ends once both counters go idle; the host count never moved.
         let last = t0 + ms(3000 + 1500 * 3);
-        assert!(!tracker.update(41, 0, base + 150, last + STARTUP_PIPELINE_ACTIVITY_WINDOW));
+        assert!(!tracker.update(
+            41,
+            0,
+            base + 150,
+            0,
+            last + STARTUP_PIPELINE_ACTIVITY_WINDOW
+        ));
 
         // A later PSO-only burst after startup triggers the pill with prepared-PSO counts only.
         let b0 = t0 + ms(20_000);
-        assert!(!tracker.update(900, 0, base + 160, b0));
+        assert!(!tracker.update(900, 0, base + 160, 0, b0));
         let pill = tracker.compilation_pill(b0).expect("pso-driven pill");
         assert_eq!(
             (
@@ -2262,16 +2434,19 @@ mod tests {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         let mut tracker = StartupPipelineTracker::new();
-        assert!(tracker.update(1, 3, 100, t0));
-        assert!(tracker.update(2, 5, 110, t0 + ms(500)));
-        assert!(tracker.update(2, 5, 120, t0 + ms(1000)));
-        // Neither counter moves for the full window: startup latches off, pill hides.
-        let idle = t0 + ms(1000) + STARTUP_PIPELINE_ACTIVITY_WINDOW;
-        assert!(!tracker.update(3, 5, 120, idle));
-        assert_eq!(tracker.compilation_pill(idle), None);
+        assert!(tracker.update(1, 3, 100, 0, t0));
+        assert!(tracker.update(2, 5, 110, 0, t0 + ms(500)));
+        assert!(tracker.update(2, 5, 120, 0, t0 + ms(1000)));
+        // Neither counter moves for the startup window: startup latches off.
+        let startup_idle = t0 + ms(1000) + STARTUP_PIPELINE_ACTIVITY_WINDOW;
+        assert!(!tracker.update(3, 5, 120, 0, startup_idle));
+        // Once the full 3.5s pill idle grace elapses, the pill hides too.
+        let pill_idle = t0 + ms(1000) + COMPILATION_PILL_IDLE_GRACE;
+        assert!(!tracker.update(3, 5, 120, 0, pill_idle));
+        assert_eq!(tracker.compilation_pill(pill_idle), None);
         // Further polls with no advancement never re-arm either surface.
-        assert!(!tracker.update(4, 5, 120, idle + ms(5000)));
-        assert_eq!(tracker.compilation_pill(idle + ms(5000)), None);
+        assert!(!tracker.update(4, 5, 120, 0, pill_idle + ms(5000)));
+        assert_eq!(tracker.compilation_pill(pill_idle + ms(5000)), None);
     }
 
     #[test]
@@ -2280,15 +2455,16 @@ mod tests {
         let ms = Duration::from_millis;
         // Second launch in the same process: global counter already at 12_345 at first poll.
         let mut tracker = StartupPipelineTracker::new();
-        assert!(tracker.update(0, 0, 12_345, t0));
+        assert!(tracker.update(0, 0, 12_345, 0, t0));
         assert_eq!(tracker.psos_prepared(), 0);
         assert_eq!(tracker.compilation_pill(t0), None);
-        assert!(tracker.update(1, 0, 12_345, t0 + ms(100)));
+        assert!(tracker.update(1, 0, 12_345, 0, t0 + ms(100)));
         // Initial grace elapses with no real creations: startup over, pill never shown.
         assert!(!tracker.update(
             1,
             0,
             12_345,
+            0,
             t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW + ms(100)
         ));
         assert_eq!(
@@ -2298,14 +2474,14 @@ mod tests {
         assert_eq!(tracker.psos_prepared(), 0);
         // Seeding at a first poll with frames >= 1 behaves identically.
         let mut late = StartupPipelineTracker::new();
-        assert!(late.update(2, 0, 777, t0));
-        assert!(!late.update(2, 0, 777, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
+        assert!(late.update(2, 0, 777, 0, t0));
+        assert!(!late.update(2, 0, 777, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
         assert_eq!(
             late.compilation_pill(t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW),
             None
         );
         // Real advancement is reported as a session delta.
-        assert!(!late.update(2, 0, 780, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW + ms(10)));
+        assert!(!late.update(2, 0, 780, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW + ms(10)));
         let pill = late
             .compilation_pill(t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW + ms(10))
             .expect("delta pill");
@@ -2321,15 +2497,15 @@ mod tests {
         let ms = Duration::from_millis;
         // Global counter was 900 at session creation; 40 PSOs were prepared before the first poll.
         let mut tracker = StartupPipelineTracker::with_pso_baseline(900);
-        assert!(tracker.update(0, 0, 940, t0));
+        assert!(tracker.update(0, 0, 940, 0, t0));
         assert_eq!(tracker.psos_prepared(), 40);
-        assert!(tracker.update(1, 0, 940, t0 + ms(1500)));
+        assert!(tracker.update(1, 0, 940, 0, t0 + ms(1500)));
         let pill = tracker.compilation_pill(t0 + ms(1400)).expect("early psos");
         assert_eq!(pill.psos_prepared_total, 40);
         // A baseline equal to the first poll behaves like the lazily seeded tracker.
         let mut quiet = StartupPipelineTracker::with_pso_baseline(940);
-        assert!(quiet.update(1, 0, 940, t0));
-        assert!(!quiet.update(1, 0, 940, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
+        assert!(quiet.update(1, 0, 940, 0, t0));
+        assert!(!quiet.update(1, 0, 940, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
         assert_eq!(
             quiet.compilation_pill(t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW),
             None
@@ -2341,9 +2517,9 @@ mod tests {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         let mut tracker = StartupPipelineTracker::new();
-        assert!(tracker.update(0, 0, 50, t0));
-        assert!(tracker.update(1, 7, 50, t0 + ms(1500)));
-        assert!(tracker.update(3, 9, 50, t0 + ms(2500)));
+        assert!(tracker.update(0, 0, 50, 0, t0));
+        assert!(tracker.update(1, 7, 50, 0, t0 + ms(1500)));
+        assert!(tracker.update(3, 9, 50, 0, t0 + ms(2500)));
         let pill = tracker.compilation_pill(t0 + ms(2500)).expect("host pill");
         assert_eq!(
             (
@@ -2354,7 +2530,13 @@ mod tests {
             ),
             (9, 9, 0, 0)
         );
-        assert!(!tracker.update(3, 9, 50, t0 + ms(2500) + STARTUP_PIPELINE_ACTIVITY_WINDOW));
+        assert!(!tracker.update(
+            3,
+            9,
+            50,
+            0,
+            t0 + ms(2500) + STARTUP_PIPELINE_ACTIVITY_WINDOW
+        ));
     }
 
     #[test]
@@ -2365,7 +2547,7 @@ mod tests {
         };
         let mut tracker = StartupPipelineTracker::new();
         // Capture launch: startup screen is held until the first non-black frame is latched.
-        let compiling = tracker.update(3, 20, 0, t0);
+        let compiling = tracker.update(3, 20, 0, 0, t0);
         assert!(compiling);
         let pill = tracker.compilation_pill(t0);
         assert!(should_show_startup_screen(
@@ -2375,7 +2557,7 @@ mod tests {
         // First non-black frame lands while the burst is still advancing (no idle gap yet):
         // the startup screen hides and the pill takes over immediately.
         let t1 = t0 + Duration::from_millis(400);
-        let compiling = tracker.update(4, 35, 0, t1);
+        let compiling = tracker.update(4, 35, 0, 0, t1);
         let startup_visible = should_show_startup_screen(&running, true, true, 4, compiling);
         assert!(!startup_visible);
         let pill = tracker.compilation_pill(t1);
@@ -2390,7 +2572,7 @@ mod tests {
             adapter_name: "Test GPU".to_string(),
         };
         let mut tracker = StartupPipelineTracker::new();
-        let startup = tracker.update(2, 5, 0, t0);
+        let startup = tracker.update(2, 5, 0, 0, t0);
         // Startup screen is independent of the pill toggle (no setting is consulted).
         assert!(should_show_startup_screen(
             &running, false, false, 2, startup
@@ -2408,8 +2590,8 @@ mod tests {
 
         // After startup settles: toggle on shows the pill, toggle off suppresses it.
         let later = t0 + Duration::from_secs(5);
-        assert!(!tracker.update(300, 5, 0, later));
-        assert!(!tracker.update(300, 9, 0, later + Duration::from_millis(10)));
+        assert!(!tracker.update(300, 5, 0, 0, later));
+        assert!(!tracker.update(300, 9, 0, 0, later + Duration::from_millis(10)));
         let pill = tracker.compilation_pill(later + Duration::from_millis(10));
         assert!(pill.is_some());
         assert!(compilation_pill_visible(true, false, pill));
@@ -2467,23 +2649,23 @@ mod tests {
         assert_eq!(tracker.idle_for(t0), None);
         assert_eq!(tracker.psos_per_sec(t0), None);
 
-        assert!(tracker.update(0, 0, 100, t0));
+        assert!(tracker.update(0, 0, 100, 0, t0));
         assert_eq!(tracker.idle_for(t0), None);
         assert_eq!(tracker.psos_per_sec(t0), None);
 
         // Advance 40 PSOs in 1s -> 40.0 PSOs/s, idle = 0.
-        assert!(tracker.update(0, 0, 140, t0 + ms(1000)));
+        assert!(tracker.update(0, 0, 140, 0, t0 + ms(1000)));
         assert_eq!(tracker.idle_for(t0 + ms(1000)), Some(Duration::ZERO));
         let r1 = tracker.psos_per_sec(t0 + ms(1000)).expect("rate at 1s");
         assert!((r1 - 40.0).abs() < 1e-6);
 
         // Advance 160 more PSOs by 4s -> t0 sample pruned (>3s old), window is [1s..4s] = 160 / 3s.
-        assert!(tracker.update(0, 0, 300, t0 + ms(4000)));
+        assert!(tracker.update(0, 0, 300, 0, t0 + ms(4000)));
         let r2 = tracker.psos_per_sec(t0 + ms(4000)).expect("rate at 4s");
         assert!((r2 - (160.0 / 3.0)).abs() < 1e-6);
 
         // Go idle for 3.5s: idle_for reflects stall duration and stale rate drops to None.
-        assert!(tracker.update(0, 0, 300, t0 + ms(7500)));
+        assert!(tracker.update(0, 0, 300, 0, t0 + ms(7500)));
         assert_eq!(tracker.idle_for(t0 + ms(7500)), Some(ms(3500)));
         assert_eq!(tracker.psos_per_sec(t0 + ms(7500)), None);
     }
@@ -2491,22 +2673,19 @@ mod tests {
     #[test]
     fn compilation_pill_fade_alpha_hits_exact_boundaries() {
         let ms = Duration::from_millis;
+        assert_eq!(COMPILATION_PILL_IDLE_GRACE, ms(3500));
+        assert_eq!(COMPILATION_PILL_FADE_DURATION, ms(750));
         let fade_start = COMPILATION_PILL_IDLE_GRACE - COMPILATION_PILL_FADE_DURATION;
 
-        // Pure helper boundaries: active, settling pre-fade, fade start, mid-fade, grace end.
+        // Pure helper boundaries: active, pre-fade, fade start, quarter/mid/three-quarter fade, end.
         assert_eq!(compilation_pill_fade_alpha(Duration::ZERO), 1.0);
-        assert_eq!(compilation_pill_fade_alpha(ms(499)), 1.0);
-        assert_eq!(compilation_pill_fade_alpha(ms(500)), 1.0);
+        assert_eq!(compilation_pill_fade_alpha(ms(2000)), 1.0);
         assert_eq!(compilation_pill_fade_alpha(fade_start), 1.0);
-        assert!(
-            (compilation_pill_fade_alpha(fade_start + COMPILATION_PILL_FADE_DURATION / 2) - 0.5)
-                .abs()
-                < 1e-5
-        );
-        assert!(
-            (compilation_pill_fade_alpha(COMPILATION_PILL_IDLE_GRACE - ms(100)) - 0.25).abs()
-                < 1e-5
-        );
+        let q1 = compilation_pill_fade_alpha(fade_start + ms(187));
+        let mid = compilation_pill_fade_alpha(fade_start + COMPILATION_PILL_FADE_DURATION / 2);
+        let q3 = compilation_pill_fade_alpha(COMPILATION_PILL_IDLE_GRACE - ms(187));
+        assert!(q1 > mid && mid > q3 && q3 > 0.0);
+        assert!((mid - 0.5).abs() < 1e-5);
         assert_eq!(
             compilation_pill_fade_alpha(COMPILATION_PILL_IDLE_GRACE),
             0.0
@@ -2516,27 +2695,33 @@ mod tests {
             0.0
         );
 
-        // Tracker integration across active -> settling -> mid-fade -> hidden.
+        // Tracker integration across active -> fade start -> mid-fade -> hidden over 750ms.
         let t0 = Instant::now();
         let mut tracker = StartupPipelineTracker::new();
-        assert!(tracker.update(0, 0, 0, t0));
-        assert!(tracker.update(1, 0, 20, t0 + ms(500)));
+        assert!(tracker.update(0, 0, 0, 0, t0));
+        assert!(tracker.update(1, 0, 20, 0, t0 + ms(500)));
         let active = tracker.compilation_pill(t0 + ms(500)).expect("active pill");
         assert!(active.active);
         assert_eq!(active.fade_alpha, 1.0);
         assert!((active.psos_per_sec.expect("active rate") - 40.0).abs() < 1e-6);
 
-        let pre_fade = tracker
+        let at_fade_start = tracker
             .compilation_pill(t0 + ms(500) + fade_start)
-            .expect("pre-fade settling pill");
-        assert!(!pre_fade.active);
-        assert_eq!(pre_fade.fade_alpha, 1.0);
+            .expect("pre-fade pill");
+        assert!(at_fade_start.active);
+        assert_eq!(at_fade_start.fade_alpha, 1.0);
 
         let mid_fade = tracker
-            .compilation_pill(t0 + ms(500) + fade_start + ms(200))
+            .compilation_pill(t0 + ms(500) + fade_start + COMPILATION_PILL_FADE_DURATION / 2)
             .expect("mid-fade pill");
         assert!(!mid_fade.active);
         assert!((mid_fade.fade_alpha - 0.5).abs() < 1e-5);
+
+        let late_fade = tracker
+            .compilation_pill(t0 + ms(500) + COMPILATION_PILL_IDLE_GRACE - ms(150))
+            .expect("late-fade pill");
+        assert!(!late_fade.active);
+        assert!(late_fade.fade_alpha < mid_fade.fade_alpha && late_fade.fade_alpha > 0.0);
 
         assert_eq!(
             tracker.compilation_pill(t0 + ms(500) + COMPILATION_PILL_IDLE_GRACE),
@@ -2932,6 +3117,7 @@ mod tests {
                 guest_faults: 2,
                 guest_breakpoints: 1,
             },
+            worker_fault_count: None,
             pipeline_cache_summary: None,
             shader_cache_load_outcome: None,
             shader_cache_summary: None,
