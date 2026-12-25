@@ -435,6 +435,22 @@ pub(crate) fn translate_mesh(
         }
     };
 
+    let (ms_words, ps_words) = match crate::spirv_mesh_compact::compact_mesh_fragment_interface(
+        &ms_words, &ps_words, ps_absent,
+    ) {
+        (std::borrow::Cow::Borrowed(_), std::borrow::Cow::Borrowed(_)) => (ms_words, ps_words),
+        (ms_out, ps_out) => (
+            match ms_out {
+                std::borrow::Cow::Borrowed(_) => ms_words,
+                std::borrow::Cow::Owned(compacted) => Arc::new(compacted),
+            },
+            match ps_out {
+                std::borrow::Cow::Borrowed(_) => ps_words,
+                std::borrow::Cow::Owned(compacted) => Arc::new(compacted),
+            },
+        ),
+    };
+
     let meta =
         parse_graphics_spirv_meta_with_roots(&[&ms_words, &ps_words], Some(&rs_meta.parameters));
     Ok(ResolvedMesh {
