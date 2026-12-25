@@ -8,9 +8,9 @@ use std::time::Duration;
 use crate::boot_summary::{
     BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootGpuMilestonesSummary,
     BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, FssmShaderCompilationSummary,
-    GpuRuntimeKind, HostResourcesSummary, PipelineCacheSummary, ShaderCacheSummary,
-    VkPipelineFeedbackSummary, emit_wave67_telemetry_stderr, render_boot_probe_stdout,
-    write_summary_json,
+    GpuRuntimeKind, HostResourcesSummary, PhaseTimersSummary, PipelineCacheSummary,
+    ShaderCacheSummary, TimeToFirst3dSummary, TimeToFirst3dTracker, VkPipelineFeedbackSummary,
+    emit_wave67_telemetry_stderr, render_boot_probe_stdout, write_summary_json,
 };
 use crate::pipeline_cache::{
     PipelineCacheInitInfo, PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
@@ -42,11 +42,11 @@ use super::frames::{
 };
 use super::summary::{
     BootProbeFacts, DStorageDeltaGuard, ExecuteIndirectDeltaGuard, FssmEmitDeltaGuard,
-    HleTraceStderrGuard, HostResourcesSnapshotGuard, MilestoneDeltaGuard,
-    ResourceMemoryProfileDeltaGuard, SessionHostShutdownGuard, UploadFlushDeltaGuard,
-    VkPipelineFeedbackSnapshotGuard, Wave67ProbeOutcomes, XboxExtSlotDeltaGuard,
-    append_recent_hle_calls, append_thread_summary, fault_exception_name, format_worker_fault_line,
-    thread_summary_has_live_threads,
+    HleTraceStderrGuard, HostResourcesSnapshotGuard, MilestoneDeltaGuard, PhaseTimersDeltaGuard,
+    ResourceMemoryProfileDeltaGuard, SessionHostShutdownGuard, TimeToFirst3dGuard,
+    UploadFlushDeltaGuard, VkPipelineFeedbackSnapshotGuard, Wave67ProbeOutcomes,
+    XboxExtSlotDeltaGuard, append_recent_hle_calls, append_thread_summary, fault_exception_name,
+    format_worker_fault_line, thread_summary_has_live_threads,
 };
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::veh::{DiagnosticVehGuard, veh};
@@ -162,6 +162,8 @@ fn run_boot_probe_with_facts_and_dump(
     let mut pipeline_cache_outcome = None;
     let mut shader_cache_outcome = None;
     let mut vk_pipeline_feedback_outcome = None;
+    let mut time_to_first_3d_outcome = None;
+    let mut phase_timers_outcome = None;
     let mut late_dump_outcome = LateFrameDumpOutcome::default();
     run_boot_probe_with_facts_and_dump_inner(
         path,
@@ -178,6 +180,7 @@ fn run_boot_probe_with_facts_and_dump(
         None,
         None,
         None,
+        std::time::Instant::now(),
         dump_outcome,
         nonblack_dump_outcome,
         &mut late_dump_outcome,
@@ -188,6 +191,8 @@ fn run_boot_probe_with_facts_and_dump(
         &mut pipeline_cache_outcome,
         &mut shader_cache_outcome,
         &mut vk_pipeline_feedback_outcome,
+        &mut time_to_first_3d_outcome,
+        &mut phase_timers_outcome,
         #[cfg(test)]
         None,
         #[cfg(test)]
@@ -211,6 +216,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     pipeline_cache: Option<&Path>,
     shader_cache: Option<&Path>,
     save_dir: Option<&Path>,
+    session_started_at: std::time::Instant,
     dump_outcome: &mut FirstFrameDumpOutcome,
     nonblack_dump_outcome: &mut FirstNonBlackFrameDumpOutcome,
     late_dump_outcome: &mut LateFrameDumpOutcome,
@@ -221,6 +227,8 @@ fn run_boot_probe_with_facts_and_dump_inner(
     pipeline_cache_outcome: &mut Option<PipelineCacheSummary>,
     shader_cache_outcome: &mut Option<ShaderCacheSummary>,
     vk_pipeline_feedback_outcome: &mut Option<VkPipelineFeedbackSummary>,
+    time_to_first_3d_outcome: &mut Option<TimeToFirst3dSummary>,
+    phase_timers_outcome: &mut Option<PhaseTimersSummary>,
     #[cfg(test)] injected_host: Option<Arc<dyn HostGpu>>,
     #[cfg(test)] injected_frame_sink: Option<Arc<FrameSink>>,
 ) -> Result<(String, BootProbeFacts)> {
@@ -281,6 +289,30 @@ fn run_boot_probe_with_facts_and_dump_inner(
             .map_err(|e| anyhow::anyhow!("add search dir '{entry_dir}': {e}"))?;
     }
     let _kernel_guard = KernelContext::enter(&ctx);
+    let capture_telemetry = matches!(stage, BootStage::Init | BootStage::Entry);
+    // Snapshot phase-timer baselines BEFORE `init_d3d12_runtime` so `.spvcache` load and
+    // `VkPipelineCache` init durations are attributed to this probe window, clearing session
+    // high-water marks so repeat probes in the same process report their own peaks.
+    let mut phase_timers_guard = PhaseTimersDeltaGuard {
+        before: capture_telemetry.then(|| {
+            (
+                nyxia_hle::dstorage::begin_dstorage_phase_timers_session(),
+                nyxia_d3d12::trace::begin_d3d12_phase_timers_session(),
+            )
+        }),
+        out: phase_timers_outcome,
+        finalized: false,
+    };
+    let mut timeline_guard = TimeToFirst3dGuard {
+        tracker: capture_telemetry.then(|| {
+            Arc::new(TimeToFirst3dTracker::new(
+                session_started_at,
+                crate::perf_hud::query_host_commit_bytes(),
+            ))
+        }),
+        out: time_to_first_3d_outcome,
+        finalized: false,
+    };
 
     let mut gpu_note = String::new();
     let (
@@ -397,6 +429,15 @@ fn run_boot_probe_with_facts_and_dump_inner(
         finalized: false,
     };
     let frame_sink = d3d_ctx.as_ref().map(|c| Arc::clone(&c.frame_sink));
+    if let Some(tl) = timeline_guard.tracker() {
+        tl.record_startup_barrier_end(
+            std::time::Instant::now(),
+            crate::perf_hud::query_host_commit_bytes(),
+        );
+        if let Some(sink) = frame_sink.as_ref() {
+            tl.attach_to_frame_sink(sink);
+        }
+    }
     let first_frame_dumper = match (frame_sink.as_ref(), dump_first_frame) {
         (Some(sink), Some(out_path)) => {
             match FirstFrameDumper::spawn(Arc::clone(sink), out_path.to_path_buf()) {
@@ -461,7 +502,6 @@ fn run_boot_probe_with_facts_and_dump_inner(
         finalized: false,
     };
     let _d3d_guard = d3d_ctx.as_ref().map(|c| c.enter());
-    let capture_telemetry = matches!(stage, BootStage::Init | BootStage::Entry);
     let mut milestones_guard = MilestoneDeltaGuard {
         before: capture_telemetry.then(nyxia_d3d12::trace::snapshot_gpu_execution_milestones),
         out: milestones_outcome,
@@ -1075,6 +1115,8 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let execute_indirect = execute_indirect_guard.finalize();
     let xbox_cmdlist_ext_slots = xbox_ext_slots_guard.finalize();
     let dstorage = dstorage_guard.finalize();
+    let phase_timers = phase_timers_guard.finalize();
+    let time_to_first_3d = timeline_guard.finalize();
     if let Some(summary) = shader_cache_slot
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1101,6 +1143,8 @@ fn run_boot_probe_with_facts_and_dump_inner(
         pipeline_cache: pipeline_cache_outcome.clone(),
         shader_cache: shader_cache_outcome.clone(),
         vk_pipeline_feedback,
+        time_to_first_3d,
+        phase_timers,
     };
     Ok((out, facts))
 }
@@ -1137,6 +1181,8 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
     let mut pipeline_cache_outcome = None;
     let mut shader_cache_outcome = None;
     let mut vk_pipeline_feedback_outcome = None;
+    let mut time_to_first_3d_outcome = None;
+    let mut phase_timers_outcome = None;
     let resolved_save_dir = crate::save_storage::resolve_save_dir(opts.save_dir, false);
     match run_boot_probe_with_facts_and_dump_inner(
         opts.path,
@@ -1153,6 +1199,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
         opts.pipeline_cache,
         opts.shader_cache,
         resolved_save_dir.as_deref(),
+        started,
         &mut dump_outcome,
         &mut nonblack_dump_outcome,
         &mut late_dump_outcome,
@@ -1163,6 +1210,8 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
         &mut pipeline_cache_outcome,
         &mut shader_cache_outcome,
         &mut vk_pipeline_feedback_outcome,
+        &mut time_to_first_3d_outcome,
+        &mut phase_timers_outcome,
         #[cfg(test)]
         injected_host,
         #[cfg(test)]
@@ -1212,6 +1261,8 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 pipeline_cache: facts.pipeline_cache,
                 shader_cache: facts.shader_cache,
                 vk_pipeline_feedback: facts.vk_pipeline_feedback,
+                time_to_first_3d: facts.time_to_first_3d,
+                phase_timers: facts.phase_timers,
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
@@ -1288,6 +1339,8 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.pipeline_cache = pipeline_cache_outcome;
             summary.shader_cache = shader_cache_outcome;
             summary.vk_pipeline_feedback = vk_pipeline_feedback_outcome;
+            summary.time_to_first_3d = time_to_first_3d_outcome;
+            summary.phase_timers = phase_timers_outcome;
             let mut err = err;
             if let Some(dump_err) = &dump_outcome.error {
                 err = err.context(format!("non-fatal --dump-first-frame error: {dump_err}"));
@@ -1515,6 +1568,7 @@ fn init_d3d12_runtime(
             let vk_ctx = GantryContext::new(validation, device, None)
                 .map_err(|e| anyhow::anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
             if let Some(cache_path) = pipeline_cache {
+                let pc_started = std::time::Instant::now();
                 let (initial_bytes, load_outcome, load_warn) =
                     load_pipeline_cache_bytes_with_outcome(cache_path);
                 if let Some(warn) = load_warn {
@@ -1524,6 +1578,7 @@ fn init_d3d12_runtime(
                     VkHost::with_pipeline_cache(vk_ctx, &initial_bytes)
                         .map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
                 );
+                nyxia_d3d12::trace::record_vk_pipeline_cache_init_duration(pc_started.elapsed());
                 let rdoc_guard = nyxia_d3d12::register_renderdoc_vulkan_target(
                     crate::runtime::extract_raw_vk_instance(&vk_host),
                     0,
@@ -1544,10 +1599,12 @@ fn init_d3d12_runtime(
                     Some(rdoc_guard),
                 ))
             } else {
+                let pc_started = std::time::Instant::now();
                 let vk_host = Arc::new(
                     VkHost::new(vk_ctx)
                         .map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
                 );
+                nyxia_d3d12::trace::record_vk_pipeline_cache_init_duration(pc_started.elapsed());
                 let rdoc_guard = nyxia_d3d12::register_renderdoc_vulkan_target(
                     crate::runtime::extract_raw_vk_instance(&vk_host),
                     0,

@@ -26,7 +26,7 @@ use super::telemetry::{
     TELEMETRY_EVENT_ENQUEUED, TELEMETRY_EVENT_FAILED, TELEMETRY_EVENT_SIGNALED,
     TELEMETRY_SIGNAL_ENQUEUED, TELEMETRY_SIGNAL_FAILED, TELEMETRY_SIGNAL_SIGNALED,
     TELEMETRY_STATUS_COMPLETED_ERR, TELEMETRY_STATUS_COMPLETED_OK, TELEMETRY_STATUS_ENQUEUED,
-    record_bcpack_enqueue,
+    record_bcpack_enqueue, record_queue_depth, record_submit_to_completion_duration,
 };
 use super::worker::{SegmentRequest, apply_segment_outcome, execute_request_segment};
 
@@ -1015,10 +1015,12 @@ pub(super) unsafe extern "win64" fn queue_enqueue_request(this: *mut c_void, req
             req.cancellation_tag
         ));
     }
-    obj.pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(QueuedOp::Request(req));
+    let depth = {
+        let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(QueuedOp::Request(req));
+        guard.len() as u64
+    };
+    record_queue_depth(depth);
 }
 }
 
@@ -1121,10 +1123,10 @@ pub(super) unsafe extern "win64" fn queue_enqueue_request_xbox(
     } else {
         None
     };
-    let accepted = {
+    let depth = {
         let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
         if obj.closed.load(Ordering::Acquire) {
-            false
+            None
         } else {
             guard.push(QueuedOp::RequestXbox(QueuedRequestXbox {
                 req,
@@ -1135,11 +1137,14 @@ pub(super) unsafe extern "win64" fn queue_enqueue_request_xbox(
                 enqueue_error,
                 bcpack_tables: queued_bcpack_tables,
             }));
-            true
+            Some(guard.len() as u64)
         }
     };
-    if accepted && opts.bcpack_mode() != 0 {
-        record_bcpack_enqueue(&req);
+    if let Some(depth) = depth {
+        record_queue_depth(depth);
+        if opts.bcpack_mode() != 0 {
+            record_bcpack_enqueue(&req);
+        }
     }
 }
 }
@@ -1163,19 +1168,20 @@ pub(super) unsafe extern "win64" fn queue_enqueue_status(
             this as usize, status_array as usize
         ));
     }
-    let accepted = {
+    let depth = {
         let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
         if obj.closed.load(Ordering::Acquire) {
-            false
+            None
         } else {
             guard.push(QueuedOp::Status {
                 array: status_array as usize,
                 index,
             });
-            true
+            Some(guard.len() as u64)
         }
     };
-    if accepted {
+    if let Some(depth) = depth {
+        record_queue_depth(depth);
         TELEMETRY_STATUS_ENQUEUED.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -1199,20 +1205,21 @@ pub(super) unsafe extern "win64" fn queue_enqueue_signal(this: *mut c_void, fenc
     let fence_addr = fence as usize;
     // SAFETY: `fence` is a non-null COM `ID3D12Fence*` supplied by the caller.
     let ref_held = unsafe { invoke_com_add_ref(fence_addr) };
-    let accepted = {
+    let depth = {
         let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
         if obj.closed.load(Ordering::Acquire) {
-            false
+            None
         } else {
             guard.push(QueuedOp::Signal {
                 fence: fence_addr,
                 value,
                 ref_held,
             });
-            true
+            Some(guard.len() as u64)
         }
     };
-    if accepted {
+    if let Some(depth) = depth {
+        record_queue_depth(depth);
         TELEMETRY_SIGNAL_ENQUEUED.fetch_add(1, Ordering::Relaxed);
     } else if ref_held {
         // Queue closed concurrently between the pre-check and acquiring `pending`.
@@ -1237,16 +1244,17 @@ pub(super) unsafe extern "win64" fn queue_enqueue_set_event(this: *mut c_void, h
             this as usize, handle as usize
         ));
     }
-    let accepted = {
+    let depth = {
         let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
         if obj.closed.load(Ordering::Acquire) {
-            false
+            None
         } else {
             guard.push(QueuedOp::SetEvent(handle as usize));
-            true
+            Some(guard.len() as u64)
         }
     };
-    if accepted {
+    if let Some(depth) = depth {
+        record_queue_depth(depth);
         TELEMETRY_EVENT_ENQUEUED.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -1278,6 +1286,7 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
         let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
     };
+    let submit_started = std::time::Instant::now();
     let op_count = ops.len();
     let this_addr = this as usize;
     let parent_ctx = KernelContext::current();
@@ -1286,11 +1295,18 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
     let mut first_hr = S_OK;
     let mut batch_hr = S_OK;
     let mut segment: Vec<SegmentRequest> = Vec::new();
+    let mut had_requests = false;
 
     for op in ops {
         match op {
-            QueuedOp::Request(req) => segment.push(SegmentRequest::Windows(req)),
-            QueuedOp::RequestXbox(req) => segment.push(SegmentRequest::Xbox(req)),
+            QueuedOp::Request(req) => {
+                had_requests = true;
+                segment.push(SegmentRequest::Windows(req));
+            }
+            QueuedOp::RequestXbox(req) => {
+                had_requests = true;
+                segment.push(SegmentRequest::Xbox(req));
+            }
             barrier => {
                 if !segment.is_empty() {
                     let pending_seg = std::mem::take(&mut segment);
@@ -1374,6 +1390,11 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                 outcome,
             );
         }
+    }
+    // Sample submit-to-completion latency once per non-empty `Submit` (skipping barrier-only
+    // submits with zero requests and avoiding double-counting submits with multiple barriers).
+    if had_requests {
+        record_submit_to_completion_duration(submit_started.elapsed());
     }
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call(format!(

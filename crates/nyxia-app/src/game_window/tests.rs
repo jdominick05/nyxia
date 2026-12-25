@@ -1280,6 +1280,13 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
             signal_signaled: 2,
             ..DStorageSummary::default()
         },
+        Some(crate::boot_summary::TimeToFirst3dSummary {
+            startup_barrier_end_ms: Some(15),
+            first_presented_frame_ms: Some(40),
+            startup_to_first_present_ms: Some(25),
+            ..crate::boot_summary::TimeToFirst3dSummary::default()
+        }),
+        Some(crate::boot_summary::PhaseTimersSummary::default()),
     );
     assert_eq!(ok.stage, BootStage::Entry);
     assert_eq!(ok.status, BootProbeStatus::Exited);
@@ -1318,6 +1325,14 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
             .feedback_duration_ns_graphics,
         55_000
     );
+    assert_eq!(
+        ok.time_to_first_3d
+            .as_ref()
+            .expect("time_to_first_3d preserved")
+            .startup_to_first_present_ms,
+        Some(25)
+    );
+    assert!(ok.phase_timers.is_some());
     let serialized = serde_json::to_string(&ok).unwrap();
     assert!(!serialized.contains("Secret GPU Name"));
 
@@ -1340,6 +1355,8 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
         ExecuteIndirectSummary::default(),
         Vec::new(),
         DStorageSummary::default(),
+        None,
+        None,
     );
     assert_eq!(timed_out.status, BootProbeStatus::Timeout);
 
@@ -1363,6 +1380,8 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
         ExecuteIndirectSummary::default(),
         Vec::new(),
         DStorageSummary::default(),
+        None,
+        None,
     );
     assert_eq!(faulted.status, BootProbeStatus::Faulted);
     assert_eq!(faulted.timeout_ms, 0);
@@ -1388,6 +1407,8 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
         ExecuteIndirectSummary::default(),
         Vec::new(),
         DStorageSummary::default(),
+        None,
+        None,
     );
     assert_eq!(errored.status, BootProbeStatus::Error);
     assert_eq!(errored.gpu_runtime, GpuRuntimeKind::Unknown);

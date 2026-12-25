@@ -878,6 +878,8 @@ fn wave67_telemetry_json_roundtrip_includes_all_fields_and_seven_execute_indirec
         pipeline_cache: None,
         shader_cache: None,
         vk_pipeline_feedback: None,
+        time_to_first_3d: None,
+        phase_timers: None,
     };
 
     let json = serde_json::to_string_pretty(&summary).expect("serialize summary");

@@ -11,10 +11,10 @@ use crate::pipeline::{
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature};
 use crate::trace::{
-    PsoDiagEvent, PsoFailureCategory, PsoStageKind, PsoTraceStage, classify_host_pipeline_error,
-    d3d12_trace_enabled, next_pso_ordinal, record_pso_created, record_pso_unique_canonical,
-    record_successful_compute_pso, snapshot_gpu_execution_milestones, trace_device_slot,
-    trace_pso_diag,
+    GuestPsoCreateTimer, PsoDiagEvent, PsoFailureCategory, PsoStageKind, PsoTraceStage,
+    classify_host_pipeline_error, d3d12_trace_enabled, next_pso_ordinal, record_pso_created,
+    record_pso_unique_canonical, record_successful_compute_pso, snapshot_gpu_execution_milestones,
+    trace_device_slot, trace_pso_diag,
 };
 use crate::types::D3D12_COMPUTE_PIPELINE_STATE_DESC;
 use gantry_host_api::RootSignatureId;
@@ -77,6 +77,7 @@ pub(in crate::device) unsafe fn create_compute_pipeline_state_object_with_budget
     rs_meta: &NyrsRootSignature,
     max_spirv_words: usize,
 ) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
+    let _guest_pso_timer = GuestPsoCreateTimer::new(PsoStageKind::Compute);
     // SAFETY: Caller validated non-null shader bytecode pointer and non-zero length.
     let cs_bytes = unsafe {
         std::slice::from_raw_parts(desc.cs.shader_bytecode as *const u8, desc.cs.byte_length)

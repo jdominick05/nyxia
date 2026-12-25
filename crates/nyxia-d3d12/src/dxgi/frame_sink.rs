@@ -67,6 +67,19 @@ impl Drop for FrameSinkReadbackGuard {
     }
 }
 
+/// One-shot presentation milestone emitted by [`FrameSink`] to an optional observer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameSinkMilestone {
+    /// First frame presented through this sink (zero-readback or readback path).
+    FirstPresented,
+    /// First presented frame at which observed GPU draws or dispatches exceeded the sink baseline.
+    FirstFrameWithDrawsOrDispatches,
+    /// First non-black frame observed while readback capture was already active (zero new readback).
+    FirstNonBlack,
+}
+
+type FrameSinkMilestoneObserver = Arc<dyn Fn(FrameSinkMilestone, Instant) + Send + Sync>;
+
 pub(super) struct FrameSinkInner {
     latest: Option<PresentedFrame>,
     count: u64,
@@ -77,6 +90,11 @@ pub(super) struct FrameSinkInner {
     continuous_readers: usize,
     pub(super) readback_flushers: Vec<Weak<dyn Fn() + Send + Sync>>,
     stop_listeners: Vec<Weak<dyn Fn() + Send + Sync>>,
+    baseline_draws_and_dispatches: u64,
+    first_presented_at: Option<Instant>,
+    first_frame_with_draws_or_dispatches_at: Option<Instant>,
+    first_nonblack_at: Option<Instant>,
+    milestone_observer: Option<FrameSinkMilestoneObserver>,
 }
 
 /// Thread-safe cross-platform frame sink receiving presented swapchain frames.
@@ -110,6 +128,11 @@ impl FrameSink {
                 continuous_readers: 0,
                 readback_flushers: Vec::new(),
                 stop_listeners: Vec::new(),
+                baseline_draws_and_dispatches: crate::trace::observed_gpu_draw_and_dispatch_count(),
+                first_presented_at: None,
+                first_frame_with_draws_or_dispatches_at: None,
+                first_nonblack_at: None,
+                milestone_observer: None,
             }),
             native_presenter: Mutex::new(None),
             has_native_presenter: AtomicBool::new(false),
@@ -201,19 +224,91 @@ impl FrameSink {
         }
     }
 
+    /// Register (or clear) an observer invoked at most once per [`FrameSinkMilestone`].
+    ///
+    /// Any milestones already latched before registration are replayed immediately after releasing
+    /// the sink lock so late observers never miss early frames. Note that
+    /// [`FrameSinkMilestone::FirstNonBlack`] only scans pixels and latches while an observer is
+    /// registered or first-nonblack frame retention (`enable_first_nonblack_frame_capture`) is
+    /// active, avoiding unnecessary full-frame scans on unobserved readback publishes.
+    pub fn set_milestone_observer(
+        &self,
+        observer: Option<Arc<dyn Fn(FrameSinkMilestone, Instant) + Send + Sync>>,
+    ) {
+        let mut replay: [Option<(FrameSinkMilestone, Instant)>; 3] = [None; 3];
+        let mut replay_len = 0usize;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.milestone_observer = observer.clone();
+            if observer.is_some() {
+                if let Some(ts) = guard.first_presented_at {
+                    replay[replay_len] = Some((FrameSinkMilestone::FirstPresented, ts));
+                    replay_len += 1;
+                }
+                if let Some(ts) = guard.first_frame_with_draws_or_dispatches_at {
+                    replay[replay_len] =
+                        Some((FrameSinkMilestone::FirstFrameWithDrawsOrDispatches, ts));
+                    replay_len += 1;
+                }
+                if let Some(ts) = guard.first_nonblack_at {
+                    replay[replay_len] = Some((FrameSinkMilestone::FirstNonBlack, ts));
+                    replay_len += 1;
+                }
+            }
+        }
+        if let Some(obs) = observer {
+            for item in replay.into_iter().take(replay_len).flatten() {
+                obs(item.0, item.1);
+            }
+        }
+    }
+
     /// Advance the presented frame count and wake waiting consumers without GPU readback.
     ///
     /// Used on the zero-readback fast path when [`Self::needs_readback`] is `false`.
     pub fn advance_without_readback(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.count = guard.count.saturating_add(1);
-        // If first-frame capture raced after frame 0 started bypassing readback, avoid leaving
-        // the one-shot demand bit permanently set.
-        if guard.count > 0 || guard.first_frame.is_some() {
-            self.readback_demand
-                .fetch_and(!READBACK_DEMAND_FIRST_FRAME, Ordering::Release);
+        let mut fired: [Option<(FrameSinkMilestone, Instant)>; 2] = [None; 2];
+        let mut fired_len = 0usize;
+        let observer = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.count = guard.count.saturating_add(1);
+            // If first-frame capture raced after frame 0 started bypassing readback, avoid leaving
+            // the one-shot demand bit permanently set.
+            if guard.count > 0 || guard.first_frame.is_some() {
+                self.readback_demand
+                    .fetch_and(!READBACK_DEMAND_FIRST_FRAME, Ordering::Release);
+            }
+            if guard.first_presented_at.is_none()
+                || guard.first_frame_with_draws_or_dispatches_at.is_none()
+            {
+                let now = Instant::now();
+                if guard.first_presented_at.is_none() {
+                    guard.first_presented_at = Some(now);
+                    fired[fired_len] = Some((FrameSinkMilestone::FirstPresented, now));
+                    fired_len += 1;
+                }
+                if guard.first_frame_with_draws_or_dispatches_at.is_none()
+                    && crate::trace::observed_gpu_draw_and_dispatch_count()
+                        > guard.baseline_draws_and_dispatches
+                {
+                    guard.first_frame_with_draws_or_dispatches_at = Some(now);
+                    fired[fired_len] =
+                        Some((FrameSinkMilestone::FirstFrameWithDrawsOrDispatches, now));
+                    fired_len += 1;
+                }
+            }
+            self.cv.notify_all();
+            if fired_len > 0 {
+                guard.milestone_observer.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(obs) = observer {
+            for item in fired.into_iter().take(fired_len).flatten() {
+                obs(item.0, item.1);
+            }
         }
-        self.cv.notify_all();
     }
 
     /// Opt in to retaining the very first published frame immutably on the `0 -> 1` publish
@@ -403,35 +498,81 @@ impl FrameSink {
             tex_id.map(crate::trace::opaque_texture_id),
             tex_state.map(crate::trace::resource_state_name),
         );
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let prev_count = guard.count;
-        let mut captured: Option<Arc<PresentedFrame>> = None;
-        if guard.retain_first_frame && prev_count == 0 && guard.first_frame.is_none() {
-            let arc = Arc::new(frame.clone());
-            guard.first_frame = Some(Arc::clone(&arc));
-            captured = Some(arc);
+        let mut fired: [Option<(FrameSinkMilestone, Instant)>; 3] = [None; 3];
+        let mut fired_len = 0usize;
+        let observer = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let prev_count = guard.count;
+            let mut captured: Option<Arc<PresentedFrame>> = None;
+            if guard.retain_first_frame && prev_count == 0 && guard.first_frame.is_none() {
+                let arc = Arc::new(frame.clone());
+                guard.first_frame = Some(Arc::clone(&arc));
+                captured = Some(arc);
+            }
+            let check_nonblack_for_capture =
+                guard.retain_first_nonblack_frame && guard.first_nonblack_frame.is_none();
+            let check_nonblack_for_milestone =
+                guard.milestone_observer.is_some() && guard.first_nonblack_at.is_none();
+            let is_nonblack = if check_nonblack_for_capture || check_nonblack_for_milestone {
+                frame_has_nonblack_rgb(&frame.rgba8)
+            } else {
+                false
+            };
+            let record_nonblack_milestone = guard.first_nonblack_at.is_none() && is_nonblack;
+            if check_nonblack_for_capture && is_nonblack {
+                let arc = captured.unwrap_or_else(|| Arc::new(frame.clone()));
+                guard.first_nonblack_frame = Some((prev_count, arc));
+            }
+            if guard.first_presented_at.is_none()
+                || guard.first_frame_with_draws_or_dispatches_at.is_none()
+                || record_nonblack_milestone
+            {
+                let now = Instant::now();
+                if guard.first_presented_at.is_none() {
+                    guard.first_presented_at = Some(now);
+                    fired[fired_len] = Some((FrameSinkMilestone::FirstPresented, now));
+                    fired_len += 1;
+                }
+                if guard.first_frame_with_draws_or_dispatches_at.is_none()
+                    && crate::trace::observed_gpu_draw_and_dispatch_count()
+                        > guard.baseline_draws_and_dispatches
+                {
+                    guard.first_frame_with_draws_or_dispatches_at = Some(now);
+                    fired[fired_len] =
+                        Some((FrameSinkMilestone::FirstFrameWithDrawsOrDispatches, now));
+                    fired_len += 1;
+                }
+                if record_nonblack_milestone {
+                    guard.first_nonblack_at = Some(now);
+                    fired[fired_len] = Some((FrameSinkMilestone::FirstNonBlack, now));
+                    fired_len += 1;
+                }
+            }
+            let mut clear_mask = 0u8;
+            if guard.first_frame.is_some() || prev_count > 0 || !guard.retain_first_frame {
+                clear_mask |= READBACK_DEMAND_FIRST_FRAME;
+            }
+            if guard.first_nonblack_frame.is_some() || !guard.retain_first_nonblack_frame {
+                clear_mask |= READBACK_DEMAND_FIRST_NONBLACK;
+            }
+            if clear_mask != 0 {
+                self.readback_demand
+                    .fetch_and(!clear_mask, Ordering::Release);
+            }
+            guard.latest = Some(frame);
+            guard.count = prev_count.saturating_add(1);
+            self.cv.notify_all();
+            if fired_len > 0 {
+                guard.milestone_observer.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(obs) = observer {
+            for item in fired.into_iter().take(fired_len).flatten() {
+                obs(item.0, item.1);
+            }
         }
-        if guard.retain_first_nonblack_frame
-            && guard.first_nonblack_frame.is_none()
-            && frame_has_nonblack_rgb(&frame.rgba8)
-        {
-            let arc = captured.unwrap_or_else(|| Arc::new(frame.clone()));
-            guard.first_nonblack_frame = Some((prev_count, arc));
-        }
-        let mut clear_mask = 0u8;
-        if guard.first_frame.is_some() || prev_count > 0 || !guard.retain_first_frame {
-            clear_mask |= READBACK_DEMAND_FIRST_FRAME;
-        }
-        if guard.first_nonblack_frame.is_some() || !guard.retain_first_nonblack_frame {
-            clear_mask |= READBACK_DEMAND_FIRST_NONBLACK;
-        }
-        if clear_mask != 0 {
-            self.readback_demand
-                .fetch_and(!clear_mask, Ordering::Release);
-        }
-        guard.latest = Some(frame);
-        guard.count = prev_count.saturating_add(1);
-        self.cv.notify_all();
     }
 
     /// Non-blocking snapshot of the latest presented frame, if any.

@@ -15,7 +15,9 @@ mod tests;
 
 pub use adapter::{AdapterState, IDXGIAdapter1, IDXGIAdapter1Vtbl};
 pub use factory::{FactoryState, IDXGIFactory4, IDXGIFactory4Vtbl, create_dxgi_factory4};
-pub use frame_sink::{FrameSink, FrameSinkReadbackGuard, PresentedFrame, frame_has_nonblack_rgb};
+pub use frame_sink::{
+    FrameSink, FrameSinkMilestone, FrameSinkReadbackGuard, PresentedFrame, frame_has_nonblack_rgb,
+};
 #[allow(unused_imports)]
 pub(crate) use readback::{
     AsyncReadbackRing, HarvestedReadbackFrame, READBACK_RING_SLOTS, StagingReadback,

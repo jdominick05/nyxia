@@ -13,9 +13,9 @@ use crate::boot_cli::{
 use crate::boot_summary::{
     BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootGpuMilestonesSummary, BootHleSummary,
     BootProbeStatus, BootProbeSummary, DStorageSummary, ExecuteIndirectSummary,
-    FssmShaderCompilationSummary, GpuRuntimeKind, HostResourcesSummary,
-    ResourceMemoryProfileSummary, UploadFlushSummary, Wave67StderrTelemetry, XboxExtSlotSummary,
-    dstorage_telemetry_delta, emit_wave67_telemetry_stderr, write_summary_json,
+    FssmShaderCompilationSummary, GpuRuntimeKind, HostResourcesSummary, PhaseTimersSummary,
+    ResourceMemoryProfileSummary, TimeToFirst3dSummary, UploadFlushSummary, Wave67StderrTelemetry,
+    XboxExtSlotSummary, dstorage_telemetry_delta, emit_wave67_telemetry_stderr, write_summary_json,
     xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
 };
 use crate::runtime::{LaunchSessionTelemetry, RuntimeState};
@@ -130,6 +130,8 @@ pub(crate) fn build_launch_probe_summary(
     execute_indirect: ExecuteIndirectSummary,
     xbox_cmdlist_ext_slots: Vec<XboxExtSlotSummary>,
     dstorage: DStorageSummary,
+    time_to_first_3d: Option<TimeToFirst3dSummary>,
+    phase_timers: Option<PhaseTimersSummary>,
 ) -> BootProbeSummary {
     let status = if timed_out {
         BootProbeStatus::Timeout
@@ -188,6 +190,8 @@ pub(crate) fn build_launch_probe_summary(
         pipeline_cache: telemetry.pipeline_cache_summary.clone(),
         shader_cache: telemetry.shader_cache_summary.clone(),
         vk_pipeline_feedback: telemetry.vk_pipeline_feedback,
+        time_to_first_3d,
+        phase_timers,
     }
 }
 
@@ -302,6 +306,8 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
             let execute_indirect = ExecuteIndirectSummary::from_snapshot(delta_execute_indirect);
             let xbox_cmdlist_ext_slots = xbox_ext_slot_summaries_from_stats(&delta_xbox_ext_slots);
             let dstorage = DStorageSummary::from_snapshot(&delta_dstorage);
+            let time_to_first_3d = Some(win.session.time_to_first_3d_snapshot());
+            let phase_timers = Some(win.session.phase_timers_delta());
             let recent_calls_retained = nyxia_hle::recent_hle_calls(usize::MAX).len();
             let summary = build_launch_probe_summary(
                 timed_out,
@@ -322,6 +328,8 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
                 execute_indirect,
                 xbox_cmdlist_ext_slots,
                 dstorage,
+                time_to_first_3d,
+                phase_timers,
             );
             if write_summary_json(summary_path, &summary).is_err() {
                 eprintln!("[nyxia-launch] warning: failed to write --probe-summary-json");

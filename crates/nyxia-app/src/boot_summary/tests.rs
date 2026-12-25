@@ -58,6 +58,8 @@ fn sample_summary(
         pipeline_cache: None,
         shader_cache: None,
         vk_pipeline_feedback: None,
+        time_to_first_3d: None,
+        phase_timers: None,
     }
 }
 
@@ -1349,4 +1351,242 @@ fn vk_pipeline_feedback_summary_json_is_backward_compatible_and_privacy_safe() {
     let decoded: BootProbeSummary =
         serde_json::from_str(&fb_json).expect("round-trip vk_pipeline_feedback");
     assert_eq!(decoded.vk_pipeline_feedback, with_fb.vk_pipeline_feedback);
+}
+
+#[test]
+fn time_to_first_3d_tracker_captures_ordered_milestones_deltas_and_host_commit() {
+    let t0 = std::time::Instant::now();
+    let tracker = TimeToFirst3dTracker::new(t0, Some(100_000));
+
+    // Before any milestone fires, all timings and derived deltas are None while start commit is set.
+    let initial = tracker.snapshot();
+    assert_eq!(initial.startup_barrier_end_ms, None);
+    assert_eq!(initial.first_presented_frame_ms, None);
+    assert_eq!(initial.first_frame_with_draws_or_dispatches_ms, None);
+    assert_eq!(initial.first_nonblack_frame_ms, None);
+    assert_eq!(initial.startup_to_first_present_ms, None);
+    assert_eq!(initial.startup_to_first_3d_ms, None);
+    assert_eq!(initial.first_present_to_first_3d_ms, None);
+    assert_eq!(initial.startup_to_first_nonblack_ms, None);
+    assert_eq!(initial.session_start_host_commit_bytes, Some(100_000));
+    assert_eq!(initial.host_commit_delta_startup_bytes, None);
+
+    // Record ordered boundaries + verify first-write-wins idempotence.
+    tracker.record_startup_barrier_end(t0 + std::time::Duration::from_millis(120), Some(150_000));
+    tracker.record_startup_barrier_end(t0 + std::time::Duration::from_millis(999), Some(999_999));
+
+    tracker.record_first_presented_frame(t0 + std::time::Duration::from_millis(200), Some(140_000));
+    tracker.record_first_presented_frame(t0 + std::time::Duration::from_millis(999), Some(999_999));
+
+    tracker.record_first_frame_with_draws_or_dispatches(
+        t0 + std::time::Duration::from_millis(350),
+        Some(260_000),
+    );
+    tracker.record_first_frame_with_draws_or_dispatches(
+        t0 + std::time::Duration::from_millis(999),
+        Some(999_999),
+    );
+
+    tracker.record_first_nonblack_frame(t0 + std::time::Duration::from_millis(410), Some(280_000));
+    tracker.record_first_nonblack_frame(t0 + std::time::Duration::from_millis(999), Some(999_999));
+
+    let snap = tracker.snapshot();
+    assert_eq!(snap.startup_barrier_end_ms, Some(120));
+    assert_eq!(snap.first_presented_frame_ms, Some(200));
+    assert_eq!(snap.first_frame_with_draws_or_dispatches_ms, Some(350));
+    assert_eq!(snap.first_nonblack_frame_ms, Some(410));
+
+    assert_eq!(snap.startup_to_first_present_ms, Some(80));
+    assert_eq!(snap.startup_to_first_3d_ms, Some(230));
+    assert_eq!(snap.first_present_to_first_3d_ms, Some(150));
+    assert_eq!(snap.startup_to_first_nonblack_ms, Some(290));
+
+    assert_eq!(snap.session_start_host_commit_bytes, Some(100_000));
+    assert_eq!(snap.startup_barrier_end_host_commit_bytes, Some(150_000));
+    assert_eq!(snap.first_presented_frame_host_commit_bytes, Some(140_000));
+    assert_eq!(
+        snap.first_frame_with_draws_or_dispatches_host_commit_bytes,
+        Some(260_000)
+    );
+    assert_eq!(snap.first_nonblack_frame_host_commit_bytes, Some(280_000));
+
+    assert_eq!(snap.host_commit_delta_startup_bytes, Some(50_000));
+    assert_eq!(snap.host_commit_delta_first_present_bytes, Some(40_000));
+    assert_eq!(snap.host_commit_delta_first_3d_bytes, Some(160_000));
+    assert_eq!(snap.host_commit_delta_first_nonblack_bytes, Some(180_000));
+}
+
+#[test]
+fn time_to_first_3d_and_phase_timers_json_roundtrip_and_backward_compatibility() {
+    let without = sample_summary(BootStage::Entry, BootProbeStatus::Exited, Some(0), None);
+    let without_value = serde_json::to_value(&without).expect("serialize without");
+    assert!(without_value.get("time_to_first_3d").is_none());
+    assert!(without_value.get("phase_timers").is_none());
+    let decoded_without: BootProbeSummary =
+        serde_json::from_value(without_value).expect("deserialize without");
+    assert_eq!(decoded_without.time_to_first_3d, None);
+    assert_eq!(decoded_without.phase_timers, None);
+
+    // Legacy JSON lacking both additive fields deserializes cleanly to None.
+    let legacy_json = r#"{
+  "schema_version": 1,
+  "stage": "entry",
+  "status": "EXITED",
+  "exit_code": 0,
+  "timeout_ms": 5000,
+  "elapsed_ms": 17,
+  "entry": "app.exe",
+  "gpu_runtime": "vulkan_1_3",
+  "faults": { "host_fault_logs": 0, "guest_faults": 0, "guest_breakpoints": 0 },
+  "hle": { "trace_requested": false, "recent_calls_retained": 0 },
+  "d3d12": { "trace_enabled": false }
+}"#;
+    let legacy: BootProbeSummary = serde_json::from_str(legacy_json).expect("deserialize legacy");
+    assert_eq!(legacy.time_to_first_3d, None);
+    assert_eq!(legacy.phase_timers, None);
+
+    let ds_snap = nyxia_hle::dstorage::DStoragePhaseTimersSnapshot {
+        submit_segment: nyxia_hle::dstorage::DStoragePhaseTimerSnapshot {
+            count: 3,
+            total_us: 1_250,
+            max_us: 600,
+        },
+        decompress_zlib: nyxia_hle::dstorage::DStoragePhaseTimerSnapshot {
+            count: 2,
+            total_us: 400,
+            max_us: 250,
+        },
+        decompress_bcpack: nyxia_hle::dstorage::DStoragePhaseTimerSnapshot {
+            count: 1,
+            total_us: 320,
+            max_us: 320,
+        },
+        peak_queue_depth: 12,
+        submit_to_completion: nyxia_hle::dstorage::DStoragePhaseTimerSnapshot {
+            count: 2,
+            total_us: 1_500,
+            max_us: 900,
+        },
+    };
+    let d3d12_snap = nyxia_d3d12::trace::D3d12PhaseTimersSnapshot {
+        spvcache_load: nyxia_d3d12::trace::D3d12PhaseTimerSnapshot {
+            count: 1,
+            total_us: 4_200,
+            max_us: 4_200,
+        },
+        vk_pipeline_cache_init: nyxia_d3d12::trace::D3d12PhaseTimerSnapshot {
+            count: 1,
+            total_us: 8_100,
+            max_us: 8_100,
+        },
+        guest_pso_create: nyxia_d3d12::trace::D3d12PhaseTimerSnapshot {
+            count: 5,
+            total_us: 15_000,
+            max_us: 6_000,
+        },
+        guest_pso_create_by_stage: [
+            nyxia_d3d12::trace::D3d12PhaseTimerSnapshot {
+                count: 2,
+                total_us: 7_000,
+                max_us: 4_000,
+            },
+            nyxia_d3d12::trace::D3d12PhaseTimerSnapshot {
+                count: 1,
+                total_us: 6_000,
+                max_us: 6_000,
+            },
+            nyxia_d3d12::trace::D3d12PhaseTimerSnapshot {
+                count: 2,
+                total_us: 2_000,
+                max_us: 1_200,
+            },
+        ],
+        queue_submit: nyxia_d3d12::trace::D3d12PhaseTimerSnapshot {
+            count: 9,
+            total_us: 1_800,
+            max_us: 500,
+        },
+    };
+
+    let mut with_both = without;
+    with_both.time_to_first_3d = Some(TimeToFirst3dSummary {
+        startup_barrier_end_ms: Some(100),
+        first_presented_frame_ms: Some(250),
+        first_frame_with_draws_or_dispatches_ms: Some(400),
+        first_nonblack_frame_ms: None,
+        startup_to_first_present_ms: Some(150),
+        startup_to_first_3d_ms: Some(300),
+        first_present_to_first_3d_ms: Some(150),
+        startup_to_first_nonblack_ms: None,
+        session_start_host_commit_bytes: Some(50_000),
+        startup_barrier_end_host_commit_bytes: Some(75_000),
+        first_presented_frame_host_commit_bytes: Some(90_000),
+        first_frame_with_draws_or_dispatches_host_commit_bytes: Some(120_000),
+        first_nonblack_frame_host_commit_bytes: None,
+        host_commit_delta_startup_bytes: Some(25_000),
+        host_commit_delta_first_present_bytes: Some(40_000),
+        host_commit_delta_first_3d_bytes: Some(70_000),
+        host_commit_delta_first_nonblack_bytes: None,
+    });
+    with_both.phase_timers = Some(PhaseTimersSummary::from_snapshots(ds_snap, d3d12_snap));
+
+    let json = render_boot_summary_json(&with_both).expect("serialize with timeline + timers");
+    let value: serde_json::Value = serde_json::from_str(&json).expect("parse json");
+
+    assert_eq!(value["time_to_first_3d"]["startup_barrier_end_ms"], 100);
+    assert_eq!(value["time_to_first_3d"]["first_presented_frame_ms"], 250);
+    assert_eq!(
+        value["time_to_first_3d"]["first_frame_with_draws_or_dispatches_ms"],
+        400
+    );
+    assert!(value["time_to_first_3d"]["first_nonblack_frame_ms"].is_null());
+    assert_eq!(value["time_to_first_3d"]["startup_to_first_3d_ms"], 300);
+    assert_eq!(
+        value["time_to_first_3d"]["host_commit_delta_first_3d_bytes"],
+        70_000
+    );
+
+    assert_eq!(
+        value["phase_timers"]["dstorage"]["submit_segment"]["total_us"],
+        1_250
+    );
+    assert_eq!(
+        value["phase_timers"]["dstorage"]["decompress"]["zlib"]["max_us"],
+        250
+    );
+    assert_eq!(
+        value["phase_timers"]["dstorage"]["decompress"]["bcpack"]["count"],
+        1
+    );
+    assert_eq!(value["phase_timers"]["dstorage"]["peak_queue_depth"], 12);
+    assert_eq!(
+        value["phase_timers"]["dstorage"]["submit_to_completion"]["max_us"],
+        900
+    );
+
+    assert_eq!(
+        value["phase_timers"]["d3d12"]["spvcache_load"]["total_us"],
+        4_200
+    );
+    assert_eq!(
+        value["phase_timers"]["d3d12"]["vk_pipeline_cache_init"]["total_us"],
+        8_100
+    );
+    assert_eq!(
+        value["phase_timers"]["d3d12"]["guest_pso_create"]["max_us"],
+        6_000
+    );
+    assert_eq!(
+        value["phase_timers"]["d3d12"]["guest_pso_create_by_stage"]["mesh"]["total_us"],
+        6_000
+    );
+    assert_eq!(
+        value["phase_timers"]["d3d12"]["queue_submit"]["max_us"],
+        500
+    );
+
+    let decoded: BootProbeSummary =
+        serde_json::from_str(&json).expect("round-trip time_to_first_3d + phase_timers");
+    assert_eq!(decoded.time_to_first_3d, with_both.time_to_first_3d);
+    assert_eq!(decoded.phase_timers, with_both.phase_timers);
 }
