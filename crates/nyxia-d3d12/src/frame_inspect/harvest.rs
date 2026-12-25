@@ -91,8 +91,9 @@ pub(super) struct ActiveCapture {
     pub(super) indirect_captures_total: usize,
     /// Pending GPU-backed indirect draw captures awaiting readback at finalize.
     pub(super) pending_indirect_captures: Vec<PendingIndirectCapture>,
-    /// RAII guard for the per-capture RT GPU timestamp delta window (`#937`).
-    pub(super) rt_timestamps_guard: crate::rt_control::RtTimestampCaptureGuard,
+    /// Optional RAII guard for the per-capture RT GPU timestamp delta window (`#937`),
+    /// armed by [`ActiveCapture::begin_rt_timestamps_capture`] in `MachineAction::Start`.
+    pub(super) rt_timestamps_guard: Option<crate::rt_control::RtTimestampCaptureGuard>,
 }
 
 impl ActiveCapture {
@@ -117,8 +118,14 @@ impl ActiveCapture {
             watched_buffer_views: Vec::new(),
             indirect_captures_total: 0,
             pending_indirect_captures: Vec::new(),
-            rt_timestamps_guard: crate::rt_control::RtTimestampCaptureGuard::begin(),
+            rt_timestamps_guard: None,
         }
+    }
+
+    /// Arm the process-global per-capture RT GPU timestamp window (`#937`) for a live
+    /// `frame_inspect` capture started at `MachineAction::Start`.
+    pub(super) fn begin_rt_timestamps_capture(&mut self) {
+        self.rt_timestamps_guard = Some(crate::rt_control::RtTimestampCaptureGuard::begin());
     }
 
     pub(super) fn set_watches(&mut self, config: &FrameInspectConfig) {

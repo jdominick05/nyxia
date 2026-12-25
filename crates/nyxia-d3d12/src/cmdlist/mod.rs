@@ -881,12 +881,14 @@ impl Drop for CommandListState {
         if !unsubmitted_rt_ts.is_empty()
             && let Some(collector) = self.rt_timestamps.as_ref()
         {
-            if was_submitted {
-                let _ = self.host.wait_idle();
+            if !was_submitted || self.host.wait_idle().is_ok() {
+                collector.release_unsubmitted_slots(&unsubmitted_rt_ts);
+            } else {
+                // Fail closed when `wait_idle()` fails on a submitted-without-tickets command list:
+                // poison the slots (mirroring fence-failure poisoning) so Vulkan never reuses
+                // query indices from potentially still-executing submissions.
+                collector.poison_unsubmitted_slots(&unsubmitted_rt_ts);
             }
-            // Always release slots when the command list drops so ring capacity cannot leak
-            // permanently in `Recording` if `wait_idle()` returned a recoverable error.
-            collector.release_unsubmitted_slots(&unsubmitted_rt_ts);
         }
         for seg in segs {
             self.host.destroy_command_list(seg.id);

@@ -224,6 +224,11 @@ static NEXT_CAPTURE_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
 static GLOBAL_RT_TIMESTAMPS: OnceLock<Mutex<GlobalRtTimestampsState>> = OnceLock::new();
 static LIVE_RT_COLLECTORS: OnceLock<Mutex<Vec<Weak<RtTimestampCollector>>>> = OnceLock::new();
 
+/// Process-wide test lock serializing unit tests that mutate the global RT timestamp session
+/// accumulator or global capture window under default parallel `cargo test --workspace`.
+#[cfg(test)]
+pub(crate) static GLOBAL_RT_TIMESTAMPS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 fn global_rt_timestamps() -> &'static Mutex<GlobalRtTimestampsState> {
     GLOBAL_RT_TIMESTAMPS.get_or_init(|| Mutex::new(GlobalRtTimestampsState::default()))
 }
@@ -684,6 +689,26 @@ impl RtTimestampCollector {
                 && matches!(slot, SlotState::Recording { .. })
             {
                 *slot = SlotState::Free;
+            }
+        }
+    }
+
+    /// Poison `Recording` slots when a submitted-without-tickets command list drops after
+    /// `wait_idle()` failed, mirroring fence-failure poisoning so potentially still-executing
+    /// GPU query indices are never reused by subsequent submits.
+    pub(crate) fn poison_unsubmitted_slots(&self, recorded: &[RecordedRtTimestamp]) {
+        if recorded.is_empty() || !self.has_allocated_host_resources() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(pool) = inner.pool.as_mut() else {
+            return;
+        };
+        for item in recorded {
+            if let Some(slot) = pool.slots.get_mut(item.slot_index as usize)
+                && matches!(slot, SlotState::Recording { .. })
+            {
+                *slot = SlotState::Poisoned;
             }
         }
     }

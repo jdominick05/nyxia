@@ -831,7 +831,10 @@ pub(super) fn finalize_capture(
 
     drop(readback);
 
-    let rt_ts_delta = cap.rt_timestamps_guard.finish();
+    let rt_ts_delta = cap
+        .rt_timestamps_guard
+        .map(crate::rt_control::RtTimestampCaptureGuard::finish)
+        .unwrap_or_default();
     let rt_timestamps = (!rt_ts_delta.is_empty() || crate::rt_control::rt_timestamps_env_enabled())
         .then_some(rt_ts_delta);
     let report = FrameInspectReport {

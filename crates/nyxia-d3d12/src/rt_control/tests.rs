@@ -934,6 +934,9 @@ fn cmdlist_rt_stage_gate_skips_before_flush_and_records_frame_inspect_event() {
 
 #[test]
 fn global_rt_timestamps_harvests_sole_batch_isolates_sessions_and_frame_inspect_delta() {
+    let _global_guard = super::timestamps::GLOBAL_RT_TIMESTAMPS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     begin_rt_timestamps_session();
 
     let raw = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
@@ -1136,17 +1139,50 @@ fn cmdlist_reset_and_drop_never_leak_rt_timestamp_slots_on_wait_idle_failure() {
     assert_eq!(slot_reused.slot_index, slot0.slot_index);
 
     // 2. Attach slot 0 again with `submitted_since_reset = true` and drop the command list while
-    //    `wait_idle()` errors: `Drop` must release the slot instead of permanently stranding it
-    //    in `Recording`!
+    //    `wait_idle()` errors: `Drop` must fail closed by poisoning the slot (never reusing
+    //    potentially still-executing query indices, and never stranding it in `Recording`)!
     cl.state
         .inject_rt_timestamp_submitted_without_tickets_for_test(slot_reused.slot_index);
     raw.fail_wait_idle.store(true, Ordering::Release);
     drop(cl);
 
     raw.fail_wait_idle.store(false, Ordering::Release);
-    let slot_after_drop = collector
+    assert!(
+        collector.try_acquire_slot().is_none(),
+        "poisoned slot 0 must not be reused after wait_idle() failed on Drop"
+    );
+    assert!(
+        collector.snapshot().dropped_samples >= 1,
+        "exhausted poisoned ring must gracefully drop without stalling"
+    );
+
+    // 3. Dropping an UNSUBMITTED command list releases its slot cleanly back to `Free` even
+    //    without calling `wait_idle()`.
+    let collector2 = RtTimestampCollector::with_capacity(Arc::clone(&host), 1, false);
+    let cl2 = new_command_list_with_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(DeferredHostHandleReaper::new()),
+        None,
+        None,
+        Arc::clone(&rt_control),
+        Some(Arc::clone(&collector2)),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    let slot_unsub = collector2.try_acquire_slot().expect("collector2 slot 0");
+    collector2.release_unsubmitted_slot(slot_unsub.slot_index);
+    let slot_unsub = collector2.try_acquire_slot().expect("collector2 slot 0");
+    cl2.state
+        .inject_rt_timestamp_submitted_without_tickets_for_test(slot_unsub.slot_index);
+    drop(cl2);
+    let reused_after_ok_drop = collector2
         .try_acquire_slot()
-        .expect("slot 0 must not leak in Recording across CommandListState::drop");
-    collector.release_unsubmitted_slot(slot_after_drop.slot_index);
+        .expect("slot 0 must release cleanly when wait_idle() succeeds on Drop");
+    collector2.release_unsubmitted_slot(reused_after_ok_drop.slot_index);
+
     collector.destroy_after_quiesce();
+    collector2.destroy_after_quiesce();
 }
