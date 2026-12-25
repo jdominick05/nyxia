@@ -47,6 +47,7 @@ fn module(
     DxilModule {
         header: dummy_header(),
         thread_group: [1, 1, 1],
+        wave_size: None,
         resources: Vec::new(),
         types,
         global_consts,
