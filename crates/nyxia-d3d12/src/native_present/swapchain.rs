@@ -460,6 +460,8 @@ impl NativeSwapchainPresenter {
                 swapchain_views: Vec::new(),
                 blit: None,
                 overlay,
+                retained_frame: None,
+                last_retained_refresh: None,
                 needs_resize: false,
             }),
             overlay_staging: Mutex::new(Vec::new()),
@@ -528,6 +530,7 @@ impl NativeSwapchainPresenter {
         if let Some(ref mut overlay) = inner.overlay {
             overlay.force_reap_all_after_idle(&self.host);
         }
+        self.clear_retained_frame(inner);
         self.clear_swapchain_views(inner);
         let new_info = self.host.resize_swapchain(inner.swapchain, width, height)?;
         let format_changed = new_info.format != inner.info.format;
@@ -550,6 +553,13 @@ impl NativeSwapchainPresenter {
                 .store(ready, Ordering::Release);
         }
         Ok(())
+    }
+
+    pub(super) fn clear_retained_frame(&self, inner: &mut PresenterInner) {
+        if let Some(retained) = inner.retained_frame.take() {
+            self.host.destroy_texture(retained.texture);
+        }
+        inner.last_retained_refresh = None;
     }
 
     pub(super) fn clear_swapchain_views(&self, inner: &mut PresenterInner) {

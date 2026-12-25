@@ -32,7 +32,9 @@ use crate::upscale::{FrameCapMode, UpscalerBackend, UpscalerQuality};
 use crate::version;
 
 use super::launch::finalize_cli_launch_on_close;
-use super::pill::{compilation_pill_visible, should_show_startup_screen};
+use super::pill::{
+    compilation_pill_visible, should_represent_native_overlay, should_show_startup_screen,
+};
 use super::state::{
     BTN_LEFT_SHOULDER, BTN_RIGHT_SHOULDER, LaunchTarget, compute_aspect_letterbox_rect,
     keyboard_to_gamepad_state_suppressed, mouse_release_shortcut_pressed, resolve_screenshots_dir,
@@ -800,6 +802,7 @@ pub fn show_launch_viewports(
                 }
             });
 
+            let closing = close_requested || return_to_library || restart_title;
             if gate.show_native_surface {
                 // Zero-readback GPU overlay compositing: suppress duplicate egui HUD/pill and
                 // push software-rasterized RGBA8 subrects sized in physical swapchain pixels.
@@ -821,10 +824,23 @@ pub fn show_launch_viewports(
                         win.session.set_overlay_layers(layers);
                     }
                 }
+                if should_represent_native_overlay(
+                    gate.show_native_surface,
+                    compilation_pill.is_some(),
+                    closing,
+                    win.startup_pipeline_tracker
+                        .time_since_last_frame_advance(tracker_now),
+                    win.game_window.last_native_represent_at,
+                    tracker_now,
+                ) {
+                    win.game_window.last_native_represent_at = Some(tracker_now);
+                    let _ = win.session.represent_native_overlay();
+                }
                 if compilation_pill.is_some() {
                     vp_ctx.request_repaint_after(Duration::from_millis(66));
                 }
             } else {
+                win.game_window.last_native_represent_at = None;
                 // Readback / startup / interactive overlay path: clear GPU overlay layers and
                 // keep the existing egui F3 HUD + compilation pill as the readback fallback.
                 if let Some(empty) = win.native_overlay_manager.clear_if_active() {

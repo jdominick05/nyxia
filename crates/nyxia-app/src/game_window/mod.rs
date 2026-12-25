@@ -18,9 +18,10 @@ pub(crate) use launch::{CLI_LAUNCH_CACHE_FLUSH_TIMEOUT, build_launch_probe_summa
 pub use launch::{CliLaunchState, LaunchRequest};
 #[allow(unused_imports)]
 pub(crate) use pill::{
-    COMPILATION_PILL_FADE_DURATION, COMPILATION_PILL_IDLE_GRACE, PIPELINE_RATE_WINDOW,
+    COMPILATION_PILL_FADE_DURATION, COMPILATION_PILL_IDLE_GRACE, NATIVE_OVERLAY_REPRESENT_INTERVAL,
+    NATIVE_OVERLAY_REPRESENT_STALL_THRESHOLD, PIPELINE_RATE_WINDOW,
     STARTUP_PIPELINE_ACTIVITY_WINDOW, compilation_pill_fade_alpha, compilation_pill_visible,
-    rolling_pso_rate, should_show_startup_screen,
+    rolling_pso_rate, should_represent_native_overlay, should_show_startup_screen,
 };
 pub(crate) use pill::{CompilationPillState, StartupPipelineTracker};
 #[cfg(test)]

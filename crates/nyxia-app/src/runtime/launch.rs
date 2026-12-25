@@ -675,6 +675,25 @@ impl LaunchSession {
         }
     }
 
+    /// Re-present the presenter-owned retained frame with the currently staged native overlay
+    /// layers so animated overlays (such as the shader compilation pill) keep updating while guest
+    /// `Present` calls are stalled.
+    ///
+    /// Returns `true` when an attached native presenter re-presented cleanly; errors are absorbed
+    /// without poisoning normal presentation.
+    pub fn represent_native_overlay(&self) -> bool {
+        let Some(presenter) = self
+            .native_presenter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+        else {
+            return false;
+        };
+        presenter.represent_last_frame().is_ok()
+    }
+
     /// Return the current physical `(width, height)` extent of the attached native swapchain,
     /// if any and non-empty.
     #[must_use]
