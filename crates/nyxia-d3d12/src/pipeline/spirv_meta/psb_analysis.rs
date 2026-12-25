@@ -4,7 +4,7 @@ use super::bounds_guard::has_unguarded_psb_bitcast;
 use super::parse::SpirvFunc;
 use super::provenance::{AddrOrigin, ClauseSet, RootTier};
 use super::va_table_guard::{
-    collect_va_guarded_bitcasts_in_caller, find_va_table_pc_member_base,
+    collect_va_guarded_bitcasts_in_caller, find_va_table_pc_member_base, is_verified_bvh_va_hook,
     is_verified_va_translate_helper,
 };
 use crate::root_sig::RootParamMeta;
@@ -56,6 +56,20 @@ pub(in super::super) struct SpirvPsbFlags {
     pub(in super::super) uses_unbounded_psb_bitcast: bool,
 }
 
+/// Per-function unrooted PSB conversion and call-site provenance plan produced by
+/// [`analyze_psb_with_site_plan`] for the `#935` FSSM SPIR-V VA->BDA rewriter.
+#[derive(Debug, Default)]
+pub(super) struct PsbSitePlan {
+    /// Entry-reachable function IDs.
+    pub(super) reachable_fns: HashSet<u32>,
+    /// Directly unrooted `OpConvertUToPtr` / non-PSB `OpBitcast` result IDs per function.
+    pub(super) direct_unrooted_sites: HashMap<u32, HashSet<u32>>,
+    /// Parameter-dependent `OpConvertUToPtr` / non-PSB `OpBitcast` sites `(res_id, cond)` per function.
+    pub(super) param_sink_sites: HashMap<u32, Vec<(u32, ClauseSet)>>,
+    /// Outgoing `OpFunctionCall` instructions `(inst_start_word, callee_id, arg_origins)` per function.
+    pub(super) call_sites: HashMap<u32, Vec<(usize, u32, Vec<AddrOrigin>)>>,
+}
+
 /// Interprocedural 2-tier SSA provenance and reachability check over SPIR-V functions determining:
 /// - `uses_unrooted_bda`: whether any target entry point in `entry_ids` (directly or through
 ///   helper `OpFunctionCall`s) converts an unrooted address to a `PhysicalStorageBuffer` pointer
@@ -78,14 +92,19 @@ pub(super) fn analyze_psb_in_entries(
     entry_ids: &[u32],
     funcs: &[SpirvFunc],
     bool_types: &HashSet<u32>,
+    int_types: &HashMap<u32, (u32, u32)>,
     int32_types: &HashMap<u32, u32>,
+    int64_types: &HashMap<u32, u32>,
+    float_types: &HashMap<u32, u32>,
     float32_types: &std::collections::HashSet<u32>,
     vec_types: &HashMap<u32, (u32, u32)>,
     struct_members: &HashMap<u32, Vec<u32>>,
+    member_offsets: &HashMap<(u32, u32), u32>,
     ptr_types: &HashMap<u32, (u32, u32)>,
     psb_ptr_types: &std::collections::HashSet<u32>,
     pc_vars: &HashMap<u32, u32>,
     const_u32_words: &HashMap<u32, (u32, u32)>,
+    const_u64_words: &HashMap<u32, (u32, u64)>,
     const_ids: &std::collections::HashSet<u32>,
     const_zero_ids: &std::collections::HashSet<u32>,
     const_true_ids: &HashSet<u32>,
@@ -93,6 +112,117 @@ pub(super) fn analyze_psb_in_entries(
     undef_ids: &std::collections::HashSet<u32>,
     root_params: Option<&[RootParamMeta]>,
 ) -> SpirvPsbFlags {
+    analyze_psb_core(
+        words,
+        entry_ids,
+        funcs,
+        bool_types,
+        int_types,
+        int32_types,
+        int64_types,
+        float_types,
+        float32_types,
+        vec_types,
+        struct_members,
+        member_offsets,
+        ptr_types,
+        psb_ptr_types,
+        pc_vars,
+        const_u32_words,
+        const_u64_words,
+        const_ids,
+        const_zero_ids,
+        const_true_ids,
+        const_false_ids,
+        undef_ids,
+        root_params,
+        false,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn analyze_psb_with_site_plan(
+    words: &[u32],
+    entry_ids: &[u32],
+    funcs: &[SpirvFunc],
+    bool_types: &HashSet<u32>,
+    int_types: &HashMap<u32, (u32, u32)>,
+    int32_types: &HashMap<u32, u32>,
+    int64_types: &HashMap<u32, u32>,
+    float_types: &HashMap<u32, u32>,
+    float32_types: &std::collections::HashSet<u32>,
+    vec_types: &HashMap<u32, (u32, u32)>,
+    struct_members: &HashMap<u32, Vec<u32>>,
+    member_offsets: &HashMap<(u32, u32), u32>,
+    ptr_types: &HashMap<u32, (u32, u32)>,
+    psb_ptr_types: &std::collections::HashSet<u32>,
+    pc_vars: &HashMap<u32, u32>,
+    const_u32_words: &HashMap<u32, (u32, u32)>,
+    const_u64_words: &HashMap<u32, (u32, u64)>,
+    const_ids: &std::collections::HashSet<u32>,
+    const_zero_ids: &std::collections::HashSet<u32>,
+    const_true_ids: &HashSet<u32>,
+    const_false_ids: &HashSet<u32>,
+    undef_ids: &std::collections::HashSet<u32>,
+    root_params: Option<&[RootParamMeta]>,
+) -> (SpirvPsbFlags, PsbSitePlan) {
+    let (flags, plan) = analyze_psb_core(
+        words,
+        entry_ids,
+        funcs,
+        bool_types,
+        int_types,
+        int32_types,
+        int64_types,
+        float_types,
+        float32_types,
+        vec_types,
+        struct_members,
+        member_offsets,
+        ptr_types,
+        psb_ptr_types,
+        pc_vars,
+        const_u32_words,
+        const_u64_words,
+        const_ids,
+        const_zero_ids,
+        const_true_ids,
+        const_false_ids,
+        undef_ids,
+        root_params,
+        true,
+    );
+    (flags, plan.unwrap_or_default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_psb_core(
+    words: &[u32],
+    entry_ids: &[u32],
+    funcs: &[SpirvFunc],
+    bool_types: &HashSet<u32>,
+    int_types: &HashMap<u32, (u32, u32)>,
+    int32_types: &HashMap<u32, u32>,
+    int64_types: &HashMap<u32, u32>,
+    float_types: &HashMap<u32, u32>,
+    float32_types: &std::collections::HashSet<u32>,
+    vec_types: &HashMap<u32, (u32, u32)>,
+    struct_members: &HashMap<u32, Vec<u32>>,
+    member_offsets: &HashMap<(u32, u32), u32>,
+    ptr_types: &HashMap<u32, (u32, u32)>,
+    psb_ptr_types: &std::collections::HashSet<u32>,
+    pc_vars: &HashMap<u32, u32>,
+    const_u32_words: &HashMap<u32, (u32, u32)>,
+    const_u64_words: &HashMap<u32, (u32, u64)>,
+    const_ids: &std::collections::HashSet<u32>,
+    const_zero_ids: &std::collections::HashSet<u32>,
+    const_true_ids: &HashSet<u32>,
+    const_false_ids: &HashSet<u32>,
+    undef_ids: &std::collections::HashSet<u32>,
+    root_params: Option<&[RootParamMeta]>,
+    build_site_plan: bool,
+) -> (SpirvPsbFlags, Option<PsbSitePlan>) {
     const OP_UNDEF: u32 = 1;
     const OP_EXT_INST: u32 = 12;
     const OP_FUNCTION: u32 = 54;
@@ -180,12 +310,15 @@ pub(super) fn analyze_psb_in_entries(
     const STORAGE_CLASS_FUNCTION: u32 = 7;
 
     if psb_ptr_types.is_empty() || funcs.is_empty() || entry_ids.is_empty() {
-        return SpirvPsbFlags::default();
+        return (
+            SpirvPsbFlags::default(),
+            build_site_plan.then(PsbSitePlan::default),
+        );
     }
 
     let heap_uvec4_members = collect_heap_uvec4_members(root_params);
 
-    // Structurally verify any `#934` DXIL VA->BDA translation helper anchored exclusively to the
+    // Structurally verify any `#934`/`#935` VA->BDA translation helper anchored exclusively to the
     // 8 appended private `PushConstant` VA-table header dwords past all guest `root_params`.
     let entry_id_set: HashSet<u32> = entry_ids.iter().copied().collect();
     let va_helper_ids: HashSet<u32> = if let Some((pc_var, va_base)) =
@@ -207,6 +340,28 @@ pub(super) fn analyze_psb_in_entries(
                     ptr_types,
                     psb_ptr_types,
                     const_u32_words,
+                    const_false_ids,
+                )
+            })
+            .map(|f| f.id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let bvh_va_hook_ids: HashSet<u32> = if !va_helper_ids.is_empty() {
+        funcs
+            .iter()
+            .filter(|f| !entry_id_set.contains(&f.id) && !va_helper_ids.contains(&f.id))
+            .filter(|f| {
+                is_verified_bvh_va_hook(
+                    words,
+                    f,
+                    &va_helper_ids,
+                    int32_types,
+                    int64_types,
+                    vec_types,
+                    psb_ptr_types,
+                    const_u64_words,
                     const_false_ids,
                 )
             })
@@ -341,6 +496,9 @@ pub(super) fn analyze_psb_in_entries(
         psb_taint_calls: Vec<(u32, Vec<PsbTaint>)>,
         param_sinks: Vec<ParamSink>,
         calls: Vec<(u32, Vec<AddrOrigin>)>,
+        direct_unrooted_sites: HashSet<u32>,
+        param_sink_sites: Vec<(u32, ClauseSet)>,
+        call_sites: Vec<(usize, u32, Vec<AddrOrigin>)>,
     }
 
     let mut fn_index: HashMap<u32, usize> = HashMap::with_capacity(funcs.len());
@@ -371,11 +529,11 @@ pub(super) fn analyze_psb_in_entries(
         let mut return_changed = false;
 
         for (idx, func) in funcs.iter().enumerate() {
-            if va_helper_ids.contains(&func.id) {
-                // Structurally verified read-only VA->BDA translation helper anchored to the
-                // private `table_bda` push constants. Keep `func_return_origins[idx] = UNROOTED`
-                // so any caller that misuses the returned BDA without passing
-                // `collect_va_guarded_bitcasts_in_caller` still fails closed.
+            if va_helper_ids.contains(&func.id) || bvh_va_hook_ids.contains(&func.id) {
+                // Structurally verified read-only VA->BDA translation helper or BVH VA hook
+                // anchored to the private `table_bda` push constants. Keep
+                // `func_return_origins[idx] = UNROOTED` so any caller that misuses the returned
+                // BDA without passing `collect_va_guarded_bitcasts_in_caller` still fails closed.
                 summaries[idx] = FuncSummary::default();
                 continue;
             }
@@ -920,38 +1078,58 @@ pub(super) fn analyze_psb_in_entries(
                 words,
                 func,
                 &va_helper_ids,
+                &bvh_va_hook_ids,
+                int_types,
                 int32_types,
-                float32_types,
+                int64_types,
+                float_types,
                 vec_types,
+                struct_members,
+                member_offsets,
                 ptr_types,
                 psb_ptr_types,
                 &psb_ptr_vals,
                 const_u32_words,
+                const_u64_words,
                 const_true_ids,
                 const_false_ids,
             );
             let va_guarded_ids = va_guarded.guarded_bitcast_ids;
+            let va_guarded_convert_ids = va_guarded.guarded_convert_u_to_ptr_ids;
             let mut unrooted = false;
             let mut has_va_guarded_bitcast = false;
             let mut has_non_psb_bitcast = false;
             let mut param_sinks: Vec<ParamSink> = Vec::new();
             let mut calls: Vec<(u32, Vec<AddrOrigin>)> = Vec::new();
+            let mut direct_unrooted_sites: HashSet<u32> = HashSet::new();
+            let mut param_sink_sites: Vec<(u32, ClauseSet)> = Vec::new();
+            let mut call_sites: Vec<(usize, u32, Vec<AddrOrigin>)> = Vec::new();
             let mut ret_acc: Option<AddrOrigin> = None;
 
             for inst in &func.insts {
                 let ops = inst.ops(words);
                 match inst.opcode {
                     OP_CONVERT_U_TO_PTR if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) => {
-                        let addr_origin = origin_of(&origins, ops[2]);
-                        if !addr_origin.is_concretely_rooted() {
-                            if addr_origin.buf_cond.is_empty() {
-                                unrooted = true;
-                            } else {
-                                let sink = ParamSink {
-                                    cond: addr_origin.buf_cond,
-                                };
-                                if !param_sinks.contains(&sink) {
-                                    param_sinks.push(sink);
+                        if va_guarded_convert_ids.contains(&ops[1]) {
+                            has_va_guarded_bitcast = true;
+                        } else {
+                            let addr_origin = origin_of(&origins, ops[2]);
+                            if !addr_origin.is_concretely_rooted() {
+                                if addr_origin.buf_cond.is_empty() {
+                                    unrooted = true;
+                                    if build_site_plan {
+                                        direct_unrooted_sites.insert(ops[1]);
+                                    }
+                                } else {
+                                    let sink = ParamSink {
+                                        cond: addr_origin.buf_cond,
+                                    };
+                                    if !param_sinks.contains(&sink) {
+                                        param_sinks.push(sink);
+                                    }
+                                    if build_site_plan {
+                                        param_sink_sites.push((ops[1], addr_origin.buf_cond));
+                                    }
                                 }
                             }
                         }
@@ -969,12 +1147,18 @@ pub(super) fn analyze_psb_in_entries(
                             if !addr_origin.is_concretely_rooted() {
                                 if addr_origin.buf_cond.is_empty() {
                                     unrooted = true;
+                                    if build_site_plan {
+                                        direct_unrooted_sites.insert(ops[1]);
+                                    }
                                 } else {
                                     let sink = ParamSink {
                                         cond: addr_origin.buf_cond,
                                     };
                                     if !param_sinks.contains(&sink) {
                                         param_sinks.push(sink);
+                                    }
+                                    if build_site_plan {
+                                        param_sink_sites.push((ops[1], addr_origin.buf_cond));
                                     }
                                 }
                             }
@@ -992,6 +1176,9 @@ pub(super) fn analyze_psb_in_entries(
                                 }
                             })
                             .collect();
+                        if build_site_plan {
+                            call_sites.push((inst.start, callee, arg_origins.clone()));
+                        }
                         calls.push((callee, arg_origins));
                     }
                     OP_RETURN_VALUE if ops.len() == 1 => {
@@ -1042,6 +1229,9 @@ pub(super) fn analyze_psb_in_entries(
                 psb_taint_calls: Vec::new(),
                 param_sinks,
                 calls,
+                direct_unrooted_sites,
+                param_sink_sites,
+                call_sites,
             };
         }
 
@@ -1060,7 +1250,7 @@ pub(super) fn analyze_psb_in_entries(
     for _ in 0..max_taint_ret_iters {
         let mut ret_taint_changed = false;
         for (idx, func) in funcs.iter().enumerate() {
-            if va_helper_ids.contains(&func.id) {
+            if va_helper_ids.contains(&func.id) || bvh_va_hook_ids.contains(&func.id) {
                 continue;
             }
             let psb_ptr_vals = &psb_ptr_vals_by_fn[idx];
@@ -1605,11 +1795,59 @@ pub(super) fn analyze_psb_in_entries(
     let uses_unbounded_psb_bitcast =
         uses_unguarded_psb_bitcast || uses_guarded_mutating_psb_bitcast;
 
-    SpirvPsbFlags {
+    let flags = SpirvPsbFlags {
         uses_unrooted_bda,
         uses_va_translated_bda,
         uses_unguarded_psb_bitcast,
         uses_guarded_mutating_psb_bitcast,
         uses_unbounded_psb_bitcast,
-    }
+    };
+    let site_plan = if build_site_plan {
+        let mut reachable = vec![false; funcs.len()];
+        let mut rstack: Vec<usize> = entry_ids
+            .iter()
+            .filter_map(|id| fn_index.get(id).copied())
+            .collect();
+        while let Some(idx) = rstack.pop() {
+            if reachable[idx] {
+                continue;
+            }
+            reachable[idx] = true;
+            for (callee_id, _) in &summaries[idx].calls {
+                if let Some(&c_idx) = fn_index.get(callee_id)
+                    && !reachable[c_idx]
+                {
+                    rstack.push(c_idx);
+                }
+            }
+        }
+        let mut plan = PsbSitePlan::default();
+        for (idx, func) in funcs.iter().enumerate() {
+            if !reachable[idx] {
+                continue;
+            }
+            plan.reachable_fns.insert(func.id);
+            if !summaries[idx].direct_unrooted_sites.is_empty() {
+                plan.direct_unrooted_sites.insert(
+                    func.id,
+                    std::mem::take(&mut summaries[idx].direct_unrooted_sites),
+                );
+            }
+            if !summaries[idx].param_sink_sites.is_empty() {
+                plan.param_sink_sites.insert(
+                    func.id,
+                    std::mem::take(&mut summaries[idx].param_sink_sites),
+                );
+            }
+            if !summaries[idx].call_sites.is_empty() {
+                plan.call_sites
+                    .insert(func.id, std::mem::take(&mut summaries[idx].call_sites));
+            }
+        }
+        Some(plan)
+    } else {
+        None
+    };
+
+    (flags, site_plan)
 }

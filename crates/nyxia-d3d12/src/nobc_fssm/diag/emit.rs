@@ -775,6 +775,7 @@ fn probe_compute_w64_emit(
         meta.local_size,
         lds_bytes,
         &static_sampler_sites,
+        false,
     )
     .map(|_| ())
     .map_err(|e| e.to_string())

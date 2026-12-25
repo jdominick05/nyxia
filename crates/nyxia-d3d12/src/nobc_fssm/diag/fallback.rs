@@ -175,6 +175,7 @@ pub(in super::super) fn program_needs_bvh_stub(program: &ir::Program) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in super::super) fn emit_compute_with_fallback(
     program: &ir::Program,
     io: &Io,
@@ -183,13 +184,20 @@ pub(in super::super) fn emit_compute_with_fallback(
     local_size: [u32; 3],
     lds_bytes: u32,
     static_sampler_sites: &[StaticSamplerSite],
+    use_bvh_software_guest_va: bool,
 ) -> Result<(SpirvModule, FssmEmitMode, Option<String>), gfx10_spv::ShaderError> {
     let mut opts =
         EmitOptions::default().with_static_sampler_sites(static_sampler_sites.iter().copied());
     let mut first_strict_err: Option<String> = None;
     if program_needs_bvh_stub(program) {
-        opts = opts.with_bvh_mode(BvhMode::StubMiss);
-        first_strict_err = Some("bvh_stub_preselect".to_string());
+        if use_bvh_software_guest_va {
+            opts = opts
+                .with_bvh_mode(BvhMode::Software(BvhSpec::rdna2_public_spec()))
+                .with_bvh_address_mode(BvhAddressMode::GuestVaHook);
+        } else {
+            opts = opts.with_bvh_mode(BvhMode::StubMiss);
+            first_strict_err = Some("bvh_stub_preselect".to_string());
+        }
     }
     if program_needs_helper_lane_approx(program, ShaderStage::Compute) {
         opts = opts.with_helper_lane_policy(HelperLanePolicy::Approximate);
@@ -212,10 +220,16 @@ pub(in super::super) fn emit_compute_with_fallback(
             }
             Err(err) => {
                 if is_bvh_refusal(&err) && opts.bvh_mode() == BvhMode::Refuse {
-                    if first_strict_err.is_none() {
-                        first_strict_err = Some(err.to_string());
+                    if use_bvh_software_guest_va {
+                        opts = opts
+                            .with_bvh_mode(BvhMode::Software(BvhSpec::rdna2_public_spec()))
+                            .with_bvh_address_mode(BvhAddressMode::GuestVaHook);
+                    } else {
+                        if first_strict_err.is_none() {
+                            first_strict_err = Some(err.to_string());
+                        }
+                        opts = opts.with_bvh_mode(BvhMode::StubMiss);
                     }
-                    opts = opts.with_bvh_mode(BvhMode::StubMiss);
                 } else if is_helper_lane_approx_refusal(&err)
                     && opts.helper_lane_policy() == HelperLanePolicy::Strict
                 {

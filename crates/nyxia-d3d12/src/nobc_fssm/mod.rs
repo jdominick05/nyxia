@@ -48,14 +48,15 @@ use gfx10_spv::gfx10::{self, Fields, Operand};
 use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
 use gfx10_spv::spirv::{
-    BvhMode, EmitOptions, HeapBinding, HeapKind, HelperLanePolicy, MeshOptions, MeshShape,
-    RootBlock, RootField, RootShape, SgprBinding, SpirvModule, StaticSamplerSite, VertexOptions,
-    emit_compute_root_with, emit_fragment_root_with_options, emit_mesh_root_with_options,
-    emit_vertex_root_with_options,
+    BvhAddressMode, BvhMode, BvhSpec, EmitOptions, HeapBinding, HeapKind, HelperLanePolicy,
+    MeshOptions, MeshShape, RootBlock, RootField, RootShape, SgprBinding, SpirvModule,
+    StaticSamplerSite, VertexOptions, emit_compute_root_with, emit_fragment_root_with_options,
+    emit_mesh_root_with_options, emit_vertex_root_with_options,
 };
 
 use crate::dxbc::{DxbcContainer, DxbcSignatureElement, parse_dxbc_psv0_mesh_info};
 use crate::dxil::parse_dxil_program_header_raw;
+use crate::pipeline::{FssmVaRewriteOutcome, rewrite_fssm_compute_va_table};
 use crate::root_sig::{NyrsRootSignature, RootParamMeta};
 use crate::shader::{CompiledSpirv, InlineStaticSampler, ShaderBridgeError, ShaderCompileOptions};
 
@@ -712,7 +713,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
         ShaderStage::Compute => {
             let meta = compute_meta.expect("compute metadata validated");
             let lds_bytes = compute_lds_bytes(&program, meta.rsrc2_lds_bytes)?;
-            let (module, mode, strict_err) = emit_compute_with_fallback(
+            let (mut module, mode, strict_err) = emit_compute_with_fallback(
                 &program,
                 &io,
                 &root_block,
@@ -720,6 +721,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                 meta.local_size,
                 lds_bytes,
                 &static_sampler_sites,
+                options.fssm_bvh_software_guest_va,
             )
             .map_err(|e| {
                 let probe_ctx = FssmComputeW64EmitCtx {
@@ -741,6 +743,12 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                 ShaderBridgeError::Gfx10Spv(e)
             })?;
             record_fssm_emit_success(expected_stage, mode, strict_err.as_deref());
+            if let Some(rs) = root_sig
+                && let FssmVaRewriteOutcome::Rewritten { words, .. } =
+                    rewrite_fssm_compute_va_table(&module.words, &rs.parameters)
+            {
+                module.words = words;
+            }
             module
         }
         _ => unreachable!("guarded above"),

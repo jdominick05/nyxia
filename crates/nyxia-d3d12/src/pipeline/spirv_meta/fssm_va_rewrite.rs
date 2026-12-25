@@ -1,0 +1,2989 @@
+//! Post-emission SPIR-V Guest-VA -> Host-BDA & `gantry_bvh_translate_va` translation pass
+//! for unrooted `NOBC+FSSM` compute shaders (`#935`).
+//!
+//! # Architecture & Domain Separation
+//!
+//! Reuses `#934`'s exact 8-dword private `PushConstant` VA-table header ABI (`VaTableHeader`
+//! appended strictly past every guest `RootParamMeta` member, before any optional trailing
+//! `sampler_table` `uvec2`) and `#933`'s `GpuVaTableOwner` submission-gated sync + replay path.
+//!
+//! - **Zero-op fast path**: Already-rooted FSSM compute modules without unrooted
+//!   `PhysicalStorageBuffer` conversions and without a `gantry_bvh_translate_va` hook return
+//!   [`FssmVaRewriteOutcome::NoOp`] with zero edits and zero root-signature augmentation.
+//! - **Shared `DontInline` VA helper (`F_va`)**: Emitted once per rewritten module (< 2,000 SPIR-V
+//!   words, pure 32-bit emulated 64-bit upper-bound binary search, zero `OpStore`, matching `#934`
+//!   and verified structurally by `va_table_guard.rs` without `OpName` matching).
+//! - **Unrooted FSSM `OpConvertUToPtr` / `OpBitcast` -> `PhysicalStorageBuffer` sites**:
+//!   - Loads (`OpLoad`): `F_va(va, access_bytes, false)` -> `zero_sentinel_bda + (va.lo & 0xFFF0)` on miss.
+//!   - Stores (`OpStore`): `F_va(va, access_bytes, true)` -> `sink_sentinel_bda + (va.lo & 0xFFF0)` on miss.
+//!   - Atomics (`OpAtomic*`, plus `subword_store_helper` CAS loops): `F_va(va, access_bytes, true)`
+//!     -> `OpSelectionMerge` + `OpBranchConditional(valid)` -> execute atomic only when `valid`,
+//!     merging `0` / `0.0` via `OpPhi` on miss.
+//!   - Shared `gfx10-spv` memory helpers (`guarded_load`, `guarded_store`, `guarded_phys_atomic`,
+//!     `subword_load`, `subword_store`, `buffer_load`) called from both rooted and unrooted sites
+//!     are cloned on demand so rooted callers keep direct host-BDA access while unrooted callers
+//!     translate via `F_va`.
+//! - **Gantry BV4 `gantry_bvh_translate_va(guest_va: u64, byte_len: u32) -> u64` hook**:
+//!   Replaces the default hook body to call `F_va(split(guest_va), byte_len, false)` and return
+//!   `valid ? host_bda_u64 : 0u64`. Returning `0u64` on miss/OOB preserves Gantry BV4's contract
+//!   so `bvh_helper` executes zero `PhysicalStorageBuffer` loads and yields `[0xFFFF_FFFF; 4]`.
+//! - **Fail-closed guarantee**: Any unhandled, dynamic-stride, or escaping pointer consumer leaves
+//!   the module unmodified ([`FssmVaRewriteOutcome::LeftUnrewritten`]) so `psb_analysis` refuses
+//!   the dispatch fail-closed.
+//! - **Decision 5 (v1 uncached)**: Emits uncached lookups in v1; per-invocation caching is
+//!   deferred until live profiling establishes translation lookup cost.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::cmdlist::va_table::{VA_SENTINEL_OFFSET_MASK_16, VA_TABLE_SHADER_BINDING_DWORDS};
+use crate::root_sig::RootParamMeta;
+
+use super::entry::parse_compute_spirv_meta_with_roots;
+use super::parse::{ParsedSpirvModule, parse_spirv_module_for_meta};
+use super::psb_analysis::analyze_psb_with_site_plan;
+use super::va_table_guard::{count_guest_root_block_members, pointee_byte_size};
+
+/// Hard SPIR-V word-overhead ceiling for the shared `DontInline` VA->BDA helper (`#935`).
+pub const MAX_FSSM_VA_HELPER_WORDS: usize = 2000;
+
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+const SPIRV_HEADER_WORDS: usize = 5;
+const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+
+const OP_MEMBER_NAME: u32 = 6;
+const OP_TYPE_BOOL: u32 = 20;
+const OP_TYPE_INT: u32 = 21;
+const OP_TYPE_VECTOR: u32 = 23;
+const OP_TYPE_ARRAY: u32 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+const OP_TYPE_STRUCT: u32 = 30;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_TYPE_FUNCTION: u32 = 33;
+const OP_CONSTANT_TRUE: u32 = 41;
+const OP_CONSTANT_FALSE: u32 = 42;
+const OP_CONSTANT: u32 = 43;
+const OP_CONSTANT_NULL: u32 = 46;
+const OP_FUNCTION: u32 = 54;
+const OP_FUNCTION_PARAMETER: u32 = 55;
+const OP_FUNCTION_END: u32 = 56;
+const OP_FUNCTION_CALL: u32 = 57;
+const OP_LOAD: u32 = 61;
+const OP_STORE: u32 = 62;
+const OP_COPY_MEMORY: u32 = 63;
+const OP_COPY_MEMORY_SIZED: u32 = 64;
+const OP_ACCESS_CHAIN: u32 = 65;
+const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+const OP_PTR_ACCESS_CHAIN: u32 = 67;
+const OP_IN_BOUNDS_PTR_ACCESS_CHAIN: u32 = 70;
+const OP_DECORATE: u32 = 71;
+const OP_MEMBER_DECORATE: u32 = 72;
+const OP_DECORATION_GROUP: u32 = 73;
+const OP_GROUP_DECORATE: u32 = 74;
+const OP_GROUP_MEMBER_DECORATE: u32 = 75;
+const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+const OP_COMPOSITE_EXTRACT: u32 = 81;
+const OP_COPY_OBJECT: u32 = 83;
+const OP_U_CONVERT: u32 = 113;
+const OP_CONVERT_PTR_TO_U: u32 = 117;
+const OP_CONVERT_U_TO_PTR: u32 = 120;
+const OP_BITCAST: u32 = 124;
+const OP_I_ADD: u32 = 128;
+const OP_I_SUB: u32 = 130;
+const OP_I_ADD_CARRY: u32 = 149;
+const OP_I_SUB_BORROW: u32 = 150;
+const OP_LOGICAL_OR: u32 = 166;
+const OP_LOGICAL_AND: u32 = 167;
+const OP_SELECT: u32 = 169;
+const OP_I_EQUAL: u32 = 170;
+const OP_I_NOT_EQUAL: u32 = 171;
+const OP_U_LESS_THAN: u32 = 176;
+const OP_U_LESS_THAN_EQUAL: u32 = 178;
+const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
+const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
+const OP_BITWISE_OR: u32 = 197;
+const OP_BITWISE_AND: u32 = 199;
+const OP_ATOMIC_LOAD: u32 = 227;
+const OP_ATOMIC_STORE: u32 = 228;
+const OP_ATOMIC_EXCHANGE: u32 = 229;
+const OP_ATOMIC_COMPARE_EXCHANGE: u32 = 230;
+const OP_ATOMIC_COMPARE_EXCHANGE_WEAK: u32 = 231;
+const OP_ATOMIC_I_INCREMENT: u32 = 232;
+const OP_ATOMIC_I_DECREMENT: u32 = 233;
+const OP_ATOMIC_I_ADD: u32 = 234;
+const OP_ATOMIC_I_SUB: u32 = 235;
+const OP_ATOMIC_S_MIN: u32 = 236;
+const OP_ATOMIC_U_MIN: u32 = 237;
+const OP_ATOMIC_S_MAX: u32 = 238;
+const OP_ATOMIC_U_MAX: u32 = 239;
+const OP_ATOMIC_AND: u32 = 240;
+const OP_ATOMIC_OR: u32 = 241;
+const OP_ATOMIC_XOR: u32 = 242;
+const OP_PHI: u32 = 245;
+const OP_LOOP_MERGE: u32 = 246;
+const OP_SELECTION_MERGE: u32 = 247;
+const OP_LABEL: u32 = 248;
+const OP_BRANCH: u32 = 249;
+const OP_BRANCH_CONDITIONAL: u32 = 250;
+const OP_SWITCH: u32 = 251;
+const OP_KILL: u32 = 252;
+const OP_RETURN: u32 = 253;
+const OP_RETURN_VALUE: u32 = 254;
+const OP_UNREACHABLE: u32 = 255;
+const OP_ATOMIC_FLAG_TEST_AND_SET: u32 = 318;
+const OP_ATOMIC_FLAG_CLEAR: u32 = 319;
+const OP_DECORATE_ID: u32 = 332;
+const OP_TERMINATE_INVOCATION: u32 = 4416;
+const OP_ATOMIC_F_MIN_EXT: u32 = 5614;
+const OP_ATOMIC_F_MAX_EXT: u32 = 5615;
+const OP_ATOMIC_F_ADD_EXT: u32 = 6035;
+const OP_DECORATE_STRING: u32 = 5632;
+const OP_MEMBER_DECORATE_STRING: u32 = 5633;
+
+const FUNC_CONTROL_DONT_INLINE: u32 = 2;
+const SC_PUSH_CONSTANT: u32 = 9;
+const SC_PSB: u32 = 5349;
+const DECORATION_OFFSET: u32 = 35;
+const MEM_ACCESS_ALIGNED: u32 = 2;
+
+const BVH_TRANSLATE_VA_NAME: &str = "gantry_bvh_translate_va";
+
+/// Statistics recorded when [`rewrite_fssm_compute_va_table`] rewrites a compute SPIR-V module.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FssmVaRewriteStats {
+    /// Exact SPIR-V word count of the emitted shared `DontInline` VA->BDA helper.
+    pub helper_words: usize,
+    /// Original module word count before rewriting.
+    pub original_words: usize,
+    /// Rewritten module word count after rewriting.
+    pub rewritten_words: usize,
+    /// Number of unrooted read-only load sites rewritten.
+    pub rewritten_load_sites: usize,
+    /// Number of unrooted write-only store sites rewritten.
+    pub rewritten_store_sites: usize,
+    /// Number of unrooted atomic / CAS-loop sites rewritten.
+    pub rewritten_atomic_sites: usize,
+    /// Number of shared `gfx10-spv` memory helpers cloned to isolate rooted vs unrooted callers.
+    pub cloned_helpers: usize,
+    /// `true` when Gantry BV4's `gantry_bvh_translate_va` hook body was replaced.
+    pub bvh_hook_replaced: bool,
+}
+
+/// Outcome of running [`rewrite_fssm_compute_va_table`] on a compiled FSSM compute SPIR-V module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FssmVaRewriteOutcome {
+    /// Module is already rooted and has no `gantry_bvh_translate_va` hook (100% no-op).
+    NoOp,
+    /// Module contained unrooted PSB conversions that could not all be safely rewritten;
+    /// callers keep the unmodified SPIR-V so `psb_analysis` fails closed.
+    LeftUnrewritten,
+    /// Module was cleanly rewritten and structurally verified (`uses_va_translated_bda == true`,
+    /// `uses_unrooted_bda == false`, `uses_unguarded_psb_bitcast == false`).
+    Rewritten {
+        /// Rewritten Vulkan 1.3 SPIR-V words.
+        words: Vec<u32>,
+        /// Rewrite overhead and site counts.
+        stats: FssmVaRewriteStats,
+    },
+}
+
+fn is_atomic_op(op: u32) -> bool {
+    matches!(
+        op,
+        OP_ATOMIC_LOAD
+            | OP_ATOMIC_STORE
+            | OP_ATOMIC_EXCHANGE
+            | OP_ATOMIC_COMPARE_EXCHANGE
+            | OP_ATOMIC_COMPARE_EXCHANGE_WEAK
+            | OP_ATOMIC_I_INCREMENT
+            | OP_ATOMIC_I_DECREMENT
+            | OP_ATOMIC_I_ADD
+            | OP_ATOMIC_I_SUB
+            | OP_ATOMIC_S_MIN
+            | OP_ATOMIC_U_MIN
+            | OP_ATOMIC_S_MAX
+            | OP_ATOMIC_U_MAX
+            | OP_ATOMIC_AND
+            | OP_ATOMIC_OR
+            | OP_ATOMIC_XOR
+            | OP_ATOMIC_FLAG_TEST_AND_SET
+            | OP_ATOMIC_FLAG_CLEAR
+            | OP_ATOMIC_F_MIN_EXT
+            | OP_ATOMIC_F_MAX_EXT
+            | OP_ATOMIC_F_ADD_EXT
+    )
+}
+
+fn is_void_atomic_op(op: u32) -> bool {
+    matches!(op, OP_ATOMIC_STORE | OP_ATOMIC_FLAG_CLEAR)
+}
+
+fn is_annotation_op(op: u32) -> bool {
+    matches!(
+        op,
+        OP_DECORATE
+            | OP_MEMBER_DECORATE
+            | OP_DECORATION_GROUP
+            | OP_GROUP_DECORATE
+            | OP_GROUP_MEMBER_DECORATE
+            | OP_DECORATE_ID
+            | OP_DECORATE_STRING
+            | OP_MEMBER_DECORATE_STRING
+    )
+}
+
+fn is_terminator_op(op: u32) -> bool {
+    matches!(
+        op,
+        OP_BRANCH
+            | OP_BRANCH_CONDITIONAL
+            | OP_SWITCH
+            | OP_KILL
+            | OP_RETURN
+            | OP_RETURN_VALUE
+            | OP_UNREACHABLE
+            | OP_TERMINATE_INVOCATION
+    )
+}
+
+fn inst_has_result_id(op: u32) -> bool {
+    // Every SPIR-V instruction inside a function body that defines a result ID has it at
+    // `words[2]` (`ops[1]`) except `OpLabel` (at `ops[0]`), `OpExtInst` (at `ops[1]`), etc.
+    !matches!(
+        op,
+        0 /* OpNop */
+            | 8 /* OpLine */
+            | 317 /* OpNoLine */
+            | OP_STORE
+            | OP_COPY_MEMORY
+            | OP_COPY_MEMORY_SIZED
+            | OP_ATOMIC_STORE
+            | OP_ATOMIC_FLAG_CLEAR
+            | OP_LOOP_MERGE
+            | OP_SELECTION_MERGE
+            | OP_LABEL
+            | OP_BRANCH
+            | OP_BRANCH_CONDITIONAL
+            | OP_SWITCH
+            | OP_KILL
+            | OP_RETURN
+            | OP_RETURN_VALUE
+            | OP_UNREACHABLE
+            | OP_TERMINATE_INVOCATION
+            | 224 /* OpControlBarrier */
+            | 225 /* OpMemoryBarrier */
+            | 99 /* OpImageWrite */
+            | 256 /* OpLifetimeStart */
+            | 257 /* OpLifetimeStop */
+            | 244 /* OpEmitStreamVertex */
+            | 218 /* OpEmitVertex */
+            | 219 /* OpEndPrimitive */
+            | 5294 /* OpSetMeshOutputsEXT */
+            | OP_FUNCTION_END
+    )
+}
+
+#[inline]
+fn encode_inst(op: u32, operands: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(operands.len() + 1);
+    out.push((((operands.len() + 1) as u32) << 16) | (op & 0xFFFF));
+    out.extend_from_slice(operands);
+    out
+}
+
+#[derive(Clone)]
+struct RawInst {
+    orig_start: usize,
+    words: Vec<u32>,
+}
+
+impl RawInst {
+    #[inline]
+    fn opcode(&self) -> u32 {
+        self.words[0] & 0xFFFF
+    }
+
+    #[inline]
+    fn ops(&self) -> &[u32] {
+        &self.words[1..]
+    }
+
+    #[inline]
+    fn ops_mut(&mut self) -> &mut [u32] {
+        &mut self.words[1..]
+    }
+
+    fn fresh(op: u32, operands: &[u32]) -> Self {
+        Self {
+            orig_start: usize::MAX,
+            words: encode_inst(op, operands),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RawFunc {
+    header: RawInst,      // OpFunction
+    params: Vec<RawInst>, // OpFunctionParameter*
+    body: Vec<RawInst>,   // instructions between params and OpFunctionEnd
+    end: RawInst,         // OpFunctionEnd
+}
+
+impl RawFunc {
+    #[inline]
+    fn id(&self) -> u32 {
+        self.header.ops()[1]
+    }
+}
+
+/// Compute the exact byte offset where the appended 8-dword private VA-table constants begin
+/// past all guest `root_params`, matching `gfx10_spv::spirv::RootBlock::layout`.
+fn compute_guest_root_block_byte_end(root_params: &[RootParamMeta]) -> Option<u32> {
+    let mut dwords = 0u32;
+    for param in root_params {
+        match param {
+            RootParamMeta::Constants { dword_count, .. } => {
+                if *dword_count == 0 {
+                    return None;
+                }
+                dwords = dwords.checked_add(*dword_count)?;
+            }
+            RootParamMeta::Cbv { .. }
+            | RootParamMeta::Srv { .. }
+            | RootParamMeta::Uav { .. }
+            | RootParamMeta::ResourceHeap
+            | RootParamMeta::SamplerHeap => {
+                dwords = dwords.checked_next_multiple_of(4)?.checked_add(4)?;
+            }
+            RootParamMeta::Table { ranges, .. } => {
+                let host_ranges = crate::root_sig::coalesce_host_table_ranges(ranges);
+                if host_ranges.is_empty() {
+                    return None;
+                }
+                let r_dwords = u32::try_from(host_ranges.len()).ok()?.checked_mul(2)?;
+                dwords = dwords.checked_next_multiple_of(2)?.checked_add(r_dwords)?;
+            }
+        }
+    }
+    dwords.checked_mul(4)
+}
+
+/// Locate Gantry's default `DontInline` `gantry_bvh_translate_va(u64, u32) -> u64` hook function.
+fn find_default_bvh_va_hook(
+    words: &[u32],
+    parsed: &ParsedSpirvModule,
+    main_entry_id: u32,
+    reachable_fns: &HashSet<u32>,
+) -> Option<u32> {
+    let is_u32 = |ty: u32| parsed.int32_types.get(&ty) == Some(&0);
+    let is_u64 = |ty: u32| parsed.int64_types.get(&ty) == Some(&0);
+    let mut found: Option<u32> = None;
+    for f in &parsed.funcs {
+        if f.id == main_entry_id || !reachable_fns.contains(&f.id) {
+            continue;
+        }
+        if parsed.op_names.get(&f.id).map(String::as_str) != Some(BVH_TRANSLATE_VA_NAME) {
+            continue;
+        }
+        if (f.func_control & FUNC_CONTROL_DONT_INLINE) == 0 {
+            continue;
+        }
+        if f.params.len() != 2
+            || !is_u64(f.return_type)
+            || !is_u64(f.params[0].0)
+            || !is_u32(f.params[1].0)
+        {
+            continue;
+        }
+        // Must be Gantry's pure read-only default stub (no memory ops, no PSB conversions).
+        let is_pure_stub = f.insts.iter().all(|inst| {
+            let ops = inst.ops(words);
+            !matches!(
+                inst.opcode,
+                OP_LOAD
+                    | OP_STORE
+                    | OP_COPY_MEMORY
+                    | OP_COPY_MEMORY_SIZED
+                    | OP_CONVERT_U_TO_PTR
+                    | OP_FUNCTION_CALL
+            ) && !is_atomic_op(inst.opcode)
+                && !(inst.opcode == OP_BITCAST
+                    && ops.len() == 3
+                    && parsed.psb_ptr_types.contains(&ops[0]))
+        });
+        if !is_pure_stub {
+            continue;
+        }
+        if found.is_some() {
+            return None; // ambiguous
+        }
+        found = Some(f.id);
+    }
+    found
+}
+
+/// Collect `OpConvertUToPtr` result IDs inside `func` whose address derives solely from a call
+/// to `bvh_hook_fn_id` plus bounded constant/select/uconvert/add arithmetic (i.e. Gantry BV4
+/// `bvh_helper`'s `bvh_phys_load` sites, which are already translated by `bvh_hook_fn_id`).
+fn collect_bvh_hook_derived_converts(
+    words: &[u32],
+    func: &super::parse::SpirvFunc,
+    parsed: &ParsedSpirvModule,
+    bvh_hook_fn_id: u32,
+) -> HashSet<u32> {
+    let mut hook_derived: HashSet<u32> = HashSet::new();
+    for inst in &func.insts {
+        let ops = inst.ops(words);
+        if inst.opcode == OP_FUNCTION_CALL && ops.len() == 5 && ops[2] == bvh_hook_fn_id {
+            hook_derived.insert(ops[1]);
+        }
+    }
+    if hook_derived.is_empty() {
+        return HashSet::new();
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for inst in &func.insts {
+            let ops = inst.ops(words);
+            match inst.opcode {
+                OP_COPY_OBJECT if ops.len() == 3 && hook_derived.contains(&ops[2]) => {
+                    changed |= hook_derived.insert(ops[1]);
+                }
+                OP_I_ADD
+                    if ops.len() == 4
+                        && (hook_derived.contains(&ops[2]) || hook_derived.contains(&ops[3])) =>
+                {
+                    changed |= hook_derived.insert(ops[1]);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut converts = HashSet::new();
+    for inst in &func.insts {
+        let ops = inst.ops(words);
+        if inst.opcode == OP_CONVERT_U_TO_PTR
+            && ops.len() == 3
+            && parsed.psb_ptr_types.contains(&ops[0])
+            && hook_derived.contains(&ops[2])
+        {
+            converts.insert(ops[1]);
+        }
+    }
+    converts
+}
+
+/// Mutable SPIR-V module editor preserving strict SPIR-V 1.6 section ordering.
+struct SpirvEditor {
+    header: [u32; 5],
+    next_id: u32,
+    pre_annot: Vec<RawInst>,
+    annots: Vec<RawInst>,
+    types_consts_vars: Vec<RawInst>,
+    funcs: Vec<RawFunc>,
+    // Cached / lazily created type & constant IDs
+    ty_bool: u32,
+    ty_u32: u32,
+    ty_u64: Option<u32>,
+    ty_v2u32: u32,
+    ty_v4u32: u32,
+    ty_carry: u32,
+    ty_va_result: u32,
+    ty_va_fn: u32,
+    ptr_pc_u32: u32,
+    ptr_psb_v4u32: u32,
+    c_bool_false: u32,
+    c_bool_true: u32,
+    u32_consts: HashMap<u32, u32>,
+    u64_consts: HashMap<u64, u32>,
+    zero_consts_by_ty: HashMap<u32, u32>,
+    // Type metadata mirrored for rewriting
+    int_types: HashMap<u32, (u32, u32)>,
+    float_types: HashMap<u32, u32>,
+    vec_types: HashMap<u32, (u32, u32)>,
+    array_elem_types: HashMap<u32, u32>,
+    struct_members: HashMap<u32, Vec<u32>>,
+    member_offsets: HashMap<(u32, u32), u32>,
+    array_strides: HashMap<u32, u32>,
+    ptr_types: HashMap<u32, (u32, u32)>,
+    psb_ptr_types: HashSet<u32>,
+    const_u32_vals: HashMap<u32, u32>,
+}
+
+impl SpirvEditor {
+    fn from_words(words: &[u32], parsed: &ParsedSpirvModule) -> Option<Self> {
+        if words.len() < SPIRV_HEADER_WORDS || words[0] != SPIRV_MAGIC {
+            return None;
+        }
+        let header = [words[0], words[1], words[2], words[3], words[4]];
+        let mut next_id = words[3].max(1);
+
+        let mut pre_annot: Vec<RawInst> = Vec::new();
+        let mut annots: Vec<RawInst> = Vec::new();
+        let mut types_consts_vars: Vec<RawInst> = Vec::new();
+        let mut funcs: Vec<RawFunc> = Vec::new();
+        let mut cur_func: Option<RawFunc> = None;
+        let mut array_elem_types: HashMap<u32, u32> = HashMap::new();
+
+        // Phase: 0 = pre_annot, 1 = annots, 2 = types/consts/vars, 3 = funcs
+        let mut phase = 0u8;
+        let mut at = SPIRV_HEADER_WORDS;
+        while at < words.len() {
+            let hdr = words[at];
+            let wc = (hdr >> 16) as usize;
+            let op = hdr & 0xFFFF;
+            let end = at.checked_add(wc)?;
+            if wc == 0 || end > words.len() {
+                return None;
+            }
+            let raw = RawInst {
+                orig_start: at,
+                words: words[at..end].to_vec(),
+            };
+            let ops = &words[at + 1..end];
+
+            // Track maximum ID defensively across actual ID-defining instructions only (never
+            // literal-string opcodes like `OpExtension` or `OpName`).
+            if cur_func.is_some() {
+                if op == OP_LABEL && !ops.is_empty() {
+                    next_id = next_id.max(ops[0].saturating_add(1));
+                } else if ops.len() >= 2 && inst_has_result_id(op) {
+                    next_id = next_id.max(ops[1].saturating_add(1));
+                }
+            } else if matches!(
+                op,
+                11 /* OpExtInstImport */
+                    | 19..=39 /* OpType* */
+            ) && !ops.is_empty()
+            {
+                next_id = next_id.max(ops[0].saturating_add(1));
+            } else if matches!(
+                op,
+                1 /* OpUndef */
+                    | 41
+                    ..=52 /* OpConstant* / OpSpecConstant* */
+                    | OP_FUNCTION
+                    | 59 /* OpVariable */
+            ) && ops.len() >= 2
+            {
+                next_id = next_id.max(ops[1].saturating_add(1));
+            }
+
+            if op == OP_FUNCTION {
+                if cur_func.is_some() {
+                    return None;
+                }
+                phase = 3;
+                cur_func = Some(RawFunc {
+                    header: raw,
+                    params: Vec::new(),
+                    body: Vec::new(),
+                    end: RawInst::fresh(OP_FUNCTION_END, &[]),
+                });
+            } else if op == OP_FUNCTION_END {
+                let mut f = cur_func.take()?;
+                f.end = raw;
+                funcs.push(f);
+            } else if let Some(ref mut f) = cur_func {
+                if op == OP_FUNCTION_PARAMETER {
+                    f.params.push(raw);
+                } else {
+                    f.body.push(raw);
+                }
+            } else {
+                if matches!(op, OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY) && ops.len() >= 2 {
+                    array_elem_types.insert(ops[0], ops[1]);
+                }
+                if is_annotation_op(op) {
+                    if phase < 1 {
+                        phase = 1;
+                    }
+                    annots.push(raw);
+                } else if phase >= 1
+                    || matches!(
+                        op,
+                        19..=52 | 59 /* OpType*, OpConstant*, OpSpecConstant*, OpVariable */
+                            | 1 /* OpUndef */
+                    )
+                {
+                    phase = 2;
+                    types_consts_vars.push(raw);
+                } else {
+                    pre_annot.push(raw);
+                }
+            }
+            at = end;
+        }
+        if cur_func.is_some() {
+            return None;
+        }
+
+        // Collect existing u32 / u64 / bool constants & key types.
+        let existing_bool = parsed.bool_types.iter().copied().next();
+        let existing_u32 = parsed
+            .int32_types
+            .iter()
+            .find_map(|(&id, &s)| (s == 0).then_some(id));
+        let existing_u64 = parsed
+            .int64_types
+            .iter()
+            .find_map(|(&id, &s)| (s == 0).then_some(id));
+
+        let mut u32_consts: HashMap<u32, u32> = HashMap::new();
+        let mut const_u32_vals: HashMap<u32, u32> = HashMap::new();
+        let mut zero_consts_by_ty: HashMap<u32, u32> = HashMap::new();
+        for (&cid, &(ty, val)) in &parsed.const_u32_words {
+            if parsed.int32_types.contains_key(&ty) {
+                const_u32_vals.insert(cid, val);
+                if parsed.int32_types.get(&ty) == Some(&0) {
+                    u32_consts.entry(val).or_insert(cid);
+                }
+            }
+            if val == 0 {
+                zero_consts_by_ty.entry(ty).or_insert(cid);
+            }
+        }
+        let mut u64_consts: HashMap<u64, u32> = HashMap::new();
+        for (&cid, &(ty, val)) in &parsed.const_u64_words {
+            if parsed.int64_types.get(&ty) == Some(&0) {
+                u64_consts.entry(val).or_insert(cid);
+            }
+            if val == 0 {
+                zero_consts_by_ty.entry(ty).or_insert(cid);
+            }
+        }
+        for inst in &types_consts_vars {
+            let op = inst.opcode();
+            let ops = inst.ops();
+            if op == OP_CONSTANT_NULL && ops.len() == 2 {
+                zero_consts_by_ty.entry(ops[0]).or_insert(ops[1]);
+            } else if op == OP_CONSTANT && ops.len() >= 3 && ops[2..].iter().all(|&w| w == 0) {
+                zero_consts_by_ty.entry(ops[0]).or_insert(ops[1]);
+            }
+        }
+
+        let mut editor = Self {
+            header,
+            next_id,
+            pre_annot,
+            annots,
+            types_consts_vars,
+            funcs,
+            ty_bool: 0,
+            ty_u32: 0,
+            ty_u64: existing_u64,
+            ty_v2u32: 0,
+            ty_v4u32: 0,
+            ty_carry: 0,
+            ty_va_result: 0,
+            ty_va_fn: 0,
+            ptr_pc_u32: 0,
+            ptr_psb_v4u32: 0,
+            c_bool_false: 0,
+            c_bool_true: 0,
+            u32_consts,
+            u64_consts,
+            zero_consts_by_ty,
+            int_types: parsed.int_types.clone(),
+            float_types: parsed.float_types.clone(),
+            vec_types: parsed.vec_types.clone(),
+            array_elem_types,
+            struct_members: parsed.struct_members.clone(),
+            member_offsets: parsed.member_offsets.clone(),
+            array_strides: parsed.array_strides.clone(),
+            ptr_types: parsed.ptr_types.clone(),
+            psb_ptr_types: parsed.psb_ptr_types.clone(),
+            const_u32_vals,
+        };
+
+        // Ensure core scalar/vector/pointer/struct types and bool constants exist.
+        editor.ty_bool = existing_bool.unwrap_or_else(|| {
+            let id = editor.alloc();
+            editor
+                .types_consts_vars
+                .push(RawInst::fresh(OP_TYPE_BOOL, &[id]));
+            id
+        });
+        editor.ty_u32 = existing_u32.unwrap_or_else(|| {
+            let id = editor.alloc();
+            editor
+                .types_consts_vars
+                .push(RawInst::fresh(OP_TYPE_INT, &[id, 32, 0]));
+            editor.int_types.insert(id, (32, 0));
+            id
+        });
+        let ty_u32 = editor.ty_u32;
+        editor.ty_v2u32 = parsed
+            .vec_types
+            .iter()
+            .find_map(|(&id, &(e, c))| (e == ty_u32 && c == 2).then_some(id))
+            .unwrap_or_else(|| {
+                let id = editor.alloc();
+                editor
+                    .types_consts_vars
+                    .push(RawInst::fresh(OP_TYPE_VECTOR, &[id, ty_u32, 2]));
+                editor.vec_types.insert(id, (ty_u32, 2));
+                id
+            });
+        editor.ty_v4u32 = parsed
+            .vec_types
+            .iter()
+            .find_map(|(&id, &(e, c))| (e == ty_u32 && c == 4).then_some(id))
+            .unwrap_or_else(|| {
+                let id = editor.alloc();
+                editor
+                    .types_consts_vars
+                    .push(RawInst::fresh(OP_TYPE_VECTOR, &[id, ty_u32, 4]));
+                editor.vec_types.insert(id, (ty_u32, 4));
+                id
+            });
+        editor.ptr_pc_u32 = parsed
+            .ptr_types
+            .iter()
+            .find_map(|(&id, &(sc, p))| (sc == SC_PUSH_CONSTANT && p == ty_u32).then_some(id))
+            .unwrap_or_else(|| {
+                let id = editor.alloc();
+                editor.types_consts_vars.push(RawInst::fresh(
+                    OP_TYPE_POINTER,
+                    &[id, SC_PUSH_CONSTANT, ty_u32],
+                ));
+                editor.ptr_types.insert(id, (SC_PUSH_CONSTANT, ty_u32));
+                id
+            });
+        let ty_v4u32 = editor.ty_v4u32;
+        editor.ptr_psb_v4u32 = parsed
+            .ptr_types
+            .iter()
+            .find_map(|(&id, &(sc, p))| (sc == SC_PSB && p == ty_v4u32).then_some(id))
+            .unwrap_or_else(|| {
+                let id = editor.alloc();
+                editor
+                    .types_consts_vars
+                    .push(RawInst::fresh(OP_TYPE_POINTER, &[id, SC_PSB, ty_v4u32]));
+                editor.ptr_types.insert(id, (SC_PSB, ty_v4u32));
+                editor.psb_ptr_types.insert(id);
+                id
+            });
+
+        // Fresh undecorated carry struct `{ u32, u32 }`, result struct `{ uvec2, bool }`,
+        // and `F_va` function type `(uvec2, u32, bool) -> { uvec2, bool }`.
+        editor.ty_carry = editor.alloc();
+        editor.types_consts_vars.push(RawInst::fresh(
+            OP_TYPE_STRUCT,
+            &[editor.ty_carry, ty_u32, ty_u32],
+        ));
+        editor.ty_va_result = editor.alloc();
+        editor.types_consts_vars.push(RawInst::fresh(
+            OP_TYPE_STRUCT,
+            &[editor.ty_va_result, editor.ty_v2u32, editor.ty_bool],
+        ));
+        editor.ty_va_fn = editor.alloc();
+        editor.types_consts_vars.push(RawInst::fresh(
+            OP_TYPE_FUNCTION,
+            &[
+                editor.ty_va_fn,
+                editor.ty_va_result,
+                editor.ty_v2u32,
+                ty_u32,
+                editor.ty_bool,
+            ],
+        ));
+
+        editor.c_bool_false = parsed
+            .const_false_ids
+            .iter()
+            .copied()
+            .next()
+            .unwrap_or_else(|| {
+                let id = editor.alloc();
+                editor
+                    .types_consts_vars
+                    .push(RawInst::fresh(OP_CONSTANT_FALSE, &[editor.ty_bool, id]));
+                id
+            });
+        editor.c_bool_true = parsed
+            .const_true_ids
+            .iter()
+            .copied()
+            .next()
+            .unwrap_or_else(|| {
+                let id = editor.alloc();
+                editor
+                    .types_consts_vars
+                    .push(RawInst::fresh(OP_CONSTANT_TRUE, &[editor.ty_bool, id]));
+                id
+            });
+
+        Some(editor)
+    }
+
+    #[inline]
+    fn alloc(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).expect("SPIR-V ID overflow");
+        id
+    }
+
+    fn get_u32_const(&mut self, val: u32) -> u32 {
+        if let Some(&id) = self.u32_consts.get(&val) {
+            return id;
+        }
+        let id = self.alloc();
+        self.types_consts_vars
+            .push(RawInst::fresh(OP_CONSTANT, &[self.ty_u32, id, val]));
+        self.u32_consts.insert(val, id);
+        self.const_u32_vals.insert(id, val);
+        if val == 0 {
+            self.zero_consts_by_ty.entry(self.ty_u32).or_insert(id);
+        }
+        id
+    }
+
+    fn get_u64_const(&mut self, val: u64) -> Option<u32> {
+        let ty_u64 = self.ty_u64?;
+        if let Some(&id) = self.u64_consts.get(&val) {
+            return Some(id);
+        }
+        let id = self.alloc();
+        self.types_consts_vars.push(RawInst::fresh(
+            OP_CONSTANT,
+            &[ty_u64, id, val as u32, (val >> 32) as u32],
+        ));
+        self.u64_consts.insert(val, id);
+        if val == 0 {
+            self.zero_consts_by_ty.entry(ty_u64).or_insert(id);
+        }
+        Some(id)
+    }
+
+    fn get_zero_const_for_type(&mut self, ty: u32) -> u32 {
+        if let Some(&id) = self.zero_consts_by_ty.get(&ty) {
+            return id;
+        }
+        let id = self.alloc();
+        self.types_consts_vars
+            .push(RawInst::fresh(OP_CONSTANT_NULL, &[ty, id]));
+        self.zero_consts_by_ty.insert(ty, id);
+        id
+    }
+
+    fn psb_ptr_elem_bytes(&self, ptr_ty: u32) -> Option<u32> {
+        let &(sc, pointee) = self.ptr_types.get(&ptr_ty)?;
+        if sc != SC_PSB {
+            return None;
+        }
+        pointee_byte_size(
+            pointee,
+            &self.int_types,
+            &self.float_types,
+            &self.vec_types,
+            &self.struct_members,
+            &self.member_offsets,
+            0,
+        )
+    }
+
+    /// Augment the module's `PushConstant` `RootBlock` struct with 8 private `u32` VA-table header
+    /// members starting at `va_base` (`va_base_byte_offset`), shifting any trailing `sampler_table`
+    /// `uvec2` member from `va_base` to `va_base + 8`.
+    fn augment_push_constant_block(
+        &mut self,
+        pc_var: u32,
+        push_type: u32,
+        va_base: usize,
+        va_base_byte_offset: u32,
+    ) -> Option<()> {
+        let need = VA_TABLE_SHADER_BINDING_DWORDS as usize;
+        let is_u32 = |ty: u32| self.int_types.get(&ty) == Some(&(32, 0));
+        let is_uvec2 = |ty: u32| {
+            self.vec_types
+                .get(&ty)
+                .is_some_and(|&(elem, count)| count == 2 && is_u32(elem))
+        };
+
+        let existing_members = self.struct_members.get(&push_type)?.clone();
+        let has_trailing_sampler =
+            existing_members.len() == va_base + 1 && is_uvec2(existing_members[va_base]);
+        let is_empty_root_dummy =
+            va_base == 0 && existing_members.len() == 1 && is_u32(existing_members[0]);
+
+        if is_empty_root_dummy {
+            // Confirm dummy member 0 is never accessed by any `OpAccessChain` on `pc_var`.
+            for f in &self.funcs {
+                for inst in &f.body {
+                    if matches!(inst.opcode(), OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN)
+                        && inst.ops().len() >= 4
+                        && inst.ops()[2] == pc_var
+                    {
+                        return None;
+                    }
+                }
+            }
+        } else if !has_trailing_sampler && existing_members.len() != va_base {
+            return None;
+        }
+
+        // Build new member list for `OpTypeStruct %push_type ...`.
+        let mut new_members: Vec<u32> = Vec::with_capacity(va_base + need + 1);
+        if !is_empty_root_dummy {
+            new_members.extend_from_slice(&existing_members[..va_base]);
+        }
+        for _ in 0..need {
+            new_members.push(self.ty_u32);
+        }
+        let shifted_sampler_offset = if has_trailing_sampler {
+            new_members.push(existing_members[va_base]);
+            Some(
+                va_base_byte_offset
+                    .checked_add(32)?
+                    .checked_next_multiple_of(8)?,
+            )
+        } else {
+            None
+        };
+
+        // Patch `OpTypeStruct %push_type` in place.
+        let mut patched_struct = false;
+        for inst in &mut self.types_consts_vars {
+            if inst.opcode() == OP_TYPE_STRUCT && inst.ops().first() == Some(&push_type) {
+                let mut ops = Vec::with_capacity(1 + new_members.len());
+                ops.push(push_type);
+                ops.extend_from_slice(&new_members);
+                inst.words = encode_inst(OP_TYPE_STRUCT, &ops);
+                patched_struct = true;
+                break;
+            }
+        }
+        if !patched_struct {
+            return None;
+        }
+        self.struct_members.insert(push_type, new_members);
+
+        // Update / append `OpMemberDecorate %push_type <m> Offset <off>` decorations.
+        if is_empty_root_dummy {
+            self.annots.retain(|inst| {
+                !(inst.opcode() == OP_MEMBER_DECORATE
+                    && inst.ops().len() == 4
+                    && inst.ops()[0] == push_type
+                    && inst.ops()[1] == 0
+                    && inst.ops()[2] == DECORATION_OFFSET)
+            });
+        } else if let Some(new_sampler_off) = shifted_sampler_offset {
+            let old_idx = u32::try_from(va_base).ok()?;
+            let new_idx = u32::try_from(va_base + need).ok()?;
+            for inst in &mut self.annots {
+                if inst.opcode() == OP_MEMBER_DECORATE
+                    && inst.ops().len() >= 3
+                    && inst.ops()[0] == push_type
+                    && inst.ops()[1] == old_idx
+                {
+                    inst.ops_mut()[1] = new_idx;
+                    if inst.ops()[2] == DECORATION_OFFSET && inst.ops().len() == 4 {
+                        inst.ops_mut()[3] = new_sampler_off;
+                    }
+                }
+            }
+            for inst in &mut self.pre_annot {
+                if inst.opcode() == OP_MEMBER_NAME
+                    && inst.ops().len() >= 2
+                    && inst.ops()[0] == push_type
+                    && inst.ops()[1] == old_idx
+                {
+                    inst.ops_mut()[1] = new_idx;
+                }
+            }
+            // Rewrite any `OpAccessChain` / `OpInBoundsAccessChain` targeting `(pc_var, va_base)`
+            // to use `const_u32(va_base + 8)`.
+            let shifted_idx_const = self.get_u32_const(new_idx);
+            let old_idx_u32 = old_idx;
+            for f in &mut self.funcs {
+                for inst in &mut f.body {
+                    if matches!(inst.opcode(), OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN)
+                        && inst.ops().len() >= 4
+                        && inst.ops()[2] == pc_var
+                        && self.const_u32_vals.get(&inst.ops()[3]) == Some(&old_idx_u32)
+                    {
+                        inst.ops_mut()[3] = shifted_idx_const;
+                    }
+                }
+            }
+        }
+
+        for i in 0..need {
+            let member = u32::try_from(va_base + i).ok()?;
+            let off = va_base_byte_offset.checked_add((i as u32) * 4)?;
+            self.annots.push(RawInst::fresh(
+                OP_MEMBER_DECORATE,
+                &[push_type, member, DECORATION_OFFSET, off],
+            ));
+            self.member_offsets.insert((push_type, member), off);
+        }
+        Some(())
+    }
+
+    /// Emit the shared `DontInline` VA->BDA binary-search helper function (`F_va`), identical in
+    /// structure to `#934` (`dxil/emit/va_translate.rs`), returning `(fn_id, helper_words_len)`.
+    fn emit_va_translate_helper_fn(&mut self, pc_var: u32, va_base: usize) -> Option<(u32, usize)> {
+        let c_u32_0 = self.get_u32_const(0);
+        let c_u32_1 = self.get_u32_const(1);
+        let c_u32_5 = self.get_u32_const(5);
+        let c_u32_16 = self.get_u32_const(16);
+        let c_u32_27 = self.get_u32_const(27);
+        let c_sentinel_mask = self.get_u32_const(VA_SENTINEL_OFFSET_MASK_16 as u32);
+        let m_table_lo = self.get_u32_const(va_base as u32);
+        let m_table_hi = self.get_u32_const((va_base + 1) as u32);
+        let m_entry_count = self.get_u32_const((va_base + 2) as u32);
+        let m_zero_lo = self.get_u32_const((va_base + 4) as u32);
+        let m_zero_hi = self.get_u32_const((va_base + 5) as u32);
+        let m_sink_lo = self.get_u32_const((va_base + 6) as u32);
+        let m_sink_hi = self.get_u32_const((va_base + 7) as u32);
+
+        let ty_bool = self.ty_bool;
+        let ty_u32 = self.ty_u32;
+        let ty_v2u32 = self.ty_v2u32;
+        let ty_v4u32 = self.ty_v4u32;
+        let ty_carry = self.ty_carry;
+        let ty_result = self.ty_va_result;
+        let ty_fn = self.ty_va_fn;
+        let ptr_pc_u32 = self.ptr_pc_u32;
+        let ptr_psb_v4u32 = self.ptr_psb_v4u32;
+        let c_bool_false = self.c_bool_false;
+
+        let fn_id = self.alloc();
+        let p_guest_va = self.alloc();
+        let p_access_bytes = self.alloc();
+        let p_is_write = self.alloc();
+
+        let lbl_entry = self.alloc();
+        let lbl_loop_hdr = self.alloc();
+        let lbl_loop_body = self.alloc();
+        let lbl_loop_cont = self.alloc();
+        let lbl_after_loop = self.alloc();
+        let lbl_check_cand = self.alloc();
+        let lbl_cand_merge = self.alloc();
+        let lbl_exit = self.alloc();
+
+        let mut body: Vec<RawInst> = Vec::with_capacity(180);
+        let push = |body: &mut Vec<RawInst>, op: u32, ops: &[u32]| {
+            body.push(RawInst::fresh(op, ops));
+        };
+
+        let add64 = |ed: &mut Self,
+                     body: &mut Vec<RawInst>,
+                     a_lo: u32,
+                     a_hi: u32,
+                     b_lo: u32,
+                     b_hi: u32|
+         -> (u32, u32) {
+            let sum = ed.alloc();
+            push(body, OP_I_ADD_CARRY, &[ty_carry, sum, a_lo, b_lo]);
+            let r_lo = ed.alloc();
+            push(body, OP_COMPOSITE_EXTRACT, &[ty_u32, r_lo, sum, 0]);
+            let carry = ed.alloc();
+            push(body, OP_COMPOSITE_EXTRACT, &[ty_u32, carry, sum, 1]);
+            let hi_tmp = ed.alloc();
+            push(body, OP_I_ADD, &[ty_u32, hi_tmp, a_hi, b_hi]);
+            let r_hi = ed.alloc();
+            push(body, OP_I_ADD, &[ty_u32, r_hi, hi_tmp, carry]);
+            (r_lo, r_hi)
+        };
+        let sub64 = |ed: &mut Self,
+                     body: &mut Vec<RawInst>,
+                     a_lo: u32,
+                     a_hi: u32,
+                     b_lo: u32,
+                     b_hi: u32|
+         -> (u32, u32) {
+            let diff = ed.alloc();
+            push(body, OP_I_SUB_BORROW, &[ty_carry, diff, a_lo, b_lo]);
+            let r_lo = ed.alloc();
+            push(body, OP_COMPOSITE_EXTRACT, &[ty_u32, r_lo, diff, 0]);
+            let borrow = ed.alloc();
+            push(body, OP_COMPOSITE_EXTRACT, &[ty_u32, borrow, diff, 1]);
+            let hi_tmp = ed.alloc();
+            push(body, OP_I_SUB, &[ty_u32, hi_tmp, a_hi, b_hi]);
+            let r_hi = ed.alloc();
+            push(body, OP_I_SUB, &[ty_u32, r_hi, hi_tmp, borrow]);
+            (r_lo, r_hi)
+        };
+        let cmp64_u = |ed: &mut Self,
+                       body: &mut Vec<RawInst>,
+                       a_lo: u32,
+                       a_hi: u32,
+                       b_lo: u32,
+                       b_hi: u32,
+                       lo_op: u32|
+         -> u32 {
+            let hi_lt = ed.alloc();
+            push(body, OP_U_LESS_THAN, &[ty_bool, hi_lt, a_hi, b_hi]);
+            let hi_eq = ed.alloc();
+            push(body, OP_I_EQUAL, &[ty_bool, hi_eq, a_hi, b_hi]);
+            let lo_cmp = ed.alloc();
+            push(body, lo_op, &[ty_bool, lo_cmp, a_lo, b_lo]);
+            let hi_eq_lo = ed.alloc();
+            push(body, OP_LOGICAL_AND, &[ty_bool, hi_eq_lo, hi_eq, lo_cmp]);
+            let res = ed.alloc();
+            push(body, OP_LOGICAL_OR, &[ty_bool, res, hi_lt, hi_eq_lo]);
+            res
+        };
+        let load_pc_u32 = |ed: &mut Self, body: &mut Vec<RawInst>, member_c: u32| -> u32 {
+            let ptr = ed.alloc();
+            push(body, OP_ACCESS_CHAIN, &[ptr_pc_u32, ptr, pc_var, member_c]);
+            let val = ed.alloc();
+            push(body, OP_LOAD, &[ty_u32, val, ptr]);
+            val
+        };
+
+        // %entry
+        push(&mut body, OP_LABEL, &[lbl_entry]);
+        let table_lo = load_pc_u32(self, &mut body, m_table_lo);
+        let table_hi = load_pc_u32(self, &mut body, m_table_hi);
+        let entry_count = load_pc_u32(self, &mut body, m_entry_count);
+        let zero_lo = load_pc_u32(self, &mut body, m_zero_lo);
+        let zero_hi = load_pc_u32(self, &mut body, m_zero_hi);
+        let sink_lo = load_pc_u32(self, &mut body, m_sink_lo);
+        let sink_hi = load_pc_u32(self, &mut body, m_sink_hi);
+
+        let guest_lo = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, guest_lo, p_guest_va, 0],
+        );
+        let guest_hi = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, guest_hi, p_guest_va, 1],
+        );
+
+        // Sentinel fallback: select(is_write, sink, zero) + (guest_lo & 0xFFF0).
+        let sent_base_lo = self.alloc();
+        push(
+            &mut body,
+            OP_SELECT,
+            &[ty_u32, sent_base_lo, p_is_write, sink_lo, zero_lo],
+        );
+        let sent_base_hi = self.alloc();
+        push(
+            &mut body,
+            OP_SELECT,
+            &[ty_u32, sent_base_hi, p_is_write, sink_hi, zero_hi],
+        );
+        let sent_off = self.alloc();
+        push(
+            &mut body,
+            OP_BITWISE_AND,
+            &[ty_u32, sent_off, guest_lo, c_sentinel_mask],
+        );
+        let sent_sum = self.alloc();
+        push(
+            &mut body,
+            OP_I_ADD_CARRY,
+            &[ty_carry, sent_sum, sent_base_lo, sent_off],
+        );
+        let sent_lo = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, sent_lo, sent_sum, 0],
+        );
+        let sent_carry = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, sent_carry, sent_sum, 1],
+        );
+        let sent_hi = self.alloc();
+        push(
+            &mut body,
+            OP_I_ADD,
+            &[ty_u32, sent_hi, sent_base_hi, sent_carry],
+        );
+        let sentinel_bda = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[ty_v2u32, sentinel_bda, sent_lo, sent_hi],
+        );
+
+        let has_entries = self.alloc();
+        push(
+            &mut body,
+            OP_I_NOT_EQUAL,
+            &[ty_bool, has_entries, entry_count, c_u32_0],
+        );
+        let guest_or = self.alloc();
+        push(
+            &mut body,
+            OP_BITWISE_OR,
+            &[ty_u32, guest_or, guest_lo, guest_hi],
+        );
+        let guest_nz = self.alloc();
+        push(
+            &mut body,
+            OP_I_NOT_EQUAL,
+            &[ty_bool, guest_nz, guest_or, c_u32_0],
+        );
+        let table_or = self.alloc();
+        push(
+            &mut body,
+            OP_BITWISE_OR,
+            &[ty_u32, table_or, table_lo, table_hi],
+        );
+        let table_nz = self.alloc();
+        push(
+            &mut body,
+            OP_I_NOT_EQUAL,
+            &[ty_bool, table_nz, table_or, c_u32_0],
+        );
+        let access_nz = self.alloc();
+        push(
+            &mut body,
+            OP_I_NOT_EQUAL,
+            &[ty_bool, access_nz, p_access_bytes, c_u32_0],
+        );
+        let g0 = self.alloc();
+        push(
+            &mut body,
+            OP_LOGICAL_AND,
+            &[ty_bool, g0, has_entries, guest_nz],
+        );
+        let g1 = self.alloc();
+        push(
+            &mut body,
+            OP_LOGICAL_AND,
+            &[ty_bool, g1, table_nz, access_nz],
+        );
+        let can_search = self.alloc();
+        push(&mut body, OP_LOGICAL_AND, &[ty_bool, can_search, g0, g1]);
+        push(&mut body, OP_SELECTION_MERGE, &[lbl_exit, 0]);
+        push(
+            &mut body,
+            OP_BRANCH_CONDITIONAL,
+            &[can_search, lbl_loop_hdr, lbl_exit],
+        );
+
+        // %loop_hdr
+        push(&mut body, OP_LABEL, &[lbl_loop_hdr]);
+        let lo_phi = self.alloc();
+        let hi_phi = self.alloc();
+        let lo_next = self.alloc();
+        let hi_next = self.alloc();
+        push(
+            &mut body,
+            OP_PHI,
+            &[ty_u32, lo_phi, c_u32_0, lbl_entry, lo_next, lbl_loop_cont],
+        );
+        push(
+            &mut body,
+            OP_PHI,
+            &[
+                ty_u32,
+                hi_phi,
+                entry_count,
+                lbl_entry,
+                hi_next,
+                lbl_loop_cont,
+            ],
+        );
+        let keep = self.alloc();
+        push(&mut body, OP_U_LESS_THAN, &[ty_bool, keep, lo_phi, hi_phi]);
+        push(
+            &mut body,
+            OP_LOOP_MERGE,
+            &[lbl_after_loop, lbl_loop_cont, 0],
+        );
+        push(
+            &mut body,
+            OP_BRANCH_CONDITIONAL,
+            &[keep, lbl_loop_body, lbl_after_loop],
+        );
+
+        // %loop_body
+        push(&mut body, OP_LABEL, &[lbl_loop_body]);
+        let span = self.alloc();
+        push(&mut body, OP_I_SUB, &[ty_u32, span, hi_phi, lo_phi]);
+        let half = self.alloc();
+        push(
+            &mut body,
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[ty_u32, half, span, c_u32_1],
+        );
+        let mid = self.alloc();
+        push(&mut body, OP_I_ADD, &[ty_u32, mid, lo_phi, half]);
+        let e_off_lo = self.alloc();
+        push(
+            &mut body,
+            OP_SHIFT_LEFT_LOGICAL,
+            &[ty_u32, e_off_lo, mid, c_u32_5],
+        );
+        let e_off_hi = self.alloc();
+        push(
+            &mut body,
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[ty_u32, e_off_hi, mid, c_u32_27],
+        );
+        let (e_addr_lo, e_addr_hi) = add64(self, &mut body, table_lo, table_hi, e_off_lo, e_off_hi);
+        let e_addr = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[ty_v2u32, e_addr, e_addr_lo, e_addr_hi],
+        );
+        let e_ptr = self.alloc();
+        push(&mut body, OP_BITCAST, &[ptr_psb_v4u32, e_ptr, e_addr]);
+        let e_vec = self.alloc();
+        push(
+            &mut body,
+            OP_LOAD,
+            &[ty_v4u32, e_vec, e_ptr, MEM_ACCESS_ALIGNED, 16],
+        );
+        let e_va_lo = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, e_va_lo, e_vec, 0],
+        );
+        let e_va_hi = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, e_va_hi, e_vec, 1],
+        );
+        let va_le = cmp64_u(
+            self,
+            &mut body,
+            e_va_lo,
+            e_va_hi,
+            guest_lo,
+            guest_hi,
+            OP_U_LESS_THAN_EQUAL,
+        );
+        let mid_p1 = self.alloc();
+        push(&mut body, OP_I_ADD, &[ty_u32, mid_p1, mid, c_u32_1]);
+        push(
+            &mut body,
+            OP_SELECT,
+            &[ty_u32, lo_next, va_le, mid_p1, lo_phi],
+        );
+        push(&mut body, OP_SELECT, &[ty_u32, hi_next, va_le, hi_phi, mid]);
+        push(&mut body, OP_BRANCH, &[lbl_loop_cont]);
+
+        // %loop_cont
+        push(&mut body, OP_LABEL, &[lbl_loop_cont]);
+        push(&mut body, OP_BRANCH, &[lbl_loop_hdr]);
+
+        // %after_loop
+        push(&mut body, OP_LABEL, &[lbl_after_loop]);
+        let has_cand = self.alloc();
+        push(
+            &mut body,
+            OP_I_NOT_EQUAL,
+            &[ty_bool, has_cand, lo_phi, c_u32_0],
+        );
+        push(&mut body, OP_SELECTION_MERGE, &[lbl_cand_merge, 0]);
+        push(
+            &mut body,
+            OP_BRANCH_CONDITIONAL,
+            &[has_cand, lbl_check_cand, lbl_cand_merge],
+        );
+
+        // %check_cand
+        push(&mut body, OP_LABEL, &[lbl_check_cand]);
+        let idx = self.alloc();
+        push(&mut body, OP_I_SUB, &[ty_u32, idx, lo_phi, c_u32_1]);
+        let c_off_lo = self.alloc();
+        push(
+            &mut body,
+            OP_SHIFT_LEFT_LOGICAL,
+            &[ty_u32, c_off_lo, idx, c_u32_5],
+        );
+        let c_off_hi = self.alloc();
+        push(
+            &mut body,
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[ty_u32, c_off_hi, idx, c_u32_27],
+        );
+        let (c_addr0_lo, c_addr0_hi) =
+            add64(self, &mut body, table_lo, table_hi, c_off_lo, c_off_hi);
+        let c_addr0 = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[ty_v2u32, c_addr0, c_addr0_lo, c_addr0_hi],
+        );
+        let c_ptr0 = self.alloc();
+        push(&mut body, OP_BITCAST, &[ptr_psb_v4u32, c_ptr0, c_addr0]);
+        let c_vec0 = self.alloc();
+        push(
+            &mut body,
+            OP_LOAD,
+            &[ty_v4u32, c_vec0, c_ptr0, MEM_ACCESS_ALIGNED, 16],
+        );
+        let start_lo = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, start_lo, c_vec0, 0],
+        );
+        let start_hi = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, start_hi, c_vec0, 1],
+        );
+        let len_lo = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, len_lo, c_vec0, 2],
+        );
+        let len_hi = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, len_hi, c_vec0, 3],
+        );
+
+        let (c_addr1_lo, c_addr1_hi) =
+            add64(self, &mut body, c_addr0_lo, c_addr0_hi, c_u32_16, c_u32_0);
+        let c_addr1 = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[ty_v2u32, c_addr1, c_addr1_lo, c_addr1_hi],
+        );
+        let c_ptr1 = self.alloc();
+        push(&mut body, OP_BITCAST, &[ptr_psb_v4u32, c_ptr1, c_addr1]);
+        let c_vec1 = self.alloc();
+        push(
+            &mut body,
+            OP_LOAD,
+            &[ty_v4u32, c_vec1, c_ptr1, MEM_ACCESS_ALIGNED, 16],
+        );
+        let host_lo = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, host_lo, c_vec1, 0],
+        );
+        let host_hi = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, host_hi, c_vec1, 1],
+        );
+
+        let (off_lo, off_hi) = sub64(self, &mut body, guest_lo, guest_hi, start_lo, start_hi);
+        let off_lt_len = cmp64_u(
+            self,
+            &mut body,
+            off_lo,
+            off_hi,
+            len_lo,
+            len_hi,
+            OP_U_LESS_THAN,
+        );
+        let (rem_lo, rem_hi) = sub64(self, &mut body, len_lo, len_hi, off_lo, off_hi);
+        let rem_hi_nz = self.alloc();
+        push(
+            &mut body,
+            OP_I_NOT_EQUAL,
+            &[ty_bool, rem_hi_nz, rem_hi, c_u32_0],
+        );
+        let access_le_rem_lo = self.alloc();
+        push(
+            &mut body,
+            OP_U_LESS_THAN_EQUAL,
+            &[ty_bool, access_le_rem_lo, p_access_bytes, rem_lo],
+        );
+        let fits = self.alloc();
+        push(
+            &mut body,
+            OP_LOGICAL_OR,
+            &[ty_bool, fits, rem_hi_nz, access_le_rem_lo],
+        );
+        let is_hit = self.alloc();
+        push(
+            &mut body,
+            OP_LOGICAL_AND,
+            &[ty_bool, is_hit, off_lt_len, fits],
+        );
+
+        let (hit_lo, hit_hi) = add64(self, &mut body, host_lo, host_hi, off_lo, off_hi);
+        let sel_lo = self.alloc();
+        push(
+            &mut body,
+            OP_SELECT,
+            &[ty_u32, sel_lo, is_hit, hit_lo, sent_lo],
+        );
+        let sel_hi = self.alloc();
+        push(
+            &mut body,
+            OP_SELECT,
+            &[ty_u32, sel_hi, is_hit, hit_hi, sent_hi],
+        );
+        let cand_bda = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[ty_v2u32, cand_bda, sel_lo, sel_hi],
+        );
+        push(&mut body, OP_BRANCH, &[lbl_cand_merge]);
+
+        // %cand_merge
+        push(&mut body, OP_LABEL, &[lbl_cand_merge]);
+        let m_bda = self.alloc();
+        push(
+            &mut body,
+            OP_PHI,
+            &[
+                ty_v2u32,
+                m_bda,
+                cand_bda,
+                lbl_check_cand,
+                sentinel_bda,
+                lbl_after_loop,
+            ],
+        );
+        let m_ok = self.alloc();
+        push(
+            &mut body,
+            OP_PHI,
+            &[
+                ty_bool,
+                m_ok,
+                is_hit,
+                lbl_check_cand,
+                c_bool_false,
+                lbl_after_loop,
+            ],
+        );
+        push(&mut body, OP_BRANCH, &[lbl_exit]);
+
+        // %exit
+        push(&mut body, OP_LABEL, &[lbl_exit]);
+        let final_bda = self.alloc();
+        push(
+            &mut body,
+            OP_PHI,
+            &[
+                ty_v2u32,
+                final_bda,
+                m_bda,
+                lbl_cand_merge,
+                sentinel_bda,
+                lbl_entry,
+            ],
+        );
+        let final_ok = self.alloc();
+        push(
+            &mut body,
+            OP_PHI,
+            &[
+                ty_bool,
+                final_ok,
+                m_ok,
+                lbl_cand_merge,
+                c_bool_false,
+                lbl_entry,
+            ],
+        );
+        let res = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[ty_result, res, final_bda, final_ok],
+        );
+        push(&mut body, OP_RETURN_VALUE, &[res]);
+
+        let raw_func = RawFunc {
+            header: RawInst::fresh(
+                OP_FUNCTION,
+                &[ty_result, fn_id, FUNC_CONTROL_DONT_INLINE, ty_fn],
+            ),
+            params: vec![
+                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_v2u32, p_guest_va]),
+                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_u32, p_access_bytes]),
+                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_bool, p_is_write]),
+            ],
+            body,
+            end: RawInst::fresh(OP_FUNCTION_END, &[]),
+        };
+        let helper_words = raw_func.header.words.len()
+            + raw_func.params.iter().map(|p| p.words.len()).sum::<usize>()
+            + raw_func.body.iter().map(|i| i.words.len()).sum::<usize>()
+            + raw_func.end.words.len();
+        if helper_words > MAX_FSSM_VA_HELPER_WORDS {
+            return None;
+        }
+        self.funcs.insert(0, raw_func);
+        Some((fn_id, helper_words))
+    }
+
+    /// Replace Gantry BV4's `gantry_bvh_translate_va(guest_va: u64, byte_len: u32) -> u64`
+    /// function body so it calls `F_va(split(guest_va), byte_len, false)` and returns
+    /// `valid ? host_bda_u64 : 0u64`.
+    fn replace_bvh_va_hook_body(&mut self, hook_fn_id: u32, va_fn_id: u32) -> Option<()> {
+        let ty_u64 = self.ty_u64?;
+        let c_u64_0 = self.get_u64_const(0)?;
+        let c_u64_32 = self.get_u64_const(32)?;
+        let ty_u32 = self.ty_u32;
+        let ty_v2u32 = self.ty_v2u32;
+        let ty_bool = self.ty_bool;
+        let ty_va_result = self.ty_va_result;
+        let c_bool_false = self.c_bool_false;
+
+        let f_idx = self.funcs.iter().position(|f| f.id() == hook_fn_id)?;
+        if self.funcs[f_idx].params.len() != 2 {
+            return None;
+        }
+        let p_guest_va = self.funcs[f_idx].params[0].ops()[1];
+        let p_byte_len = self.funcs[f_idx].params[1].ops()[1];
+
+        let lbl = self.alloc();
+        let va_lo = self.alloc();
+        let va_hi64 = self.alloc();
+        let va_hi = self.alloc();
+        let va_uvec2 = self.alloc();
+        let va_res = self.alloc();
+        let bda_uvec2 = self.alloc();
+        let valid = self.alloc();
+        let bda_lo = self.alloc();
+        let bda_hi = self.alloc();
+        let bda_lo64 = self.alloc();
+        let bda_hi64 = self.alloc();
+        let bda_hi_sh = self.alloc();
+        let bda_u64 = self.alloc();
+        let ret = self.alloc();
+
+        self.funcs[f_idx].body = vec![
+            RawInst::fresh(OP_LABEL, &[lbl]),
+            RawInst::fresh(OP_U_CONVERT, &[ty_u32, va_lo, p_guest_va]),
+            RawInst::fresh(
+                OP_SHIFT_RIGHT_LOGICAL,
+                &[ty_u64, va_hi64, p_guest_va, c_u64_32],
+            ),
+            RawInst::fresh(OP_U_CONVERT, &[ty_u32, va_hi, va_hi64]),
+            RawInst::fresh(OP_COMPOSITE_CONSTRUCT, &[ty_v2u32, va_uvec2, va_lo, va_hi]),
+            RawInst::fresh(
+                OP_FUNCTION_CALL,
+                &[
+                    ty_va_result,
+                    va_res,
+                    va_fn_id,
+                    va_uvec2,
+                    p_byte_len,
+                    c_bool_false,
+                ],
+            ),
+            RawInst::fresh(OP_COMPOSITE_EXTRACT, &[ty_v2u32, bda_uvec2, va_res, 0]),
+            RawInst::fresh(OP_COMPOSITE_EXTRACT, &[ty_bool, valid, va_res, 1]),
+            RawInst::fresh(OP_COMPOSITE_EXTRACT, &[ty_u32, bda_lo, bda_uvec2, 0]),
+            RawInst::fresh(OP_COMPOSITE_EXTRACT, &[ty_u32, bda_hi, bda_uvec2, 1]),
+            RawInst::fresh(OP_U_CONVERT, &[ty_u64, bda_lo64, bda_lo]),
+            RawInst::fresh(OP_U_CONVERT, &[ty_u64, bda_hi64, bda_hi]),
+            RawInst::fresh(
+                OP_SHIFT_LEFT_LOGICAL,
+                &[ty_u64, bda_hi_sh, bda_hi64, c_u64_32],
+            ),
+            RawInst::fresh(OP_BITWISE_OR, &[ty_u64, bda_u64, bda_lo64, bda_hi_sh]),
+            RawInst::fresh(OP_SELECT, &[ty_u64, ret, valid, bda_u64, c_u64_0]),
+            RawInst::fresh(OP_RETURN_VALUE, &[ret]),
+        ];
+        Some(())
+    }
+
+    /// Clone a helper function `orig_fn_id`, allocating fresh IDs for the function, parameters,
+    /// labels, and local SSA definitions, and preserving any `OpDecorate` on cloned IDs.
+    /// Returns `(cloned_fn_id, local_id_remap)`.
+    fn clone_function(&mut self, orig_fn_id: u32) -> Option<(u32, HashMap<u32, u32>)> {
+        let orig = self.funcs.iter().find(|f| f.id() == orig_fn_id)?.clone();
+        let mut remap: HashMap<u32, u32> = HashMap::new();
+        let new_fn_id = self.alloc();
+        remap.insert(orig_fn_id, new_fn_id);
+
+        for p in &orig.params {
+            if p.ops().len() >= 2 {
+                remap.insert(p.ops()[1], self.alloc());
+            }
+        }
+        for inst in &orig.body {
+            let op = inst.opcode();
+            let ops = inst.ops();
+            if op == OP_LABEL && ops.len() == 1 {
+                remap.insert(ops[0], self.alloc());
+            } else if inst_has_result_id(op) && ops.len() >= 2 {
+                remap.insert(ops[1], self.alloc());
+            }
+        }
+
+        let mut cloned = orig;
+        cloned.header.orig_start = usize::MAX;
+        cloned.header.ops_mut()[1] = new_fn_id;
+        for p in &mut cloned.params {
+            p.orig_start = usize::MAX;
+            if p.ops().len() >= 2 {
+                let id = p.ops()[1];
+                p.ops_mut()[1] = remap[&id];
+            }
+        }
+        for inst in &mut cloned.body {
+            inst.orig_start = usize::MAX;
+            let op = inst.opcode();
+            let ops = inst.ops_mut();
+            // Remap all operand IDs that exist in `remap` (skipping literal immediates for
+            // opcodes with trailing literals like OpCompositeExtract / OpLoad / OpStore /
+            // OpLoopMerge / OpSelectionMerge / OpExtInst).
+            match op {
+                OP_LABEL => {
+                    if let Some(&new_id) = remap.get(&ops[0]) {
+                        ops[0] = new_id;
+                    }
+                }
+                OP_COMPOSITE_EXTRACT => {
+                    for w in ops.iter_mut().take(3) {
+                        if let Some(&new_id) = remap.get(w) {
+                            *w = new_id;
+                        }
+                    }
+                }
+                OP_LOAD => {
+                    for w in ops.iter_mut().take(3) {
+                        if let Some(&new_id) = remap.get(w) {
+                            *w = new_id;
+                        }
+                    }
+                }
+                OP_STORE => {
+                    for w in ops.iter_mut().take(2) {
+                        if let Some(&new_id) = remap.get(w) {
+                            *w = new_id;
+                        }
+                    }
+                }
+                OP_SELECTION_MERGE => {
+                    if let Some(&new_id) = remap.get(&ops[0]) {
+                        ops[0] = new_id;
+                    }
+                }
+                OP_LOOP_MERGE => {
+                    for w in ops.iter_mut().take(2) {
+                        if let Some(&new_id) = remap.get(w) {
+                            *w = new_id;
+                        }
+                    }
+                }
+                OP_BRANCH_CONDITIONAL => {
+                    for w in ops.iter_mut().take(3) {
+                        if let Some(&new_id) = remap.get(w) {
+                            *w = new_id;
+                        }
+                    }
+                }
+                OP_SWITCH => {
+                    if let Some(&new_id) = remap.get(&ops[0]) {
+                        ops[0] = new_id;
+                    }
+                    if let Some(&new_id) = remap.get(&ops[1]) {
+                        ops[1] = new_id;
+                    }
+                    let mut i = 3;
+                    while i < ops.len() {
+                        if let Some(&new_id) = remap.get(&ops[i]) {
+                            ops[i] = new_id;
+                        }
+                        i += 2;
+                    }
+                }
+                12 /* OpExtInst */ => {
+                    for (idx, w) in ops.iter_mut().enumerate() {
+                        if idx != 3
+                            && let Some(&new_id) = remap.get(w)
+                        {
+                            *w = new_id;
+                        }
+                    }
+                }
+                _ => {
+                    for w in ops.iter_mut() {
+                        if let Some(&new_id) = remap.get(w) {
+                            *w = new_id;
+                        }
+                    }
+                }
+            }
+        }
+        cloned.end.orig_start = usize::MAX;
+
+        // Duplicate any `OpDecorate` targeting a cloned local ID.
+        let mut extra_annots = Vec::new();
+        for annot in &self.annots {
+            if annot.opcode() == OP_DECORATE
+                && !annot.ops().is_empty()
+                && let Some(&new_target) = remap.get(&annot.ops()[0])
+            {
+                let mut ops = annot.ops().to_vec();
+                ops[0] = new_target;
+                extra_annots.push(RawInst::fresh(OP_DECORATE, &ops));
+            }
+        }
+        self.annots.extend(extra_annots);
+        self.funcs.push(cloned);
+        Some((new_fn_id, remap))
+    }
+
+    /// Emit instructions converting `addr_id` (either `uvec2` or `u64`) into a `uvec2` guest VA,
+    /// optionally adding a constant positive byte offset `add_const_off`.
+    fn emit_addr_to_uvec2(
+        &mut self,
+        out: &mut Vec<RawInst>,
+        addr_id: u32,
+        addr_ty: u32,
+        add_const_off: u32,
+    ) -> Option<u32> {
+        let base_v2 = if addr_ty == self.ty_v2u32 {
+            addr_id
+        } else if Some(addr_ty) == self.ty_u64 {
+            let ty_u64 = self.ty_u64?;
+            let c32 = self.get_u64_const(32)?;
+            let lo = self.alloc();
+            let hi64 = self.alloc();
+            let hi = self.alloc();
+            let v2 = self.alloc();
+            out.push(RawInst::fresh(OP_U_CONVERT, &[self.ty_u32, lo, addr_id]));
+            out.push(RawInst::fresh(
+                OP_SHIFT_RIGHT_LOGICAL,
+                &[ty_u64, hi64, addr_id, c32],
+            ));
+            out.push(RawInst::fresh(OP_U_CONVERT, &[self.ty_u32, hi, hi64]));
+            out.push(RawInst::fresh(
+                OP_COMPOSITE_CONSTRUCT,
+                &[self.ty_v2u32, v2, lo, hi],
+            ));
+            v2
+        } else {
+            return None;
+        };
+
+        if add_const_off == 0 {
+            return Some(base_v2);
+        }
+        let c_off = self.get_u32_const(add_const_off);
+        let lo = self.alloc();
+        let hi = self.alloc();
+        let sum = self.alloc();
+        let r_lo = self.alloc();
+        let carry = self.alloc();
+        let r_hi = self.alloc();
+        let res = self.alloc();
+        out.push(RawInst::fresh(
+            OP_COMPOSITE_EXTRACT,
+            &[self.ty_u32, lo, base_v2, 0],
+        ));
+        out.push(RawInst::fresh(
+            OP_COMPOSITE_EXTRACT,
+            &[self.ty_u32, hi, base_v2, 1],
+        ));
+        out.push(RawInst::fresh(
+            OP_I_ADD_CARRY,
+            &[self.ty_carry, sum, lo, c_off],
+        ));
+        out.push(RawInst::fresh(
+            OP_COMPOSITE_EXTRACT,
+            &[self.ty_u32, r_lo, sum, 0],
+        ));
+        out.push(RawInst::fresh(
+            OP_COMPOSITE_EXTRACT,
+            &[self.ty_u32, carry, sum, 1],
+        ));
+        out.push(RawInst::fresh(OP_I_ADD, &[self.ty_u32, r_hi, hi, carry]));
+        out.push(RawInst::fresh(
+            OP_COMPOSITE_CONSTRUCT,
+            &[self.ty_v2u32, res, r_lo, r_hi],
+        ));
+        Some(res)
+    }
+
+    /// Resolve a constant-index `OpAccessChain` / `OpPtrAccessChain` chain rooted at a PSB pointer
+    /// type `base_ptr_ty`, returning `(total_byte_offset, leaf_pointee_ty)`.
+    fn resolve_const_access_chain(
+        &self,
+        op: u32,
+        base_ptr_ty: u32,
+        idx_ids: &[u32],
+    ) -> Option<(u32, u32)> {
+        let &(sc, mut cur_ty) = self.ptr_types.get(&base_ptr_ty)?;
+        if sc != SC_PSB || idx_ids.is_empty() {
+            return None;
+        }
+        let mut total_off = 0u32;
+        let is_ptr_ac = matches!(op, OP_PTR_ACCESS_CHAIN | OP_IN_BOUNDS_PTR_ACCESS_CHAIN);
+        for (pos, &idx_id) in idx_ids.iter().enumerate() {
+            let idx = *self.const_u32_vals.get(&idx_id)?;
+            if pos == 0 && is_ptr_ac {
+                if idx != 0 {
+                    let stride = *self.array_strides.get(&base_ptr_ty)?;
+                    let delta = idx.checked_mul(stride)?;
+                    total_off = total_off.checked_add(delta)?;
+                }
+                continue;
+            }
+            if let Some(members) = self.struct_members.get(&cur_ty) {
+                let &m_ty = members.get(idx as usize)?;
+                let m_off = *self.member_offsets.get(&(cur_ty, idx))?;
+                total_off = total_off.checked_add(m_off)?;
+                cur_ty = m_ty;
+            } else if let Some(&elem_ty) = self.array_elem_types.get(&cur_ty) {
+                let stride = *self.array_strides.get(&cur_ty)?;
+                let delta = idx.checked_mul(stride)?;
+                total_off = total_off.checked_add(delta)?;
+                cur_ty = elem_ty;
+            } else if let Some(&(elem_ty, count)) = self.vec_types.get(&cur_ty) {
+                if idx >= count {
+                    return None;
+                }
+                let elem_bytes = pointee_byte_size(
+                    elem_ty,
+                    &self.int_types,
+                    &self.float_types,
+                    &self.vec_types,
+                    &self.struct_members,
+                    &self.member_offsets,
+                    0,
+                )?;
+                let delta = idx.checked_mul(elem_bytes)?;
+                total_off = total_off.checked_add(delta)?;
+                cur_ty = elem_ty;
+            } else {
+                return None;
+            }
+        }
+        Some((total_off, cur_ty))
+    }
+
+    /// Rewrite all target unrooted PSB conversion result IDs in `fn_id`.
+    /// Returns `None` (fail closed) if ANY target site has an unhandled or escaping consumer.
+    fn rewrite_unrooted_sites_in_func(
+        &mut self,
+        fn_id: u32,
+        target_sites: &HashSet<u32>,
+        va_fn_id: u32,
+        stats: &mut FssmVaRewriteStats,
+    ) -> Option<()> {
+        if target_sites.is_empty() {
+            return Some(());
+        }
+        let f_idx = self.funcs.iter().position(|f| f.id() == fn_id)?;
+
+        // Collect SSA value types inside `func` (params + body definitions) and basic block IDs.
+        let mut val_types: HashMap<u32, u32> = HashMap::new();
+        for p in &self.funcs[f_idx].params {
+            if p.ops().len() >= 2 {
+                val_types.insert(p.ops()[1], p.ops()[0]);
+            }
+        }
+        let mut block_of_inst: Vec<u32> = Vec::with_capacity(self.funcs[f_idx].body.len());
+        let mut cur_lbl = 0u32;
+        for inst in &self.funcs[f_idx].body {
+            let op = inst.opcode();
+            let ops = inst.ops();
+            if op == OP_LABEL && ops.len() == 1 {
+                cur_lbl = ops[0];
+            } else if inst_has_result_id(op) && ops.len() >= 2 {
+                val_types.insert(ops[1], ops[0]);
+            }
+            block_of_inst.push(cur_lbl);
+        }
+
+        // Classify each target conversion site before mutating the function body.
+        enum SitePlan {
+            DirectLoad {
+                ptr_ty: u32,
+                addr_id: u32,
+                addr_ty: u32,
+                access_bytes: u32,
+            },
+            DirectStore {
+                ptr_ty: u32,
+                addr_id: u32,
+                addr_ty: u32,
+                access_bytes: u32,
+            },
+            AccessChainLeaves {
+                addr_id: u32,
+                addr_ty: u32,
+                /// Dead intermediate instruction indices to remove (`OpAccessChain`/`OpCopyObject`).
+                dead_insts: HashSet<usize>,
+                /// `(leaf_inst_idx, leaf_ptr_ty, const_byte_off, access_bytes, is_write)`.
+                leaves: HashMap<usize, (u32, u32, u32, bool)>,
+            },
+            SingleBlockAtomic {
+                ptr_ty: u32,
+                ptr_id: u32,
+                addr_id: u32,
+                addr_ty: u32,
+                access_bytes: u32,
+                atomic_inst_idx: usize,
+            },
+            CasRmwLoop {
+                ptr_ty: u32,
+                ptr_id: u32,
+                addr_id: u32,
+                addr_ty: u32,
+                access_bytes: u32,
+                load_inst_idx: usize,
+                hdr_lbl: u32,
+                loop_merge_lbl: u32,
+            },
+        }
+
+        let body_snapshot = self.funcs[f_idx].body.clone();
+        let mut site_plans: HashMap<usize, SitePlan> = HashMap::new();
+        let mut seen_sites: HashSet<u32> = HashSet::new();
+
+        for (def_idx, inst) in body_snapshot.iter().enumerate() {
+            let op = inst.opcode();
+            let ops = inst.ops();
+            if !matches!(op, OP_CONVERT_U_TO_PTR | OP_BITCAST)
+                || ops.len() != 3
+                || !target_sites.contains(&ops[1])
+            {
+                continue;
+            }
+            let ptr_ty = ops[0];
+            let ptr_id = ops[1];
+            let addr_id = ops[2];
+            let addr_ty = *val_types.get(&addr_id)?;
+            if addr_ty != self.ty_v2u32 && Some(addr_ty) != self.ty_u64 {
+                return None;
+            }
+            seen_sites.insert(ptr_id);
+
+            // Track derived pointers: map `id -> (const_byte_offset, ptr_ty, def_inst_idx_opt)`.
+            let mut ptr_info: HashMap<u32, (u32, u32, Option<usize>)> = HashMap::new();
+            ptr_info.insert(ptr_id, (0, ptr_ty, None));
+            let mut has_access_chain = false;
+            let mut alias_changed = true;
+            while alias_changed {
+                alias_changed = false;
+                for (i, uinst) in body_snapshot.iter().enumerate() {
+                    let uop = uinst.opcode();
+                    let uops = uinst.ops();
+                    match uop {
+                        OP_COPY_OBJECT if uops.len() == 3 && ptr_info.contains_key(&uops[2]) => {
+                            let (off, pty, _) = ptr_info[&uops[2]];
+                            if !ptr_info.contains_key(&uops[1]) {
+                                ptr_info.insert(uops[1], (off, pty, Some(i)));
+                                alias_changed = true;
+                            }
+                        }
+                        OP_BITCAST
+                            if uops.len() == 3
+                                && self.psb_ptr_types.contains(&uops[0])
+                                && ptr_info.contains_key(&uops[2]) =>
+                        {
+                            let (off, _, _) = ptr_info[&uops[2]];
+                            if !ptr_info.contains_key(&uops[1]) {
+                                ptr_info.insert(uops[1], (off, uops[0], Some(i)));
+                                alias_changed = true;
+                            }
+                        }
+                        OP_ACCESS_CHAIN
+                        | OP_IN_BOUNDS_ACCESS_CHAIN
+                        | OP_PTR_ACCESS_CHAIN
+                        | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+                            if uops.len() >= 4 && ptr_info.contains_key(&uops[2]) =>
+                        {
+                            if !ptr_info.contains_key(&uops[1]) {
+                                let (base_off, base_pty, _) = ptr_info[&uops[2]];
+                                let (rel_off, _leaf_ty) =
+                                    self.resolve_const_access_chain(uop, base_pty, &uops[3..])?;
+                                let tot = base_off.checked_add(rel_off)?;
+                                ptr_info.insert(uops[1], (tot, uops[0], Some(i)));
+                                has_access_chain = true;
+                                alias_changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Collect all non-alias consumer instructions referencing any ID in `ptr_info`.
+            let mut load_uses: Vec<(usize, u32, u32)> = Vec::new(); // (idx, off, ptr_ty)
+            let mut store_uses: Vec<(usize, u32, u32)> = Vec::new();
+            let mut atomic_uses: Vec<(usize, u32, u32)> = Vec::new(); // (idx, op, ptr_ty)
+            for (i, uinst) in body_snapshot.iter().enumerate() {
+                if i == def_idx {
+                    continue;
+                }
+                let uop = uinst.opcode();
+                let uops = uinst.ops();
+                let operand_slice = if inst_has_result_id(uop) && uops.len() >= 2 {
+                    &uops[2..]
+                } else {
+                    uops
+                };
+                if !operand_slice.iter().any(|id| ptr_info.contains_key(id)) {
+                    continue;
+                }
+                match uop {
+                    OP_COPY_OBJECT
+                    | OP_BITCAST
+                    | OP_ACCESS_CHAIN
+                    | OP_IN_BOUNDS_ACCESS_CHAIN
+                    | OP_PTR_ACCESS_CHAIN
+                    | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+                        if uops.len() >= 3 && ptr_info.contains_key(&uops[1]) => {}
+                    OP_LOAD if uops.len() >= 3 && ptr_info.contains_key(&uops[2]) => {
+                        if self.psb_ptr_types.contains(&uops[0]) {
+                            return None; // loading PSB pointer type directly -> fail closed
+                        }
+                        let (off, pty, _) = ptr_info[&uops[2]];
+                        load_uses.push((i, off, pty));
+                    }
+                    OP_STORE
+                        if uops.len() >= 2
+                            && ptr_info.contains_key(&uops[0])
+                            && !ptr_info.contains_key(&uops[1]) =>
+                    {
+                        let (off, pty, _) = ptr_info[&uops[0]];
+                        store_uses.push((i, off, pty));
+                    }
+                    OP_ATOMIC_STORE | OP_ATOMIC_FLAG_CLEAR
+                        if !uops.is_empty()
+                            && ptr_info.contains_key(&uops[0])
+                            && !uops[1..].iter().any(|id| ptr_info.contains_key(id)) =>
+                    {
+                        let (off, pty, _) = ptr_info[&uops[0]];
+                        if off != 0 {
+                            return None;
+                        }
+                        atomic_uses.push((i, uop, pty));
+                    }
+                    op if is_atomic_op(op)
+                        && uops.len() >= 3
+                        && ptr_info.contains_key(&uops[2])
+                        && !uops[3..].iter().any(|id| ptr_info.contains_key(id)) =>
+                    {
+                        let (off, pty, _) = ptr_info[&uops[2]];
+                        if off != 0 {
+                            return None;
+                        }
+                        atomic_uses.push((i, uop, pty));
+                    }
+                    OP_CONVERT_PTR_TO_U | OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED => return None,
+                    _ => return None, // escaping or unhandled consumer -> fail closed!
+                }
+            }
+
+            if load_uses.is_empty() && store_uses.is_empty() && atomic_uses.is_empty() {
+                return None; // unused unrooted conversion -> fail closed
+            }
+
+            if has_access_chain {
+                if !atomic_uses.is_empty() {
+                    return None;
+                }
+                let mut leaves = HashMap::new();
+                for (li, off, pty) in &load_uses {
+                    let bytes = self.psb_ptr_elem_bytes(*pty)?;
+                    leaves.insert(*li, (*pty, *off, bytes, false));
+                }
+                for (si, off, pty) in &store_uses {
+                    let bytes = self.psb_ptr_elem_bytes(*pty)?;
+                    leaves.insert(*si, (*pty, *off, bytes, true));
+                }
+                let dead_insts: HashSet<usize> =
+                    ptr_info.values().filter_map(|&(_, _, idx)| idx).collect();
+                site_plans.insert(
+                    def_idx,
+                    SitePlan::AccessChainLeaves {
+                        addr_id,
+                        addr_ty,
+                        dead_insts,
+                        leaves,
+                    },
+                );
+            } else if !load_uses.is_empty() && store_uses.is_empty() && atomic_uses.is_empty() {
+                let mut max_bytes = self.psb_ptr_elem_bytes(ptr_ty)?;
+                for &(_, _, pty) in &load_uses {
+                    max_bytes = max_bytes.max(self.psb_ptr_elem_bytes(pty)?);
+                }
+                site_plans.insert(
+                    def_idx,
+                    SitePlan::DirectLoad {
+                        ptr_ty,
+                        addr_id,
+                        addr_ty,
+                        access_bytes: max_bytes,
+                    },
+                );
+            } else if !store_uses.is_empty() && load_uses.is_empty() && atomic_uses.is_empty() {
+                let mut max_bytes = self.psb_ptr_elem_bytes(ptr_ty)?;
+                for &(_, _, pty) in &store_uses {
+                    max_bytes = max_bytes.max(self.psb_ptr_elem_bytes(pty)?);
+                }
+                site_plans.insert(
+                    def_idx,
+                    SitePlan::DirectStore {
+                        ptr_ty,
+                        addr_id,
+                        addr_ty,
+                        access_bytes: max_bytes,
+                    },
+                );
+            } else if atomic_uses.len() == 1
+                && load_uses.is_empty()
+                && store_uses.is_empty()
+                && ptr_info.len() == 1
+                && block_of_inst[atomic_uses[0].0] == block_of_inst[def_idx]
+            {
+                let access_bytes = self.psb_ptr_elem_bytes(ptr_ty)?;
+                site_plans.insert(
+                    def_idx,
+                    SitePlan::SingleBlockAtomic {
+                        ptr_ty,
+                        ptr_id,
+                        addr_id,
+                        addr_ty,
+                        access_bytes,
+                        atomic_inst_idx: atomic_uses[0].0,
+                    },
+                );
+            } else if atomic_uses.len() == 2
+                && load_uses.is_empty()
+                && store_uses.is_empty()
+                && ptr_info.len() == 1
+                && atomic_uses[0].1 == OP_ATOMIC_LOAD
+                && atomic_uses[1].1 == OP_ATOMIC_COMPARE_EXCHANGE
+                && block_of_inst[atomic_uses[0].0] == block_of_inst[def_idx]
+            {
+                // Check `subword_store_helper::emit_cas_rmw` shape:
+                // block B ends right after `OpAtomicLoad` with `OpBranch %hdr`;
+                // `%hdr` has `OpLoopMerge %loop_merge %cont` and contains `OpAtomicCompareExchange`;
+                // no value defined in `{load_idx .. loop_merge}` escapes past `%loop_merge`.
+                let load_idx = atomic_uses[0].0;
+                let cas_idx = atomic_uses[1].0;
+                let br_inst = body_snapshot.get(load_idx + 1)?;
+                if br_inst.opcode() != OP_BRANCH || br_inst.ops().len() != 1 {
+                    return None;
+                }
+                let hdr_lbl = br_inst.ops()[0];
+                if block_of_inst[cas_idx] != hdr_lbl {
+                    return None;
+                }
+                let mut loop_merge_lbl = None;
+                for (i, uinst) in body_snapshot.iter().enumerate() {
+                    if block_of_inst[i] == hdr_lbl
+                        && uinst.opcode() == OP_LOOP_MERGE
+                        && uinst.ops().len() >= 2
+                    {
+                        loop_merge_lbl = Some(uinst.ops()[0]);
+                        break;
+                    }
+                }
+                let loop_merge_lbl = loop_merge_lbl?;
+                let access_bytes = self.psb_ptr_elem_bytes(ptr_ty)?;
+                site_plans.insert(
+                    def_idx,
+                    SitePlan::CasRmwLoop {
+                        ptr_ty,
+                        ptr_id,
+                        addr_id,
+                        addr_ty,
+                        access_bytes,
+                        load_inst_idx: load_idx,
+                        hdr_lbl,
+                        loop_merge_lbl,
+                    },
+                );
+            } else {
+                return None; // mixed or unsupported consumer pattern -> fail closed
+            }
+        }
+
+        if seen_sites.len() != target_sites.len() {
+            return None;
+        }
+
+        // Index auxiliary lookup tables for single-pass body reconstruction.
+        let mut dead_insts: HashSet<usize> = HashSet::new();
+        let mut leaf_rewrites: HashMap<usize, (u32, u32, u32, u32, u32, bool)> = HashMap::new();
+        let mut atomic_rewrites: HashMap<usize, (u32, u32, u32, u32, u32)> = HashMap::new();
+        let mut cas_load_rewrites: HashMap<usize, (u32, u32, u32, u32, u32, u32, u32, u32, u32)> =
+            HashMap::new();
+        // Map `orig_loop_merge_lbl -> (new_cas_loop_merge_lbl, sel_merge_lbl)`
+        let mut cas_merge_splits: HashMap<u32, (u32, u32)> = HashMap::new();
+        // Map `(hdr_lbl, orig_pre_lbl) -> new_cas_pre_lbl` for updating CAS loop header `OpPhi`
+        let mut cas_phi_remaps: HashMap<(u32, u32), u32> = HashMap::new();
+
+        for (&def_idx, plan) in &site_plans {
+            match plan {
+                SitePlan::AccessChainLeaves {
+                    addr_id,
+                    addr_ty,
+                    dead_insts: ac_dead,
+                    leaves,
+                } => {
+                    dead_insts.insert(def_idx);
+                    dead_insts.extend(ac_dead.iter().copied());
+                    for (&li, &(leaf_ptr_ty, off, bytes, is_write)) in leaves {
+                        leaf_rewrites
+                            .insert(li, (*addr_id, *addr_ty, leaf_ptr_ty, off, bytes, is_write));
+                    }
+                }
+                SitePlan::SingleBlockAtomic {
+                    ptr_ty,
+                    ptr_id,
+                    addr_id,
+                    addr_ty,
+                    access_bytes,
+                    atomic_inst_idx,
+                } => {
+                    dead_insts.insert(def_idx);
+                    atomic_rewrites.insert(
+                        *atomic_inst_idx,
+                        (*ptr_ty, *ptr_id, *addr_id, *addr_ty, *access_bytes),
+                    );
+                }
+                SitePlan::CasRmwLoop {
+                    ptr_ty,
+                    ptr_id,
+                    addr_id,
+                    addr_ty,
+                    access_bytes,
+                    load_inst_idx,
+                    hdr_lbl,
+                    loop_merge_lbl,
+                } => {
+                    dead_insts.insert(def_idx);
+                    let sel_merge_lbl = self.alloc();
+                    let cas_pre_lbl = self.alloc();
+                    let cas_loop_merge_lbl = self.alloc();
+                    let orig_b_lbl = block_of_inst[*load_inst_idx];
+                    cas_load_rewrites.insert(
+                        *load_inst_idx,
+                        (
+                            *ptr_ty,
+                            *ptr_id,
+                            *addr_id,
+                            *addr_ty,
+                            *access_bytes,
+                            sel_merge_lbl,
+                            cas_pre_lbl,
+                            *hdr_lbl,
+                            *loop_merge_lbl,
+                        ),
+                    );
+                    if cas_merge_splits
+                        .insert(*loop_merge_lbl, (cas_loop_merge_lbl, sel_merge_lbl))
+                        .is_some()
+                    {
+                        return None;
+                    }
+                    cas_phi_remaps.insert((*hdr_lbl, orig_b_lbl), cas_pre_lbl);
+                }
+                SitePlan::DirectLoad { .. } | SitePlan::DirectStore { .. } => {}
+            }
+        }
+
+        // Reconstruct function body, tracking original block -> final tail block label for `OpPhi`.
+        let mut new_body: Vec<RawInst> = Vec::with_capacity(body_snapshot.len() + 64);
+        let mut orig_block_tail: HashMap<u32, u32> = HashMap::new();
+        let mut cur_orig_lbl = 0u32;
+        let mut cur_emitted_lbl = 0u32;
+
+        for (i, inst) in body_snapshot.iter().enumerate() {
+            let op = inst.opcode();
+            let ops = inst.ops();
+
+            if op == OP_LABEL && ops.len() == 1 {
+                let lbl = ops[0];
+                cur_orig_lbl = lbl;
+                if let Some(&(cas_loop_merge_lbl, sel_merge_lbl)) = cas_merge_splits.get(&lbl) {
+                    new_body.push(RawInst::fresh(OP_LABEL, &[cas_loop_merge_lbl]));
+                    new_body.push(RawInst::fresh(OP_BRANCH, &[sel_merge_lbl]));
+                    new_body.push(RawInst::fresh(OP_LABEL, &[sel_merge_lbl]));
+                    cur_emitted_lbl = sel_merge_lbl;
+                    orig_block_tail.insert(lbl, sel_merge_lbl);
+                } else {
+                    new_body.push(inst.clone());
+                    cur_emitted_lbl = lbl;
+                }
+                continue;
+            }
+
+            if dead_insts.contains(&i) {
+                continue;
+            }
+
+            if let Some(SitePlan::DirectLoad {
+                ptr_ty,
+                addr_id,
+                addr_ty,
+                access_bytes,
+            }) = site_plans.get(&i)
+            {
+                let ptr_id = ops[1];
+                let va_v2 = self.emit_addr_to_uvec2(&mut new_body, *addr_id, *addr_ty, 0)?;
+                let c_bytes = self.get_u32_const(*access_bytes);
+                let call_res = self.alloc();
+                let bda = self.alloc();
+                new_body.push(RawInst::fresh(
+                    OP_FUNCTION_CALL,
+                    &[
+                        self.ty_va_result,
+                        call_res,
+                        va_fn_id,
+                        va_v2,
+                        c_bytes,
+                        self.c_bool_false,
+                    ],
+                ));
+                new_body.push(RawInst::fresh(
+                    OP_COMPOSITE_EXTRACT,
+                    &[self.ty_v2u32, bda, call_res, 0],
+                ));
+                new_body.push(RawInst::fresh(OP_BITCAST, &[*ptr_ty, ptr_id, bda]));
+                stats.rewritten_load_sites += 1;
+                continue;
+            }
+
+            if let Some(SitePlan::DirectStore {
+                ptr_ty,
+                addr_id,
+                addr_ty,
+                access_bytes,
+            }) = site_plans.get(&i)
+            {
+                let ptr_id = ops[1];
+                let va_v2 = self.emit_addr_to_uvec2(&mut new_body, *addr_id, *addr_ty, 0)?;
+                let c_bytes = self.get_u32_const(*access_bytes);
+                let call_res = self.alloc();
+                let bda = self.alloc();
+                new_body.push(RawInst::fresh(
+                    OP_FUNCTION_CALL,
+                    &[
+                        self.ty_va_result,
+                        call_res,
+                        va_fn_id,
+                        va_v2,
+                        c_bytes,
+                        self.c_bool_true,
+                    ],
+                ));
+                new_body.push(RawInst::fresh(
+                    OP_COMPOSITE_EXTRACT,
+                    &[self.ty_v2u32, bda, call_res, 0],
+                ));
+                new_body.push(RawInst::fresh(OP_BITCAST, &[*ptr_ty, ptr_id, bda]));
+                stats.rewritten_store_sites += 1;
+                continue;
+            }
+
+            if let Some(&(addr_id, addr_ty, leaf_ptr_ty, off, bytes, is_write)) =
+                leaf_rewrites.get(&i)
+            {
+                let va_v2 = self.emit_addr_to_uvec2(&mut new_body, addr_id, addr_ty, off)?;
+                let c_bytes = self.get_u32_const(bytes);
+                let write_c = if is_write {
+                    self.c_bool_true
+                } else {
+                    self.c_bool_false
+                };
+                let call_res = self.alloc();
+                let bda = self.alloc();
+                let leaf_ptr = self.alloc();
+                new_body.push(RawInst::fresh(
+                    OP_FUNCTION_CALL,
+                    &[
+                        self.ty_va_result,
+                        call_res,
+                        va_fn_id,
+                        va_v2,
+                        c_bytes,
+                        write_c,
+                    ],
+                ));
+                new_body.push(RawInst::fresh(
+                    OP_COMPOSITE_EXTRACT,
+                    &[self.ty_v2u32, bda, call_res, 0],
+                ));
+                new_body.push(RawInst::fresh(OP_BITCAST, &[leaf_ptr_ty, leaf_ptr, bda]));
+                let mut patched = inst.clone();
+                if is_write {
+                    patched.ops_mut()[0] = leaf_ptr;
+                    stats.rewritten_store_sites += 1;
+                } else {
+                    patched.ops_mut()[2] = leaf_ptr;
+                    stats.rewritten_load_sites += 1;
+                }
+                new_body.push(patched);
+                continue;
+            }
+
+            if let Some(&(ptr_ty, ptr_id, addr_id, addr_ty, access_bytes)) = atomic_rewrites.get(&i)
+            {
+                let va_v2 = self.emit_addr_to_uvec2(&mut new_body, addr_id, addr_ty, 0)?;
+                let c_bytes = self.get_u32_const(access_bytes);
+                let call_res = self.alloc();
+                let bda = self.alloc();
+                let valid = self.alloc();
+                let atomic_lbl = self.alloc();
+                let miss_lbl = self.alloc();
+                let merge_lbl = self.alloc();
+
+                new_body.push(RawInst::fresh(
+                    OP_FUNCTION_CALL,
+                    &[
+                        self.ty_va_result,
+                        call_res,
+                        va_fn_id,
+                        va_v2,
+                        c_bytes,
+                        self.c_bool_true,
+                    ],
+                ));
+                new_body.push(RawInst::fresh(
+                    OP_COMPOSITE_EXTRACT,
+                    &[self.ty_v2u32, bda, call_res, 0],
+                ));
+                new_body.push(RawInst::fresh(
+                    OP_COMPOSITE_EXTRACT,
+                    &[self.ty_bool, valid, call_res, 1],
+                ));
+                new_body.push(RawInst::fresh(OP_SELECTION_MERGE, &[merge_lbl, 0]));
+                new_body.push(RawInst::fresh(
+                    OP_BRANCH_CONDITIONAL,
+                    &[valid, atomic_lbl, miss_lbl],
+                ));
+
+                new_body.push(RawInst::fresh(OP_LABEL, &[atomic_lbl]));
+                new_body.push(RawInst::fresh(OP_BITCAST, &[ptr_ty, ptr_id, bda]));
+                if is_void_atomic_op(op) {
+                    new_body.push(inst.clone());
+                    new_body.push(RawInst::fresh(OP_BRANCH, &[merge_lbl]));
+                    new_body.push(RawInst::fresh(OP_LABEL, &[miss_lbl]));
+                    new_body.push(RawInst::fresh(OP_BRANCH, &[merge_lbl]));
+                    new_body.push(RawInst::fresh(OP_LABEL, &[merge_lbl]));
+                } else {
+                    let res_ty = ops[0];
+                    let orig_res_id = ops[1];
+                    let atomic_tmp = self.alloc();
+                    let mut atomic_inst = inst.clone();
+                    atomic_inst.ops_mut()[1] = atomic_tmp;
+                    new_body.push(atomic_inst);
+                    new_body.push(RawInst::fresh(OP_BRANCH, &[merge_lbl]));
+                    new_body.push(RawInst::fresh(OP_LABEL, &[miss_lbl]));
+                    new_body.push(RawInst::fresh(OP_BRANCH, &[merge_lbl]));
+                    new_body.push(RawInst::fresh(OP_LABEL, &[merge_lbl]));
+                    let zero_c = self.get_zero_const_for_type(res_ty);
+                    new_body.push(RawInst::fresh(
+                        OP_PHI,
+                        &[
+                            res_ty,
+                            orig_res_id,
+                            atomic_tmp,
+                            atomic_lbl,
+                            zero_c,
+                            miss_lbl,
+                        ],
+                    ));
+                }
+                cur_emitted_lbl = merge_lbl;
+                orig_block_tail.insert(cur_orig_lbl, merge_lbl);
+                stats.rewritten_atomic_sites += 1;
+                continue;
+            }
+
+            if let Some(&(
+                ptr_ty,
+                ptr_id,
+                addr_id,
+                addr_ty,
+                access_bytes,
+                sel_merge_lbl,
+                cas_pre_lbl,
+                _hdr_lbl,
+                _loop_merge_lbl,
+            )) = cas_load_rewrites.get(&i)
+            {
+                let va_v2 = self.emit_addr_to_uvec2(&mut new_body, addr_id, addr_ty, 0)?;
+                let c_bytes = self.get_u32_const(access_bytes);
+                let call_res = self.alloc();
+                let bda = self.alloc();
+                let valid = self.alloc();
+                new_body.push(RawInst::fresh(
+                    OP_FUNCTION_CALL,
+                    &[
+                        self.ty_va_result,
+                        call_res,
+                        va_fn_id,
+                        va_v2,
+                        c_bytes,
+                        self.c_bool_true,
+                    ],
+                ));
+                new_body.push(RawInst::fresh(
+                    OP_COMPOSITE_EXTRACT,
+                    &[self.ty_v2u32, bda, call_res, 0],
+                ));
+                new_body.push(RawInst::fresh(
+                    OP_COMPOSITE_EXTRACT,
+                    &[self.ty_bool, valid, call_res, 1],
+                ));
+                new_body.push(RawInst::fresh(OP_SELECTION_MERGE, &[sel_merge_lbl, 0]));
+                new_body.push(RawInst::fresh(
+                    OP_BRANCH_CONDITIONAL,
+                    &[valid, cas_pre_lbl, sel_merge_lbl],
+                ));
+                new_body.push(RawInst::fresh(OP_LABEL, &[cas_pre_lbl]));
+                new_body.push(RawInst::fresh(OP_BITCAST, &[ptr_ty, ptr_id, bda]));
+                new_body.push(inst.clone());
+                cur_emitted_lbl = cas_pre_lbl;
+                stats.rewritten_atomic_sites += 1;
+                continue;
+            }
+
+            // Patch `OpLoopMerge` / `OpBranchConditional` inside CAS loops to target
+            // `cas_loop_merge_lbl` instead of `orig_loop_merge_lbl`.
+            let mut out_inst = inst.clone();
+            if op == OP_LOOP_MERGE
+                && ops.len() >= 2
+                && let Some(&(cas_loop_merge_lbl, _)) = cas_merge_splits.get(&ops[0])
+            {
+                out_inst.ops_mut()[0] = cas_loop_merge_lbl;
+            } else if op == OP_BRANCH_CONDITIONAL && ops.len() >= 3 {
+                if let Some(&(cas_loop_merge_lbl, _)) = cas_merge_splits.get(&ops[1]) {
+                    out_inst.ops_mut()[1] = cas_loop_merge_lbl;
+                }
+                if let Some(&(cas_loop_merge_lbl, _)) = cas_merge_splits.get(&ops[2]) {
+                    out_inst.ops_mut()[2] = cas_loop_merge_lbl;
+                }
+            }
+            if is_terminator_op(op) && cur_emitted_lbl != cur_orig_lbl {
+                orig_block_tail
+                    .entry(cur_orig_lbl)
+                    .or_insert(cur_emitted_lbl);
+            }
+            new_body.push(out_inst);
+        }
+
+        // Update incoming block labels on original `OpPhi` instructions after block splits.
+        let mut active_lbl = 0u32;
+        for inst in &mut new_body {
+            if inst.opcode() == OP_LABEL && inst.ops().len() == 1 {
+                active_lbl = inst.ops()[0];
+                continue;
+            }
+            if inst.opcode() == OP_PHI && inst.orig_start != usize::MAX {
+                let ops = inst.ops_mut();
+                let mut k = 3;
+                while k < ops.len() {
+                    let pred = ops[k];
+                    if let Some(&new_pred) = cas_phi_remaps.get(&(active_lbl, pred)) {
+                        ops[k] = new_pred;
+                    } else if let Some(&tail) = orig_block_tail.get(&pred) {
+                        ops[k] = tail;
+                    }
+                    k += 2;
+                }
+            }
+        }
+
+        self.funcs[f_idx].body = new_body;
+        Some(())
+    }
+
+    fn finish(self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(
+            SPIRV_HEADER_WORDS
+                + self.pre_annot.len() * 4
+                + self.annots.len() * 4
+                + self.types_consts_vars.len() * 4
+                + self.funcs.len() * 128,
+        );
+        out.push(self.header[0]);
+        out.push(self.header[1]);
+        out.push(self.header[2]);
+        out.push(self.next_id.max(self.header[3]));
+        out.push(self.header[4]);
+        for inst in self
+            .pre_annot
+            .into_iter()
+            .chain(self.annots)
+            .chain(self.types_consts_vars)
+        {
+            out.extend_from_slice(&inst.words);
+        }
+        for func in self.funcs {
+            out.extend_from_slice(&func.header.words);
+            for p in func.params {
+                out.extend_from_slice(&p.words);
+            }
+            for inst in func.body {
+                out.extend_from_slice(&inst.words);
+            }
+            out.extend_from_slice(&func.end.words);
+        }
+        out
+    }
+}
+
+/// Run the `#935` post-emission SPIR-V Guest-VA -> Host-BDA & `gantry_bvh_translate_va`
+/// translation pass on a compiled FSSM compute SPIR-V module.
+///
+/// - Already-rooted compute shaders without `gantry_bvh_translate_va` return
+///   [`FssmVaRewriteOutcome::NoOp`] (byte-identical zero-overhead fast path).
+/// - Unrooted compute shaders and/or shaders containing Gantry BV4's `gantry_bvh_translate_va`
+///   hook are rewritten to route every unrooted `PhysicalStorageBuffer` access and BVH node
+///   translation through one shared `DontInline` VA->BDA helper backed by `#934`'s 8-dword
+///   private `PushConstant` VA-table header.
+/// - Any unsupported, ambiguous, or escaping pointer consumer fails closed and returns
+///   [`FssmVaRewriteOutcome::LeftUnrewritten`] so `psb_analysis` refuses the dispatch safely.
+#[must_use]
+pub fn rewrite_fssm_compute_va_table(
+    words: &[u32],
+    root_params: &[RootParamMeta],
+) -> FssmVaRewriteOutcome {
+    let Some(parsed) = parse_spirv_module_for_meta(words) else {
+        return FssmVaRewriteOutcome::NoOp;
+    };
+    let Some(main_entry_id) = parsed
+        .main_entries
+        .iter()
+        .find_map(|&(model, id)| (model == EXEC_MODEL_GL_COMPUTE).then_some(id))
+    else {
+        return FssmVaRewriteOutcome::NoOp;
+    };
+
+    let (flags, site_plan) = analyze_psb_with_site_plan(
+        words,
+        &[main_entry_id],
+        &parsed.funcs,
+        &parsed.bool_types,
+        &parsed.int_types,
+        &parsed.int32_types,
+        &parsed.int64_types,
+        &parsed.float_types,
+        &parsed.float32_types,
+        &parsed.vec_types,
+        &parsed.struct_members,
+        &parsed.member_offsets,
+        &parsed.ptr_types,
+        &parsed.psb_ptr_types,
+        &parsed.pc_vars,
+        &parsed.const_u32_words,
+        &parsed.const_u64_words,
+        &parsed.const_ids,
+        &parsed.const_zero_ids,
+        &parsed.const_true_ids,
+        &parsed.const_false_ids,
+        &parsed.undef_ids,
+        Some(root_params),
+    );
+
+    let bvh_hook_fn_id =
+        find_default_bvh_va_hook(words, &parsed, main_entry_id, &site_plan.reachable_fns);
+
+    // 100% no-op fast path for all already-rooted FSSM shaders without `gantry_bvh_translate_va`.
+    if !flags.uses_unrooted_bda && bvh_hook_fn_id.is_none() {
+        return FssmVaRewriteOutcome::NoOp;
+    }
+
+    // Must have an unambiguous single `PushConstant` block matching `root_params`.
+    if parsed.pc_vars.len() != 1 {
+        return FssmVaRewriteOutcome::LeftUnrewritten;
+    }
+    let (&pc_var, &push_type) = parsed.pc_vars.iter().next().expect("checked len == 1");
+    let va_base = count_guest_root_block_members(root_params);
+    let Some(va_base_byte_offset) = compute_guest_root_block_byte_end(root_params) else {
+        return FssmVaRewriteOutcome::LeftUnrewritten;
+    };
+
+    // Exclude `bvh_helper`'s `bvh_hook`-derived `OpConvertUToPtr` sites from direct per-load
+    // rewriting (they are translated once per node by the replaced `gantry_bvh_translate_va` hook).
+    let mut bvh_excluded_sites: HashMap<u32, HashSet<u32>> = HashMap::new();
+    if let Some(hook_id) = bvh_hook_fn_id {
+        for f in &parsed.funcs {
+            if !site_plan.reachable_fns.contains(&f.id) || f.id == hook_id {
+                continue;
+            }
+            let derived = collect_bvh_hook_derived_converts(words, f, &parsed, hook_id);
+            if !derived.is_empty() {
+                bvh_excluded_sites.insert(f.id, derived);
+            }
+        }
+    }
+
+    // Partition helper functions with `param_sink_sites` into:
+    // - all-rooted (leave untouched),
+    // - all-unrooted (rewrite in place),
+    // - mixed rooted + unrooted (clone `H` -> `H_va` and redirect unrooted call sites).
+    let mut fn_sites_to_rewrite: HashMap<u32, HashSet<u32>> = HashMap::new();
+    for (&fn_id, sites) in &site_plan.direct_unrooted_sites {
+        let excluded = bvh_excluded_sites.get(&fn_id);
+        let filtered: HashSet<u32> = sites
+            .iter()
+            .copied()
+            .filter(|id| excluded.is_none_or(|ex| !ex.contains(id)))
+            .collect();
+        if !filtered.is_empty() {
+            fn_sites_to_rewrite
+                .entry(fn_id)
+                .or_default()
+                .extend(filtered);
+        }
+    }
+
+    // Collect all call sites targeting each helper with `param_sink_sites`.
+    // Map `callee_id -> Vec<(caller_fn_id, call_orig_start, is_rooted)>`.
+    let mut helper_call_classification: HashMap<u32, Vec<(u32, usize, bool)>> = HashMap::new();
+    for (&caller_id, calls) in &site_plan.call_sites {
+        for (call_start, callee_id, arg_origins) in calls {
+            let Some(sinks) = site_plan.param_sink_sites.get(callee_id) else {
+                continue;
+            };
+            let excluded = bvh_excluded_sites.get(callee_id);
+            let active_sinks: Vec<_> = sinks
+                .iter()
+                .filter(|(id, _)| excluded.is_none_or(|ex| !ex.contains(id)))
+                .collect();
+            if active_sinks.is_empty() {
+                continue;
+            }
+            let mut all_rooted = true;
+            for (_, cond) in &active_sinks {
+                let inst_cond = cond.instantiate(arg_origins);
+                if !inst_cond.is_true() {
+                    if !inst_cond.is_empty() {
+                        // Transitive multi-level param-dependent helper call -> fail closed.
+                        return FssmVaRewriteOutcome::LeftUnrewritten;
+                    }
+                    all_rooted = false;
+                }
+            }
+            helper_call_classification
+                .entry(*callee_id)
+                .or_default()
+                .push((caller_id, *call_start, all_rooted));
+        }
+    }
+
+    let Some(mut editor) = SpirvEditor::from_words(words, &parsed) else {
+        return FssmVaRewriteOutcome::LeftUnrewritten;
+    };
+
+    if editor
+        .augment_push_constant_block(pc_var, push_type, va_base, va_base_byte_offset)
+        .is_none()
+    {
+        return FssmVaRewriteOutcome::LeftUnrewritten;
+    }
+
+    let Some((va_fn_id, helper_words)) = editor.emit_va_translate_helper_fn(pc_var, va_base) else {
+        return FssmVaRewriteOutcome::LeftUnrewritten;
+    };
+
+    let mut stats = FssmVaRewriteStats {
+        helper_words,
+        original_words: words.len(),
+        ..FssmVaRewriteStats::default()
+    };
+
+    // Handle shared helper cloning / in-place param-sink rewriting.
+    let mut cloned_fn_sites: Vec<(u32, HashSet<u32>)> = Vec::new();
+    for (&callee_id, call_list) in &helper_call_classification {
+        let any_unrooted = call_list.iter().any(|&(_, _, rooted)| !rooted);
+        if !any_unrooted {
+            continue;
+        }
+        let any_rooted = call_list.iter().any(|&(_, _, rooted)| rooted);
+        let excluded = bvh_excluded_sites.get(&callee_id);
+        let param_sites: HashSet<u32> = site_plan.param_sink_sites[&callee_id]
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| excluded.is_none_or(|ex| !ex.contains(id)))
+            .collect();
+        if !any_rooted {
+            // Every caller is unrooted -> rewrite in place.
+            fn_sites_to_rewrite
+                .entry(callee_id)
+                .or_default()
+                .extend(param_sites);
+        } else {
+            // Mixed rooted + unrooted callers -> clone `callee_id` -> `cloned_id`, redirect ONLY
+            // unrooted call sites, and rewrite `param_sites` (+ any direct sites) in `cloned_id`.
+            let Some((cloned_id, remap)) = editor.clone_function(callee_id) else {
+                return FssmVaRewriteOutcome::LeftUnrewritten;
+            };
+            stats.cloned_helpers += 1;
+            let mut remapped_sites: HashSet<u32> = param_sites
+                .iter()
+                .filter_map(|id| remap.get(id).copied())
+                .collect();
+            if let Some(direct) = fn_sites_to_rewrite.get(&callee_id) {
+                remapped_sites.extend(direct.iter().filter_map(|id| remap.get(id).copied()));
+            }
+            cloned_fn_sites.push((cloned_id, remapped_sites));
+
+            // Redirect unrooted call sites in callers to `cloned_id`.
+            for &(caller_id, call_orig_start, rooted) in call_list {
+                if rooted {
+                    continue;
+                }
+                let Some(f) = editor.funcs.iter_mut().find(|f| f.id() == caller_id) else {
+                    return FssmVaRewriteOutcome::LeftUnrewritten;
+                };
+                let Some(call_inst) = f.body.iter_mut().find(|inst| {
+                    inst.orig_start == call_orig_start && inst.opcode() == OP_FUNCTION_CALL
+                }) else {
+                    return FssmVaRewriteOutcome::LeftUnrewritten;
+                };
+                call_inst.ops_mut()[2] = cloned_id;
+            }
+        }
+    }
+
+    // Replace `gantry_bvh_translate_va` hook body if present.
+    if let Some(hook_id) = bvh_hook_fn_id {
+        if editor.replace_bvh_va_hook_body(hook_id, va_fn_id).is_none() {
+            return FssmVaRewriteOutcome::LeftUnrewritten;
+        }
+        stats.bvh_hook_replaced = true;
+    }
+
+    // Rewrite all collected unrooted sites in original and cloned functions.
+    let mut all_targets: Vec<(u32, HashSet<u32>)> = fn_sites_to_rewrite.into_iter().collect();
+    all_targets.extend(cloned_fn_sites);
+    all_targets.sort_by_key(|(fn_id, _)| *fn_id);
+    for (fn_id, sites) in all_targets {
+        if editor
+            .rewrite_unrooted_sites_in_func(fn_id, &sites, va_fn_id, &mut stats)
+            .is_none()
+        {
+            return FssmVaRewriteOutcome::LeftUnrewritten;
+        }
+    }
+
+    let out_words = editor.finish();
+    stats.rewritten_words = out_words.len();
+
+    // Fail-closed self-verification through the independent structural verifier (`va_table_guard`
+    // + `psb_analysis`): NEVER emit a module that would fail admission or remain unrooted!
+    let verified = parse_compute_spirv_meta_with_roots(&out_words, Some(root_params));
+    if verified.uses_unrooted_bda
+        || verified.uses_unguarded_psb_bitcast
+        || !verified.uses_va_translated_bda
+    {
+        return FssmVaRewriteOutcome::LeftUnrewritten;
+    }
+
+    FssmVaRewriteOutcome::Rewritten {
+        words: out_words,
+        stats,
+    }
+}

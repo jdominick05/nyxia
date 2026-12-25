@@ -271,6 +271,7 @@ pub(crate) fn translate_graphics_with_stage(
         force_sampler_table: ps_has_table,
         inline_sampler_base_offset: Some(vs_base_offset),
         param_widths: ps_for_vs_pw,
+        ..ShaderCompileOptions::default()
     };
     let vs_started = trace_on.then(Instant::now);
     let vs_compiled = match ctx
@@ -367,6 +368,7 @@ pub(crate) fn translate_graphics_with_stage(
             force_sampler_table: ps_has_table || retry_force_sampler,
             inline_sampler_base_offset: None,
             param_widths: retry_param_widths.or(ps_initial_pw),
+            ..ShaderCompileOptions::default()
         };
         let compiled = match ctx
             .shader_cache
