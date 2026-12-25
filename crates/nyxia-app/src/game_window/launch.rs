@@ -1,0 +1,340 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nyxia_d3d12::trace::{GpuExecutionMilestonesSnapshot, snapshot_gpu_execution_milestones};
+use nyxia_d3d12::{FssmEmitCounters, fssm_emit_counters};
+
+use crate::boot_cli::{
+    BootStage, FirstNonBlackFrameDumpOutcome, FirstNonBlackFrameDumper, LateFrameDumpOutcome,
+    LateFrameDumper, fssm_summary_delta, host_resources_summary_from_stats,
+    milestones_summary_from_snapshot, upload_flush_summary_from_snapshot,
+};
+use crate::boot_summary::{
+    BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootGpuMilestonesSummary, BootHleSummary,
+    BootProbeStatus, BootProbeSummary, DStorageSummary, ExecuteIndirectSummary,
+    FssmShaderCompilationSummary, GpuRuntimeKind, HostResourcesSummary,
+    ResourceMemoryProfileSummary, UploadFlushSummary, Wave67StderrTelemetry, XboxExtSlotSummary,
+    dstorage_telemetry_delta, emit_wave67_telemetry_stderr, write_summary_json,
+    xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
+};
+use crate::runtime::{LaunchSessionTelemetry, RuntimeState};
+use crate::ui::TitleWindowSession;
+
+/// CLI parameters for `--launch <PATH>` forwarded into the live GUI on startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchRequest {
+    pub path: PathBuf,
+    pub entry: Option<String>,
+    pub device: Option<usize>,
+    pub validation: bool,
+    pub fullscreen: bool,
+    pub timeout_ms: Option<u64>,
+    pub trace_hle: bool,
+    pub probe_summary_json: Option<PathBuf>,
+    pub dump_first_nonblack_frame: Option<PathBuf>,
+    pub dump_last_frame: Option<PathBuf>,
+    pub dump_frame_at: Vec<(u64, PathBuf)>,
+}
+
+/// Per-window capture, timeout, and summary state attached only to `--launch` sessions.
+pub struct CliLaunchState {
+    pub timeout_ms: Option<u64>,
+    pub trace_hle: bool,
+    pub probe_summary_json: Option<PathBuf>,
+    nonblack_dumper: Option<FirstNonBlackFrameDumper>,
+    nonblack_spawn_error: Option<String>,
+    late_dumper: Option<LateFrameDumper>,
+    late_spawn_error: Option<String>,
+    baseline_milestones: GpuExecutionMilestonesSnapshot,
+    baseline_fssm: FssmEmitCounters,
+    baseline_upload_flush: nyxia_d3d12::trace::UploadFlushSnapshot,
+    baseline_resource_memory_profile: nyxia_d3d12::trace::ResourceMemoryProfileSnapshot,
+    baseline_execute_indirect: nyxia_d3d12::trace::ExecuteIndirectTelemetrySnapshot,
+    baseline_xbox_ext_slots: Vec<nyxia_d3d12::cmdlist::XboxExtSlotStat>,
+    baseline_dstorage: nyxia_hle::dstorage::DStorageTelemetrySnapshot,
+    finalized: bool,
+}
+
+impl CliLaunchState {
+    /// Construct launch capture state, spawning frame-dump watchers only when requested so
+    /// native zero-readback presentation remains undisturbed by default.
+    #[must_use]
+    pub fn from_request(req: &LaunchRequest, frame_sink: Arc<nyxia_d3d12::FrameSink>) -> Self {
+        let mut nonblack_dumper = None;
+        let mut nonblack_spawn_error = None;
+        if let Some(path) = &req.dump_first_nonblack_frame {
+            match FirstNonBlackFrameDumper::spawn(Arc::clone(&frame_sink), path.clone()) {
+                Ok(dumper) => nonblack_dumper = Some(dumper),
+                Err(_) => {
+                    nonblack_spawn_error =
+                        Some("--dump-first-nonblack-frame watcher spawn failed".to_string());
+                }
+            }
+        }
+
+        let mut late_dumper = None;
+        let mut late_spawn_error = None;
+        if req.dump_last_frame.is_some() || !req.dump_frame_at.is_empty() {
+            match LateFrameDumper::spawn(
+                Arc::clone(&frame_sink),
+                req.dump_last_frame.clone(),
+                req.dump_frame_at.clone(),
+            ) {
+                Ok(dumper) => late_dumper = Some(dumper),
+                Err(_) => {
+                    late_spawn_error = Some("late-frame dump watcher spawn failed".to_string());
+                }
+            }
+        }
+
+        Self {
+            timeout_ms: req.timeout_ms,
+            trace_hle: req.trace_hle,
+            probe_summary_json: req.probe_summary_json.clone(),
+            nonblack_dumper,
+            nonblack_spawn_error,
+            late_dumper,
+            late_spawn_error,
+            baseline_milestones: snapshot_gpu_execution_milestones(),
+            baseline_fssm: fssm_emit_counters(),
+            baseline_upload_flush: nyxia_d3d12::trace::snapshot_upload_flush_stats(),
+            baseline_resource_memory_profile: nyxia_d3d12::trace::resource_memory_profile_snapshot(
+            ),
+            baseline_execute_indirect: nyxia_d3d12::trace::snapshot_execute_indirect_telemetry(),
+            baseline_xbox_ext_slots: nyxia_d3d12::cmdlist::snapshot_xbox_cmdlist_ext_slot_stats(),
+            baseline_dstorage: nyxia_hle::dstorage::dstorage_telemetry_snapshot(),
+            finalized: false,
+        }
+    }
+}
+
+/// Build a privacy-safe [`BootProbeSummary`] from a completed `--launch` GUI session.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_launch_probe_summary(
+    timed_out: bool,
+    timeout_ms: Option<u64>,
+    elapsed_ms: u64,
+    runtime_state: &RuntimeState,
+    telemetry: &LaunchSessionTelemetry,
+    trace_hle: bool,
+    recent_calls_retained: usize,
+    frames_presented: u64,
+    nonblack_outcome: &FirstNonBlackFrameDumpOutcome,
+    late_outcome: &LateFrameDumpOutcome,
+    gpu_milestones: BootGpuMilestonesSummary,
+    host_resources: Option<HostResourcesSummary>,
+    fssm_shader_compilation: FssmShaderCompilationSummary,
+    upload_flush: UploadFlushSummary,
+    resource_memory_profile: ResourceMemoryProfileSummary,
+    execute_indirect: ExecuteIndirectSummary,
+    xbox_cmdlist_ext_slots: Vec<XboxExtSlotSummary>,
+    dstorage: DStorageSummary,
+) -> BootProbeSummary {
+    let status = if timed_out {
+        BootProbeStatus::Timeout
+    } else if telemetry.faulted {
+        BootProbeStatus::Faulted
+    } else if matches!(
+        runtime_state,
+        RuntimeState::Failed(_) | RuntimeState::Diagnostics(_)
+    ) {
+        BootProbeStatus::Error
+    } else {
+        BootProbeStatus::Exited
+    };
+    let gpu_runtime = if telemetry.gpu_initialized {
+        GpuRuntimeKind::Vulkan13
+    } else {
+        GpuRuntimeKind::Unknown
+    };
+    BootProbeSummary {
+        schema_version: BOOT_SUMMARY_SCHEMA_VERSION,
+        stage: BootStage::Entry,
+        status,
+        exit_code: telemetry.exit_code,
+        timeout_ms: timeout_ms.unwrap_or(0),
+        elapsed_ms,
+        entry: telemetry.resolved_entry.clone(),
+        gpu_runtime,
+        faults: telemetry.faults,
+        hle: BootHleSummary {
+            trace_requested: trace_hle,
+            recent_calls_retained,
+        },
+        d3d12: BootD3d12Summary {
+            trace_enabled: std::env::var_os(crate::boot_summary::D3D12_TRACE_ENV).is_some(),
+        },
+        frames_presented: frames_presented
+            .max(nonblack_outcome.frames_presented)
+            .max(late_outcome.frames_presented),
+        first_frame_dumped: false,
+        first_frame_dimensions: None,
+        first_nonblack_frame_dumped: nonblack_outcome.first_nonblack_frame_dumped,
+        first_nonblack_frame_dimensions: nonblack_outcome.first_nonblack_frame_dimensions,
+        first_nonblack_frame_index: nonblack_outcome.first_nonblack_frame_index,
+        last_frame_dumped: late_outcome.last_frame_dumped,
+        last_frame_dimensions: late_outcome.last_frame_dimensions,
+        last_frame_index: late_outcome.last_frame_index,
+        frame_at_dumps: late_outcome.summary_entries(),
+        gpu_milestones,
+        host_resources,
+        fssm_shader_compilation,
+        upload_flush,
+        resource_memory_profile,
+        execute_indirect,
+        xbox_cmdlist_ext_slots,
+        dstorage,
+        pipeline_cache: telemetry.pipeline_cache_summary.clone(),
+        shader_cache: telemetry.shader_cache_summary.clone(),
+        vk_pipeline_feedback: telemetry.vk_pipeline_feedback,
+    }
+}
+
+/// Bounded wait for in-flight cache saves during `--launch` close/timeout teardown.
+///
+/// `CacheSaverSlots::flush_and_wait` returns immediately via condvar once any active teardown
+/// owner and in-flight flushes complete, so small or fast saves exit without waiting for this full
+/// budget. The larger bound allows multi-GiB `VkPipelineCache` writes (including pre-flush GPU
+/// handle reclamation and atomic `sync_all()` persistence) to finish cleanly instead of abandoning
+/// them mid-write on CLI exit (at the explicit tradeoff that a stuck flush delays exit by up to
+/// 120 seconds).
+pub(crate) const CLI_LAUNCH_CACHE_FLUSH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Idempotently stop a `--launch` session, flush caches and readbacks, finalize requested PNG
+/// dumps, and write `--probe-summary-json` when configured.
+///
+/// Safe to invoke from window close, `Shift+Tab -> Return to library`, `--timeout-ms` expiry,
+/// or `NyxiaApp::drop`; subsequent calls on an already-finalized session are no-ops.
+pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_out: bool) {
+    let Some(cli_state) = win.launch_cli.as_mut() else {
+        win.session.stop();
+        return;
+    };
+    if cli_state.finalized {
+        return;
+    }
+    cli_state.finalized = true;
+
+    let runtime_state = win
+        .session
+        .state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let host_resources = win
+        .session
+        .resource_stats()
+        .map(host_resources_summary_from_stats);
+
+    // Stop new presents and drain completed async readbacks before revoking the host GPU.
+    win.session.frame_sink.request_stop();
+    win.session.frame_sink.flush_pending_readbacks();
+    win.session.stop();
+    let _ = win.session.wait_for_teardown(Duration::from_secs(5));
+    let _ = win.session.flush_caches(CLI_LAUNCH_CACHE_FLUSH_TIMEOUT);
+
+    let nonblack_outcome = if let Some(mut dumper) = cli_state.nonblack_dumper.take() {
+        let mut res = dumper.finish();
+        if res.error.is_none() {
+            res.error = cli_state.nonblack_spawn_error.clone();
+        }
+        res
+    } else {
+        FirstNonBlackFrameDumpOutcome {
+            frames_presented: win.session.frame_sink.frame_count(),
+            error: cli_state.nonblack_spawn_error.clone(),
+            ..FirstNonBlackFrameDumpOutcome::default()
+        }
+    };
+    if let Some(err) = &nonblack_outcome.error {
+        eprintln!("[nyxia-launch] warning: {err}");
+    }
+
+    let late_outcome = if let Some(mut dumper) = cli_state.late_dumper.take() {
+        dumper.finish()
+    } else {
+        LateFrameDumpOutcome {
+            frames_presented: win.session.frame_sink.frame_count(),
+            last_frame_error: cli_state.late_spawn_error.clone(),
+            ..LateFrameDumpOutcome::default()
+        }
+    };
+    if let Some(err) = &late_outcome.last_frame_error {
+        eprintln!("[nyxia-launch] warning: {err}");
+    }
+    for entry in &late_outcome.frame_at {
+        if let Some(err) = &entry.error {
+            eprintln!(
+                "[nyxia-launch] warning: --dump-frame-at target={} failed: {err}",
+                entry.target_frame
+            );
+        }
+    }
+
+    let d3d12_trace_enabled = nyxia_d3d12::trace::d3d12_trace_enabled();
+    let hle_trace_enabled = cli_state.trace_hle || nyxia_hle::hle_trace_stderr_enabled();
+    if cli_state.probe_summary_json.is_some() || d3d12_trace_enabled || hle_trace_enabled {
+        let delta_upload_flush = nyxia_d3d12::trace::snapshot_upload_flush_stats()
+            .saturating_sub(cli_state.baseline_upload_flush);
+        let delta_resource_memory_profile = nyxia_d3d12::trace::resource_memory_profile_snapshot()
+            .saturating_sub(cli_state.baseline_resource_memory_profile);
+        let delta_execute_indirect = nyxia_d3d12::trace::snapshot_execute_indirect_telemetry()
+            .saturating_sub(cli_state.baseline_execute_indirect);
+        let after_xbox_ext_slots = nyxia_d3d12::cmdlist::snapshot_xbox_cmdlist_ext_slot_stats();
+        let delta_xbox_ext_slots =
+            xbox_ext_slot_stats_delta(&after_xbox_ext_slots, &cli_state.baseline_xbox_ext_slots);
+        let after_dstorage = nyxia_hle::dstorage::dstorage_telemetry_snapshot();
+        let delta_dstorage =
+            dstorage_telemetry_delta(&after_dstorage, &cli_state.baseline_dstorage);
+
+        if let Some(summary_path) = cli_state.probe_summary_json.as_deref() {
+            let elapsed_ms = u64::try_from(win.session.session_started_at().elapsed().as_millis())
+                .unwrap_or(u64::MAX);
+            let telemetry = win.session.telemetry_snapshot();
+            let milestones = milestones_summary_from_snapshot(
+                snapshot_gpu_execution_milestones().saturating_sub(cli_state.baseline_milestones),
+            );
+            let fssm = fssm_summary_delta(fssm_emit_counters(), cli_state.baseline_fssm);
+            let upload_flush = upload_flush_summary_from_snapshot(delta_upload_flush);
+            let resource_memory_profile =
+                ResourceMemoryProfileSummary::from_snapshot(delta_resource_memory_profile);
+            let execute_indirect = ExecuteIndirectSummary::from_snapshot(delta_execute_indirect);
+            let xbox_cmdlist_ext_slots = xbox_ext_slot_summaries_from_stats(&delta_xbox_ext_slots);
+            let dstorage = DStorageSummary::from_snapshot(&delta_dstorage);
+            let recent_calls_retained = nyxia_hle::recent_hle_calls(usize::MAX).len();
+            let summary = build_launch_probe_summary(
+                timed_out,
+                cli_state.timeout_ms,
+                elapsed_ms,
+                &runtime_state,
+                &telemetry,
+                cli_state.trace_hle,
+                recent_calls_retained,
+                win.session.frame_sink.frame_count(),
+                &nonblack_outcome,
+                &late_outcome,
+                milestones,
+                host_resources,
+                fssm,
+                upload_flush,
+                resource_memory_profile,
+                execute_indirect,
+                xbox_cmdlist_ext_slots,
+                dstorage,
+            );
+            if write_summary_json(summary_path, &summary).is_err() {
+                eprintln!("[nyxia-launch] warning: failed to write --probe-summary-json");
+            }
+        }
+
+        let stderr_telemetry = Wave67StderrTelemetry {
+            upload_flush: delta_upload_flush,
+            resource_memory_profile: delta_resource_memory_profile,
+            execute_indirect: delta_execute_indirect,
+            xbox_ext_slots: delta_xbox_ext_slots,
+            dstorage: delta_dstorage,
+        };
+        emit_wave67_telemetry_stderr(&stderr_telemetry, d3d12_trace_enabled, hle_trace_enabled);
+    }
+}
