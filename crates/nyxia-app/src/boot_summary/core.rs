@@ -1,0 +1,313 @@
+use serde::{Deserialize, Serialize};
+
+/// Environment variable that enables bounded `nyxia-d3d12` stderr trace lines (presence-only).
+pub(crate) const D3D12_TRACE_ENV: &str = "NYXIA_TRACE_D3D12";
+/// Schema version emitted in `--probe-summary-json` files.
+pub(crate) const BOOT_SUMMARY_SCHEMA_VERSION: u32 = 1;
+
+/// Presentation mode for `--boot-probe` stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BootVerbosity {
+    /// Existing full report, byte-for-byte unchanged.
+    Normal,
+    /// Single machine-parseable `[nyxia-boot]` status line.
+    Quiet,
+    /// Full report plus one appended `[nyxia-boot] diagnostic ...` footer line.
+    Verbose,
+}
+
+/// Stable terminal status identifier for boot-probe summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum BootProbeStatus {
+    /// `--stage map` completed after mapping modules and clean shutdown.
+    MapOk,
+    /// `--stage init` completed and cleanly detached modules.
+    InitOk,
+    /// `--stage entry` completed with a guest exit code.
+    Exited,
+    /// `--stage entry` timed out before the guest worker returned an exit code.
+    Timeout,
+    /// `--stage entry` recovered from an unhandled OS exception on a guest RIP.
+    Faulted,
+    /// The probe returned an error before reaching a completed terminal state.
+    Error,
+}
+
+impl BootProbeStatus {
+    /// Return the exact status token used in JSON and `[nyxia-boot]` stdout lines.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            BootProbeStatus::MapOk => "MAP_OK",
+            BootProbeStatus::InitOk => "INIT_OK",
+            BootProbeStatus::Exited => "EXITED",
+            BootProbeStatus::Timeout => "TIMEOUT",
+            BootProbeStatus::Faulted => "FAULTED",
+            BootProbeStatus::Error => "ERROR",
+        }
+    }
+}
+
+/// Privacy-safe classification of the GPU runtime outcome for a boot probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum GpuRuntimeKind {
+    /// Vulkan 1.3 runtime was initialized successfully.
+    #[serde(rename = "vulkan_1_3")]
+    Vulkan13,
+    /// Vulkan was unavailable and the probe fell back to CPU-only HLE mode.
+    #[serde(rename = "cpu_only_hle")]
+    CpuOnlyHle,
+    /// `--stage map` skips GPU runtime initialization entirely.
+    #[serde(rename = "skipped_map_stage")]
+    SkippedMapStage,
+    /// GPU runtime outcome is unknown (for example, an error occurred before it was determined).
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+impl GpuRuntimeKind {
+    /// Return the exact `snake_case` token used in JSON and `[nyxia-boot]` stdout lines.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            GpuRuntimeKind::Vulkan13 => "vulkan_1_3",
+            GpuRuntimeKind::CpuOnlyHle => "cpu_only_hle",
+            GpuRuntimeKind::SkippedMapStage => "skipped_map_stage",
+            GpuRuntimeKind::Unknown => "unknown",
+        }
+    }
+}
+
+/// Fault counters captured from the diagnostic VEH for a boot probe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BootFaultSummary {
+    /// Host/external fatal guest-context faults claimed/logged by VEH (capped at 4).
+    pub(crate) host_fault_logs: u32,
+    /// Recognized VEH faults at guest module addresses.
+    pub(crate) guest_faults: u32,
+    /// Subset of `guest_faults` whose exception code is `EXCEPTION_BREAKPOINT`.
+    pub(crate) guest_breakpoints: u32,
+}
+
+/// HLE trace summary fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BootHleSummary {
+    /// Whether `--trace-hle` was requested for the probe.
+    pub(crate) trace_requested: bool,
+    /// Number of entries retained in the bounded process-global HLE ring at probe completion.
+    pub(crate) recent_calls_retained: usize,
+}
+
+/// D3D12 trace summary fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BootD3d12Summary {
+    /// Effective `NYXIA_TRACE_D3D12` presence after CLI env setup.
+    pub(crate) trace_enabled: bool,
+}
+
+/// GPU execution milestone counters captured during a boot probe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BootGpuMilestonesSummary {
+    /// Number of compute pipeline state objects created successfully.
+    pub(crate) successful_compute_psos: u64,
+    /// Number of graphics pipeline state objects created successfully (including mesh PSOs).
+    pub(crate) successful_graphics_psos: u64,
+    /// Number of MS-only mesh pipeline state objects created successfully.
+    #[serde(default)]
+    pub(crate) successful_mesh_psos: u64,
+    /// Number of recorded compute dispatches that succeeded on the host command list.
+    pub(crate) compute_dispatches: u64,
+    /// Number of recorded draw and indexed-draw calls that succeeded on the host command list.
+    pub(crate) draw_calls: u64,
+    /// Number of non-empty `ExecuteCommandLists` submissions attempted on the host queue.
+    pub(crate) command_list_submissions: u64,
+    /// Host-accepted `ExecuteCommandLists` submissions (`HostGpu::submit` returned `Ok(())`).
+    ///
+    /// Not fence-retired GPU executions; deliberately excludes fence signal/wait submits and
+    /// staging-readback submits so `completed_gpu_submissions <= command_list_submissions` holds.
+    pub(crate) completed_gpu_submissions: u64,
+    /// Frames presented via `IDXGISwapChain3::Present`/`Present1` or `CommandQueueState::present_resource`.
+    pub(crate) presented_frames: u64,
+    /// Number of `DrawInstanced` / `DrawIndexedInstanced` calls entered.
+    #[serde(default)]
+    pub(crate) draw_calls_attempted: u64,
+    /// Number of `DrawInstanced` / `DrawIndexedInstanced` calls rejected or returning a host error.
+    #[serde(default)]
+    pub(crate) draw_calls_rejected: u64,
+    /// Number of `Dispatch` calls entered.
+    #[serde(default)]
+    pub(crate) compute_dispatches_attempted: u64,
+    /// Number of `Dispatch` calls rejected or returning a host error.
+    #[serde(default)]
+    pub(crate) compute_dispatches_rejected: u64,
+    /// Number of `ExecuteIndirect` calls entered.
+    #[serde(default)]
+    pub(crate) execute_indirect_calls: u64,
+    /// Number of `ClearRenderTargetView` calls that succeeded on the host command list.
+    #[serde(default)]
+    pub(crate) render_target_clears: u64,
+    /// Number of command-list `Close` calls that returned `E_INVALIDARG` or `E_FAIL`.
+    #[serde(default)]
+    pub(crate) cmdlist_close_errors: u64,
+    /// Number of command-list `Reset` / `ResetX` calls that returned `E_INVALIDARG` or `E_FAIL`.
+    #[serde(default)]
+    pub(crate) cmdlist_reset_errors: u64,
+    /// Number of Xbox-origin `PipelineKind::Unavailable` fallback PSOs created.
+    #[serde(default)]
+    pub(crate) unavailable_psos_created: u64,
+    /// Number of draw calls (including indirect draws) cleanly skipped under an unavailable PSO.
+    #[serde(default)]
+    pub(crate) unavailable_pso_draws_skipped: u64,
+    /// Number of compute dispatches (including indirect dispatches) cleanly skipped under an unavailable PSO.
+    #[serde(default)]
+    pub(crate) unavailable_pso_dispatches_skipped: u64,
+    /// Number of unrooted-BDA compute dispatches cleanly skipped by the Xbox guard.
+    #[serde(default)]
+    pub(crate) inline_va_dispatches_skipped: u64,
+    /// Number of unrooted-BDA graphics draws cleanly skipped by the Xbox guard.
+    #[serde(default)]
+    pub(crate) inline_va_draws_skipped: u64,
+    /// Number of rooted compute dispatches with unbounded `OpBitcast -> PhysicalStorageBuffer`
+    /// cleanly skipped by the Xbox guard.
+    #[serde(default)]
+    pub(crate) unbounded_psb_bitcast_dispatches_skipped: u64,
+    /// Number of rooted graphics draws with unbounded `OpBitcast -> PhysicalStorageBuffer`
+    /// cleanly skipped by the Xbox guard.
+    #[serde(default)]
+    pub(crate) unbounded_psb_bitcast_draws_skipped: u64,
+    /// Total `CreatePipelineState` / graphics PSO stream rejections recorded (always-on).
+    #[serde(default)]
+    pub(crate) pso_stream_rejects: u64,
+    /// `CreatePipelineState` rejections for non-empty `AS`/`MS` mesh-stage subobjects (`24`/`25`).
+    #[serde(default)]
+    pub(crate) pso_stream_rejects_mesh_stage: u64,
+    /// `CreatePipelineState` rejections for MS-only mesh streams (e.g. host lacks `mesh_shaders`).
+    #[serde(default)]
+    pub(crate) pso_stream_rejects_mesh_only: u64,
+    /// `CreatePipelineState` rejections for AS+MS or AS-only streams (`E_NOTIMPL`).
+    #[serde(default)]
+    pub(crate) pso_stream_rejects_amp_mesh: u64,
+    /// `CreatePipelineState` rejections for `unsupported_depth_bounds`.
+    #[serde(default)]
+    pub(crate) pso_stream_rejects_depth_bounds: u64,
+    /// `CreatePipelineState` / graphics PSO rejections for `missing_ps`.
+    #[serde(default)]
+    pub(crate) pso_stream_rejects_missing_ps: u64,
+    /// Count of distinct MS bytecode digests seen at `CreatePipelineState` (bounded; count only).
+    #[serde(default)]
+    pub(crate) mesh_pso_unique_ms_hashes: u64,
+    /// Count of distinct AS bytecode digests seen at `CreatePipelineState` (bounded; count only).
+    #[serde(default)]
+    pub(crate) mesh_pso_unique_as_hashes: u64,
+    /// Number of `SetPipelineState` binds targeting a mesh PSO (live or unavailable).
+    #[serde(default)]
+    pub(crate) mesh_pso_binds: u64,
+    /// Number of `ExecuteIndirect(DispatchMesh)` draws recorded.
+    #[serde(default)]
+    pub(crate) mesh_draws_recorded: u64,
+    /// Number of `ExecuteIndirect(DispatchMesh)` draws skipped or rejected.
+    #[serde(default)]
+    pub(crate) mesh_draws_skipped: u64,
+    /// Microseconds spent translating guest shader bytecode to SPIR-V inside `Create*PipelineState` for graphics PSOs (includes shader-cache hits).
+    #[serde(default)]
+    pub(crate) shader_translate_us_graphics: u64,
+    /// Microseconds spent translating guest shader bytecode to SPIR-V inside `Create*PipelineState` for mesh PSOs (includes shader-cache hits).
+    #[serde(default)]
+    pub(crate) shader_translate_us_mesh: u64,
+    /// Microseconds spent translating guest shader bytecode to SPIR-V inside `Create*PipelineState` for compute PSOs (includes shader-cache hits).
+    #[serde(default)]
+    pub(crate) shader_translate_us_compute: u64,
+    /// Microseconds spent inside host Vulkan pipeline creation for graphics PSOs (eager at `Create*` or on demand at first bind).
+    #[serde(default)]
+    pub(crate) host_pipeline_create_us_graphics: u64,
+    /// Microseconds spent inside host Vulkan pipeline creation for mesh PSOs (eager at `Create*` or on demand at first bind).
+    #[serde(default)]
+    pub(crate) host_pipeline_create_us_mesh: u64,
+    /// Microseconds spent inside host Vulkan pipeline creation for compute PSOs (eager at `Create*` or on demand at first bind).
+    #[serde(default)]
+    pub(crate) host_pipeline_create_us_compute: u64,
+    /// Successful guest `Create*PipelineState` calls returning a live graphics PSO (independent of host materialization).
+    #[serde(default)]
+    pub(crate) pso_created_total_graphics: u64,
+    /// Successful guest `Create*PipelineState` calls returning a live mesh PSO (independent of host materialization).
+    #[serde(default)]
+    pub(crate) pso_created_total_mesh: u64,
+    /// Successful guest `Create*PipelineState` calls returning a live compute PSO (independent of host materialization).
+    #[serde(default)]
+    pub(crate) pso_created_total_compute: u64,
+    /// Distinct canonical graphics pipeline templates created (canonical-registry misses).
+    #[serde(default)]
+    pub(crate) pso_unique_canonical_graphics: u64,
+    /// Distinct canonical mesh pipeline templates created (canonical-registry misses).
+    #[serde(default)]
+    pub(crate) pso_unique_canonical_mesh: u64,
+    /// Distinct canonical compute pipeline templates created (canonical-registry misses).
+    #[serde(default)]
+    pub(crate) pso_unique_canonical_compute: u64,
+    /// Host pipeline objects created for graphics PSOs (one per materialized topology variant).
+    #[serde(default)]
+    pub(crate) pso_materialized_graphics: u64,
+    /// Host pipeline objects created for mesh PSOs (one per materialized topology variant).
+    #[serde(default)]
+    pub(crate) pso_materialized_mesh: u64,
+    /// Host pipeline objects created for compute PSOs (one per materialized topology variant).
+    #[serde(default)]
+    pub(crate) pso_materialized_compute: u64,
+    /// Distinct graphics templates/PSOs bound at least once.
+    #[serde(default)]
+    pub(crate) pso_bound_unique_graphics: u64,
+    /// Distinct mesh templates/PSOs bound at least once.
+    #[serde(default)]
+    pub(crate) pso_bound_unique_mesh: u64,
+    /// Distinct compute templates/PSOs bound at least once.
+    #[serde(default)]
+    pub(crate) pso_bound_unique_compute: u64,
+    /// Host pipeline materializations performed on demand at first bind/draw.
+    #[serde(default)]
+    pub(crate) pso_demand_compile_count: u64,
+    /// Total caller-observed demand-compile stall in microseconds.
+    #[serde(default)]
+    pub(crate) pso_demand_compile_us_total: u64,
+    /// Largest caller-observed demand-compile stall in microseconds.
+    #[serde(default)]
+    pub(crate) pso_demand_compile_us_max: u64,
+    /// Log2 microsecond histogram of demand-compile stalls (bucket i is [2^i, 2^(i+1)) us;
+    /// the last bucket is unbounded) for computing first-use stall percentiles.
+    #[serde(default)]
+    pub(crate) pso_demand_compile_hist_buckets: [u64; 24],
+    /// Deferred host materialization failures latched as command-list recording errors.
+    #[serde(default)]
+    pub(crate) pso_deferred_create_errors: u64,
+    /// Background prewarm jobs accepted into the bounded queue.
+    #[serde(default)]
+    pub(crate) pso_prewarm_enqueued: u64,
+    /// Background prewarm jobs that led a host pipeline compile.
+    #[serde(default)]
+    pub(crate) pso_prewarm_completed: u64,
+    /// Prewarm requests that found the pipeline already materialized or in flight (coalesced).
+    #[serde(default)]
+    pub(crate) pso_prewarm_deduped_or_already_ready: u64,
+    /// Prewarm requests dropped because the bounded queue was full or shut down.
+    #[serde(default)]
+    pub(crate) pso_prewarm_dropped: u64,
+    /// Prewarm jobs whose host compile failed.
+    #[serde(default)]
+    pub(crate) pso_prewarm_failed: u64,
+    /// Persistent usage-journal entries loaded at device attach (count only).
+    #[serde(default)]
+    pub(crate) usage_journal_loaded: u64,
+    /// Newly created canonical templates the usage journal had a record for.
+    #[serde(default)]
+    pub(crate) usage_journal_matched_on_create: u64,
+    /// Journal-driven prewarm jobs accepted into the bounded queue.
+    #[serde(default)]
+    pub(crate) usage_journal_prewarm_enqueued: u64,
+    /// Journal-prewarmed pipelines already compiled when first bound.
+    #[serde(default)]
+    pub(crate) usage_journal_prewarmed_before_bind: u64,
+    /// Journal-prewarmed pipelines compiled but not (yet) bound (live gauge).
+    #[serde(default)]
+    pub(crate) usage_journal_prewarmed_unused: u64,
+    /// Demand compiles of pipelines the loaded (non-empty) journal did not predict.
+    #[serde(default)]
+    pub(crate) usage_journal_unexpected_demand_compiles: u64,
+}
