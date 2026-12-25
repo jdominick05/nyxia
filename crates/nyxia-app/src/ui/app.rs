@@ -38,7 +38,7 @@ impl NyxiaApp {
 
         let config_feedback = match &config_status {
             ConfigStorageStatus::InMemoryFallback { reason, .. } => {
-                Some(Err(format!("In-memory defaults ({reason})")))
+                Some(Err(format!("Using in-memory defaults ({reason})")))
             }
             _ => None,
         };
@@ -412,7 +412,7 @@ impl NyxiaApp {
                     path,
                     reason: err.clone(),
                 };
-                self.config_feedback = Some(Err(format!("In-memory only: {err}")));
+                self.config_feedback = Some(Err(format!("Using in-memory defaults: {err}")));
             }
         }
     }

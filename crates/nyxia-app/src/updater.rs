@@ -321,7 +321,7 @@ pub fn select_latest_release(
 pub fn check_for_updates_blocking(include_prereleases: bool) -> Result<UpdateCheckOutcome, String> {
     let installed_str = version::comparison_version();
     let installed = SemVer::parse(installed_str)
-        .ok_or_else(|| format!("Invalid installed version `{installed_str}`"))?;
+        .ok_or_else(|| format!("Invalid installed version \"{installed_str}\"."))?;
 
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(8)))
@@ -357,7 +357,7 @@ fn format_ureq_error(err: &ureq::Error) -> String {
         }
         ureq::Error::StatusCode(code) => format!("GitHub Releases returned HTTP {code}."),
         ureq::Error::Timeout(_) => {
-            "Update check timed out after 8s. Check your network connection.".to_string()
+            "Update check timed out after 8 seconds. Check your network connection.".to_string()
         }
         _ => format!("Unable to reach GitHub Releases: {err}"),
     }
@@ -590,14 +590,21 @@ impl Sha256 {
 
 /// Compute the lowercase hex SHA-256 digest of a file by streaming 64 KiB chunks.
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path)
-        .map_err(|e| format!("Failed to open `{}` for SHA-256: {e}", path.display()))?;
+    let mut file = File::open(path).map_err(|e| {
+        format!(
+            "Failed to open \"{}\" for SHA-256 verification: {e}",
+            path.display()
+        )
+    })?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; SHA256_CHUNK_SIZE];
     loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("Failed to read `{}` for SHA-256: {e}", path.display()))?;
+        let n = file.read(&mut buf).map_err(|e| {
+            format!(
+                "Failed to read \"{}\" for SHA-256 verification: {e}",
+                path.display()
+            )
+        })?;
         if n == 0 {
             break;
         }
@@ -638,7 +645,7 @@ pub fn parse_sha256sums_for_asset(sums_text: &str, asset_filename: &str) -> Resu
     }
 
     Err(format!(
-        "Asset `{asset_filename}` not found in SHA256SUMS.txt."
+        "Asset \"{asset_filename}\" not found in SHA256SUMS.txt."
     ))
 }
 
@@ -853,7 +860,7 @@ pub fn apply_update_in_place(
 fn validate_release_download_url(url: &str) -> Result<(), String> {
     if !url.starts_with(RELEASES_DOWNLOAD_PREFIX) {
         return Err(format!(
-            "Untrusted release download URL `{url}` (must start with {RELEASES_DOWNLOAD_PREFIX})."
+            "Untrusted release download URL \"{url}\" (must start with {RELEASES_DOWNLOAD_PREFIX})."
         ));
     }
     validate_https_url(url).map(|_| ())
@@ -863,7 +870,7 @@ fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
     let probe_path = dir.join(format!(".nyxia-write-probe-{}", std::process::id()));
     let mut file = File::create(&probe_path).map_err(|e| {
         format!(
-            "Install directory `{}` is not writable ({e}). Move Nyxia to a user-writable folder.",
+            "Install directory \"{}\" is not writable ({e}). Move Nyxia to a user-writable folder.",
             dir.display()
         )
     })?;
@@ -871,7 +878,7 @@ fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
         .and_then(|()| file.flush())
         .map_err(|e| {
             format!(
-                "Failed writing permission probe in `{}`: {e}",
+                "Failed to write permission probe in \"{}\": {e}",
                 dir.display()
             )
         })?;
@@ -894,7 +901,7 @@ fn download_file_with_progress(
         .and_then(|s| s.trim().parse::<u64>().ok());
 
     let mut out = File::create(dest_path)
-        .map_err(|e| format!("Failed to create `{}`: {e}", dest_path.display()))?;
+        .map_err(|e| format!("Failed to create \"{}\": {e}", dest_path.display()))?;
     let mut reader = response.body_mut().as_reader();
     let mut buf = vec![0u8; SHA256_CHUNK_SIZE];
     let mut downloaded: u64 = 0;
@@ -907,7 +914,7 @@ fn download_file_with_progress(
             break;
         }
         out.write_all(&buf[..n])
-            .map_err(|e| format!("Failed writing downloaded archive: {e}"))?;
+            .map_err(|e| format!("Failed to write downloaded archive: {e}"))?;
         downloaded = downloaded.saturating_add(n as u64);
         let pct_text = match total_bytes {
             Some(total) if total > 0 => {
@@ -924,7 +931,7 @@ fn download_file_with_progress(
         });
     }
     out.flush()
-        .map_err(|e| format!("Failed flushing downloaded archive: {e}"))?;
+        .map_err(|e| format!("Failed to flush downloaded archive: {e}"))?;
     Ok(())
 }
 
@@ -953,9 +960,12 @@ fn extract_archive(archive_path: &Path, extracted_dir: &Path) -> Result<(), Stri
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let code = output
+            .status
+            .code()
+            .map_or_else(|| "unknown".to_string(), |c| c.to_string());
         return Err(format!(
-            "Archive extraction failed (exit {:?}): {}",
-            output.status.code(),
+            "Archive extraction failed (exit code {code}): {}",
             stderr.trim()
         ));
     }
@@ -965,7 +975,7 @@ fn extract_archive(archive_path: &Path, extracted_dir: &Path) -> Result<(), Stri
 fn validate_extracted_tree(root: &Path) -> Result<(), String> {
     let canon_root = fs::canonicalize(root).map_err(|e| {
         format!(
-            "Failed to canonicalize staging root `{}`: {e}",
+            "Failed to canonicalize staging root \"{}\": {e}",
             root.display()
         )
     })?;
@@ -975,37 +985,45 @@ fn validate_extracted_tree(root: &Path) -> Result<(), String> {
 fn validate_extracted_tree_inner(canon_root: &Path, dir: &Path) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| {
         format!(
-            "Failed to inspect extracted directory `{}`: {e}",
+            "Failed to inspect extracted directory \"{}\": {e}",
             dir.display()
         )
     })?;
     for entry_res in entries {
-        let entry = entry_res
-            .map_err(|e| format!("Failed to read extracted entry in `{}`: {e}", dir.display()))?;
+        let entry = entry_res.map_err(|e| {
+            format!(
+                "Failed to read extracted entry in \"{}\": {e}",
+                dir.display()
+            )
+        })?;
         let file_name = entry.file_name();
         let name_str = file_name.to_string_lossy();
         if name_str == "." || name_str == ".." || name_str.contains('/') || name_str.contains('\\')
         {
-            return Err(format!("Unsafe extracted entry name `{name_str}`."));
+            return Err(format!("Unsafe extracted entry name \"{name_str}\"."));
         }
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("Failed to stat extracted entry `{}`: {e}", path.display()))?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            format!(
+                "Failed to inspect extracted entry \"{}\": {e}",
+                path.display()
+            )
+        })?;
         if meta.file_type().is_symlink() {
             return Err(format!(
-                "Refusing symlink `{}` inside extracted update archive.",
+                "Refusing symlink \"{}\" inside extracted update archive.",
                 path.display()
             ));
         }
         let canon_entry = fs::canonicalize(&path).map_err(|e| {
             format!(
-                "Failed to canonicalize extracted entry `{}`: {e}",
+                "Failed to canonicalize extracted entry \"{}\": {e}",
                 path.display()
             )
         })?;
         if !canon_entry.starts_with(canon_root) {
             return Err(format!(
-                "Extracted entry `{}` escapes staging directory.",
+                "Extracted entry \"{}\" escapes staging directory.",
                 path.display()
             ));
         }
@@ -1031,7 +1049,7 @@ fn locate_package_root(extracted_dir: &Path, exe_filename: &str) -> Result<PathB
     }
 
     Err(format!(
-        "Extracted release archive does not contain `{exe_filename}`."
+        "Extracted release archive does not contain \"{exe_filename}\"."
     ))
 }
 
@@ -1042,12 +1060,12 @@ fn install_from_extracted_package(package_root: &Path, target_exe: &Path) -> Res
     let exe_name = target_exe
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| "Target executable has invalid filename.".to_string())?;
+        .ok_or_else(|| "Target executable has an invalid filename.".to_string())?;
 
     let new_exe = package_root.join(exe_name);
     if !new_exe.is_file() {
         return Err(format!(
-            "Extracted package is missing `{}`.",
+            "Extracted package is missing \"{}\".",
             new_exe.display()
         ));
     }
@@ -1090,7 +1108,7 @@ fn replace_running_executable(new_exe: &Path, target_exe: &Path) -> Result<(), S
     let exe_name = target_exe
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| "Target executable has invalid filename.".to_string())?;
+        .ok_or_else(|| "Target executable has an invalid filename.".to_string())?;
 
     #[cfg(windows)]
     {
@@ -1099,7 +1117,7 @@ fn replace_running_executable(new_exe: &Path, target_exe: &Path) -> Result<(), S
             && err.kind() != io::ErrorKind::NotFound
         {
             return Err(format!(
-                "Failed to remove previous backup `{}`: {err}",
+                "Failed to remove previous backup \"{}\": {err}",
                 old_backup.display()
             ));
         }
@@ -1108,7 +1126,7 @@ fn replace_running_executable(new_exe: &Path, target_exe: &Path) -> Result<(), S
         if had_existing {
             fs::rename(target_exe, &old_backup).map_err(|e| {
                 format!(
-                    "Failed to rename running executable `{}` -> `{}`: {e}",
+                    "Failed to rename running executable \"{}\" -> \"{}\": {e}",
                     target_exe.display(),
                     old_backup.display()
                 )
@@ -1120,7 +1138,7 @@ fn replace_running_executable(new_exe: &Path, target_exe: &Path) -> Result<(), S
                 let _ = fs::rename(&old_backup, target_exe);
             }
             return Err(format!(
-                "Failed to copy new executable to `{}`: {copy_err}",
+                "Failed to copy new executable to \"{}\": {copy_err}",
                 target_exe.display()
             ));
         }
@@ -1132,7 +1150,7 @@ fn replace_running_executable(new_exe: &Path, target_exe: &Path) -> Result<(), S
         let staged_new = exe_dir.join(format!(".{exe_name}.new"));
         fs::copy(new_exe, &staged_new).map_err(|e| {
             format!(
-                "Failed to stage new executable `{}`: {e}",
+                "Failed to stage new executable \"{}\": {e}",
                 staged_new.display()
             )
         })?;
@@ -1143,7 +1161,7 @@ fn replace_running_executable(new_exe: &Path, target_exe: &Path) -> Result<(), S
             if let Err(e) = fs::set_permissions(&staged_new, perms) {
                 let _ = fs::remove_file(&staged_new);
                 return Err(format!(
-                    "Failed to set executable permissions on `{}`: {e}",
+                    "Failed to set executable permissions on \"{}\": {e}",
                     staged_new.display()
                 ));
             }
@@ -1151,7 +1169,7 @@ fn replace_running_executable(new_exe: &Path, target_exe: &Path) -> Result<(), S
         if let Err(e) = fs::rename(&staged_new, target_exe) {
             let _ = fs::remove_file(&staged_new);
             return Err(format!(
-                "Failed to atomically replace `{}`: {e}",
+                "Failed to atomically replace \"{}\": {e}",
                 target_exe.display()
             ));
         }
@@ -1161,30 +1179,36 @@ fn replace_running_executable(new_exe: &Path, target_exe: &Path) -> Result<(), S
 
 fn install_companion_file(src: &Path, dst: &Path, executable: bool) -> Result<(), String> {
     let Some(parent) = dst.parent() else {
-        return Err(format!("Companion path `{}` has no parent.", dst.display()));
+        return Err(format!(
+            "Companion path \"{}\" has no parent.",
+            dst.display()
+        ));
     };
     fs::create_dir_all(parent)
-        .map_err(|e| format!("Failed to create directory `{}`: {e}", parent.display()))?;
+        .map_err(|e| format!("Failed to create directory \"{}\": {e}", parent.display()))?;
     let file_name = dst
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| format!("Invalid companion filename `{}`.", dst.display()))?;
+        .ok_or_else(|| format!("Invalid companion filename \"{}\".", dst.display()))?;
     let tmp = parent.join(format!(".{file_name}.tmp"));
-    fs::copy(src, &tmp).map_err(|e| format!("Failed to stage `{}`: {e}", dst.display()))?;
+    fs::copy(src, &tmp).map_err(|e| format!("Failed to stage \"{}\": {e}", dst.display()))?;
     #[cfg(unix)]
     if executable {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o755);
         if let Err(e) = fs::set_permissions(&tmp, perms) {
             let _ = fs::remove_file(&tmp);
-            return Err(format!("Failed to chmod `{}`: {e}", tmp.display()));
+            return Err(format!(
+                "Failed to set permissions on \"{}\": {e}",
+                tmp.display()
+            ));
         }
     }
     #[cfg(not(unix))]
     let _ = executable;
     if let Err(e) = fs::rename(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed to install `{}`: {e}", dst.display()));
+        return Err(format!("Failed to install \"{}\": {e}", dst.display()));
     }
     Ok(())
 }

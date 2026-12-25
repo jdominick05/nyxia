@@ -241,7 +241,7 @@ pub(super) fn render_job_progress_card(ui: &mut Ui, palette: &ThemePalette, job:
                     palette.accent,
                 ),
                 Some(JobCompletion::Cancelled) => (
-                    "CANCELLED",
+                    "CANCELED",
                     palette.badge_warn_bg,
                     palette.badge_warn_fg,
                     palette.badge_warn_border,
@@ -321,8 +321,9 @@ pub(super) fn render_job_progress_card(ui: &mut Ui, palette: &ThemePalette, job:
                 "ETA",
                 &job.eta_text,
                 &format!(
-                    "{} / {} files",
-                    job.snapshot.files_done, job.snapshot.files_total
+                    "{} / {}",
+                    job.snapshot.files_done,
+                    library::format_count(job.snapshot.files_total, "file", "files")
                 ),
                 false,
             );

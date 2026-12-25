@@ -41,11 +41,11 @@ pub(crate) use vfs::{
 )]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BootStage {
-    /// Map all modules, apply relocations and eager/delay IATs, and verify `.pdata` spans without running guest code.
+    /// Map all modules, apply relocations and eager/delay IATs, and verify .pdata spans without running guest code.
     Map,
-    /// Map modules and execute static TLS callbacks and `DllMain(DLL_PROCESS_ATTACH)` / `DLL_PROCESS_DETACH`.
+    /// Map modules and execute static TLS callbacks and DllMain(DLL_PROCESS_ATTACH) / DLL_PROCESS_DETACH.
     Init,
-    /// Run `Init` and invoke the guest entry point on a timeout-bounded worker thread.
+    /// Run the init stage and invoke the guest entry point on a timeout-bounded worker thread.
     Entry,
 }
 

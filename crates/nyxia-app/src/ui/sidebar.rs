@@ -57,16 +57,16 @@ impl NyxiaApp {
                     ui,
                     palette,
                     Tab::Library,
-                    "Game Library",
-                    "Browse .szvd & folders",
+                    "Game library",
+                    "Browse archives & folders",
                 );
                 ui.add_space(4.0);
                 self.nav_button(
                     ui,
                     palette,
                     Tab::Packer,
-                    ".szvd Packer",
-                    "Compress, delta & verify",
+                    ".szvd packer",
+                    "Pack, delta & verify",
                 );
                 ui.add_space(4.0);
                 self.nav_button(
@@ -92,9 +92,9 @@ impl NyxiaApp {
                     ui.add_space(6.0);
 
                     let toggle_label = if self.config.theme.is_dark() {
-                        "Switch to Light Theme"
+                        "Switch to light theme"
                     } else {
-                        "Switch to Dark Theme"
+                        "Switch to dark theme"
                     };
                     if ui
                         .add(
