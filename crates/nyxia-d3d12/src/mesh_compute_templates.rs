@@ -960,6 +960,13 @@ impl ComputePipelineTemplate {
         self.resolved().and_then(|r| r.meta)
     }
 
+    /// BLAKE3 digest of the raw guest compute shader bytecode (or SPIR-V words for born-resolved
+    /// templates). Deterministic across runs for RT PSO allow/deny filtering and timestamp reports.
+    #[must_use]
+    pub fn shader_digest(&self) -> [u8; 32] {
+        self.cs_raw_digest
+    }
+
     /// Compiled SPIR-V words, once resolved.
     #[must_use]
     pub fn cs_words(&self) -> Option<Arc<Vec<u32>>> {

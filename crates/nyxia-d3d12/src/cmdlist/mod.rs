@@ -308,6 +308,10 @@ pub struct CommandListState {
     /// Device-scoped GPU VA->BDA table owner (`#933`) synchronized before VA-translated compute
     /// dispatches (`#934`).
     pub va_table: Option<Arc<GpuVaTableOwner>>,
+    /// Device-scoped RT stage gate, PSO allow/deny filter, and timestamp enable flag (`#937`).
+    pub rt_control: Arc<crate::rt_control::RtControlState>,
+    /// Optional device-scoped internal RT GPU timestamp collector (`#937`).
+    pub rt_timestamps: Option<Arc<crate::rt_control::RtTimestampCollector>>,
     /// True for Xbox-origin command lists (fail-closed guest-VA translation).
     is_xbox: bool,
     recording: Mutex<Recording>,
@@ -408,6 +412,35 @@ impl CommandListState {
         };
         for upload in uploads {
             upload.commit_after_submit();
+        }
+    }
+
+    /// Return whether this command list carries recorded internal RT GPU timestamp slots
+    /// awaiting submission fence tracking (`#937`).
+    pub(crate) fn has_recorded_rt_timestamps(&self) -> bool {
+        !self
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recorded_rt_timestamps
+            .is_empty()
+    }
+
+    /// Transition recorded RT GPU timestamp slots into `InFlight` tied to `(reaper, ticket)`
+    /// strictly AFTER `HostGpu::submit` succeeds.
+    pub(crate) fn commit_rt_timestamps_for_submit(
+        &self,
+        reaper: &Arc<crate::queue::ScratchBufferReaper>,
+        ticket: u64,
+    ) {
+        let recorded: Vec<crate::rt_control::RecordedRtTimestamp> = {
+            let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut guard.recorded_rt_timestamps)
+        };
+        if !recorded.is_empty()
+            && let Some(collector) = self.rt_timestamps.as_ref()
+        {
+            collector.commit_submitted_slots(recorded, reaper, ticket);
         }
     }
 
@@ -797,13 +830,14 @@ impl Drop for CommandListState {
         if this != 0 {
             unregister_cmdlist(this as *mut c_void);
         }
-        let (segs, pending, inline_blocks, was_submitted, mut retire_tickets) = {
+        let (segs, pending, inline_blocks, was_submitted, mut retire_tickets, unsubmitted_rt_ts) = {
             let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
             let segs: Vec<Segment> = guard.segments.drain(..).collect();
             let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
             let inline_blocks: Vec<InlineUploadBlock> =
                 std::mem::take(&mut guard.inline_upload_blocks);
             let retire_tickets = std::mem::take(&mut guard.scratch_retire_tickets);
+            let unsubmitted_rt_ts = std::mem::take(&mut guard.recorded_rt_timestamps);
             guard.pending_b4g4r4a4_readbacks.clear();
             guard.pending_xbox_texture_transitions.clear();
             guard.pending_texture_state_transitions.clear();
@@ -821,8 +855,15 @@ impl Drop for CommandListState {
                 inline_blocks,
                 guard.submitted_since_reset,
                 retire_tickets,
+                unsubmitted_rt_ts,
             )
         };
+        if !unsubmitted_rt_ts.is_empty()
+            && let Some(collector) = self.rt_timestamps.as_ref()
+            && (!was_submitted || self.host.wait_idle().is_ok())
+        {
+            collector.release_unsubmitted_slots(&unsubmitted_rt_ts);
+        }
         for seg in segs {
             self.host.destroy_command_list(seg.id);
         }
@@ -953,6 +994,8 @@ pub fn new_command_list_with_reaper(
         deferred_host_handle_reaper,
         None,
         None,
+        Arc::new(crate::rt_control::RtControlState::from_env()),
+        None,
         list_type,
         initial_pso,
     )
@@ -960,6 +1003,7 @@ pub fn new_command_list_with_reaper(
 
 /// Create a new desktop `ID3D12GraphicsCommandList` sharing the device's
 /// [`DeferredHostHandleReaper`] and [`crate::resource::DeviceTimeline`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn new_command_list_with_reaper_and_timeline(
     host: Arc<dyn HostGpu>,
     descriptors: Arc<DescriptorRegistry>,
@@ -967,6 +1011,8 @@ pub(crate) fn new_command_list_with_reaper_and_timeline(
     deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
     device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
     va_table: Option<Arc<GpuVaTableOwner>>,
+    rt_control: Arc<crate::rt_control::RtControlState>,
+    rt_timestamps: Option<Arc<crate::rt_control::RtTimestampCollector>>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
@@ -980,6 +1026,8 @@ pub(crate) fn new_command_list_with_reaper_and_timeline(
         deferred_host_handle_reaper,
         device_timeline,
         va_table,
+        rt_control,
+        rt_timestamps,
         list_type,
         initial_pso,
         false,
@@ -1081,6 +1129,8 @@ pub fn new_xbox_command_list_with_uma_allocator_and_reaper(
         deferred_host_handle_reaper,
         None,
         None,
+        Arc::new(crate::rt_control::RtControlState::from_env()),
+        None,
         list_type,
         initial_pso,
     )
@@ -1099,6 +1149,8 @@ pub(crate) fn new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
     deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
     device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
     va_table: Option<Arc<GpuVaTableOwner>>,
+    rt_control: Arc<crate::rt_control::RtControlState>,
+    rt_timestamps: Option<Arc<crate::rt_control::RtTimestampCollector>>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
@@ -1124,6 +1176,8 @@ pub(crate) fn new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
         deferred_host_handle_reaper,
         device_timeline,
         va_table,
+        rt_control,
+        rt_timestamps,
         list_type,
         initial_pso,
         true,
@@ -1141,6 +1195,8 @@ fn new_command_list_with_vtbl(
     deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
     device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
     va_table: Option<Arc<GpuVaTableOwner>>,
+    rt_control: Arc<crate::rt_control::RtControlState>,
+    rt_timestamps: Option<Arc<crate::rt_control::RtTimestampCollector>>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
     is_xbox: bool,
@@ -1156,6 +1212,8 @@ fn new_command_list_with_vtbl(
         deferred_host_handle_reaper,
         device_timeline,
         va_table,
+        rt_control,
+        rt_timestamps,
         list_type,
         initial_pso,
         is_xbox,
@@ -1174,6 +1232,8 @@ fn new_command_list_with_vtbl_and_allocator(
     deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
     device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
     va_table: Option<Arc<GpuVaTableOwner>>,
+    rt_control: Arc<crate::rt_control::RtControlState>,
+    rt_timestamps: Option<Arc<crate::rt_control::RtTimestampCollector>>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
     is_xbox: bool,
@@ -1221,7 +1281,10 @@ fn new_command_list_with_vtbl_and_allocator(
         compute_workgroup_size: [1, 1, 1],
         compute_pso_uses_unrooted_bda: false,
         compute_pso_uses_va_translated_bda: false,
+        compute_pso_uses_bvh_software_traversal: false,
+        compute_pso_shader_digest: None,
         compute_pso_va_table_root_param: None,
+        recorded_rt_timestamps: Vec::new(),
         pending_va_table_uploads: Vec::new(),
         last_va_table_binding: None,
         bound_va_table_state: None,
@@ -1274,6 +1337,8 @@ fn new_command_list_with_vtbl_and_allocator(
             uma_importer,
             resource_allocator,
             va_table,
+            rt_control,
+            rt_timestamps,
             is_xbox,
             recording: Mutex::new(rec),
             com_this: AtomicUsize::new(0),
@@ -1421,7 +1486,14 @@ unsafe fn cmd_reset_inner(
             waited_idle = true;
         }
     }
-    let (drained, drained_inline, retire_tickets, submitted_without_tickets, begin_err) = {
+    let (
+        drained,
+        drained_inline,
+        retire_tickets,
+        submitted_without_tickets,
+        unsubmitted_rt_ts,
+        begin_err,
+    ) = {
         let mut rec = obj
             .state
             .recording
@@ -1470,6 +1542,7 @@ unsafe fn cmd_reset_inner(
         let drained_inline: Vec<InlineUploadBlock> = std::mem::take(&mut rec.inline_upload_blocks);
         let retire_tickets = std::mem::take(&mut rec.scratch_retire_tickets);
         let submitted_without_tickets = rec.submitted_since_reset && retire_tickets.is_empty();
+        let unsubmitted_rt_ts = std::mem::take(&mut rec.recorded_rt_timestamps);
         rec.pending_b4g4r4a4_readbacks.clear();
         rec.pending_xbox_texture_transitions.clear();
         rec.pending_texture_state_transitions.clear();
@@ -1498,6 +1571,8 @@ unsafe fn cmd_reset_inner(
             rec.compute_workgroup_size = [1, 1, 1];
             rec.compute_pso_uses_unrooted_bda = false;
             rec.compute_pso_uses_va_translated_bda = false;
+            rec.compute_pso_uses_bvh_software_traversal = false;
+            rec.compute_pso_shader_digest = None;
             rec.compute_pso_va_table_root_param = None;
             rec.bound_va_table_state = None;
             rec.compute_pso_uses_unguarded_psb_bitcast = false;
@@ -1543,9 +1618,16 @@ unsafe fn cmd_reset_inner(
             drained_inline,
             retire_tickets,
             submitted_without_tickets,
+            unsubmitted_rt_ts,
             begin_err,
         )
     };
+    if !unsubmitted_rt_ts.is_empty()
+        && let Some(collector) = obj.state.rt_timestamps.as_ref()
+        && (!submitted_without_tickets || waited_idle || obj.state.host.wait_idle().is_ok())
+    {
+        collector.release_unsubmitted_slots(&unsubmitted_rt_ts);
+    }
     for block in drained_inline {
         obj.state.buffer_addrs.remove_by_id(block.buf_id);
         block.destroy_after_quiesce(&*obj.state.host);
@@ -1612,6 +1694,8 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.compute_workgroup_size = [1, 1, 1];
         rec.compute_pso_uses_unrooted_bda = false;
         rec.compute_pso_uses_va_translated_bda = false;
+        rec.compute_pso_uses_bvh_software_traversal = false;
+        rec.compute_pso_shader_digest = None;
         rec.compute_pso_va_table_root_param = None;
         rec.bound_va_table_state = None;
         rec.compute_pso_uses_unguarded_psb_bitcast = false;

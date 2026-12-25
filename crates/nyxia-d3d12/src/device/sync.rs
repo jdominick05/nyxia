@@ -75,6 +75,8 @@ pub(super) unsafe extern "win64" fn dev_create_command_queue(
         dev.state.virtual_allocation_query.clone(),
     );
     q.state.set_frame_pacer(Some(Arc::clone(&dev.state.frame_pacer)));
+    q.state
+        .set_rt_timestamps(Some(Arc::clone(&dev.state.rt_timestamps)));
     return_com_interface(q, riid, pp_command_queue)
 }
 }
@@ -129,6 +131,8 @@ pub(super) unsafe extern "win64" fn dev_create_command_list(
             Arc::clone(&dev.state.deferred_host_handle_reaper),
             Some(Arc::clone(&dev.state.device_timeline)),
             Some(Arc::clone(&dev.state.va_table)),
+            Arc::clone(&dev.state.rt_control),
+            Some(Arc::clone(&dev.state.rt_timestamps)),
             ty,
             initial_state,
         ),
@@ -142,6 +146,8 @@ pub(super) unsafe extern "win64" fn dev_create_command_list(
             Arc::clone(&dev.state.deferred_host_handle_reaper),
             Some(Arc::clone(&dev.state.device_timeline)),
             Some(Arc::clone(&dev.state.va_table)),
+            Arc::clone(&dev.state.rt_control),
+            Some(Arc::clone(&dev.state.rt_timestamps)),
             ty,
             initial_state,
         ),

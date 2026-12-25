@@ -831,6 +831,11 @@ pub(super) fn finalize_capture(
 
     drop(readback);
 
+    let rt_timestamps = if crate::rt_control::rt_timestamps_env_enabled() {
+        Some(crate::rt_control::snapshot_global_rt_timestamps())
+    } else {
+        None
+    };
     let report = FrameInspectReport {
         start_frame: cap.start_frame,
         end_frame,
@@ -847,6 +852,7 @@ pub(super) fn finalize_capture(
         pass_boundary_samples,
         descriptor_slot_samples,
         buffer_samples,
+        rt_timestamps,
     };
 
     if dir_ok {

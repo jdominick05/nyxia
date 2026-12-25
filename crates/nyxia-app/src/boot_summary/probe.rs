@@ -12,7 +12,9 @@ use super::resources::{
     FssmShaderCompilationSummary, HostResourcesSummary, ResourceMemoryProfileSummary,
     UploadFlushSummary,
 };
-use super::telemetry::{PipelineCacheSummary, ShaderCacheSummary, VkPipelineFeedbackSummary};
+use super::telemetry::{
+    PipelineCacheSummary, RtTimestampsSummary, ShaderCacheSummary, VkPipelineFeedbackSummary,
+};
 use super::timeline::{PhaseTimersSummary, TimeToFirst3dSummary};
 
 /// Privacy-safe summary entry for a single `--dump-frame-at <FRAME=PATH>` target.
@@ -35,7 +37,7 @@ pub(crate) struct FrameAtDumpSummary {
 /// Field declaration order is the JSON serialization order. The summary intentionally contains
 /// only fixed enum tokens, requested numeric inputs, the VFS-internal entry path, counters, and
 /// elapsed time; no host paths, error strings, adapter names, addresses, handles, or raw logs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct BootProbeSummary {
     /// Summary schema version (`BOOT_SUMMARY_SCHEMA_VERSION`).
     pub(crate) schema_version: u32,
@@ -130,6 +132,9 @@ pub(crate) struct BootProbeSummary {
     /// Additive bounded phase timers for DirectStorage (`nyxia-hle`) and D3D12 (`nyxia-d3d12`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) phase_timers: Option<PhaseTimersSummary>,
+    /// Opt-in internal per-pass RT GPU timestamp summary (`NYXIA_RT_TIMESTAMPS=1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rt_timestamps: Option<RtTimestampsSummary>,
 }
 
 impl BootProbeSummary {
@@ -181,6 +186,7 @@ impl BootProbeSummary {
             vk_pipeline_feedback: None,
             time_to_first_3d: None,
             phase_timers: None,
+            rt_timestamps: None,
         }
     }
 }

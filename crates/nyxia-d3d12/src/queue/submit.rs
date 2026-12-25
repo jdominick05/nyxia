@@ -396,11 +396,15 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             || validated_lists
                 .iter()
                 .any(|cl| cl.state.has_pending_va_table_uploads());
+        let any_rt_timestamps = validated_lists
+            .iter()
+            .any(|cl| cl.state.has_recorded_rt_timestamps());
         let needs_worker = !pending_bop_writes.is_empty()
             || !pending_uma_copies.is_empty()
             || !pending_query_resolves.is_empty();
         let needs_timeline = any_scratch
             || any_va_uploads
+            || any_rt_timestamps
             || needs_worker
             || !pending_rbs.is_empty()
             || obj.state.upload_tracker.has_device_timeline();
@@ -510,6 +514,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     for cl in &validated_lists {
                         cl.state
                             .transition_recording_epoch_to_submitted(&tl.reaper, ticket);
+                        cl.state.commit_rt_timestamps_for_submit(&tl.reaper, ticket);
                     }
                     // Publish any device-local VA->BDA table uploads strictly AFTER
                     // `HostGpu::submit` succeeds and the submission ticket is recorded (`#933`
@@ -576,6 +581,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     let reaper = Arc::clone(&tl.reaper);
                     drop(tl_guard);
                     reaper.reap_completed();
+                    obj.state.harvest_rt_timestamps();
                     obj.state.upload_tracker.reap_deferred(&*obj.state.host);
                     crate::trace::record_completed_gpu_submission();
                     trace_queue_submit_ok(
@@ -647,6 +653,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 // Reap any previously retired scratch buffers whose submission ticket has
                 // already completed, even when this submission carries no scratch buffers itself.
                 obj.state.maybe_reap_scratch();
+                obj.state.harvest_rt_timestamps();
                 // `HostGpu::submit` is asynchronous: this records a host-accepted submission,
                 // not yet confirmed retired on the GPU via a timeline fence wait (`wait_fence`
                 // lives in `fence.rs` and `dxgi.rs` `StagingReadback`).

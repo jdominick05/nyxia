@@ -298,6 +298,34 @@ impl Recording {
         pso_ordinal: Option<u64>,
         reason: &'static str,
     ) {
+        self.record_frame_inspect_skip_inner(class, pso_ordinal, reason, None, None);
+    }
+
+    pub(in crate::cmdlist) fn record_frame_inspect_rt_skip(
+        &mut self,
+        class: &'static str,
+        pso_ordinal: Option<u64>,
+        reason: &'static str,
+        pso_hash: String,
+        rt_kind: &'static str,
+    ) {
+        self.record_frame_inspect_skip_inner(
+            class,
+            pso_ordinal,
+            reason,
+            Some(pso_hash),
+            Some(rt_kind),
+        );
+    }
+
+    fn record_frame_inspect_skip_inner(
+        &mut self,
+        class: &'static str,
+        pso_ordinal: Option<u64>,
+        reason: &'static str,
+        pso_hash: Option<String>,
+        rt_kind: Option<&'static str>,
+    ) {
         let local_pass_index = self.current_local_pass_index();
         if self.local_skip_events.len() < 4096 {
             let replay_op_index = u32::try_from(
@@ -325,10 +353,104 @@ impl Recording {
                     class,
                     pso_ordinal,
                     reason,
+                    pso_hash,
+                    rt_kind,
                     local_pass_index,
                     replay_op_index,
                     bound_uav_views,
                 });
+        }
+    }
+
+    /// Begin bracketing one executed `uses_va_translated_bda` compute dispatch with internal
+    /// GPU timestamps when `rt_control.timestamps_enabled()` and `host.features().timestamps`.
+    ///
+    /// Zero-cost when disabled (single atomic load, zero allocations, zero host calls).
+    pub(in crate::cmdlist) fn begin_rt_dispatch_timestamp(
+        &mut self,
+        rt_control: &crate::rt_control::RtControlState,
+        rt_timestamps: Option<&Arc<crate::rt_control::RtTimestampCollector>>,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+    ) -> Option<crate::rt_control::AcquiredRtTimestampSlot> {
+        if !self.compute_pso_uses_va_translated_bda || !rt_control.timestamps_enabled() {
+            return None;
+        }
+        let collector = rt_timestamps?;
+        let slot = collector.try_acquire_slot()?;
+        let range = gantry_host_api::query::QueryRange::new(slot.heap, slot.begin_query, 2);
+        if host.reset_queries(cmd, range).is_err() {
+            collector.release_unsubmitted_slot(slot.slot_index);
+            collector.record_dropped(1);
+            return None;
+        }
+        if host
+            .write_timestamp(cmd, slot.heap, slot.begin_query)
+            .is_err()
+        {
+            // `reset_queries` already referenced this slot on `cmd`: retain it as untagged so
+            // it still awaits fence completion before reuse without emitting a timing sample.
+            self.recorded_rt_timestamps
+                .push(crate::rt_control::RecordedRtTimestamp {
+                    slot_index: slot.slot_index,
+                    tag: None,
+                });
+            collector.record_dropped(1);
+            return None;
+        }
+        Some(slot)
+    }
+
+    /// Complete bracketing an executed `uses_va_translated_bda` compute dispatch with its end
+    /// timestamp and `resolve_queries` copy into the device's bounded readback ring.
+    pub(in crate::cmdlist) fn end_rt_dispatch_timestamp(
+        &mut self,
+        slot: crate::rt_control::AcquiredRtTimestampSlot,
+        rt_timestamps: Option<&Arc<crate::rt_control::RtTimestampCollector>>,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        dispatch_ok: bool,
+        dispatch_dims: Option<[u32; 3]>,
+    ) {
+        if !dispatch_ok {
+            self.recorded_rt_timestamps
+                .push(crate::rt_control::RecordedRtTimestamp {
+                    slot_index: slot.slot_index,
+                    tag: None,
+                });
+            return;
+        }
+        let range = gantry_host_api::query::QueryRange::new(slot.heap, slot.begin_query, 2);
+        let ok = host.write_timestamp(cmd, slot.heap, slot.end_query).is_ok()
+            && host
+                .resolve_queries(cmd, range, slot.resolve_dst_addr)
+                .is_ok();
+        if ok {
+            let pso_hash = self
+                .compute_pso_shader_digest
+                .map(crate::rt_control::format_pso_hash_prefix)
+                .unwrap_or_else(|| "0000000000000000".to_string());
+            let kind = crate::rt_control::RtPassKind::from_bvh_flag(
+                self.compute_pso_uses_bvh_software_traversal,
+            );
+            self.recorded_rt_timestamps
+                .push(crate::rt_control::RecordedRtTimestamp {
+                    slot_index: slot.slot_index,
+                    tag: Some(crate::rt_control::RtTimestampDispatchTag {
+                        pso_hash,
+                        kind,
+                        dispatch_dims,
+                    }),
+                });
+        } else {
+            self.recorded_rt_timestamps
+                .push(crate::rt_control::RecordedRtTimestamp {
+                    slot_index: slot.slot_index,
+                    tag: None,
+                });
+            if let Some(collector) = rt_timestamps {
+                collector.record_dropped(1);
+            }
         }
     }
 
@@ -620,6 +742,8 @@ impl Recording {
             self.compute_workgroup_size = [1, 1, 1];
             self.compute_pso_uses_unrooted_bda = false;
             self.compute_pso_uses_va_translated_bda = false;
+            self.compute_pso_uses_bvh_software_traversal = false;
+            self.compute_pso_shader_digest = None;
             self.compute_pso_va_table_root_param = None;
             self.bound_va_table_state = None;
             self.compute_pso_uses_unguarded_psb_bitcast = false;
@@ -639,6 +763,8 @@ impl Recording {
                 self.compute_workgroup_size = [1, 1, 1];
                 self.compute_pso_uses_unrooted_bda = false;
                 self.compute_pso_uses_va_translated_bda = false;
+                self.compute_pso_uses_bvh_software_traversal = false;
+                self.compute_pso_shader_digest = None;
                 self.compute_pso_va_table_root_param = None;
                 self.bound_va_table_state = None;
                 self.compute_pso_uses_unguarded_psb_bitcast = false;

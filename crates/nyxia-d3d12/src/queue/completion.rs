@@ -358,7 +358,7 @@ impl ScratchBufferReaper {
         self.fence
     }
 
-    pub(super) fn is_failed(&self) -> bool {
+    pub(crate) fn is_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
 

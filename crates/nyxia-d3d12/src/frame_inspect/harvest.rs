@@ -38,6 +38,8 @@ pub(crate) struct LocalSkipEvent {
     pub(crate) class: &'static str,
     pub(crate) pso_ordinal: Option<u64>,
     pub(crate) reason: &'static str,
+    pub(crate) pso_hash: Option<String>,
+    pub(crate) rt_kind: Option<&'static str>,
     /// 0-based `BeginRenderPass` index within the command list at the time of skip, if in a pass.
     pub(crate) local_pass_index: Option<u32>,
     /// Number of replay ops already recorded on the command list when the skip occurred, i.e.
@@ -1228,6 +1230,8 @@ pub(super) fn harvest_into_capture_impl(
             class: skip.class,
             pso_ordinal: skip.pso_ordinal,
             reason: skip.reason,
+            pso_hash: skip.pso_hash.clone(),
+            rt_kind: skip.rt_kind,
             enclosing_pass_ordinal,
             submission_index,
             preceding_pass_ordinal,

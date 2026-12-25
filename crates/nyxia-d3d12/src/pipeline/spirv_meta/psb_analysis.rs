@@ -51,6 +51,7 @@ fn collect_heap_uvec4_members(
 pub(in super::super) struct SpirvPsbFlags {
     pub(in super::super) uses_unrooted_bda: bool,
     pub(in super::super) uses_va_translated_bda: bool,
+    pub(in super::super) uses_bvh_software_traversal: bool,
     pub(in super::super) uses_unguarded_psb_bitcast: bool,
     pub(in super::super) uses_guarded_mutating_psb_bitcast: bool,
     pub(in super::super) uses_unbounded_psb_bitcast: bool,
@@ -490,6 +491,7 @@ fn analyze_psb_core(
     struct FuncSummary {
         unrooted: bool,
         has_va_guarded_bitcast: bool,
+        has_va_guarded_bvh_hook: bool,
         unguarded_psb_bitcast: bool,
         mutating_sink: PsbTaint,
         untracked_sink: PsbTaint,
@@ -1098,6 +1100,7 @@ fn analyze_psb_core(
             let va_guarded_convert_ids = va_guarded.guarded_convert_u_to_ptr_ids;
             let mut unrooted = false;
             let mut has_va_guarded_bitcast = false;
+            let mut has_va_guarded_bvh_hook = false;
             let mut has_non_psb_bitcast = false;
             let mut param_sinks: Vec<ParamSink> = Vec::new();
             let mut calls: Vec<(u32, Vec<AddrOrigin>)> = Vec::new();
@@ -1112,6 +1115,7 @@ fn analyze_psb_core(
                     OP_CONVERT_U_TO_PTR if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) => {
                         if va_guarded_convert_ids.contains(&ops[1]) {
                             has_va_guarded_bitcast = true;
+                            has_va_guarded_bvh_hook = true;
                         } else {
                             let addr_origin = origin_of(&origins, ops[2]);
                             if !addr_origin.is_concretely_rooted() {
@@ -1223,6 +1227,7 @@ fn analyze_psb_core(
             summaries[idx] = FuncSummary {
                 unrooted,
                 has_va_guarded_bitcast,
+                has_va_guarded_bvh_hook,
                 unguarded_psb_bitcast,
                 mutating_sink: PsbTaint::EMPTY,
                 untracked_sink: PsbTaint::EMPTY,
@@ -1766,6 +1771,7 @@ fn analyze_psb_core(
     let mut uses_unguarded_psb_bitcast = false;
     let mut has_mutating_psb_bitcast = false;
     let mut has_va_guarded_bitcast = false;
+    let mut has_va_guarded_bvh_hook = false;
     while let Some(idx) = stack.pop() {
         if visited[idx] {
             continue;
@@ -1773,6 +1779,9 @@ fn analyze_psb_core(
         visited[idx] = true;
         if summaries[idx].has_va_guarded_bitcast {
             has_va_guarded_bitcast = true;
+        }
+        if summaries[idx].has_va_guarded_bvh_hook {
+            has_va_guarded_bvh_hook = true;
         }
         if summaries[idx].unguarded_psb_bitcast || summaries[idx].untracked_sink.bitcast {
             uses_unguarded_psb_bitcast = true;
@@ -1791,6 +1800,7 @@ fn analyze_psb_core(
     }
     let uses_va_translated_bda =
         !uses_unrooted_bda && !uses_unguarded_psb_bitcast && has_va_guarded_bitcast;
+    let uses_bvh_software_traversal = uses_va_translated_bda && has_va_guarded_bvh_hook;
     let uses_guarded_mutating_psb_bitcast = !uses_unguarded_psb_bitcast && has_mutating_psb_bitcast;
     let uses_unbounded_psb_bitcast =
         uses_unguarded_psb_bitcast || uses_guarded_mutating_psb_bitcast;
@@ -1798,6 +1808,7 @@ fn analyze_psb_core(
     let flags = SpirvPsbFlags {
         uses_unrooted_bda,
         uses_va_translated_bda,
+        uses_bvh_software_traversal,
         uses_unguarded_psb_bitcast,
         uses_guarded_mutating_psb_bitcast,
         uses_unbounded_psb_bitcast,

@@ -2995,6 +2995,7 @@ fn guarded_psb_bitcast_read_only_gate_rejects_writes_and_untracked_sinks() {
         SpirvPsbFlags {
             uses_unrooted_bda: meta.uses_unrooted_bda,
             uses_va_translated_bda: meta.uses_va_translated_bda,
+            uses_bvh_software_traversal: meta.uses_bvh_software_traversal,
             uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,

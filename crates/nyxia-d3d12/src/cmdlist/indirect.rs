@@ -586,6 +586,40 @@ fn execute_single_arg_dispatch(
         }
         return;
     }
+    if rec.compute_pso_uses_va_translated_bda
+        && let crate::rt_control::RtGateDecision::Skip {
+            kind,
+            reason,
+            pso_hash,
+        } = obj.state.rt_control.evaluate_va_compute(
+            rec.compute_pso_uses_bvh_software_traversal,
+            rec.compute_pso_shader_digest,
+        )
+    {
+        crate::trace::record_rt_stage_gated_dispatch_skipped();
+        crate::trace::trace_rt_stage_gated_dispatch_skipped(
+            "indirect_dispatch",
+            kind.as_str(),
+            reason.as_str(),
+            &pso_hash,
+            max_command_count,
+            0,
+            0,
+        );
+        if crate::frame_inspect::is_capturing() {
+            let ord = rec.compute_pso.as_ref().and_then(|p| {
+                crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
+            });
+            rec.record_frame_inspect_rt_skip(
+                "rt_stage_gated_dispatches",
+                ord,
+                reason.as_str(),
+                pso_hash,
+                kind.as_str(),
+            );
+        }
+        return;
+    }
     rec.end_pass_if_active(host);
     let Some(cmd) = rec.ensure_compute_segment_for_dispatch(host) else {
         reject_indirect(
@@ -610,6 +644,13 @@ fn execute_single_arg_dispatch(
         return;
     }
 
+    let ts_slot = rec.begin_rt_dispatch_timestamp(
+        &obj.state.rt_control,
+        obj.state.rt_timestamps.as_ref(),
+        host,
+        cmd,
+    );
+
     if max_command_count == 1 && !has_count_buffer {
         let mut final_addr = arg.host_addr;
         let mut res = host.dispatch_indirect(cmd, final_addr);
@@ -626,6 +667,16 @@ fn execute_single_arg_dispatch(
                     res = Err(stage_err);
                 }
             }
+        }
+        if let Some(slot) = ts_slot {
+            rec.end_rt_dispatch_timestamp(
+                slot,
+                obj.state.rt_timestamps.as_ref(),
+                host,
+                cmd,
+                res.is_ok(),
+                None,
+            );
         }
         match res {
             Ok(()) => {
@@ -678,12 +729,32 @@ fn execute_single_arg_dispatch(
 
     match res {
         Ok(()) => {
+            if let Some(slot) = ts_slot {
+                rec.end_rt_dispatch_timestamp(
+                    slot,
+                    obj.state.rt_timestamps.as_ref(),
+                    host,
+                    cmd,
+                    true,
+                    None,
+                );
+            }
             rec.push_replay_op(ReplayOp::DispatchIndirectEx(final_args));
             rec.increment_active_segment_dispatch_count();
             record_indirect_ok(action_kind, max_command_count, has_count_buffer, false);
         }
         Err(GpuError::Unsupported(_)) if !has_count_buffer => {
             if max_command_count > MAX_INDIRECT_DISPATCH_FALLBACK_COMMANDS {
+                if let Some(slot) = ts_slot {
+                    rec.end_rt_dispatch_timestamp(
+                        slot,
+                        obj.state.rt_timestamps.as_ref(),
+                        host,
+                        cmd,
+                        false,
+                        None,
+                    );
+                }
                 reject_indirect(
                     action_kind,
                     "dispatch_count_too_large",
@@ -695,6 +766,16 @@ fn execute_single_arg_dispatch(
             let mut base_addr = final_args.address;
             for i in 0..max_command_count {
                 let Some(entry_off) = u64::from(i).checked_mul(u64::from(byte_stride)) else {
+                    if let Some(slot) = ts_slot {
+                        rec.end_rt_dispatch_timestamp(
+                            slot,
+                            obj.state.rt_timestamps.as_ref(),
+                            host,
+                            cmd,
+                            false,
+                            None,
+                        );
+                    }
                     reject_indirect(
                         action_kind,
                         "argument_span_overflow",
@@ -704,6 +785,16 @@ fn execute_single_arg_dispatch(
                     return;
                 };
                 let Some(entry_addr) = base_addr.checked_add(entry_off) else {
+                    if let Some(slot) = ts_slot {
+                        rec.end_rt_dispatch_timestamp(
+                            slot,
+                            obj.state.rt_timestamps.as_ref(),
+                            host,
+                            cmd,
+                            false,
+                            None,
+                        );
+                    }
                     reject_indirect(
                         action_kind,
                         "host_address_overflow",
@@ -735,10 +826,30 @@ fn execute_single_arg_dispatch(
                         rec.increment_active_segment_dispatch_count();
                     }
                     Err(GpuError::Unsupported(_)) => {
+                        if let Some(slot) = ts_slot {
+                            rec.end_rt_dispatch_timestamp(
+                                slot,
+                                obj.state.rt_timestamps.as_ref(),
+                                host,
+                                cmd,
+                                false,
+                                None,
+                            );
+                        }
                         reject_indirect(action_kind, "unsupported", max_command_count, false);
                         return;
                     }
                     Err(e) => {
+                        if let Some(slot) = ts_slot {
+                            rec.end_rt_dispatch_timestamp(
+                                slot,
+                                obj.state.rt_timestamps.as_ref(),
+                                host,
+                                cmd,
+                                false,
+                                None,
+                            );
+                        }
                         reject_indirect(
                             action_kind,
                             classify_host_pipeline_error(&e),
@@ -750,9 +861,29 @@ fn execute_single_arg_dispatch(
                     }
                 }
             }
+            if let Some(slot) = ts_slot {
+                rec.end_rt_dispatch_timestamp(
+                    slot,
+                    obj.state.rt_timestamps.as_ref(),
+                    host,
+                    cmd,
+                    true,
+                    None,
+                );
+            }
             record_indirect_ok(action_kind, max_command_count, false, false);
         }
         Err(GpuError::Unsupported(_)) => {
+            if let Some(slot) = ts_slot {
+                rec.end_rt_dispatch_timestamp(
+                    slot,
+                    obj.state.rt_timestamps.as_ref(),
+                    host,
+                    cmd,
+                    false,
+                    None,
+                );
+            }
             reject_indirect(
                 action_kind,
                 "unsupported",
@@ -761,6 +892,16 @@ fn execute_single_arg_dispatch(
             );
         }
         Err(e) => {
+            if let Some(slot) = ts_slot {
+                rec.end_rt_dispatch_timestamp(
+                    slot,
+                    obj.state.rt_timestamps.as_ref(),
+                    host,
+                    cmd,
+                    false,
+                    None,
+                );
+            }
             reject_indirect(
                 action_kind,
                 classify_host_pipeline_error(&e),

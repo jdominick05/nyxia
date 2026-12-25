@@ -174,6 +174,10 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// cleanly skipped by the Xbox guard.
     #[serde(default)]
     pub(crate) unbounded_psb_bitcast_draws_skipped: u64,
+    /// Number of VA-translated compute dispatches cleanly skipped by `NYXIA_RT_STAGE` /
+    /// `NYXIA_RT_ALLOW_PSO` / `NYXIA_RT_DENY_PSO`.
+    #[serde(default)]
+    pub(crate) rt_stage_gated_dispatches_skipped: u64,
     /// Total `CreatePipelineState` / graphics PSO stream rejections recorded (always-on).
     #[serde(default)]
     pub(crate) pso_stream_rejects: u64,

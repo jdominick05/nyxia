@@ -1006,12 +1006,21 @@ pub(super) struct Recording {
     pub(super) compute_workgroup_size: [u32; 3],
     /// Whether `compute_pso`'s `"main"` entry converts unrooted addresses to `PhysicalStorageBuffer`.
     pub(super) compute_pso_uses_unrooted_bda: bool,
-    /// Whether `compute_pso` is structurally proven guarded by the `#934` DXIL VA->BDA translation
-    /// helper and requires host VA-table synchronization + private root-constant binding.
+    /// Whether `compute_pso` is structurally proven guarded by the `#934`/`#935` VA->BDA
+    /// translation helper and requires host VA-table synchronization + private root-constant binding.
     pub(super) compute_pso_uses_va_translated_bda: bool,
+    /// Whether `compute_pso` is structurally proven to use `#935`'s guarded software BVH
+    /// VA-translation hook (always implies `compute_pso_uses_va_translated_bda`).
+    pub(super) compute_pso_uses_bvh_software_traversal: bool,
+    /// Deterministic 32-byte BLAKE3 shader digest of `compute_pso` for RT allow/deny prefix
+    /// matching, `frame_inspect` skip attribution, and per-PSO GPU timestamp summaries.
+    pub(super) compute_pso_shader_digest: Option<[u8; 32]>,
     /// Appended private root-parameter index carrying the 8-dword `VaTableHeader` push-constant
     /// payload when `compute_pso_uses_va_translated_bda` is `true`.
     pub(super) compute_pso_va_table_root_param: Option<u32>,
+    /// Opt-in internal RT timestamp slots recorded on this command list awaiting queue submission
+    /// (drained into `InFlight` on submit, or released back to `Free` on unsubmitted `Reset`/`Drop`).
+    pub(super) recorded_rt_timestamps: Vec<crate::rt_control::RecordedRtTimestamp>,
     /// Submission-gated device-local VA->BDA table uploads recorded into this command list.
     ///
     /// Committed strictly after `HostGpu::submit` succeeds; dropped (retiring unsubmitted buffers

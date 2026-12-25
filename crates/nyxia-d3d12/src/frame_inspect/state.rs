@@ -203,6 +203,7 @@ pub(crate) const fn compute_skip_counter_deltas(
         inline_va_dispatches: diff.inline_va_dispatches_skipped,
         unbounded_psb_bitcast_draws: diff.unbounded_psb_bitcast_draws_skipped,
         unbounded_psb_bitcast_dispatches: diff.unbounded_psb_bitcast_dispatches_skipped,
+        rt_stage_gated_dispatches: diff.rt_stage_gated_dispatches_skipped,
     }
 }
 

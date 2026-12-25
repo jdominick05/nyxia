@@ -691,6 +691,8 @@ pub(in super::super) struct FssmComputeW64EmitCtx<'a> {
     pub(in super::super) decoded: &'a [gfx10::Instruction],
     pub(in super::super) covered_sgprs: &'a [bool; FIRST_SPECIAL_SGPR as usize],
     pub(in super::super) root_sig: Option<&'a NyrsRootSignature>,
+    pub(in super::super) use_bvh_software_guest_va: bool,
+    pub(in super::super) bvh_float_mode: BvhFloatMode,
 }
 
 fn probe_compute_w64_emit(
@@ -775,8 +777,8 @@ fn probe_compute_w64_emit(
         meta.local_size,
         lds_bytes,
         &static_sampler_sites,
-        ctx.root_sig.is_some() && !fssm_force_bvh_stub_enabled(),
-        BvhFloatMode::CheckedPortable,
+        ctx.use_bvh_software_guest_va,
+        ctx.bvh_float_mode,
     )
     .map(|_| ())
     .map_err(|e| e.to_string())

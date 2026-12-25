@@ -196,6 +196,81 @@ impl PipelineCacheSummary {
     }
 }
 
+/// Per-PSO GPU timing breakdown entry emitted under `rt_timestamps.top_psos` (`#937`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RtTimestampPsoSummary {
+    /// 16-char lowercase hex prefix of the compute PSO's BLAKE3 shader digest.
+    #[serde(default)]
+    pub(crate) pso_hash: String,
+    /// Structural RT pass classification (`"rt_va_builder"` or `"rt_bvh_traversal"`).
+    #[serde(default)]
+    pub(crate) kind: String,
+    /// Number of timed dispatches harvested for this PSO.
+    #[serde(default)]
+    pub(crate) dispatches: u64,
+    /// Cumulative GPU duration across harvested dispatches in milliseconds.
+    #[serde(default)]
+    pub(crate) gpu_ms_total: f64,
+    /// Peak single-dispatch GPU duration in milliseconds.
+    #[serde(default)]
+    pub(crate) gpu_ms_max: f64,
+}
+
+/// Opt-in internal per-pass RT GPU timestamp summary (`NYXIA_RT_TIMESTAMPS=1`, `#937`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RtTimestampsSummary {
+    /// Completed VA-builder / non-BVH VA compute dispatches timed on the GPU.
+    #[serde(default)]
+    pub(crate) builder_dispatches: u64,
+    /// Total GPU duration across timed VA-builder dispatches (ms).
+    #[serde(default)]
+    pub(crate) builder_gpu_ms_total: f64,
+    /// Max single-dispatch GPU duration across timed VA-builder dispatches (ms).
+    #[serde(default)]
+    pub(crate) builder_gpu_ms_max: f64,
+    /// Completed software-BVH traversal compute dispatches timed on the GPU.
+    #[serde(default)]
+    pub(crate) traversal_dispatches: u64,
+    /// Total GPU duration across timed software-BVH traversal dispatches (ms).
+    #[serde(default)]
+    pub(crate) traversal_gpu_ms_total: f64,
+    /// Max single-dispatch GPU duration across timed software-BVH traversal dispatches (ms).
+    #[serde(default)]
+    pub(crate) traversal_gpu_ms_max: f64,
+    /// Samples dropped because the bounded timestamp ring was full (never stalls).
+    #[serde(default)]
+    pub(crate) dropped_samples: u64,
+    /// Top per-PSO breakdown sorted descending by `gpu_ms_total` (up to 32 entries).
+    #[serde(default)]
+    pub(crate) top_psos: Vec<RtTimestampPsoSummary>,
+}
+
+impl RtTimestampsSummary {
+    /// Construct a JSON-serializable summary from a `nyxia-d3d12` [`nyxia_d3d12::RtTimestampsSnapshot`].
+    pub(crate) fn from_snapshot(snap: &nyxia_d3d12::RtTimestampsSnapshot) -> Self {
+        Self {
+            builder_dispatches: snap.builder_dispatches,
+            builder_gpu_ms_total: snap.builder_gpu_ms_total,
+            builder_gpu_ms_max: snap.builder_gpu_ms_max,
+            traversal_dispatches: snap.traversal_dispatches,
+            traversal_gpu_ms_total: snap.traversal_gpu_ms_total,
+            traversal_gpu_ms_max: snap.traversal_gpu_ms_max,
+            dropped_samples: snap.dropped_samples,
+            top_psos: snap
+                .top_psos
+                .iter()
+                .map(|p| RtTimestampPsoSummary {
+                    pso_hash: p.pso_hash.clone(),
+                    kind: p.kind.to_string(),
+                    dispatches: p.dispatches,
+                    gpu_ms_total: p.gpu_ms_total,
+                    gpu_ms_max: p.gpu_ms_max,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Privacy-safe summary of persistent SPIR-V `ShaderCache` loading, runtime hits/misses, and save.
 ///
 /// Intentionally contains no host file paths.

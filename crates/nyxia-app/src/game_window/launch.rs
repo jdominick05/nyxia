@@ -192,6 +192,11 @@ pub(crate) fn build_launch_probe_summary(
         vk_pipeline_feedback: telemetry.vk_pipeline_feedback,
         time_to_first_3d,
         phase_timers,
+        rt_timestamps: {
+            let snap = nyxia_d3d12::snapshot_global_rt_timestamps();
+            (!snap.is_empty() || nyxia_d3d12::rt_timestamps_env_enabled())
+                .then(|| crate::boot_summary::RtTimestampsSummary::from_snapshot(&snap))
+        },
     }
 }
 

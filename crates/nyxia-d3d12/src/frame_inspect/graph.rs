@@ -18,6 +18,7 @@ pub(crate) struct SkipCounterDeltas {
     pub(crate) inline_va_dispatches: u64,
     pub(crate) unbounded_psb_bitcast_draws: u64,
     pub(crate) unbounded_psb_bitcast_dispatches: u64,
+    pub(crate) rt_stage_gated_dispatches: u64,
 }
 
 /// Inspector-local per-draw/dispatch skip event recorded while `Capturing`.
@@ -26,6 +27,12 @@ pub(crate) struct CapturedSkipEvent {
     pub(crate) class: &'static str,
     pub(crate) pso_ordinal: Option<u64>,
     pub(crate) reason: &'static str,
+    /// Optional 16-char lowercase hex prefix of the compute PSO's BLAKE3 digest (populated for
+    /// RT stage-gated skips).
+    pub(crate) pso_hash: Option<String>,
+    /// Optional RT pass classification (`"rt_va_builder"` or `"rt_bvh_traversal"`) for RT
+    /// stage-gated skips.
+    pub(crate) rt_kind: Option<&'static str>,
     pub(crate) enclosing_pass_ordinal: Option<u32>,
     /// Zero-based index of the submitted command list within the captured frame window.
     pub(crate) submission_index: u32,
@@ -282,6 +289,8 @@ pub(crate) struct FrameInspectReport {
     pub(crate) pass_boundary_samples: Vec<PassBoundarySampleReport>,
     pub(crate) descriptor_slot_samples: Vec<DescriptorSlotSampleReport>,
     pub(crate) buffer_samples: Vec<BufferSampleReport>,
+    /// Opt-in internal RT GPU timestamp summary when `NYXIA_RT_TIMESTAMPS=1` is active.
+    pub(crate) rt_timestamps: Option<crate::rt_control::RtTimestampsSnapshot>,
 }
 
 fn push_json_escaped(out: &mut String, s: &str) {
@@ -525,13 +534,14 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
     let d = report.skip_deltas;
     let _ = write!(
         out,
-        "\"unavailable_pso_draws\":{},\"unavailable_pso_dispatches\":{},\"inline_va_draws\":{},\"inline_va_dispatches\":{},\"unbounded_psb_bitcast_draws\":{},\"unbounded_psb_bitcast_dispatches\":{}",
+        "\"unavailable_pso_draws\":{},\"unavailable_pso_dispatches\":{},\"inline_va_draws\":{},\"inline_va_dispatches\":{},\"unbounded_psb_bitcast_draws\":{},\"unbounded_psb_bitcast_dispatches\":{},\"rt_stage_gated_dispatches\":{}",
         d.unavailable_pso_draws,
         d.unavailable_pso_dispatches,
         d.inline_va_draws,
         d.inline_va_dispatches,
         d.unbounded_psb_bitcast_draws,
         d.unbounded_psb_bitcast_dispatches,
+        d.rt_stage_gated_dispatches,
     );
     out.push_str("},\n");
 
@@ -547,6 +557,14 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         push_json_opt_u64(&mut out, ev.pso_ordinal);
         out.push_str(",\"reason\":");
         push_json_escaped(&mut out, ev.reason);
+        if let Some(ref hash) = ev.pso_hash {
+            out.push_str(",\"pso_hash\":");
+            push_json_escaped(&mut out, hash);
+        }
+        if let Some(kind) = ev.rt_kind {
+            out.push_str(",\"rt_kind\":");
+            push_json_escaped(&mut out, kind);
+        }
         out.push_str(",\"enclosing_pass_ordinal\":");
         push_json_opt_u32(&mut out, ev.enclosing_pass_ordinal);
         let _ = write!(out, ",\"submission_index\":{}", ev.submission_index);
@@ -899,6 +917,42 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
     if !report.buffer_samples.is_empty() {
         out.push_str("\n  ");
     }
-    out.push_str("]\n}\n");
+    if let Some(ref rt_ts) = report.rt_timestamps {
+        out.push_str("],\n  \"rt_timestamps\": {");
+        let _ = write!(out, "\"builder_dispatches\":{},", rt_ts.builder_dispatches);
+        out.push_str("\"builder_gpu_ms_total\":");
+        push_json_f64(&mut out, rt_ts.builder_gpu_ms_total);
+        out.push_str(",\"builder_gpu_ms_max\":");
+        push_json_f64(&mut out, rt_ts.builder_gpu_ms_max);
+        let _ = write!(
+            out,
+            ",\"traversal_dispatches\":{},",
+            rt_ts.traversal_dispatches
+        );
+        out.push_str("\"traversal_gpu_ms_total\":");
+        push_json_f64(&mut out, rt_ts.traversal_gpu_ms_total);
+        out.push_str(",\"traversal_gpu_ms_max\":");
+        push_json_f64(&mut out, rt_ts.traversal_gpu_ms_max);
+        let _ = write!(out, ",\"dropped_samples\":{},", rt_ts.dropped_samples);
+        out.push_str("\"top_psos\":[");
+        for (i, p) in rt_ts.top_psos.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"pso_hash\":");
+            push_json_escaped(&mut out, &p.pso_hash);
+            out.push_str(",\"kind\":");
+            push_json_escaped(&mut out, p.kind);
+            let _ = write!(out, ",\"dispatches\":{},", p.dispatches);
+            out.push_str("\"gpu_ms_total\":");
+            push_json_f64(&mut out, p.gpu_ms_total);
+            out.push_str(",\"gpu_ms_max\":");
+            push_json_f64(&mut out, p.gpu_ms_max);
+            out.push('}');
+        }
+        out.push_str("]}\n}\n");
+    } else {
+        out.push_str("]\n}\n");
+    }
     out
 }
