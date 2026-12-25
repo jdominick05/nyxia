@@ -20,7 +20,7 @@ pub(super) fn status_pill(ui: &mut egui::Ui, palette: &ThemePalette, text: &str,
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).color(fg));
+            ui.label(theme::text_badge(text).strong().color(fg));
         });
 }
 
@@ -47,7 +47,7 @@ pub(super) fn theme_swatch_button<'a>(
 ) -> AnimatedButton<'a> {
     let preview = theme_id.palette();
     AnimatedButton::new(
-        RichText::new(theme_id.label()).size(11.5).strong(),
+        theme::text_caption(theme_id.label()).strong(),
         ButtonVariant::Custom {
             fill: preview.bg_card,
             hover_fill: preview.bg_hover,
@@ -183,27 +183,13 @@ pub(super) fn stat_card(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 3.0;
-            ui.label(
-                RichText::new(label)
-                    .size(10.0)
-                    .strong()
-                    .color(palette.text_muted),
-            );
-            ui.label(
-                RichText::new(value)
-                    .size(20.0)
-                    .strong()
-                    .color(if highlight {
-                        palette.accent_bright
-                    } else {
-                        palette.text_primary
-                    }),
-            );
-            ui.label(
-                RichText::new(sublabel)
-                    .size(11.0)
-                    .color(palette.text_secondary),
-            );
+            ui.label(theme::text_badge(label).strong().color(palette.text_muted));
+            ui.label(theme::text_mono_stat(value).color(if highlight {
+                palette.accent_bright
+            } else {
+                palette.text_primary
+            }));
+            ui.label(theme::text_caption(sublabel).color(palette.text_secondary));
         });
 }
 
@@ -221,12 +207,7 @@ pub(super) fn render_job_progress_card(ui: &mut Ui, palette: &ThemePalette, job:
         ui.set_min_width(ui.available_width());
 
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(job.kind.label())
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-            );
+            ui.label(theme::text_section_title(job.kind.label()).color(palette.text_primary));
             let (badge_label, bg, fg, border) = match &job.finished {
                 None => (
                     "RUNNING",
@@ -256,11 +237,7 @@ pub(super) fn render_job_progress_card(ui: &mut Ui, palette: &ThemePalette, job:
             theme::pill_badge(ui, badge_label, bg, fg, border);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(&job.target_label)
-                        .size(11.5)
-                        .color(palette.text_secondary),
-                );
+                ui.label(theme::text_caption(&job.target_label).color(palette.text_secondary));
             });
         });
 
@@ -277,12 +254,7 @@ pub(super) fn render_job_progress_card(ui: &mut Ui, palette: &ThemePalette, job:
                     .fill(palette.accent)
                     .animate(false),
             );
-            ui.label(
-                RichText::new(format!("{pct:5.1}%"))
-                    .size(14.5)
-                    .strong()
-                    .color(palette.accent_bright),
-            );
+            ui.label(theme::text_mono_emphasis(format!("{pct:5.1}%")).color(palette.accent_bright));
         });
 
         ui.add_space(10.0);
@@ -330,10 +302,6 @@ pub(super) fn render_job_progress_card(ui: &mut Ui, palette: &ThemePalette, job:
         });
 
         ui.add_space(8.0);
-        ui.label(
-            RichText::new(&job.status_message)
-                .size(12.0)
-                .color(palette.text_secondary),
-        );
+        ui.label(theme::text_caption(&job.status_message).color(palette.text_secondary));
     });
 }

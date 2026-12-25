@@ -1,4 +1,4 @@
-use egui::{CornerRadius, Margin, ProgressBar, RichText, Stroke, Ui};
+use egui::{CornerRadius, Margin, ProgressBar, Stroke, Ui};
 
 use super::widgets::accent_button;
 use super::{NyxiaApp, open_external_https_url};
@@ -31,12 +31,11 @@ impl NyxiaApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(format!(
+                        theme::text_body(format!(
                             "Update available: {} (installed {})",
                             info.tag_name,
                             version::display_version()
                         ))
-                        .size(12.5)
                         .strong()
                         .color(palette.accent_bright),
                     );
@@ -95,15 +94,14 @@ impl NyxiaApp {
                                 .desired_height(6.0),
                         );
                         ui.label(
-                            RichText::new(&active.progress.status_text)
-                                .size(11.5)
+                            theme::text_caption(&active.progress.status_text)
                                 .color(palette.text_secondary),
                         );
                     });
                 }
                 if let Some(err) = &self.update_action_err {
                     ui.add_space(3.0);
-                    ui.label(RichText::new(err).size(11.5).color(palette.danger));
+                    ui.label(theme::text_caption(err).color(palette.danger));
                 }
             });
         ui.add_space(8.0);
@@ -116,10 +114,7 @@ impl NyxiaApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Version & updates")
-                            .size(15.0)
-                            .strong()
-                            .color(palette.text_primary),
+                        theme::text_section_title("Version & updates").color(palette.text_primary),
                     );
                     let (badge_label, badge_bg, badge_fg, badge_border) = if self.update_checking {
                         (
@@ -171,11 +166,10 @@ impl NyxiaApp {
                     format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)
                 };
                 ui.label(
-                    RichText::new(format!(
+                    theme::text_caption(format!(
                         "Installed: {} · Commit: {commit_sha} · Target: {target_label}",
                         version::display_version()
                     ))
-                    .size(12.0)
                     .color(palette.text_secondary),
                 );
 
@@ -260,8 +254,7 @@ impl NyxiaApp {
                                 .desired_height(6.0),
                         );
                         ui.label(
-                            RichText::new(&active.progress.status_text)
-                                .size(11.5)
+                            theme::text_caption(&active.progress.status_text)
                                 .color(palette.text_secondary),
                         );
                     });
@@ -278,11 +271,11 @@ impl NyxiaApp {
 
                 if let Some(Err(err)) = &self.update_status {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).size(11.5).color(palette.danger));
+                    ui.label(theme::text_caption(err).color(palette.danger));
                 }
                 if let Some(err) = &self.update_action_err {
                     ui.add_space(3.0);
-                    ui.label(RichText::new(err).size(11.5).color(palette.danger));
+                    ui.label(theme::text_caption(err).color(palette.danger));
                 }
 
                 ui.add_space(6.0);
@@ -316,8 +309,7 @@ impl NyxiaApp {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!("Dismissed reminder: {dismissed}"))
-                                .size(11.5)
+                            theme::text_caption(format!("Dismissed reminder: {dismissed}"))
                                 .color(palette.text_muted),
                         );
                         if ui
@@ -333,10 +325,9 @@ impl NyxiaApp {
 
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(
+                    theme::text_caption(
                         "Portable releases ship with SHA256SUMS.txt and SLSA Build Level 3 attestations.",
                     )
-                    .size(11.0)
                     .color(palette.text_muted),
                 );
             });

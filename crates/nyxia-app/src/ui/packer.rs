@@ -15,16 +15,12 @@ impl NyxiaApp {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(
-                RichText::new(".szvd archive & delta manager")
-                    .size(22.0)
-                    .strong()
-                    .color(palette.text_primary),
+                theme::text_page_title(".szvd archive & delta manager").color(palette.text_primary),
             );
             ui.label(
-                RichText::new(
+                theme::text_caption(
                     "Multi-threaded seekable Zstd compression, delta overlays, and BLAKE3 Merkle verification",
                 )
-                .size(12.0)
                 .color(palette.text_muted),
             );
         });
@@ -231,7 +227,7 @@ impl NyxiaApp {
 
             if let Some(err) = &self.packer_validation_err {
                 ui.add_space(6.0);
-                ui.label(RichText::new(err).size(12.0).color(palette.danger));
+                ui.label(theme::text_caption(err).color(palette.danger));
             }
         });
 
@@ -244,16 +240,12 @@ impl NyxiaApp {
             theme::card_frame(palette).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new("No active operation")
-                        .size(14.0)
-                        .strong()
-                        .color(palette.text_primary),
+                    theme::text_section_title("No active operation").color(palette.text_primary),
                 );
                 ui.label(
-                    RichText::new(
+                    theme::text_caption(
                         "Choose an input folder and output .szvd archive above, then click \"Start pack\" to stream, deduplicate, and compress chunks with live throughput and ETA.",
                     )
-                    .size(12.0)
                     .color(palette.text_muted),
                 );
             });

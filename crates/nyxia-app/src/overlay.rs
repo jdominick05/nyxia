@@ -4,8 +4,7 @@
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, Area, Color32, CornerRadius, Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense,
-    Stroke, Vec2,
+    Align2, Area, Color32, CornerRadius, Margin, Order, Pos2, Rect, ScrollArea, Sense, Stroke, Vec2,
 };
 use nyxia_d3d12::{
     ShaderDiskCacheLoadOutcome, ShaderDiskCacheLoadStatus, ShaderDiskCacheSaveOutcome,
@@ -409,63 +408,41 @@ pub fn render_startup_pipeline_screen(
             .show(ui, |ui| {
                 ui.set_min_width(380.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new(headline).size(19.0).strong().color(text_hi));
+                    ui.label(theme::text_display(headline).color(text_hi));
                     if let Some(sub) = subtitle {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(sub).size(12.0).monospace().color(text_dim));
+                        ui.label(theme::text_mono_value(sub).color(text_dim));
                     }
                     ui.add_space(12.0);
                     paint_activity_bar(ui, 320.0, 5.0, bar_track, palette.accent, Some(sweep));
                     ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(pso_line)
-                            .size(14.0)
-                            .monospace()
-                            .color(palette.accent_bright),
-                    );
+                    ui.label(theme::text_mono_emphasis(pso_line).color(palette.accent_bright));
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new(format_host_pipeline_counts(
+                        theme::text_mono_value(format_host_pipeline_counts(
                             progress.host_gfx_pipelines,
                             progress.host_compute_pipelines,
                         ))
-                        .size(12.5)
-                        .monospace()
                         .color(text_dim),
                     );
                     ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(cache_line)
-                            .size(12.5)
-                            .monospace()
-                            .color(text_dim),
-                    );
+                    ui.label(theme::text_mono_value(cache_line).color(text_dim));
                     if let Some(cp_line) = checkpoint_line {
                         ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(cp_line)
-                                .size(12.0)
-                                .monospace()
-                                .color(text_dim),
-                        );
+                        ui.label(theme::text_mono_value(cp_line).color(text_dim));
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(format!(
+                        theme::text_mono_value(format!(
                             "Elapsed: {}",
                             format_elapsed_mm_ss(progress.elapsed)
                         ))
-                        .size(12.5)
-                        .monospace()
                         .color(text_dim),
                     );
                     if let Some(idle_text) = idle_line {
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new(idle_text)
-                                .size(11.5)
-                                .monospace()
-                                .color(Color32::from_rgb(184, 194, 210)),
+                            theme::text_caption(idle_text).color(Color32::from_rgb(184, 194, 210)),
                         );
                     }
                 });
@@ -528,9 +505,7 @@ pub fn render_in_game_overlay(
                         }
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new(params.title_name)
-                                    .size(16.0)
-                                    .strong()
+                                theme::text_section_title(params.title_name)
                                     .color(Color32::from_rgb(240, 244, 248)),
                             );
                             let sub = match state.page {
@@ -544,9 +519,7 @@ pub fn render_in_game_overlay(
                                 OverlayPage::Performance => "Performance monitoring".to_string(),
                             };
                             ui.label(
-                                RichText::new(sub)
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(160, 174, 194)),
+                                theme::text_caption(sub).color(Color32::from_rgb(160, 174, 194)),
                             );
                         });
                     });
@@ -588,7 +561,7 @@ fn menu_button<'a>(
     variant: ButtonVariant,
     palette: &'a ThemePalette,
 ) -> AnimatedButton<'a> {
-    AnimatedButton::new(RichText::new(label).size(13.0).strong(), variant, palette)
+    AnimatedButton::new(theme::text_button(label).strong(), variant, palette)
         .min_size(Vec2::new(260.0, 32.0))
 }
 
@@ -766,20 +739,19 @@ fn render_display_page(
         action.toggle_compilation_indicator = true;
     }
     ui.label(
-        RichText::new(format!("Status: {}", params.native_present_status.label()))
-            .size(11.0)
-            .color(if params.native_present_status.is_native_active() {
+        theme::text_caption(format!("Status: {}", params.native_present_status.label())).color(
+            if params.native_present_status.is_native_active() {
                 palette.badge_ok_fg
             } else {
                 palette.text_muted
-            }),
+            },
+        ),
     );
     ui.add_space(10.0);
     ui.separator();
     ui.add_space(8.0);
     ui.label(
-        RichText::new("Mouse Capture")
-            .size(12.5)
+        theme::text_body("Mouse Capture")
             .strong()
             .color(palette.text_primary),
     );
@@ -797,17 +769,9 @@ fn render_display_page(
     } else {
         "Disabled"
     };
-    ui.label(
-        RichText::new(cap_status)
-            .size(11.0)
-            .color(palette.text_muted),
-    );
+    ui.label(theme::text_caption(cap_status).color(palette.text_muted));
     ui.add_space(6.0);
-    ui.label(
-        RichText::new("Release shortcut:")
-            .size(11.5)
-            .color(palette.text_secondary),
-    );
+    ui.label(theme::text_caption("Release shortcut:").color(palette.text_secondary));
     ui.horizontal_wrapped(|ui| {
         for sc in MouseReleaseShortcut::ALL {
             let selected = params.mouse_release_shortcut == sc;
@@ -826,8 +790,7 @@ fn render_graphics_page(
     action: &mut OverlayAction,
 ) {
     ui.label(
-        RichText::new("Frame Pacing / VSync")
-            .size(12.5)
+        theme::text_body("Frame Pacing / VSync")
             .strong()
             .color(palette.text_primary),
     );
@@ -843,8 +806,7 @@ fn render_graphics_page(
 
     ui.add_space(10.0);
     ui.label(
-        RichText::new("Upscaling")
-            .size(12.5)
+        theme::text_body("Upscaling")
             .strong()
             .color(palette.text_primary),
     );
@@ -881,8 +843,7 @@ fn render_graphics_page(
         ui.separator();
         ui.add_space(8.0);
         ui.label(
-            RichText::new(format!("Capability Bench — {}", active_page.title()))
-                .size(12.5)
+            theme::text_body(format!("Capability Bench — {}", active_page.title()))
                 .strong()
                 .color(palette.text_primary),
         );
@@ -924,26 +885,25 @@ fn render_graphics_page(
                 Ok(m) => (m.as_str(), palette.badge_ok_fg),
                 Err(e) => (e.as_str(), palette.badge_warn_fg),
             };
-            ui.label(RichText::new(msg).size(11.0).color(color));
+            ui.label(theme::text_caption(msg).color(color));
         }
         if let Some(issue_status) = params.open_issue_status {
             let (msg, color) = match issue_status {
                 Ok(m) => (m.as_str(), palette.badge_ok_fg),
                 Err(e) => (e.as_str(), palette.badge_warn_fg),
             };
-            ui.label(RichText::new(msg).size(11.0).color(color));
+            ui.label(theme::text_caption(msg).color(color));
         }
         if let Some(report) = params.bench_report {
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!(
+                theme::text_caption(format!(
                     "{} ({} / {}) — {} page(s)",
                     report.adapter_name,
                     report.os,
                     report.arch,
                     report.pages.len()
                 ))
-                .size(11.0)
                 .color(palette.text_secondary),
             );
         }
@@ -970,12 +930,7 @@ fn render_graphics_page(
             .max_height(140.0)
             .show(ui, |ui| {
                 for line in params.logs_snapshot {
-                    ui.label(
-                        RichText::new(line)
-                            .size(10.5)
-                            .monospace()
-                            .color(palette.text_secondary),
-                    );
+                    ui.label(theme::text_mono_caption(line).color(palette.text_secondary));
                 }
             });
     }
@@ -1006,10 +961,9 @@ fn render_audio_page(
     if !params.has_audio {
         ui.add_space(6.0);
         ui.label(
-            RichText::new(
+            theme::text_caption(
                 "No active audio stream for this session — settings are saved for future sessions.",
             )
-            .size(11.0)
             .color(palette.text_muted),
         );
     }
@@ -1018,14 +972,13 @@ fn render_audio_page(
 fn render_controller_page(ui: &mut egui::Ui, palette: &ThemePalette, params: &OverlayParams<'_>) {
     let connected_count = params.hw_slots.iter().filter(|s| s.connected).count();
     ui.label(
-        RichText::new(if connected_count == 0 {
+        theme::text_body(if connected_count == 0 {
             "No physical controllers detected — keyboard fallback active"
         } else if connected_count == 1 {
             "1 controller connected (hot-plug active)"
         } else {
             "Multiple controllers connected (hot-plug active)"
         })
-        .size(12.5)
         .strong()
         .color(palette.text_primary),
     );
@@ -1038,8 +991,7 @@ fn render_controller_page(ui: &mut egui::Ui, palette: &ThemePalette, params: &Ov
                 "Disconnected"
             };
             ui.label(
-                RichText::new(format!("Controller Slot {}", idx + 1))
-                    .size(12.0)
+                theme::text_body(format!("Controller Slot {}", idx + 1))
                     .color(palette.text_secondary),
             );
             theme::pill_badge(
@@ -1067,11 +1019,10 @@ fn render_controller_page(ui: &mut egui::Ui, palette: &ThemePalette, params: &Ov
     ui.separator();
     ui.add_space(8.0);
     ui.label(
-        RichText::new(format!(
+        theme::text_body(format!(
             "Keyboard Controls ({})",
             params.input_mapping.preset.label()
         ))
-        .size(12.5)
         .strong()
         .color(palette.text_primary),
     );
@@ -1082,26 +1033,16 @@ fn render_controller_page(ui: &mut egui::Ui, palette: &ThemePalette, params: &Ov
         .striped(true)
         .show(ui, |ui| {
             for (control, keys) in params.input_mapping.overlay_binding_rows() {
-                ui.label(
-                    RichText::new(control)
-                        .size(11.5)
-                        .color(palette.text_secondary),
-                );
-                ui.label(
-                    RichText::new(keys)
-                        .size(11.5)
-                        .monospace()
-                        .color(palette.text_primary),
-                );
+                ui.label(theme::text_caption(control).color(palette.text_secondary));
+                ui.label(theme::text_mono_value(keys).color(palette.text_primary));
                 ui.end_row();
             }
         });
     ui.add_space(8.0);
     ui.label(
-        RichText::new(
+        theme::text_caption(
             "Hotkeys: Shift+Tab = Overlay · Alt+Enter / F11 = Fullscreen · F3 = Perf HUD · F12 = Screenshot",
         )
-        .size(11.0)
         .color(palette.text_muted),
     );
 }
@@ -1113,8 +1054,7 @@ fn render_performance_page(
     action: &mut OverlayAction,
 ) {
     ui.label(
-        RichText::new("Performance HUD tier (press F3 in-game to cycle):")
-            .size(12.5)
+        theme::text_body("Performance HUD tier (press F3 in-game to cycle):")
             .color(palette.text_secondary),
     );
     ui.add_space(8.0);
@@ -1138,7 +1078,7 @@ fn render_performance_page(
             "Everything in Detailed plus draw/dispatch counts, live pipelines, shader cache stats, resources, errors, shader fallbacks, and build hashes."
         }
     };
-    ui.label(RichText::new(desc).size(11.5).color(palette.text_muted));
+    ui.label(theme::text_caption(desc).color(palette.text_muted));
 }
 
 /// Render a non-intrusive bottom-right corner toast notification when active.
@@ -1173,7 +1113,7 @@ pub fn render_toast(
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(14, 9))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(&toast.message).size(12.0).color(fg));
+                    ui.label(theme::text_body(&toast.message).color(fg));
                 });
         });
 }
@@ -1291,14 +1231,9 @@ pub(crate) fn render_compilation_pill(
                             ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                         ui.painter()
                             .circle_filled(dot_rect.center(), 3.5, dot_color);
-                        ui.label(
-                            RichText::new(headline)
-                                .size(12.0)
-                                .strong()
-                                .color(headline_color),
-                        );
+                        ui.label(theme::text_caption(headline).strong().color(headline_color));
                         if let Some(rate) = rate_suffix {
-                            ui.label(RichText::new(rate).size(11.0).monospace().color(rate_color));
+                            ui.label(theme::text_mono_value(rate).color(rate_color));
                         }
                     });
                     for line in compilation_pill_detail_lines(
@@ -1307,12 +1242,7 @@ pub(crate) fn render_compilation_pill(
                         pill.created_in_burst,
                         pill.total_created,
                     ) {
-                        ui.label(
-                            RichText::new(line)
-                                .size(10.5)
-                                .monospace()
-                                .color(detail_color),
-                        );
+                        ui.label(theme::text_mono_caption(line).color(detail_color));
                     }
                     ui.add_space(4.0);
                     let bar_width = ui.min_rect().width().max(COMPILATION_PILL_MIN_WIDTH);

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use egui::{Align2, Margin, RichText, ScrollArea, Vec2, Window};
+use egui::{Align2, Margin, ScrollArea, Vec2, Window};
 use nyxia_vfs::{TitleVfs, VfsNodeKind};
 
 use super::NyxiaApp;
@@ -71,8 +71,7 @@ impl NyxiaApp {
                         ui.add_space(8.0);
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new(entry.path.display().to_string())
-                                    .size(11.5)
+                                theme::text_caption(entry.path.display().to_string())
                                     .color(palette.text_muted),
                             );
                             ui.add_space(6.0);
@@ -80,38 +79,63 @@ impl NyxiaApp {
                                 .num_columns(2)
                                 .spacing([16.0, 4.0])
                                 .show(ui, |ui| {
-                                    ui.label("Kind");
-                                    ui.label(entry.kind.badge_label());
-                                    ui.end_row();
-                                    ui.label("Logical / on-disk");
-                                    ui.label(format!(
-                                        "{} / {} ({:.1}% saved)",
-                                        format_iec_bytes(entry.logical_bytes),
-                                        format_iec_bytes(entry.container_bytes),
-                                        entry.space_saved_pct()
-                                    ));
-                                    ui.end_row();
-                                    ui.label("Files / folders");
-                                    ui.label(format!(
-                                        "{} / {}",
-                                        format_count(entry.file_count, "file", "files"),
-                                        format_count(entry.dir_count, "folder", "folders")
-                                    ));
-                                    ui.end_row();
-                                    ui.label("Chunks (Z/R/0/P)");
-                                    ui.label(format!(
-                                        "{} ({} / {} / {} / {})",
-                                        entry.chunk_count,
-                                        entry.zstd_chunks,
-                                        entry.raw_chunks,
-                                        entry.zero_chunks,
-                                        entry.parent_ref_chunks
-                                    ));
-                                    ui.end_row();
-                                    ui.label("BLAKE3 root");
                                     ui.label(
-                                        RichText::new(&entry.root_hash_hex)
-                                            .size(10.5)
+                                        theme::text_caption("Kind").color(palette.text_secondary),
+                                    );
+                                    ui.label(
+                                        theme::text_mono_value(entry.kind.badge_label())
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.end_row();
+                                    ui.label(
+                                        theme::text_caption("Logical / on-disk")
+                                            .color(palette.text_secondary),
+                                    );
+                                    ui.label(
+                                        theme::text_mono_value(format!(
+                                            "{} / {} ({:.1}% saved)",
+                                            format_iec_bytes(entry.logical_bytes),
+                                            format_iec_bytes(entry.container_bytes),
+                                            entry.space_saved_pct()
+                                        ))
+                                        .color(palette.text_primary),
+                                    );
+                                    ui.end_row();
+                                    ui.label(
+                                        theme::text_caption("Files / folders")
+                                            .color(palette.text_secondary),
+                                    );
+                                    ui.label(
+                                        theme::text_mono_value(format!(
+                                            "{} / {}",
+                                            format_count(entry.file_count, "file", "files"),
+                                            format_count(entry.dir_count, "folder", "folders")
+                                        ))
+                                        .color(palette.text_primary),
+                                    );
+                                    ui.end_row();
+                                    ui.label(
+                                        theme::text_caption("Chunks (Z/R/0/P)")
+                                            .color(palette.text_secondary),
+                                    );
+                                    ui.label(
+                                        theme::text_mono_value(format!(
+                                            "{} ({} / {} / {} / {})",
+                                            entry.chunk_count,
+                                            entry.zstd_chunks,
+                                            entry.raw_chunks,
+                                            entry.zero_chunks,
+                                            entry.parent_ref_chunks
+                                        ))
+                                        .color(palette.text_primary),
+                                    );
+                                    ui.end_row();
+                                    ui.label(
+                                        theme::text_caption("BLAKE3 root")
+                                            .color(palette.text_secondary),
+                                    );
+                                    ui.label(
+                                        theme::text_mono_caption(&entry.root_hash_hex)
                                             .color(palette.accent_bright),
                                     );
                                     ui.end_row();
@@ -126,8 +150,7 @@ impl NyxiaApp {
                     // Interactive Virtual File Browser (TitleVfs::read_dir)
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Virtual file browser")
-                                .size(13.0)
+                            theme::text_body("Virtual file browser")
                                 .strong()
                                 .color(palette.text_primary),
                         );
@@ -136,7 +159,7 @@ impl NyxiaApp {
                         } else {
                             format!("/{}", self.inspect_vfs_path)
                         };
-                        ui.label(RichText::new(crumb).size(12.0).color(palette.accent_bright));
+                        ui.label(theme::text_mono_value(crumb).color(palette.accent_bright));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !self.inspect_vfs_path.is_empty()
                                 && ui
@@ -159,15 +182,12 @@ impl NyxiaApp {
                             ui.set_min_width(ui.available_width());
                             if let Some(err) = &self.inspect_vfs_err {
                                 ui.label(
-                                    RichText::new(format!("Cannot browse archive: {err}"))
-                                        .size(12.0)
+                                    theme::text_caption(format!("Cannot browse archive: {err}"))
                                         .color(palette.danger),
                                 );
                             } else if self.inspect_vfs_entries.is_empty() {
                                 ui.label(
-                                    RichText::new("(Empty folder)")
-                                        .size(12.0)
-                                        .color(palette.text_muted),
+                                    theme::text_caption("(Empty folder)").color(palette.text_muted),
                                 );
                             } else {
                                 ScrollArea::vertical()
@@ -204,8 +224,7 @@ impl NyxiaApp {
                                                     }
                                                 } else {
                                                     ui.label(
-                                                        RichText::new(&item.name)
-                                                            .size(12.0)
+                                                        theme::text_caption(&item.name)
                                                             .color(palette.text_primary),
                                                     );
                                                 }
@@ -222,8 +241,7 @@ impl NyxiaApp {
                                                             format_iec_bytes(item.size)
                                                         };
                                                         ui.label(
-                                                            RichText::new(size_label)
-                                                                .size(11.5)
+                                                            theme::text_mono_caption(size_label)
                                                                 .color(palette.text_muted),
                                                         );
                                                     },

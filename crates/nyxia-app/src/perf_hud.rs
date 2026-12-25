@@ -3,15 +3,13 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use egui::{
-    Align2, Area, Color32, CornerRadius, Margin, Order, Pos2, Rect, RichText, Stroke, Vec2,
-};
+use egui::{Align2, Area, Color32, CornerRadius, Margin, Order, Pos2, Rect, Stroke, Vec2};
 use gantry_host_api::device::MemoryBudgetUsage;
 use nyxia_d3d12::trace::GpuExecutionMilestonesSnapshot;
 use nyxia_d3d12::{FssmEmitCounters, SessionHostResourceStats, ShaderCacheStats};
 use serde::{Deserialize, Serialize};
 
-use crate::theme::ThemePalette;
+use crate::theme::{self, ThemePalette};
 
 /// Capacity of the rolling frametime ring buffer used for sparklines and 1% lows.
 pub const FRAME_HISTORY_CAPACITY: usize = 180;
@@ -778,19 +776,8 @@ pub fn render_perf_hud(
 
                     // Minimal header (shared across all active tiers)
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&content.header_fps)
-                                .size(13.0)
-                                .strong()
-                                .monospace()
-                                .color(accent),
-                        );
-                        ui.label(
-                            RichText::new(&content.header_ms)
-                                .size(12.0)
-                                .monospace()
-                                .color(value_color),
-                        );
+                        ui.label(theme::text_mono_emphasis(&content.header_fps).color(accent));
+                        ui.label(theme::text_mono_value(&content.header_ms).color(value_color));
                     });
 
                     if level == PerfOverlayLevel::Minimal {
@@ -816,12 +803,7 @@ pub fn render_perf_hud(
                     ui.add_space(4.0);
                     ui.separator();
                     ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("DEVELOPER")
-                            .size(10.0)
-                            .strong()
-                            .color(label_color),
-                    );
+                    ui.label(theme::text_badge("DEVELOPER").strong().color(label_color));
                     for row in &content.developer_rows {
                         hud_kv(ui, row.key, &row.value, label_color, tone_color(row.tone));
                     }
@@ -831,9 +813,9 @@ pub fn render_perf_hud(
 
 fn hud_kv(ui: &mut egui::Ui, key: &str, value: &str, key_color: Color32, val_color: Color32) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(key).size(10.5).color(key_color));
+        ui.label(theme::text_badge(key).color(key_color));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(value).size(10.5).monospace().color(val_color));
+            ui.label(theme::text_mono_caption(value).color(val_color));
         });
     });
 }
