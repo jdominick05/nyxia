@@ -16,7 +16,8 @@ pub(crate) use self::fs::{
 };
 pub(crate) use self::memory::PhysicalMapTargetOutcome;
 pub use self::memory::{
-    BackingAlias, PhysicalPageMappingOp, VirtualAllocationInfo, VirtualRangePin,
+    BackingAlias, PhysicalPageMappingOp, PhysicalPageMappingOutcome, VirtualAllocationInfo,
+    VirtualRangePin,
 };
 pub(crate) use self::threads::WorkerContextGuard;
 #[cfg(test)]

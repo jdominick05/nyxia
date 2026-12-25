@@ -4223,6 +4223,39 @@ fn xbox_mem_physical_exact_sparse_intervals_preserve_zero_copy_neighbors() {
     stop_flag.store(true, std::sync::atomic::Ordering::Release);
     let _hits = worker.join().unwrap();
 
+    // Post-join remap and unmap must succeed with S_OK so a permanently leaked pin still fails
+    // this test even after concurrent contention ends.
+    let post_join_map_range = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_MAP,
+        phys_page_index: 2,
+        num_pages: 1,
+    }];
+    let post_join_map_region = [D3D12XboxPageMappingRegion {
+        va: arena_va as u64,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: post_join_map_range.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe {
+            slot31(
+                queue_ptr,
+                1,
+                post_join_map_region.as_ptr(),
+                backing_va as u64,
+                PAGES as u32,
+                0,
+            )
+        },
+        S_OK,
+        "post-join UpdatePageMappingsX Map must succeed with no leaked pin"
+    );
+    assert_eq!(
+        unsafe { slot31(queue_ptr, 1, region_unmap_p0.as_ptr(), 0, 0, 0) },
+        S_OK,
+        "post-join UpdatePageMappingsX Unmap must succeed with no leaked pin"
+    );
+
     unsafe {
         let cl_rel = (*(*(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl)))
             .unknown
@@ -4232,6 +4265,221 @@ fn xbox_mem_physical_exact_sparse_intervals_preserve_zero_copy_neighbors() {
             .release;
         let dev_rel = (*(*dev_ptr.cast::<ID3D12Device>()).vtbl).unknown.release;
         cl_rel(cl_ptr);
+        q_rel(queue_ptr);
+        dev_rel(dev_ptr);
+    }
+    assert!(kernel.virtual_free(arena_va, 0, MEM_RELEASE));
+    assert!(kernel.virtual_free(backing_va, 0, MEM_RELEASE));
+    assert_eq!(unsafe { free_phys(PAGES, pfns.as_ptr()) }, 1);
+}
+
+#[test]
+fn xbox_update_page_mappings_permanent_pin_exhausts_retry_and_fails_closed() {
+    use gantry_host_api::mock::MockHost;
+    use nyxia_d3d12::com::{E_FAIL, GUID, IID_ID3D12COMMAND_QUEUE, S_OK};
+    use nyxia_d3d12::device::ID3D12Device;
+    use nyxia_d3d12::queue::{
+        D3D12XboxPageMappingRange, D3D12XboxPageMappingRegion, ID3D12CommandQueue,
+        XBOX_PAGE_MAPPING_OP_MAP, XBOX_PAGE_MAPPING_OP_UNMAP,
+        XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX,
+    };
+    use nyxia_d3d12::types::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC};
+    use nyxia_d3d12::{FrameSink, win64_d3d12_xbox_create_device};
+    use nyxia_hle::exports::ExportRegistry;
+    use nyxia_hle::kernel::MEM_RELEASE;
+    use nyxia_hle::{ImportSymbol, KernelContext, kernel::MEM_PHYSICAL, register_gamecore_exports};
+    use nyxia_os::{ALLOCATION_GRANULARITY, default_clock, default_memory};
+    use nyxia_vfs::{LooseDirVfs, TitleVfs};
+
+    const PAGES: usize = 2;
+    let dir = TempDir::new("phys-permanent-pin-fail-closed").unwrap();
+    let vfs: Arc<dyn TitleVfs> = Arc::new(LooseDirVfs::open(dir.path()).unwrap());
+    let kernel = KernelContext::new(vfs, Arc::from(default_memory()), Arc::from(default_clock()));
+    let _kg = KernelContext::enter(&kernel);
+
+    let mut reg = ExportRegistry::new();
+    register_gamecore_exports(&mut reg);
+    let resolve_xmem = |name: &str| -> usize {
+        reg.resolve(
+            "xmem.dll",
+            &ImportSymbol::Name {
+                hint: 0,
+                name: name.to_owned(),
+            },
+        )
+        .unwrap_or_else(|| panic!("missing xmem export {name}"))
+    };
+    let alloc_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32) =
+        unsafe { std::mem::transmute(resolve_xmem("XMemAllocatePhysicalPages")) };
+    let map_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve_xmem("XMemMapPhysicalPages")) };
+    let free_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *const u64) -> i32) =
+        unsafe { std::mem::transmute(resolve_xmem("XMemFreePhysicalPages")) };
+
+    let mut num_pages = PAGES as u64;
+    let mut pfns = [0u64; PAGES];
+    assert_eq!(
+        unsafe { alloc_phys(0, &mut num_pages, pfns.as_mut_ptr()) },
+        1
+    );
+
+    let backing_va =
+        kernel.virtual_alloc_physical(0, PAGES * ALLOCATION_GRANULARITY, MEM_PHYSICAL as u64);
+    let arena_va = kernel.virtual_alloc_physical(0, ALLOCATION_GRANULARITY, MEM_PHYSICAL as u64);
+    assert!(backing_va != 0 && arena_va != 0);
+    assert_eq!(
+        unsafe { map_phys(backing_va as *mut c_void, PAGES, pfns.as_ptr()) } as usize,
+        backing_va
+    );
+
+    let d3d_ctx = build_d3d12_runtime_context(
+        Arc::new(MockHost::new()) as Arc<dyn HostGpu>,
+        Arc::new(FrameSink::new()),
+        None,
+        &kernel,
+    );
+    let _d3d_guard = d3d_ctx.enter();
+
+    let dev_iid_bytes: [u8; 16] = unsafe {
+        std::ptr::read(std::ptr::from_ref::<GUID>(&nyxia_d3d12::com::IID_ID3D12DEVICE).cast())
+    };
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &dev_iid_bytes,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+
+    let q_desc = D3D12_COMMAND_QUEUE_DESC {
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        priority: 0,
+        flags: 0,
+        node_mask: 0,
+    };
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_command_queue)(
+                dev_ptr,
+                &q_desc,
+                &IID_ID3D12COMMAND_QUEUE,
+                &mut queue_ptr,
+            )
+        },
+        S_OK
+    );
+    let queue = unsafe { &*(queue_ptr as *const ID3D12CommandQueue) };
+    let slot31 = unsafe {
+        (*queue.vtbl).xbox_discovery.slots[XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX]
+            .update_page_mappings_x
+    };
+
+    let map_p0_range = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_MAP,
+        phys_page_index: 0,
+        num_pages: 1,
+    }];
+    let map_p0_region = [D3D12XboxPageMappingRegion {
+        va: arena_va as u64,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: map_p0_range.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe {
+            slot31(
+                queue_ptr,
+                1,
+                map_p0_region.as_ptr(),
+                backing_va as u64,
+                PAGES as u32,
+                0,
+            )
+        },
+        S_OK
+    );
+
+    // Hold a genuine retained non-evictable pin over `arena_va`: slot 31 must exhaust its
+    // bounded retry loop and fail closed with E_FAIL on both Map and Unmap.
+    let permanent_pin = kernel
+        .pin_virtual_range(arena_va, ALLOCATION_GRANULARITY)
+        .expect("mapped MEM_PHYSICAL page must be pinnable");
+
+    let map_p1_range = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_MAP,
+        phys_page_index: 1,
+        num_pages: 1,
+    }];
+    let map_p1_region = [D3D12XboxPageMappingRegion {
+        va: arena_va as u64,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: map_p1_range.as_ptr(),
+    }];
+    let unmap_range = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_UNMAP,
+        phys_page_index: 0,
+        num_pages: 1,
+    }];
+    let unmap_region = [D3D12XboxPageMappingRegion {
+        va: arena_va as u64,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: unmap_range.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe {
+            slot31(
+                queue_ptr,
+                1,
+                map_p1_region.as_ptr(),
+                backing_va as u64,
+                PAGES as u32,
+                0,
+            )
+        },
+        E_FAIL,
+        "retained permanent pin must fail closed on Map after exhausting retry bound"
+    );
+    assert_eq!(
+        unsafe { slot31(queue_ptr, 1, unmap_region.as_ptr(), 0, 0, 0) },
+        E_FAIL,
+        "retained permanent pin must fail closed on Unmap after exhausting retry bound"
+    );
+
+    // Once the permanent pin is released, remapping and unmapping succeed normally.
+    drop(permanent_pin);
+    assert_eq!(
+        unsafe {
+            slot31(
+                queue_ptr,
+                1,
+                map_p1_region.as_ptr(),
+                backing_va as u64,
+                PAGES as u32,
+                0,
+            )
+        },
+        S_OK
+    );
+    assert_eq!(
+        unsafe { slot31(queue_ptr, 1, unmap_region.as_ptr(), 0, 0, 0) },
+        S_OK
+    );
+
+    unsafe {
+        let q_rel = (*(*queue_ptr.cast::<ID3D12CommandQueue>()).vtbl)
+            .unknown
+            .release;
+        let dev_rel = (*(*dev_ptr.cast::<ID3D12Device>()).vtbl).unknown.release;
         q_rel(queue_ptr);
         dev_rel(dev_ptr);
     }

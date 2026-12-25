@@ -34,6 +34,18 @@ pub enum PhysicalPageMappingOp {
     },
 }
 
+/// Result of attempting a validated batch of Xbox GPU virtual-memory page mapping operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhysicalPageMappingOutcome {
+    /// Every operation in the batch succeeded.
+    Applied,
+    /// Phase-1 validation rejected the batch before any mutation because a destination range
+    /// overlapped an active guest virtual-memory pin (may be transient).
+    OverlappingPin,
+    /// Validation or host OS mapping failed for a non-pin reason.
+    Failed,
+}
+
 /// Result of resolving a guest virtual address range `[va .. va + size)` through live
 /// `UpdatePageMappingsX` physical-page aliases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

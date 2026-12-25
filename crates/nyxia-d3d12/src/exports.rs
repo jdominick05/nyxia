@@ -161,6 +161,18 @@ pub enum XboxPageMappingOp {
     },
 }
 
+/// Outcome of applying a validated Xbox virtual-memory page mapping batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XboxPageMappingOutcome {
+    /// Every operation in the batch succeeded.
+    Applied,
+    /// Validation rejected the batch before any mutation because a destination range overlapped
+    /// an active guest virtual-memory pin (transient pins may clear after yielding).
+    OverlappingPin,
+    /// Validation or host mapping failed for a non-pin reason (non-retryable).
+    Failed,
+}
+
 /// Host/HLE callback applying validated Xbox virtual-memory page mapping batches without
 /// coupling `nyxia-d3d12` to `nyxia-hle` or `nyxia-os`.
 pub trait XboxVirtualMemoryMapper: Send + Sync {
@@ -169,6 +181,24 @@ pub trait XboxVirtualMemoryMapper: Send + Sync {
     /// Returns `true` if every operation succeeded, or `false` if any destination or
     /// backing range was invalid, unmapped, misaligned, or pinned.
     fn apply_page_mappings(&self, ops: &[XboxPageMappingOp]) -> bool;
+
+    /// Apply a pre-validated batch with structured failure classification so transient
+    /// overlapping-pin rejections can be retried without retrying permanent errors.
+    ///
+    /// When `is_final_attempt` is `false`, implementations may suppress redundant
+    /// overlapping-pin rejection diagnostics because the caller will retry and pass
+    /// `is_final_attempt = true` if the retry bound is exhausted.
+    fn apply_page_mappings_attempt(
+        &self,
+        ops: &[XboxPageMappingOp],
+        _is_final_attempt: bool,
+    ) -> XboxPageMappingOutcome {
+        if self.apply_page_mappings(ops) {
+            XboxPageMappingOutcome::Applied
+        } else {
+            XboxPageMappingOutcome::Failed
+        }
+    }
 }
 
 /// Result of resolving a guest virtual address range `[va .. va + size)` through live
