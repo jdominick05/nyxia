@@ -902,7 +902,13 @@ unsafe extern "win64" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT 
         obj.state.is_mirror_exposed(),
     );
     obj.state.record_cpu_signal(value);
-    S_OK
+    if is_suspicious_fence_signal_value(value) {
+        return S_OK;
+    }
+    match obj.state.host.signal_fence(obj.state.id, value) {
+        Ok(()) | Err(GpuError::Unsupported(_)) => S_OK,
+        Err(_) => E_FAIL,
+    }
 }
 }
 

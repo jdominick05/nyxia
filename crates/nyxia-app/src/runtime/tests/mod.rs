@@ -4957,6 +4957,30 @@ fn tracked_presenter_host_forwards_timestamp_query_methods() {
     assert_eq!(spy.destroyed.load(Ordering::Acquire), 1);
 }
 
+#[test]
+fn tracked_presenter_host_forwards_signal_fence_and_fails_closed_after_shutdown() {
+    let mock = Arc::new(gantry_host_api::mock::MockHost::new());
+    let session_host = Arc::new(SessionHostGpu::new(Arc::clone(&mock) as Arc<dyn HostGpu>));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let tracked = TrackedPresenterHost {
+        inner: session_host,
+        dropped: Arc::clone(&dropped),
+    };
+
+    let fence = tracked.create_fence(0).expect("create fence");
+    assert_eq!(tracked.signal_fence(fence, 17), Ok(()));
+    assert_eq!(mock.fence_value(fence), Ok(17));
+
+    assert!(tracked.inner.shutdown());
+    assert_eq!(
+        tracked.signal_fence(fence, 25),
+        Err(gantry_host_api::GpuError::DeviceLost)
+    );
+    assert_eq!(mock.fence_value(fence), Ok(17));
+    drop(tracked);
+    assert!(dropped.load(Ordering::Acquire));
+}
+
 fn empty_test_launch_session() -> LaunchSession {
     LaunchSession {
         title_name: "HUD Telemetry Test".to_string(),

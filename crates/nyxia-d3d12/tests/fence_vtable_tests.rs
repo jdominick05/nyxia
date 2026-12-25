@@ -32,9 +32,13 @@ use gantry_host_api::{GpuError, GpuResult, HostGpu};
 
 use nyxia_d3d12::com::{E_FAIL, E_NOTIMPL, GUID, HRESULT, IID_ID3D12FENCE, S_OK};
 use nyxia_d3d12::device::create_device;
-use nyxia_d3d12::fence::{ID3D12Fence, ID3D12FenceVtbl, new_fence, new_fence_with_flags};
+use nyxia_d3d12::fence::{
+    FENCE_SIGNAL_HIGH_VALUE_THRESHOLD, FenceEventSignaler, ID3D12Fence, ID3D12FenceVtbl, new_fence,
+    new_fence_with_flags,
+};
 use nyxia_d3d12::queue::new_command_queue;
 use nyxia_d3d12::resource::UploadTracker;
+use nyxia_d3d12::session_host::SessionHostGpu;
 use nyxia_d3d12::types::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC};
 
 const D3D12_FENCE_FLAG_SHARED: u32 = 0x1;
@@ -637,4 +641,189 @@ fn xbox_discovery_tail_slots_13_to_15_return_e_notimpl() {
         );
     }
     assert!(addrs.iter().all(|&a| a != 0));
+}
+
+#[test]
+fn fence_signal_unsupported_host_returns_s_ok_and_wakes_event_waiter_via_shadow() {
+    // `AsyncFenceHost` does not override `signal_fence`, so it exercises the default
+    // `HostGpu::signal_fence` implementation returning `GpuError::Unsupported("signal_fence")`.
+    let async_host = Arc::new(AsyncFenceHost::new(Duration::from_millis(10)));
+    let host: Arc<dyn HostGpu> = async_host;
+    let id = host.create_fence(0).expect("create fence");
+    assert_eq!(
+        host.signal_fence(id, 0),
+        Err(GpuError::Unsupported("signal_fence"))
+    );
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<usize>();
+    let signaler: FenceEventSignaler = Arc::new(move |h| {
+        let _ = ev_tx.send(h as usize);
+    });
+    let fence = new_fence(Arc::clone(&host), id, 0, Some(signaler));
+    let fvt = unsafe { &*fence.vtbl };
+    let mirror = unsafe { (fvt.get_completed_value_pointer)(fence.as_void_ptr()) };
+
+    let fake_event = 0x1234usize as *mut c_void;
+    assert_eq!(
+        unsafe { (fvt.set_event_on_completion)(fence.as_void_ptr(), 5, fake_event) },
+        S_OK
+    );
+    assert!(
+        ev_rx.try_recv().is_err(),
+        "event must not fire before Signal"
+    );
+
+    assert_eq!(unsafe { (fvt.signal)(fence.as_void_ptr(), 5) }, S_OK);
+    assert_eq!(unsafe { (fvt.get_completed_value)(fence.as_void_ptr()) }, 5);
+    assert_eq!(read_mirror_acquire(mirror), 5);
+    assert_eq!(
+        host.fence_value(id),
+        Ok(0),
+        "Unsupported host degrades to shadow-only without advancing host timeline"
+    );
+    assert_eq!(
+        ev_rx.recv_timeout(Duration::from_secs(2)),
+        Ok(0x1234usize),
+        "SetEventOnCompletion waiter must wake via CPU shadow"
+    );
+}
+
+#[test]
+fn fence_signal_host_error_records_shadow_and_returns_e_fail() {
+    let session = Arc::new(SessionHostGpu::new(Arc::new(MockHost::new())));
+    let host: Arc<dyn HostGpu> = Arc::clone(&session) as Arc<dyn HostGpu>;
+    let id = host.create_fence(0).expect("create fence");
+    let fence = new_fence(Arc::clone(&host), id, 0, None);
+    let fvt = unsafe { &*fence.vtbl };
+    let mirror = unsafe { (fvt.get_completed_value_pointer)(fence.as_void_ptr()) };
+    assert_eq!(read_mirror_acquire(mirror), 0);
+
+    // Revoking the session causes `signal_fence` to return `GpuError::DeviceLost`.
+    assert!(session.shutdown());
+    assert_eq!(unsafe { (fvt.signal)(fence.as_void_ptr(), 9) }, E_FAIL);
+    assert_eq!(
+        unsafe { (fvt.get_completed_value)(fence.as_void_ptr()) },
+        9,
+        "CPU shadow must still record value on non-Unsupported host error"
+    );
+    assert_eq!(read_mirror_acquire(mirror), 9);
+}
+
+#[test]
+fn fence_signal_wakes_host_wait_fence_without_submit() {
+    // Route through `SessionHostGpu` + `MockHost` (which implements `signal_fence`) so the
+    // full `ID3D12Fence::Signal -> SessionHostGpu::signal_fence -> MockHost::signal_fence`
+    // chain wakes a consumer blocked in `host.wait_fence` with zero intervening GPU submits.
+    let session = Arc::new(SessionHostGpu::new(Arc::new(MockHost::new())));
+    let host: Arc<dyn HostGpu> = session;
+    let id = host.create_fence(0).expect("create fence");
+    let fence = new_fence(Arc::clone(&host), id, 0, None);
+    let fvt = unsafe { &*fence.vtbl };
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let waiter_host = Arc::clone(&host);
+    let waiter = std::thread::spawn(move || {
+        let _ = entered_tx.send(());
+        waiter_host.wait_fence(id, 42, Some(5_000_000_000))
+    });
+
+    entered_rx.recv().expect("waiter started");
+    std::thread::sleep(Duration::from_millis(15));
+    assert_eq!(host.fence_value(id), Ok(0));
+
+    assert_eq!(unsafe { (fvt.signal)(fence.as_void_ptr(), 42) }, S_OK);
+    assert_eq!(
+        waiter.join().expect("waiter thread panicked"),
+        Ok(()),
+        "consumer blocked in host.wait_fence must wake from ID3D12Fence::Signal alone"
+    );
+    assert_eq!(host.fence_value(id), Ok(42));
+    assert_eq!(
+        unsafe { (fvt.get_completed_value)(fence.as_void_ptr()) },
+        42
+    );
+
+    // Non-advancing CPU signal remains a clean no-op with S_OK.
+    assert_eq!(unsafe { (fvt.signal)(fence.as_void_ptr(), 10) }, S_OK);
+    assert_eq!(host.fence_value(id), Ok(42));
+    assert_eq!(
+        unsafe { (fvt.get_completed_value)(fence.as_void_ptr()) },
+        42
+    );
+}
+
+#[test]
+fn fence_signal_sentinel_values_skip_host_signal_and_return_s_ok() {
+    // Active MockHost: normal values advance the host timeline, while high-bit / u64::MAX
+    // sentinel values stay shadow-only S_OK without invoking `host.signal_fence`.
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let id = host.create_fence(0).expect("create fence");
+    let fence = new_fence(Arc::clone(&host), id, 0, None);
+    let fvt = unsafe { &*fence.vtbl };
+    let mirror = unsafe { (fvt.get_completed_value_pointer)(fence.as_void_ptr()) };
+
+    assert_eq!(unsafe { (fvt.signal)(fence.as_void_ptr(), 7) }, S_OK);
+    assert_eq!(host.fence_value(id), Ok(7));
+    assert_eq!(read_mirror_acquire(mirror), 7);
+
+    assert_eq!(
+        unsafe { (fvt.signal)(fence.as_void_ptr(), FENCE_SIGNAL_HIGH_VALUE_THRESHOLD) },
+        S_OK
+    );
+    assert_eq!(
+        host.fence_value(id),
+        Ok(7),
+        "high-bit sentinel must not invoke host.signal_fence"
+    );
+    assert_eq!(
+        unsafe { (fvt.get_completed_value)(fence.as_void_ptr()) },
+        FENCE_SIGNAL_HIGH_VALUE_THRESHOLD
+    );
+    assert_eq!(
+        read_mirror_acquire(mirror),
+        FENCE_SIGNAL_HIGH_VALUE_THRESHOLD
+    );
+
+    assert_eq!(unsafe { (fvt.signal)(fence.as_void_ptr(), u64::MAX) }, S_OK);
+    assert_eq!(
+        host.fence_value(id),
+        Ok(7),
+        "u64::MAX sentinel must not invoke host.signal_fence"
+    );
+    assert_eq!(
+        unsafe { (fvt.get_completed_value)(fence.as_void_ptr()) },
+        u64::MAX
+    );
+    assert_eq!(read_mirror_acquire(mirror), u64::MAX);
+
+    // Revoked session (`signal_fence` returns `DeviceLost`): normal values map to E_FAIL,
+    // while sentinel values still bypass `host.signal_fence` and return S_OK.
+    let session = Arc::new(SessionHostGpu::new(Arc::new(MockHost::new())));
+    let session_dyn: Arc<dyn HostGpu> = Arc::clone(&session) as Arc<dyn HostGpu>;
+    let id2 = session_dyn.create_fence(0).expect("create fence 2");
+    let fence2 = new_fence(Arc::clone(&session_dyn), id2, 0, None);
+    let fvt2 = unsafe { &*fence2.vtbl };
+    assert!(session.shutdown());
+
+    assert_eq!(unsafe { (fvt2.signal)(fence2.as_void_ptr(), 3) }, E_FAIL);
+    assert_eq!(
+        unsafe { (fvt2.get_completed_value)(fence2.as_void_ptr()) },
+        3
+    );
+    assert_eq!(
+        unsafe { (fvt2.signal)(fence2.as_void_ptr(), FENCE_SIGNAL_HIGH_VALUE_THRESHOLD) },
+        S_OK
+    );
+    assert_eq!(
+        unsafe { (fvt2.get_completed_value)(fence2.as_void_ptr()) },
+        FENCE_SIGNAL_HIGH_VALUE_THRESHOLD
+    );
+    assert_eq!(
+        unsafe { (fvt2.signal)(fence2.as_void_ptr(), u64::MAX) },
+        S_OK
+    );
+    assert_eq!(
+        unsafe { (fvt2.get_completed_value)(fence2.as_void_ptr()) },
+        u64::MAX
+    );
 }

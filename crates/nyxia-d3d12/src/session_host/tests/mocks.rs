@@ -41,6 +41,7 @@ pub(super) struct CountingMockHost {
     pub(super) wait_fence_release: Option<Mutex<mpsc::Receiver<()>>>,
     pub(super) destroy_calls: Arc<AtomicUsize>,
     pub(super) unmap_calls: Arc<AtomicUsize>,
+    pub(super) signal_fence_calls: Arc<Mutex<Vec<(FenceId, u64)>>>,
 }
 
 impl CountingMockHost {
@@ -75,6 +76,7 @@ impl CountingMockHost {
             wait_fence_release: None,
             destroy_calls: Arc::new(AtomicUsize::new(0)),
             unmap_calls: Arc::new(AtomicUsize::new(0)),
+            signal_fence_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -374,6 +376,11 @@ impl HostGpu for CountingMockHost {
         if let Some(release) = &self.wait_fence_release {
             let _ = release.lock().unwrap().recv();
         }
+        Ok(())
+    }
+
+    fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
+        self.signal_fence_calls.lock().unwrap().push((fence, value));
         Ok(())
     }
 

@@ -1467,3 +1467,34 @@ fn in_flight_compiles_tracks_all_five_pipeline_sites_errors_and_concurrency() {
     let _ = entered_rx.recv().unwrap();
     assert_eq!(session.in_flight_compiles(), 0);
 }
+
+#[test]
+fn session_host_forwards_signal_fence_and_fails_closed_after_revocation() {
+    let wait_idle_calls = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mock = Arc::new(CountingMockHost::new(
+        HostToken::new(7),
+        Arc::clone(&wait_idle_calls),
+        Arc::clone(&dropped),
+    ));
+    let recorded = Arc::clone(&mock.signal_fence_calls);
+    let session = Arc::new(SessionHostGpu::new(Arc::clone(&mock) as Arc<dyn HostGpu>));
+
+    let fence = session.create_fence(0).expect("create fence");
+    assert_eq!(session.signal_fence(fence, 42), Ok(()));
+    assert_eq!(session.signal_fence(fence, 77), Ok(()));
+    assert_eq!(*recorded.lock().unwrap(), vec![(fence, 42), (fence, 77)]);
+
+    assert!(session.shutdown());
+    assert!(session.is_revoked());
+    assert_eq!(
+        session.signal_fence(fence, 99),
+        Err(GpuError::DeviceLost),
+        "revoked session must fail closed with DeviceLost"
+    );
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec![(fence, 42), (fence, 77)],
+        "revoked session must never forward signal_fence to inner host"
+    );
+}

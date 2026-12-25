@@ -572,6 +572,10 @@ impl HostGpu for SessionHostGpu {
         self.require_inner()?.wait_fence(fence, value, timeout_ns)
     }
 
+    fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
+        self.require_inner()?.signal_fence(fence, value)
+    }
+
     fn wait_idle(&self) -> GpuResult<()> {
         self.require_inner()?.wait_idle()
     }
