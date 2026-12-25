@@ -6728,7 +6728,7 @@ fn build_e2e_dxil_cs_i64_ops() -> Vec<u8> {
     bw.unabbrev(3, &[rel(tid_bytes, nv), ty_i64, 1]); // zext i32 -> i64
     nv += 1;
 
-    // addr = (base + delta) + zext(tid * 16) — crosses 32-bit carry boundary!
+    // addr = (base + delta) + zext(tid * 16) â€” crosses 32-bit carry boundary!
     let addr0 = nv;
     bw.unabbrev(2, &[rel(base, nv), rel(delta, nv), 0]); // add i64
     nv += 1;
@@ -10353,6 +10353,417 @@ fn vk_bridge_null_uav_global_barrier_e2e_zero_validation_errors() {
     let errs = validation_errors().saturating_sub(baseline);
     println!(
         "vk_bridge_null_uav_global_barrier_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
+
+/// Build a fullscreen-triangle SPIR-V vertex shader whose `PushConstant` block declares a single
+/// `uvec4` at offset 0 matching a 1-`Descriptor` root signature (RFC 0008 §6.3).
+fn build_fullscreen_triangle_vs_spirv_root_descriptor() -> Vec<u8> {
+    // IDs:
+    // 1: void, 2: fn() -> void, 3: main, 4: f32, 5: v4f32, 6: *Output v4f32, 7: gl_Position
+    // 8: i32, 9: *Input i32, 10: gl_VertexIndex, 11: bool
+    // 12: c_i1, 13: c_i2, 14: c_neg1, 15: c_3, 16: c_0, 17: c_1
+    // 18: label, 19: idx, 20: is1, 21: is2, 22: x, 23: y, 24: pos
+    // 25: u32, 26: uvec4, 27: push-constant Block struct { uvec4 }, 28: *PushConstant, 29: pc var
+    let mut w = vec![0x0723_0203u32, 0x0001_0300, 0, 30, 0];
+    encode_spirv_inst(&mut w, 17 /* OpCapability */, &[1]); // Shader
+    encode_spirv_inst(&mut w, 14 /* OpMemoryModel */, &[0, 1]); // Logical GLSL450
+    let mut ep = vec![0 /* Vertex */, 3];
+    ep.extend(encode_spirv_str("main"));
+    ep.extend_from_slice(&[7, 10]);
+    encode_spirv_inst(&mut w, 15 /* OpEntryPoint */, &ep);
+    encode_spirv_inst(
+        &mut w,
+        71, /* OpDecorate */
+        &[7, 11 /* BuiltIn */, 0 /* Position */],
+    );
+    encode_spirv_inst(
+        &mut w,
+        71, /* OpDecorate */
+        &[10, 11 /* BuiltIn */, 42 /* VertexIndex */],
+    );
+    encode_spirv_inst(&mut w, 71 /* OpDecorate */, &[27, 2 /* Block */]);
+    encode_spirv_inst(
+        &mut w,
+        72, /* OpMemberDecorate */
+        &[27, 0, 35 /* Offset */, 0],
+    );
+    encode_spirv_inst(&mut w, 19 /* OpTypeVoid */, &[1]);
+    encode_spirv_inst(&mut w, 33 /* OpTypeFunction */, &[2, 1]);
+    encode_spirv_inst(&mut w, 22 /* OpTypeFloat */, &[4, 32]);
+    encode_spirv_inst(&mut w, 23 /* OpTypeVector */, &[5, 4, 4]);
+    encode_spirv_inst(&mut w, 32 /* OpTypePointer */, &[6, 3 /* Output */, 5]);
+    encode_spirv_inst(&mut w, 59 /* OpVariable */, &[6, 7, 3 /* Output */]);
+    encode_spirv_inst(&mut w, 21 /* OpTypeInt */, &[8, 32, 1]);
+    encode_spirv_inst(&mut w, 32 /* OpTypePointer */, &[9, 1 /* Input */, 8]);
+    encode_spirv_inst(&mut w, 59 /* OpVariable */, &[9, 10, 1 /* Input */]);
+    encode_spirv_inst(&mut w, 20 /* OpTypeBool */, &[11]);
+    encode_spirv_inst(&mut w, 21 /* OpTypeInt */, &[25, 32, 0]);
+    encode_spirv_inst(&mut w, 23 /* OpTypeVector */, &[26, 25, 4]);
+    encode_spirv_inst(&mut w, 30 /* OpTypeStruct */, &[27, 26]);
+    encode_spirv_inst(
+        &mut w,
+        32, /* OpTypePointer */
+        &[28, 9 /* PushConstant */, 27],
+    );
+    encode_spirv_inst(
+        &mut w,
+        59, /* OpVariable */
+        &[28, 29, 9 /* PushConstant */],
+    );
+    encode_spirv_inst(&mut w, 43 /* OpConstant */, &[8, 12, 1]);
+    encode_spirv_inst(&mut w, 43 /* OpConstant */, &[8, 13, 2]);
+    encode_spirv_inst(
+        &mut w,
+        43, /* OpConstant */
+        &[4, 14, (-1.0f32).to_bits()],
+    );
+    encode_spirv_inst(&mut w, 43 /* OpConstant */, &[4, 15, 3.0f32.to_bits()]);
+    encode_spirv_inst(&mut w, 43 /* OpConstant */, &[4, 16, 0.0f32.to_bits()]);
+    encode_spirv_inst(&mut w, 43 /* OpConstant */, &[4, 17, 1.0f32.to_bits()]);
+    encode_spirv_inst(&mut w, 54 /* OpFunction */, &[1, 3, 0, 2]);
+    encode_spirv_inst(&mut w, 248 /* OpLabel */, &[18]);
+    encode_spirv_inst(&mut w, 61 /* OpLoad */, &[8, 19, 10]);
+    encode_spirv_inst(&mut w, 170 /* OpIEqual */, &[11, 20, 19, 12]);
+    encode_spirv_inst(&mut w, 170 /* OpIEqual */, &[11, 21, 19, 13]);
+    encode_spirv_inst(&mut w, 169 /* OpSelect */, &[4, 22, 20, 15, 14]);
+    encode_spirv_inst(&mut w, 169 /* OpSelect */, &[4, 23, 21, 15, 14]);
+    encode_spirv_inst(
+        &mut w,
+        80, /* OpCompositeConstruct */
+        &[5, 24, 22, 23, 16, 17],
+    );
+    encode_spirv_inst(&mut w, 62 /* OpStore */, &[7, 24]);
+    encode_spirv_inst(&mut w, 253 /* OpReturn */, &[]);
+    encode_spirv_inst(&mut w, 56 /* OpFunctionEnd */, &[]);
+    w.into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+/// Build a clean-room GFX10.3 fragment shader (`NYXS`) with no color outputs that writes
+/// `0xA500_1000 + y * 16 + x` into root UAV `u0` (`s[0:3]`) for every rasterized pixel `(x, y)`.
+fn build_attachmentless_uav_ps_nyxs() -> Vec<u8> {
+    let mut words = Vec::new();
+    // v0 = u32(Position.x), v1 = u32(Position.y)
+    words.push(0x7E00_0F00); // v_cvt_u32_f32 v0, v0
+    words.push(0x7E02_0F01); // v_cvt_u32_f32 v1, v1
+    words.push(0x3402_0284); // v_lshlrev_b32 v1, 4, v1 (y * 16)
+    words.push(0x4A00_0300); // v_add_nc_u32 v0, v0, v1 (idx = y * 16 + x)
+    words.push(0x3404_0082); // v_lshlrev_b32 v2, 2, v0 (byte_offset = idx * 4)
+    words.push(0x4A02_00FF); // v_add_nc_u32 v1, literal, v0
+    words.push(0xA500_1000); // literal = 0xA500_1000
+    words.extend(encode_mubuf(0x1C, 1, 2, 0, 0, true)); // buffer_store_dword v1, v2, s[0:3] offen
+    words.push(0xBF81_0000); // s_endpgm
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+
+    NyxsShaderPackage {
+        stage: ShaderStage::Fragment,
+        workgroup: [1, 1, 1],
+        code,
+        inputs: vec![
+            nyxia_d3d12::shader::NyxsInput {
+                is_sgpr: false,
+                reg: 0,
+                kind: nyxia_d3d12::shader::NyxsInputKind::Position(0),
+            },
+            nyxia_d3d12::shader::NyxsInput {
+                is_sgpr: false,
+                reg: 1,
+                kind: nyxia_d3d12::shader::NyxsInputKind::Position(1),
+            },
+        ],
+        exports: Vec::new(),
+        root_shapes: vec![NyxsRootShape::Descriptor],
+        sgpr_bindings: vec![
+            (0, NyxsSgprBinding::Descriptor { field: 0, dword: 0 }),
+            (1, NyxsSgprBinding::Descriptor { field: 0, dword: 1 }),
+            (2, NyxsSgprBinding::Descriptor { field: 0, dword: 2 }),
+            (3, NyxsSgprBinding::Descriptor { field: 0, dword: 3 }),
+        ],
+        initialized_sgprs: None,
+        lds_dwords: 0,
+        wave64: false,
+        has_static_samplers: false,
+    }
+    .encode()
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn vk_bridge_attachmentless_uav_draw_e2e_zero_validation_errors() {
+    use nyxia_d3d12::types::{
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_ROOT_SIGNATURE_VERSION_1_0,
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_INPUT_LAYOUT_DESC,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RECT, D3D12_ROOT_DESCRIPTOR,
+        D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER_UNION,
+        D3D12_ROOT_SIGNATURE_DESC, D3D12_SHADER_VISIBILITY_ALL, D3D12_VIEWPORT,
+        DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    };
+    use nyxia_d3d12::{ID3DBlob, win64_d3d12_serialize_root_signature};
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    const W: u32 = 16;
+    const H: u32 = 16;
+    const COUNT: usize = (W * H) as usize;
+    const BUF_BYTES: u64 = (COUNT * 4) as u64;
+
+    let vs_spv = build_fullscreen_triangle_vs_spirv_root_descriptor();
+    let ps_nyxs = build_attachmentless_uav_ps_nyxs();
+
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let param = D3D12_ROOT_PARAMETER {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            u: D3D12_ROOT_PARAMETER_UNION {
+                descriptor: D3D12_ROOT_DESCRIPTOR {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            },
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            num_parameters: 1,
+            p_parameters: &param,
+            num_static_samplers: 0,
+            p_static_samplers: std::ptr::null(),
+            flags: 0,
+        };
+        let mut rs_blob: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_serialize_root_signature(
+                &rs_desc,
+                D3D_ROOT_SIGNATURE_VERSION_1_0,
+                &mut rs_blob,
+                std::ptr::null_mut()
+            ),
+            S_OK
+        );
+        let blob_vt = &*(*(rs_blob as *const ID3DBlob)).vtbl;
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                (blob_vt.get_buffer_pointer)(rs_blob),
+                (blob_vt.get_buffer_size)(rs_blob),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr
+            ),
+            S_OK
+        );
+        com_release(rs_blob);
+
+        let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            vs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: vs_spv.as_ptr() as *const c_void,
+                byte_length: vs_spv.len(),
+            },
+            ps: D3D12_SHADER_BYTECODE {
+                shader_bytecode: ps_nyxs.as_ptr() as *const c_void,
+                byte_length: ps_nyxs.len(),
+            },
+            blend_state: Default::default(),
+            sample_mask: u32::MAX,
+            rasterizer_state: Default::default(),
+            depth_stencil_state: Default::default(),
+            input_layout: D3D12_INPUT_LAYOUT_DESC {
+                input_element_descs: std::ptr::null(),
+                num_elements: 0,
+            },
+            primitive_topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            num_render_targets: 0,
+            rtv_formats: [DXGI_FORMAT_UNKNOWN; 8],
+            dsv_format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            node_mask: 0,
+            flags: 0,
+        };
+        pso_desc.rasterizer_state.cull_mode = 1; // D3D12_CULL_MODE_NONE
+
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = (dvt.create_graphics_pipeline_state)(
+            dp,
+            &pso_desc,
+            &IID_ID3D12PIPELINE_STATE,
+            &mut pso_ptr,
+        );
+        assert_eq!(
+            hr, S_OK,
+            "attachment-less CreateGraphicsPipelineState failed with hr={hr:#x}"
+        );
+
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+
+        let mut uav_buf: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BUF_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut uav_buf
+            ),
+            S_OK
+        );
+        let uav_vt = &*(*(uav_buf as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let uav_va = (uav_vt.get_gpu_virtual_address)(uav_buf);
+        assert_ne!(uav_va, 0);
+
+        let mut rb_buf: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &readback_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BUF_BYTES, 0),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut rb_buf
+            ),
+            S_OK
+        );
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_queue)(
+                dp,
+                &D3D12_COMMAND_QUEUE_DESC {
+                    ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                },
+                &IID_ID3D12COMMAND_QUEUE,
+                &mut queue_ptr
+            ),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                pso_ptr,
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr
+            ),
+            S_OK
+        );
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        let vp = D3D12_VIEWPORT {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: W as f32,
+            height: H as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let sc = D3D12_RECT {
+            left: 0,
+            top: 0,
+            right: W as i32,
+            bottom: H as i32,
+        };
+        (cl_vt.rs_set_viewports)(cl_ptr, 1, &vp);
+        (cl_vt.rs_set_scissor_rects)(cl_ptr, 1, &sc);
+        (cl_vt.set_graphics_root_signature)(cl_ptr, rs_ptr);
+        (cl_vt.set_graphics_root_unordered_access_view)(cl_ptr, 0, uav_va);
+        // Zero RTVs and null DSV -> attachment-less render pass derived from scissor/viewport.
+        (cl_vt.om_set_render_targets)(cl_ptr, 0, std::ptr::null(), 0, std::ptr::null());
+        (cl_vt.ia_set_primitive_topology)(cl_ptr, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        (cl_vt.draw_instanced)(cl_ptr, 3, 1, 0, 0);
+
+        let barrier = D3D12_RESOURCE_BARRIER::transition(
+            uav_buf,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        (cl_vt.resource_barrier)(cl_ptr, 1, &barrier);
+        (cl_vt.copy_buffer_region)(cl_ptr, rb_buf, 0, uav_buf, 0, BUF_BYTES);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        let rb_vt = &*(*(rb_buf as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        assert_eq!((rb_vt.map)(rb_buf, 0, std::ptr::null(), &mut mapped), S_OK);
+        let words = std::slice::from_raw_parts(mapped as *const u32, COUNT);
+        for y in 0..H {
+            for x in 0..W {
+                let idx = (y * W + x) as usize;
+                let expected = 0xA500_1000u32 + (idx as u32);
+                assert_eq!(
+                    words[idx], expected,
+                    "attachment-less UAV pixel ({x},{y}) mismatch: got {:#x}, expected {:#x}",
+                    words[idx], expected
+                );
+            }
+        }
+        (rb_vt.unmap)(rb_buf, 0, std::ptr::null());
+
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+        com_release(rb_buf);
+        com_release(uav_buf);
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "vk_bridge_attachmentless_uav_draw_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }

@@ -15,7 +15,7 @@ use crate::types::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 use super::boundary::BoundaryState;
 use super::config::{
     FrameInspectConfig, MAX_BUFFER_SAMPLES, MAX_CAPTURED_PASSES, MAX_CAPTURED_SKIP_EVENTS,
-    MAX_RETAINED_TEXTURES,
+    MAX_INDIRECT_ARG_CAPTURES, MAX_RETAINED_TEXTURES,
 };
 use super::descriptors::{
     ComputeBindingIds, HeapLookup, is_watched_consumption, resolve_compute_bindings,
@@ -24,6 +24,10 @@ use super::descriptors::{
 use super::graph::{
     CapturedSkipEvent, DescriptorSlotSampleReport, MAX_PASS_PSO_DRAWS, MAX_SKIP_BOUND_UAVS,
     PassPsoDrawSummary, PassRecord, ScissorSummary, TargetRef, ViewportSummary,
+};
+use super::indirect::{
+    IndirectArgCaptureReport, IndirectCaptureSource, LocalIndirectCapture, PendingIndirectCapture,
+    is_watched_indirect,
 };
 use super::registry::{PsoInspectMeta, host_key, registries};
 use super::state::{ACTIVE_CAPTURE, is_capturing};
@@ -80,6 +84,11 @@ pub(super) struct ActiveCapture {
     /// Unique `(address, size)` buffer views referenced by watched `"buffer"` slots (FIFO, capped
     /// at [`MAX_BUFFER_SAMPLES`]).
     pub(super) watched_buffer_views: Vec<(u64, u64)>,
+    /// Total indirect draw argument captures accepted across the frame (capped at
+    /// [`MAX_INDIRECT_ARG_CAPTURES`]).
+    pub(super) indirect_captures_total: usize,
+    /// Pending GPU-backed indirect draw captures awaiting readback at finalize.
+    pub(super) pending_indirect_captures: Vec<PendingIndirectCapture>,
 }
 
 impl ActiveCapture {
@@ -102,6 +111,8 @@ impl ActiveCapture {
             watch_psos: Vec::new(),
             descriptor_slot_samples: Vec::new(),
             watched_buffer_views: Vec::new(),
+            indirect_captures_total: 0,
+            pending_indirect_captures: Vec::new(),
         }
     }
 
@@ -248,6 +259,7 @@ pub(crate) fn harvest_submitted_command_list_with_boundary(
     host: &Arc<dyn HostGpu>,
     ops: &[ReplayOp],
     local_skips: &[LocalSkipEvent],
+    local_indirects: &[LocalIndirectCapture],
     heaps: &HeapLookup,
     boundary_group: Option<u64>,
 ) {
@@ -258,7 +270,15 @@ pub(crate) fn harvest_submitted_command_list_with_boundary(
     let Some(cap) = cap_guard.as_mut() else {
         return;
     };
-    harvest_into_capture_impl(cap, host, ops, local_skips, heaps, boundary_group);
+    harvest_into_capture_impl(
+        cap,
+        host,
+        ops,
+        local_skips,
+        local_indirects,
+        heaps,
+        boundary_group,
+    );
 }
 
 /// Emit deduplicated `(reads, writes)` opaque texture IDs for one compute pass, retaining
@@ -349,7 +369,19 @@ pub(super) fn harvest_into_capture(
     local_skips: &[LocalSkipEvent],
     heaps: &HeapLookup,
 ) {
-    harvest_into_capture_impl(cap, host, ops, local_skips, heaps, None);
+    harvest_into_capture_impl(cap, host, ops, local_skips, &[], heaps, None);
+}
+
+#[cfg(test)]
+pub(super) fn harvest_into_capture_with_indirect(
+    cap: &mut ActiveCapture,
+    host: &Arc<dyn HostGpu>,
+    ops: &[ReplayOp],
+    local_skips: &[LocalSkipEvent],
+    local_indirects: &[LocalIndirectCapture],
+    heaps: &HeapLookup,
+) {
+    harvest_into_capture_impl(cap, host, ops, local_skips, local_indirects, heaps, None);
 }
 
 pub(super) fn harvest_into_capture_impl(
@@ -357,6 +389,7 @@ pub(super) fn harvest_into_capture_impl(
     host: &Arc<dyn HostGpu>,
     ops: &[ReplayOp],
     local_skips: &[LocalSkipEvent],
+    local_indirects: &[LocalIndirectCapture],
     heaps: &HeapLookup,
     boundary_group: Option<u64>,
 ) {
@@ -381,6 +414,7 @@ pub(super) fn harvest_into_capture_impl(
     let mut active_pass: Option<PassRecord> = None;
     let mut pso_cursor = PsoDrawCursor::default();
     let mut local_pass_to_global: Vec<Option<u32>> = Vec::new();
+    let mut local_pass_to_vec_idx: Vec<Option<usize>> = Vec::new();
     let mut cur_local_pass_idx: Option<usize> = None;
     let mut active_compute_idx: Option<usize> = None;
     // Compute descriptor-table bindings by root parameter. `SetPipelineState` does not clear root
@@ -399,13 +433,18 @@ pub(super) fn harvest_into_capture_impl(
     let flush_active_pass = |cap: &mut ActiveCapture,
                              active_pass: &mut Option<PassRecord>,
                              map: &mut Vec<Option<u32>>,
+                             vec_map: &mut Vec<Option<usize>>,
                              cur_local_idx: &mut Option<usize>,
                              pending_slots: &mut Vec<(usize, usize)>| {
         if let Some(pass) = active_pass.take() {
             let global_ord = cap.push_pass(pass);
+            let vec_idx = global_ord.map(|_| cap.passes.len() - 1);
             if let Some(li) = cur_local_idx.take() {
                 if let Some(slot) = map.get_mut(li) {
                     *slot = global_ord;
+                }
+                if let Some(slot) = vec_map.get_mut(li) {
+                    *slot = vec_idx;
                 }
                 pending_slots.retain(|&(sample_li, sample_idx)| {
                     if sample_li == li {
@@ -499,6 +538,7 @@ pub(super) fn harvest_into_capture_impl(
                     cap,
                     &mut active_pass,
                     &mut local_pass_to_global,
+                    &mut local_pass_to_vec_idx,
                     &mut cur_local_pass_idx,
                     &mut pending_gfx_slot_samples,
                 );
@@ -553,6 +593,7 @@ pub(super) fn harvest_into_capture_impl(
                 });
                 let li = local_pass_to_global.len();
                 local_pass_to_global.push(None);
+                local_pass_to_vec_idx.push(None);
                 cur_local_pass_idx = Some(li);
                 pso_cursor = PsoDrawCursor::default();
                 active_pass = Some(PassRecord {
@@ -576,6 +617,7 @@ pub(super) fn harvest_into_capture_impl(
                     dispatch_count: 0,
                     pso_draws: Vec::new(),
                     pso_draws_truncated: false,
+                    indirect_args: Vec::new(),
                 });
             }
             ReplayOp::EndRenderPass => {
@@ -583,6 +625,7 @@ pub(super) fn harvest_into_capture_impl(
                     cap,
                     &mut active_pass,
                     &mut local_pass_to_global,
+                    &mut local_pass_to_vec_idx,
                     &mut cur_local_pass_idx,
                     &mut pending_gfx_slot_samples,
                 );
@@ -644,6 +687,7 @@ pub(super) fn harvest_into_capture_impl(
                     cap,
                     &mut active_pass,
                     &mut local_pass_to_global,
+                    &mut local_pass_to_vec_idx,
                     &mut cur_local_pass_idx,
                     &mut pending_gfx_slot_samples,
                 );
@@ -705,6 +749,7 @@ pub(super) fn harvest_into_capture_impl(
                         dispatch_count: 1,
                         pso_draws: Vec::new(),
                         pso_draws_truncated: false,
+                        indirect_args: Vec::new(),
                     });
                     if !compute_slot_snapshotted {
                         compute_slot_snapshotted = true;
@@ -730,6 +775,7 @@ pub(super) fn harvest_into_capture_impl(
                     cap,
                     &mut active_pass,
                     &mut local_pass_to_global,
+                    &mut local_pass_to_vec_idx,
                     &mut cur_local_pass_idx,
                     &mut pending_gfx_slot_samples,
                 );
@@ -764,6 +810,7 @@ pub(super) fn harvest_into_capture_impl(
                     dispatch_count: 0,
                     pso_draws: Vec::new(),
                     pso_draws_truncated: false,
+                    indirect_args: Vec::new(),
                 });
                 if !compute_slot_snapshotted {
                     compute_slot_snapshotted = true;
@@ -788,6 +835,7 @@ pub(super) fn harvest_into_capture_impl(
                     cap,
                     &mut active_pass,
                     &mut local_pass_to_global,
+                    &mut local_pass_to_vec_idx,
                     &mut cur_local_pass_idx,
                     &mut pending_gfx_slot_samples,
                 );
@@ -819,6 +867,7 @@ pub(super) fn harvest_into_capture_impl(
                     dispatch_count: 0,
                     pso_draws: Vec::new(),
                     pso_draws_truncated: false,
+                    indirect_args: Vec::new(),
                 });
             }
             ReplayOp::ClearRenderTarget { view, .. } => {
@@ -852,6 +901,7 @@ pub(super) fn harvest_into_capture_impl(
                             dispatch_count: 0,
                             pso_draws: Vec::new(),
                             pso_draws_truncated: false,
+                            indirect_args: Vec::new(),
                         });
                     }
                 }
@@ -888,6 +938,7 @@ pub(super) fn harvest_into_capture_impl(
                             dispatch_count: 0,
                             pso_draws: Vec::new(),
                             pso_draws_truncated: false,
+                            indirect_args: Vec::new(),
                         });
                     }
                 }
@@ -897,6 +948,7 @@ pub(super) fn harvest_into_capture_impl(
                     cap,
                     &mut active_pass,
                     &mut local_pass_to_global,
+                    &mut local_pass_to_vec_idx,
                     &mut cur_local_pass_idx,
                     &mut pending_gfx_slot_samples,
                 );
@@ -928,6 +980,7 @@ pub(super) fn harvest_into_capture_impl(
                     dispatch_count: 0,
                     pso_draws: Vec::new(),
                     pso_draws_truncated: false,
+                    indirect_args: Vec::new(),
                 });
             }
             ReplayOp::ResolveTexture(resolve) => {
@@ -935,6 +988,7 @@ pub(super) fn harvest_into_capture_impl(
                     cap,
                     &mut active_pass,
                     &mut local_pass_to_global,
+                    &mut local_pass_to_vec_idx,
                     &mut cur_local_pass_idx,
                     &mut pending_gfx_slot_samples,
                 );
@@ -966,6 +1020,7 @@ pub(super) fn harvest_into_capture_impl(
                     dispatch_count: 0,
                     pso_draws: Vec::new(),
                     pso_draws_truncated: false,
+                    indirect_args: Vec::new(),
                 });
             }
             ReplayOp::CopyBufferToTexture(copy) => {
@@ -973,6 +1028,7 @@ pub(super) fn harvest_into_capture_impl(
                     cap,
                     &mut active_pass,
                     &mut local_pass_to_global,
+                    &mut local_pass_to_vec_idx,
                     &mut cur_local_pass_idx,
                     &mut pending_gfx_slot_samples,
                 );
@@ -1001,6 +1057,7 @@ pub(super) fn harvest_into_capture_impl(
                     dispatch_count: 0,
                     pso_draws: Vec::new(),
                     pso_draws_truncated: false,
+                    indirect_args: Vec::new(),
                 });
             }
             ReplayOp::CopyTextureToBuffer(copy) => {
@@ -1008,6 +1065,7 @@ pub(super) fn harvest_into_capture_impl(
                     cap,
                     &mut active_pass,
                     &mut local_pass_to_global,
+                    &mut local_pass_to_vec_idx,
                     &mut cur_local_pass_idx,
                     &mut pending_gfx_slot_samples,
                 );
@@ -1036,6 +1094,7 @@ pub(super) fn harvest_into_capture_impl(
                     dispatch_count: 0,
                     pso_draws: Vec::new(),
                     pso_draws_truncated: false,
+                    indirect_args: Vec::new(),
                 });
             }
             _ => {}
@@ -1049,12 +1108,107 @@ pub(super) fn harvest_into_capture_impl(
         cap,
         &mut active_pass,
         &mut local_pass_to_global,
+        &mut local_pass_to_vec_idx,
         &mut cur_local_pass_idx,
         &mut pending_gfx_slot_samples,
     );
 
     if let Some(group) = boundary_group {
         cap.bind_boundary_group(group, submission_index, &local_pass_to_global);
+    }
+
+    for capture in local_indirects {
+        let Some(pass_idx) = capture
+            .local_pass_index
+            .and_then(|li| local_pass_to_vec_idx.get(li as usize).copied().flatten())
+        else {
+            continue;
+        };
+        let Some(pass) = cap.passes.get(pass_idx) else {
+            continue;
+        };
+        let effective_pso = capture.pso_ordinal.or(pass.pso_ordinal);
+        if !is_watched_indirect(cap, &pass.writes, effective_pso) {
+            continue;
+        }
+        if cap.indirect_captures_total >= MAX_INDIRECT_ARG_CAPTURES {
+            cap.truncated = true;
+            continue;
+        }
+        cap.indirect_captures_total += 1;
+        match &capture.source {
+            IndirectCaptureSource::CpuSnapshot {
+                arg_address,
+                arg_host_offset,
+                tuples,
+                truncated,
+                truncation_reason,
+            } => {
+                if *truncated {
+                    cap.truncated = true;
+                }
+                cap.passes[pass_idx]
+                    .indirect_args
+                    .push(IndirectArgCaptureReport {
+                        kind: capture.kind.as_str(),
+                        pso_ordinal: effective_pso,
+                        address: *arg_address,
+                        offset: *arg_host_offset,
+                        stride: capture.stride,
+                        max_command_count: capture.max_command_count,
+                        count_address: None,
+                        count_word: None,
+                        source: "cpu_expanded",
+                        tuples: tuples.clone(),
+                        truncated: *truncated,
+                        truncation_reason: *truncation_reason,
+                        skip_reason: None,
+                    });
+            }
+            IndirectCaptureSource::GpuBuffer {
+                arg_resource,
+                arg_buf_id,
+                arg_host_offset,
+                arg_address,
+                count_resource,
+                count_buf_id,
+                count_host_offset,
+                count_address,
+            } => {
+                let entry_idx = cap.passes[pass_idx].indirect_args.len();
+                cap.passes[pass_idx]
+                    .indirect_args
+                    .push(IndirectArgCaptureReport {
+                        kind: capture.kind.as_str(),
+                        pso_ordinal: effective_pso,
+                        address: *arg_address,
+                        offset: *arg_host_offset,
+                        stride: capture.stride,
+                        max_command_count: capture.max_command_count,
+                        count_address: *count_address,
+                        count_word: None,
+                        source: "gpu_readback",
+                        tuples: Vec::new(),
+                        truncated: false,
+                        truncation_reason: None,
+                        skip_reason: None,
+                    });
+                cap.pending_indirect_captures.push(PendingIndirectCapture {
+                    pass_idx,
+                    entry_idx,
+                    host_key: hkey,
+                    kind: capture.kind,
+                    stride: capture.stride,
+                    max_command_count: capture.max_command_count,
+                    arg_resource: Arc::clone(arg_resource),
+                    arg_buf_id: *arg_buf_id,
+                    arg_host_offset: *arg_host_offset,
+                    count_resource: count_resource.clone(),
+                    count_buf_id: *count_buf_id,
+                    count_host_offset: *count_host_offset,
+                });
+            }
+        }
     }
 
     for (skip, preceding_pass_ordinal) in local_skips.iter().zip(skip_preceding) {

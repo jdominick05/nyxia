@@ -27,6 +27,7 @@ use super::graph::{
     PatchSampleReport, TargetReport, build_producer_consumer_graph, serialize_report_json,
 };
 use super::harvest::{ActiveCapture, CapturedTexture};
+use super::indirect::finalize_indirect_captures;
 use super::png::{encode_rgba_png, estimate_rgba_png_bytes};
 use super::registry::{REGISTRIES, host_key, registries};
 use super::state::compute_skip_counter_deltas;
@@ -430,6 +431,7 @@ pub(super) fn finalize_capture(
             dispatch_count: 0,
             pso_draws: Vec::new(),
             pso_draws_truncated: false,
+            indirect_args: Vec::new(),
         });
     }
 
@@ -452,6 +454,17 @@ pub(super) fn finalize_capture(
         boundary_bytes,
     );
 
+    // Read back and decode watched indirect draw argument tuples (single-arg GPU buffers).
+    let (indirect_bytes, indirect_truncated) = finalize_indirect_captures(
+        host,
+        hkey,
+        &mut cap.passes,
+        &cap.pending_indirect_captures,
+        config.max_bytes,
+        boundary_bytes.saturating_add(buffer_bytes),
+    );
+    cap.truncated |= indirect_truncated;
+
     // Order targets belonging to the finalizing host deterministically:
     // presented -> depth -> largest HDR -> largest color.
     let mut ordered: Vec<CapturedTexture> = cap
@@ -464,7 +477,9 @@ pub(super) fn finalize_capture(
     let out_dir = Path::new(&config.out_dir);
     let dir_ok = std::fs::create_dir_all(out_dir).is_ok();
     let mut readback = StagingReadback::new(Arc::clone(host)).ok();
-    let mut bytes_used: u64 = boundary_bytes.saturating_add(buffer_bytes);
+    let mut bytes_used: u64 = boundary_bytes
+        .saturating_add(buffer_bytes)
+        .saturating_add(indirect_bytes);
     let mut png_written: usize = 0;
     let mut png_attempted_ids: HashSet<(usize, TextureId)> = HashSet::new();
     let mut reports: Vec<TargetReport> = Vec::with_capacity(ordered.len());

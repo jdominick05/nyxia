@@ -4,7 +4,8 @@ use crate::host_handle::{OwnedComputePipeline, OwnedDescriptorHeap, OwnedRootSig
 use crate::pipeline::{GraphicsPipelineTemplate, UnavailablePsoInfo};
 use crate::trace::PsoTraceStage;
 use gantry_host_api::command::{
-    ColorAttachment, CommandListKind, DepthAttachment, LoadOp, RenderPassDesc, StoreOp,
+    ColorAttachment, CommandListKind, DepthAttachment, LoadOp, Rect, RenderPassDesc, ScissorRect,
+    StoreOp, Viewport,
 };
 use gantry_host_api::{CommandListId, DescriptorHeapId, GpuError, GpuResult, HostGpu};
 use std::sync::Arc;
@@ -13,6 +14,79 @@ use super::{
     BoundGraphicsPso, BoundTable, COMPUTE_SEGMENT_MAX_DISPATCHES, PhaseRootState, Recording,
     ReplayOp, Segment,
 };
+
+/// Derive a non-empty [`Rect`] render area for an attachment-less render pass from
+/// `scissors[0]` when present, else `viewports[0]`.
+///
+/// Negative `x`/`y` origins are clamped to `0` while shrinking the corresponding extent; the
+/// resulting width and height must be finite, strictly positive, and representable as `u32`
+/// without `x + width` or `y + height` overflowing `u32::MAX`.
+pub(in crate::cmdlist) fn derive_attachmentless_render_area(
+    scissors: &[ScissorRect],
+    viewports: &[Viewport],
+) -> Option<Rect> {
+    if let Some(sc) = scissors.first() {
+        let x0 = i64::from(sc.x);
+        let y0 = i64::from(sc.y);
+        let x1 = x0.checked_add(i64::from(sc.width))?;
+        let y1 = y0.checked_add(i64::from(sc.height))?;
+        let cx0 = x0.max(0);
+        let cy0 = y0.max(0);
+        if x1 <= cx0 || y1 <= cy0 {
+            return None;
+        }
+        let x = u32::try_from(cx0).ok()?;
+        let y = u32::try_from(cy0).ok()?;
+        let width = u32::try_from(x1 - cx0).ok()?;
+        let height = u32::try_from(y1 - cy0).ok()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        x.checked_add(width)?;
+        y.checked_add(height)?;
+        return Some(Rect::new(x, y, width, height));
+    }
+
+    let vp = viewports.first()?;
+    if !vp.x.is_finite()
+        || !vp.y.is_finite()
+        || !vp.width.is_finite()
+        || !vp.height.is_finite()
+        || vp.width <= 0.0
+        || vp.height <= 0.0
+    {
+        return None;
+    }
+    let x0 = f64::from(vp.x);
+    let y0 = f64::from(vp.y);
+    let x1 = x0 + f64::from(vp.width);
+    let y1 = y0 + f64::from(vp.height);
+    if !x1.is_finite() || !y1.is_finite() {
+        return None;
+    }
+    let cx0 = x0.max(0.0);
+    let cy0 = y0.max(0.0);
+    if x1 <= cx0 || y1 <= cy0 {
+        return None;
+    }
+    let x_f = cx0.floor();
+    let y_f = cy0.floor();
+    let end_x_f = x1.ceil();
+    let end_y_f = y1.ceil();
+    if x_f < 0.0 || y_f < 0.0 || end_x_f > f64::from(u32::MAX) || end_y_f > f64::from(u32::MAX) {
+        return None;
+    }
+    let x = x_f as u32;
+    let y = y_f as u32;
+    let end_x = end_x_f as u32;
+    let end_y = end_y_f as u32;
+    let width = end_x.checked_sub(x)?;
+    let height = end_y.checked_sub(y)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(Rect::new(x, y, width, height))
+}
 
 /// Shared Xbox-only PSB-bitcast gate predicate (#730, #923).
 ///
@@ -193,25 +267,38 @@ impl Recording {
         }
     }
 
+    pub(in crate::cmdlist) fn current_local_pass_index(&self) -> Option<u32> {
+        if !self.in_pass {
+            return None;
+        }
+        let pass_count = self
+            .segments
+            .iter()
+            .flat_map(|s| s.replay_ops.iter())
+            .filter(|op| matches!(op, ReplayOp::BeginRenderPass { .. }))
+            .count();
+        pass_count
+            .checked_sub(1)
+            .and_then(|n| u32::try_from(n).ok())
+    }
+
+    pub(in crate::cmdlist) fn record_frame_inspect_indirect_capture(
+        &mut self,
+        capture: crate::frame_inspect::LocalIndirectCapture,
+    ) {
+        // Bound per-command-list retention defensively; harvest enforces the 64-entry frame cap.
+        if self.local_indirect_captures.len() < 4096 {
+            self.local_indirect_captures.push(capture);
+        }
+    }
+
     pub(in crate::cmdlist) fn record_frame_inspect_skip(
         &mut self,
         class: &'static str,
         pso_ordinal: Option<u64>,
         reason: &'static str,
     ) {
-        let local_pass_index = if self.in_pass {
-            let pass_count = self
-                .segments
-                .iter()
-                .flat_map(|s| s.replay_ops.iter())
-                .filter(|op| matches!(op, ReplayOp::BeginRenderPass { .. }))
-                .count();
-            pass_count
-                .checked_sub(1)
-                .and_then(|n| u32::try_from(n).ok())
-        } else {
-            None
-        };
+        let local_pass_index = self.current_local_pass_index();
         if self.local_skip_events.len() < 4096 {
             let replay_op_index = u32::try_from(
                 self.segments
@@ -720,37 +807,57 @@ impl Recording {
         }
         if !self.in_pass {
             if self.bound_rtvs.is_empty() && self.bound_dsv.is_none() {
-                return Some(cmd);
+                let Some(area) = derive_attachmentless_render_area(&self.scissors, &self.viewports)
+                else {
+                    self.record_err_for(
+                        "BeginRenderPass",
+                        Err(GpuError::InvalidArgument(
+                            "attachment-less render pass requires a positive scissor or viewport area",
+                        )),
+                    );
+                    return None;
+                };
+                let desc = RenderPassDesc::color(&[]).in_area(area);
+                if let Err(e) = host.begin_render_pass(cmd, &desc) {
+                    self.record_err_for("BeginRenderPass", Err(e));
+                    return None;
+                }
+                self.push_replay_op(ReplayOp::BeginRenderPass {
+                    colors: Vec::new(),
+                    depth: None,
+                    area: Some(area),
+                });
+            } else {
+                let colors: Vec<ColorAttachment> = self
+                    .bound_rtvs
+                    .iter()
+                    .map(|&v| ColorAttachment::load(v))
+                    .collect();
+                let depth = self.bound_dsv.map(|v| DepthAttachment {
+                    view: v,
+                    depth_load: LoadOp::Load,
+                    depth_store: StoreOp::Store,
+                    stencil_load: LoadOp::Load,
+                    stencil_store: StoreOp::Store,
+                    clear_depth: 0.0,
+                    clear_stencil: 0,
+                    read_only: false,
+                    stencil_read_only: None,
+                });
+                let mut desc = RenderPassDesc::color(&colors);
+                if let Some(d) = depth {
+                    desc = desc.with_depth(d);
+                }
+                if let Err(e) = host.begin_render_pass(cmd, &desc) {
+                    self.record_err_for("BeginRenderPass", Err(e));
+                    return None;
+                }
+                self.push_replay_op(ReplayOp::BeginRenderPass {
+                    colors,
+                    depth,
+                    area: None,
+                });
             }
-            let colors: Vec<ColorAttachment> = self
-                .bound_rtvs
-                .iter()
-                .map(|&v| ColorAttachment::load(v))
-                .collect();
-            let depth = self.bound_dsv.map(|v| DepthAttachment {
-                view: v,
-                depth_load: LoadOp::Load,
-                depth_store: StoreOp::Store,
-                stencil_load: LoadOp::Load,
-                stencil_store: StoreOp::Store,
-                clear_depth: 0.0,
-                clear_stencil: 0,
-                read_only: false,
-                stencil_read_only: None,
-            });
-            let mut desc = RenderPassDesc::color(&colors);
-            if let Some(d) = depth {
-                desc = desc.with_depth(d);
-            }
-            if let Err(e) = host.begin_render_pass(cmd, &desc) {
-                self.record_err_for("BeginRenderPass", Err(e));
-                return None;
-            }
-            self.push_replay_op(ReplayOp::BeginRenderPass {
-                colors,
-                depth,
-                area: None,
-            });
             self.in_pass = true;
             // Re-apply dynamic viewport/scissor state inside the newly opened render pass.
             if !self.viewports.is_empty() {

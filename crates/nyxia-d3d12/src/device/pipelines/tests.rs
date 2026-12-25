@@ -2079,7 +2079,16 @@ fn create_pipeline_state_ms_only_depth_only_and_reject_splits() {
         S_OK
     );
     let cl_vt = unsafe { &*(*(cl_ptr as *const crate::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+    let vp = crate::types::D3D12_VIEWPORT {
+        top_left_x: 0.0,
+        top_left_y: 0.0,
+        width: 16.0,
+        height: 16.0,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
     unsafe {
+        (cl_vt.rs_set_viewports)(cl_ptr, 1, &vp);
         (cl_vt.set_pipeline_state)(cl_ptr, pso_ms_ps);
         (cl_vt.draw_instanced)(cl_ptr, 3, 1, 0, 0);
         (cl_vt.draw_indexed_instanced)(cl_ptr, 3, 1, 0, 0, 0);
@@ -4609,4 +4618,80 @@ fn usage_journal_prewarm_translates_and_materializes_deferred_graphics_variant()
     assert!(delta.pso.usage_journal_prewarmed_before_bind >= 1);
     drop((tmpl, pso2));
     release_rs(rs2);
+}
+
+#[test]
+fn attachmentless_graphics_and_mesh_pso_creation_with_ps_present_and_ps_absent_guard() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host = Arc::new(PipelineRecordingHost::with_mesh_features(true, false));
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    dev.state.set_eager_pipelines(true);
+    let rs = create_empty_rs(dev.as_void_ptr(), unsafe { &*dev.vtbl });
+    let vs = vs_spirv_bytes(9291);
+    let ps = ps_spirv_bytes(9292);
+
+    // 1. Graphics PSO: 0 RTs + DXGI_FORMAT_UNKNOWN DSV + PS present -> creates & materializes cleanly.
+    let gfx_ok =
+        try_create_gfx_pso_with_bytes(&dev, rs, &vs, Some(&ps), &[], DXGI_FORMAT_UNKNOWN, 0)
+            .expect("attachment-less graphics PSO with PS present must succeed");
+    assert_eq!(host.take_calls().len(), 1);
+    drop(gfx_ok);
+
+    // 2. Graphics PSO: 0 RTs + DXGI_FORMAT_UNKNOWN DSV + PS absent -> still fails closed (E_INVALIDARG).
+    let gfx_err =
+        match try_create_gfx_pso_with_bytes(&dev, rs, &vs, None, &[], DXGI_FORMAT_UNKNOWN, 0) {
+            Ok(_) => panic!("attachment-less graphics PSO with PS absent must remain rejected"),
+            Err(hr) => hr,
+        };
+    assert_eq!(gfx_err, E_INVALIDARG);
+    assert!(host.take_calls().is_empty());
+
+    // 3. Mesh PSO: 0 RTs + DXGI_FORMAT_UNKNOWN DSV + PS present -> creates & materializes cleanly.
+    let ms = mesh_dxbc(9293);
+    let ps_mesh = ps_spirv_bytes(9294);
+    let mesh_ok = create_mesh_direct(&dev, rs, &ms, Some(&ps_mesh), &[], 0)
+        .ok()
+        .expect("attachment-less mesh PSO with PS present must succeed");
+    assert_eq!(host.mesh_calls.lock().unwrap().len(), 1);
+    drop(mesh_ok);
+
+    // 4. Mesh PSO: 0 RTs + DXGI_FORMAT_UNKNOWN DSV + PS absent -> still fails closed (E_INVALIDARG).
+    let ms_no_ps = mesh_dxbc(9295);
+    let ms_bc = D3D12_SHADER_BYTECODE {
+        shader_bytecode: ms_no_ps.as_ptr().cast(),
+        byte_length: ms_no_ps.len(),
+    };
+    let empty_ps = D3D12_SHADER_BYTECODE {
+        shader_bytecode: std::ptr::null(),
+        byte_length: 0,
+    };
+    let mesh_err = match unsafe {
+        create_mesh_pipeline_state_object_with_budget_slot(
+            &dev,
+            rs,
+            ms_bc,
+            empty_ps,
+            &D3D12_BLEND_DESC::default(),
+            &D3D12_RASTERIZER_DESC::default(),
+            &D3D12_DEPTH_STENCIL_DESC::default(),
+            &D3D12_RT_FORMAT_ARRAY {
+                rt_formats: [DXGI_FORMAT_UNKNOWN; 8],
+                num_render_targets: 0,
+            },
+            DXGI_FORMAT_UNKNOWN,
+            &DXGI_SAMPLE_DESC::default(),
+            0,
+            47,
+            false,
+        )
+    } {
+        Ok(_) => panic!("attachment-less mesh PSO with PS absent must remain rejected"),
+        Err(hr) => hr,
+    };
+    assert_eq!(mesh_err, E_INVALIDARG);
+    assert_eq!(host.mesh_calls.lock().unwrap().len(), 1);
+
+    release_rs(rs);
 }

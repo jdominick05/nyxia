@@ -883,6 +883,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         ext_slot_131_accepted: 0,
         ext_slot_132_accepted: 0,
         local_skip_events: Vec::new(),
+        local_indirect_captures: Vec::new(),
     };
 
     // Initially empty.
@@ -10768,4 +10769,305 @@ fn xbox_deferred_graphics_bda_and_psb_guards_use_resolved_metadata() {
         assert!(!rec.graphics_pso_uses_unbounded_psb_bitcast);
     }
     assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+}
+
+fn attachmentless_graphics_pso(
+    host: &Arc<dyn HostGpu>,
+    rs_id: gantry_host_api::RootSignatureId,
+    marker: u32,
+) -> ComPtr<crate::pipeline::ID3D12PipelineState> {
+    crate::pipeline::new_graphics_pipeline(
+        Arc::clone(host),
+        GraphicsPipelineTemplate::new(
+            rs_id,
+            Arc::new(vec![0x0723_0203, marker]),
+            Arc::new(vec![0u32; 1]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            gantry_host_api::pipeline::DepthState::default(),
+            gantry_host_api::pipeline::RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            None,
+            None,
+            crate::pipeline::GraphicsVariantCache::new(),
+            Some(Arc::new(
+                crate::host_handle::OwnedRootSignature::new_detached(Arc::clone(host), rs_id),
+            )),
+        ),
+    )
+}
+
+#[test]
+fn attachmentless_render_pass_derives_area_from_scissor_or_viewport_and_clamps_negative_origins() {
+    use gantry_host_api::command::{Rect, ScissorRect, Viewport};
+    use gantry_host_api::mock::MockHost;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    // Pure area derivation checks (scissor precedence, negative clamping, viewport fallback).
+    assert_eq!(
+        super::recording::derive_attachmentless_render_area(
+            &[ScissorRect {
+                x: -4,
+                y: -2,
+                width: 20,
+                height: 12,
+            }],
+            &[Viewport::new(0.0, 0.0, 100.0, 100.0)],
+        ),
+        Some(Rect::new(0, 0, 16, 10))
+    );
+    assert_eq!(
+        super::recording::derive_attachmentless_render_area(
+            &[],
+            &[Viewport {
+                x: -2.0,
+                y: 4.0,
+                width: 18.0,
+                height: 12.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }],
+        ),
+        Some(Rect::new(0, 4, 16, 12))
+    );
+    assert_eq!(
+        super::recording::derive_attachmentless_render_area(
+            &[ScissorRect {
+                x: -10,
+                y: 0,
+                width: 5,
+                height: 10,
+            }],
+            &[Viewport::new(0.0, 0.0, 32.0, 32.0)],
+        ),
+        None
+    );
+    assert_eq!(
+        super::recording::derive_attachmentless_render_area(
+            &[],
+            &[Viewport {
+                x: f32::NAN,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }],
+        ),
+        None
+    );
+
+    // 1. Live MockHost test: scissor-derived area (clamped negative origin) + draw inside pass.
+    let mock = Arc::new(MockHost::new());
+    let host: Arc<dyn HostGpu> = mock.clone();
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let pso = attachmentless_graphics_pso(&host, rs_id, 1);
+    let cl = new_origin_test_list(&host, crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT, false);
+    unsafe {
+        cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr());
+        let vp = crate::types::D3D12_VIEWPORT {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: 64.0,
+            height: 64.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let sc = crate::types::D3D12_RECT {
+            left: -4,
+            top: -2,
+            right: 16,
+            bottom: 10,
+        };
+        cmd_rs_set_viewports(cl.as_void_ptr(), 1, &vp);
+        cmd_rs_set_scissor_rects(cl.as_void_ptr(), 1, &sc);
+        cmd_om_set_render_targets(cl.as_void_ptr(), 0, std::ptr::null(), 0, std::ptr::null());
+        cmd_draw_instanced(cl.as_void_ptr(), 3, 1, 0, 0);
+    }
+    assert_eq!(
+        unsafe { cmd_close(cl.as_void_ptr()) },
+        S_OK,
+        "attachment-less draw with clamped scissor area must succeed on MockHost"
+    );
+    let (ops, _, _) = cl.state.snapshot_for_frame_inspect();
+    let begin_idx = ops
+        .iter()
+        .position(|op| {
+            matches!(
+                op,
+                ReplayOp::BeginRenderPass {
+                    colors,
+                    depth: None,
+                    area: Some(area),
+                } if colors.is_empty() && *area == Rect::new(0, 0, 16, 10)
+            )
+        })
+        .expect("expected attachment-less BeginRenderPass with clamped area (0, 0, 16, 10)");
+    let draw_idx = ops
+        .iter()
+        .position(|op| matches!(op, ReplayOp::Draw(_)))
+        .expect("expected Draw op");
+    let end_idx = ops
+        .iter()
+        .position(|op| matches!(op, ReplayOp::EndRenderPass))
+        .expect("expected EndRenderPass op");
+    assert!(
+        begin_idx < draw_idx && draw_idx < end_idx,
+        "draw must land inside the attachment-less render pass (begin={begin_idx}, draw={draw_idx}, end={end_idx})"
+    );
+
+    // 2. Viewport fallback when no scissor is set.
+    let cl_vp = new_origin_test_list(&host, crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT, false);
+    unsafe {
+        cmd_set_pipeline_state(cl_vp.as_void_ptr(), pso.as_void_ptr());
+        let vp = crate::types::D3D12_VIEWPORT {
+            top_left_x: -2.0,
+            top_left_y: 4.0,
+            width: 18.0,
+            height: 12.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        cmd_rs_set_viewports(cl_vp.as_void_ptr(), 1, &vp);
+        cmd_om_set_render_targets(
+            cl_vp.as_void_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        );
+        cmd_draw_instanced(cl_vp.as_void_ptr(), 3, 1, 0, 0);
+    }
+    assert_eq!(unsafe { cmd_close(cl_vp.as_void_ptr()) }, S_OK);
+    let (vp_ops, _, _) = cl_vp.state.snapshot_for_frame_inspect();
+    assert!(vp_ops.iter().any(|op| {
+        matches!(
+            op,
+            ReplayOp::BeginRenderPass {
+                colors,
+                depth: None,
+                area: Some(area),
+            } if colors.is_empty() && *area == Rect::new(0, 4, 16, 12)
+        )
+    }));
+}
+
+#[test]
+fn attachmentless_render_pass_zero_or_missing_area_fails_closed_without_drawing() {
+    use gantry_host_api::mock::MockHost;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let mock = Arc::new(MockHost::new());
+    let host: Arc<dyn HostGpu> = mock.clone();
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let pso = attachmentless_graphics_pso(&host, rs_id, 2);
+
+    // Case A: scissor fully left of origin (`[-10..-5]`) has positive raw extent so
+    // `RSSetScissorRects` succeeds, but clamps to zero width -> `BeginRenderPass` fails closed.
+    let cl_neg = new_origin_test_list(&host, crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT, false);
+    unsafe {
+        cmd_set_pipeline_state(cl_neg.as_void_ptr(), pso.as_void_ptr());
+        let vp = crate::types::D3D12_VIEWPORT {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: 32.0,
+            height: 32.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let neg_sc = crate::types::D3D12_RECT {
+            left: -10,
+            top: 0,
+            right: -5,
+            bottom: 10,
+        };
+        cmd_rs_set_viewports(cl_neg.as_void_ptr(), 1, &vp);
+        cmd_rs_set_scissor_rects(cl_neg.as_void_ptr(), 1, &neg_sc);
+        cmd_om_set_render_targets(
+            cl_neg.as_void_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        );
+        cmd_draw_instanced(cl_neg.as_void_ptr(), 3, 1, 0, 0);
+    }
+    assert_eq!(
+        cl_neg.state.last_recorded_error_op(),
+        Some("BeginRenderPass")
+    );
+    let (ops_neg, _, _) = cl_neg.state.snapshot_for_frame_inspect();
+    assert!(
+        !ops_neg.iter().any(|op| matches!(op, ReplayOp::Draw(_))),
+        "must never draw outside a render pass when clamped scissor is empty"
+    );
+    assert_eq!(unsafe { cmd_close(cl_neg.as_void_ptr()) }, E_FAIL);
+
+    // Case B: zero-area scissor in `Recording::scissors` -> `ensure_pass_open` fails closed
+    // with `BeginRenderPass` and opens no pass.
+    let cl_zero = new_origin_test_list(&host, crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT, false);
+    unsafe {
+        cmd_set_pipeline_state(cl_zero.as_void_ptr(), pso.as_void_ptr());
+        cmd_om_set_render_targets(
+            cl_zero.as_void_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        );
+    }
+    {
+        let mut rec = cl_zero.state.recording.lock().unwrap();
+        rec.scissors = vec![gantry_host_api::command::ScissorRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }];
+    }
+    unsafe { cmd_draw_instanced(cl_zero.as_void_ptr(), 3, 1, 0, 0) };
+    assert_eq!(
+        cl_zero.state.last_recorded_error_op(),
+        Some("BeginRenderPass")
+    );
+    let (ops_zero, _, _) = cl_zero.state.snapshot_for_frame_inspect();
+    assert!(
+        !ops_zero.iter().any(|op| matches!(op, ReplayOp::Draw(_))),
+        "must never draw outside a render pass when zero-area fails closed"
+    );
+    assert_eq!(unsafe { cmd_close(cl_zero.as_void_ptr()) }, E_FAIL);
+
+    // Case C: neither scissor nor viewport set -> fails closed with BeginRenderPass error.
+    let cl_none = new_origin_test_list(&host, crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT, false);
+    unsafe {
+        cmd_set_pipeline_state(cl_none.as_void_ptr(), pso.as_void_ptr());
+        cmd_om_set_render_targets(
+            cl_none.as_void_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        );
+        cmd_draw_instanced(cl_none.as_void_ptr(), 3, 1, 0, 0);
+    }
+    assert_eq!(
+        cl_none.state.last_recorded_error_op(),
+        Some("BeginRenderPass")
+    );
+    let (ops_none, _, _) = cl_none.state.snapshot_for_frame_inspect();
+    assert!(!ops_none.iter().any(|op| matches!(op, ReplayOp::Draw(_))));
+    assert_eq!(unsafe { cmd_close(cl_none.as_void_ptr()) }, E_FAIL);
 }

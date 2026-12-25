@@ -838,6 +838,25 @@ fn execute_indirect_single_arg_draw_draw_indexed_mesh_and_replay() {
         Vec::new(),
     );
 
+    let rt_tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            16,
+            16,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            gantry_host_api::resource::TextureUsage {
+                render_target: true,
+                ..Default::default()
+            },
+        ))
+        .expect("rt tex");
+    let rt_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(
+            rt_tex,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+        ))
+        .expect("rt view");
+    cl.state.recording.lock().unwrap().bound_rtvs.push(rt_view);
+
     let before = snapshot_execute_indirect_telemetry();
     unsafe {
         let vt = &*cl.vtbl;
@@ -1230,6 +1249,25 @@ fn execute_indirect_uses_host_buffer_address_with_offset_and_flushes_upload_befo
         std::ptr::copy_nonoverlapping(draw_words.as_ptr().cast::<u8>(), ptr.cast::<u8>(), 16);
         (rvt.unmap)(non_ind_res.as_void_ptr(), 0, std::ptr::null());
     }
+
+    let rt_tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            16,
+            16,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            gantry_host_api::resource::TextureUsage {
+                render_target: true,
+                ..Default::default()
+            },
+        ))
+        .expect("rt tex");
+    let rt_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(
+            rt_tex,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+        ))
+        .expect("rt view");
+    cl.state.recording.lock().unwrap().bound_rtvs.push(rt_view);
 
     let draw_sig = make_cmdsig(
         &dev,
@@ -5289,4 +5327,205 @@ fn skipped_compute_dispatch_records_bound_uav_views_before_root_flush() {
     assert_eq!(skips[0].replay_op_index, 0);
     assert_eq!(skips[0].bound_uav_views, vec![uav_view]);
     assert!(heaps.is_empty(), "no SetDescriptorTable op was recorded");
+}
+
+#[test]
+fn execute_indirect_records_frame_inspect_single_and_multi_arg_captures_only_while_capturing() {
+    use crate::cmdlist::indirect::cmd_execute_indirect;
+    use crate::frame_inspect::{IndirectCaptureSource, IndirectDrawKind};
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _telemetry_guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let descriptors = Arc::new(DescriptorRegistry::default());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let tracker = UploadTracker::default();
+    let sig_dev = create_device(Arc::clone(&host));
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 1,
+            },
+        ]))
+        .expect("rs");
+    let gfx_pso = make_mock_graphics_pso(&host, rs_id);
+    let rt_tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            16,
+            16,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            gantry_host_api::resource::TextureUsage {
+                render_target: true,
+                ..Default::default()
+            },
+        ))
+        .expect("rt tex");
+    let rt_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(
+            rt_tex,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+        ))
+        .expect("rt view");
+
+    // Upload buffer holding both single-arg Draw (offset 0) and multi-arg Constant+Draw (offset 32).
+    let arg_buf_id = host
+        .create_buffer(
+            &BufferDesc::new(
+                128,
+                BufferUsage {
+                    indirect: true,
+                    copy_source: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("arg buf");
+    let arg_bda = host.buffer_address(arg_buf_id).expect("arg bda");
+    {
+        let mut mapped = host.map_buffer(arg_buf_id, 0, 128).expect("map");
+        // Offset 0: single-arg Draw (3, 1, 0, 0)
+        for (i, w) in [3u32, 1, 0, 0].iter().enumerate() {
+            mapped.write((i * 4) as u64, &w.to_le_bytes()).unwrap();
+        }
+        // Offset 32: multi-arg Constant (0x1234) + Draw (6, 2, 1, 0)
+        for (i, w) in [0x1234u32, 6, 2, 1, 0].iter().enumerate() {
+            mapped.write(32 + (i * 4) as u64, &w.to_le_bytes()).unwrap();
+        }
+        host.unmap_buffer(mapped);
+    }
+    let arg_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(arg_buf_id),
+        D3D12_RESOURCE_DESC::buffer(128, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Upload,
+        arg_bda,
+        &tracker,
+    );
+
+    let single_sig = new_command_signature(
+        sig_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 16,
+            node_mask: 0,
+            arguments: vec![IndirectArgumentDesc::Draw],
+            root_signature: None,
+        },
+    );
+    let multi_sig = new_command_signature(
+        sig_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 20,
+            node_mask: 0,
+            arguments: vec![
+                IndirectArgumentDesc::Constant {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 0,
+                    num_32bit_values_to_set: 1,
+                },
+                IndirectArgumentDesc::Draw,
+            ],
+            root_signature: None,
+        },
+    );
+
+    let cl = new_command_list(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        gfx_pso.as_void_ptr(),
+    )
+    .expect("cl");
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.bound_rtvs.push(rt_view);
+        rec.graphics_root.bound = true;
+        rec.graphics_root.params.push(RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 1,
+        });
+    }
+
+    // When NOT capturing: ExecuteIndirect records zero indirect captures (zero overhead).
+    unsafe {
+        cmd_execute_indirect(
+            cl.as_void_ptr(),
+            single_sig.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        cmd_execute_indirect(
+            cl.as_void_ptr(),
+            multi_sig.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            32,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    assert!(
+        cl.state
+            .snapshot_indirect_captures_for_frame_inspect()
+            .is_empty(),
+        "must not allocate or snapshot indirect captures when not capturing"
+    );
+
+    // When capturing: single-arg captures GpuBuffer metadata and multi-arg snapshots CPU tuples.
+    let captured = crate::frame_inspect::with_capturing_phase_for_test(|| {
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                single_sig.as_void_ptr(),
+                1,
+                arg_res.as_void_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                multi_sig.as_void_ptr(),
+                1,
+                arg_res.as_void_ptr(),
+                32,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        cl.state.snapshot_indirect_captures_for_frame_inspect()
+    });
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].kind, IndirectDrawKind::Draw);
+    assert_eq!(captured[0].local_pass_index, Some(0));
+    assert!(matches!(
+        captured[0].source,
+        IndirectCaptureSource::GpuBuffer {
+            arg_host_offset: 0,
+            ..
+        }
+    ));
+    assert_eq!(captured[1].kind, IndirectDrawKind::Draw);
+    assert_eq!(captured[1].local_pass_index, Some(0));
+    match &captured[1].source {
+        IndirectCaptureSource::CpuSnapshot { tuples, .. } => {
+            assert_eq!(tuples, &vec![vec![6, 2, 1, 0]]);
+        }
+        _ => panic!("expected CpuSnapshot for multi-arg CPU-expanded indirect draw"),
+    }
 }

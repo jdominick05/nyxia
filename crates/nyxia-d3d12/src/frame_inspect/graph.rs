@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use gantry_host_api::resource::{Format, ResourceState};
 
 use super::decode::{ColorStats, DecodedStats, DepthStats, IntegerStats, format_token};
+use super::indirect::IndirectArgCaptureReport;
 
 /// Global skip-counter deltas across the captured single-frame window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -129,6 +130,8 @@ pub(crate) struct PassRecord {
     pub(crate) pso_draws: Vec<PassPsoDrawSummary>,
     /// `true` when more than [`MAX_PASS_PSO_DRAWS`] distinct PSO summaries were bound.
     pub(crate) pso_draws_truncated: bool,
+    /// Opt-in indirect draw argument tuple captures for watched PSOs/passes (`[]` otherwise).
+    pub(crate) indirect_args: Vec<IndirectArgCaptureReport>,
 }
 
 /// Producer/consumer edges for one `TextureId` touched during the frame (v1: explicit replay ops).
@@ -657,7 +660,53 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
             push_json_opt_u32(&mut out, d.write_mask0.map(u32::from));
             out.push('}');
         }
-        let _ = write!(out, "],\"pso_draws_truncated\":{}}}", p.pso_draws_truncated);
+        let _ = write!(out, "],\"pso_draws_truncated\":{}", p.pso_draws_truncated);
+        out.push_str(",\"indirect_args\":[");
+        for (ii, ia) in p.indirect_args.iter().enumerate() {
+            if ii > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"kind\":");
+            push_json_escaped(&mut out, ia.kind);
+            out.push_str(",\"pso_ordinal\":");
+            push_json_opt_u64(&mut out, ia.pso_ordinal);
+            out.push_str(",\"address\":");
+            let addr_hex = format!("0x{:x}", ia.address);
+            push_json_escaped(&mut out, &addr_hex);
+            let _ = write!(
+                out,
+                ",\"offset\":{},\"stride\":{},\"max_command_count\":{},\"count_address\":",
+                ia.offset, ia.stride, ia.max_command_count
+            );
+            match ia.count_address {
+                Some(ca) => {
+                    let ca_hex = format!("0x{ca:x}");
+                    push_json_escaped(&mut out, &ca_hex);
+                }
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"count_word\":");
+            push_json_opt_u32(&mut out, ia.count_word);
+            out.push_str(",\"source\":");
+            push_json_escaped(&mut out, ia.source);
+            out.push_str(",\"tuples\":[");
+            for (ti, tuple) in ia.tuples.iter().enumerate() {
+                if ti > 0 {
+                    out.push(',');
+                }
+                push_json_u32_slice(&mut out, tuple);
+            }
+            let _ = write!(
+                out,
+                "],\"truncated\":{},\"truncation_reason\":",
+                ia.truncated
+            );
+            push_json_opt_str(&mut out, ia.truncation_reason);
+            out.push_str(",\"skip_reason\":");
+            push_json_opt_str(&mut out, ia.skip_reason);
+            out.push('}');
+        }
+        out.push_str("]}");
     }
     if !report.passes.is_empty() {
         out.push_str("\n  ");

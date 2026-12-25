@@ -1174,6 +1174,18 @@ fn create_command_list(dev: &ComPtr<ID3D12Device>) -> (*mut c_void, *mut c_void)
     (allocator, list)
 }
 
+fn set_attachmentless_viewport(list: *mut c_void) {
+    let vp = nyxia_d3d12::types::D3D12_VIEWPORT {
+        top_left_x: 0.0,
+        top_left_y: 0.0,
+        width: 16.0,
+        height: 16.0,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    unsafe { (cmdlist_vtbl(list).rs_set_viewports)(list, 1, &vp) };
+}
+
 fn cmdlist_vtbl(list: *mut c_void) -> &'static nyxia_d3d12::cmdlist::ID3D12GraphicsCommandListVtbl {
     // SAFETY: `list` is a live ID3D12GraphicsCommandList COM pointer.
     let obj = unsafe { &*(list as *const ID3D12GraphicsCommandList) };
@@ -2147,6 +2159,7 @@ fn gpu_handles_and_root_descriptor_table_validation() {
 
     let rs = create_test_root_signature(&dev, 2);
     let (allocator, list) = create_command_list(&dev);
+    set_attachmentless_viewport(list);
     let vt = cmdlist_vtbl(list);
     unsafe {
         (vt.set_graphics_root_signature)(list, rs);
@@ -2291,6 +2304,7 @@ fn root_table_heap_type_parameter_and_replay_validation() {
 
     let rs = create_test_table_parameter_root_signature(&dev);
     let (allocator, list) = create_command_list(&dev);
+    set_attachmentless_viewport(list);
     let vt = cmdlist_vtbl(list);
     unsafe {
         (vt.set_graphics_root_signature)(list, rs);
@@ -2379,6 +2393,7 @@ fn sampler_table_and_mixed_range_validation() {
 
     let sampler_rs = create_test_sampler_root_signature(&dev);
     let (allocator, list) = create_command_list(&dev);
+    set_attachmentless_viewport(list);
     let vt = cmdlist_vtbl(list);
     unsafe {
         (vt.set_graphics_root_signature)(list, sampler_rs);
@@ -4118,6 +4133,7 @@ fn root_constant_invalid_inputs_are_whole_call_noops_preserving_state() {
     let dev = make_device(&host);
     let rs = create_test_mixed_root_signature(&dev);
     let (allocator, list) = create_command_list(&dev);
+    set_attachmentless_viewport(list);
     let vt = cmdlist_vtbl(list);
     let values = [0xA1A1_A1A1u32, 0xB2B2_B2B2u32];
     let compute_values = [0x0C0C_0C0Cu32, 0x0D0D_0D0Du32];
@@ -4299,6 +4315,7 @@ fn root_constant_setter_rejects_out_of_range_without_host_call() {
     let dev = make_device(&host);
     let rs = create_test_constants_root_signature(&dev, 2);
     let (allocator, list) = create_command_list(&dev);
+    set_attachmentless_viewport(list);
     let vt = cmdlist_vtbl(list);
     let values = [0x1111_1111u32, 0x2222_2222u32];
     unsafe {
@@ -4688,6 +4705,7 @@ fn root_descriptor_invalid_inputs_are_whole_call_noops_preserving_state() {
     assert!(host.root_descriptor_calls().is_empty());
 
     unsafe {
+        set_attachmentless_viewport(list);
         (vt.set_graphics_root_signature)(list, rs);
         (vt.set_compute_root_signature)(list, rs);
     }
@@ -4826,6 +4844,7 @@ fn root_descriptor_invalid_inputs_are_whole_call_noops_preserving_state() {
 
     // Flushing a fresh list via draw emits only the single valid staged descriptor.
     let (allocator3, list3) = create_command_list(&dev);
+    set_attachmentless_viewport(list3);
     let vt3 = cmdlist_vtbl(list3);
     unsafe {
         (vt3.set_graphics_root_signature)(list3, rs);
@@ -7023,6 +7042,7 @@ mod windows_placed_tests {
 
         let rs = create_test_root_signature(&dev, 2);
         let (allocator, list) = create_command_list(&dev);
+        set_attachmentless_viewport(list);
         let vt = cmdlist_vtbl(list);
         unsafe {
             (vt.set_graphics_root_signature)(list, rs);
@@ -7167,8 +7187,10 @@ mod windows_placed_tests {
             (vt.draw_instanced)(list, 1, 1, 0, 0);
         }
         let passes = host.render_passes();
-        assert_eq!(passes.len(), 1);
-        assert_eq!(passes[0], (vec![rtv_a_view1], Some(dsv_view)));
+        // Pass 0 was the attachment-less pass from the earlier root-table draw; pass 1 is RTV+DSV.
+        assert_eq!(passes.len(), 2);
+        assert_eq!(passes[0], (vec![], None));
+        assert_eq!(passes[1], (vec![rtv_a_view1], Some(dsv_view)));
         unsafe {
             (vt.clear_render_target_view)(list, rtv_a_slot1, &color, 0, std::ptr::null());
         }
@@ -7179,8 +7201,8 @@ mod windows_placed_tests {
             (vt.draw_instanced)(list, 1, 1, 0, 0);
         }
         let passes = host.render_passes();
-        assert_eq!(passes.len(), 2);
-        assert_eq!(passes[1], (vec![rtv_a_view1, rtv_b_view], None));
+        assert_eq!(passes.len(), 3);
+        assert_eq!(passes[2], (vec![rtv_a_view1, rtv_b_view], None));
         unsafe {
             (vt.clear_depth_stencil_view)(list, dsv_cpu, 1, 1.0, 0, 0, std::ptr::null());
         }
@@ -7877,7 +7899,16 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
     let xvt = unsafe { &**(list as *const *const ID3D12XboxGraphicsCommandListVtbl) };
 
     host.clear_root_descriptor_calls();
+    let vp = nyxia_d3d12::types::D3D12_VIEWPORT {
+        top_left_x: 0.0,
+        top_left_y: 0.0,
+        width: 16.0,
+        height: 16.0,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
     unsafe {
+        (xvt.rs_set_viewports)(list, 1, &vp);
         (xvt.set_graphics_root_signature)(list, rs);
         (xvt.set_compute_root_signature)(list, rs);
         (xvt.set_graphics_root_constant_buffer_view)(list, 0, GUEST_VA + 64);

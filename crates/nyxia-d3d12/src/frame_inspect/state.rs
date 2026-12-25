@@ -151,6 +151,22 @@ pub fn is_capturing() -> bool {
     PHASE.load(Ordering::Relaxed) == PHASE_CAPTURING
 }
 
+/// Return `true` when capturing AND at least one PSO or texture watch is active (or in unit tests
+/// that enter `PHASE_CAPTURING` via `with_capturing_phase_for_test` without process env config).
+///
+/// Fast path when `Off` or `Done` is a single relaxed atomic load.
+#[inline]
+#[must_use]
+pub(crate) fn should_record_indirect_capture() -> bool {
+    if !is_capturing() {
+        return false;
+    }
+    match CONFIG.get().and_then(Option::as_ref) {
+        Some(cfg) => !cfg.watch_psos.is_empty() || !cfg.watch_tex_ids.is_empty(),
+        None => cfg!(test),
+    }
+}
+
 /// Test helper temporarily entering `PHASE_CAPTURING` under a process-wide mutex and restoring
 /// the previous phase on drop (including across panics).
 #[cfg(test)]
