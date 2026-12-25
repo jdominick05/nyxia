@@ -997,14 +997,37 @@ pub(super) fn xasync_provider_vtbl() -> &'static IXAsyncProviderVtbl {
 mod tests {
     use super::*;
     use crate::trace::{
-        clear_hle_trace, hle_trace_stderr_enabled, lock_trace_for_test, recent_hle_calls,
-        set_hle_trace_stderr,
+        HLE_TRACE_CAPACITY, clear_hle_trace, hle_trace_stderr_enabled, lock_trace_for_test,
+        recent_hle_calls, set_hle_trace_stderr,
     };
+
+    struct TraceRestoreGuard {
+        prev: bool,
+    }
+
+    impl Drop for TraceRestoreGuard {
+        fn drop(&mut self) {
+            clear_hle_trace();
+            set_hle_trace_stderr(self.prev);
+        }
+    }
+
+    fn recent_async_provider_unimpl_calls() -> Vec<String> {
+        recent_hle_calls(HLE_TRACE_CAPACITY)
+            .into_iter()
+            .filter(|line| {
+                line.contains("IXAsyncProvider::Reserved() -> E_NOTIMPL")
+                    || line.contains("IXAsyncProvider::XTaskQueueRegisterWaitHandle() -> E_NOTIMPL")
+            })
+            .collect()
+    }
 
     #[test]
     fn unimpl_stubs_trace_when_enabled() {
         let _lock = lock_trace_for_test();
-        let prev = hle_trace_stderr_enabled();
+        let _restore = TraceRestoreGuard {
+            prev: hle_trace_stderr_enabled(),
+        };
         clear_hle_trace();
 
         set_hle_trace_stderr(false);
@@ -1013,7 +1036,7 @@ mod tests {
             unsafe { xasync_provider_reserved(std::ptr::null_mut()) },
             E_NOTIMPL
         );
-        assert!(recent_hle_calls(16).is_empty());
+        assert!(recent_async_provider_unimpl_calls().is_empty());
 
         set_hle_trace_stderr(true);
         // SAFETY: stubs ignore all pointer arguments.
@@ -1031,13 +1054,10 @@ mod tests {
             },
             E_NOTIMPL
         );
-        let entries = recent_hle_calls(16);
+        let entries = recent_async_provider_unimpl_calls();
         assert_eq!(entries.len(), 1);
         assert!(
             entries[0].contains("IXAsyncProvider::XTaskQueueRegisterWaitHandle() -> E_NOTIMPL")
         );
-
-        clear_hle_trace();
-        set_hle_trace_stderr(prev);
     }
 }
