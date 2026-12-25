@@ -1,14 +1,20 @@
 use std::path::PathBuf;
 
-use egui::{RichText, Ui, Vec2};
+use egui::{Align, Layout, Ui, Vec2};
 use nyxia_vfs::SzvdOptions;
 
 use super::widgets::{
-    accent_button, danger_button, render_job_progress_card, text_input_with_menu,
-    toggle_pill_button,
+    danger_button, primary_button, render_job_progress_card, text_input_with_menu,
 };
 use super::{NyxiaApp, PackerMode};
 use crate::theme::{self, ThemePalette};
+
+const PACKER_LABEL_COL_W: f32 = 142.0;
+
+fn packer_mode_label(mode: PackerMode) -> &'static str {
+    // Use crisp ASCII `->` because egui's bundled proportional font lacks the U+2192 arrow glyph.
+    mode.label()
+}
 
 impl NyxiaApp {
     pub(super) fn render_packer_tab(&mut self, ui: &mut Ui, palette: &ThemePalette) {
@@ -27,18 +33,29 @@ impl NyxiaApp {
 
         ui.add_space(10.0);
 
-        // Mode toggle strip
+        // Mode segmented strip
         ui.horizontal(|ui| {
-            for mode in [PackerMode::Pack, PackerMode::Delta, PackerMode::Verify] {
-                let selected = self.packer_mode == mode;
-                if ui
-                    .add(toggle_pill_button(mode.label(), selected, palette))
-                    .clicked()
-                {
-                    self.packer_mode = mode;
-                    self.packer_validation_err = None;
-                }
-            }
+            theme::segmented_frame(palette).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for mode in [PackerMode::Pack, PackerMode::Delta, PackerMode::Verify] {
+                        let selected = self.packer_mode == mode;
+                        let label = packer_mode_label(mode);
+                        let rt = if selected {
+                            theme::text_body(label).strong()
+                        } else {
+                            theme::text_body(label)
+                        };
+                        if ui
+                            .add(theme::animated_segment_button(rt, selected, palette))
+                            .clicked()
+                        {
+                            self.packer_mode = mode;
+                            self.packer_validation_err = None;
+                        }
+                    }
+                });
+            });
         });
 
         ui.add_space(10.0);
@@ -161,69 +178,116 @@ impl NyxiaApp {
             ui.add_space(10.0);
 
             if self.packer_mode != PackerMode::Verify {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Chunk size:").color(palette.text_secondary));
-                    for kib in [64u32, 128, 256] {
-                        let active = self.packer_chunk_kib == kib;
-                        if ui
-                            .add_enabled(
-                                self.packer_mode == PackerMode::Pack,
-                                toggle_pill_button(&format!("{kib} KiB"), active, palette),
-                            )
-                            .clicked()
-                        {
-                            self.packer_chunk_kib = kib;
-                        }
+                let is_pack = self.packer_mode == PackerMode::Pack;
+                packer_labeled_row(ui, palette, "Chunk size", |ui| {
+                    theme::segmented_frame(palette).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for kib in [64u32, 128, 256] {
+                                let active = self.packer_chunk_kib == kib;
+                                let text = format!("{kib} KiB");
+                                let rt = if active {
+                                    theme::text_caption(text).strong()
+                                } else {
+                                    theme::text_caption(text)
+                                };
+                                if ui
+                                    .add_enabled(
+                                        is_pack,
+                                        theme::animated_segment_button(rt, active, palette),
+                                    )
+                                    .clicked()
+                                {
+                                    self.packer_chunk_kib = kib;
+                                }
+                            }
+                        });
+                    });
+                    if self.packer_mode == PackerMode::Delta {
+                        ui.add_space(6.0);
+                        ui.label(
+                            theme::text_caption("Inherited from base .szvd")
+                                .color(palette.text_muted),
+                        );
                     }
+                });
 
-                    ui.add_space(14.0);
-                    ui.label(RichText::new("Zstd level:").color(palette.text_secondary));
-                    for (label, lvl) in [("Fast 1", 1), ("Balanced 3", 3), ("Compact 6", 6)] {
-                        let active = self.packer_zstd_level == lvl;
-                        if ui.add(toggle_pill_button(label, active, palette)).clicked() {
-                            self.packer_zstd_level = lvl;
-                        }
-                    }
+                ui.add_space(4.0);
+
+                packer_labeled_row(ui, palette, "Zstd level", |ui| {
+                    theme::segmented_frame(palette).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (label, lvl) in [("Fast 1", 1), ("Balanced 3", 3), ("Compact 6", 6)]
+                            {
+                                let active = self.packer_zstd_level == lvl;
+                                let rt = if active {
+                                    theme::text_caption(label).strong()
+                                } else {
+                                    theme::text_caption(label)
+                                };
+                                if ui
+                                    .add(theme::animated_segment_button(rt, active, palette))
+                                    .clicked()
+                                {
+                                    self.packer_zstd_level = lvl;
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
                     ui.add(egui::Slider::new(&mut self.packer_zstd_level, 1..=19));
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
             }
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Worker threads:").color(palette.text_secondary));
+            let mut start_clicked = false;
+            let mut cancel_clicked = false;
+            let start_label = match self.packer_mode {
+                PackerMode::Pack => "Start pack",
+                PackerMode::Delta => "Create delta",
+                PackerMode::Verify => "Start verify",
+            };
+            let show_align = self.packer_mode != PackerMode::Verify;
+
+            packer_labeled_row(ui, palette, "Worker threads", |ui| {
                 ui.add(
                     egui::DragValue::new(&mut self.packer_threads)
                         .range(1..=nyxia_vfs::MAX_THREADS)
                         .speed(0.25),
                 );
-                ui.add_space(14.0);
-                if self.packer_mode != PackerMode::Verify {
-                    ui.checkbox(&mut self.packer_align_4k, "Align physical chunks to 4 KiB")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if show_align {
+                    ui.add_space(12.0);
+                    ui.checkbox(
+                        &mut self.packer_align_4k,
+                        theme::text_body("Align physical chunks to 4 KiB"),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add_enabled(is_running, danger_button("Cancel", palette))
                         .clicked()
                     {
-                        self.jobs.cancel_active();
+                        cancel_clicked = true;
                     }
-
-                    let start_label = match self.packer_mode {
-                        PackerMode::Pack => "Start pack",
-                        PackerMode::Delta => "Create delta",
-                        PackerMode::Verify => "Start verify",
-                    };
                     if ui
-                        .add_enabled(!is_running, accent_button(start_label, palette))
+                        .add_enabled(!is_running, primary_button(start_label, palette))
                         .clicked()
                     {
-                        self.start_packer_job();
+                        start_clicked = true;
                     }
                 });
             });
+
+            if cancel_clicked {
+                self.jobs.cancel_active();
+            }
+            if start_clicked {
+                self.start_packer_job();
+            }
 
             if let Some(err) = &self.packer_validation_err {
                 ui.add_space(6.0);
@@ -317,6 +381,24 @@ impl NyxiaApp {
     }
 }
 
+fn packer_labeled_row(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    label: &str,
+    content: impl FnOnce(&mut Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(PACKER_LABEL_COL_W, 26.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(theme::text_body(label).color(palette.text_secondary));
+            },
+        );
+        content(ui);
+    });
+}
+
 fn packer_path_row(
     ui: &mut Ui,
     palette: &ThemePalette,
@@ -326,15 +408,11 @@ fn packer_path_row(
     button_label: &str,
 ) -> bool {
     let mut clicked = false;
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            Vec2::new(136.0, 22.0),
-            egui::Label::new(RichText::new(label).color(palette.text_secondary)),
-        );
+    packer_labeled_row(ui, palette, label, |ui| {
         let input_w = (ui.available_width() - 96.0).max(200.0);
         text_input_with_menu(ui, palette, buf, input_w, hint, false);
         if ui
-            .add(theme::animated_button(button_label, palette).min_size(Vec2::new(84.0, 24.0)))
+            .add(theme::animated_button(button_label, palette).min_size(Vec2::new(84.0, 26.0)))
             .clicked()
         {
             clicked = true;
