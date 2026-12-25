@@ -154,6 +154,7 @@ impl NyxiaApp {
             capturing_control: None,
             controls_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
+            window_chrome: super::chrome::WindowChromeState::default(),
         }
     }
 
@@ -285,6 +286,7 @@ impl NyxiaApp {
             capturing_control: None,
             controls_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
+            window_chrome: super::chrome::WindowChromeState::default(),
         }
     }
 
@@ -449,11 +451,22 @@ impl NyxiaApp {
         if self.active_tab != Tab::Settings || self.settings_section != SettingsSection::Controls {
             self.capturing_control = None;
         }
+        self.render_window_chrome_bar(ui, &palette);
 
         let central_margin = if self.active_tab == Tab::Settings {
-            Margin::symmetric(24, 18)
+            Margin {
+                left: 24,
+                right: 24,
+                top: 6,
+                bottom: 18,
+            }
         } else {
-            Margin::symmetric(22, 18)
+            Margin {
+                left: 22,
+                right: 22,
+                top: 6,
+                bottom: 18,
+            }
         };
 
         egui::CentralPanel::default()
@@ -474,6 +487,7 @@ impl NyxiaApp {
         self.render_modals(ui.ctx(), &palette);
         if !self.deterministic {
             self.render_drop_overlay(ui.ctx(), &palette);
+            self.render_window_chrome_overlay(ui.ctx(), &palette);
         }
     }
 

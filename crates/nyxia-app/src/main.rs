@@ -2006,7 +2006,8 @@ fn run_gui(
 
     let native_options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title(version::window_title())
+            .with_decorations(false)
+            .with_title("Nyxia")
             .with_icon(initial_icon)
             .with_inner_size(Vec2::new(1120.0, 700.0))
             .with_min_inner_size(Vec2::new(920.0, 580.0)),

@@ -4,6 +4,7 @@
 //! and [`NyxiaApp::render_ui`] (for deterministic headless PNG captures).
 
 mod app;
+mod chrome;
 mod launch;
 mod library;
 mod modals;
@@ -383,4 +384,5 @@ pub struct NyxiaApp {
     capturing_control: Option<crate::input_mapping::ControlSlot>,
     controls_feedback: Option<Result<String, String>>,
     gamepad_poller: HostGamepadPoller,
+    window_chrome: chrome::WindowChromeState,
 }
