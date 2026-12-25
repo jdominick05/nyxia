@@ -208,11 +208,11 @@ pub(super) fn emit_descriptor_arrays(
     }
 }
 
-pub(super) struct RootBlockState {
-    pub(super) cbv_sources: HashMap<(u32, u32), CbvSource>,
-    pub(super) srv_sources: HashMap<u32, BufferSource>,
-    pub(super) uav_sources: HashMap<u32, BufferSource>,
-    pub(super) sampler_sources: HashMap<u32, SamplerSource>,
+pub(in crate::dxil) struct RootBlockState {
+    pub(in crate::dxil) cbv_sources: HashMap<(u32, u32), CbvSource>,
+    pub(in crate::dxil) srv_sources: HashMap<(u32, u32), BufferSource>,
+    pub(in crate::dxil) uav_sources: HashMap<(u32, u32), BufferSource>,
+    pub(in crate::dxil) sampler_sources: HashMap<(u32, u32), SamplerSource>,
     pub(super) resource_heap_member: Option<usize>,
     pub(super) sampler_heap_member: Option<usize>,
     pub(super) ptr_pc_v2u32: u32,
@@ -220,7 +220,7 @@ pub(super) struct RootBlockState {
     pub(super) var_pc: u32,
 }
 
-pub(super) fn build_root_block(
+pub(in crate::dxil) fn build_root_block(
     b: &mut SpvBuilder,
     ty_u32: u32,
     ty_v2u32: u32,
@@ -233,9 +233,9 @@ pub(super) fn build_root_block(
     let mut pc_member_types: Vec<u32> = Vec::new();
     let mut pc_member_offsets: Vec<u32> = Vec::new();
     let mut cbv_sources: HashMap<(u32, u32), CbvSource> = HashMap::new();
-    let mut srv_sources: HashMap<u32, BufferSource> = HashMap::new();
-    let mut uav_sources: HashMap<u32, BufferSource> = HashMap::new();
-    let mut sampler_sources: HashMap<u32, SamplerSource> = HashMap::new();
+    let mut srv_sources: HashMap<(u32, u32), BufferSource> = HashMap::new();
+    let mut uav_sources: HashMap<(u32, u32), BufferSource> = HashMap::new();
+    let mut sampler_sources: HashMap<(u32, u32), SamplerSource> = HashMap::new();
     let mut resource_heap_member: Option<usize> = None;
     let mut sampler_heap_member: Option<usize> = None;
 
@@ -277,7 +277,8 @@ pub(super) fn build_root_block(
                     );
                 }
                 RootParamMeta::Srv {
-                    shader_register, ..
+                    shader_register,
+                    register_space,
                 } => {
                     at_dwords = at_dwords.next_multiple_of(4);
                     let member_idx = pc_member_types.len();
@@ -285,12 +286,13 @@ pub(super) fn build_root_block(
                     pc_member_offsets.push(at_dwords * 4);
                     at_dwords += 4;
                     srv_sources.insert(
-                        *shader_register,
+                        (*shader_register, *register_space),
                         BufferSource::RootDescriptor { member_idx },
                     );
                 }
                 RootParamMeta::Uav {
-                    shader_register, ..
+                    shader_register,
+                    register_space,
                 } => {
                     at_dwords = at_dwords.next_multiple_of(4);
                     let member_idx = pc_member_types.len();
@@ -298,7 +300,7 @@ pub(super) fn build_root_block(
                     pc_member_offsets.push(at_dwords * 4);
                     at_dwords += 4;
                     uav_sources.insert(
-                        *shader_register,
+                        (*shader_register, *register_space),
                         BufferSource::RootDescriptor { member_idx },
                     );
                 }
@@ -350,7 +352,7 @@ pub(super) fn build_root_block(
             pc_member_offsets.push(at_dwords * 4);
             for (i, ss) in rs.static_samplers.iter().enumerate() {
                 sampler_sources.insert(
-                    ss.shader_register,
+                    (ss.shader_register, ss.register_space),
                     SamplerSource::StaticSampler {
                         member_idx,
                         byte_offset: (i as u32) * 16,
@@ -658,12 +660,15 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
     ) -> Result<(u32, u32), ShaderBridgeError> {
         match *handle {
             DxilVal::Handle {
-                class, register, ..
+                class,
+                register,
+                space,
+                ..
             } => {
                 let src = if is_uav || class == 1 {
-                    self.uav_sources.get(&register).copied()
+                    self.uav_sources.get(&(register, space)).copied()
                 } else {
-                    self.srv_sources.get(&register).copied()
+                    self.srv_sources.get(&(register, space)).copied()
                 }
                 .ok_or(ShaderBridgeError::Unsupported(
                     "SRV/UAV buffer slot not mapped in root signature",
@@ -688,12 +693,19 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
     ) -> Result<u32, ShaderBridgeError> {
         match *handle {
             DxilVal::Handle {
-                class, register, ..
+                class,
+                register,
+                space,
+                ..
             } => {
                 let src = match class {
-                    3 => match self.sampler_sources.get(&register).copied().ok_or(
-                        ShaderBridgeError::Unsupported("sampler slot not mapped in root signature"),
-                    )? {
+                    3 => match self
+                        .sampler_sources
+                        .get(&(register, space))
+                        .copied()
+                        .ok_or(ShaderBridgeError::Unsupported(
+                            "sampler slot not mapped in root signature",
+                        ))? {
                         SamplerSource::StaticSampler {
                             member_idx,
                             byte_offset,
@@ -706,10 +718,10 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                             byte_offset,
                         },
                     },
-                    1 => self.uav_sources.get(&register).copied().ok_or(
+                    1 => self.uav_sources.get(&(register, space)).copied().ok_or(
                         ShaderBridgeError::Unsupported("UAV slot not mapped in root signature"),
                     )?,
-                    _ => self.srv_sources.get(&register).copied().ok_or(
+                    _ => self.srv_sources.get(&(register, space)).copied().ok_or(
                         ShaderBridgeError::Unsupported("SRV slot not mapped in root signature"),
                     )?,
                 };
@@ -792,9 +804,9 @@ pub(in crate::dxil) fn populate_root_table_push_sources(
     register_space: u32,
     ranges: &[gantry_host_api::pipeline::TableRange],
     cbv_sources: &mut HashMap<(u32, u32), CbvSource>,
-    srv_sources: &mut HashMap<u32, BufferSource>,
-    uav_sources: &mut HashMap<u32, BufferSource>,
-    sampler_sources: &mut HashMap<u32, SamplerSource>,
+    srv_sources: &mut HashMap<(u32, u32), BufferSource>,
+    uav_sources: &mut HashMap<(u32, u32), BufferSource>,
+    sampler_sources: &mut HashMap<(u32, u32), SamplerSource>,
 ) {
     let mut next_reg = [0u32; 4];
     let mut cumulative_slots = 0u32;
@@ -824,14 +836,14 @@ pub(in crate::dxil) fn populate_root_table_push_sources(
                     cbv_sources.insert((base_reg + k, register_space), CbvSource::Buffer(slot));
                 }
                 DescriptorKind::ShaderResourceView => {
-                    srv_sources.insert(base_reg + k, slot);
+                    srv_sources.insert((base_reg + k, register_space), slot);
                 }
                 DescriptorKind::UnorderedAccessView => {
-                    uav_sources.insert(base_reg + k, slot);
+                    uav_sources.insert((base_reg + k, register_space), slot);
                 }
                 DescriptorKind::Sampler => {
                     sampler_sources.insert(
-                        base_reg + k,
+                        (base_reg + k, register_space),
                         SamplerSource::TableSlot {
                             member_idx,
                             byte_offset,

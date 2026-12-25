@@ -112,8 +112,9 @@ impl BitcodeParser<'_> {
             }
         }
 
-        // Decode dx.entryPoints threadgroup size
+        // Decode dx.entryPoints threadgroup size and optional WaveSize
         let mut thread_group = [1u32, 1, 1];
+        let mut wave_size: Option<u32> = None;
         let mut entry_func_val: Option<usize> = None;
         if let Some(ep_roots) = named_metadata.get("dx.entryPoints") {
             if let Some(&ep_id) = ep_roots.first() {
@@ -127,20 +128,51 @@ impl BitcodeParser<'_> {
                         if let Some(MetadataItem::Node(props)) = metadata_items.get(*props_id) {
                             let mut i = 0;
                             while i + 1 < props.len() {
-                                if get_md_int(props[i]) == Some(4) {
-                                    if let Some(tg_id) = props[i + 1] {
-                                        if let Some(MetadataItem::Node(dims)) =
-                                            metadata_items.get(tg_id)
-                                        {
-                                            for (d, md) in dims.iter().enumerate().take(3) {
-                                                if let Some(v) = get_md_int(*md) {
-                                                    thread_group[d] = v.max(1);
+                                match get_md_int(props[i]) {
+                                    Some(4) => {
+                                        if let Some(tg_id) = props[i + 1] {
+                                            if let Some(MetadataItem::Node(dims)) =
+                                                metadata_items.get(tg_id)
+                                            {
+                                                for (d, md) in dims.iter().enumerate().take(3) {
+                                                    if let Some(v) = get_md_int(*md) {
+                                                        thread_group[d] = v.max(1);
+                                                    }
                                                 }
                                             }
                                         }
                                     }
+                                    // DXIL WaveSize property tags:
+                                    // - tag 11 (`kDxilWaveSizeTag`, SM 6.6/6.7): `!{i32 N}`
+                                    // - tag 23 (`kDxilRangedWaveSizeTag`, SM 6.8+): `!{i32 min, i32 max, i32 pref}`
+                                    //   (fixed `[WaveSize(N)]` encodes as `!{i32 N, i32 0, i32 0}`)
+                                    Some(tag @ (11 | 23)) => {
+                                        let parsed = parse_wave_size_prop(
+                                            props[i + 1],
+                                            tag,
+                                            &metadata_items,
+                                            &global_consts,
+                                            &types,
+                                        )?;
+                                        if let Some(prev) = wave_size
+                                            && prev != parsed
+                                        {
+                                            return Err(ShaderBridgeError::Malformed(
+                                                "conflicting DXIL WaveSize metadata",
+                                            ));
+                                        }
+                                        wave_size = Some(parsed);
+                                    }
+                                    _ => {}
                                 }
                                 i += 2;
+                            }
+                            if props.len() % 2 == 1
+                                && matches!(get_md_int(props[props.len() - 1]), Some(11 | 23))
+                            {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "malformed DXIL WaveSize metadata",
+                                ));
                             }
                         }
                     }
@@ -186,6 +218,7 @@ impl BitcodeParser<'_> {
         Ok(DxilModule {
             header,
             thread_group,
+            wave_size,
             resources,
             types,
             global_consts,
@@ -198,5 +231,110 @@ impl BitcodeParser<'_> {
             function_by_val,
             entry_val,
         })
+    }
+}
+
+fn read_md_nonneg_u32(
+    md_idx: Option<usize>,
+    metadata_items: &[MetadataItem],
+    global_consts: &HashMap<usize, LlvmConst>,
+    types: &[LlvmType],
+) -> Option<u32> {
+    let idx = md_idx?;
+    let MetadataItem::Value(vid) = metadata_items.get(idx)? else {
+        return None;
+    };
+    match global_consts.get(vid) {
+        Some(LlvmConst::Int(_, v)) => u32::try_from(*v).ok(),
+        Some(LlvmConst::Null(ty_id)) if matches!(types.get(*ty_id), Some(LlvmType::Integer(_))) => {
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+fn validate_wave_size(v: u32) -> Result<u32, ShaderBridgeError> {
+    if matches!(v, 32 | 64) {
+        Ok(v)
+    } else {
+        Err(ShaderBridgeError::Malformed(
+            "DXIL WaveSize must be 32 or 64",
+        ))
+    }
+}
+
+fn parse_wave_size_prop(
+    val_md: Option<usize>,
+    tag: u32,
+    metadata_items: &[MetadataItem],
+    global_consts: &HashMap<usize, LlvmConst>,
+    types: &[LlvmType],
+) -> Result<u32, ShaderBridgeError> {
+    let val_id = val_md.ok_or(ShaderBridgeError::Malformed(
+        "malformed DXIL WaveSize metadata",
+    ))?;
+    match metadata_items.get(val_id) {
+        Some(MetadataItem::Value(_)) => {
+            let v = read_md_nonneg_u32(Some(val_id), metadata_items, global_consts, types).ok_or(
+                ShaderBridgeError::Malformed("malformed DXIL WaveSize metadata"),
+            )?;
+            validate_wave_size(v)
+        }
+        Some(MetadataItem::Node(elems)) => match elems.as_slice() {
+            [single] => {
+                let v = read_md_nonneg_u32(*single, metadata_items, global_consts, types).ok_or(
+                    ShaderBridgeError::Malformed("malformed DXIL WaveSize metadata"),
+                )?;
+                validate_wave_size(v)
+            }
+            [min_md, max_md, pref_md] if tag == 23 => {
+                let min = read_md_nonneg_u32(*min_md, metadata_items, global_consts, types).ok_or(
+                    ShaderBridgeError::Malformed("malformed DXIL WaveSize metadata"),
+                )?;
+                let max = read_md_nonneg_u32(*max_md, metadata_items, global_consts, types).ok_or(
+                    ShaderBridgeError::Malformed("malformed DXIL WaveSize metadata"),
+                )?;
+                let pref = read_md_nonneg_u32(*pref_md, metadata_items, global_consts, types)
+                    .ok_or(ShaderBridgeError::Malformed(
+                        "malformed DXIL WaveSize metadata",
+                    ))?;
+                if max == 0 {
+                    if pref != 0 {
+                        return Err(ShaderBridgeError::Malformed(
+                            "malformed DXIL WaveSize metadata",
+                        ));
+                    }
+                    validate_wave_size(min)
+                } else {
+                    if min == 0 || min > max {
+                        return Err(ShaderBridgeError::Malformed(
+                            "malformed DXIL WaveSize metadata",
+                        ));
+                    }
+                    if pref != 0 {
+                        if pref < min || pref > max {
+                            return Err(ShaderBridgeError::Malformed(
+                                "malformed DXIL WaveSize metadata",
+                            ));
+                        }
+                        validate_wave_size(pref)
+                    } else if min <= 32 && max >= 32 {
+                        Ok(32)
+                    } else if min <= 64 && max >= 64 {
+                        Ok(64)
+                    } else {
+                        Err(ShaderBridgeError::Malformed(
+                            "DXIL WaveSize must be 32 or 64",
+                        ))
+                    }
+                }
+            }
+            _ => Err(ShaderBridgeError::Malformed(
+                "malformed DXIL WaveSize metadata",
+            )),
+        },
+        _ => Err(ShaderBridgeError::Malformed(
+            "malformed DXIL WaveSize metadata",
+        )),
     }
 }

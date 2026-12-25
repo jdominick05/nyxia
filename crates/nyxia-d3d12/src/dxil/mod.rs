@@ -13,7 +13,7 @@ use gantry_host_api::pipeline::ShaderStage;
 
 use crate::dxbc::{DxbcContainer, parse_dxbc_container};
 use crate::root_sig::NyrsRootSignature;
-use crate::shader::ShaderBridgeError;
+use crate::shader::{CompiledSpirv, ParamWidthsSpec, ShaderBridgeError};
 
 #[allow(unused_imports)]
 pub(crate) use audit::{
@@ -55,7 +55,7 @@ pub(crate) use values::{
 use cfg::{DxilCfg, NodeId};
 use emit::emit_dxil_spirv;
 #[cfg(test)]
-use emit::populate_root_table_push_sources;
+use emit::{build_root_block, populate_root_table_push_sources};
 #[cfg(test)]
 use gantry_host_api::descriptor::DescriptorKind;
 use inline::inline_entry_calls;
@@ -228,6 +228,7 @@ pub fn compile_dxil_to_spirv(
         "DXBC container missing DXIL chunk",
     ))?;
     compile_dxil_to_spirv_with_container(&container, dxil_bytes, expected_stage, root_sig)
+        .map(|compiled| compiled.words)
 }
 
 pub(crate) fn compile_dxil_to_spirv_with_container(
@@ -235,7 +236,7 @@ pub(crate) fn compile_dxil_to_spirv_with_container(
     dxil_bytes: &[u8],
     expected_stage: ShaderStage,
     root_sig: Option<&NyrsRootSignature>,
-) -> Result<Vec<u32>, ShaderBridgeError> {
+) -> Result<CompiledSpirv, ShaderBridgeError> {
     let (header, bitcode) = parse_dxil_program_header(dxil_bytes)?;
     // Explicitly fail closed for standard LLVM DXIL mesh/amplification shaders;
     // only stripped NOBC/FSSM mesh binaries are supported in this layer.
@@ -252,7 +253,13 @@ pub(crate) fn compile_dxil_to_spirv_with_container(
     let mut module = parse_dxil_bitcode(header, bitcode)?;
     let mut inlined = inline_entry_calls(&module)?;
     let cfg_meta = crate::dxil_cfg::normalize_cfg(&mut module.types, &mut inlined)?;
-    emit_dxil_spirv(container, &module, &inlined, &cfg_meta, root_sig)
+    let words = emit_dxil_spirv(container, &module, &inlined, &cfg_meta, root_sig)?;
+    Ok(CompiledSpirv {
+        words,
+        required_subgroup_size: module.wave_size,
+        inline_static_samplers: Vec::new(),
+        param_widths: Some(ParamWidthsSpec::EMPTY),
+    })
 }
 
 #[cfg(test)]
