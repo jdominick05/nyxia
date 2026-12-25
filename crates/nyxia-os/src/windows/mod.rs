@@ -1,0 +1,23 @@
+//! Windows (`windows-sys`) implementations of [`HostMemory`], [`PageWatch`], and [`HostClock`].
+//!
+//! [`HostMemory`]: crate::memory::HostMemory
+//! [`PageWatch`]: crate::watch::PageWatch
+//! [`HostClock`]: crate::clock::HostClock
+
+mod clock;
+mod memory;
+#[cfg(test)]
+mod tests;
+mod watch;
+
+pub use clock::{HighResTimerGuard, WindowsClock};
+pub use memory::WindowsMemory;
+pub(crate) use memory::WindowsPhysicalSection;
+pub use watch::WindowsPageWatch;
+
+#[cfg(test)]
+use clock::{acquire_high_res_timer_with, release_high_res_timer_with};
+#[cfg(all(test, target_pointer_width = "64"))]
+use memory::GUEST_GPU_VA_CEILING;
+#[cfg(test)]
+use memory::{is_within_guest_va_limit, load_virtual_alloc2};
