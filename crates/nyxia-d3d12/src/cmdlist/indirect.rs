@@ -600,6 +600,15 @@ fn execute_single_arg_dispatch(
         reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
         return;
     }
+    if let Err(reason) = rec.sync_and_bind_va_table_for_compute(
+        obj.state.va_table.as_ref(),
+        &obj.state.buffer_addrs,
+        host,
+        cmd,
+    ) {
+        reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+        return;
+    }
 
     if max_command_count == 1 && !has_count_buffer {
         let mut final_addr = arg.host_addr;

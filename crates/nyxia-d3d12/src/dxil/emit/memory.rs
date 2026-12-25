@@ -632,7 +632,8 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     .get(gv)
                     .is_some_and(|m| m.addrspace == 3)
             });
-        let (spv_ptr, ptr_elem_scalar, is_workgroup) = if let Some(gv_id) = tgsm_gv_id {
+        let (spv_ptr, ptr_elem_scalar, is_workgroup, guard_valid) = if let Some(gv_id) = tgsm_gv_id
+        {
             let (spv_var, ptr_wg_elem, elem_s, _) = self.ensure_workgroup_var(gv_id)?;
             if !matches!(elem_s, SpirvScalarTy::I32 | SpirvScalarTy::U32) {
                 return Err(ShaderBridgeError::UnsupportedDxil(
@@ -659,17 +660,22 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
             } else {
                 spv_var
             };
-            (access_ptr, elem_s, true)
+            (access_ptr, elem_s, true, None)
         } else if self.use_psb64
             && let Some(&DxilVal::Scalar(addr_uvec2, SpirvScalarTy::U64)) = self.vals.get(ptr)
         {
-            let psb_ptr = self.b.alloc();
-            SpvBuilder::emit(
-                &mut self.b.body,
-                OP_BITCAST,
-                &[self.ptr_psb_u32, psb_ptr, addr_uvec2],
-            );
-            (psb_ptr, SpirvScalarTy::U32, false)
+            if self.va_helper.is_some() {
+                let (host_bda, valid_opt) = self.translate_guest_va_for_access(addr_uvec2, 4, true);
+                (host_bda, SpirvScalarTy::U32, false, valid_opt)
+            } else {
+                let psb_ptr = self.b.alloc();
+                SpvBuilder::emit(
+                    &mut self.b.body,
+                    OP_BITCAST,
+                    &[self.ptr_psb_u32, psb_ptr, addr_uvec2],
+                );
+                (psb_ptr, SpirvScalarTy::U32, false, None)
+            }
         } else {
             return Err(ShaderBridgeError::UnsupportedDxil(
                 "unsupported atomicrmw pointer in DXIL",
@@ -689,17 +695,23 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
             types: self.console_mem_types,
             op_types: &self.dxil_op_types,
         };
-        crate::dxil_console_mem::emit_atomic_rmw(
-            &mut ctx,
-            *res_id,
-            *ty,
-            spv_ptr,
-            ptr_elem_scalar,
-            is_workgroup,
-            *val,
-            *op_code,
-            *ordering,
-        )?;
+        if let Some(valid_id) = guard_valid {
+            crate::dxil_console_mem::emit_va_guarded_atomic_rmw(
+                &mut ctx, *res_id, *ty, spv_ptr, valid_id, *val, *op_code, *ordering,
+            )?;
+        } else {
+            crate::dxil_console_mem::emit_atomic_rmw(
+                &mut ctx,
+                *res_id,
+                *ty,
+                spv_ptr,
+                ptr_elem_scalar,
+                is_workgroup,
+                *val,
+                *op_code,
+                *ordering,
+            )?;
+        }
         Ok(())
     }
 }

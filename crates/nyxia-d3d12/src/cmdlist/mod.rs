@@ -50,13 +50,13 @@ use crate::types::{
 use crate::types::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
 };
-use gantry_host_api::command::CommandListKind;
 #[cfg(test)]
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferTextureCopy, DescriptorTable, DispatchArgs, DrawArgs,
-    DrawIndexedArgs, Extent3, IndexBufferView, Offset3, RenderPassDesc, RootConstants,
-    RootDescriptor, ScissorRect, TextureCopy, VertexBufferView, Viewport,
+    DrawIndexedArgs, Extent3, IndexBufferView, Offset3, RenderPassDesc, RootDescriptor,
+    ScissorRect, TextureCopy, VertexBufferView, Viewport,
 };
+use gantry_host_api::command::{CommandListKind, RootConstants};
 #[cfg(test)]
 use gantry_host_api::descriptor::{Descriptor, DescriptorKind, DescriptorRange};
 #[cfg(test)]
@@ -203,18 +203,58 @@ pub(super) unsafe fn ffi_read_opt_aligned<T: Copy>(ptr: *const T) -> Option<Opti
 /// When `injector` is present it observes every op: pass-boundary samples are emitted
 /// immediately before `BeginRenderPass` and immediately after `EndRenderPass` replay, never
 /// between them. With `None` the host sees exactly the recorded op stream.
+#[cfg(test)]
 pub(crate) fn replay_ops_with_boundary(
     host: &dyn HostGpu,
     id: CommandListId,
     ops: &[ReplayOp],
     injector: &mut Option<crate::frame_inspect::BoundaryInjector>,
 ) -> GpuResult<()> {
+    replay_ops_with_boundary_and_va(
+        host,
+        id,
+        CommandListKind::Compute,
+        ops,
+        injector,
+        None,
+        None,
+    )
+}
+
+fn replay_ops_with_boundary_and_va(
+    host: &dyn HostGpu,
+    id: CommandListId,
+    kind: CommandListKind,
+    ops: &[ReplayOp],
+    injector: &mut Option<crate::frame_inspect::BoundaryInjector>,
+    va_owner: Option<&GpuVaTableOwner>,
+    mut pending_va_uploads: Option<&mut Vec<VaTableUpload>>,
+) -> GpuResult<()> {
     host.begin_command_list(id)?;
     for op in ops {
         if let Some(inj) = injector.as_mut() {
             inj.before_replay(id, op)?;
         }
-        op.replay(host, id)?;
+        match op {
+            ReplayOp::SetVaTableRootConstants { parameter } => {
+                let Some(owner) = va_owner else {
+                    return Err(GpuError::InvalidHandle);
+                };
+                let binding = if let Some(uploads) = pending_va_uploads.as_deref_mut() {
+                    let upload = owner.sync_snapshot_with_copy(id, kind)?;
+                    let binding = upload.binding;
+                    if upload.uploaded_new_version {
+                        uploads.push(upload);
+                    }
+                    binding
+                } else {
+                    owner.sync_snapshot()?
+                };
+                let dwords = binding.header.to_shader_dwords();
+                host.set_root_constants(id, RootConstants::new(*parameter, &dwords))?;
+            }
+            _ => op.replay(host, id)?,
+        }
         if let Some(inj) = injector.as_mut() {
             inj.after_replay(id, op)?;
         }
@@ -265,6 +305,9 @@ pub struct CommandListState {
     pub uma_importer: Option<Arc<UmaAutoImporter>>,
     /// Optional guest allocator used by Xbox slot-148 inline command-buffer upload allocations.
     pub resource_allocator: Option<Arc<dyn crate::exports::GuestResourceAllocator>>,
+    /// Device-scoped GPU VA->BDA table owner (`#933`) synchronized before VA-translated compute
+    /// dispatches (`#934`).
+    pub va_table: Option<Arc<GpuVaTableOwner>>,
     /// True for Xbox-origin command lists (fail-closed guest-VA translation).
     is_xbox: bool,
     recording: Mutex<Recording>,
@@ -340,6 +383,32 @@ impl CommandListState {
     pub(crate) fn has_scratch_buffers(&self) -> bool {
         let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         !guard.scratch_buffers.is_empty() || !guard.inline_upload_blocks.is_empty()
+    }
+
+    /// Return whether this command list carries uncommitted device-local VA->BDA table uploads
+    /// awaiting publication after `HostGpu::submit` succeeds (`#933` / `#934`).
+    pub(crate) fn has_pending_va_table_uploads(&self) -> bool {
+        !self
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending_va_table_uploads
+            .is_empty()
+    }
+
+    /// Publish all recorded device-local VA->BDA table uploads after `HostGpu::submit` succeeds.
+    ///
+    /// Must only be called **after** `HostGpu::submit` accepts this command list (and after the
+    /// submitting queue records its timeline ticket so retired staging/previous tables stay
+    /// pinned until GPU completion).
+    pub(crate) fn commit_pending_va_table_uploads(&self) {
+        let uploads: Vec<VaTableUpload> = {
+            let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            guard.pending_va_table_uploads.drain(..).collect()
+        };
+        for upload in uploads {
+            upload.commit_after_submit();
+        }
     }
 
     /// Record that this command list's current scratch buffers or inline upload blocks were
@@ -525,8 +594,8 @@ impl CommandListState {
     /// returned handle via [`HostGpu::destroy_command_list`] immediately after submitting them
     /// (or if the batch is aborted prior to submission).
     pub fn materialize_replay_segments(&self) -> GpuResult<Vec<CommandListId>> {
-        self.materialize_replay_segments_impl(false)
-            .map(|(ids, _)| ids)
+        self.materialize_replay_segments_impl(false, false)
+            .map(|(ids, _, _)| ids)
     }
 
     /// [`Self::materialize_replay_segments`] for the queue submit path: while a watched frame
@@ -535,16 +604,28 @@ impl CommandListState {
     ///
     /// With no watch list configured (or no active capture) the replayed op stream is identical to
     /// [`Self::materialize_replay_segments`] and the token is `None`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn materialize_replay_segments_for_submit(
         &self,
     ) -> GpuResult<(Vec<CommandListId>, Option<u64>)> {
-        self.materialize_replay_segments_impl(true)
+        self.materialize_replay_segments_impl(true, false)
+            .map(|(ids, group, _)| (ids, group))
+    }
+
+    /// Submit-path variant of [`Self::materialize_replay_segments_for_submit`] that also collects
+    /// any device-local VA->BDA table uploads recorded during replay so `queue_execute_command_lists`
+    /// commits them strictly after `HostGpu::submit` succeeds.
+    pub(crate) fn materialize_replay_segments_for_submit_with_va(
+        &self,
+    ) -> GpuResult<(Vec<CommandListId>, Option<u64>, Vec<VaTableUpload>)> {
+        self.materialize_replay_segments_impl(true, true)
     }
 
     fn materialize_replay_segments_impl(
         &self,
         inject_boundary_samples: bool,
-    ) -> GpuResult<(Vec<CommandListId>, Option<u64>)> {
+        collect_va_uploads: bool,
+    ) -> GpuResult<(Vec<CommandListId>, Option<u64>, Vec<VaTableUpload>)> {
         let (snapshot, total_ops, empty): (Vec<(CommandListKind, Vec<ReplayOp>)>, usize, bool) = {
             let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
             if !guard.closed {
@@ -575,6 +656,7 @@ impl CommandListState {
             None
         };
         let mut created: Vec<CommandListId> = Vec::with_capacity(snapshot.len());
+        let mut va_uploads: Vec<VaTableUpload> = Vec::new();
         for (kind, ops) in snapshot {
             let id = match host.create_command_list(kind) {
                 Ok(id) => id,
@@ -590,7 +672,15 @@ impl CommandListState {
                     return Err(e);
                 }
             };
-            let replay_res = replay_ops_with_boundary(host, id, &ops, &mut injector);
+            let replay_res = replay_ops_with_boundary_and_va(
+                host,
+                id,
+                kind,
+                &ops,
+                &mut injector,
+                self.va_table.as_deref(),
+                collect_va_uploads.then_some(&mut va_uploads),
+            );
             if let Err(e) = replay_res {
                 host.destroy_command_list(id);
                 for prev in created {
@@ -606,7 +696,7 @@ impl CommandListState {
             created.push(id);
         }
         trace_cmdlist_resubmit(total_ops, empty, "ok");
-        Ok((created, injector.map(|i| i.finish())))
+        Ok((created, injector.map(|i| i.finish()), va_uploads))
     }
 
     /// Return a read-only snapshot of tracked Xbox extension slot 131/132 state.
@@ -721,6 +811,9 @@ impl Drop for CommandListState {
             guard.pending_uma_copies.clear();
             guard.pending_query_resolves.clear();
             guard.bound_table_ranges.clear();
+            guard.pending_va_table_uploads.clear();
+            guard.last_va_table_binding = None;
+            guard.bound_va_table_state = None;
             guard.release_recording_epoch();
             (
                 segs,
@@ -859,6 +952,7 @@ pub fn new_command_list_with_reaper(
         buffer_addrs,
         deferred_host_handle_reaper,
         None,
+        None,
         list_type,
         initial_pso,
     )
@@ -872,6 +966,7 @@ pub(crate) fn new_command_list_with_reaper_and_timeline(
     buffer_addrs: Arc<BufferAddressRegistry>,
     deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
     device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
+    va_table: Option<Arc<GpuVaTableOwner>>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
@@ -884,6 +979,7 @@ pub(crate) fn new_command_list_with_reaper_and_timeline(
         None,
         deferred_host_handle_reaper,
         device_timeline,
+        va_table,
         list_type,
         initial_pso,
         false,
@@ -984,6 +1080,7 @@ pub fn new_xbox_command_list_with_uma_allocator_and_reaper(
         resource_allocator,
         deferred_host_handle_reaper,
         None,
+        None,
         list_type,
         initial_pso,
     )
@@ -1001,6 +1098,7 @@ pub(crate) fn new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
     resource_allocator: Option<Arc<dyn crate::exports::GuestResourceAllocator>>,
     deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
     device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
+    va_table: Option<Arc<GpuVaTableOwner>>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
@@ -1025,6 +1123,7 @@ pub(crate) fn new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
         resource_allocator,
         deferred_host_handle_reaper,
         device_timeline,
+        va_table,
         list_type,
         initial_pso,
         true,
@@ -1041,6 +1140,7 @@ fn new_command_list_with_vtbl(
     uma_importer: Option<Arc<UmaAutoImporter>>,
     deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
     device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
+    va_table: Option<Arc<GpuVaTableOwner>>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
     is_xbox: bool,
@@ -1055,6 +1155,7 @@ fn new_command_list_with_vtbl(
         None,
         deferred_host_handle_reaper,
         device_timeline,
+        va_table,
         list_type,
         initial_pso,
         is_xbox,
@@ -1072,6 +1173,7 @@ fn new_command_list_with_vtbl_and_allocator(
     resource_allocator: Option<Arc<dyn crate::exports::GuestResourceAllocator>>,
     deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
     device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
+    va_table: Option<Arc<GpuVaTableOwner>>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
     is_xbox: bool,
@@ -1118,6 +1220,11 @@ fn new_command_list_with_vtbl_and_allocator(
         compute_pso: None,
         compute_workgroup_size: [1, 1, 1],
         compute_pso_uses_unrooted_bda: false,
+        compute_pso_uses_va_translated_bda: false,
+        compute_pso_va_table_root_param: None,
+        pending_va_table_uploads: Vec::new(),
+        last_va_table_binding: None,
+        bound_va_table_state: None,
         compute_pso_uses_unguarded_psb_bitcast: false,
         compute_pso_uses_guarded_mutating_psb_bitcast: false,
         compute_pso_uses_unbounded_psb_bitcast: false,
@@ -1166,6 +1273,7 @@ fn new_command_list_with_vtbl_and_allocator(
             dual_depth_uav_textures,
             uma_importer,
             resource_allocator,
+            va_table,
             is_xbox,
             recording: Mutex::new(rec),
             com_this: AtomicUsize::new(0),
@@ -1369,6 +1477,9 @@ unsafe fn cmd_reset_inner(
         rec.pending_uma_copies.clear();
         rec.pending_query_resolves.clear();
         rec.bound_table_ranges.clear();
+        rec.pending_va_table_uploads.clear();
+        rec.last_va_table_binding = None;
+        rec.bound_va_table_state = None;
         rec.release_recording_epoch();
         let begin_err = obj.state.host.begin_command_list(seg_id).is_err();
         if !begin_err {
@@ -1386,6 +1497,9 @@ unsafe fn cmd_reset_inner(
             rec.compute_pso = None;
             rec.compute_workgroup_size = [1, 1, 1];
             rec.compute_pso_uses_unrooted_bda = false;
+            rec.compute_pso_uses_va_translated_bda = false;
+            rec.compute_pso_va_table_root_param = None;
+            rec.bound_va_table_state = None;
             rec.compute_pso_uses_unguarded_psb_bitcast = false;
             rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
             rec.compute_pso_uses_unbounded_psb_bitcast = false;
@@ -1497,6 +1611,9 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.compute_pso = None;
         rec.compute_workgroup_size = [1, 1, 1];
         rec.compute_pso_uses_unrooted_bda = false;
+        rec.compute_pso_uses_va_translated_bda = false;
+        rec.compute_pso_va_table_root_param = None;
+        rec.bound_va_table_state = None;
         rec.compute_pso_uses_unguarded_psb_bitcast = false;
         rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
         rec.compute_pso_uses_unbounded_psb_bitcast = false;

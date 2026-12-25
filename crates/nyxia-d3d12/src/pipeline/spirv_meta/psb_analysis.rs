@@ -1,8 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::bounds_guard::has_unguarded_psb_bitcast;
 use super::parse::SpirvFunc;
 use super::provenance::{AddrOrigin, ClauseSet, RootTier};
+use super::va_table_guard::{
+    collect_va_guarded_bitcasts_in_caller, find_va_table_pc_member_base,
+    is_verified_va_translate_helper,
+};
 use crate::root_sig::RootParamMeta;
 
 /// Map `RootParamMeta` entries to `PushConstant` `RootBlock` member indices that hold
@@ -46,6 +50,7 @@ fn collect_heap_uvec4_members(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in super::super) struct SpirvPsbFlags {
     pub(in super::super) uses_unrooted_bda: bool,
+    pub(in super::super) uses_va_translated_bda: bool,
     pub(in super::super) uses_unguarded_psb_bitcast: bool,
     pub(in super::super) uses_guarded_mutating_psb_bitcast: bool,
     pub(in super::super) uses_unbounded_psb_bitcast: bool,
@@ -72,6 +77,7 @@ pub(super) fn analyze_psb_in_entries(
     words: &[u32],
     entry_ids: &[u32],
     funcs: &[SpirvFunc],
+    bool_types: &HashSet<u32>,
     int32_types: &HashMap<u32, u32>,
     float32_types: &std::collections::HashSet<u32>,
     vec_types: &HashMap<u32, (u32, u32)>,
@@ -82,6 +88,8 @@ pub(super) fn analyze_psb_in_entries(
     const_u32_words: &HashMap<u32, (u32, u32)>,
     const_ids: &std::collections::HashSet<u32>,
     const_zero_ids: &std::collections::HashSet<u32>,
+    const_true_ids: &HashSet<u32>,
+    const_false_ids: &HashSet<u32>,
     undef_ids: &std::collections::HashSet<u32>,
     root_params: Option<&[RootParamMeta]>,
 ) -> SpirvPsbFlags {
@@ -176,6 +184,37 @@ pub(super) fn analyze_psb_in_entries(
     }
 
     let heap_uvec4_members = collect_heap_uvec4_members(root_params);
+
+    // Structurally verify any `#934` DXIL VA->BDA translation helper anchored exclusively to the
+    // 8 appended private `PushConstant` VA-table header dwords past all guest `root_params`.
+    let entry_id_set: HashSet<u32> = entry_ids.iter().copied().collect();
+    let va_helper_ids: HashSet<u32> = if let Some((pc_var, va_base)) =
+        find_va_table_pc_member_base(root_params, pc_vars, struct_members, int32_types, vec_types)
+    {
+        funcs
+            .iter()
+            .filter(|f| !entry_id_set.contains(&f.id))
+            .filter(|f| {
+                is_verified_va_translate_helper(
+                    words,
+                    f,
+                    pc_var,
+                    va_base,
+                    bool_types,
+                    int32_types,
+                    vec_types,
+                    struct_members,
+                    ptr_types,
+                    psb_ptr_types,
+                    const_u32_words,
+                    const_false_ids,
+                )
+            })
+            .map(|f| f.id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
     let pc_member_tier = |member_idx: u32, member_ty: u32| -> Option<RootTier> {
         let &(elem, count) = vec_types.get(&member_ty)?;
@@ -295,6 +334,7 @@ pub(super) fn analyze_psb_in_entries(
     #[derive(Default)]
     struct FuncSummary {
         unrooted: bool,
+        has_va_guarded_bitcast: bool,
         unguarded_psb_bitcast: bool,
         mutating_sink: PsbTaint,
         untracked_sink: PsbTaint,
@@ -312,6 +352,8 @@ pub(super) fn analyze_psb_in_entries(
     let mut psb_ptr_vals_by_fn: Vec<std::collections::HashSet<u32>> = (0..funcs.len())
         .map(|_| std::collections::HashSet::new())
         .collect();
+    let mut va_guarded_by_fn: Vec<HashSet<u32>> =
+        (0..funcs.len()).map(|_| HashSet::new()).collect();
     let mut local_vars_by_fn: Vec<std::collections::HashSet<u32>> = (0..funcs.len())
         .map(|_| std::collections::HashSet::new())
         .collect();
@@ -329,6 +371,14 @@ pub(super) fn analyze_psb_in_entries(
         let mut return_changed = false;
 
         for (idx, func) in funcs.iter().enumerate() {
+            if va_helper_ids.contains(&func.id) {
+                // Structurally verified read-only VA->BDA translation helper anchored to the
+                // private `table_bda` push constants. Keep `func_return_origins[idx] = UNROOTED`
+                // so any caller that misuses the returned BDA without passing
+                // `collect_va_guarded_bitcasts_in_caller` still fails closed.
+                summaries[idx] = FuncSummary::default();
+                continue;
+            }
             let mut origins: HashMap<u32, AddrOrigin> = HashMap::new();
             let mut psb_ptr_origins: HashMap<u32, AddrOrigin> = HashMap::new();
             let mut psb_ptr_vals: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -866,7 +916,23 @@ pub(super) fn analyze_psb_in_entries(
             }
 
             // Collect direct PSB conversion sites, outgoing function calls, and return provenance.
+            let va_guarded = collect_va_guarded_bitcasts_in_caller(
+                words,
+                func,
+                &va_helper_ids,
+                int32_types,
+                float32_types,
+                vec_types,
+                ptr_types,
+                psb_ptr_types,
+                &psb_ptr_vals,
+                const_u32_words,
+                const_true_ids,
+                const_false_ids,
+            );
+            let va_guarded_ids = va_guarded.guarded_bitcast_ids;
             let mut unrooted = false;
+            let mut has_va_guarded_bitcast = false;
             let mut has_non_psb_bitcast = false;
             let mut param_sinks: Vec<ParamSink> = Vec::new();
             let mut calls: Vec<(u32, Vec<AddrOrigin>)> = Vec::new();
@@ -895,17 +961,21 @@ pub(super) fn analyze_psb_in_entries(
                             && psb_ptr_types.contains(&ops[0])
                             && !psb_ptr_vals.contains(&ops[2]) =>
                     {
-                        has_non_psb_bitcast = true;
-                        let addr_origin = origin_of(&origins, ops[2]);
-                        if !addr_origin.is_concretely_rooted() {
-                            if addr_origin.buf_cond.is_empty() {
-                                unrooted = true;
-                            } else {
-                                let sink = ParamSink {
-                                    cond: addr_origin.buf_cond,
-                                };
-                                if !param_sinks.contains(&sink) {
-                                    param_sinks.push(sink);
+                        if va_guarded_ids.contains(&ops[1]) {
+                            has_va_guarded_bitcast = true;
+                        } else {
+                            has_non_psb_bitcast = true;
+                            let addr_origin = origin_of(&origins, ops[2]);
+                            if !addr_origin.is_concretely_rooted() {
+                                if addr_origin.buf_cond.is_empty() {
+                                    unrooted = true;
+                                } else {
+                                    let sink = ParamSink {
+                                        cond: addr_origin.buf_cond,
+                                    };
+                                    if !param_sinks.contains(&sink) {
+                                        param_sinks.push(sink);
+                                    }
                                 }
                             }
                         }
@@ -953,8 +1023,10 @@ pub(super) fn analyze_psb_in_entries(
                     psb_ptr_types,
                     &psb_ptr_vals,
                     const_u32_words,
+                    &va_guarded_ids,
                 );
             psb_ptr_vals_by_fn[idx] = psb_ptr_vals;
+            va_guarded_by_fn[idx] = va_guarded_ids;
             local_vars_by_fn[idx] = local_vars.into_keys().collect();
             let new_ret = ret_acc.unwrap_or(AddrOrigin::UNROOTED);
             if func_return_origins[idx] != new_ret {
@@ -963,6 +1035,7 @@ pub(super) fn analyze_psb_in_entries(
             }
             summaries[idx] = FuncSummary {
                 unrooted,
+                has_va_guarded_bitcast,
                 unguarded_psb_bitcast,
                 mutating_sink: PsbTaint::EMPTY,
                 untracked_sink: PsbTaint::EMPTY,
@@ -987,7 +1060,11 @@ pub(super) fn analyze_psb_in_entries(
     for _ in 0..max_taint_ret_iters {
         let mut ret_taint_changed = false;
         for (idx, func) in funcs.iter().enumerate() {
+            if va_helper_ids.contains(&func.id) {
+                continue;
+            }
             let psb_ptr_vals = &psb_ptr_vals_by_fn[idx];
+            let va_guarded_ids = &va_guarded_by_fn[idx];
             let local_vars = &local_vars_by_fn[idx];
             let mut val_taints: HashMap<u32, PsbTaint> = HashMap::new();
             let mut local_var_taints: HashMap<u32, PsbTaint> = HashMap::new();
@@ -1065,7 +1142,9 @@ pub(super) fn analyze_psb_in_entries(
                             changed |= merge_taint(&mut val_taints, ops[1], t);
                         }
                         OP_BITCAST if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) => {
-                            let t = if !psb_ptr_vals.contains(&ops[2]) {
+                            let t = if va_guarded_ids.contains(&ops[1]) {
+                                PsbTaint::EMPTY
+                            } else if !psb_ptr_vals.contains(&ops[2]) {
                                 PsbTaint::BITCAST
                             } else {
                                 get_taint(&val_taints, &local_var_taints, ops[2])
@@ -1496,11 +1575,15 @@ pub(super) fn analyze_psb_in_entries(
         .collect();
     let mut uses_unguarded_psb_bitcast = false;
     let mut has_mutating_psb_bitcast = false;
+    let mut has_va_guarded_bitcast = false;
     while let Some(idx) = stack.pop() {
         if visited[idx] {
             continue;
         }
         visited[idx] = true;
+        if summaries[idx].has_va_guarded_bitcast {
+            has_va_guarded_bitcast = true;
+        }
         if summaries[idx].unguarded_psb_bitcast || summaries[idx].untracked_sink.bitcast {
             uses_unguarded_psb_bitcast = true;
             break;
@@ -1516,12 +1599,15 @@ pub(super) fn analyze_psb_in_entries(
             }
         }
     }
+    let uses_va_translated_bda =
+        !uses_unrooted_bda && !uses_unguarded_psb_bitcast && has_va_guarded_bitcast;
     let uses_guarded_mutating_psb_bitcast = !uses_unguarded_psb_bitcast && has_mutating_psb_bitcast;
     let uses_unbounded_psb_bitcast =
         uses_unguarded_psb_bitcast || uses_guarded_mutating_psb_bitcast;
 
     SpirvPsbFlags {
         uses_unrooted_bda,
+        uses_va_translated_bda,
         uses_unguarded_psb_bitcast,
         uses_guarded_mutating_psb_bitcast,
         uses_unbounded_psb_bitcast,

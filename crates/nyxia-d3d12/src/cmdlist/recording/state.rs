@@ -4,8 +4,8 @@ use crate::host_handle::{OwnedComputePipeline, OwnedDescriptorHeap, OwnedRootSig
 use crate::pipeline::{GraphicsPipelineTemplate, UnavailablePsoInfo};
 use crate::trace::PsoTraceStage;
 use gantry_host_api::command::{
-    ColorAttachment, CommandListKind, DepthAttachment, LoadOp, Rect, RenderPassDesc, ScissorRect,
-    StoreOp, Viewport,
+    ColorAttachment, CommandListKind, DepthAttachment, LoadOp, Rect, RenderPassDesc, RootConstants,
+    ScissorRect, StoreOp, Viewport,
 };
 use gantry_host_api::{CommandListId, DescriptorHeapId, GpuError, GpuResult, HostGpu};
 use std::sync::Arc;
@@ -429,6 +429,67 @@ impl Recording {
         }
     }
 
+    /// Synchronize `#933`'s device-owned GPU VA->BDA table and bind the 8-dword private
+    /// `VaTableHeader` push-constant payload for a `#934` VA-translated compute pipeline.
+    ///
+    /// Returns `Ok(())` immediately when the active compute PSO does not use VA translation.
+    /// Fails closed when `va_owner` or `compute_pso_va_table_root_param` is missing or when the
+    /// GPU table upload / root-constant push fails.
+    pub(in crate::cmdlist) fn sync_and_bind_va_table_for_compute(
+        &mut self,
+        va_owner: Option<&Arc<super::super::va_table::GpuVaTableOwner>>,
+        buffer_addrs: &super::super::uma::BufferAddressRegistry,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+    ) -> Result<(), &'static str> {
+        if !self.compute_pso_uses_va_translated_bda {
+            return Ok(());
+        }
+        let (Some(va_owner), Some(va_param)) = (va_owner, self.compute_pso_va_table_root_param)
+        else {
+            return Err("missing_va_table_owner");
+        };
+        let current_gen = buffer_addrs.mutation_generation();
+        let binding = if let Some(last) = self.last_va_table_binding
+            && last.mutation_generation == current_gen
+        {
+            last
+        } else {
+            let upload = match va_owner.sync_snapshot_with_copy(cmd, CommandListKind::Compute) {
+                Ok(upload) => upload,
+                Err(e) => {
+                    let reason = crate::trace::classify_host_pipeline_error(&e);
+                    self.record_err_for("SyncVaTable", Err(e));
+                    return Err(reason);
+                }
+            };
+            let binding = upload.binding;
+            if upload.uploaded_new_version {
+                self.pending_va_table_uploads.push(upload);
+            }
+            self.last_va_table_binding = Some(binding);
+            binding
+        };
+        let state_key = (cmd, va_param, binding.header.version);
+        if self.bound_va_table_state != Some(state_key) {
+            let dwords = binding.header.to_shader_dwords();
+            match host.set_root_constants(cmd, RootConstants::new(va_param, &dwords)) {
+                Ok(()) => {
+                    self.push_replay_op(ReplayOp::SetVaTableRootConstants {
+                        parameter: va_param,
+                    });
+                    self.bound_va_table_state = Some(state_key);
+                }
+                Err(e) => {
+                    let reason = crate::trace::classify_host_pipeline_error(&e);
+                    self.record_err_for("BindVaTableRootConstants", Err(e));
+                    return Err(reason);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Bind the variant of the current graphics PSO for the effective topology.
     ///
     /// Returns `false` when deferred host materialization failed (the error is latched and the
@@ -558,6 +619,9 @@ impl Recording {
             self.compute_pso = None;
             self.compute_workgroup_size = [1, 1, 1];
             self.compute_pso_uses_unrooted_bda = false;
+            self.compute_pso_uses_va_translated_bda = false;
+            self.compute_pso_va_table_root_param = None;
+            self.bound_va_table_state = None;
             self.compute_pso_uses_unguarded_psb_bitcast = false;
             self.compute_pso_uses_guarded_mutating_psb_bitcast = false;
             self.compute_pso_uses_unbounded_psb_bitcast = false;
@@ -574,6 +638,9 @@ impl Recording {
                 self.compute_pso = None;
                 self.compute_workgroup_size = [1, 1, 1];
                 self.compute_pso_uses_unrooted_bda = false;
+                self.compute_pso_uses_va_translated_bda = false;
+                self.compute_pso_va_table_root_param = None;
+                self.bound_va_table_state = None;
                 self.compute_pso_uses_unguarded_psb_bitcast = false;
                 self.compute_pso_uses_guarded_mutating_psb_bitcast = false;
                 self.compute_pso_uses_unbounded_psb_bitcast = false;

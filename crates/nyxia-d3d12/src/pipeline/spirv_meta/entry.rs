@@ -42,6 +42,15 @@ pub struct ComputeSpirvMeta {
     /// `PhysicalStorageBuffer` pointer types or dereference host-translated root descriptors and
     /// 1-hop descriptor-table/heap entries.
     pub uses_unrooted_bda: bool,
+    /// `true` when `!uses_unrooted_bda && !uses_unguarded_psb_bitcast` and every non-rooted
+    /// `PhysicalStorageBuffer` conversion reachable from `"main"` is structurally proven guarded
+    /// by a verified `#934` DXIL VA->BDA translation helper anchored to the appended private
+    /// VA-table root constants.
+    pub uses_va_translated_bda: bool,
+    /// Appended private root-parameter index carrying the 8-dword `VaTableHeader` push-constant
+    /// payload (`Some(guest_root_params.len() as u32)`) whenever `uses_va_translated_bda` is
+    /// `true`; `None` otherwise.
+    pub va_table_root_param: Option<u32>,
     /// `true` when any function reachable from `"main"` executes a non-PSB ->
     /// `PhysicalStorageBuffer` (`5349`) `OpBitcast` that lacks an exact `#715` overflow-safe V#
     /// byte-size bounds check, reaches an untracked/escaping consumer, or fails taint convergence.
@@ -61,6 +70,8 @@ impl Default for ComputeSpirvMeta {
         Self {
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: false,
+            uses_va_translated_bda: false,
+            va_table_root_param: None,
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
@@ -159,6 +170,7 @@ pub fn parse_compute_spirv_meta_with_roots(
             words,
             &[entry_id],
             &parsed.funcs,
+            &parsed.bool_types,
             &parsed.int32_types,
             &parsed.float32_types,
             &parsed.vec_types,
@@ -169,14 +181,24 @@ pub fn parse_compute_spirv_meta_with_roots(
             &parsed.const_u32_words,
             &parsed.const_ids,
             &parsed.const_zero_ids,
+            &parsed.const_true_ids,
+            &parsed.const_false_ids,
             &parsed.undef_ids,
             root_params,
         )
     });
 
+    let va_table_root_param = psb_flags
+        .uses_va_translated_bda
+        .then(|| root_params.and_then(|p| u32::try_from(p.len()).ok()))
+        .flatten();
+    let uses_va_translated_bda = va_table_root_param.is_some();
+
     ComputeSpirvMeta {
         workgroup_size,
         uses_unrooted_bda: psb_flags.uses_unrooted_bda,
+        uses_va_translated_bda,
+        va_table_root_param,
         uses_unguarded_psb_bitcast: psb_flags.uses_unguarded_psb_bitcast,
         uses_guarded_mutating_psb_bitcast: psb_flags.uses_guarded_mutating_psb_bitcast,
         uses_unbounded_psb_bitcast: psb_flags.uses_unbounded_psb_bitcast,
@@ -237,6 +259,7 @@ fn parse_spirv_psb_flags(words: &[u32], root_params: Option<&[RootParamMeta]>) -
         words,
         &entry_ids,
         &parsed.funcs,
+        &parsed.bool_types,
         &parsed.int32_types,
         &parsed.float32_types,
         &parsed.vec_types,
@@ -247,6 +270,8 @@ fn parse_spirv_psb_flags(words: &[u32], root_params: Option<&[RootParamMeta]>) -
         &parsed.const_u32_words,
         &parsed.const_ids,
         &parsed.const_zero_ids,
+        &parsed.const_true_ids,
+        &parsed.const_false_ids,
         &parsed.undef_ids,
         root_params,
     )

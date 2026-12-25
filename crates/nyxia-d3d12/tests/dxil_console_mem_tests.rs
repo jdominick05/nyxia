@@ -914,6 +914,46 @@ fn count_op(insts: &[SpvInst<'_>], op: u16) -> usize {
     insts.iter().filter(|i| i.op == op).count()
 }
 
+/// Instructions inside the `"main"` `OpEntryPoint` function (excluding shared `DontInline` helpers
+/// such as `#934`'s VA->BDA binary-search helper).
+fn iter_main_spv(words: &[u32]) -> Vec<SpvInst<'_>> {
+    let insts = iter_spv(words);
+    let main_id = insts
+        .iter()
+        .find(|i| {
+            if i.op != 15 || i.ops.len() < 3 {
+                return false;
+            }
+            let mut bytes = Vec::new();
+            for &w in &i.ops[2..] {
+                for b in w.to_le_bytes() {
+                    if b == 0 {
+                        return bytes == b"main";
+                    }
+                    bytes.push(b);
+                }
+            }
+            bytes == b"main"
+        })
+        .map(|i| i.ops[1])
+        .expect("main entry point");
+    let mut in_main = false;
+    let mut out = Vec::new();
+    for inst in insts {
+        if inst.op == 54 && inst.ops.get(1) == Some(&main_id) {
+            in_main = true;
+        }
+        if in_main {
+            let done = inst.op == 56;
+            out.push(inst);
+            if done {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn has_glsl_ext_inst(insts: &[SpvInst<'_>], glsl_op: u32) -> bool {
     insts
         .iter()
@@ -1374,7 +1414,7 @@ fn console_global_atomics_core_vulkan13() {
     assert_eq!(count_op(&insts, OP_ATOMIC_I_ADD), 2);
     assert!(count_op(&insts, OP_I_SUB) >= 1);
     assert_eq!(count_op(&insts, OP_ATOMIC_COMPARE_EXCHANGE), 2);
-    assert_eq!(count_op(&insts, OP_LOOP_MERGE), 2);
+    assert_eq!(count_op(&iter_main_spv(&spv), OP_LOOP_MERGE), 2);
     assert!(count_op(&insts, OP_IS_NAN) >= 4);
     assert!(count_op(&insts, OP_F_ORD_GREATER_THAN) >= 1);
     assert!(count_op(&insts, OP_F_ORD_LESS_THAN) >= 1);
@@ -1459,7 +1499,7 @@ fn cas_loop_inside_if_else_and_outer_loop_phis_validate() {
         let spv = compile_ok(&m.finish_compute(), None);
         let insts = iter_spv(&spv);
         assert_eq!(count_op(&insts, OP_ATOMIC_COMPARE_EXCHANGE), 1);
-        assert_eq!(count_op(&insts, OP_LOOP_MERGE), 2);
+        assert_eq!(count_op(&iter_main_spv(&spv), OP_LOOP_MERGE), 2);
     }
 }
 
@@ -1502,7 +1542,7 @@ fn cas_in_while_header_and_loop_latch_validate() {
         let spv = compile_ok(&m.finish_compute(), None);
         let insts = iter_spv(&spv);
         assert_eq!(count_op(&insts, OP_ATOMIC_COMPARE_EXCHANGE), 1);
-        assert_eq!(count_op(&insts, OP_LOOP_MERGE), 2);
+        assert_eq!(count_op(&iter_main_spv(&spv), OP_LOOP_MERGE), 2);
     }
 
     // (b) CAS in a latch whose continue node would otherwise be Real(latch).
@@ -1542,7 +1582,7 @@ fn cas_in_while_header_and_loop_latch_validate() {
         let spv = compile_ok(&m.finish_compute(), None);
         let insts = iter_spv(&spv);
         assert_eq!(count_op(&insts, OP_ATOMIC_COMPARE_EXCHANGE), 1);
-        assert_eq!(count_op(&insts, OP_LOOP_MERGE), 2);
+        assert_eq!(count_op(&iter_main_spv(&spv), OP_LOOP_MERGE), 2);
     }
 
     // (c) atomicrmw nand with Release ordering must NOT skip CAS via no_change shortcut.

@@ -215,11 +215,13 @@ pub(in crate::dxil) struct RootBlockState {
     pub(in crate::dxil) sampler_sources: HashMap<(u32, u32), SamplerSource>,
     pub(super) resource_heap_member: Option<usize>,
     pub(super) sampler_heap_member: Option<usize>,
+    pub(super) va_table_member_base: Option<usize>,
     pub(super) ptr_pc_v2u32: u32,
     pub(super) ptr_pc_v4u32: u32,
     pub(super) var_pc: u32,
 }
 
+#[cfg(test)]
 pub(in crate::dxil) fn build_root_block(
     b: &mut SpvBuilder,
     ty_u32: u32,
@@ -227,6 +229,22 @@ pub(in crate::dxil) fn build_root_block(
     ty_v4u32: u32,
     use_psb64: bool,
     root_sig: Option<&NyrsRootSignature>,
+    iface_vars: &mut Vec<u32>,
+) -> RootBlockState {
+    build_root_block_with_va_table(
+        b, ty_u32, ty_v2u32, ty_v4u32, use_psb64, root_sig, false, iface_vars,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::dxil) fn build_root_block_with_va_table(
+    b: &mut SpvBuilder,
+    ty_u32: u32,
+    ty_v2u32: u32,
+    ty_v4u32: u32,
+    use_psb64: bool,
+    root_sig: Option<&NyrsRootSignature>,
+    uses_va_table: bool,
     iface_vars: &mut Vec<u32>,
 ) -> RootBlockState {
     // PushConstant RootBlock layout
@@ -238,9 +256,10 @@ pub(in crate::dxil) fn build_root_block(
     let mut sampler_sources: HashMap<(u32, u32), SamplerSource> = HashMap::new();
     let mut resource_heap_member: Option<usize> = None;
     let mut sampler_heap_member: Option<usize> = None;
+    let mut va_table_member_base: Option<usize> = None;
+    let mut at_dwords = 0u32;
 
     if let Some(rs) = root_sig {
-        let mut at_dwords = 0u32;
         for param in &rs.parameters {
             match param {
                 RootParamMeta::Constants {
@@ -345,20 +364,33 @@ pub(in crate::dxil) fn build_root_block(
                 }
             }
         }
-        if !rs.static_samplers.is_empty() {
-            at_dwords = at_dwords.next_multiple_of(2);
-            let member_idx = pc_member_types.len();
-            pc_member_types.push(ty_v2u32);
+    }
+    // Append private VA->BDA table root constants right after guest `parameters` and BEFORE any
+    // trailing `static_samplers` `uvec2`, matching Gantry's `RootLayout::members()` order exactly.
+    if uses_va_table {
+        let base_member_idx = pc_member_types.len();
+        for _ in 0..crate::cmdlist::va_table::VA_TABLE_SHADER_BINDING_DWORDS {
+            pc_member_types.push(ty_u32);
             pc_member_offsets.push(at_dwords * 4);
-            for (i, ss) in rs.static_samplers.iter().enumerate() {
-                sampler_sources.insert(
-                    (ss.shader_register, ss.register_space),
-                    SamplerSource::StaticSampler {
-                        member_idx,
-                        byte_offset: (i as u32) * 16,
-                    },
-                );
-            }
+            at_dwords += 1;
+        }
+        va_table_member_base = Some(base_member_idx);
+    }
+    if let Some(rs) = root_sig
+        && !rs.static_samplers.is_empty()
+    {
+        at_dwords = at_dwords.next_multiple_of(2);
+        let member_idx = pc_member_types.len();
+        pc_member_types.push(ty_v2u32);
+        pc_member_offsets.push(at_dwords * 4);
+        for (i, ss) in rs.static_samplers.iter().enumerate() {
+            sampler_sources.insert(
+                (ss.shader_register, ss.register_space),
+                SamplerSource::StaticSampler {
+                    member_idx,
+                    byte_offset: (i as u32) * 16,
+                },
+            );
         }
     }
     if pc_member_types.is_empty() {
@@ -414,6 +446,7 @@ pub(in crate::dxil) fn build_root_block(
         sampler_sources,
         resource_heap_member,
         sampler_heap_member,
+        va_table_member_base,
         ptr_pc_v2u32,
         ptr_pc_v4u32,
         var_pc,

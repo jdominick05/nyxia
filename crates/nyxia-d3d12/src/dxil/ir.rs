@@ -180,7 +180,7 @@ impl LlvmFunction {
         }
     }
 
-    pub(super) fn all_insts(&self) -> impl Iterator<Item = &LlvmInst> {
+    pub(crate) fn all_insts(&self) -> impl Iterator<Item = &LlvmInst> {
         self.blocks.iter().flat_map(|bb| bb.iter())
     }
 }
@@ -207,9 +207,9 @@ pub struct DxilResourceBinding {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct GlobalVarMeta {
+pub(crate) struct GlobalVarMeta {
     pub(super) ty_id: usize,
-    pub(super) addrspace: u32,
+    pub(crate) addrspace: u32,
     pub(super) is_constant: bool,
 }
 
@@ -566,7 +566,7 @@ pub struct DxilModule {
     pub(crate) types: Vec<LlvmType>,
     pub(crate) global_consts: HashMap<usize, LlvmConst>,
     pub(super) global_vars: HashMap<usize, usize>,
-    pub(super) global_var_metas: HashMap<usize, GlobalVarMeta>,
+    pub(crate) global_var_metas: HashMap<usize, GlobalVarMeta>,
     pub(super) aliases: HashMap<usize, usize>,
     pub(super) value_names: HashMap<usize, String>,
     pub(super) global_value_count: usize,
@@ -591,6 +591,37 @@ impl DxilModule {
 
     pub(super) fn entry_function(&self) -> Option<&LlvmFunction> {
         self.entry_val.and_then(|v| self.function_by_val(v))
+    }
+
+    /// Return `true` when `ptr` resolves (directly or through up to 16 `Gep` / `CeGep` hops) to a
+    /// `groupshared` (`addrspace == 3`) global variable.
+    pub(crate) fn is_tgsm_ptr(&self, func: &LlvmFunction, mut cur: usize) -> bool {
+        for _ in 0..16 {
+            if self
+                .global_var_metas
+                .get(&cur)
+                .is_some_and(|m| m.addrspace == 3)
+            {
+                return true;
+            }
+            if let Some(LlvmConst::CeGep { ptr: base, .. }) = func
+                .consts
+                .get(&cur)
+                .or_else(|| self.global_consts.get(&cur))
+            {
+                cur = *base;
+                continue;
+            }
+            if let Some(base) = func.all_insts().find_map(|i| match i {
+                LlvmInst::Gep { res_id, ptr, .. } if *res_id == cur => Some(*ptr),
+                _ => None,
+            }) {
+                cur = base;
+                continue;
+            }
+            return false;
+        }
+        false
     }
 }
 

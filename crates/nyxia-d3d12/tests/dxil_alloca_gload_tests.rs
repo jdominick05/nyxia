@@ -825,6 +825,32 @@ fn iter_spv(words: &[u32]) -> Vec<SpvInst<'_>> {
     out
 }
 
+/// Instructions belonging to the `"main"` `OpEntryPoint` function (excluding any shared `DontInline`
+/// helper functions such as `#934`'s VA->BDA binary-search helper).
+fn iter_main_spv(words: &[u32]) -> Vec<SpvInst<'_>> {
+    let insts = iter_spv(words);
+    let main_id = insts
+        .iter()
+        .find(|i| i.op == 15 && i.ops.len() >= 3 && decode_spv_str(&i.ops[2..]) == "main")
+        .map(|i| i.ops[1])
+        .expect("main entry point");
+    let mut in_main = false;
+    let mut out = Vec::new();
+    for inst in insts {
+        if inst.op == 54 && inst.ops.get(1) == Some(&main_id) {
+            in_main = true;
+        }
+        if in_main {
+            let done = inst.op == 56;
+            out.push(inst);
+            if done {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn decode_spv_str(words: &[u32]) -> String {
     let mut bytes = Vec::new();
     for &w in words {
@@ -1306,13 +1332,21 @@ fn console_global_load_all_widths_without_root_sig() {
         assert_common_invariants(&spv);
         assert_psb64_triple(&spv);
 
-        let insts = iter_spv(&spv);
+        let main_insts = iter_main_spv(&spv);
         let int_tys = scalar_int_tys(&spv);
-        let carries = insts.iter().filter(|i| i.op == OP_I_ADD_CARRY).count();
-        let psb_casts = count_bitcasts_to_ty(&spv, |ty, ptrs| {
-            ptrs.get(&ty) == Some(&SC_PHYSICAL_STORAGE_BUFFER)
-        });
-        let aligned_loads = insts
+        let ptr_tys: std::collections::HashMap<u32, u32> = iter_spv(&spv)
+            .into_iter()
+            .filter(|i| i.op == OP_TYPE_POINTER && i.ops.len() == 3)
+            .map(|i| (i.ops[0], i.ops[1]))
+            .collect();
+        let carries = main_insts.iter().filter(|i| i.op == OP_I_ADD_CARRY).count();
+        let psb_casts = main_insts
+            .iter()
+            .filter(|i| {
+                i.op == OP_BITCAST && ptr_tys.get(&i.ops[0]) == Some(&SC_PHYSICAL_STORAGE_BUFFER)
+            })
+            .count();
+        let aligned_loads = main_insts
             .iter()
             .filter(|i| {
                 i.op == OP_LOAD
@@ -1321,7 +1355,10 @@ fn console_global_load_all_widths_without_root_sig() {
                     && i.ops[4] == 4
             })
             .count();
-        let i32_casts = count_bitcasts_to_ty(&spv, |ty, _| int_tys.get(&ty) == Some(&(32, 1)));
+        let i32_casts = main_insts
+            .iter()
+            .filter(|i| i.op == OP_BITCAST && int_tys.get(&i.ops[0]) == Some(&(32, 1)))
+            .count();
 
         assert_eq!(carries, expected_carries, "{name}: OpIAddCarry count");
         assert_eq!(psb_casts, count, "{name}: ptr_psb_u32 OpBitcast count");

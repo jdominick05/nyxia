@@ -694,3 +694,45 @@ impl Drop for PsoPhaseTimer {
         }
     }
 }
+
+/// Process-wide lock-free telemetry for the `#934` DXIL VA->BDA translation pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DxilVaPassMetricsSnapshot {
+    /// Number of DXIL compute modules emitted with the shared `DontInline` VA->BDA helper.
+    pub modules_translated: u64,
+    /// Cumulative SPIR-V words added by the VA->BDA pass across translated modules.
+    pub total_word_delta: u64,
+    /// Maximum SPIR-V word delta observed for any single translated module.
+    pub max_word_delta: u64,
+    /// Cumulative microseconds spent emitting the DXIL VA->BDA pass.
+    pub total_compile_us: u64,
+    /// Maximum single-module compile time in microseconds.
+    pub max_compile_us: u64,
+}
+
+static DXIL_VA_PASS_MODULES: AtomicU64 = AtomicU64::new(0);
+static DXIL_VA_PASS_WORDS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DXIL_VA_PASS_WORDS_MAX: AtomicU64 = AtomicU64::new(0);
+static DXIL_VA_PASS_COMPILE_US_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DXIL_VA_PASS_COMPILE_US_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// Record one DXIL compute module translated with the `#934` VA->BDA helper.
+pub fn record_dxil_va_pass_metrics(word_delta: u64, compile_us: u64) {
+    DXIL_VA_PASS_MODULES.fetch_add(1, Ordering::Relaxed);
+    DXIL_VA_PASS_WORDS_TOTAL.fetch_add(word_delta, Ordering::Relaxed);
+    DXIL_VA_PASS_WORDS_MAX.fetch_max(word_delta, Ordering::Relaxed);
+    DXIL_VA_PASS_COMPILE_US_TOTAL.fetch_add(compile_us, Ordering::Relaxed);
+    DXIL_VA_PASS_COMPILE_US_MAX.fetch_max(compile_us, Ordering::Relaxed);
+}
+
+/// Snapshot the process-wide `#934` DXIL VA->BDA pass metrics.
+#[must_use]
+pub fn snapshot_dxil_va_pass_metrics() -> DxilVaPassMetricsSnapshot {
+    DxilVaPassMetricsSnapshot {
+        modules_translated: DXIL_VA_PASS_MODULES.load(Ordering::Relaxed),
+        total_word_delta: DXIL_VA_PASS_WORDS_TOTAL.load(Ordering::Relaxed),
+        max_word_delta: DXIL_VA_PASS_WORDS_MAX.load(Ordering::Relaxed),
+        total_compile_us: DXIL_VA_PASS_COMPILE_US_TOTAL.load(Ordering::Relaxed),
+        max_compile_us: DXIL_VA_PASS_COMPILE_US_MAX.load(Ordering::Relaxed),
+    }
+}

@@ -17,11 +17,11 @@ use crate::dxil::{
     OP_ATOMIC_I_ADD, OP_ATOMIC_OR, OP_ATOMIC_S_MAX, OP_ATOMIC_S_MIN, OP_ATOMIC_U_MAX,
     OP_ATOMIC_U_MIN, OP_ATOMIC_XOR, OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_BRANCH,
     OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONSTANT, OP_EXT_INST,
-    OP_F_ORD_GREATER_THAN, OP_F_ORD_LESS_THAN, OP_I_ADD, OP_I_ADD_CARRY, OP_I_EQUAL, OP_I_SUB,
-    OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_LOOP_MERGE, OP_PHI, OP_SELECT,
-    OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_TYPE_STRUCT,
-    OP_U_LESS_THAN_EQUAL, OP_U_MUL_EXTENDED, SpirvScalarTy, llvm_function_type, reject_u64_dxop,
-    resolve_dxil_val, types_compatible,
+    OP_F_ORD_GREATER_THAN, OP_F_ORD_LESS_THAN, OP_FUNCTION_CALL, OP_I_ADD, OP_I_ADD_CARRY,
+    OP_I_EQUAL, OP_I_SUB, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_LOOP_MERGE, OP_PHI,
+    OP_SELECT, OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_STORE,
+    OP_TYPE_STRUCT, OP_U_LESS_THAN_EQUAL, OP_U_MUL_EXTENDED, SpirvScalarTy, llvm_function_type,
+    reject_u64_dxop, resolve_dxil_val, types_compatible,
 };
 use crate::shader::ShaderBridgeError;
 
@@ -103,13 +103,21 @@ pub(crate) fn block_may_emit_cas_loop(
             })
     };
     block.iter().any(|inst| match inst {
-        LlvmInst::AtomicRmw { op_code, .. } => *op_code == AtomicRmwOp::Nand as u64,
+        LlvmInst::AtomicRmw { op_code, ptr, .. } => {
+            if *op_code == AtomicRmwOp::Nand as u64 {
+                return true;
+            }
+            // Non-TGSM global `atomicrmw` emits a VA-table validity selection guard.
+            !module.is_tgsm_ptr(func, *ptr)
+        }
         LlvmInst::Call { callee, args, .. } => {
             let cname = module.function_name(*callee).unwrap_or("");
             if matches!(
                 console_mem_kind(cname),
                 Some(
-                    ConsoleMemIntrinsic::GlobalAtomicFMax
+                    ConsoleMemIntrinsic::GlobalAtomicAdd
+                        | ConsoleMemIntrinsic::GlobalAtomicSub
+                        | ConsoleMemIntrinsic::GlobalAtomicFMax
                         | ConsoleMemIntrinsic::GlobalAtomicFMin
                         | ConsoleMemIntrinsic::TypedLoadI32
                 )
@@ -524,6 +532,10 @@ pub(crate) struct ConsoleMemTypes {
     pub(crate) c_i32_0: u32,
     pub(crate) c_f32_0: u32,
     pub(crate) c_v2u32_0: u32,
+    pub(crate) c_bool_false: u32,
+    pub(crate) c_bool_true: u32,
+    /// Optional `(va_translate_fn_id, ty_va_result)` shared `DontInline` VA->BDA helper (`#934`).
+    pub(crate) va_translate: Option<(u32, u32)>,
     pub(crate) use_psb64: bool,
 }
 
@@ -749,6 +761,49 @@ impl ConsoleMemCtx<'_> {
             &[self.types.ptr_psb_u32, ptr, addr_uvec2],
         );
         ptr
+    }
+
+    fn translate_guest_va(
+        &mut self,
+        guest_va: u32,
+        access_bytes: u32,
+        is_write: bool,
+    ) -> (u32, Option<u32>) {
+        let Some((va_fn_id, ty_va_result)) = self.types.va_translate else {
+            return (guest_va, None);
+        };
+        let access_c = self.get_u32_const(access_bytes);
+        let write_c = if is_write {
+            self.types.c_bool_true
+        } else {
+            self.types.c_bool_false
+        };
+        let call_res = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_FUNCTION_CALL,
+            &[
+                ty_va_result,
+                call_res,
+                va_fn_id,
+                guest_va,
+                access_c,
+                write_c,
+            ],
+        );
+        let host_bda = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[self.types.ty_v2u32, host_bda, call_res, 0],
+        );
+        let is_valid = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[self.types.ty_bool, is_valid, call_res, 1],
+        );
+        (host_bda, Some(is_valid))
     }
 }
 
@@ -1243,7 +1298,8 @@ pub(crate) fn emit_console_mem_intrinsic(
                     "console scalar load address must be i64",
                 ));
             };
-            let ptr = ctx.emit_psb_ptr_u32(addr_uvec2);
+            let (host_bda, _) = ctx.translate_guest_va(addr_uvec2, 4, false);
+            let ptr = ctx.emit_psb_ptr_u32(host_bda);
             let w_u32 = ctx.b.alloc();
             SpvBuilder::emit(
                 &mut ctx.b.body,
@@ -1296,7 +1352,8 @@ pub(crate) fn emit_console_mem_intrinsic(
                     let off = ctx.get_u32_const((k * 4) as u32);
                     ctx.add_u64_offset(addr_uvec2, off)
                 };
-                let ptr = ctx.emit_psb_ptr_u32(elem_addr);
+                let (host_bda, _) = ctx.translate_guest_va(elem_addr, 4, true);
+                let ptr = ctx.emit_psb_ptr_u32(host_bda);
                 SpvBuilder::emit(
                     &mut ctx.b.body,
                     OP_STORE,
@@ -1336,15 +1393,41 @@ pub(crate) fn emit_console_mem_intrinsic(
             } else {
                 v_u
             };
-            let ptr = ctx.emit_psb_ptr_u32(addr_uvec2);
+            let (host_bda, valid_opt) = ctx.translate_guest_va(addr_uvec2, 4, true);
             let dev_scope = ctx.get_u32_const(SCOPE_DEVICE);
             let sem_none = ctx.get_u32_const(MEM_SEM_NONE);
-            let old_u = ctx.b.alloc();
-            SpvBuilder::emit(
-                &mut ctx.b.body,
-                OP_ATOMIC_I_ADD,
-                &[ctx.types.ty_u32, old_u, ptr, dev_scope, sem_none, addend],
-            );
+            let ty_u32 = ctx.types.ty_u32;
+            let ptr_psb_u32 = ctx.types.ptr_psb_u32;
+            let c_u32_0 = ctx.types.c_u32_0;
+            let old_u = if let Some(valid_id) = valid_opt {
+                emit_psb_guarded_value(
+                    ctx.b,
+                    ctx.cur_block_lbl,
+                    valid_id,
+                    ty_u32,
+                    c_u32_0,
+                    |b, _| {
+                        let ptr = b.alloc();
+                        SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, ptr, host_bda]);
+                        let res = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_ATOMIC_I_ADD,
+                            &[ty_u32, res, ptr, dev_scope, sem_none, addend],
+                        );
+                        res
+                    },
+                )
+            } else {
+                let ptr = ctx.emit_psb_ptr_u32(host_bda);
+                let res = ctx.b.alloc();
+                SpvBuilder::emit(
+                    &mut ctx.b.body,
+                    OP_ATOMIC_I_ADD,
+                    &[ty_u32, res, ptr, dev_scope, sem_none, addend],
+                );
+                res
+            };
             let old_i = ctx.b.alloc();
             SpvBuilder::emit(
                 &mut ctx.b.body,
@@ -1375,9 +1458,34 @@ pub(crate) fn emit_console_mem_intrinsic(
             };
             reject_u64_dxop(v_s)?;
             let v_f = ctx.coerce_32bit(v_id, v_s, SpirvScalarTy::F32)?;
-            let ptr = ctx.emit_psb_ptr_u32(addr_uvec2);
+            let (host_bda, valid_opt) = ctx.translate_guest_va(addr_uvec2, 4, true);
             let is_max = matches!(kind, ConsoleMemIntrinsic::GlobalAtomicFMax);
-            let old_f = emit_cas_fminmax_u32(ctx, ptr, v_f, is_max);
+            let old_f = if let Some(valid_id) = valid_opt {
+                let (pre_lbl, merge_lbl) = emit_selection_begin(ctx.b, ctx.cur_block_lbl, valid_id);
+                let ptr = ctx.emit_psb_ptr_u32(host_bda);
+                let then_val = emit_cas_fminmax_u32(ctx, ptr, v_f, is_max);
+                let then_exit_lbl = *ctx.cur_block_lbl;
+                SpvBuilder::emit(&mut ctx.b.body, OP_BRANCH, &[merge_lbl]);
+                SpvBuilder::emit(&mut ctx.b.body, OP_LABEL, &[merge_lbl]);
+                *ctx.cur_block_lbl = merge_lbl;
+                let merged = ctx.b.alloc();
+                SpvBuilder::emit(
+                    &mut ctx.b.body,
+                    OP_PHI,
+                    &[
+                        ctx.types.ty_f32,
+                        merged,
+                        then_val,
+                        then_exit_lbl,
+                        ctx.types.c_f32_0,
+                        pre_lbl,
+                    ],
+                );
+                merged
+            } else {
+                let ptr = ctx.emit_psb_ptr_u32(host_bda);
+                emit_cas_fminmax_u32(ctx, ptr, v_f, is_max)
+            };
             ctx.vals
                 .insert(res_id, DxilVal::Scalar(old_f, SpirvScalarTy::F32));
             Ok(())
@@ -2164,6 +2272,85 @@ pub(crate) fn emit_raw_buffer_store(
             Ok(())
         }
     }
+}
+
+/// Lowers LLVM `FUNC_CODE_INST_ATOMICRMW` (record 38) on a VA-translated global PSB64
+/// address, skipping the atomic (and any CAS loop) and returning `0` whenever `valid_id` is
+/// `false` so out-of-bounds atomics never touch the shared scratch sink.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_va_guarded_atomic_rmw(
+    ctx: &mut ConsoleMemCtx<'_>,
+    res_id: usize,
+    ty: usize,
+    host_bda: u32,
+    valid_id: u32,
+    val_vid: usize,
+    op_code: u64,
+    ordering: u64,
+) -> Result<(), ShaderBridgeError> {
+    // Validate operand/type/op/ordering BEFORE opening the selection block so malformed IR
+    // returns errors cleanly without partial block emission.
+    let _op = AtomicRmwOp::from_u64(op_code).ok_or(ShaderBridgeError::UnsupportedDxil(
+        "unsupported atomicrmw operation in DXIL",
+    ))?;
+    if !matches!(ctx.module.types.get(ty), Some(LlvmType::Integer(32))) {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "unsupported atomicrmw type in DXIL",
+        ));
+    }
+    let DxilVal::Scalar(_, v_s) = ctx.resolve(val_vid)? else {
+        return Err(ShaderBridgeError::Malformed(
+            "atomicrmw operand must be scalar",
+        ));
+    };
+    if !matches!(v_s, SpirvScalarTy::I32 | SpirvScalarTy::U32) {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "unsupported atomicrmw type in DXIL",
+        ));
+    }
+    if !matches!(ordering, 2..=6) {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "unsupported atomicrmw ordering in DXIL",
+        ));
+    }
+    let (pre_lbl, merge_lbl) = emit_selection_begin(ctx.b, ctx.cur_block_lbl, valid_id);
+    let spv_ptr = ctx.emit_psb_ptr_u32(host_bda);
+    emit_atomic_rmw(
+        ctx,
+        res_id,
+        ty,
+        spv_ptr,
+        SpirvScalarTy::U32,
+        false,
+        val_vid,
+        op_code,
+        ordering,
+    )?;
+    let Some(&DxilVal::Scalar(then_val, SpirvScalarTy::I32)) = ctx.vals.get(&res_id) else {
+        return Err(ShaderBridgeError::Malformed(
+            "atomicrmw did not produce i32 result",
+        ));
+    };
+    let then_exit_lbl = *ctx.cur_block_lbl;
+    SpvBuilder::emit(&mut ctx.b.body, OP_BRANCH, &[merge_lbl]);
+    SpvBuilder::emit(&mut ctx.b.body, OP_LABEL, &[merge_lbl]);
+    *ctx.cur_block_lbl = merge_lbl;
+    let merged = ctx.b.alloc();
+    SpvBuilder::emit(
+        &mut ctx.b.body,
+        OP_PHI,
+        &[
+            ctx.types.ty_i32,
+            merged,
+            then_val,
+            then_exit_lbl,
+            ctx.types.c_i32_0,
+            pre_lbl,
+        ],
+    );
+    ctx.vals
+        .insert(res_id, DxilVal::Scalar(merged, SpirvScalarTy::I32));
+    Ok(())
 }
 
 /// Lowers LLVM `FUNC_CODE_INST_ATOMICRMW` (record 38) on a resolved TGSM

@@ -2257,6 +2257,7 @@ fn xbox_unbounded_psb_bitcast_guard_skips_xbox_and_preserves_desktop() {
             uses_unguarded_psb_bitcast: true,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: true,
+            ..ComputeSpirvMeta::default()
         },
     );
     let clean_cs_pso =

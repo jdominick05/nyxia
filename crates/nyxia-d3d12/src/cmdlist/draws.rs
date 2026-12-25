@@ -792,6 +792,16 @@ pub(super) unsafe fn cmd_dispatch_inner(
         crate::trace::trace_cmdlist_dispatch_rejected(reason);
         return;
     }
+    if let Err(reason) = rec.sync_and_bind_va_table_for_compute(
+        obj.state.va_table.as_ref(),
+        &obj.state.buffer_addrs,
+        &*obj.state.host,
+        cmd,
+    ) {
+        crate::trace::record_compute_dispatch_rejected();
+        crate::trace::trace_cmdlist_dispatch_rejected(reason);
+        return;
+    }
     let args = DispatchArgs::new(gx, gy, gz);
     let r = obj.state.host.dispatch(cmd, args);
     match &r {
@@ -1123,6 +1133,8 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_root.pso_params = pso.state.root_params.clone();
             rec.compute_workgroup_size = meta.workgroup_size;
             rec.compute_pso_uses_unrooted_bda = meta.uses_unrooted_bda;
+            rec.compute_pso_uses_va_translated_bda = meta.uses_va_translated_bda;
+            rec.compute_pso_va_table_root_param = meta.va_table_root_param;
             rec.compute_pso_uses_unguarded_psb_bitcast = meta.uses_unguarded_psb_bitcast;
             rec.compute_pso_uses_guarded_mutating_psb_bitcast =
                 meta.uses_guarded_mutating_psb_bitcast;
@@ -1131,6 +1143,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             if changed {
                 rec.compute_pso = Some(Arc::clone(&owned));
                 rec.compute_root.dirty = true;
+                rec.bound_va_table_state = None;
             }
             rec.retain_compute_pipeline(&owned);
             if let Some(rs_owner) = pso.state.owned_root_signature.as_ref() {

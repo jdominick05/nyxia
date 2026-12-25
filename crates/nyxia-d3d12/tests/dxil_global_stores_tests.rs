@@ -876,6 +876,39 @@ fn iter_spv(words: &[u32]) -> Vec<SpvInst<'_>> {
     out
 }
 
+/// Instructions inside the `"main"` `OpEntryPoint` function (excluding shared `DontInline` helpers
+/// such as `#934`'s VA->BDA binary-search helper).
+fn iter_main_spv(words: &[u32]) -> Vec<SpvInst<'_>> {
+    let insts = iter_spv(words);
+    let main_id = insts
+        .iter()
+        .find(|i| i.op == 15 && i.ops.len() >= 3 && decode_spv_str(&i.ops[2..]) == "main")
+        .map(|i| i.ops[1])
+        .expect("main entry point");
+    let mut in_main = false;
+    let mut out = Vec::new();
+    for inst in insts {
+        if inst.op == 54 && inst.ops.get(1) == Some(&main_id) {
+            in_main = true;
+        }
+        if in_main {
+            let done = inst.op == 56;
+            out.push(inst);
+            if done {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn count_main_op(words: &[u32], op: u16) -> usize {
+    iter_main_spv(words)
+        .into_iter()
+        .filter(|i| i.op == op)
+        .count()
+}
+
 fn decode_spv_str(words: &[u32]) -> String {
     let mut bytes = Vec::new();
     for &w in words {
@@ -1442,8 +1475,8 @@ fn raw_buffer_load_i64_full_and_partial_masks_and_alignments() {
         assert_psb64_triple(&spv);
         assert_no_int64(&spv);
 
-        let insts = iter_spv(&spv);
-        let psb_loads: Vec<_> = insts
+        let main_insts = iter_main_spv(&spv);
+        let psb_loads: Vec<_> = main_insts
             .iter()
             .filter(|i| i.op == OP_LOAD && i.ops.len() == 5)
             .collect();
@@ -1600,9 +1633,9 @@ fn console_global_store_dword_and_dwordx4_without_root_sig() {
     let spv = compile_ok(&m.finish_compute(), None);
     assert_psb64_triple(&spv);
     assert_no_int64(&spv);
-    // 1 + 4 + 1 stores in exact call order, with 3 OpIAddCarry for +4, +8, +12.
+    // 1 + 4 + 1 stores in exact call order, with 3 OpIAddCarry for +4, +8, +12 in `main`.
     assert_eq!(store_dword_values(&spv), vec![100, 200, 201, 202, 203, 300]);
-    assert_eq!(count_op(&spv, OP_I_ADD_CARRY), 3);
+    assert_eq!(count_main_op(&spv, OP_I_ADD_CARRY), 3);
     let ptr_tys = ptr_psb_u32_ids(&spv);
     let bitcasts = iter_spv(&spv)
         .into_iter()
@@ -2354,7 +2387,7 @@ fn end_to_end_raw_load_i64_plus_insertval_plus_dwordx4_store() {
     assert_psb64_triple(&spv);
     assert_no_int64(&spv);
     assert_eq!(count_op(&spv, OP_STORE), 4);
-    assert_eq!(count_op(&spv, OP_I_ADD_CARRY), 3 + 2 + 1); // 3 from dwordx4 + 2 from rawBufferLoad.i64 ch0 + 1 from checked offset add
+    assert_eq!(count_main_op(&spv, OP_I_ADD_CARRY), 3 + 2 + 1); // 3 from dwordx4 + 2 from rawBufferLoad.i64 ch0 + 1 from checked offset add
 }
 
 #[test]

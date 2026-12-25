@@ -19,6 +19,7 @@ pub(super) fn has_unguarded_psb_bitcast(
     psb_ptr_types: &std::collections::HashSet<u32>,
     psb_ptr_vals: &std::collections::HashSet<u32>,
     const_u32_words: &HashMap<u32, (u32, u32)>,
+    va_exempt_bitcast_res_ids: &std::collections::HashSet<u32>,
 ) -> bool {
     const OP_COMPOSITE_CONSTRUCT: u32 = 80;
     const OP_COMPOSITE_EXTRACT: u32 = 81;
@@ -147,6 +148,7 @@ pub(super) fn has_unguarded_psb_bitcast(
             && ops.len() == 3
             && psb_ptr_types.contains(&ops[0])
             && !psb_ptr_vals.contains(&ops[2])
+            && !va_exempt_bitcast_res_ids.contains(&ops[1])
         {
             let Some(b_idx) = cur_block else {
                 return true;

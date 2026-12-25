@@ -105,6 +105,7 @@ unsafe fn xbox_create_command_list_x_inner(
         dev.state.resource_allocator.clone(),
         Arc::clone(&dev.state.deferred_host_handle_reaper),
         Some(Arc::clone(&dev.state.device_timeline)),
+        Some(Arc::clone(&dev.state.va_table)),
         ty,
         initial_state,
     ) else {

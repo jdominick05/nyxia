@@ -15,7 +15,8 @@ use super::super::inline::*;
 use super::super::ir::*;
 use super::super::values::*;
 use super::DxilEmitter;
-use super::descriptors::{build_root_block, emit_descriptor_arrays};
+use super::descriptors::{build_root_block_with_va_table, emit_descriptor_arrays};
+use super::va_translate::emit_va_translate_helper;
 
 impl<'a, 'b> DxilEmitter<'a, 'b> {
     pub(super) fn init(
@@ -147,6 +148,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         let mut uses_uav_tex = false;
         let mut uses_sampler = false;
         let mut uses_global_mem = false;
+        let mut uses_unrooted_console_mem = false;
 
         let get_const_u32 = |vid: usize| -> Option<u32> {
             func.consts
@@ -203,12 +205,29 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     }
                 } else if console_global_store_kind(cname).is_some()
                     || console_global_load_kind(cname).is_some()
-                    || crate::dxil_console_mem::console_mem_kind(cname).is_some()
                 {
                     uses_global_mem = true;
+                    uses_unrooted_console_mem = true;
+                } else if let Some(kind) = crate::dxil_console_mem::console_mem_kind(cname) {
+                    uses_global_mem = true;
+                    if !matches!(
+                        kind,
+                        crate::dxil_console_mem::ConsoleMemIntrinsic::TypedLoadI32
+                    ) {
+                        uses_unrooted_console_mem = true;
+                    }
+                }
+            } else if let LlvmInst::AtomicRmw { ptr, .. } = inst {
+                // Non-TGSM `atomicrmw` operates on a raw 64-bit guest VA.
+                if !module.is_tgsm_ptr(func, *ptr) {
+                    uses_global_mem = true;
+                    uses_unrooted_console_mem = true;
                 }
             }
         }
+        let uses_va_table =
+            module.header.stage == ShaderStage::Compute && uses_unrooted_console_mem;
+        let va_pass_started = uses_va_table.then(std::time::Instant::now);
 
         let mut iface_vars = Vec::new();
         let mut input_vars: HashMap<u32, u32> = HashMap::new();
@@ -360,13 +379,14 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
             uses_uav_tex,
             &mut iface_vars,
         );
-        let root = build_root_block(
+        let root = build_root_block_with_va_table(
             &mut b,
             ty_u32,
             ty_v2u32,
             ty_v4u32,
             use_psb64,
             root_sig,
+            uses_va_table,
             &mut iface_vars,
         );
         let main_fn = b.alloc();
@@ -435,6 +455,48 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         let mut u64_consts: HashMap<u64, u32> = HashMap::new();
         u64_consts.insert(0, c_v2u32_0);
 
+        let mut ty_carry_struct_init: Option<u32> = None;
+        let mut ptr_pc_u32: Option<u32> = None;
+        let mut c_bool_true: Option<u32> = None;
+        let (va_helper, va_helper_words) = if let Some(va_base) = root.va_table_member_base {
+            let carry_id = b.alloc();
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_STRUCT,
+                &[carry_id, ty_u32, ty_u32],
+            );
+            ty_carry_struct_init = Some(carry_id);
+            let p_pc_u32 = b.alloc();
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_POINTER,
+                &[p_pc_u32, SC_PUSH_CONSTANT, ty_u32],
+            );
+            ptr_pc_u32 = Some(p_pc_u32);
+            let t_id = b.alloc();
+            SpvBuilder::emit(&mut b.types_consts, OP_CONSTANT_TRUE, &[ty_bool, t_id]);
+            c_bool_true = Some(t_id);
+            let (info, words) = emit_va_translate_helper(
+                &mut b,
+                &mut u32_consts,
+                ty_bool,
+                ty_u32,
+                ty_v2u32,
+                ty_v4u32,
+                ptr_psb_v4u32,
+                p_pc_u32,
+                root.var_pc,
+                carry_id,
+                c_u32_0,
+                c_bool_false,
+                t_id,
+                va_base,
+            )?;
+            (Some(info), words)
+        } else {
+            (None, Vec::new())
+        };
+
         let vals: HashMap<usize, DxilVal> = HashMap::new();
         let dxil_op_types = crate::dxil_ops::DxilOpTypes {
             ty_void,
@@ -466,6 +528,9 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
             c_i32_0,
             c_f32_0,
             c_v2u32_0,
+            c_bool_false,
+            c_bool_true: c_bool_true.unwrap_or(0),
+            va_translate: va_helper.map(|h| (h.fn_id, h.ty_result)),
             use_psb64,
         };
         let bb_phis: Vec<Vec<u32>> = vec![Vec::new(); func.blocks.len()];
@@ -475,7 +540,6 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         let pending_phis: Vec<(usize, u32, SpirvScalarTy, &'a Vec<(usize, usize)>)> = Vec::new();
         let gep_targets: HashMap<usize, (usize, Vec<usize>)> = HashMap::new();
         let global_spv_arrays: HashMap<usize, PrivateGlobalInfo> = HashMap::new();
-        let c_bool_true: Option<u32> = None;
         let null_consts: HashMap<u32, u32> = HashMap::new();
         let priv_arr_tys: HashMap<(u32, u32), u32> = HashMap::new();
         let workgroup_vars: HashMap<usize, (u32, u32, SpirvScalarTy, Option<u32>)> = HashMap::new();
@@ -527,7 +591,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
             ptr_psb_v4f32,
             ptr_psb_u32,
             ptr_psb_f32,
-            ty_carry_struct: Cell::new(None),
+            ty_carry_struct: Cell::new(ty_carry_struct_init),
             ty_img2d: desc.ty_img2d,
             ty_sampler: desc.ty_sampler,
             ty_sampled_img: desc.ty_sampled_img,
@@ -546,8 +610,12 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
             sampler_heap_member: root.sampler_heap_member,
             ptr_pc_v2u32: root.ptr_pc_v2u32,
             ptr_pc_v4u32: root.ptr_pc_v4u32,
-            ptr_pc_u32: None,
+            ptr_pc_u32,
             var_pc: root.var_pc,
+            va_helper,
+            va_helper_words,
+            va_callsite_words: 0,
+            va_pass_started,
             main_fn,
             exec_model,
             fn_header,
