@@ -1120,6 +1120,77 @@ fn psb_analysis_structural_admission_admits_guarded_and_refuses_tampered() {
         );
         assert!(!meta.uses_va_translated_bda);
     }
+
+    // 9. Guest-derived table index bypass (`table_bda + (guest_lo << 5, guest_lo >> 27)`) AND
+    //    mismatched shift operands (`(guest_lo << 5, mid >> 27)`) inside the helper -> REFUSED!
+    {
+        let helper_fn_inst = insts
+            .iter()
+            .find(|i| i.op == OP_FUNCTION && i.ops[1] == helper_id)
+            .expect("helper");
+        let helper_end_idx = insts
+            .iter()
+            .find(|i| i.word_idx > helper_fn_inst.word_idx && i.op == OP_FUNCTION_END)
+            .expect("helper end")
+            .word_idx;
+        let p_guest_va = insts
+            .iter()
+            .find(|i| {
+                i.word_idx > helper_fn_inst.word_idx && i.word_idx < helper_end_idx && i.op == 55
+            })
+            .expect("p_guest_va")
+            .ops[1];
+        let guest_lo = insts
+            .iter()
+            .find(|i| {
+                i.word_idx > helper_fn_inst.word_idx
+                    && i.word_idx < helper_end_idx
+                    && i.op == 81
+                    && i.ops.get(2) == Some(&p_guest_va)
+                    && i.ops.get(3) == Some(&0)
+            })
+            .expect("guest_lo")
+            .ops[1];
+        // First `OpShiftLeftLogical` (196) and matching `OpShiftRightLogical` (194) in the helper
+        // compute `(mid << 5, mid >> 27)`.
+        let shl_inst = insts
+            .iter()
+            .find(|i| {
+                i.word_idx > helper_fn_inst.word_idx && i.word_idx < helper_end_idx && i.op == 196
+            })
+            .expect("helper shl << 5");
+        let mid_id = shl_inst.ops[2];
+        let shr_inst = insts
+            .iter()
+            .find(|i| {
+                i.word_idx > shl_inst.word_idx
+                    && i.word_idx < helper_end_idx
+                    && i.op == 194
+                    && i.ops.get(2) == Some(&mid_id)
+            })
+            .expect("helper shr >> 27");
+
+        // (a) Both shift operands replaced with `guest_lo` (unbounded guest-derived table index!).
+        let mut tampered_both = spv.clone();
+        tampered_both[shl_inst.word_idx + 1 + 2] = guest_lo;
+        tampered_both[shr_inst.word_idx + 1 + 2] = guest_lo;
+        let meta_both = parse_compute_spirv_meta_with_roots(&tampered_both, Some(&rs.parameters));
+        assert!(
+            meta_both.uses_unrooted_bda,
+            "guest-derived table index `(guest_lo << 5, guest_lo >> 27)` must be refused"
+        );
+        assert!(!meta_both.uses_va_translated_bda);
+
+        // (b) Only `<< 5` operand replaced with `guest_lo` (mismatched shift operands!).
+        let mut tampered_shl = spv.clone();
+        tampered_shl[shl_inst.word_idx + 1 + 2] = guest_lo;
+        let meta_shl = parse_compute_spirv_meta_with_roots(&tampered_shl, Some(&rs.parameters));
+        assert!(
+            meta_shl.uses_unrooted_bda,
+            "mismatched shift operands `(guest_lo << 5, mid >> 27)` must be refused"
+        );
+        assert!(!meta_shl.uses_va_translated_bda);
+    }
 }
 
 /// Wrapper around `MockHost` that counts `dispatch` calls and records `set_root_constants`
@@ -1814,19 +1885,47 @@ fn xbox_va_translated_compute_admits_syncs_at_submit_and_resubmits_while_unroote
             "Reset() without submit must discard upload without publishing!"
         );
 
-        // 2. Record VA-translated dispatch + unguarded dispatch (which MUST be skipped!), Close,
-        //    and Submit via ExecuteCommandLists!
+        // 2. Record VA-translated dispatch, re-bind compute root signature (must clear
+        //    `bound_va_table_state` and re-push VA-table root constants on the next dispatch even
+        //    without a PSO or table-version change!), then unguarded dispatch (which MUST skip!),
+        //    Close, and Submit via ExecuteCommandLists!
+        let va_pc_before = counting
+            .root_constants
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(param, data)| *param == 1 && data.len() == 8)
+            .count();
         (xvt_xbox.set_pipeline_state)(cl_ptr, va_pso);
         (xvt_xbox.set_compute_root_signature)(cl_ptr, rs_ptr);
         (xvt_xbox.set_compute_root_unordered_access_view)(cl_ptr, 0, buf_va);
         (xvt_xbox.dispatch)(cl_ptr, 1, 1, 1);
         assert_eq!(counting.dispatch_count(), 2);
 
+        // Re-setting the compute root signature invalidates `bound_va_table_state` so the next
+        // dispatch re-pushes parameter 1 (`8` dwords) even though PSO and table version are unchanged.
+        (xvt_xbox.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (xvt_xbox.set_compute_root_unordered_access_view)(cl_ptr, 0, buf_va);
+        (xvt_xbox.dispatch)(cl_ptr, 1, 1, 1);
+        assert_eq!(counting.dispatch_count(), 3);
+        let va_pc_after = counting
+            .root_constants
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(param, data)| *param == 1 && data.len() == 8)
+            .count();
+        assert_eq!(
+            va_pc_after - va_pc_before,
+            2,
+            "SetComputeRootSignature must clear bound_va_table_state and re-push VA root constants"
+        );
+
         (xvt_xbox.set_pipeline_state)(cl_ptr, unguarded_pso);
         (xvt_xbox.dispatch)(cl_ptr, 1, 1, 1);
         assert_eq!(
             counting.dispatch_count(),
-            2,
+            3,
             "unguarded/unrooted compute PSO MUST remain strictly fail-closed on Xbox!"
         );
         assert_eq!((xvt_xbox.close)(cl_ptr), S_OK);
@@ -1865,11 +1964,11 @@ fn xbox_va_translated_compute_admits_syncs_at_submit_and_resubmits_while_unroote
         );
 
         // 3. Closed command-list resubmission (second ExecuteCommandLists without Reset) must
-        //    replay cleanly with live VA-table root constants and execute a 3rd dispatch!
+        //    replay cleanly with live VA-table root constants and execute the 2 VA dispatches again!
         (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
         assert_eq!(
             counting.dispatch_count(),
-            3,
+            5,
             "resubmitted closed VA-translated command list must replay and dispatch cleanly"
         );
 

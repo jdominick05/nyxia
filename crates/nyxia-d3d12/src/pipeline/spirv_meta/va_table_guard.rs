@@ -456,8 +456,140 @@ pub(super) fn is_verified_va_translate_helper(
         lo_ok && hi_ok
     };
 
-    // 3. Verify EVERY PSB bitcast in `func` converts a `table_bda`-derived address (`table_bda +
-    //    (idx << 5, idx >> 27)` OR `table_entry_addr + 16`), never `guest_va` directly!
+    // 3. First verify the `entry_count`-bounded binary-search induction (`0 <= lo <= hi <=
+    //    entry_count`) and collect the exact set of structurally bounded table entry indices
+    //    (`mid = lo + ((hi - lo) >> 1)` and `cand_idx = lo - 1`).
+    //
+    //    No guest-derived value, arbitrary constant, or unverified phi may ever be used as a
+    //    table index (closing `table_bda + (guest_derived << 5)` OOB reads).
+    let mut verified_table_indices: HashSet<u32> = HashSet::new();
+    let mut verified_lo_phis: HashSet<u32> = HashSet::new();
+    let is_select_of_pair = |sel_id: u32, a: u32, b: u32| -> bool {
+        get_def(sel_id, OP_SELECT).is_some_and(|ops| {
+            ops.len() == 5 && ((ops[3] == a && ops[4] == b) || (ops[3] == b && ops[4] == a))
+        })
+    };
+    let is_add_const = |id: u32, base: u32, c: u32| -> bool {
+        get_def(id, OP_I_ADD).is_some_and(|ops| {
+            ops.len() == 4
+                && ((ops[2] == base && const_u32_val(ops[3]) == Some(c))
+                    || (ops[3] == base && const_u32_val(ops[2]) == Some(c)))
+        })
+    };
+    for cmp_inst in &func.insts {
+        if cmp_inst.opcode != OP_U_LESS_THAN {
+            continue;
+        }
+        let cmp_ops = cmp_inst.ops(words);
+        if cmp_ops.len() != 4 {
+            continue;
+        }
+        let lo_phi = cmp_ops[2];
+        let hi_phi = cmp_ops[3];
+        let (Some(lo_ops), Some(hi_ops)) = (get_def(lo_phi, OP_PHI), get_def(hi_phi, OP_PHI))
+        else {
+            continue;
+        };
+        if lo_ops.len() != 6 || hi_ops.len() != 6 {
+            continue;
+        }
+        // `lo_phi` initialized from constant 0; `hi_phi` initialized from `entry_count` (member +2).
+        let lo_next = if const_u32_val(lo_ops[2]) == Some(0) {
+            lo_ops[4]
+        } else if const_u32_val(lo_ops[4]) == Some(0) {
+            lo_ops[2]
+        } else {
+            continue;
+        };
+        let hi_next = if pc_loaded_member.get(&hi_ops[2]) == Some(&2) {
+            hi_ops[4]
+        } else if pc_loaded_member.get(&hi_ops[4]) == Some(&2) {
+            hi_ops[2]
+        } else {
+            continue;
+        };
+        // Find `mid = lo_phi + ((hi_phi - lo_phi) >> 1)` whose `lo_next`/`hi_next` update
+        // `lo_phi` -> `select(_, mid + 1, lo_phi)` and `hi_phi` -> `select(_, hi_phi, mid)`.
+        for mid_inst in &func.insts {
+            if mid_inst.opcode != OP_I_ADD {
+                continue;
+            }
+            let m_ops = mid_inst.ops(words);
+            if m_ops.len() != 4 {
+                continue;
+            }
+            let mid_id = m_ops[1];
+            let half_id = if m_ops[2] == lo_phi {
+                m_ops[3]
+            } else if m_ops[3] == lo_phi {
+                m_ops[2]
+            } else {
+                continue;
+            };
+            let Some(shr_ops) = get_def(half_id, OP_SHIFT_RIGHT_LOGICAL) else {
+                continue;
+            };
+            if shr_ops.len() != 4 || const_u32_val(shr_ops[3]) != Some(1) {
+                continue;
+            }
+            let Some(sub_ops) = get_def(shr_ops[2], OP_I_SUB) else {
+                continue;
+            };
+            if sub_ops.len() != 4 || sub_ops[2] != hi_phi || sub_ops[3] != lo_phi {
+                continue;
+            }
+            if !is_select_of_pair(hi_next, hi_phi, mid_id) {
+                continue;
+            }
+            let Some(lo_sel) = get_def(lo_next, OP_SELECT) else {
+                continue;
+            };
+            if lo_sel.len() != 5 {
+                continue;
+            }
+            let lo_update_ok = (lo_sel[4] == lo_phi && is_add_const(lo_sel[3], mid_id, 1))
+                || (lo_sel[3] == lo_phi && is_add_const(lo_sel[4], mid_id, 1));
+            if !lo_update_ok {
+                continue;
+            }
+            verified_table_indices.insert(mid_id);
+            verified_lo_phis.insert(lo_phi);
+        }
+    }
+    if verified_table_indices.is_empty() {
+        return false;
+    }
+    // Candidate index `idx = lo_phi - 1`, valid only when `lo_phi != 0` is checked.
+    let lo_nz_checked: HashSet<u32> = func
+        .insts
+        .iter()
+        .filter_map(|inst| {
+            let ops = inst.ops(words);
+            if inst.opcode == OP_I_NOT_EQUAL && ops.len() == 4 {
+                if verified_lo_phis.contains(&ops[2]) && const_u32_val(ops[3]) == Some(0) {
+                    return Some(ops[2]);
+                }
+                if verified_lo_phis.contains(&ops[3]) && const_u32_val(ops[2]) == Some(0) {
+                    return Some(ops[3]);
+                }
+            }
+            None
+        })
+        .collect();
+    for inst in &func.insts {
+        if inst.opcode == OP_I_SUB {
+            let ops = inst.ops(words);
+            if ops.len() == 4 && lo_nz_checked.contains(&ops[2]) && const_u32_val(ops[3]) == Some(1)
+            {
+                verified_table_indices.insert(ops[1]);
+            }
+        }
+    }
+
+    // 4. Verify EVERY PSB bitcast in `func` converts a `table_bda`-derived address (`table_bda +
+    //    (idx << 5, idx >> 27)` where BOTH shifts consume the exact same `entry_count`-bounded
+    //    index `idx` in `verified_table_indices`, OR `table_entry_addr + 16`), never `guest_va`
+    //    or any guest-derived index!
     let mut table_entry_addr_pairs: HashSet<(u32, u32)> = HashSet::new();
     let mut table_base_ptr_to_entry: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut table_plus16_ptr_to_entry: HashMap<u32, (u32, u32)> = HashMap::new();
@@ -474,11 +606,16 @@ pub(super) fn is_verified_va_translate_helper(
         if let Some((lhs, rhs)) = match_add64_pair(a_lo, a_hi)
             && is_table_pair(lhs)
         {
-            let shl_ok = get_def(rhs.0, OP_SHIFT_LEFT_LOGICAL)
-                .is_some_and(|ops| ops.len() == 4 && const_u32_val(ops[3]) == Some(5));
-            let shr_ok = get_def(rhs.1, OP_SHIFT_RIGHT_LOGICAL)
-                .is_some_and(|ops| ops.len() == 4 && const_u32_val(ops[3]) == Some(27));
-            if shl_ok && shr_ok {
+            let shl_idx = get_def(rhs.0, OP_SHIFT_LEFT_LOGICAL)
+                .filter(|ops| ops.len() == 4 && const_u32_val(ops[3]) == Some(5))
+                .map(|ops| ops[2]);
+            let shr_idx = get_def(rhs.1, OP_SHIFT_RIGHT_LOGICAL)
+                .filter(|ops| ops.len() == 4 && const_u32_val(ops[3]) == Some(27))
+                .map(|ops| ops[2]);
+            if let (Some(idx_lo), Some(idx_hi)) = (shl_idx, shr_idx)
+                && idx_lo == idx_hi
+                && verified_table_indices.contains(&idx_lo)
+            {
                 table_entry_addr_pairs.insert((a_lo, a_hi));
                 table_base_ptr_to_entry.insert(ptr_id, (a_lo, a_hi));
             }
@@ -523,30 +660,6 @@ pub(super) fn is_verified_va_translate_helper(
         } else {
             return false;
         }
-    }
-
-    // 4. Verify entry-count bounded loop exists (`OpPhi` initialized from `entry_count` and
-    //    compared via `OpULessThan`).
-    let mut entry_count_hi_phis: HashSet<u32> = HashSet::new();
-    for inst in &func.insts {
-        if inst.opcode == OP_PHI {
-            let ops = inst.ops(words);
-            let mut i = 2;
-            while i + 1 < ops.len() {
-                if pc_loaded_member.get(&ops[i]) == Some(&2) {
-                    entry_count_hi_phis.insert(ops[1]);
-                }
-                i += 2;
-            }
-        }
-    }
-    let has_bounded_loop = func.insts.iter().any(|inst| {
-        inst.opcode == OP_U_LESS_THAN
-            && inst.ops(words).len() == 4
-            && entry_count_hi_phis.contains(&inst.ops(words)[3])
-    });
-    if !has_bounded_loop {
-        return false;
     }
 
     // 5. Recognizers for safe return address components:
