@@ -3,10 +3,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::boot_summary::VkPipelineFeedbackSummary;
-use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver, UsageJournalSaver};
+use crate::pipeline_cache::{
+    PipelineCacheSaver, ShaderCacheSaver, UsageJournalSaver, format_pipeline_cache_zero_hit_warning,
+};
 use nyxia_d3d12::{FrameSink, SessionHostGpu};
 
-use super::launch::LaunchSessionTelemetry;
+use super::launch::{LaunchSessionTelemetry, push_log};
 
 type VkPipelineFeedbackFn = Box<dyn FnOnce() -> VkPipelineFeedbackSummary + Send>;
 
@@ -16,6 +18,7 @@ struct CacheSaverState {
     shader: Option<ShaderCacheSaver>,
     usage: Option<UsageJournalSaver>,
     vk_pipeline_feedback_fn: Option<VkPipelineFeedbackFn>,
+    logs: Option<Arc<Mutex<Vec<String>>>>,
     last_shader_checkpoint: Option<Arc<Mutex<Option<nyxia_d3d12::ShaderDiskCacheSaveOutcome>>>>,
     active_flushes: usize,
     teardown_owner_active: bool,
@@ -116,6 +119,12 @@ impl CacheSaverSlots {
             .vk_pipeline_feedback_fn = Some(Box::new(capture));
     }
 
+    /// Attach the session log buffer for teardown diagnostics (such as the 0%-hit pipeline cache
+    /// anomaly warning). Does not affect [`Self::is_empty`].
+    pub(crate) fn set_logs(&self, logs: Arc<Mutex<Vec<String>>>) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).logs = Some(logs);
+    }
+
     /// Snapshot the most recent background checkpoint (or teardown save) outcome for the shader cache.
     pub(crate) fn last_shader_checkpoint(&self) -> Option<nyxia_d3d12::ShaderDiskCacheSaveOutcome> {
         let handle = self
@@ -132,7 +141,7 @@ impl CacheSaverSlots {
         telemetry: Option<&Arc<Mutex<LaunchSessionTelemetry>>>,
         yield_to_owner: bool,
     ) {
-        let (shader_saver, pipeline_saver, usage_saver, feedback_fn) = {
+        let (shader_saver, pipeline_saver, usage_saver, feedback_fn, logs) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if yield_to_owner && state.teardown_owner_active {
                 return;
@@ -144,8 +153,9 @@ impl CacheSaverSlots {
             if shader.is_none() && pipeline.is_none() && usage.is_none() && feedback.is_none() {
                 return;
             }
+            let logs = state.logs.clone();
             state.active_flushes += 1;
-            (shader, pipeline, usage, feedback)
+            (shader, pipeline, usage, feedback, logs)
         };
         struct ActiveFlushGuard<'a>(&'a CacheSaverSlots);
         impl Drop for ActiveFlushGuard<'_> {
@@ -181,10 +191,23 @@ impl CacheSaverSlots {
         if let Some(capture) = feedback_fn {
             if let Some(telemetry) = telemetry {
                 let summary = capture();
-                telemetry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .vk_pipeline_feedback = Some(summary);
+                let zero_hit_warn = {
+                    let mut tel = telemetry.lock().unwrap_or_else(|p| p.into_inner());
+                    tel.vk_pipeline_feedback = Some(summary);
+                    tel.pipeline_cache_summary.as_ref().and_then(|pc| {
+                        format_pipeline_cache_zero_hit_warning(pc.driver_retained_data, &summary)
+                    })
+                };
+                if let Some(warn) = zero_hit_warn {
+                    if let Some(logs) = logs {
+                        if std::env::var_os("NYXIA_TRACE").is_none() {
+                            eprintln!("{warn}");
+                        }
+                        push_log(&logs, warn);
+                    } else {
+                        eprintln!("{warn}");
+                    }
+                }
             } else {
                 drop(capture);
             }
@@ -621,5 +644,59 @@ mod tests {
             telemetry.lock().unwrap().vk_pipeline_feedback,
             Some(expected)
         );
+    }
+
+    #[test]
+    fn flush_logs_zero_hit_pipeline_cache_warning_once_when_retained_and_zero_hits() {
+        use crate::boot_summary::PipelineCacheSummary;
+        use crate::pipeline_cache::PipelineCacheLoadOutcome;
+        use gantry_host::vkhost::PipelineCacheInitStatus;
+
+        let retained_summary = PipelineCacheSummary::from_init_status(
+            PipelineCacheInitStatus::Accepted {
+                supplied_bytes: 4096,
+                post_init_bytes: Some(4096),
+                empty_baseline_bytes: Some(52),
+            },
+            PipelineCacheLoadOutcome::Loaded,
+        );
+        assert_eq!(retained_summary.driver_retained_data, Some(true));
+
+        // 0 graphics hits across >= 20 valid graphics pipelines -> emits warning once into logs.
+        let slots = CacheSaverSlots::new();
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry {
+            pipeline_cache_summary: Some(retained_summary.clone()),
+            ..LaunchSessionTelemetry::default()
+        }));
+        slots.set_logs(Arc::clone(&logs));
+        slots.set_vk_pipeline_feedback_fn(|| VkPipelineFeedbackSummary {
+            feedback_valid_graphics: 25,
+            feedback_cache_hit_graphics: 0,
+            ..VkPipelineFeedbackSummary::default()
+        });
+        assert!(slots.is_empty());
+        slots.flush(Some(&telemetry));
+        slots.flush(Some(&telemetry));
+        let recorded = logs.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].contains("possible VkPipelineCache key mismatch"));
+        assert!(recorded[0].contains("feedback_valid_graphics=25"));
+
+        // Nonzero graphics hits -> no warning logged.
+        let slots_ok = CacheSaverSlots::new();
+        let logs_ok = Arc::new(Mutex::new(Vec::<String>::new()));
+        let telemetry_ok = Arc::new(Mutex::new(LaunchSessionTelemetry {
+            pipeline_cache_summary: Some(retained_summary),
+            ..LaunchSessionTelemetry::default()
+        }));
+        slots_ok.set_logs(Arc::clone(&logs_ok));
+        slots_ok.set_vk_pipeline_feedback_fn(|| VkPipelineFeedbackSummary {
+            feedback_valid_graphics: 25,
+            feedback_cache_hit_graphics: 1,
+            ..VkPipelineFeedbackSummary::default()
+        });
+        slots_ok.flush(Some(&telemetry_ok));
+        assert!(logs_ok.lock().unwrap().is_empty());
     }
 }

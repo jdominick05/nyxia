@@ -12,9 +12,12 @@ use crate::boot_summary::{
     ShaderCacheSummary, TimeToFirst3dSummary, TimeToFirst3dTracker, VkPipelineFeedbackSummary,
     emit_wave67_telemetry_stderr, render_boot_probe_stdout, write_summary_json,
 };
+#[cfg(windows)]
+use crate::pipeline_cache::current_exe_amd_pipeline_cache_warning;
 use crate::pipeline_cache::{
     PipelineCacheInitInfo, PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
-    UsageJournalSaver, format_pipeline_cache_init_diagnostic, format_shader_cache_load_diagnostic,
+    UsageJournalSaver, format_pipeline_cache_init_diagnostic,
+    format_pipeline_cache_zero_hit_warning, format_shader_cache_load_diagnostic,
     format_usage_journal_load_diagnostic, load_pipeline_cache_bytes_with_outcome,
     load_usage_journal, resolve_shader_cache_path, resolve_usage_journal_path,
 };
@@ -1284,6 +1287,10 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 opts.d3d12_trace_enabled,
                 opts.trace_hle,
             );
+            emit_pipeline_cache_zero_hit_warning(
+                summary.pipeline_cache.as_ref(),
+                summary.vk_pipeline_feedback.as_ref(),
+            );
             if matches!(opts.verbosity, BootVerbosity::Quiet)
                 && let Some(dump_err) = &dump_outcome.error
             {
@@ -1386,6 +1393,10 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 opts.d3d12_trace_enabled,
                 opts.trace_hle,
             );
+            emit_pipeline_cache_zero_hit_warning(
+                summary.pipeline_cache.as_ref(),
+                summary.vk_pipeline_feedback.as_ref(),
+            );
             if matches!(opts.verbosity, BootVerbosity::Quiet) {
                 let rendered = render_boot_probe_stdout("", &summary, opts.verbosity);
                 if let Err(out_err) = crate::write_report_and_flush(&mut *out, &rendered) {
@@ -1396,6 +1407,17 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             }
             Err(err)
         }
+    }
+}
+
+fn emit_pipeline_cache_zero_hit_warning(
+    pipeline_cache: Option<&PipelineCacheSummary>,
+    feedback: Option<&VkPipelineFeedbackSummary>,
+) {
+    if let (Some(pc), Some(fb)) = (pipeline_cache, feedback)
+        && let Some(warn) = format_pipeline_cache_zero_hit_warning(pc.driver_retained_data, fb)
+    {
+        eprintln!("{warn}");
     }
 }
 
@@ -1600,6 +1622,13 @@ fn init_d3d12_runtime(
                     PipelineCacheSummary::from_init_status(cache_init_status, load_outcome);
                 let cache_init_info = PipelineCacheInitInfo::from_summary(&cache_summary);
                 eprintln!("{}", format_pipeline_cache_init_diagnostic(&cache_summary));
+                #[cfg(windows)]
+                if let Some(warn) = current_exe_amd_pipeline_cache_warning(
+                    vk_host.adapter_info().vendor_id,
+                    initial_bytes.len(),
+                ) {
+                    eprintln!("{warn}");
+                }
                 let mut saver =
                     PipelineCacheSaver::for_vk_host(cache_path.to_path_buf(), Arc::clone(&vk_host));
                 saver.set_init_info(cache_init_info);
