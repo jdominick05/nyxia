@@ -15,7 +15,7 @@ use build_fingerprint::{FINGERPRINT_DOMAIN, Sha256, hash_lockfile_scope};
 const TRANSLATOR_FILES: &[&str] = &[
     "src/shader.rs",
     "src/nobc_fssm",
-    "src/dxbc.rs",
+    "src/dxbc",
     "src/dxil",
     "src/dxil_cfg",
     "src/dxil_console_alu.rs",
