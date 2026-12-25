@@ -1276,6 +1276,19 @@ mod tests {
                 source: SaveRootSource::DisabledByEnv,
             }
         );
+
+        // Boot-probe resolves explicit `--save-dir` onto the deterministic flat default slot
+        // (`<root>/{gamesave,console}`) using `GameSaveConfig::default()`.
+        let probe_default_cfg = GameSaveConfig::default();
+        let probe_paths = resolve_active_slot_paths(&probe_cli, &probe_default_cfg)
+            .expect("resolve probe slot")
+            .expect("persistent probe");
+        assert_eq!(probe_paths.slot_id, DEFAULT_SAVE_SLOT_ID);
+        assert_eq!(
+            probe_paths.gamesave_dir,
+            PathBuf::from("probe-cli/gamesave")
+        );
+        assert_eq!(probe_paths.console_dir, PathBuf::from("probe-cli/console"));
     }
 
     #[test]

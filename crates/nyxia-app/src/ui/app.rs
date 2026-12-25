@@ -106,6 +106,8 @@ impl NyxiaApp {
             inspect_vfs_err: None,
             title_windows: Vec::new(),
             pending_surface_destroys: Vec::new(),
+            pending_session_teardowns: Vec::new(),
+            pending_restarts: Vec::new(),
             next_session_id: 1,
             ffx_probe: probe_fidelityfx_sdk(),
             art_cache_dir: artwork::resolve_art_cache_dir(),
@@ -231,6 +233,8 @@ impl NyxiaApp {
             inspect_vfs_err: None,
             title_windows: Vec::new(),
             pending_surface_destroys: Vec::new(),
+            pending_session_teardowns: Vec::new(),
+            pending_restarts: Vec::new(),
             next_session_id: 1,
             ffx_probe: FidelityFxProbeStatus::MissingSdk {
                 searched_dirs: vec![PathBuf::from("./fidelityfx")],
@@ -354,12 +358,47 @@ impl NyxiaApp {
 
     pub(super) fn has_active_title_session(&self) -> bool {
         !self.title_windows.is_empty()
+            || !self.pending_session_teardowns.is_empty()
+            || !self.pending_restarts.is_empty()
     }
 
     pub(super) fn locked_save_slot_id(&self) -> Option<&str> {
         self.title_windows
             .iter()
             .find_map(|w| w.session.locked_save_slot_id.as_deref())
+            .or_else(|| {
+                self.pending_session_teardowns
+                    .iter()
+                    .find_map(|t| t.locked_save_slot_id.as_deref())
+            })
+    }
+
+    /// Prune completed async guest teardowns and collect any deferred restart
+    /// targets whose prior session has finished shutting down.
+    ///
+    /// Returns `(any_teardown_completed, ready_restart_targets)`.
+    pub(super) fn poll_pending_session_teardowns(
+        &mut self,
+    ) -> (bool, Vec<crate::game_window::LaunchTarget>) {
+        let before = self.pending_session_teardowns.len();
+        self.pending_session_teardowns.retain(|entry| {
+            !entry
+                .teardown_done
+                .load(std::sync::atomic::Ordering::Acquire)
+        });
+        let any_completed = self.pending_session_teardowns.len() < before;
+
+        let mut ready_restarts = Vec::new();
+        let mut still_waiting = Vec::with_capacity(self.pending_restarts.len());
+        for entry in self.pending_restarts.drain(..) {
+            if entry.wait_for.load(std::sync::atomic::Ordering::Acquire) {
+                ready_restarts.push(entry.target);
+            } else {
+                still_waiting.push(entry);
+            }
+        }
+        self.pending_restarts = still_waiting;
+        (any_completed, ready_restarts)
     }
 
     #[must_use]

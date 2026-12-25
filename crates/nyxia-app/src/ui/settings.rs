@@ -1805,7 +1805,8 @@ impl NyxiaApp {
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let can_delete = !session_active && !is_default && !is_active;
+                            let can_delete =
+                                !session_active && is_persistent && !is_default && !is_active;
                             let del_btn = ui.add_enabled(
                                 can_delete,
                                 theme::animated_danger_button("Delete", palette).small(),
@@ -1820,7 +1821,11 @@ impl NyxiaApp {
                                 )
                             } else if session_active {
                                 del_btn.on_disabled_hover_text(
-                                    "Stop active game sessions before deleting save slots.",
+                                    "Wait for active or shutting-down game sessions to finish before deleting save slots.",
+                                )
+                            } else if !is_persistent {
+                                del_btn.on_disabled_hover_text(
+                                    "Enable persistent saves before deleting save slots and their on-disk files.",
                                 )
                             } else {
                                 del_btn
@@ -1831,9 +1836,20 @@ impl NyxiaApp {
                             }
 
                             let dup_btn = ui.add_enabled(
-                                !session_active,
+                                !session_active && is_persistent,
                                 theme::animated_small_button("Duplicate", palette),
                             );
+                            let dup_btn = if session_active {
+                                dup_btn.on_disabled_hover_text(
+                                    "Wait for active or shutting-down game sessions to finish before duplicating save slots.",
+                                )
+                            } else if !is_persistent {
+                                dup_btn.on_disabled_hover_text(
+                                    "Enable persistent saves before duplicating a save slot.",
+                                )
+                            } else {
+                                dup_btn
+                            };
                             if dup_btn.clicked() && !self.deterministic {
                                 duplicate_slot_id =
                                     Some((slot.id.clone(), format!("{} Copy", slot.label)));
@@ -1912,7 +1928,7 @@ impl NyxiaApp {
 
                 // Inline delete confirmation for custom slots
                 if let Some(pending_del_id) = self.save_pending_delete_slot_id.clone() {
-                    if session_active {
+                    if session_active || !is_persistent {
                         self.save_pending_delete_slot_id = None;
                     } else if let Some(slot_entry) = self
                         .config
@@ -2030,11 +2046,18 @@ impl NyxiaApp {
                                 }
                             }
                         }
-                        if ui
-                            .add(theme::animated_button("Duplicate active", palette))
-                            .clicked()
-                            && !self.deterministic
-                        {
+                        let dup_active_btn = ui.add_enabled(
+                            is_persistent,
+                            theme::animated_button("Duplicate active", palette),
+                        );
+                        let dup_active_btn = if !is_persistent {
+                            dup_active_btn.on_disabled_hover_text(
+                                "Enable persistent saves before duplicating a save slot.",
+                            )
+                        } else {
+                            dup_active_btn
+                        };
+                        if dup_active_btn.clicked() && !self.deterministic {
                             let src_id = self.config.game_saves.active_slot_id.clone();
                             let active_label = self
                                 .config

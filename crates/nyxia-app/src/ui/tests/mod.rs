@@ -99,3 +99,75 @@ fn save_manager_modal_renders_deterministically_in_showcase_mode() {
     out.textures_delta.clear();
     assert!(!out.shapes.is_empty());
 }
+
+#[test]
+fn pending_session_teardown_keeps_save_slot_locked_until_reaper_completes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut app = NyxiaApp::new_showcase(Tab::Settings, ThemeId::EmeraldDark);
+    assert!(!app.has_active_title_session());
+    assert_eq!(app.locked_save_slot_id(), None);
+
+    let teardown_done = Arc::new(AtomicBool::new(false));
+    app.pending_session_teardowns
+        .push(super::PendingSessionTeardown {
+            locked_save_slot_id: Some("slot-1".to_string()),
+            teardown_done: Arc::clone(&teardown_done),
+        });
+
+    assert!(app.has_active_title_session());
+    assert_eq!(app.locked_save_slot_id(), Some("slot-1"));
+
+    // Polling before the async reaper sets teardown_done keeps the lock held.
+    let (completed, ready) = app.poll_pending_session_teardowns();
+    assert!(!completed);
+    assert!(ready.is_empty());
+    assert!(app.has_active_title_session());
+    assert_eq!(app.locked_save_slot_id(), Some("slot-1"));
+
+    // Once the reaper joins and signals teardown_done, polling releases the lock.
+    teardown_done.store(true, Ordering::Release);
+    let (completed, ready) = app.poll_pending_session_teardowns();
+    assert!(completed);
+    assert!(ready.is_empty());
+    assert!(!app.has_active_title_session());
+    assert_eq!(app.locked_save_slot_id(), None);
+}
+
+#[test]
+fn deferred_restart_waits_for_prior_session_teardown_before_launching() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut app = NyxiaApp::new_showcase(Tab::Settings, ThemeId::EmeraldDark);
+    let teardown_done = Arc::new(AtomicBool::new(false));
+    app.pending_session_teardowns
+        .push(super::PendingSessionTeardown {
+            locked_save_slot_id: Some("default".to_string()),
+            teardown_done: Arc::clone(&teardown_done),
+        });
+    app.pending_restarts.push(super::PendingRestartTarget {
+        target: crate::game_window::LaunchTarget::HomebrewDemo,
+        wait_for: Arc::clone(&teardown_done),
+    });
+
+    // Prior session is still tearing down: restart stays queued and lock remains active.
+    let (completed, ready) = app.poll_pending_session_teardowns();
+    assert!(!completed);
+    assert!(ready.is_empty());
+    assert!(app.has_active_title_session());
+    assert_eq!(app.pending_restarts.len(), 1);
+
+    // After prior reaper completes, restart target is released cleanly for launch.
+    teardown_done.store(true, Ordering::Release);
+    let (completed, ready) = app.poll_pending_session_teardowns();
+    assert!(completed);
+    assert_eq!(ready.len(), 1);
+    assert!(matches!(
+        ready[0],
+        crate::game_window::LaunchTarget::HomebrewDemo
+    ));
+    assert!(app.pending_restarts.is_empty());
+    assert!(!app.has_active_title_session());
+}

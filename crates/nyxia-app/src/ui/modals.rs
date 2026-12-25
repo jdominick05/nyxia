@@ -478,7 +478,7 @@ impl NyxiaApp {
                             ui.set_min_width(ui.available_width());
                             ui.label(
                                 theme::text_caption(
-                                    "A title session is currently running. Importing, deleting containers, and clearing slots are disabled until the title exits.",
+                                    "A title session is currently running or shutting down. Exporting, importing, deleting containers, and clearing slots are disabled until the session finishes shutting down.",
                                 )
                                 .color(palette.badge_warn_fg),
                             );
@@ -504,13 +504,18 @@ impl NyxiaApp {
                     {
                         do_open_folder = true;
                     }
-                    if ui
-                        .add_enabled(
-                            is_persistent,
-                            theme::animated_small_button("Export Loose Backup...", palette),
+                    let export_btn = ui.add_enabled(
+                        is_persistent && !session_active,
+                        theme::animated_small_button("Export Loose Backup...", palette),
+                    );
+                    let export_btn = if session_active {
+                        export_btn.on_disabled_hover_text(
+                            "Wait for the active or shutting-down game session to finish before exporting saves.",
                         )
-                        .clicked()
-                    {
+                    } else {
+                        export_btn
+                    };
+                    if export_btn.clicked() {
                         do_export = true;
                     }
                     if ui
@@ -998,7 +1003,7 @@ impl NyxiaApp {
                 }
             }
         }
-        if do_export && !self.deterministic {
+        if do_export && !self.deterministic && !session_active {
             if let Some(paths) = &slot_paths
                 && let Some(dest_dir) = rfd::FileDialog::new()
                     .set_title("Choose an empty folder for loose save backup")

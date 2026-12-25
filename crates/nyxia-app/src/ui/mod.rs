@@ -203,6 +203,20 @@ pub(super) struct SaveManagerModalState {
     pub(super) feedback: Option<Result<String, String>>,
 }
 
+/// Tracks a closing session whose async `nyxia-guest-reaper` has not yet joined.
+#[derive(Debug, Clone)]
+pub(super) struct PendingSessionTeardown {
+    pub(super) locked_save_slot_id: Option<String>,
+    pub(super) teardown_done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Launch target queued for restart once its prior session finishes async teardown.
+#[derive(Debug, Clone)]
+pub(super) struct PendingRestartTarget {
+    pub(super) target: LaunchTarget,
+    pub(super) wait_for: Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Main Nyxia application state shared between live `eframe` and headless PNG dumps.
 pub struct NyxiaApp {
     pub active_tab: Tab,
@@ -223,6 +237,8 @@ pub struct NyxiaApp {
     pub inspect_vfs_err: Option<String>,
     pub title_windows: Vec<TitleWindowSession>,
     pending_surface_destroys: Vec<PendingSurfaceDestroy>,
+    pending_session_teardowns: Vec<PendingSessionTeardown>,
+    pending_restarts: Vec<PendingRestartTarget>,
     next_session_id: u64,
     pub ffx_probe: FidelityFxProbeStatus,
 
