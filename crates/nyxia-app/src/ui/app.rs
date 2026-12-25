@@ -6,7 +6,9 @@ use std::time::Duration;
 use egui::{Margin, Ui};
 use nyxia_os::HostGamepadPoller;
 
-use super::{GameSaveOverviewSnapshot, NyxiaApp, PackerMode, SaveManagerModalState, Tab};
+use super::{
+    GameSaveOverviewSnapshot, NyxiaApp, PackerMode, SaveManagerModalState, SettingsSection, Tab,
+};
 use crate::artwork;
 use crate::config::{
     self, ConfigStorageStatus, GameSaveConfig, LibraryViewMode, NyxiaConfig,
@@ -86,6 +88,7 @@ impl NyxiaApp {
 
         Self {
             active_tab: Tab::Library,
+            settings_section: SettingsSection::Appearance,
             packer_chunk_kib: config.default_chunk_kib,
             packer_zstd_level: config.default_zstd_level,
             packer_threads: config.default_threads,
@@ -210,6 +213,7 @@ impl NyxiaApp {
 
         Self {
             active_tab: tab,
+            settings_section: SettingsSection::Appearance,
             packer_chunk_kib: showcase_cfg.default_chunk_kib,
             packer_zstd_level: showcase_cfg.default_zstd_level,
             packer_threads: showcase_cfg.default_threads,
@@ -439,24 +443,30 @@ impl NyxiaApp {
 
         let palette = self.palette();
         self.render_sidebar(ui, &palette);
+        if self.active_tab == Tab::Settings {
+            self.render_settings_rail(ui, &palette);
+        }
+        if self.active_tab != Tab::Settings || self.settings_section != SettingsSection::Controls {
+            self.capturing_control = None;
+        }
+
+        let central_margin = if self.active_tab == Tab::Settings {
+            Margin::symmetric(24, 18)
+        } else {
+            Margin::symmetric(22, 18)
+        };
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(palette.bg_canvas)
-                    .inner_margin(Margin::symmetric(22, 18)),
+                    .inner_margin(central_margin),
             )
             .show(ui, |ui| {
                 self.render_update_banner(ui, &palette);
                 match self.active_tab {
-                    Tab::Library => {
-                        self.capturing_control = None;
-                        self.render_library_tab(ui, &palette);
-                    }
-                    Tab::Packer => {
-                        self.capturing_control = None;
-                        self.render_packer_tab(ui, &palette);
-                    }
+                    Tab::Library => self.render_library_tab(ui, &palette),
+                    Tab::Packer => self.render_packer_tab(ui, &palette),
                     Tab::Settings => self.render_settings_tab(ui, &palette),
                 }
             });

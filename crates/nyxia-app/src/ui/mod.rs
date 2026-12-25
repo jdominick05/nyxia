@@ -52,6 +52,92 @@ pub enum Tab {
     Settings,
 }
 
+/// Sub-navigation category in the 2-pane Settings workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Library,
+    Saves,
+    Graphics,
+    Upscaling,
+    ShaderCache,
+    WindowAudio,
+    Controls,
+    ProfileUpdates,
+}
+
+impl SettingsSection {
+    /// All Settings categories in sidebar display order.
+    pub const ALL: [Self; 9] = [
+        Self::Appearance,
+        Self::Library,
+        Self::Saves,
+        Self::Graphics,
+        Self::Upscaling,
+        Self::ShaderCache,
+        Self::WindowAudio,
+        Self::Controls,
+        Self::ProfileUpdates,
+    ];
+
+    /// Compact single-line label for the Settings sub-rail.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Library => "Library & Paths",
+            Self::Saves => "Game Saves",
+            Self::Graphics => "Graphics & GPU",
+            Self::Upscaling => "Upscaling",
+            Self::ShaderCache => "Shader Cache",
+            Self::WindowAudio => "Window & Audio",
+            Self::Controls => "Controls",
+            Self::ProfileUpdates => "Profile & Updates",
+        }
+    }
+
+    /// Page title displayed at the top of the right Settings detail pane.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        self.label()
+    }
+
+    /// One-line subtitle displayed beneath the page title.
+    #[must_use]
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Appearance => {
+                "Select workspace color theme, configure cover artwork lookup, and inspect portable config storage."
+            }
+            Self::Library => {
+                "Manage scanned library folders, standalone .szvd archives, and portable configuration."
+            }
+            Self::Saves => {
+                "Configure persistent XGameSave storage, active save slots, and loose backup management."
+            }
+            Self::Graphics => {
+                "Select the Gantry Vulkan 1.3 GPU adapter and run validation self-tests."
+            }
+            Self::Upscaling => {
+                "Configure FidelityFX SDK upscaling backend, quality preset, sharpness, and frame pacing."
+            }
+            Self::ShaderCache => {
+                "Manage persistent SPIR-V shader and Vulkan pipeline caches stored on disk."
+            }
+            Self::WindowAudio => {
+                "Configure game viewport behavior, Performance HUD, audio output, and mouse capture."
+            }
+            Self::Controls => {
+                "Select keyboard controller presets and customize per-button bindings."
+            }
+            Self::ProfileUpdates => {
+                "Configure your offline user profile and check for portable Nyxia releases."
+            }
+        }
+    }
+}
+
 /// Active operation mode inside the `.szvd` packer tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackerMode {
@@ -220,6 +306,8 @@ pub(super) struct PendingRestartTarget {
 /// Main Nyxia application state shared between live `eframe` and headless PNG dumps.
 pub struct NyxiaApp {
     pub active_tab: Tab,
+    /// Active category selected inside the 2-pane Settings tab.
+    pub settings_section: SettingsSection,
     pub config: NyxiaConfig,
     pub config_status: ConfigStorageStatus,
     pub config_feedback: Option<Result<String, String>>,

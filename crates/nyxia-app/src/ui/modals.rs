@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use egui::{Align2, CornerRadius, Margin, ProgressBar, ScrollArea, Stroke, Vec2, Window};
+use egui::{
+    Align2, Color32, CornerRadius, Margin, Painter, Pos2, ProgressBar, Rect, ScrollArea, Stroke,
+    Ui, Vec2, Window,
+};
 use nyxia_hle::{
     GameSaveExportError, GameSaveInventory, ImportConflictPolicy, XGAMESAVE_DEFAULT_QUOTA_BYTES,
     browse_gamesave_root, clear_gamesave_root, delete_gamesave_container, export_loose_saves,
@@ -8,6 +11,7 @@ use nyxia_hle::{
 };
 use nyxia_vfs::{TitleVfs, VfsNodeKind};
 
+use super::widgets::primary_button;
 use super::{NyxiaApp, SaveManagerConfirmAction};
 use crate::artwork;
 use crate::config::DEFAULT_SAVE_SLOT_ID;
@@ -15,7 +19,7 @@ use crate::library::{self, LibraryEntry, format_count, format_iec_bytes};
 use crate::save_slots::{
     SaveRootSource, SaveSlotPaths, format_unix_timestamp_utc, resolve_slot_paths,
 };
-use crate::theme::{self, AnimatedButton, ButtonVariant, ThemePalette};
+use crate::theme::{self, ThemePalette};
 
 impl NyxiaApp {
     pub(super) fn open_inspect_modal(&mut self, entry: LibraryEntry) {
@@ -71,22 +75,22 @@ impl NyxiaApp {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         let (cover_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(72.0, 96.0), egui::Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(72.0, 108.0), egui::Sense::hover());
                         if let Some(tex) = cover_tex {
                             artwork::paint_cover_texture(ui, cover_rect, tex, palette);
                         } else {
                             artwork::paint_procedural_cover(ui, cover_rect, &entry, palette);
                         }
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                         ui.vertical(|ui| {
                             ui.label(
-                                theme::text_caption(entry.path.display().to_string())
+                                theme::text_mono_caption(entry.path.display().to_string())
                                     .color(palette.text_muted),
                             );
                             ui.add_space(6.0);
                             egui::Grid::new("inspect_grid")
                                 .num_columns(2)
-                                .spacing([16.0, 4.0])
+                                .spacing([18.0, 5.0])
                                 .show(ui, |ui| {
                                     ui.label(
                                         theme::text_caption("Kind").color(palette.text_secondary),
@@ -152,9 +156,7 @@ impl NyxiaApp {
                         });
                     });
 
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(6.0);
+                    modal_hairline(ui, palette);
 
                     // Interactive Virtual File Browser (TitleVfs::read_dir)
                     ui.horizontal(|ui| {
@@ -168,7 +170,7 @@ impl NyxiaApp {
                         } else {
                             format!("/{}", self.inspect_vfs_path)
                         };
-                        ui.label(theme::text_mono_value(crumb).color(palette.accent_bright));
+                        inset_mono_pill(ui, palette, &crumb, palette.accent_bright);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !self.inspect_vfs_path.is_empty()
                                 && ui
@@ -184,9 +186,12 @@ impl NyxiaApp {
                         });
                     });
 
-                    ui.add_space(4.0);
-                    theme::card_frame(palette)
-                        .inner_margin(Margin::same(8))
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(palette.bg_inset)
+                        .stroke(Stroke::new(1.0, palette.border_hairline))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(6))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             if let Some(err) = &self.inspect_vfs_err {
@@ -201,61 +206,35 @@ impl NyxiaApp {
                             } else {
                                 ScrollArea::vertical()
                                     .id_salt("inspect_vfs_scroll")
-                                    .max_height(180.0)
+                                    .max_height(184.0)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
                                         for item in &self.inspect_vfs_entries {
-                                            ui.horizontal(|ui| {
-                                                if item.kind == VfsNodeKind::Directory {
-                                                    if ui
-                                                        .add(
-                                                            AnimatedButton::new(
-                                                                format!("[DIR] {}", item.name),
-                                                                ButtonVariant::Custom {
-                                                                    fill: palette.bg_card_elevated,
-                                                                    hover_fill: palette.bg_hover,
-                                                                    active_fill: palette
-                                                                        .accent_soft_bg,
-                                                                    text: palette.accent_bright,
-                                                                    hover_text: palette.accent_soft,
-                                                                    border: palette.border_subtle,
-                                                                    hover_border: palette
-                                                                        .accent_bright,
-                                                                    base_stroke: 1.0,
-                                                                },
-                                                                palette,
-                                                            )
-                                                            .small(),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        nav_target = Some(item.path.clone());
-                                                    }
-                                                } else {
-                                                    ui.label(
-                                                        theme::text_caption(&item.name)
-                                                            .color(palette.text_primary),
-                                                    );
+                                            if item.kind == VfsNodeKind::Directory {
+                                                if paint_vfs_row(
+                                                    ui,
+                                                    palette,
+                                                    &item.name,
+                                                    "DIR",
+                                                    true,
+                                                    self.deterministic,
+                                                )
+                                                .clicked()
+                                                {
+                                                    nav_target = Some(item.path.clone());
                                                 }
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        let size_label = if item.kind
-                                                            == VfsNodeKind::Directory
-                                                        {
-                                                            "DIR".to_string()
-                                                        } else {
-                                                            format_iec_bytes(item.size)
-                                                        };
-                                                        ui.label(
-                                                            theme::text_mono_caption(size_label)
-                                                                .color(palette.text_muted),
-                                                        );
-                                                    },
+                                            } else {
+                                                let size_str = format_iec_bytes(item.size);
+                                                let _ = paint_vfs_row(
+                                                    ui,
+                                                    palette,
+                                                    &item.name,
+                                                    &size_str,
+                                                    false,
+                                                    self.deterministic,
                                                 );
-                                            });
+                                            }
                                         }
                                     });
                             }
@@ -436,35 +415,45 @@ impl NyxiaApp {
                     };
                     if is_persistent {
                         ui.label(theme::text_caption("·").color(palette.text_muted));
-                        ui.label(
-                            theme::text_mono_caption(slot_rel).color(palette.accent_bright),
-                        );
+                        inset_mono_pill(ui, palette, &slot_rel, palette.accent_bright);
                     }
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
-                // Slot selector pills
+                // Slot selector inside recessed segmented control
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         theme::text_caption("Inspect slot:").color(palette.text_secondary),
                     );
-                    for slot in &slots_snapshot {
-                        let is_selected = slot.id == selected_slot_id;
-                        let is_active = slot.id == self.config.game_saves.active_slot_id;
-                        let pill_text = if is_active {
-                            format!("{} (active)", slot.label)
-                        } else {
-                            slot.label.clone()
-                        };
-                        if ui
-                            .add(theme::animated_pill_button(&pill_text, is_selected, palette).small())
-                            .clicked()
-                            && !is_selected
-                        {
-                            switch_slot_id = Some(slot.id.clone());
-                        }
-                    }
+                    theme::segmented_frame(palette).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for slot in &slots_snapshot {
+                                let is_selected = slot.id == selected_slot_id;
+                                let is_active = slot.id == self.config.game_saves.active_slot_id;
+                                let pill_text = if is_active {
+                                    format!("{} (active)", slot.label)
+                                } else {
+                                    slot.label.clone()
+                                };
+                                if ui
+                                    .add(
+                                        theme::animated_segment_button(
+                                            &pill_text,
+                                            is_selected,
+                                            palette,
+                                        )
+                                        .small(),
+                                    )
+                                    .clicked()
+                                    && !is_selected
+                                {
+                                    switch_slot_id = Some(slot.id.clone());
+                                }
+                            }
+                        });
+                    });
                 });
 
                 if session_active {
@@ -604,8 +593,7 @@ impl NyxiaApp {
                             ui.horizontal(|ui| {
                                 let confirm_btn = match &pending {
                                     SaveManagerConfirmAction::ImportOccupiedSlot { .. } => {
-                                        theme::animated_accent_button(confirm_label, palette)
-                                            .small()
+                                        primary_button(confirm_label, palette).small()
                                     }
                                     _ => theme::animated_danger_button(confirm_label, palette)
                                         .small(),
@@ -633,9 +621,7 @@ impl NyxiaApp {
                     ui.label(theme::text_caption(msg).color(color));
                 }
 
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
+                modal_hairline(ui, palette);
 
                 // Inventory view
                 if !is_persistent {
@@ -837,14 +823,11 @@ impl NyxiaApp {
                                                                 && container.display_name
                                                                     != container.name
                                                             {
-                                                                ui.label(
-                                                                    theme::text_mono_caption(
-                                                                        format!(
-                                                                            "[{}]",
-                                                                            container.name
-                                                                        ),
-                                                                    )
-                                                                    .color(palette.text_muted),
+                                                                inset_mono_pill(
+                                                                    ui,
+                                                                    palette,
+                                                                    &container.name,
+                                                                    palette.text_muted,
                                                                 );
                                                             }
                                                             ui.label(
@@ -1210,4 +1193,157 @@ impl NyxiaApp {
             self.save_manager.pending_action = None;
         }
     }
+}
+
+fn modal_hairline(ui: &mut Ui, palette: &ThemePalette) {
+    ui.add_space(6.0);
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+        Stroke::new(1.0, palette.border_hairline),
+    );
+    ui.add_space(6.0);
+}
+
+fn inset_mono_pill(ui: &mut Ui, palette: &ThemePalette, text: &str, fg: Color32) {
+    egui::Frame::NONE
+        .fill(palette.bg_inset)
+        .stroke(Stroke::new(1.0, palette.border_hairline))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(theme::text_mono_caption(text).color(fg));
+        });
+}
+
+fn paint_vfs_row(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    name: &str,
+    right_meta: &str,
+    is_dir: bool,
+    deterministic: bool,
+) -> egui::Response {
+    let desired = Vec2::new(ui.available_width(), 24.0);
+    let sense = if is_dir {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(desired, sense);
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let t = if deterministic {
+            0.0
+        } else {
+            ui.ctx().animate_bool_with_time(resp.id, hovered, 0.12)
+        };
+        if t > 0.0 || hovered {
+            let fill = Color32::TRANSPARENT
+                .lerp_to_gamma(palette.bg_hover, if deterministic { 1.0 } else { t });
+            ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+        }
+
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 14.0, rect.center().y),
+            Vec2::splat(12.0),
+        );
+        if is_dir {
+            let icon_col = if palette.is_dark {
+                palette.accent_bright
+            } else {
+                palette.accent
+            };
+            paint_vfs_folder_icon(ui.painter(), icon_rect, icon_col);
+        } else {
+            paint_vfs_file_icon(ui.painter(), icon_rect, palette.text_muted);
+        }
+
+        let meta_galley =
+            egui::WidgetText::from(theme::text_mono_caption(right_meta).color(palette.text_muted))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Monospace,
+                );
+        let meta_x = rect.right() - 8.0 - meta_galley.size().x;
+        let name_left = rect.left() + 26.0;
+        let max_name_w = (meta_x - name_left - 10.0).max(40.0);
+
+        let name_col = if is_dir {
+            palette.text_primary
+        } else {
+            palette.text_secondary
+        };
+        let name_rt = if is_dir {
+            theme::text_caption(name).strong().color(name_col)
+        } else {
+            theme::text_caption(name).color(name_col)
+        };
+        let name_galley = egui::WidgetText::from(name_rt).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            max_name_w,
+            egui::TextStyle::Body,
+        );
+        ui.painter().galley(
+            Pos2::new(name_left, rect.center().y - name_galley.size().y * 0.5),
+            name_galley,
+            name_col,
+        );
+        ui.painter().galley(
+            Pos2::new(meta_x, rect.center().y - meta_galley.size().y * 0.5),
+            meta_galley,
+            palette.text_muted,
+        );
+    }
+
+    if is_dir && resp.hovered() {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn paint_vfs_folder_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.2, color);
+    let l = rect.left() + 0.5;
+    let r = rect.right() - 0.5;
+    let t = rect.top() + 1.5;
+    let b = rect.bottom() - 1.0;
+    let tab_x = l + rect.width() * 0.40;
+    let tab_y = t + 2.0;
+    painter.add(egui::Shape::closed_line(
+        vec![
+            Pos2::new(l, t),
+            Pos2::new(tab_x, t),
+            Pos2::new(tab_x + 1.5, tab_y),
+            Pos2::new(r, tab_y),
+            Pos2::new(r, b),
+            Pos2::new(l, b),
+        ],
+        stroke,
+    ));
+}
+
+fn paint_vfs_file_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.15, color);
+    let l = rect.left() + 2.0;
+    let r = rect.right() - 2.0;
+    let t = rect.top() + 1.0;
+    let b = rect.bottom() - 1.0;
+    let fold = 3.0;
+    painter.add(egui::Shape::closed_line(
+        vec![
+            Pos2::new(l, t),
+            Pos2::new(r - fold, t),
+            Pos2::new(r, t + fold),
+            Pos2::new(r, b),
+            Pos2::new(l, b),
+        ],
+        stroke,
+    ));
 }
