@@ -31,6 +31,7 @@ Nyxia's virtual filesystem (`TitleVfs`) also supports loose directories and raw 
 ### How do I manage the shader/pipeline cache or offline user profile?
 Open **Settings** inside `nyxia-app`:
 - **Shader & Pipeline Cache:** Toggle persistence on or off, inspect disk usage for both the compiled SPIR-V cache (`.spvcache` v3) and Vulkan `VkPipelineCache`, or clear them when no guest session is active. During live sessions, Nyxia automatically checkpoints `.spvcache` every 30 seconds and saves both caches on shutdown.
+- **Keeping `VkPipelineCache` warm across builds (Windows AMD):** AMD's Windows Vulkan driver hashes the case-sensitive executable basename into every `VkPipelineCache` entry key. Always keep the executable named exact lowercase `nyxia-app.exe`—if you archive multiple builds side-by-side, place each build in its own subdirectory (for example `builds/<tag>/nyxia-app.exe`) instead of renaming the `.exe` file, which would cause 0% cross-run hits and duplicate cache bloat.
 - **User Profile:** Customize the offline local gamertag (default `Nyxia User`) and synthetic XUID served to titles via `XUser`.
 - **Controls & Input Mapping:** Configure title-neutral keyboard-to-gamepad bindings (alongside automatic XInput / live `IGameInput` controller support).
 

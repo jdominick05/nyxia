@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use gantry_host::vkhost::{PipelineCacheInitStatus, PipelineCacheRejectReason};
 
-use crate::boot_summary::{PipelineCacheSummary, ends_with_path_separator, write_bytes_atomic};
+use crate::boot_summary::{
+    PipelineCacheSummary, VkPipelineFeedbackSummary, ends_with_path_separator, write_bytes_atomic,
+};
 
 /// Privacy-safe outcome of attempting to load a persistent `VkPipelineCache` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +87,75 @@ pub(crate) fn format_pipeline_cache_init_diagnostic(summary: &PipelineCacheSumma
     }
     line.push_str(&format!(" load_outcome={}", summary.load_outcome));
     line
+}
+
+/// PCI vendor ID for AMD GPUs.
+const AMD_PCI_VENDOR_ID: u32 = 0x1002;
+
+/// Expected lowercase Windows executable basename for `VkPipelineCache` key stability on AMD.
+const CANONICAL_WINDOWS_EXE_NAME: &str = "nyxia-app.exe";
+
+/// Minimum number of graphics pipelines with valid driver creation feedback before flagging a
+/// `0`-hit run against a retained `VkPipelineCache` as a possible key mismatch.
+const PIPELINE_CACHE_ZERO_HIT_MIN_GRAPHICS: u64 = 20;
+
+/// Fixed, privacy-safe warning emitted on Windows AMD when the executable basename differs from
+/// exact lowercase `nyxia-app.exe` while a non-empty `VkPipelineCache` is supplied.
+const AMD_NON_CANONICAL_EXE_BASENAME_WARNING: &str = "[nyxia-app] pipeline_cache warning: non-canonical executable basename on AMD; AMD's Windows Vulkan driver keys VkPipelineCache entries case-sensitively by executable basename, so names other than lowercase `nyxia-app.exe` miss and bloat the cache (archive builds in subdirectories such as `builds/<tag>/nyxia-app.exe`)";
+
+/// Return a privacy-safe startup warning when running on an AMD GPU with a non-empty
+/// `VkPipelineCache` and an executable basename other than exact lowercase `nyxia-app.exe`.
+///
+/// AMD's Windows Vulkan driver hashes the case-sensitive executable basename into every
+/// `VkPipelineCache` lookup key, causing 0% cross-run hits and duplicate cache bloat whenever the
+/// executable is renamed or cased differently. Never echoes the actual executable name or any host
+/// path.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn amd_exe_basename_pipeline_cache_warning(
+    vendor_id: u32,
+    supplied_bytes: usize,
+    exe_file_name: Option<&OsStr>,
+) -> Option<&'static str> {
+    if vendor_id != AMD_PCI_VENDOR_ID || supplied_bytes == 0 {
+        return None;
+    }
+    if exe_file_name == Some(OsStr::new(CANONICAL_WINDOWS_EXE_NAME)) {
+        return None;
+    }
+    Some(AMD_NON_CANONICAL_EXE_BASENAME_WARNING)
+}
+
+/// Inspect the current process executable basename on Windows and return a privacy-safe warning
+/// if running on an AMD GPU with a non-empty `VkPipelineCache` and a non-canonical basename.
+#[cfg(windows)]
+pub(crate) fn current_exe_amd_pipeline_cache_warning(
+    vendor_id: u32,
+    supplied_bytes: usize,
+) -> Option<&'static str> {
+    let exe_path = std::env::current_exe().ok();
+    let exe_file_name = exe_path.as_deref().and_then(Path::file_name);
+    amd_exe_basename_pipeline_cache_warning(vendor_id, supplied_bytes, exe_file_name)
+}
+
+/// Format a privacy-safe warning when a driver-retained `VkPipelineCache` reports `0` graphics
+/// pipeline cache hits across a significant batch of graphics pipeline creations.
+///
+/// Phrased as a *possible* key mismatch because an all-new workload against a retained cache can
+/// legitimately produce zero hits.
+pub(crate) fn format_pipeline_cache_zero_hit_warning(
+    driver_retained_data: Option<bool>,
+    feedback: &VkPipelineFeedbackSummary,
+) -> Option<String> {
+    if driver_retained_data != Some(true)
+        || feedback.feedback_valid_graphics < PIPELINE_CACHE_ZERO_HIT_MIN_GRAPHICS
+        || feedback.feedback_cache_hit_graphics != 0
+    {
+        return None;
+    }
+    Some(format!(
+        "[nyxia-app] pipeline_cache warning: possible VkPipelineCache key mismatch (driver_retained_data=true feedback_valid_graphics={} feedback_cache_hit_graphics=0); verify executable basename (`nyxia-app.exe` on Windows AMD) and driver cache environment variables",
+        feedback.feedback_valid_graphics,
+    ))
 }
 
 /// Target maximum serialized `VkPipelineCache` size in bytes (8 GiB).
@@ -1152,5 +1223,146 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn amd_exe_basename_warning_enforces_exact_lowercase_and_privacy() {
+        // Exact canonical lowercase basename on AMD with non-empty cache -> silent.
+        assert_eq!(
+            amd_exe_basename_pipeline_cache_warning(
+                AMD_PCI_VENDOR_ID,
+                4096,
+                Some(OsStr::new("nyxia-app.exe")),
+            ),
+            None
+        );
+
+        // Uppercase, mixed-case, and tag-suffixed basenames on AMD with non-empty cache -> warn
+        // with fixed string (never echoing the actual basename).
+        for bad_name in [
+            "NYXIA-APP.EXE",
+            "Nyxia-App.exe",
+            "nyxia-app-deadbeef.exe",
+            "custom-secret-runner.exe",
+        ] {
+            let warn = amd_exe_basename_pipeline_cache_warning(
+                AMD_PCI_VENDOR_ID,
+                4096,
+                Some(OsStr::new(bad_name)),
+            )
+            .unwrap_or_else(|| panic!("expected warning for {bad_name}"));
+            assert!(warn.contains("nyxia-app.exe"), "{warn}");
+            assert!(warn.contains("builds/<tag>/nyxia-app.exe"), "{warn}");
+            assert!(
+                !warn.contains(bad_name),
+                "warning must never echo actual basename {bad_name:?}: {warn}"
+            );
+        }
+
+        // Non-AMD vendors (NVIDIA, Intel) -> silent even with renamed executable.
+        for vendor_id in [0x10DE, 0x8086] {
+            assert_eq!(
+                amd_exe_basename_pipeline_cache_warning(
+                    vendor_id,
+                    4096,
+                    Some(OsStr::new("nyxia-app-deadbeef.exe")),
+                ),
+                None,
+                "vendor_id=0x{vendor_id:04X}"
+            );
+        }
+
+        // Empty or missing supplied cache -> silent even on AMD with renamed executable.
+        assert_eq!(
+            amd_exe_basename_pipeline_cache_warning(
+                AMD_PCI_VENDOR_ID,
+                0,
+                Some(OsStr::new("nyxia-app-deadbeef.exe")),
+            ),
+            None
+        );
+        assert_eq!(
+            amd_exe_basename_pipeline_cache_warning(AMD_PCI_VENDOR_ID, 0, None),
+            None
+        );
+
+        // Missing basename (`None`) on AMD with non-empty cache -> warn safely.
+        assert_eq!(
+            amd_exe_basename_pipeline_cache_warning(AMD_PCI_VENDOR_ID, 1, None),
+            Some(AMD_NON_CANONICAL_EXE_BASENAME_WARNING)
+        );
+
+        // Non-UTF-8 basename via OsStr on AMD with non-empty cache -> warn safely without panic.
+        #[cfg(unix)]
+        let non_utf8: OsString = {
+            use std::os::unix::ffi::OsStrExt;
+            OsStr::from_bytes(&[0x6E, 0x79, 0xFF, 0xFE]).to_os_string()
+        };
+        #[cfg(windows)]
+        let non_utf8: OsString = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0x006E, 0x0079, 0xD800])
+        };
+        assert_eq!(
+            amd_exe_basename_pipeline_cache_warning(
+                AMD_PCI_VENDOR_ID,
+                4096,
+                Some(non_utf8.as_os_str()),
+            ),
+            Some(AMD_NON_CANONICAL_EXE_BASENAME_WARNING)
+        );
+    }
+
+    #[test]
+    fn pipeline_cache_zero_hit_warning_enforces_retained_and_threshold() {
+        // Below graphics threshold (19 < 20) -> silent.
+        let below = VkPipelineFeedbackSummary {
+            feedback_valid_graphics: 19,
+            feedback_cache_hit_graphics: 0,
+            ..VkPipelineFeedbackSummary::default()
+        };
+        assert_eq!(
+            format_pipeline_cache_zero_hit_warning(Some(true), &below),
+            None
+        );
+
+        // Exact threshold (20 >= 20) with 0 graphics hits and retained data -> warn as *possible*.
+        let at_threshold = VkPipelineFeedbackSummary {
+            feedback_valid_graphics: 20,
+            feedback_cache_hit_graphics: 0,
+            feedback_valid_mesh: 50,
+            feedback_cache_hit_mesh: 12,
+            feedback_valid_compute: 100,
+            feedback_cache_hit_compute: 3,
+            ..VkPipelineFeedbackSummary::default()
+        };
+        let warn = format_pipeline_cache_zero_hit_warning(Some(true), &at_threshold)
+            .expect("expected warning at 20 valid graphics with 0 hits");
+        assert!(warn.contains("possible"), "{warn}");
+        assert!(warn.contains("driver_retained_data=true"), "{warn}");
+        assert!(warn.contains("feedback_valid_graphics=20"), "{warn}");
+        assert!(warn.contains("feedback_cache_hit_graphics=0"), "{warn}");
+        assert!(warn.contains("nyxia-app.exe"), "{warn}");
+
+        // Any graphics cache hit (> 0) -> silent.
+        let with_hit = VkPipelineFeedbackSummary {
+            feedback_valid_graphics: 20,
+            feedback_cache_hit_graphics: 1,
+            ..VkPipelineFeedbackSummary::default()
+        };
+        assert_eq!(
+            format_pipeline_cache_zero_hit_warning(Some(true), &with_hit),
+            None
+        );
+
+        // `driver_retained_data` is `None` or `Some(false)` -> silent even above threshold.
+        assert_eq!(
+            format_pipeline_cache_zero_hit_warning(None, &at_threshold),
+            None
+        );
+        assert_eq!(
+            format_pipeline_cache_zero_hit_warning(Some(false), &at_threshold),
+            None
+        );
     }
 }

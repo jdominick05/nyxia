@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::boot_summary::{BootFaultSummary, PipelineCacheSummary, VkPipelineFeedbackSummary};
 use crate::native_surface::{NativePresentStatus, present_mode_label};
+#[cfg(windows)]
+use crate::pipeline_cache::current_exe_amd_pipeline_cache_warning;
 use crate::pipeline_cache::{
     PipelineCacheInitInfo, PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
     UsageJournalSaver, format_pipeline_cache_init_diagnostic, format_shader_cache_load_diagnostic,
@@ -401,6 +403,16 @@ pub(super) fn run_session_thread(
                             eprintln!("{diag}");
                         }
                         push_log(&logs_for_cache, diag);
+                        #[cfg(windows)]
+                        if let Some(warn) = current_exe_amd_pipeline_cache_warning(
+                            vk_host.adapter_info().vendor_id,
+                            initial_bytes.len(),
+                        ) {
+                            if std::env::var_os("NYXIA_TRACE").is_none() {
+                                eprintln!("{warn}");
+                            }
+                            push_log(&logs_for_cache, warn);
+                        }
                         let logs_for_saver = Arc::clone(&logs_for_cache);
                         let mut saver = PipelineCacheSaver::for_vk_host_with_warn(
                             cache_path,
@@ -819,6 +831,7 @@ where
         cache_savers.set_usage(saver);
     }
     if let Some(vk_host) = vk_host {
+        cache_savers.set_logs(Arc::clone(logs));
         cache_savers.set_vk_pipeline_feedback_fn(move || {
             VkPipelineFeedbackSummary::from_metrics(vk_host.pipeline_metrics())
         });

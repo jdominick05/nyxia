@@ -9,6 +9,8 @@ mod usage_journal;
 pub(crate) use self::disk::{
     DiskCacheSnapshot, clear_disk_caches, format_bytes_human, inspect_disk_caches,
 };
+#[cfg(windows)]
+pub(crate) use self::load::current_exe_amd_pipeline_cache_warning;
 #[cfg(test)]
 pub(crate) use self::load::load_pipeline_cache_bytes;
 #[allow(unused_imports)]
@@ -18,8 +20,8 @@ pub(crate) use self::load::{
 };
 pub(crate) use self::load::{
     PipelineCacheLoadOutcome, format_pipeline_cache_init_diagnostic,
-    load_pipeline_cache_bytes_with_outcome, pipeline_cache_init_status_str,
-    pipeline_cache_reject_reason_str,
+    format_pipeline_cache_zero_hit_warning, load_pipeline_cache_bytes_with_outcome,
+    pipeline_cache_init_status_str, pipeline_cache_reject_reason_str,
 };
 #[allow(unused_imports)]
 pub(crate) use self::saver::{
