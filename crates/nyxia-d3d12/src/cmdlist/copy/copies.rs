@@ -1,0 +1,929 @@
+//! Buffer and texture copy handlers (`CopyBufferRegion`, `CopyTextureRegion`, `CopyResource`).
+
+use crate::resource::{DirtyState, DualDepthUavState, ID3D12Resource, ResourceHandle};
+use crate::trace::{
+    DepthUavSyncDiag, is_depth_or_typeless_texture, opaque_buffer_id, opaque_texture_id,
+    trace_cmdlist_copy, trace_depth_uav_sync_op,
+};
+use crate::types::{
+    D3D12_BOX, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, DXGI_FORMAT_B4G4R4A4_UNORM, unpack_b4g4r4a4_to_b8g8r8a8,
+};
+use gantry_host_api::command::{
+    BufferCopy, BufferRange, BufferTextureCopy, Extent3, Offset3, TextureCopy, TextureSubresource,
+};
+use gantry_host_api::resource::{
+    BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, TextureAspect,
+};
+use gantry_host_api::{CommandListId, GpuError, HostGpu};
+use std::ffi::c_void;
+use std::mem::align_of;
+use std::sync::Arc;
+
+use super::super::barriers::{
+    decode_d3d12_plane, default_subresource_extent, mark_dual_plane_dirty, mark_dual_range_dirty,
+    single_texture_subresource, sync_dual_plane_storage_to_depth, sync_dual_range_storage_to_depth,
+};
+use super::super::readback::PendingB4g4r4a4Readback;
+use super::super::recording::{Recording, ReplayOp};
+use super::super::{ID3D12GraphicsCommandList, ffi_read_aligned, ffi_read_opt_aligned};
+
+fn subresource_plane(rd: &D3D12_RESOURCE_DESC, subresource_index: u32) -> u32 {
+    let mips = u32::from(rd.mip_levels).max(1);
+    let layers = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(rd.depth_or_array_size).max(1)
+    };
+    decode_d3d12_plane(subresource_index, mips, layers)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_dual_subresource_storage_to_depth(
+    host: &dyn HostGpu,
+    rec: &mut Recording,
+    cmd: CommandListId,
+    dual: &DualDepthUavState,
+    sub: &TextureSubresource,
+    op_name: &'static str,
+    rd: &D3D12_RESOURCE_DESC,
+    after_depth_state: Option<ResourceState>,
+) {
+    let aspect = sub.subresource.aspect;
+    if matches!(aspect, TextureAspect::Depth | TextureAspect::Stencil) {
+        if let Some((storage_id, storage_fmt)) = dual.storage_for_aspect(aspect) {
+            sync_dual_plane_storage_to_depth(
+                host,
+                rec,
+                cmd,
+                dual,
+                aspect,
+                storage_id,
+                storage_fmt,
+                op_name,
+                rd,
+                sub.subresource.base_mip,
+                1,
+                sub.subresource.base_layer,
+                1,
+                after_depth_state,
+                None,
+            );
+        }
+    } else {
+        sync_dual_range_storage_to_depth(
+            host,
+            rec,
+            cmd,
+            dual,
+            op_name,
+            rd,
+            sub.subresource.base_mip,
+            1,
+            sub.subresource.base_layer,
+            1,
+            after_depth_state,
+            None,
+        );
+    }
+}
+
+nyxia_guest_fn! {
+pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_buffer_region(
+    this: *mut c_void,
+    dst_resource: *mut c_void,
+    dst_offset: u64,
+    src_resource: *mut c_void,
+    src_offset: u64,
+    num_bytes: u64,
+) {
+    // SAFETY: Valid command list and resource pointers.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        return;
+    };
+    // SAFETY: Valid `ID3D12Resource` pointers.
+    let (Some(dst), Some(src)) = (unsafe { ID3D12Resource::from_raw(dst_resource) }, unsafe {
+        ID3D12Resource::from_raw(src_resource)
+    }) else {
+        return;
+    };
+    let (ResourceHandle::Buffer(dst_buf), ResourceHandle::Buffer(src_buf)) =
+        (dst.state.inner.handle, src.state.inner.handle)
+    else {
+        return;
+    };
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    rec.end_pass_if_active(&*obj.state.host);
+    let Some(cmd) = rec.active_segment_id_pinned() else {
+        return;
+    };
+    let (Some(dst_off), Some(src_off)) = (
+        dst_offset.checked_add(dst.state.inner.host_buffer_offset()),
+        src_offset.checked_add(src.state.inner.host_buffer_offset()),
+    ) else {
+        rec.record_err_for("CopyBufferRegion", Err(GpuError::OutOfRange));
+        return;
+    };
+    let copy = BufferCopy::new(
+        BufferRange::new(src_buf, src_off, num_bytes),
+        dst_buf,
+        dst_off,
+    );
+    let r = obj.state.host.copy_buffer(cmd, &copy);
+    rec.record_op_for("CopyBufferRegion", r, ReplayOp::CopyBuffer(copy));
+}
+}
+nyxia_guest_fn! {
+pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
+    this: *mut c_void,
+    dst_loc: *const D3D12_TEXTURE_COPY_LOCATION,
+    dst_x: u32,
+    dst_y: u32,
+    dst_z: u32,
+    src_loc: *const D3D12_TEXTURE_COPY_LOCATION,
+    src_box: *const D3D12_BOX,
+) {
+    // SAFETY: Valid command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        return;
+    };
+    // Validate nullability and natural alignment of `dst_loc`, `src_loc`, and optional `src_box`
+    // before reading any of them, then copy each once into an owned value before resource
+    // resolution, taking the recording lock, or ending any active render pass.
+    // `src_box == NULL` remains valid and denotes a whole-subresource copy.
+    if dst_loc.is_null()
+        || !(dst_loc as usize).is_multiple_of(align_of::<D3D12_TEXTURE_COPY_LOCATION>())
+        || src_loc.is_null()
+        || !(src_loc as usize).is_multiple_of(align_of::<D3D12_TEXTURE_COPY_LOCATION>())
+        || (!src_box.is_null() && !(src_box as usize).is_multiple_of(align_of::<D3D12_BOX>()))
+    {
+        return;
+    }
+    // SAFETY: Non-null and natural alignment of `dst_loc`, `src_loc`, and any non-null `src_box`
+    // were validated above; each is copied once into an owned value.
+    let Some(dst) = (unsafe { ffi_read_aligned(dst_loc) }) else {
+        return;
+    };
+    // SAFETY: Validated non-null and aligned above.
+    let Some(src) = (unsafe { ffi_read_aligned(src_loc) }) else {
+        return;
+    };
+    // SAFETY: Validated null or aligned above.
+    let Some(src_box_val) = (unsafe { ffi_read_opt_aligned(src_box) }) else {
+        return;
+    };
+    if dst.resource.is_null()
+        || src.resource.is_null()
+        || !(dst.resource as usize).is_multiple_of(align_of::<ID3D12Resource>())
+        || !(src.resource as usize).is_multiple_of(align_of::<ID3D12Resource>())
+    {
+        return;
+    }
+    // SAFETY: Both resource pointers were checked non-null and aligned to `ID3D12Resource`.
+    let (Some(dst_res), Some(src_res)) =
+        (unsafe { ID3D12Resource::from_raw(dst.resource) }, unsafe {
+            ID3D12Resource::from_raw(src.resource)
+        })
+    else {
+        return;
+    };
+    let (box_extent, src_offset) = match src_box_val {
+        None => (None, Offset3::ZERO),
+        Some(b) => (
+            Some(Extent3::new(
+                b.right.saturating_sub(b.left),
+                b.bottom.saturating_sub(b.top),
+                b.back.saturating_sub(b.front).max(1),
+            )),
+            Offset3::new(b.left, b.top, b.front),
+        ),
+    };
+
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    rec.end_pass_if_active(&*obj.state.host);
+    let Some(cmd) = rec.active_segment_id_pinned() else {
+        return;
+    };
+
+    let emit_copy_trace = |rd: &crate::types::D3D12_RESOURCE_DESC,
+                           loc: &D3D12_TEXTURE_COPY_LOCATION,
+                           state: &'static str,
+                           sync_dir: &'static str| {
+        if is_depth_or_typeless_texture(rd.format, rd.flags) {
+            let subresource = if loc.ty == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
+                // SAFETY: `loc.ty == SUBRESOURCE_INDEX`.
+                unsafe { loc.u.subresource_index }
+            } else {
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+            };
+            trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                op: "CopyTextureRegion",
+                res_dxgi_fmt: rd.format,
+                res_flags: rd.flags,
+                subresource,
+                before: state,
+                after: state,
+                before_raw: 0,
+                after_raw: 0,
+                sync_dir,
+            });
+        }
+    };
+
+    match (
+        dst.ty,
+        dst_res.state.inner.handle,
+        src.ty,
+        src_res.state.inner.handle,
+    ) {
+        // Texture -> Buffer
+        (
+            D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            ResourceHandle::Buffer(buf_id),
+            D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            ResourceHandle::Texture { id: tex_id, format },
+        ) => {
+            // SAFETY: `src.ty == SUBRESOURCE_INDEX`.
+            let src_sub_index = unsafe { src.u.subresource_index };
+            let src_sub = single_texture_subresource(
+                tex_id,
+                format,
+                &src_res.state.inner.desc,
+                src_sub_index,
+                true,
+            );
+            if let Some(dual) = src_res.state.inner.dual_depth_uav.as_ref() {
+                sync_dual_subresource_storage_to_depth(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    dual,
+                    &src_sub,
+                    "CopyTextureRegion",
+                    &src_res.state.inner.desc,
+                    Some(ResourceState::CopySource),
+                );
+            }
+            emit_copy_trace(&dst_res.state.inner.desc, &dst, "CopyDest", "copy_dst");
+            emit_copy_trace(&src_res.state.inner.desc, &src, "CopySource", "copy_src");
+            // SAFETY: `dst.ty == PLACED_FOOTPRINT`.
+            let fp = unsafe { dst.u.placed_footprint };
+            let extent = box_extent.unwrap_or_else(|| {
+                Extent3::new(fp.width.max(1), fp.height.max(1), fp.depth.max(1))
+            });
+            let copy = if src_res.state.inner.desc.format == DXGI_FORMAT_B4G4R4A4_UNORM
+                && format == Format::B8G8R8A8Unorm
+            {
+                if extent.width == 0 || extent.height == 0 || extent.depth == 0 {
+                    return;
+                }
+                let Some(dst_row_bytes) = extent.width.checked_mul(2) else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                if fp.row_pitch < dst_row_bytes {
+                    rec.record_err_for(
+                        "CopyTextureRegion",
+                        Err(GpuError::InvalidArgument("row pitch is too small")),
+                    );
+                    return;
+                }
+                let fp_h = fp.height.max(extent.height);
+                let Some(dst_slice_pitch) = u64::from(fp.row_pitch).checked_mul(u64::from(fp_h))
+                else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let dst_origin_off = u64::from(dst_z)
+                    .checked_mul(dst_slice_pitch)
+                    .and_then(|v| {
+                        v.checked_add(u64::from(dst_y).checked_mul(u64::from(fp.row_pitch))?)
+                    })
+                    .and_then(|v| v.checked_add(u64::from(dst_x).checked_mul(2)?));
+                let Some(dst_base_off) = dst_origin_off.and_then(|v| fp.offset.checked_add(v))
+                else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let dst_span = u64::from(extent.depth - 1)
+                    .checked_mul(dst_slice_pitch)
+                    .and_then(|v| {
+                        v.checked_add(
+                            u64::from(extent.height - 1).checked_mul(u64::from(fp.row_pitch))?,
+                        )
+                    })
+                    .and_then(|v| v.checked_add(u64::from(dst_row_bytes)));
+                let Some(dst_end) = dst_span.and_then(|n| dst_base_off.checked_add(n)) else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                if dst_end > dst_res.state.inner.desc.width {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                }
+                let Some(host_dst_base_off) =
+                    dst_base_off.checked_add(dst_res.state.inner.host_buffer_offset())
+                else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let Some(staging_row_bytes) = extent.width.checked_mul(4) else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let Some(staging_row_pitch) =
+                    staging_row_bytes.checked_next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+                else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let Some(staging_slice_pitch) = staging_row_pitch.checked_mul(extent.height) else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let Some(staging_size) =
+                    u64::from(staging_slice_pitch).checked_mul(u64::from(extent.depth))
+                else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let staging_desc = BufferDesc::new(
+                    staging_size,
+                    BufferUsage {
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Readback);
+                let staging_id = match obj.state.host.create_buffer(&staging_desc) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        rec.record_err_for("CopyTextureRegion", Err(e));
+                        return;
+                    }
+                };
+                rec.scratch_buffers.push(staging_id);
+                rec.pending_b4g4r4a4_readbacks.push(PendingB4g4r4a4Readback {
+                    staging_id,
+                    staging_row_pitch,
+                    staging_slice_pitch,
+                    dst_res: Arc::clone(&dst_res.state.inner),
+                    dst_buf_id: buf_id,
+                    dst_base_off: host_dst_base_off,
+                    dst_row_pitch: fp.row_pitch,
+                    dst_slice_pitch,
+                    extent,
+                });
+                BufferTextureCopy {
+                    buffer: staging_id,
+                    buffer_offset: 0,
+                    row_pitch: staging_row_pitch,
+                    slice_pitch: staging_slice_pitch,
+                    texture: src_sub.at(src_offset),
+                    extent,
+                }
+            } else {
+                let Some(buffer_offset) =
+                    fp.offset.checked_add(dst_res.state.inner.host_buffer_offset())
+                else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let slice_pitch = fp.row_pitch.saturating_mul(extent.height);
+                BufferTextureCopy {
+                    buffer: buf_id,
+                    buffer_offset,
+                    row_pitch: fp.row_pitch,
+                    slice_pitch,
+                    texture: src_sub.at(src_offset),
+                    extent,
+                }
+            };
+            let r = obj.state.host.copy_texture_to_buffer(cmd, &copy);
+            rec.record_op_for(
+                "CopyTextureRegion",
+                r,
+                ReplayOp::CopyTextureToBuffer(copy),
+            );
+            trace_cmdlist_copy(
+                "CopyTextureRegion",
+                "tex_to_buf",
+                opaque_texture_id(tex_id),
+                opaque_buffer_id(buf_id),
+                u64::from(extent.width),
+                extent.height,
+                extent.depth,
+            );
+        }
+        // Buffer -> Texture
+        (
+            D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            ResourceHandle::Texture { id: tex_id, format },
+            D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            ResourceHandle::Buffer(buf_id),
+        ) => {
+            // SAFETY: `dst.ty == SUBRESOURCE_INDEX`.
+            let dst_sub_index = unsafe { dst.u.subresource_index };
+            let dst_sub = single_texture_subresource(
+                tex_id,
+                format,
+                &dst_res.state.inner.desc,
+                dst_sub_index,
+                true,
+            );
+            if let Some(dual) = dst_res.state.inner.dual_depth_uav.as_ref() {
+                sync_dual_subresource_storage_to_depth(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    dual,
+                    &dst_sub,
+                    "CopyTextureRegion",
+                    &dst_res.state.inner.desc,
+                    Some(ResourceState::CopyDest),
+                );
+            }
+            emit_copy_trace(&dst_res.state.inner.desc, &dst, "CopyDest", "copy_dst");
+            emit_copy_trace(&src_res.state.inner.desc, &src, "CopySource", "copy_src");
+            // SAFETY: `src.ty == PLACED_FOOTPRINT`.
+            let fp = unsafe { src.u.placed_footprint };
+            let extent = box_extent.unwrap_or_else(|| {
+                Extent3::new(fp.width.max(1), fp.height.max(1), fp.depth.max(1))
+            });
+            let copy = if dst_res.state.inner.desc.format == DXGI_FORMAT_B4G4R4A4_UNORM
+                && format == Format::B8G8R8A8Unorm
+            {
+                if extent.width == 0 || extent.height == 0 || extent.depth == 0 {
+                    return;
+                }
+                let Some(src_row_bytes) = extent.width.checked_mul(2) else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                if fp.row_pitch < src_row_bytes {
+                    rec.record_err_for(
+                        "CopyTextureRegion",
+                        Err(GpuError::InvalidArgument("row pitch is too small")),
+                    );
+                    return;
+                }
+                let Some(dst_row_bytes) = extent.width.checked_mul(4) else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let Some(dst_row_pitch) =
+                    dst_row_bytes.checked_next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+                else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let Some(dst_slice_pitch) = dst_row_pitch.checked_mul(extent.height) else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let Some(staging_size) =
+                    u64::from(dst_slice_pitch).checked_mul(u64::from(extent.depth))
+                else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let fp_h = fp.height.max(extent.height);
+                let Some(src_slice_pitch) = u64::from(fp.row_pitch).checked_mul(u64::from(fp_h))
+                else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let src_origin_off = u64::from(src_offset.z)
+                    .checked_mul(src_slice_pitch)
+                    .and_then(|v| {
+                        v.checked_add(u64::from(src_offset.y).checked_mul(u64::from(fp.row_pitch))?)
+                    })
+                    .and_then(|v| v.checked_add(u64::from(src_offset.x).checked_mul(2)?));
+                let Some(src_base_off) = src_origin_off
+                    .and_then(|v| fp.offset.checked_add(v))
+                    .and_then(|v| v.checked_add(src_res.state.inner.host_buffer_offset()))
+                else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let src_span = u64::from(extent.depth - 1)
+                    .checked_mul(src_slice_pitch)
+                    .and_then(|v| {
+                        v.checked_add(
+                            u64::from(extent.height - 1).checked_mul(u64::from(fp.row_pitch))?,
+                        )
+                    })
+                    .and_then(|v| v.checked_add(u64::from(src_row_bytes)));
+                let Some(src_span) = src_span.filter(|&n| usize::try_from(n).is_ok()) else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                // Flush any persistently mapped CPU shadow writes into the host buffer first.
+                let _ = src_res.state.inner.flush_upload_if_mapped();
+                let mut src_bytes = vec![0u8; src_span as usize];
+                let read_res = obj
+                    .state
+                    .host
+                    .map_buffer(buf_id, src_base_off, src_span)
+                    .and_then(|mut mapped| {
+                        let r = mapped.read(0, &mut src_bytes);
+                        obj.state.host.unmap_buffer(mapped);
+                        r
+                    });
+                if let Err(e) = read_res {
+                    rec.record_err_for("CopyTextureRegion", Err(e));
+                    return;
+                }
+                let staging_desc = BufferDesc::new(
+                    staging_size,
+                    BufferUsage {
+                        copy_source: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload);
+                let staging_id = match obj.state.host.create_buffer(&staging_desc) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        rec.record_err_for("CopyTextureRegion", Err(e));
+                        return;
+                    }
+                };
+                let mut dst_row = vec![0u8; dst_row_bytes as usize];
+                let write_res = obj
+                    .state
+                    .host
+                    .map_buffer(staging_id, 0, staging_size)
+                    .and_then(|mut mapped| {
+                        let mut r = Ok(());
+                        'outer: for z in 0..u64::from(extent.depth) {
+                            for y in 0..u64::from(extent.height) {
+                                let src_off = (z * src_slice_pitch + y * u64::from(fp.row_pitch))
+                                    as usize;
+                                let src_end = src_off + src_row_bytes as usize;
+                                unpack_b4g4r4a4_to_b8g8r8a8(
+                                    &src_bytes[src_off..src_end],
+                                    &mut dst_row,
+                                );
+                                let dst_off =
+                                    z * u64::from(dst_slice_pitch) + y * u64::from(dst_row_pitch);
+                                if let Err(e) = mapped.write(dst_off, &dst_row) {
+                                    r = Err(e);
+                                    break 'outer;
+                                }
+                            }
+                        }
+                        obj.state.host.unmap_buffer(mapped);
+                        r
+                    });
+                if let Err(e) = write_res {
+                    obj.state.host.destroy_buffer(staging_id);
+                    rec.record_err_for("CopyTextureRegion", Err(e));
+                    return;
+                }
+                rec.scratch_buffers.push(staging_id);
+                BufferTextureCopy {
+                    buffer: staging_id,
+                    buffer_offset: 0,
+                    row_pitch: dst_row_pitch,
+                    slice_pitch: dst_slice_pitch,
+                    texture: dst_sub.at(Offset3::new(dst_x, dst_y, dst_z)),
+                    extent,
+                }
+            } else {
+                let Some(buffer_offset) =
+                    fp.offset.checked_add(src_res.state.inner.host_buffer_offset())
+                else {
+                    rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
+                    return;
+                };
+                let slice_pitch = fp.row_pitch.saturating_mul(extent.height);
+                BufferTextureCopy {
+                    buffer: buf_id,
+                    buffer_offset,
+                    row_pitch: fp.row_pitch,
+                    slice_pitch,
+                    texture: dst_sub.at(Offset3::new(dst_x, dst_y, dst_z)),
+                    extent,
+                }
+            };
+            let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
+            rec.record_op_for(
+                "CopyTextureRegion",
+                r,
+                ReplayOp::CopyBufferToTexture(copy),
+            );
+            trace_cmdlist_copy(
+                "CopyTextureRegion",
+                "buf_to_tex",
+                opaque_buffer_id(buf_id),
+                opaque_texture_id(tex_id),
+                u64::from(extent.width),
+                extent.height,
+                extent.depth,
+            );
+            if let Some(dual) = dst_res.state.inner.dual_depth_uav.as_ref() {
+                let dst_aspect = dst_sub.subresource.aspect;
+                if matches!(dst_aspect, TextureAspect::Depth | TextureAspect::Stencil) {
+                    mark_dual_plane_dirty(
+                        dual,
+                        dst_aspect,
+                        dst_sub.subresource.base_mip,
+                        1,
+                        dst_sub.subresource.base_layer,
+                        1,
+                        DirtyState::DepthDirty,
+                        Some(ResourceState::CopyDest),
+                        None,
+                    );
+                } else {
+                    mark_dual_range_dirty(
+                        dual,
+                        dst_sub.subresource.base_mip,
+                        1,
+                        dst_sub.subresource.base_layer,
+                        1,
+                        DirtyState::DepthDirty,
+                        Some(ResourceState::CopyDest),
+                        None,
+                    );
+                }
+            }
+        }
+        // Texture -> Texture
+        (
+            D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            ResourceHandle::Texture {
+                id: dst_tex,
+                format: dst_fmt,
+            },
+            D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            ResourceHandle::Texture {
+                id: src_tex,
+                format: src_fmt,
+            },
+        ) => {
+            // SAFETY: both `dst.ty` and `src.ty` are `SUBRESOURCE_INDEX`.
+            let dst_sub_index = unsafe { dst.u.subresource_index };
+            let src_sub_index = unsafe { src.u.subresource_index };
+            let dst_plane = subresource_plane(&dst_res.state.inner.desc, dst_sub_index);
+            let src_plane = subresource_plane(&src_res.state.inner.desc, src_sub_index);
+            let split_aspect =
+                src_fmt.has_stencil() != dst_fmt.has_stencil() || src_plane > 0 || dst_plane > 0;
+            let dst_sub = single_texture_subresource(
+                dst_tex,
+                dst_fmt,
+                &dst_res.state.inner.desc,
+                dst_sub_index,
+                split_aspect,
+            );
+            let src_sub = single_texture_subresource(
+                src_tex,
+                src_fmt,
+                &src_res.state.inner.desc,
+                src_sub_index,
+                split_aspect,
+            );
+            if let Some(dual) = src_res.state.inner.dual_depth_uav.as_ref() {
+                sync_dual_subresource_storage_to_depth(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    dual,
+                    &src_sub,
+                    "CopyTextureRegion",
+                    &src_res.state.inner.desc,
+                    Some(ResourceState::CopySource),
+                );
+            }
+            if let Some(dual) = dst_res.state.inner.dual_depth_uav.as_ref() {
+                sync_dual_subresource_storage_to_depth(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    dual,
+                    &dst_sub,
+                    "CopyTextureRegion",
+                    &dst_res.state.inner.desc,
+                    Some(ResourceState::CopyDest),
+                );
+            }
+            emit_copy_trace(&dst_res.state.inner.desc, &dst, "CopyDest", "copy_dst");
+            emit_copy_trace(&src_res.state.inner.desc, &src, "CopySource", "copy_src");
+            let extent = box_extent.unwrap_or_else(|| {
+                default_subresource_extent(&src_res.state.inner.desc, src_sub.subresource.base_mip)
+            });
+            let copy = TextureCopy {
+                src: src_sub.at(src_offset),
+                dst: dst_sub.at(Offset3::new(dst_x, dst_y, dst_z)),
+                extent,
+            };
+            let r = obj.state.host.copy_texture(cmd, &copy);
+            rec.record_op_for("CopyTextureRegion", r, ReplayOp::CopyTexture(copy));
+            trace_cmdlist_copy(
+                "CopyTextureRegion",
+                "tex_to_tex",
+                opaque_texture_id(src_tex),
+                opaque_texture_id(dst_tex),
+                u64::from(extent.width),
+                extent.height,
+                extent.depth,
+            );
+            if let Some(dual) = dst_res.state.inner.dual_depth_uav.as_ref() {
+                let dst_aspect = dst_sub.subresource.aspect;
+                if matches!(dst_aspect, TextureAspect::Depth | TextureAspect::Stencil) {
+                    mark_dual_plane_dirty(
+                        dual,
+                        dst_aspect,
+                        dst_sub.subresource.base_mip,
+                        1,
+                        dst_sub.subresource.base_layer,
+                        1,
+                        DirtyState::DepthDirty,
+                        Some(ResourceState::CopyDest),
+                        None,
+                    );
+                } else {
+                    mark_dual_range_dirty(
+                        dual,
+                        dst_sub.subresource.base_mip,
+                        1,
+                        dst_sub.subresource.base_layer,
+                        1,
+                        DirtyState::DepthDirty,
+                        Some(ResourceState::CopyDest),
+                        None,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+}
+
+nyxia_guest_fn! {
+pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
+    this: *mut c_void,
+    dst_resource: *mut c_void,
+    src_resource: *mut c_void,
+) {
+    // SAFETY: Valid command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        return;
+    };
+    // SAFETY: Valid `ID3D12Resource` pointers.
+    let (Some(dst), Some(src)) = (unsafe { ID3D12Resource::from_raw(dst_resource) }, unsafe {
+        ID3D12Resource::from_raw(src_resource)
+    }) else {
+        return;
+    };
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    rec.end_pass_if_active(&*obj.state.host);
+    let Some(cmd) = rec.active_segment_id_pinned() else {
+        return;
+    };
+    match (dst.state.inner.handle, src.state.inner.handle) {
+        (ResourceHandle::Buffer(dst_buf), ResourceHandle::Buffer(src_buf)) => {
+            let size = dst.state.inner.desc.width.min(src.state.inner.desc.width);
+            let dst_off = dst.state.inner.host_buffer_offset();
+            let src_off = src.state.inner.host_buffer_offset();
+            if dst_off.checked_add(size).is_none() || src_off.checked_add(size).is_none() {
+                rec.record_err_for("CopyResource", Err(GpuError::OutOfRange));
+                return;
+            }
+            let copy = BufferCopy::new(BufferRange::new(src_buf, src_off, size), dst_buf, dst_off);
+            let r = obj.state.host.copy_buffer(cmd, &copy);
+            rec.record_op_for("CopyResource", r, ReplayOp::CopyBuffer(copy));
+            trace_cmdlist_copy(
+                "CopyResource",
+                "buf_to_buf",
+                opaque_buffer_id(src_buf),
+                opaque_buffer_id(dst_buf),
+                size,
+                1,
+                1,
+            );
+        }
+        (
+            ResourceHandle::Texture {
+                id: dst_tex,
+                format: dst_fmt,
+            },
+            ResourceHandle::Texture {
+                id: src_tex,
+                format: src_fmt,
+            },
+        ) => {
+            if let Some(dual) = src.state.inner.dual_depth_uav.as_ref() {
+                sync_dual_range_storage_to_depth(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    dual,
+                    "CopyResource",
+                    &src.state.inner.desc,
+                    0,
+                    dual.mip_levels,
+                    0,
+                    dual.depth_or_array,
+                    Some(ResourceState::CopySource),
+                    None,
+                );
+            }
+            if let Some(dual) = dst.state.inner.dual_depth_uav.as_ref() {
+                sync_dual_range_storage_to_depth(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    dual,
+                    "CopyResource",
+                    &dst.state.inner.desc,
+                    0,
+                    dual.mip_levels,
+                    0,
+                    dual.depth_or_array,
+                    Some(ResourceState::CopyDest),
+                    None,
+                );
+            }
+            if is_depth_or_typeless_texture(dst.state.inner.desc.format, dst.state.inner.desc.flags)
+            {
+                trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                    op: "CopyResource",
+                    res_dxgi_fmt: dst.state.inner.desc.format,
+                    res_flags: dst.state.inner.desc.flags,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    before: "CopyDest",
+                    after: "CopyDest",
+                    before_raw: 0,
+                    after_raw: 0,
+                    sync_dir: "copy_dst",
+                });
+            }
+            if is_depth_or_typeless_texture(src.state.inner.desc.format, src.state.inner.desc.flags)
+            {
+                trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                    op: "CopyResource",
+                    res_dxgi_fmt: src.state.inner.desc.format,
+                    res_flags: src.state.inner.desc.flags,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    before: "CopySource",
+                    after: "CopySource",
+                    before_raw: 0,
+                    after_raw: 0,
+                    sync_dir: "copy_src",
+                });
+            }
+            let extent = Extent3::new(
+                src.state.inner.desc.width as u32,
+                src.state.inner.desc.height,
+                u32::from(src.state.inner.desc.depth_or_array_size).max(1),
+            );
+            let copy = TextureCopy {
+                src: TextureSubresource::whole(src_tex, src_fmt.aspect()),
+                dst: TextureSubresource::whole(dst_tex, dst_fmt.aspect()),
+                extent,
+            };
+            let r = obj.state.host.copy_texture(cmd, &copy);
+            rec.record_op_for("CopyResource", r, ReplayOp::CopyTexture(copy));
+            trace_cmdlist_copy(
+                "CopyResource",
+                "tex_to_tex",
+                opaque_texture_id(src_tex),
+                opaque_texture_id(dst_tex),
+                u64::from(extent.width),
+                extent.height,
+                extent.depth,
+            );
+            if let Some(dual) = dst.state.inner.dual_depth_uav.as_ref() {
+                mark_dual_range_dirty(
+                    dual,
+                    0,
+                    dual.mip_levels,
+                    0,
+                    dual.depth_or_array,
+                    DirtyState::DepthDirty,
+                    Some(ResourceState::CopyDest),
+                    None,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+}
