@@ -392,6 +392,14 @@ fn analyze_psb_core(
         int32_types.get(&ty)?;
         Some(raw)
     };
+    let const_shift_amount = |id: u32| -> Option<u64> {
+        if let Some(v) = const_u32_val(id) {
+            return Some(u64::from(v));
+        }
+        let &(ty, raw) = const_u64_words.get(&id)?;
+        int64_types.get(&ty)?;
+        Some(raw)
+    };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct ParamSink {
@@ -551,6 +559,11 @@ fn analyze_psb_core(
             let mut local_stores: HashMap<u32, Vec<u32>> = HashMap::new();
             let mut fn_undef_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
             let mut fn_const_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            // Map `res_id -> src_id` for 64-bit `OpShiftLeftLogical(src, 16)` instructions so
+            // `OpShiftRightArithmetic(res_id, 16)` recognizes `gfx10-spv`'s exact canonical 48-bit
+            // sign-extension idiom `((addr << 16) >>a 16)` while keeping standalone `<< 16` and
+            // arbitrary arithmetic right shifts unrooted.
+            let mut shl16_u64_src: HashMap<u32, u32> = HashMap::new();
 
             for (p_idx, &(p_ty, p_id)) in func.params.iter().enumerate() {
                 val_types.insert(p_id, p_ty);
@@ -695,6 +708,13 @@ fn analyze_psb_core(
                         if matches!(inst.opcode, OP_I_ADD_CARRY | OP_I_SUB_BORROW) && ops.len() >= 2
                         {
                             carry_struct_vals.insert(ops[1]);
+                        }
+                        if inst.opcode == OP_SHIFT_LEFT_LOGICAL
+                            && ops.len() == 4
+                            && int64_types.contains_key(&ops[0])
+                            && const_shift_amount(ops[3]) == Some(16)
+                        {
+                            shl16_u64_src.insert(ops[1], ops[2]);
                         }
                     }
                     _ => {}
@@ -872,12 +892,32 @@ fn analyze_psb_core(
                                 next_val = Some((ops[1], src_o));
                             }
                         }
-                        OP_SHIFT_LEFT_LOGICAL
-                        | OP_SHIFT_RIGHT_LOGICAL
-                        | OP_SHIFT_RIGHT_ARITHMETIC
-                            if ops.len() == 4 =>
-                        {
-                            next_val = Some((ops[1], origin_of(&origins, ops[2])));
+                        OP_SHIFT_LEFT_LOGICAL | OP_SHIFT_RIGHT_LOGICAL if ops.len() == 4 => {
+                            let shift = const_shift_amount(ops[3]);
+                            let o = if shift == Some(0)
+                                || (shift == Some(32) && int64_types.contains_key(&ops[0]))
+                            {
+                                origin_of(&origins, ops[2])
+                            } else {
+                                AddrOrigin::UNROOTED
+                            };
+                            next_val = Some((ops[1], o));
+                        }
+                        OP_SHIFT_RIGHT_ARITHMETIC if ops.len() == 4 => {
+                            let o = if const_shift_amount(ops[3]) == Some(0) {
+                                origin_of(&origins, ops[2])
+                            } else if int64_types.contains_key(&ops[0])
+                                && const_shift_amount(ops[3]) == Some(16)
+                                && let Some(&src) = shl16_u64_src.get(&ops[2])
+                            {
+                                // Preserve provenance across the exact 48-bit canonical
+                                // sign-extension pair `((addr << 16) >>a 16)` emitted by
+                                // `gfx10-spv` for V# buffer and heap base addresses.
+                                origin_of(&origins, src)
+                            } else {
+                                AddrOrigin::UNROOTED
+                            };
+                            next_val = Some((ops[1], o));
                         }
                         OP_I_ADD | OP_I_SUB | OP_I_ADD_CARRY | OP_I_SUB_BORROW
                             if ops.len() == 4 =>

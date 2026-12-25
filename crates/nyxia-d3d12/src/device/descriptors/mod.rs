@@ -33,5 +33,5 @@ pub(super) use resolve::{
 pub(super) use sampler::{dev_create_sampler, dev_create_sampler2};
 pub(super) use views::{
     dev_create_constant_buffer_view, dev_create_depth_stencil_view, dev_create_render_target_view,
-    dev_create_shader_resource_view, dev_create_unordered_access_view,
+    dev_create_shader_resource_view, dev_create_unordered_access_view, is_valid_rtas_srv_location,
 };

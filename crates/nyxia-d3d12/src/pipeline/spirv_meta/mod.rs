@@ -8,6 +8,9 @@ mod provenance;
 mod psb_analysis;
 mod va_table_guard;
 
+#[cfg(test)]
+mod tests;
+
 pub use entry::{
     ComputeSpirvMeta, GraphicsSpirvMeta, parse_compute_spirv_meta,
     parse_compute_spirv_meta_with_roots, parse_spirv_unbounded_psb_bitcast,

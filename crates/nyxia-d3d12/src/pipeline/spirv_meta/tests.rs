@@ -1,0 +1,770 @@
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
+use gantry_host_api::descriptor::DescriptorKind;
+use gantry_host_api::pipeline::TableRange;
+
+use super::{
+    FssmVaRewriteOutcome, parse_compute_spirv_meta_with_roots, rewrite_fssm_compute_va_table,
+};
+use crate::root_sig::RootParamMeta;
+
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+const OP_EXTENSION: u32 = 10;
+const OP_MEMORY_MODEL: u32 = 14;
+const OP_ENTRY_POINT: u32 = 15;
+const OP_EXECUTION_MODE: u32 = 16;
+const OP_CAPABILITY: u32 = 17;
+const OP_TYPE_VOID: u32 = 19;
+const OP_TYPE_INT: u32 = 21;
+const OP_TYPE_VECTOR: u32 = 23;
+const OP_TYPE_STRUCT: u32 = 30;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_TYPE_FUNCTION: u32 = 33;
+const OP_CONSTANT: u32 = 43;
+const OP_FUNCTION: u32 = 54;
+const OP_FUNCTION_END: u32 = 56;
+const OP_VARIABLE: u32 = 59;
+const OP_LOAD: u32 = 61;
+const OP_STORE: u32 = 62;
+const OP_ACCESS_CHAIN: u32 = 65;
+const OP_DECORATE: u32 = 71;
+const OP_MEMBER_DECORATE: u32 = 72;
+const OP_COMPOSITE_EXTRACT: u32 = 81;
+const OP_U_CONVERT: u32 = 113;
+const OP_CONVERT_U_TO_PTR: u32 = 120;
+const OP_I_ADD: u32 = 128;
+const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
+const OP_SHIFT_RIGHT_ARITHMETIC: u32 = 195;
+const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
+const OP_BITWISE_OR: u32 = 197;
+const OP_BITWISE_AND: u32 = 199;
+const OP_LABEL: u32 = 248;
+const OP_RETURN: u32 = 253;
+
+const CAP_SHADER: u32 = 1;
+const CAP_INT64: u32 = 11;
+const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
+const ADDR_MODEL_PHYSICAL_STORAGE_BUFFER64: u32 = 5348;
+const MEM_MODEL_GLSL450: u32 = 1;
+const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+const SC_PUSH_CONSTANT: u32 = 9;
+const SC_PSB: u32 = 5349;
+const DEC_BLOCK: u32 = 2;
+const DEC_OFFSET: u32 = 35;
+const MEM_ACCESS_ALIGNED: u32 = 2;
+
+fn emit_inst(dst: &mut Vec<u32>, op: u32, ops: &[u32]) {
+    dst.push((((ops.len() + 1) as u32) << 16) | (op & 0xFFFF));
+    dst.extend_from_slice(ops);
+}
+
+fn emit_str_words(s: &str) -> Vec<u32> {
+    let mut bytes = s.as_bytes().to_vec();
+    bytes.push(0);
+    while !bytes.len().is_multiple_of(4) {
+        bytes.push(0);
+    }
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    debug_assert!(remainder.is_empty());
+    chunks.iter().map(|&c| u32::from_le_bytes(c)).collect()
+}
+
+fn validate_spirv_if_available(label: &str, words: &[u32]) {
+    let mut cmd = Command::new("spirv-val");
+    cmd.args(["--target-env", "vulkan1.3", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(&bytes)
+        .expect("write spirv");
+    let out = child.wait_with_output().expect("wait spirv-val");
+    assert!(
+        out.status.success(),
+        "spirv-val failed for {label}:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn table_and_uav_root_params() -> Vec<RootParamMeta> {
+    vec![
+        RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+        },
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+    ]
+}
+
+/// Helper building a valid Vulkan 1.3 `GLCompute` SPIR-V module with:
+/// - PushConstant block `{ uvec2 table_ptr @ 0, uvec4 uav_desc @ 16 }`
+/// - Standard integer/pointer types and constants
+/// - A caller-supplied closure that emits the body instructions computing a `u64` address
+///   (stored into `load_addr_id`) and optionally reading `table_ptr` / `uav_desc` words,
+///   then loads a `u32` via `OpConvertUToPtr` -> `OpLoad` and writes it to `uav_desc` so
+///   every instruction stays live and `spirv-val --target-env vulkan1.3` validates cleanly.
+fn build_shift_test_module(
+    emit_addr: impl FnOnce(&mut Vec<u32>, &ShiftModuleIds) -> u32,
+) -> Vec<u32> {
+    let ids = ShiftModuleIds {
+        ty_u32: 2,
+        ty_u64: 3,
+        ty_v2u32: 4,
+        ty_v4u32: 5,
+        ty_ptr_psb_u32: 11,
+        c_u32_0: 20,
+        c_u32_1: 21,
+        c_u32_5: 22,
+        c_u32_8: 23,
+        c_u32_16: 31,
+        c_u32_32: 24,
+        c_u32_0x3f: 25,
+        c_u64_0: 26,
+        c_u64_4: 27,
+        c_u64_8: 28,
+        c_u64_32: 29,
+        c_u64_0x30: 30,
+        table_base_u64: 50,
+        uav_base_u64: 51,
+        uav_lo: 52,
+        uav_hi: 53,
+        table_w0: 54,
+        table_w1: 55,
+        table_addr_u64: 56,
+        next_id: 100,
+    };
+
+    let mut w = vec![SPIRV_MAGIC, 0x0001_0500, 0, 200, 0];
+
+    emit_inst(&mut w, OP_CAPABILITY, &[CAP_SHADER]);
+    emit_inst(&mut w, OP_CAPABILITY, &[CAP_INT64]);
+    emit_inst(
+        &mut w,
+        OP_CAPABILITY,
+        &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES],
+    );
+    emit_inst(
+        &mut w,
+        OP_EXTENSION,
+        &emit_str_words("SPV_KHR_physical_storage_buffer"),
+    );
+    emit_inst(
+        &mut w,
+        OP_MEMORY_MODEL,
+        &[ADDR_MODEL_PHYSICAL_STORAGE_BUFFER64, MEM_MODEL_GLSL450],
+    );
+
+    let main_fn = 1u32;
+    let pc_var = 35u32;
+    let mut ep = vec![EXEC_MODEL_GL_COMPUTE, main_fn];
+    ep.extend(emit_str_words("main"));
+    ep.push(pc_var);
+    emit_inst(&mut w, OP_ENTRY_POINT, &ep);
+    emit_inst(
+        &mut w,
+        OP_EXECUTION_MODE,
+        &[main_fn, EXEC_MODE_LOCAL_SIZE, 1, 1, 1],
+    );
+
+    // Annotations
+    let ty_root = 6u32;
+    emit_inst(&mut w, OP_DECORATE, &[ty_root, DEC_BLOCK]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 0, DEC_OFFSET, 0]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 1, DEC_OFFSET, 16]);
+
+    // Types
+    let ty_void = 10u32;
+    let ty_fn = 12u32;
+    let ty_ptr_pc_root = 7u32;
+    let ty_ptr_pc_v2 = 8u32;
+    let ty_ptr_pc_v4 = 9u32;
+    emit_inst(&mut w, OP_TYPE_VOID, &[ty_void]);
+    emit_inst(&mut w, OP_TYPE_INT, &[ids.ty_u32, 32, 0]);
+    emit_inst(&mut w, OP_TYPE_INT, &[ids.ty_u64, 64, 0]);
+    emit_inst(&mut w, OP_TYPE_VECTOR, &[ids.ty_v2u32, ids.ty_u32, 2]);
+    emit_inst(&mut w, OP_TYPE_VECTOR, &[ids.ty_v4u32, ids.ty_u32, 4]);
+    emit_inst(
+        &mut w,
+        OP_TYPE_STRUCT,
+        &[ty_root, ids.ty_v2u32, ids.ty_v4u32],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ty_ptr_pc_root, SC_PUSH_CONSTANT, ty_root],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ty_ptr_pc_v2, SC_PUSH_CONSTANT, ids.ty_v2u32],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ty_ptr_pc_v4, SC_PUSH_CONSTANT, ids.ty_v4u32],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ids.ty_ptr_psb_u32, SC_PSB, ids.ty_u32],
+    );
+    emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn, ty_void]);
+
+    // Constants
+    emit_inst(&mut w, OP_CONSTANT, &[ids.ty_u32, ids.c_u32_0, 0]);
+    emit_inst(&mut w, OP_CONSTANT, &[ids.ty_u32, ids.c_u32_1, 1]);
+    emit_inst(&mut w, OP_CONSTANT, &[ids.ty_u32, ids.c_u32_5, 5]);
+    emit_inst(&mut w, OP_CONSTANT, &[ids.ty_u32, ids.c_u32_8, 8]);
+    emit_inst(&mut w, OP_CONSTANT, &[ids.ty_u32, ids.c_u32_16, 16]);
+    emit_inst(&mut w, OP_CONSTANT, &[ids.ty_u32, ids.c_u32_32, 32]);
+    emit_inst(&mut w, OP_CONSTANT, &[ids.ty_u32, ids.c_u32_0x3f, 0x3f]);
+    emit_inst(&mut w, OP_CONSTANT, &[ids.ty_u64, ids.c_u64_0, 0, 0]);
+    emit_inst(&mut w, OP_CONSTANT, &[ids.ty_u64, ids.c_u64_4, 4, 0]);
+    emit_inst(&mut w, OP_CONSTANT, &[ids.ty_u64, ids.c_u64_8, 8, 0]);
+    emit_inst(&mut w, OP_CONSTANT, &[ids.ty_u64, ids.c_u64_32, 32, 0]);
+    emit_inst(&mut w, OP_CONSTANT, &[ids.ty_u64, ids.c_u64_0x30, 0x30, 0]);
+
+    // PushConstant global variable
+    emit_inst(
+        &mut w,
+        OP_VARIABLE,
+        &[ty_ptr_pc_root, pc_var, SC_PUSH_CONSTANT],
+    );
+
+    // Entry point
+    emit_inst(&mut w, OP_FUNCTION, &[ty_void, main_fn, 0, ty_fn]);
+    emit_inst(&mut w, OP_LABEL, &[36]);
+
+    // Load TableRooted table_ptr (member 0) -> table_base_u64
+    emit_inst(
+        &mut w,
+        OP_ACCESS_CHAIN,
+        &[ty_ptr_pc_v2, 40, pc_var, ids.c_u32_0],
+    );
+    emit_inst(&mut w, OP_LOAD, &[ids.ty_v2u32, 41, 40]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ids.ty_u32, 42, 41, 0]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ids.ty_u32, 43, 41, 1]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ids.ty_u64, 44, 42]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ids.ty_u64, 45, 43]);
+    emit_inst(
+        &mut w,
+        OP_SHIFT_LEFT_LOGICAL,
+        &[ids.ty_u64, 46, 45, ids.c_u32_32],
+    );
+    emit_inst(
+        &mut w,
+        OP_BITWISE_OR,
+        &[ids.ty_u64, ids.table_base_u64, 46, 44],
+    );
+
+    // Load 1-hop descriptor words (table_w0, table_w1) from table_base_u64 (+0, +4) -> BufferRooted
+    emit_inst(
+        &mut w,
+        OP_CONVERT_U_TO_PTR,
+        &[ids.ty_ptr_psb_u32, 60, ids.table_base_u64],
+    );
+    emit_inst(
+        &mut w,
+        OP_LOAD,
+        &[ids.ty_u32, ids.table_w0, 60, MEM_ACCESS_ALIGNED, 4],
+    );
+    emit_inst(
+        &mut w,
+        OP_I_ADD,
+        &[ids.ty_u64, 61, ids.table_base_u64, ids.c_u64_4],
+    );
+    emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ids.ty_ptr_psb_u32, 62, 61]);
+    emit_inst(
+        &mut w,
+        OP_LOAD,
+        &[ids.ty_u32, ids.table_w1, 62, MEM_ACCESS_ALIGNED, 4],
+    );
+    emit_inst(&mut w, OP_U_CONVERT, &[ids.ty_u64, 63, ids.table_w0]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ids.ty_u64, 64, ids.table_w1]);
+    emit_inst(
+        &mut w,
+        OP_SHIFT_LEFT_LOGICAL,
+        &[ids.ty_u64, 65, 64, ids.c_u32_32],
+    );
+    emit_inst(
+        &mut w,
+        OP_BITWISE_OR,
+        &[ids.ty_u64, ids.table_addr_u64, 65, 63],
+    );
+
+    // Load BufferRooted root UAV (member 1) -> uav_lo, uav_hi, uav_base_u64
+    emit_inst(
+        &mut w,
+        OP_ACCESS_CHAIN,
+        &[ty_ptr_pc_v4, 70, pc_var, ids.c_u32_1],
+    );
+    emit_inst(&mut w, OP_LOAD, &[ids.ty_v4u32, 71, 70]);
+    emit_inst(
+        &mut w,
+        OP_COMPOSITE_EXTRACT,
+        &[ids.ty_u32, ids.uav_lo, 71, 0],
+    );
+    emit_inst(
+        &mut w,
+        OP_COMPOSITE_EXTRACT,
+        &[ids.ty_u32, ids.uav_hi, 71, 1],
+    );
+    emit_inst(&mut w, OP_U_CONVERT, &[ids.ty_u64, 72, ids.uav_lo]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ids.ty_u64, 73, ids.uav_hi]);
+    emit_inst(
+        &mut w,
+        OP_SHIFT_LEFT_LOGICAL,
+        &[ids.ty_u64, 74, 73, ids.c_u32_32],
+    );
+    emit_inst(
+        &mut w,
+        OP_BITWISE_OR,
+        &[ids.ty_u64, ids.uav_base_u64, 74, 72],
+    );
+
+    let target_addr_u64 = emit_addr(&mut w, &ids);
+
+    // Dereference target_addr_u64 and store loaded dword to rooted uav_base_u64
+    emit_inst(
+        &mut w,
+        OP_CONVERT_U_TO_PTR,
+        &[ids.ty_ptr_psb_u32, 180, target_addr_u64],
+    );
+    emit_inst(
+        &mut w,
+        OP_LOAD,
+        &[ids.ty_u32, 181, 180, MEM_ACCESS_ALIGNED, 4],
+    );
+    emit_inst(
+        &mut w,
+        OP_CONVERT_U_TO_PTR,
+        &[ids.ty_ptr_psb_u32, 182, ids.uav_base_u64],
+    );
+    emit_inst(&mut w, OP_STORE, &[182, 181, MEM_ACCESS_ALIGNED, 4]);
+    emit_inst(&mut w, OP_RETURN, &[]);
+    emit_inst(&mut w, OP_FUNCTION_END, &[]);
+    w
+}
+
+struct ShiftModuleIds {
+    ty_u32: u32,
+    ty_u64: u32,
+    ty_v2u32: u32,
+    ty_v4u32: u32,
+    ty_ptr_psb_u32: u32,
+    c_u32_0: u32,
+    c_u32_1: u32,
+    c_u32_5: u32,
+    c_u32_8: u32,
+    c_u32_16: u32,
+    c_u32_32: u32,
+    c_u32_0x3f: u32,
+    c_u64_0: u32,
+    c_u64_4: u32,
+    c_u64_8: u32,
+    c_u64_32: u32,
+    c_u64_0x30: u32,
+    table_base_u64: u32,
+    uav_base_u64: u32,
+    uav_lo: u32,
+    uav_hi: u32,
+    table_w0: u32,
+    table_w1: u32,
+    table_addr_u64: u32,
+    next_id: u32,
+}
+
+#[test]
+fn shift_recombine_32_and_scaled_offset_stay_rooted() {
+    let params = table_and_uav_root_params();
+
+    // 1. `(u64(hi) << 32) | u64(lo)` with u64 shift constant 32 stays rooted.
+    let recombine_u64_shift = build_shift_test_module(|w, ids| {
+        let lo64 = ids.next_id;
+        let hi64 = ids.next_id + 1;
+        let sh = ids.next_id + 2;
+        let addr = ids.next_id + 3;
+        emit_inst(w, OP_U_CONVERT, &[ids.ty_u64, lo64, ids.uav_lo]);
+        emit_inst(w, OP_U_CONVERT, &[ids.ty_u64, hi64, ids.uav_hi]);
+        emit_inst(
+            w,
+            OP_SHIFT_LEFT_LOGICAL,
+            &[ids.ty_u64, sh, hi64, ids.c_u64_32],
+        );
+        emit_inst(w, OP_BITWISE_OR, &[ids.ty_u64, addr, sh, lo64]);
+        addr
+    });
+    validate_spirv_if_available("recombine_u64_shift", &recombine_u64_shift);
+    let meta = parse_compute_spirv_meta_with_roots(&recombine_u64_shift, Some(&params));
+    assert!(
+        !meta.uses_unrooted_bda,
+        "u64(hi) << 32u64 | u64(lo) must stay rooted"
+    );
+    assert_eq!(
+        rewrite_fssm_compute_va_table(&recombine_u64_shift, &params),
+        FssmVaRewriteOutcome::NoOp
+    );
+
+    // 2. `u32(ptr >> 32)` split & recombined address stays rooted (both u32 and u64 shift 32).
+    for (label, shift_const_fn) in [
+        (
+            "split_recombine_u32_32",
+            (|ids: &ShiftModuleIds| ids.c_u32_32) as fn(&ShiftModuleIds) -> u32,
+        ),
+        (
+            "split_recombine_u64_32",
+            (|ids: &ShiftModuleIds| ids.c_u64_32) as fn(&ShiftModuleIds) -> u32,
+        ),
+    ] {
+        let spv = build_shift_test_module(|w, ids| {
+            let c32 = shift_const_fn(ids);
+            let hi64 = ids.next_id;
+            let hi32 = ids.next_id + 1;
+            let lo32 = ids.next_id + 2;
+            let hi_back = ids.next_id + 3;
+            let lo_back = ids.next_id + 4;
+            let hi_shifted = ids.next_id + 5;
+            let recombined = ids.next_id + 6;
+            emit_inst(
+                w,
+                OP_SHIFT_RIGHT_LOGICAL,
+                &[ids.ty_u64, hi64, ids.uav_base_u64, c32],
+            );
+            emit_inst(w, OP_U_CONVERT, &[ids.ty_u32, hi32, hi64]);
+            emit_inst(w, OP_U_CONVERT, &[ids.ty_u32, lo32, ids.uav_base_u64]);
+            emit_inst(w, OP_U_CONVERT, &[ids.ty_u64, hi_back, hi32]);
+            emit_inst(w, OP_U_CONVERT, &[ids.ty_u64, lo_back, lo32]);
+            emit_inst(
+                w,
+                OP_SHIFT_LEFT_LOGICAL,
+                &[ids.ty_u64, hi_shifted, hi_back, c32],
+            );
+            emit_inst(
+                w,
+                OP_BITWISE_OR,
+                &[ids.ty_u64, recombined, hi_shifted, lo_back],
+            );
+            recombined
+        });
+        validate_spirv_if_available(label, &spv);
+        let m = parse_compute_spirv_meta_with_roots(&spv, Some(&params));
+        assert!(
+            !m.uses_unrooted_bda,
+            "{label}: u32(ptr >> 32) recombine must stay rooted"
+        );
+        assert_eq!(
+            rewrite_fssm_compute_va_table(&spv, &params),
+            FssmVaRewriteOutcome::NoOp
+        );
+    }
+
+    // 3. `base + (idx << 5)` where `base` is rooted and `idx` is unrooted stays rooted.
+    let base_plus_scaled_idx = build_shift_test_module(|w, ids| {
+        // Load an unrooted index dword from the rooted UAV (`demote_load` on BufferRooted -> UNROOTED).
+        let uav_ptr = ids.next_id;
+        let idx32 = ids.next_id + 1;
+        let idx_scaled32 = ids.next_id + 2;
+        let idx_scaled64 = ids.next_id + 3;
+        let sum = ids.next_id + 4;
+        emit_inst(
+            w,
+            OP_CONVERT_U_TO_PTR,
+            &[ids.ty_ptr_psb_u32, uav_ptr, ids.uav_base_u64],
+        );
+        emit_inst(
+            w,
+            OP_LOAD,
+            &[ids.ty_u32, idx32, uav_ptr, MEM_ACCESS_ALIGNED, 4],
+        );
+        emit_inst(
+            w,
+            OP_SHIFT_LEFT_LOGICAL,
+            &[ids.ty_u32, idx_scaled32, idx32, ids.c_u32_5],
+        );
+        emit_inst(w, OP_U_CONVERT, &[ids.ty_u64, idx_scaled64, idx_scaled32]);
+        emit_inst(
+            w,
+            OP_I_ADD,
+            &[ids.ty_u64, sum, ids.uav_base_u64, idx_scaled64],
+        );
+        sum
+    });
+    validate_spirv_if_available("base_plus_scaled_idx", &base_plus_scaled_idx);
+    let m_idx = parse_compute_spirv_meta_with_roots(&base_plus_scaled_idx, Some(&params));
+    assert!(
+        !m_idx.uses_unrooted_bda,
+        "base + (idx << 5) must stay rooted"
+    );
+    assert_eq!(
+        rewrite_fssm_compute_va_table(&base_plus_scaled_idx, &params),
+        FssmVaRewriteOutcome::NoOp
+    );
+
+    // 4. Zero-bit shifts (`<< 0`, logical `>> 0`, arithmetic `>> 0`) preserve provenance.
+    for (label, op) in [
+        ("shl_0", OP_SHIFT_LEFT_LOGICAL),
+        ("lshr_0", OP_SHIFT_RIGHT_LOGICAL),
+        ("ashr_0", OP_SHIFT_RIGHT_ARITHMETIC),
+    ] {
+        let spv = build_shift_test_module(|w, ids| {
+            let shifted = ids.next_id;
+            emit_inst(w, op, &[ids.ty_u64, shifted, ids.uav_base_u64, ids.c_u32_0]);
+            shifted
+        });
+        validate_spirv_if_available(label, &spv);
+        assert!(
+            !parse_compute_spirv_meta_with_roots(&spv, Some(&params)).uses_unrooted_bda,
+            "{label} must preserve provenance"
+        );
+    }
+}
+
+#[test]
+fn descriptor_table_shifted_pointer_classifies_unrooted_and_rewrites_cleanly() {
+    let params = table_and_uav_root_params();
+
+    #[derive(Clone, Copy)]
+    enum ShiftKind {
+        DirectConstU32,
+        DirectConstU64,
+        DerivedAndMask,
+    }
+
+    for (label, kind) in [
+        ("table_shift_direct_u32_8", ShiftKind::DirectConstU32),
+        ("table_shift_direct_u64_8", ShiftKind::DirectConstU64),
+        ("table_shift_derived_and_8_0x3f", ShiftKind::DerivedAndMask),
+    ] {
+        let spv = build_shift_test_module(|w, ids| {
+            let shift_id = match kind {
+                ShiftKind::DirectConstU32 => ids.c_u32_8,
+                ShiftKind::DirectConstU64 => ids.c_u64_8,
+                ShiftKind::DerivedAndMask => {
+                    let masked = ids.next_id;
+                    emit_inst(
+                        w,
+                        OP_BITWISE_AND,
+                        &[ids.ty_u32, masked, ids.c_u32_8, ids.c_u32_0x3f],
+                    );
+                    masked
+                }
+            };
+            let shr = ids.next_id + 1;
+            let shl = ids.next_id + 2;
+            let addr = ids.next_id + 3;
+            emit_inst(
+                w,
+                OP_SHIFT_RIGHT_LOGICAL,
+                &[ids.ty_u64, shr, ids.table_addr_u64, shift_id],
+            );
+            emit_inst(w, OP_SHIFT_LEFT_LOGICAL, &[ids.ty_u64, shl, shr, shift_id]);
+            emit_inst(w, OP_BITWISE_OR, &[ids.ty_u64, addr, shl, ids.c_u64_0x30]);
+            addr
+        });
+
+        validate_spirv_if_available(label, &spv);
+
+        let before = parse_compute_spirv_meta_with_roots(&spv, Some(&params));
+        assert!(
+            before.uses_unrooted_bda,
+            "{label}: descriptor-table shifted pointer must classify uses_unrooted_bda == true"
+        );
+
+        let rewritten = match rewrite_fssm_compute_va_table(&spv, &params) {
+            FssmVaRewriteOutcome::Rewritten { words, stats } => {
+                assert!(
+                    stats.rewritten_load_sites >= 1,
+                    "{label}: expected >= 1 rewritten load site, got {stats:?}"
+                );
+                words
+            }
+            other => panic!("{label}: expected Rewritten, got {other:?}"),
+        };
+
+        let after = parse_compute_spirv_meta_with_roots(&rewritten, Some(&params));
+        assert!(
+            after.uses_va_translated_bda
+                && !after.uses_unrooted_bda
+                && !after.uses_unguarded_psb_bitcast,
+            "{label}: rewritten module must be VA-translated and clean, got {after:?}"
+        );
+        validate_spirv_if_available(&format!("{label}_rewritten"), &rewritten);
+    }
+}
+
+#[test]
+fn arithmetic_right_shift_nonzero_drops_provenance() {
+    let params = table_and_uav_root_params();
+
+    // Non-zero arithmetic right shift (both 8 and 32, u32 and u64 constants) MUST drop provenance.
+    for (label, shift_fn) in [
+        (
+            "ashr_u32_8",
+            (|ids: &ShiftModuleIds| ids.c_u32_8) as fn(&ShiftModuleIds) -> u32,
+        ),
+        (
+            "ashr_u32_32",
+            (|ids: &ShiftModuleIds| ids.c_u32_32) as fn(&ShiftModuleIds) -> u32,
+        ),
+        (
+            "ashr_u64_8",
+            (|ids: &ShiftModuleIds| ids.c_u64_8) as fn(&ShiftModuleIds) -> u32,
+        ),
+        (
+            "ashr_u64_32",
+            (|ids: &ShiftModuleIds| ids.c_u64_32) as fn(&ShiftModuleIds) -> u32,
+        ),
+    ] {
+        let spv = build_shift_test_module(|w, ids| {
+            let shifted = ids.next_id;
+            emit_inst(
+                w,
+                OP_SHIFT_RIGHT_ARITHMETIC,
+                &[ids.ty_u64, shifted, ids.uav_base_u64, shift_fn(ids)],
+            );
+            shifted
+        });
+        validate_spirv_if_available(label, &spv);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&params));
+        assert!(
+            meta.uses_unrooted_bda,
+            "{label}: arithmetic right shift by non-zero must drop provenance to UNROOTED"
+        );
+    }
+
+    // Control: arithmetic right shift by 0 (u64 constant 0) stays rooted.
+    let ashr_u64_0 = build_shift_test_module(|w, ids| {
+        let shifted = ids.next_id;
+        emit_inst(
+            w,
+            OP_SHIFT_RIGHT_ARITHMETIC,
+            &[ids.ty_u64, shifted, ids.uav_base_u64, ids.c_u64_0],
+        );
+        shifted
+    });
+    validate_spirv_if_available("ashr_u64_0", &ashr_u64_0);
+    assert!(
+        !parse_compute_spirv_meta_with_roots(&ashr_u64_0, Some(&params)).uses_unrooted_bda,
+        "ashr by u64 0 must preserve provenance"
+    );
+
+    // Exact canonical 48-bit sign-extension `((addr << 16) >>a 16)` preserves provenance,
+    // while standalone `addr << 16`, standalone `addr >>a 16`, and `((addr << 8) >>a 8)` all
+    // drop provenance to UNROOTED.
+    let canon48 = build_shift_test_module(|w, ids| {
+        let shl = ids.next_id;
+        let sra = ids.next_id + 1;
+        emit_inst(
+            w,
+            OP_SHIFT_LEFT_LOGICAL,
+            &[ids.ty_u64, shl, ids.uav_base_u64, ids.c_u32_16],
+        );
+        emit_inst(
+            w,
+            OP_SHIFT_RIGHT_ARITHMETIC,
+            &[ids.ty_u64, sra, shl, ids.c_u32_16],
+        );
+        sra
+    });
+    validate_spirv_if_available("canon48_sign_extend", &canon48);
+    assert!(
+        !parse_compute_spirv_meta_with_roots(&canon48, Some(&params)).uses_unrooted_bda,
+        "((addr << 16) >>a 16) canonical 48-bit sign-extension must preserve provenance"
+    );
+
+    let shl16_only = build_shift_test_module(|w, ids| {
+        let shl = ids.next_id;
+        emit_inst(
+            w,
+            OP_SHIFT_LEFT_LOGICAL,
+            &[ids.ty_u64, shl, ids.uav_base_u64, ids.c_u32_16],
+        );
+        shl
+    });
+    validate_spirv_if_available("shl16_only", &shl16_only);
+    assert!(
+        parse_compute_spirv_meta_with_roots(&shl16_only, Some(&params)).uses_unrooted_bda,
+        "standalone addr << 16 must drop provenance"
+    );
+
+    let sra16_only = build_shift_test_module(|w, ids| {
+        let sra = ids.next_id;
+        emit_inst(
+            w,
+            OP_SHIFT_RIGHT_ARITHMETIC,
+            &[ids.ty_u64, sra, ids.uav_base_u64, ids.c_u32_16],
+        );
+        sra
+    });
+    validate_spirv_if_available("sra16_only", &sra16_only);
+    assert!(
+        parse_compute_spirv_meta_with_roots(&sra16_only, Some(&params)).uses_unrooted_bda,
+        "standalone addr >>a 16 without prior << 16 must drop provenance"
+    );
+
+    let shl8_sra8 = build_shift_test_module(|w, ids| {
+        let shl = ids.next_id;
+        let sra = ids.next_id + 1;
+        emit_inst(
+            w,
+            OP_SHIFT_LEFT_LOGICAL,
+            &[ids.ty_u64, shl, ids.uav_base_u64, ids.c_u32_8],
+        );
+        emit_inst(
+            w,
+            OP_SHIFT_RIGHT_ARITHMETIC,
+            &[ids.ty_u64, sra, shl, ids.c_u32_8],
+        );
+        sra
+    });
+    validate_spirv_if_available("shl8_sra8", &shl8_sra8);
+    assert!(
+        parse_compute_spirv_meta_with_roots(&shl8_sra8, Some(&params)).uses_unrooted_bda,
+        "((addr << 8) >>a 8) must drop provenance"
+    );
+
+    // 32-bit `Shl`/`Shr` by 32 must NOT inherit rooted origin (only 64-bit shift-by-32 does).
+    for (label, op) in [
+        ("u32_shl_32", OP_SHIFT_LEFT_LOGICAL),
+        ("u32_lshr_32", OP_SHIFT_RIGHT_LOGICAL),
+    ] {
+        let spv = build_shift_test_module(|w, ids| {
+            let shifted32 = ids.next_id;
+            let hi64 = ids.next_id + 1;
+            let lo64 = ids.next_id + 2;
+            let hi_sh = ids.next_id + 3;
+            let addr = ids.next_id + 4;
+            emit_inst(w, op, &[ids.ty_u32, shifted32, ids.uav_hi, ids.c_u32_32]);
+            emit_inst(w, OP_U_CONVERT, &[ids.ty_u64, hi64, shifted32]);
+            emit_inst(w, OP_U_CONVERT, &[ids.ty_u64, lo64, ids.uav_lo]);
+            emit_inst(
+                w,
+                OP_SHIFT_LEFT_LOGICAL,
+                &[ids.ty_u64, hi_sh, hi64, ids.c_u32_32],
+            );
+            emit_inst(w, OP_BITWISE_OR, &[ids.ty_u64, addr, hi_sh, lo64]);
+            addr
+        });
+        validate_spirv_if_available(label, &spv);
+        assert!(
+            parse_compute_spirv_meta_with_roots(&spv, Some(&params)).uses_unrooted_bda,
+            "{label}: 32-bit shift by 32 must drop provenance to UNROOTED"
+        );
+    }
+}
