@@ -253,17 +253,36 @@ pub(crate) fn composite_native_layers_rgba(
         px.copy_from_slice(&backdrop);
     }
     for layer in layers {
+        let Some(expected_len) = (layer.width as usize)
+            .checked_mul(layer.height as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            continue;
+        };
+        if layer.rgba8.len() < expected_len {
+            continue;
+        }
         for sy in 0..layer.height {
-            let dy = layer.y + sy as i32;
+            let Ok(sy_i32) = i32::try_from(sy) else {
+                break;
+            };
+            let Some(dy) = layer.y.checked_add(sy_i32) else {
+                continue;
+            };
             if dy < 0 || dy >= height as i32 {
                 continue;
             }
             for sx in 0..layer.width {
-                let dx = layer.x + sx as i32;
+                let Ok(sx_i32) = i32::try_from(sx) else {
+                    break;
+                };
+                let Some(dx) = layer.x.checked_add(sx_i32) else {
+                    continue;
+                };
                 if dx < 0 || dx >= width as i32 {
                     continue;
                 }
-                let src_off = ((sy * layer.width + sx) * 4) as usize;
+                let src_off = ((sy as usize) * (layer.width as usize) + (sx as usize)) * 4;
                 let sa = f32::from(layer.rgba8[src_off + 3]) / 255.0;
                 if sa <= 0.0 {
                     continue;

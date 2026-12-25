@@ -392,7 +392,6 @@ impl ThemePalette {
     /// Resolve a high-contrast dark palette suitable for dark in-game surfaces
     /// (`Shift+Tab` overlay, `F3` HUD, startup screen, compilation pill)
     /// regardless of whether the launcher is using a Light or Dark theme.
-    #[allow(dead_code)]
     #[must_use]
     pub const fn for_dark_overlay(self) -> Self {
         if self.is_dark {
