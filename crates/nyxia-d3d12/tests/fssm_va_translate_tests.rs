@@ -53,8 +53,10 @@ const OP_DECORATE: u32 = 71;
 const OP_MEMBER_DECORATE: u32 = 72;
 const OP_COMPOSITE_CONSTRUCT: u32 = 80;
 const OP_COMPOSITE_EXTRACT: u32 = 81;
+const OP_U_CONVERT: u32 = 113;
 const OP_CONVERT_PTR_TO_U: u32 = 117;
 const OP_BITCAST: u32 = 124;
+const OP_I_ADD: u32 = 128;
 const OP_SELECT: u32 = 169;
 const OP_I_NOT_EQUAL: u32 = 171;
 const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
@@ -1268,5 +1270,128 @@ fn negative_tamper_matrix_all_rejected_fail_closed() {
         }
         assert!(patched);
         assert_refused("bvh_helper_store_through_translated_addr", &t);
+    }
+
+    // Tamper 12: Wrapping 32-bit `OpIAdd` (`0xFFFFFFF0u32 + 24u32` == `8u32` at runtime) passed
+    // as `byte_len` to `gantry_bvh_translate_va`. Width-blind `u64` interval evaluation would
+    // see `0x1_0000_0008` and falsely admit 64/128-byte BVH loads; verifier MUST fail closed.
+    {
+        let mut t = compiled.words.clone();
+        let hook_fn_id = t[hook_start + 2];
+        let mut bound = t[3];
+        let c_hi = bound;
+        bound += 1;
+        let c_24 = bound;
+        bound += 1;
+        let wrapped_len = bound;
+        bound += 1;
+        t[3] = bound;
+
+        // Locate the first `OpFunction` to insert new `u32` constants right before functions.
+        let mut first_fn_pos = 5usize;
+        while first_fn_pos < t.len() {
+            let wc = (t[first_fn_pos] >> 16) as usize;
+            if (t[first_fn_pos] & 0xFFFF) == OP_FUNCTION {
+                break;
+            }
+            first_fn_pos += wc;
+        }
+        let const_words = [
+            (4u32 << 16) | OP_CONSTANT,
+            u32_ty,
+            c_hi,
+            0xFFFF_FFF0u32,
+            (4u32 << 16) | OP_CONSTANT,
+            u32_ty,
+            c_24,
+            24u32,
+        ];
+        t.splice(first_fn_pos..first_fn_pos, const_words);
+
+        // Locate `bvh_helper`'s call to `hook_fn_id`, insert `OpIAdd %u32 %wrapped_len %c_hi %c_24`,
+        // and pass `%wrapped_len` as the `byte_len` argument.
+        let mut patched = false;
+        let mut pos = 5usize;
+        while pos < t.len() {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if op == OP_FUNCTION_CALL && wc == 6 && t[pos + 3] == hook_fn_id {
+                t[pos + 5] = wrapped_len;
+                let add_inst = [(5u32 << 16) | OP_I_ADD, u32_ty, wrapped_len, c_hi, c_24];
+                t.splice(pos..pos, add_inst);
+                patched = true;
+                break;
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        validate_spirv_if_available("tamper_wrapping_u32_add_byte_len", &t);
+        assert_refused("bvh_helper_wrapping_u32_add_byte_len", &t);
+    }
+
+    // Tamper 13: Narrowing `OpUConvert` (`u64 -> u32` truncating `0x1_0000_0008` to `8u32`)
+    // passed as `byte_len` to `gantry_bvh_translate_va`. Must fail closed.
+    {
+        let mut t = compiled.words.clone();
+        let hook_fn_id = t[hook_start + 2];
+        let mut bound = t[3];
+        let c_u64_trunc = bound;
+        bound += 1;
+        let narrowed_len = bound;
+        bound += 1;
+        t[3] = bound;
+
+        let mut first_fn_pos = 5usize;
+        while first_fn_pos < t.len() {
+            let wc = (t[first_fn_pos] >> 16) as usize;
+            if (t[first_fn_pos] & 0xFFFF) == OP_FUNCTION {
+                break;
+            }
+            first_fn_pos += wc;
+        }
+        let const_words = [
+            (5u32 << 16) | OP_CONSTANT,
+            u64_ty,
+            c_u64_trunc,
+            8u32, // low 32 bits (runtime truncated value)
+            1u32, // high 32 bits (non-zero -> >= 2^32)
+        ];
+        t.splice(first_fn_pos..first_fn_pos, const_words);
+
+        let mut patched = false;
+        let mut pos = 5usize;
+        while pos < t.len() {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if op == OP_FUNCTION_CALL && wc == 6 && t[pos + 3] == hook_fn_id {
+                t[pos + 5] = narrowed_len;
+                let conv_inst = [
+                    (4u32 << 16) | OP_U_CONVERT,
+                    u32_ty,
+                    narrowed_len,
+                    c_u64_trunc,
+                ];
+                t.splice(pos..pos, conv_inst);
+                patched = true;
+                break;
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        validate_spirv_if_available("tamper_narrowing_uconvert_byte_len", &t);
+        assert_refused("bvh_helper_narrowing_uconvert_byte_len", &t);
+    }
+}
+
+#[test]
+fn id_bound_near_u32_max_fails_closed_without_panic() {
+    for bad_bound in [u32::MAX, u32::MAX - 1, 0x003F_FFFFu32, 0x003F_0000u32] {
+        let (mut words, root_params) = build_synthetic_psb_module(false, false, false);
+        words[3] = bad_bound;
+        let outcome = rewrite_fssm_compute_va_table(&words, &root_params);
+        assert!(
+            matches!(outcome, FssmVaRewriteOutcome::LeftUnrewritten),
+            "crafted SPIR-V with bound={bad_bound:#x} must return LeftUnrewritten without panicking"
+        );
     }
 }

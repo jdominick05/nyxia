@@ -473,10 +473,16 @@ fn collect_bvh_hook_derived_converts(
     converts
 }
 
+/// Universal SPIR-V maximum ID bound (`4_194_303`).
+const SPIRV_MAX_ID_BOUND: u32 = 0x003F_FFFF;
+/// Minimum free ID headroom required before starting a rewrite.
+const MIN_SPIRV_ID_HEADROOM: u32 = 65_536;
+
 /// Mutable SPIR-V module editor preserving strict SPIR-V 1.6 section ordering.
 struct SpirvEditor {
     header: [u32; 5],
     next_id: u32,
+    id_overflow: bool,
     pre_annot: Vec<RawInst>,
     annots: Vec<RawInst>,
     types_consts_vars: Vec<RawInst>,
@@ -516,6 +522,10 @@ impl SpirvEditor {
             return None;
         }
         let header = [words[0], words[1], words[2], words[3], words[4]];
+        let max_initial_id = SPIRV_MAX_ID_BOUND.saturating_sub(MIN_SPIRV_ID_HEADROOM);
+        if words[3] >= max_initial_id {
+            return None;
+        }
         let mut next_id = words[3].max(1);
 
         let mut pre_annot: Vec<RawInst> = Vec::new();
@@ -614,7 +624,7 @@ impl SpirvEditor {
             }
             at = end;
         }
-        if cur_func.is_some() {
+        if cur_func.is_some() || next_id >= max_initial_id {
             return None;
         }
 
@@ -665,6 +675,7 @@ impl SpirvEditor {
         let mut editor = Self {
             header,
             next_id,
+            id_overflow: false,
             pre_annot,
             annots,
             types_consts_vars,
@@ -820,7 +831,13 @@ impl SpirvEditor {
     #[inline]
     fn alloc(&mut self) -> u32 {
         let id = self.next_id;
-        self.next_id = self.next_id.checked_add(1).expect("SPIR-V ID overflow");
+        if let Some(next) = self.next_id.checked_add(1)
+            && next <= SPIRV_MAX_ID_BOUND
+        {
+            self.next_id = next;
+        } else {
+            self.id_overflow = true;
+        }
         id
     }
 
@@ -2698,7 +2715,10 @@ impl SpirvEditor {
         Some(())
     }
 
-    fn finish(self) -> Vec<u32> {
+    fn finish(self) -> Option<Vec<u32>> {
+        if self.id_overflow || self.next_id > SPIRV_MAX_ID_BOUND {
+            return None;
+        }
         let mut out = Vec::with_capacity(
             SPIRV_HEADER_WORDS
                 + self.pre_annot.len() * 4
@@ -2729,7 +2749,7 @@ impl SpirvEditor {
             }
             out.extend_from_slice(&func.end.words);
         }
-        out
+        Some(out)
     }
 }
 
@@ -2969,7 +2989,9 @@ pub fn rewrite_fssm_compute_va_table(
         }
     }
 
-    let out_words = editor.finish();
+    let Some(out_words) = editor.finish() else {
+        return FssmVaRewriteOutcome::LeftUnrewritten;
+    };
     stats.rewritten_words = out_words.len();
 
     // Fail-closed self-verification through the independent structural verifier (`va_table_guard`

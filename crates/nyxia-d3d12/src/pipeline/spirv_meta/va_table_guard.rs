@@ -1800,12 +1800,29 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
     // Pass 3: verify BVH-hook-guarded `OpConvertUToPtr` sites (`#935`).
     let mut guarded_convert_u_to_ptr_ids = HashSet::new();
     if !candidate_converts.is_empty() && !bvh_calls.is_empty() {
+        /// Maximum unsigned value representable by scalar integer type `ty` (width `1..=64`).
+        fn int_type_max_u64(ty: u32, int_types: &HashMap<u32, (u32, u32)>) -> Option<u64> {
+            let &(width, _signed) = int_types.get(&ty)?;
+            match width {
+                1..=63 => Some((1u64 << width) - 1),
+                64 => Some(u64::MAX),
+                _ => None,
+            }
+        }
+
+        /// Width-aware unsigned interval evaluator for BVH hook `byte_len` and load offsets.
+        ///
+        /// Fails closed (`None`) on any wrap/truncation past the instruction's result integer
+        /// bit-width (e.g. wrapping 32-bit `OpIAdd` or narrowing `OpUConvert`) so `min_byte_len`
+        /// can NEVER exceed the wrapped runtime minimum.
+        #[allow(clippy::too_many_arguments)]
         fn eval_u64_range(
             id: u32,
             words: &[u32],
             def_inst: &HashMap<u32, &SpirvFuncInst>,
             const_u32_words: &HashMap<u32, (u32, u32)>,
             const_u64_words: &HashMap<u32, (u32, u64)>,
+            int_types: &HashMap<u32, (u32, u32)>,
             int32_types: &HashMap<u32, u32>,
             int64_types: &HashMap<u32, u32>,
             active_true_conds: &HashSet<u32>,
@@ -1827,31 +1844,44 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
             }
             let inst = def_inst.get(&id)?;
             let ops = inst.ops(words);
+            if ops.is_empty() {
+                return None;
+            }
+            let res_max = int_type_max_u64(ops[0], int_types)?;
             match inst.opcode {
-                OP_COPY_OBJECT | OP_U_CONVERT if ops.len() == 3 => eval_u64_range(
-                    ops[2],
-                    words,
-                    def_inst,
-                    const_u32_words,
-                    const_u64_words,
-                    int32_types,
-                    int64_types,
-                    active_true_conds,
-                    depth + 1,
-                ),
+                OP_COPY_OBJECT | OP_U_CONVERT if ops.len() == 3 => {
+                    let (lo, hi) = eval_u64_range(
+                        ops[2],
+                        words,
+                        def_inst,
+                        const_u32_words,
+                        const_u64_words,
+                        int_types,
+                        int32_types,
+                        int64_types,
+                        active_true_conds,
+                        depth + 1,
+                    )?;
+                    // Fail closed if a narrowing conversion can truncate/wrap above `res_max`.
+                    if hi > res_max {
+                        return None;
+                    }
+                    Some((lo, hi))
+                }
                 OP_SELECT if ops.len() == 5 => {
-                    if active_true_conds.contains(&ops[2]) {
+                    let (lo, hi) = if active_true_conds.contains(&ops[2]) {
                         eval_u64_range(
                             ops[3],
                             words,
                             def_inst,
                             const_u32_words,
                             const_u64_words,
+                            int_types,
                             int32_types,
                             int64_types,
                             active_true_conds,
                             depth + 1,
-                        )
+                        )?
                     } else {
                         let (t_min, t_max) = eval_u64_range(
                             ops[3],
@@ -1859,6 +1889,7 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
                             def_inst,
                             const_u32_words,
                             const_u64_words,
+                            int_types,
                             int32_types,
                             int64_types,
                             active_true_conds,
@@ -1870,13 +1901,18 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
                             def_inst,
                             const_u32_words,
                             const_u64_words,
+                            int_types,
                             int32_types,
                             int64_types,
                             active_true_conds,
                             depth + 1,
                         )?;
-                        Some((t_min.min(f_min), t_max.max(f_max)))
+                        (t_min.min(f_min), t_max.max(f_max))
+                    };
+                    if hi > res_max {
+                        return None;
                     }
+                    Some((lo, hi))
                 }
                 OP_I_ADD if ops.len() == 4 => {
                     let (a_min, a_max) = eval_u64_range(
@@ -1885,6 +1921,7 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
                         def_inst,
                         const_u32_words,
                         const_u64_words,
+                        int_types,
                         int32_types,
                         int64_types,
                         active_true_conds,
@@ -1896,17 +1933,25 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
                         def_inst,
                         const_u32_words,
                         const_u64_words,
+                        int_types,
                         int32_types,
                         int64_types,
                         active_true_conds,
                         depth + 1,
                     )?;
-                    Some((a_min.checked_add(b_min)?, a_max.checked_add(b_max)?))
+                    let sum_min = a_min.checked_add(b_min)?;
+                    let sum_max = a_max.checked_add(b_max)?;
+                    // Fail closed if the addition can wrap modulo `2^result_width`.
+                    if sum_max > res_max {
+                        return None;
+                    }
+                    Some((sum_min, sum_max))
                 }
                 _ => None,
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn resolve_bvh_addr_and_max_off(
             id: u32,
             words: &[u32],
@@ -1914,6 +1959,7 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
             def_inst: &HashMap<u32, &SpirvFuncInst>,
             const_u32_words: &HashMap<u32, (u32, u32)>,
             const_u64_words: &HashMap<u32, (u32, u64)>,
+            int_types: &HashMap<u32, (u32, u32)>,
             int32_types: &HashMap<u32, u32>,
             int64_types: &HashMap<u32, u32>,
             active_true_conds: &HashSet<u32>,
@@ -1928,19 +1974,22 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
             let inst = def_inst.get(&id)?;
             let ops = inst.ops(words);
             match inst.opcode {
-                OP_COPY_OBJECT if ops.len() == 3 => resolve_bvh_addr_and_max_off(
-                    ops[2],
-                    words,
-                    bvh_calls,
-                    def_inst,
-                    const_u32_words,
-                    const_u64_words,
-                    int32_types,
-                    int64_types,
-                    active_true_conds,
-                    depth + 1,
-                ),
-                OP_I_ADD if ops.len() == 4 => {
+                OP_COPY_OBJECT if ops.len() == 3 && int64_types.contains_key(&ops[0]) => {
+                    resolve_bvh_addr_and_max_off(
+                        ops[2],
+                        words,
+                        bvh_calls,
+                        def_inst,
+                        const_u32_words,
+                        const_u64_words,
+                        int_types,
+                        int32_types,
+                        int64_types,
+                        active_true_conds,
+                        depth + 1,
+                    )
+                }
+                OP_I_ADD if ops.len() == 4 && int64_types.contains_key(&ops[0]) => {
                     if let Some((base, off_a)) = resolve_bvh_addr_and_max_off(
                         ops[2],
                         words,
@@ -1948,6 +1997,7 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
                         def_inst,
                         const_u32_words,
                         const_u64_words,
+                        int_types,
                         int32_types,
                         int64_types,
                         active_true_conds,
@@ -1958,6 +2008,7 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
                         def_inst,
                         const_u32_words,
                         const_u64_words,
+                        int_types,
                         int32_types,
                         int64_types,
                         active_true_conds,
@@ -1972,6 +2023,7 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
                         def_inst,
                         const_u32_words,
                         const_u64_words,
+                        int_types,
                         int32_types,
                         int64_types,
                         active_true_conds,
@@ -1982,6 +2034,7 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
                         def_inst,
                         const_u32_words,
                         const_u64_words,
+                        int_types,
                         int32_types,
                         int64_types,
                         active_true_conds,
@@ -2012,6 +2065,7 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
                 &def_inst,
                 const_u32_words,
                 const_u64_words,
+                int_types,
                 int32_types,
                 int64_types,
                 &active_true_conds,
@@ -2035,6 +2089,7 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
                 &def_inst,
                 const_u32_words,
                 const_u64_words,
+                int_types,
                 int32_types,
                 int64_types,
                 &active_true_conds,
