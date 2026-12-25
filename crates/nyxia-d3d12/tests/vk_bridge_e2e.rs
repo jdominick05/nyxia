@@ -16202,6 +16202,13 @@ fn build_fssm_multilevel_rt_load_and_bvh_dxbc() -> Vec<u8> {
     isa.extend_from_slice(&enc_s_buf_ldx4(24, 0, 256));
     isa.extend_from_slice(&enc_s_buf_ldx4(28, 0, 272));
     isa.extend_from_slice(&enc_s_buf_ldx4(32, 0, 288));
+    // Clear bit 23 (`ADD_TID_ENABLE`) on the dynamically loaded V# word3 registers so `gfx10-spv`
+    // proves `program_uses_runtime_add_tid == false` and keeps `required_subgroup_size == None`
+    // (portable across both RDNA Wave32 and Mesa `llvmpipe` SubgroupSize=8 without skipping the
+    // Xbox-origin compute PSO on Lavapipe!).
+    isa.extend_from_slice(&s_and_lit(27, 27, 0xFF7F_FFFF));
+    isa.extend_from_slice(&s_and_lit(31, 31, 0xFF7F_FFFF));
+    isa.extend_from_slice(&s_and_lit(35, 35, 0xFF7F_FFFF));
 
     // 4. Execute ALL FOUR 2-level `rt_load_helper` calls (mixed rooted + unrooted)!
     isa.push(v_mov_imm(38, 0)); // v38 = 0
@@ -16508,6 +16515,140 @@ fn fssm_multilevel_rt_load_and_bvh_e2e() {
         }],
         static_samplers: Vec::new(),
     };
+    // Structural pre-flight proof on the compiled SPIR-V of `pass2_dxbc`:
+    // 1. `required_subgroup_size == None` (so Mesa `llvmpipe` SubgroupSize=8 materializes & runs it).
+    // 2. Multi-level specialization kept untouched original `rt_load_helper` (for rooted `s[20:23]`)
+    //    AND cloned `rt_load_helper_va` (for the 3 unrooted synthetic-VA calls `s[24:35]`), with
+    //    `main` calling BOTH!
+    {
+        const OP_NAME: u32 = 5;
+        const OP_ENTRY_POINT: u32 = 15;
+        const OP_FUNCTION: u32 = 54;
+        const OP_FUNCTION_PARAMETER: u32 = 55;
+        const OP_FUNCTION_END: u32 = 56;
+        const OP_FUNCTION_CALL: u32 = 57;
+        const FUNC_CONTROL_DONT_INLINE: u32 = 0x2;
+
+        let container = nyxia_d3d12::dxbc::parse_dxbc_container(&pass2_dxbc).expect("parse dxbc");
+        let dxil = container.dxil_bytes.expect("dxil");
+        let compiled = nyxia_d3d12::nobc_fssm::compile_nobc_fssm_to_spirv_with_meta(
+            &container,
+            dxil,
+            gantry_host_api::pipeline::ShaderStage::Compute,
+            Some(&rs),
+        )
+        .expect("compile pass2_dxbc");
+        assert_eq!(
+            compiled.required_subgroup_size, None,
+            "pass2_dxbc must not require a fixed subgroup size (portable to Lavapipe SubgroupSize=8)"
+        );
+
+        let words = &compiled.words;
+        let mut entry_id = 0u32;
+        let mut bvh_hook_id = 0u32;
+        let mut fn_params: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        let mut fn_dont_inline: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut fn_calls: std::collections::HashMap<u32, Vec<u32>> =
+            std::collections::HashMap::new();
+        let mut cur_fn: Option<u32> = None;
+        let mut pos = 5usize;
+        while pos < words.len() {
+            let wc = (words[pos] >> 16) as usize;
+            let op = words[pos] & 0xFFFF;
+            match op {
+                OP_NAME if wc >= 3 => {
+                    let bytes: Vec<u8> = words[pos + 2..pos + wc]
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .take_while(|&b| b != 0)
+                        .collect();
+                    if bytes.as_slice() == b"gantry_bvh_translate_va" {
+                        bvh_hook_id = words[pos + 1];
+                    }
+                }
+                OP_ENTRY_POINT if wc >= 4 => entry_id = words[pos + 2],
+                OP_FUNCTION if wc == 5 => {
+                    let fid = words[pos + 2];
+                    let ctrl = words[pos + 3];
+                    cur_fn = Some(fid);
+                    fn_params.insert(fid, 0);
+                    fn_calls.entry(fid).or_default();
+                    if (ctrl & FUNC_CONTROL_DONT_INLINE) != 0 {
+                        fn_dont_inline.insert(fid);
+                    }
+                }
+                OP_FUNCTION_PARAMETER => {
+                    if let Some(fid) = cur_fn {
+                        *fn_params.entry(fid).or_default() += 1;
+                    }
+                }
+                OP_FUNCTION_CALL if wc >= 4 => {
+                    if let Some(fid) = cur_fn {
+                        fn_calls.entry(fid).or_default().push(words[pos + 3]);
+                    }
+                }
+                OP_FUNCTION_END => cur_fn = None,
+                _ => {}
+            }
+            pos += wc;
+        }
+        assert_ne!(entry_id, 0, "locate entry point in pass2 SPIR-V");
+        assert_ne!(
+            bvh_hook_id, 0,
+            "locate gantry_bvh_translate_va in pass2 SPIR-V"
+        );
+        // `gantry_bvh_translate_va` calls `F_va` directly (uniquely identifying `F_va` among
+        // other 3-param leaf helpers such as `guarded_store_helper` and `subword_load_helper`).
+        let va_fn_id = *fn_calls
+            .get(&bvh_hook_id)
+            .and_then(|cs| cs.first())
+            .expect("gantry_bvh_translate_va must call F_va");
+        assert!(
+            fn_dont_inline.contains(&va_fn_id) && fn_params.get(&va_fn_id) == Some(&3),
+            "expected F_va to be a 3-param DontInline helper"
+        );
+
+        // Any 9-param `DontInline` helper is `rt_load_helper` (original or cloned `_va`).
+        // Classify by whether any callee it invokes directly calls `F_va`.
+        let leaf_calls_va = |callee: u32| -> bool {
+            fn_calls
+                .get(&callee)
+                .is_some_and(|cs| cs.contains(&va_fn_id))
+        };
+        let mut orig_rt_load = 0u32;
+        let mut va_rt_load = 0u32;
+        for (&fid, &pcount) in &fn_params {
+            if fn_dont_inline.contains(&fid) && pcount == 9 {
+                let transitive_va = fn_calls
+                    .get(&fid)
+                    .is_some_and(|cs| cs.iter().any(|&c| leaf_calls_va(c)));
+                if transitive_va {
+                    va_rt_load = fid;
+                } else {
+                    orig_rt_load = fid;
+                }
+            }
+        }
+        assert_ne!(
+            orig_rt_load, 0,
+            "pass2 SPIR-V must retain untouched original rt_load_helper for rooted s[20:23]"
+        );
+        assert_ne!(
+            va_rt_load, 0,
+            "pass2 SPIR-V must emit cloned rt_load_helper_va for unrooted s[24:35]"
+        );
+        let main_calls = fn_calls.get(&entry_id).expect("main calls");
+        let orig_calls = main_calls.iter().filter(|&&c| c == orig_rt_load).count();
+        let va_calls = main_calls.iter().filter(|&&c| c == va_rt_load).count();
+        assert_eq!(
+            orig_calls, 1,
+            "main must call untouched original rt_load_helper once for rooted s[20:23], got {orig_calls}"
+        );
+        assert_eq!(
+            va_calls, 3,
+            "main must call cloned rt_load_helper_va 3 times for unrooted s[24:35], got {va_calls}"
+        );
+    }
     let nyrs = rs.encode();
 
     let ts_summary;

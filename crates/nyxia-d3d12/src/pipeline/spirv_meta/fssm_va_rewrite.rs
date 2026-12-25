@@ -2884,8 +2884,9 @@ pub fn rewrite_fssm_compute_va_table(
             .filter(|(id, _)| excluded.is_none_or(|ex| !ex.contains(id)))
             .collect();
         if !filtered.is_empty() {
-            if fn_id == main_entry_id {
-                // Entry point cannot have unresolved parameter-dependent sinks -> fail closed.
+            if fn_id == main_entry_id || filtered.iter().any(|(_, cond)| cond.has_overflow()) {
+                // Entry point cannot have unresolved parameter-dependent sinks, and an overflowed
+                // DNF `ClauseSet` may have dropped a rooted disjunct -> fail closed.
                 return FssmVaRewriteOutcome::LeftUnrewritten;
             }
             direct_param_sinks_by_fn.insert(fn_id, filtered);
@@ -2966,6 +2967,9 @@ pub fn rewrite_fssm_compute_va_table(
                 };
                 for &callee_cond in callee_sinks {
                     let inst = callee_cond.instantiate(arg_origins);
+                    if inst.has_overflow() {
+                        return FssmVaRewriteOutcome::LeftUnrewritten;
+                    }
                     if !inst.is_true() && !inst.is_empty() && !eff.contains(&inst) {
                         eff.push(inst);
                     }
@@ -3048,6 +3052,10 @@ pub fn rewrite_fssm_compute_va_table(
                 let mut edge_has_unrooted = false;
                 for &callee_cond in callee_sinks {
                     let inst = callee_cond.instantiate(arg_origins);
+                    if inst.has_overflow() {
+                        // Overflowed DNF `ClauseSet` may have dropped a rooted disjunct -> fail closed.
+                        return FssmVaRewriteOutcome::LeftUnrewritten;
+                    }
                     if inst.is_true() {
                         edge_has_rooted = true;
                     } else if inst.is_empty() {

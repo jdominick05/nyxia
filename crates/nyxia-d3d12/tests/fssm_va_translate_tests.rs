@@ -2377,3 +2377,268 @@ fn multilevel_negative_fail_closed_cycle_mixed_edge_tamper_and_rooted_noop() {
         }
     }
 }
+
+/// Regression proof for `ClauseSet` DNF truncation overflow (`> MAX_DNF_CLAUSES = 4`):
+/// when a helper's address provenance disjunctively combines more than 4 independent parameters
+/// (`p0 + p1 + p2 + p3 + p4`), `ClauseSet` truncates the 5th clause and latches `overflow = true`.
+/// Calling that helper with `(0, 0, 0, 0, root_bda)` (actually rooted!) MUST fail closed
+/// (`LeftUnrewritten`) instead of misclassifying the dropped `p4` disjunct as unrooted and
+/// translating a direct host BDA through the guest VA table! Meanwhile, a 4-parameter helper
+/// (`<= MAX_DNF_CLAUSES`) classifies accurately (`NoOp` when rooted, `Rewritten` when unrooted).
+#[test]
+fn clauseset_dnf_overflow_fails_closed() {
+    const OP_CAPABILITY: u32 = 17;
+    const OP_EXTENSION: u32 = 10;
+    const OP_MEMORY_MODEL: u32 = 14;
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const OP_TYPE_VOID: u32 = 19;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_TYPE_FUNCTION: u32 = 33;
+    const OP_CONSTANT: u32 = 43;
+    const OP_VARIABLE: u32 = 59;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_PARAMETER: u32 = 55;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_FUNCTION_CALL: u32 = 57;
+    const OP_LABEL: u32 = 248;
+    const OP_RETURN: u32 = 253;
+    const OP_RETURN_VALUE: u32 = 254;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_LOAD: u32 = 61;
+    const OP_STORE: u32 = 62;
+    const OP_COMPOSITE_EXTRACT: u32 = 81;
+    const OP_U_CONVERT: u32 = 113;
+    const OP_CONVERT_U_TO_PTR: u32 = 120;
+    const OP_I_ADD: u32 = 128;
+    const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
+    const OP_BITWISE_OR: u32 = 197;
+
+    const SC_PUSH_CONSTANT: u32 = 9;
+    const SC_PSB: u32 = 5349;
+
+    fn emit_inst(out: &mut Vec<u32>, op: u32, ops: &[u32]) {
+        out.push((((ops.len() + 1) as u32) << 16) | op);
+        out.extend_from_slice(ops);
+    }
+
+    /// Build a valid Vulkan 1.3 SPIR-V compute module where helper `H` takes `n_params` `u64`
+    /// parameters, sums all of them via `OpIAdd` (`p0 + p1 + ... + p_{n-1}` -> `n_params` DNF
+    /// disjunctive clauses!), and performs an `OpConvertUToPtr` + `OpLoad`.
+    /// `main` calls `H(0, ..., 0, last_arg)` where `last_arg` is either the rooted `RootBlock`
+    /// BDA (`last_arg_rooted = true`) or a 1-hop unrooted guest VA (`last_arg_rooted = false`),
+    /// and stores the loaded `u32` back into the rooted buffer.
+    fn build_sum_params_module(n_params: usize, last_arg_rooted: bool) -> Vec<u32> {
+        let mut w = vec![0x0723_0203, 0x0001_0600, 0, 200, 0];
+        let ty_void = 1u32;
+        let ty_u32 = 2u32;
+        let ty_u64 = 3u32;
+        let ty_v4u32 = 4u32;
+        let ty_pc_struct = 5u32;
+        let ptr_pc_struct = 6u32;
+        let ptr_pc_v4u32 = 7u32;
+        let ptr_psb_u32 = 8u32;
+        let ty_fn_void = 9u32;
+        let ty_fn_h = 10u32;
+        let c0_u32 = 11u32;
+        let c32_u32 = 12u32;
+        let c0_u64 = 13u32;
+        let c_unrooted_u64 = 14u32;
+        let var_pc = 15u32;
+        let fn_main = 16u32;
+        let fn_h = 17u32;
+
+        emit_inst(&mut w, OP_CAPABILITY, &[1]); // Shader
+        emit_inst(&mut w, OP_CAPABILITY, &[11]); // Int64
+        emit_inst(&mut w, OP_CAPABILITY, &[5347]); // PhysicalStorageBufferAddresses
+        emit_inst(
+            &mut w,
+            OP_EXTENSION,
+            &[
+                u32::from_le_bytes(*b"SPV_"),
+                u32::from_le_bytes(*b"KHR_"),
+                u32::from_le_bytes(*b"phys"),
+                u32::from_le_bytes(*b"ical"),
+                u32::from_le_bytes(*b"_sto"),
+                u32::from_le_bytes(*b"rage"),
+                u32::from_le_bytes(*b"_buf"),
+                u32::from_le_bytes(*b"fer\0"),
+            ],
+        );
+        emit_inst(&mut w, OP_MEMORY_MODEL, &[5348, 1]);
+        emit_inst(
+            &mut w,
+            OP_ENTRY_POINT,
+            &[5, fn_main, u32::from_le_bytes(*b"main"), 0, var_pc],
+        );
+        emit_inst(&mut w, OP_EXECUTION_MODE, &[fn_main, 17, 1, 1, 1]);
+        emit_inst(&mut w, OP_DECORATE, &[ty_pc_struct, 2]); // Block
+        emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_pc_struct, 0, 35, 0]); // Offset 0
+
+        emit_inst(&mut w, OP_TYPE_VOID, &[ty_void]);
+        emit_inst(&mut w, OP_TYPE_INT, &[ty_u32, 32, 0]);
+        emit_inst(&mut w, OP_TYPE_INT, &[ty_u64, 64, 0]);
+        emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
+        emit_inst(&mut w, OP_TYPE_STRUCT, &[ty_pc_struct, ty_v4u32]);
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ptr_pc_struct, SC_PUSH_CONSTANT, ty_pc_struct],
+        );
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ptr_pc_v4u32, SC_PUSH_CONSTANT, ty_v4u32],
+        );
+        emit_inst(&mut w, OP_TYPE_POINTER, &[ptr_psb_u32, SC_PSB, ty_u32]);
+        emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn_void, ty_void]);
+        let mut fn_h_ops = vec![ty_fn_h, ty_u32];
+        fn_h_ops.extend(std::iter::repeat_n(ty_u64, n_params));
+        emit_inst(&mut w, OP_TYPE_FUNCTION, &fn_h_ops);
+
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c0_u32, 0]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c32_u32, 32]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u64, c0_u64, 0, 0]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u64, c_unrooted_u64, 0x1000, 0x7]);
+        emit_inst(
+            &mut w,
+            OP_VARIABLE,
+            &[ptr_pc_struct, var_pc, SC_PUSH_CONSTANT],
+        );
+
+        // Helper `fn_h(p0, ..., p_{n-1}) -> u32`:
+        emit_inst(
+            &mut w,
+            OP_FUNCTION,
+            &[ty_u32, fn_h, FUNC_CONTROL_DONT_INLINE, ty_fn_h],
+        );
+        let mut next_id = 30u32;
+        let mut param_ids = Vec::with_capacity(n_params);
+        for _ in 0..n_params {
+            let pid = next_id;
+            next_id += 1;
+            emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u64, pid]);
+            param_ids.push(pid);
+        }
+        let h_lbl = next_id;
+        next_id += 1;
+        emit_inst(&mut w, OP_LABEL, &[h_lbl]);
+        let mut acc = param_ids[0];
+        for &pid in &param_ids[1..] {
+            let sum = next_id;
+            next_id += 1;
+            emit_inst(&mut w, OP_I_ADD, &[ty_u64, sum, acc, pid]);
+            acc = sum;
+        }
+        let h_ptr = next_id;
+        let h_val = next_id + 1;
+        next_id += 2;
+        emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, h_ptr, acc]);
+        emit_inst(&mut w, OP_LOAD, &[ty_u32, h_val, h_ptr, 2, 4]);
+        emit_inst(&mut w, OP_RETURN_VALUE, &[h_val]);
+        emit_inst(&mut w, OP_FUNCTION_END, &[]);
+
+        // `main`:
+        emit_inst(&mut w, OP_FUNCTION, &[ty_void, fn_main, 0, ty_fn_void]);
+        let m_lbl = next_id;
+        let pc_ptr = next_id + 1;
+        let pc_v4 = next_id + 2;
+        let lo32 = next_id + 3;
+        let hi32 = next_id + 4;
+        let lo64 = next_id + 5;
+        let hi64 = next_id + 6;
+        let hi_sh = next_id + 7;
+        let root_bda = next_id + 8;
+        let res = next_id + 9;
+        let out_ptr = next_id + 10;
+        emit_inst(&mut w, OP_LABEL, &[m_lbl]);
+        emit_inst(
+            &mut w,
+            OP_ACCESS_CHAIN,
+            &[ptr_pc_v4u32, pc_ptr, var_pc, c0_u32],
+        );
+        emit_inst(&mut w, OP_LOAD, &[ty_v4u32, pc_v4, pc_ptr]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, lo32, pc_v4, 0]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, hi32, pc_v4, 1]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, lo64, lo32]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, hi64, hi32]);
+        emit_inst(
+            &mut w,
+            OP_SHIFT_LEFT_LOGICAL,
+            &[ty_u64, hi_sh, hi64, c32_u32],
+        );
+        emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, root_bda, lo64, hi_sh]);
+        let mut call_ops = vec![ty_u32, res, fn_h];
+        for _ in 0..n_params - 1 {
+            call_ops.push(c0_u64);
+        }
+        call_ops.push(if last_arg_rooted {
+            root_bda
+        } else {
+            c_unrooted_u64
+        });
+        emit_inst(&mut w, OP_FUNCTION_CALL, &call_ops);
+        emit_inst(
+            &mut w,
+            OP_CONVERT_U_TO_PTR,
+            &[ptr_psb_u32, out_ptr, root_bda],
+        );
+        emit_inst(&mut w, OP_STORE, &[out_ptr, res, 2, 4]);
+        emit_inst(&mut w, OP_RETURN, &[]);
+        emit_inst(&mut w, OP_FUNCTION_END, &[]);
+        w
+    }
+
+    let params = [RootParamMeta::Uav {
+        shader_register: 0,
+        register_space: 0,
+    }];
+
+    // 1. 5-param helper (`> MAX_DNF_CLAUSES = 4`) called with `(0, 0, 0, 0, root_bda)`:
+    //    `p4` is truncated from the DNF formula -> `overflow = true`. MUST fail closed!
+    let overflow_rooted = build_sum_params_module(5, true);
+    validate_spirv_if_available("clauseset_overflow_5param_rooted", &overflow_rooted);
+    assert_eq!(
+        rewrite_fssm_compute_va_table(&overflow_rooted, &params),
+        FssmVaRewriteOutcome::LeftUnrewritten,
+        "5-clause DNF overflow with rooted 5th param MUST fail closed (never mis-translate host BDA)"
+    );
+
+    // 2. 5-param helper called with `(0, 0, 0, 0, unrooted)` -> `overflow = true` -> MUST fail closed!
+    let overflow_unrooted = build_sum_params_module(5, false);
+    validate_spirv_if_available("clauseset_overflow_5param_unrooted", &overflow_unrooted);
+    assert_eq!(
+        rewrite_fssm_compute_va_table(&overflow_unrooted, &params),
+        FssmVaRewriteOutcome::LeftUnrewritten,
+        "5-clause DNF overflow with unrooted 5th param MUST fail closed"
+    );
+
+    // 3. Control: 4-param helper (`== MAX_DNF_CLAUSES = 4`, NO overflow):
+    //    - rooted 4th param -> `NoOp`
+    //    - unrooted 4th param -> `Rewritten` + `spirv-val` clean!
+    let exact4_rooted = build_sum_params_module(4, true);
+    validate_spirv_if_available("clauseset_exact4_rooted", &exact4_rooted);
+    assert_eq!(
+        rewrite_fssm_compute_va_table(&exact4_rooted, &params),
+        FssmVaRewriteOutcome::NoOp,
+        "4-clause DNF without overflow with rooted 4th param must stay NoOp"
+    );
+
+    let exact4_unrooted = build_sum_params_module(4, false);
+    validate_spirv_if_available("clauseset_exact4_unrooted", &exact4_unrooted);
+    match rewrite_fssm_compute_va_table(&exact4_unrooted, &params) {
+        FssmVaRewriteOutcome::Rewritten { words, .. } => {
+            validate_spirv_if_available("clauseset_exact4_unrooted_rewritten", &words);
+            let meta = parse_compute_spirv_meta_with_roots(&words, Some(&params));
+            assert!(!meta.uses_unrooted_bda && meta.uses_va_translated_bda);
+        }
+        other => panic!(
+            "4-clause DNF without overflow with unrooted 4th param must rewrite, got {other:?}"
+        ),
+    }
+}

@@ -141,21 +141,25 @@ impl CondEval {
 ///
 /// Unused trailing slots are always normalized to [`ParamClause::TRUE`].
 /// Overflow past [`MAX_DNF_CLAUSES`] drops the heaviest clauses (shrinking the
-/// rooted set), which is always fail-closed.
+/// rooted set) and latches `overflow = true` so the VA rewriter fails closed
+/// instead of mistaking a dropped rooted disjunct for an unrooted guest VA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) struct ClauseSet {
     len: u8,
+    overflow: bool,
     clauses: [ParamClause; MAX_DNF_CLAUSES],
 }
 
 impl ClauseSet {
     pub(in super::super) const EMPTY: Self = Self {
         len: 0,
+        overflow: false,
         clauses: [ParamClause::TRUE; MAX_DNF_CLAUSES],
     };
 
     pub(in super::super) const TRUE: Self = Self {
         len: 1,
+        overflow: false,
         clauses: [ParamClause::TRUE; MAX_DNF_CLAUSES],
     };
 
@@ -163,6 +167,7 @@ impl ClauseSet {
     const fn single(clause: ParamClause) -> Self {
         Self {
             len: 1,
+            overflow: false,
             clauses: [
                 clause,
                 ParamClause::TRUE,
@@ -182,12 +187,26 @@ impl ClauseSet {
         self.len == 1 && self.clauses[0].is_true()
     }
 
+    /// Whether any clause was truncated past [`MAX_DNF_CLAUSES`] without being
+    /// subsequently subsumed by [`ParamClause::TRUE`].
+    #[inline]
+    pub(in super::super) const fn has_overflow(self) -> bool {
+        self.overflow
+    }
+
     #[inline]
     pub(in super::super) fn as_slice(&self) -> &[ParamClause] {
         &self.clauses[..self.len as usize]
     }
 
     pub(in super::super) fn insert(&mut self, clause: ParamClause) {
+        if clause.is_true() {
+            // `TRUE || anything == TRUE`: subsumes every retained and truncated clause.
+            self.clauses = [ParamClause::TRUE; MAX_DNF_CLAUSES];
+            self.len = 1;
+            self.overflow = false;
+            return;
+        }
         let cur_len = self.len as usize;
         // 1. Already subsumed by (or equal to) an existing clause.
         let mut i = 0;
@@ -212,8 +231,10 @@ impl ClauseSet {
         while pos < write && self.clauses[pos] < clause {
             pos += 1;
         }
-        // 4. Overflow past MAX_DNF_CLAUSES drops heaviest clause(s) (fail-closed).
+        // 4. Overflow past MAX_DNF_CLAUSES drops heaviest clause(s) (fail-closed)
+        //    and latches `overflow = true`.
         if pos >= MAX_DNF_CLAUSES {
+            self.overflow = true;
             let mut k = write;
             while k < MAX_DNF_CLAUSES {
                 self.clauses[k] = ParamClause::TRUE;
@@ -221,6 +242,9 @@ impl ClauseSet {
             }
             self.len = write as u8;
             return;
+        }
+        if write + 1 > MAX_DNF_CLAUSES {
+            self.overflow = true;
         }
         let new_len = (write + 1).min(MAX_DNF_CLAUSES);
         let mut j = new_len - 1;
@@ -242,11 +266,14 @@ impl ClauseSet {
         for &clause in other.as_slice() {
             out.insert(clause);
         }
+        if !out.is_true() {
+            out.overflow |= other.overflow;
+        }
         out
     }
 
     fn intersect(self, other: Self) -> Self {
-        if self.is_empty() || other.is_empty() {
+        if (self.is_empty() && !self.overflow) || (other.is_empty() && !other.overflow) {
             return Self::EMPTY;
         }
         let mut out = Self::EMPTY;
@@ -254,6 +281,9 @@ impl ClauseSet {
             for &b in other.as_slice() {
                 out.insert(a.conjoin(b));
             }
+        }
+        if !out.is_true() {
+            out.overflow |= self.overflow || other.overflow;
         }
         out
     }
@@ -288,7 +318,7 @@ impl ClauseSet {
                     None => lit,
                 };
                 c_eval = Some(next);
-                if !next.top && next.cond.is_empty() {
+                if !next.top && next.cond.is_empty() && !next.cond.overflow {
                     break;
                 }
             }
@@ -297,6 +327,9 @@ impl ClauseSet {
             if out.top || out.cond.is_true() {
                 return out;
             }
+        }
+        if !out.top && !out.cond.is_true() && self.overflow {
+            out.cond.overflow = true;
         }
         out
     }
