@@ -9,8 +9,11 @@ use crate::boot_summary::{
 };
 use crate::native_surface::{NativePresentStatus, NativeWindowTarget};
 use crate::pipeline_cache::resolve_gui_cache_paths;
+use gantry_host_api::HostGpu;
+use gantry_host_api::device::MemoryBudgetUsage;
 use nyxia_d3d12::trace::snapshot_gpu_execution_milestones;
 use nyxia_d3d12::{FrameSink, NativeSwapchainPresenter, SessionHostGpu};
+use nyxia_hle::KernelContext;
 use nyxia_os::{AudioPlaybackStream, HighResTimerGuard, RingBufferAudio, VirtualInput};
 
 use crate::bench::{BENCH_DISPLAY_TITLE, BenchSessionSettings, run_bench_session_thread};
@@ -64,6 +67,7 @@ pub(crate) struct LaunchSessionTelemetry {
     pub(crate) faulted: bool,
     pub(crate) gpu_initialized: bool,
     pub(crate) faults: BootFaultSummary,
+    pub(crate) worker_fault_count: Option<u64>,
     pub(crate) pipeline_cache_summary: Option<PipelineCacheSummary>,
     pub(crate) shader_cache_load_outcome: Option<nyxia_d3d12::ShaderDiskCacheLoadOutcome>,
     pub(crate) shader_cache_summary: Option<ShaderCacheSummary>,
@@ -85,6 +89,7 @@ pub struct LaunchSession {
     pub audio_muted: Arc<AtomicBool>,
     pub audio_volume: Arc<AtomicU32>,
     pub(super) session_host: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    pub(super) kernel: Arc<Mutex<Option<Weak<KernelContext>>>>,
     pub(super) shader_cache: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
     pub(super) cache_savers: Arc<CacheSaverSlots>,
     pub(super) telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
@@ -184,6 +189,7 @@ impl LaunchSession {
             audio_muted: Arc::new(AtomicBool::new(false)),
             audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host: Arc::new(Mutex::new(None)),
+            kernel: Arc::new(Mutex::new(None)),
             shader_cache: Arc::new(Mutex::new(None)),
             cache_savers: CacheSaverSlots::new(),
             telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
@@ -271,6 +277,7 @@ impl LaunchSession {
             audio_muted,
             audio_volume,
             session_host: Arc::new(Mutex::new(None)),
+            kernel: Arc::new(Mutex::new(None)),
             shader_cache: Arc::new(Mutex::new(None)),
             cache_savers: CacheSaverSlots::new(),
             telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
@@ -425,6 +432,53 @@ impl LaunchSession {
             .map(|h| h.resource_stats())
     }
 
+    /// Query live device-local VRAM usage and budget (`VK_EXT_memory_budget`) from the active
+    /// session host, returning `None` when unsupported, uninitialized, or revoked.
+    #[must_use]
+    pub fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
+        let host = self
+            .session_host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(Arc::clone)?;
+        host.memory_budget_usage()
+    }
+
+    /// Return the static device-local memory budget reported by `DeviceInfo::memory_budget`
+    /// (in bytes) when a session host is active and reports a non-zero budget.
+    #[must_use]
+    pub fn device_memory_budget(&self) -> Option<u64> {
+        let host = self
+            .session_host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(Arc::clone)?;
+        let budget = host.device_info().memory_budget;
+        (budget > 0).then_some(budget)
+    }
+
+    /// Return the live unhandled guest worker-thread fault count from the active
+    /// [`KernelContext::worker_fault_count`], preserving the final count after guest teardown and
+    /// returning `None` for non-PE sessions or before kernel initialization.
+    #[must_use]
+    pub fn guest_faults(&self) -> Option<u64> {
+        let live_kernel = self
+            .kernel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(kernel) = live_kernel {
+            return Some(kernel.worker_fault_count());
+        }
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .worker_fault_count
+    }
+
     /// Return total graphics and compute pipelines created through this session's host proxy.
     #[must_use]
     pub fn pipeline_creations_count(&self) -> u64 {
@@ -494,7 +548,6 @@ impl LaunchSession {
 
     /// Return the latest asynchronously measured GPU presentation pass duration in milliseconds
     /// from the attached [`NativeSwapchainPresenter`], or `None` when unavailable.
-    #[allow(dead_code)]
     #[must_use]
     pub fn gpu_frame_ms(&self) -> Option<f32> {
         self.native_presenter
@@ -626,6 +679,7 @@ impl LaunchSession {
         let val_errs = Arc::new(AtomicUsize::new(0));
         let frame_cap = Arc::new(AtomicU8::new(frame_cap_to_u8(frame_cap_mode)));
         let session_host = Arc::new(Mutex::new(None));
+        let kernel = Arc::new(Mutex::new(None));
         let shader_cache_slot = Arc::new(Mutex::new(None));
         let cache_savers = CacheSaverSlots::new();
         let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
@@ -652,6 +706,7 @@ impl LaunchSession {
         let val_bg = Arc::clone(&val_errs);
         let cap_bg = Arc::clone(&frame_cap);
         let session_host_bg = Arc::clone(&session_host);
+        let kernel_bg = Arc::clone(&kernel);
         let shader_cache_bg = Arc::clone(&shader_cache_slot);
         let cache_savers_bg = Arc::clone(&cache_savers);
         let telemetry_bg = Arc::clone(&telemetry);
@@ -678,6 +733,7 @@ impl LaunchSession {
                     val_bg,
                     cap_bg,
                     session_host_bg,
+                    kernel_bg,
                     shader_cache_bg,
                     cache_savers_bg,
                     telemetry_bg,
@@ -699,6 +755,7 @@ impl LaunchSession {
             audio_muted: Arc::new(AtomicBool::new(false)),
             audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host,
+            kernel,
             shader_cache: shader_cache_slot,
             cache_savers,
             telemetry,

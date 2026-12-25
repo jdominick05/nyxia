@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::boot_summary::{BootFaultSummary, PipelineCacheSummary, VkPipelineFeedbackSummary};
@@ -181,6 +181,7 @@ pub fn run_homebrew_demo_cli(
 
     let cap = Arc::new(AtomicU8::new(frame_cap_to_u8(FrameCapMode::Uncapped)));
     let session_host = Arc::new(Mutex::new(None));
+    let kernel_slot = Arc::new(Mutex::new(None));
     let shader_cache_slot = Arc::new(Mutex::new(None));
     let cache_savers = CacheSaverSlots::new();
     let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
@@ -206,6 +207,7 @@ pub fn run_homebrew_demo_cli(
                 val_bg,
                 cap,
                 session_host,
+                kernel_slot,
                 shader_cache_slot,
                 cache_savers,
                 telemetry,
@@ -287,6 +289,7 @@ pub(super) fn run_session_thread(
     val_errs: Arc<AtomicUsize>,
     frame_cap: Arc<AtomicU8>,
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    kernel_slot: Arc<Mutex<Option<Weak<KernelContext>>>>,
     shader_cache_slot: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
     cache_savers: Arc<CacheSaverSlots>,
     telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
@@ -517,6 +520,7 @@ pub(super) fn run_session_thread(
         val_errs,
         frame_cap,
         session_host_slot,
+        kernel_slot,
         shader_cache_slot,
         cache_savers,
         telemetry,
@@ -547,6 +551,7 @@ pub(super) fn run_session_with_host(
     frame_cap: Arc<AtomicU8>,
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
 ) {
+    let kernel_slot = Arc::new(Mutex::new(None));
     let shader_cache_slot = Arc::new(Mutex::new(None));
     let cache_savers = CacheSaverSlots::new();
     let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
@@ -574,6 +579,7 @@ pub(super) fn run_session_with_host(
         val_errs,
         frame_cap,
         session_host_slot,
+        kernel_slot,
         shader_cache_slot,
         cache_savers,
         telemetry,
@@ -594,6 +600,7 @@ fn run_session_thread_with_init<F>(
     val_errs: Arc<AtomicUsize>,
     frame_cap: Arc<AtomicU8>,
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    kernel_slot: Arc<Mutex<Option<Weak<KernelContext>>>>,
     shader_cache_slot: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
     cache_savers: Arc<CacheSaverSlots>,
     telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
@@ -613,6 +620,7 @@ fn run_session_thread_with_init<F>(
         &state,
         &frame_cap,
         &session_host_slot,
+        &kernel_slot,
         &shader_cache_slot,
         &cache_savers,
         &telemetry,
@@ -698,6 +706,7 @@ fn run_session_inner<F>(
     state: &Arc<Mutex<RuntimeState>>,
     frame_cap: &Arc<AtomicU8>,
     session_host_slot: &Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    kernel_slot: &Arc<Mutex<Option<Weak<KernelContext>>>>,
     shader_cache_slot: &Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
     cache_savers: &Arc<CacheSaverSlots>,
     telemetry: &Arc<Mutex<LaunchSessionTelemetry>>,
@@ -903,6 +912,28 @@ where
             Arc::clone(&clock),
         ),
     };
+    *kernel_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&kernel));
+    struct KernelFaultSnapshotGuard {
+        kernel: Weak<KernelContext>,
+        slot: Arc<Mutex<Option<Weak<KernelContext>>>>,
+        telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
+    }
+    impl Drop for KernelFaultSnapshotGuard {
+        fn drop(&mut self) {
+            if let Some(k) = self.kernel.upgrade() {
+                self.telemetry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .worker_fault_count = Some(k.worker_fault_count());
+            }
+            *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+    let _kernel_fault_guard = KernelFaultSnapshotGuard {
+        kernel: Arc::downgrade(&kernel),
+        slot: Arc::clone(kernel_slot),
+        telemetry: Arc::clone(telemetry),
+    };
     for &(module, symbol, addr) in d3d12_export_table() {
         kernel.modules().register_export(module, symbol, addr);
     }
@@ -1051,6 +1082,7 @@ where
             let mut tel = telemetry.lock().unwrap_or_else(|p| p.into_inner());
             tel.exit_code = Some(code as i32);
             tel.faults = faults;
+            tel.worker_fault_count = Some(worker_fault_count);
             drop(tel);
             push_log(logs, format!("Guest returned exit code {code}"));
             Ok(())
@@ -1100,6 +1132,10 @@ where
                 }
             }
             let worker_fault_count = kernel.worker_fault_count();
+            telemetry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .worker_fault_count = Some(worker_fault_count);
             if worker_fault_count > 0
                 && let Some(wf) = kernel.first_worker_fault()
             {
