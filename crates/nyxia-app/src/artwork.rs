@@ -2,19 +2,20 @@
 //! and native `NX` window/taskbar icon rasterization.
 
 use std::collections::VecDeque;
+use std::f32::consts::TAU;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use egui::{ColorImage, CornerRadius, FontId, IconData, Pos2, Rect, Stroke};
+use egui::{Color32, ColorImage, CornerRadius, FontId, IconData, Pos2, Rect, Stroke, Vec2};
 use image::imageops::FilterType;
 use image::{ImageFormat, ImageReader, Limits};
 use nyxia_vfs::{LooseDirVfs, SzvdReader, TitleVfs, VfsNodeKind};
 use serde::Deserialize;
 
 use crate::library::{EntryKind, LibraryEntry, encode_hex};
-use crate::theme::ThemePalette;
+use crate::theme::{self, ThemePalette};
 
 /// Maximum raw image bytes read from `.szvd` / loose folders or HTTP responses.
 const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
@@ -669,65 +670,657 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
-/// Paint a crisp procedural cover tile when no cached or embedded image exists.
+/// Paint a crisp deterministic 2:3 procedural geometric poster cover when no
+/// cached or embedded image exists.
+///
+/// Every painted color is derived strictly from `palette` (never hardcoded RGB)
+/// so non-emerald themes stay 100% free of accent color leakage.
 pub fn paint_procedural_cover(
     ui: &mut egui::Ui,
     rect: Rect,
     entry: &LibraryEntry,
     palette: &ThemePalette,
 ) {
+    let cp = palette.for_dark_overlay();
+    let motif = procedural_motif_index(entry);
+
+    let (well_tint, primary, bright, soft) = match motif {
+        0 => (
+            cp.accent_soft_bg,
+            cp.accent,
+            cp.accent_bright,
+            cp.accent_soft,
+        ),
+        1 => (
+            cp.badge_info_bg,
+            cp.badge_info_border.lerp_to_gamma(cp.badge_info_fg, 0.38),
+            cp.badge_info_fg,
+            cp.badge_info_fg.lerp_to_gamma(cp.text_primary, 0.45),
+        ),
+        2 => (
+            cp.badge_warn_bg,
+            cp.badge_warn_border.lerp_to_gamma(cp.badge_warn_fg, 0.48),
+            cp.badge_warn_fg,
+            cp.badge_warn_fg.lerp_to_gamma(cp.text_primary, 0.45),
+        ),
+        _ => (
+            cp.bg_canvas.lerp_to_gamma(cp.accent_soft_bg, 0.72),
+            cp.accent,
+            cp.accent_bright,
+            cp.accent_soft,
+        ),
+    };
+
+    let outer_radius = CornerRadius::same(8);
+    let well_base = cp.bg_canvas.lerp_to_gamma(well_tint, 0.46);
+    let well_deep = cp.bg_canvas.lerp_to_gamma(well_tint, 0.18);
     let painter = ui.painter_at(rect);
-    let bg = if palette.is_dark {
-        palette.bg_card_elevated
+
+    // 1. Base rounded dark poster card.
+    painter.rect_filled(rect, outer_radius, well_base);
+
+    // 2. Subtle layered depth bands clipped strictly inside `rect.shrink(3.0)`.
+    let inner = rect.shrink(3.0);
+    let is_large = rect.width() >= 130.0;
+    let crest_h = if is_large {
+        (rect.height() * 0.30).clamp(62.0, 82.0)
     } else {
-        palette.accent_soft_bg
+        (rect.height() * 0.28).clamp(20.0, 28.0)
     };
-    let border = match entry.kind {
-        EntryKind::SzvdBase => palette.border,
-        EntryKind::SzvdDelta => palette.badge_info_border,
-        EntryKind::LooseDir => palette.border_subtle,
+    let art_bottom = (rect.bottom() - crest_h).max(inner.top() + 18.0);
+    let art_bounds = Rect::from_min_max(inner.min, Pos2::new(inner.max.x, art_bottom));
+    let art_painter = ui.painter_at(art_bounds);
+
+    let band_count = 6usize;
+    let band_h = art_bounds.height() / band_count as f32;
+    for i in 0..band_count {
+        let t = i as f32 / (band_count - 1) as f32;
+        // Peak gentle glow near the vertical middle of the art well.
+        let glow = (1.0 - (t - 0.42).abs() * 1.9).clamp(0.0, 1.0);
+        let col = well_deep.lerp_to_gamma(well_tint, 0.35 + glow * 0.65);
+        let y0 = art_bounds.top() + i as f32 * band_h;
+        let y1 = (y0 + band_h + 0.5).min(art_bounds.bottom());
+        let band_rect = Rect::from_min_max(
+            Pos2::new(art_bounds.left(), y0),
+            Pos2::new(art_bounds.right(), y1),
+        );
+        let band_radius = if i == 0 {
+            CornerRadius {
+                nw: 6,
+                ne: 6,
+                sw: 0,
+                se: 0,
+            }
+        } else {
+            CornerRadius::ZERO
+        };
+        art_painter.rect_filled(band_rect, band_radius, col);
+    }
+
+    // Subtle precision micro-grid on large grid posters.
+    if is_large {
+        let grid_col = primary.gamma_multiply(0.08);
+        let grid_stroke = Stroke::new(1.0, grid_col);
+        let step = (art_bounds.width() / 6.0).max(24.0);
+        let mut gx = art_bounds.left() + step;
+        while gx < art_bounds.right() - 4.0 {
+            art_painter.line_segment(
+                [
+                    Pos2::new(gx, art_bounds.top()),
+                    Pos2::new(gx, art_bounds.bottom()),
+                ],
+                grid_stroke,
+            );
+            gx += step;
+        }
+        let mut gy = art_bounds.top() + step;
+        while gy < art_bounds.bottom() - 4.0 {
+            art_painter.line_segment(
+                [
+                    Pos2::new(art_bounds.left(), gy),
+                    Pos2::new(art_bounds.right(), gy),
+                ],
+                grid_stroke,
+            );
+            gy += step;
+        }
+    }
+
+    // 3. Deterministic geometric motif centered cleanly in the art well.
+    let art_center = Pos2::new(
+        art_bounds.center().x,
+        art_bounds.top() + art_bounds.height() * 0.48,
+    );
+    let r = (art_bounds.width().min(art_bounds.height()) * 0.39).max(12.0);
+    match motif {
+        0 => paint_motif_diamond_hex(
+            &art_painter,
+            art_bounds,
+            art_center,
+            r,
+            well_deep,
+            primary,
+            bright,
+            soft,
+            is_large,
+        ),
+        1 => paint_motif_isometric_lattice(
+            &art_painter,
+            art_center,
+            r,
+            well_deep,
+            primary,
+            bright,
+            soft,
+            is_large,
+        ),
+        2 => paint_motif_faceted_prism(
+            &art_painter,
+            art_bounds,
+            art_center,
+            r,
+            well_deep,
+            primary,
+            bright,
+            soft,
+            is_large,
+        ),
+        _ => paint_motif_concentric_target(
+            &art_painter,
+            art_center,
+            r,
+            well_deep,
+            primary,
+            bright,
+            soft,
+            is_large,
+        ),
+    }
+
+    // 4. Bottom title crest strip (large grid poster) or compact monogram well.
+    let crest_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 1.0, art_bottom),
+        Pos2::new(rect.right() - 1.0, rect.bottom() - 1.0),
+    );
+    painter.rect_filled(
+        crest_rect,
+        CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 7,
+            se: 7,
+        },
+        cp.bg_canvas,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(crest_rect.left() + 1.0, crest_rect.top()),
+            Pos2::new(crest_rect.right() - 1.0, crest_rect.top()),
+        ],
+        Stroke::new(1.0, primary.gamma_multiply(0.24)),
+    );
+
+    if is_large {
+        // Accent rule + two-line title crest + subtle metadata line.
+        let pad_x = 12.0;
+        let max_text_w = (crest_rect.width() - pad_x * 2.0).max(40.0);
+        let accent_bar = Rect::from_min_size(
+            Pos2::new(crest_rect.left() + pad_x, crest_rect.top() + 7.0),
+            Vec2::new(22.0, 2.5),
+        );
+        painter.rect_filled(accent_bar, CornerRadius::same(1), bright);
+
+        let (head, sub) = split_crest_title(&entry.display_name);
+        let head_galley =
+            egui::WidgetText::from(theme::text_section_title(head).color(cp.text_primary))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    max_text_w,
+                    egui::TextStyle::Body,
+                );
+        let head_y = crest_rect.top() + 13.0;
+        painter.galley(
+            Pos2::new(crest_rect.left() + pad_x, head_y),
+            head_galley,
+            cp.text_primary,
+        );
+
+        let sub_text = if sub.is_empty() {
+            entry.kind.badge_label().to_string()
+        } else {
+            sub
+        };
+        let sub_galley =
+            egui::WidgetText::from(theme::text_caption(sub_text).strong().color(bright))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    max_text_w,
+                    egui::TextStyle::Body,
+                );
+        let sub_y = head_y + 17.0;
+        painter.galley(
+            Pos2::new(crest_rect.left() + pad_x, sub_y),
+            sub_galley,
+            bright,
+        );
+
+        let files_str = format_poster_count(entry.file_count);
+        let micro = match entry.kind {
+            EntryKind::SzvdBase => {
+                format!(
+                    "{files_str} FILES · {} KiB CHUNKS",
+                    (entry.chunk_size / 1024).max(1)
+                )
+            }
+            EntryKind::SzvdDelta => format!("DELTA OVERLAY · {files_str} FILES"),
+            EntryKind::LooseDir => format!("LOOSE FOLDER · {files_str} FILES"),
+        };
+        let micro_galley =
+            egui::WidgetText::from(theme::text_mono_caption(micro).color(cp.text_muted))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    max_text_w,
+                    egui::TextStyle::Monospace,
+                );
+        painter.galley(
+            Pos2::new(
+                crest_rect.left() + pad_x,
+                (crest_rect.bottom() - 16.0).max(sub_y + 16.0),
+            ),
+            micro_galley,
+            cp.text_muted,
+        );
+    } else {
+        // Compact list/inspect cover: crisp accent hairline + bold monogram initials.
+        let bar_w = (crest_rect.width() * 0.28).clamp(10.0, 18.0);
+        let accent_bar = Rect::from_min_size(
+            Pos2::new(crest_rect.center().x - bar_w * 0.5, crest_rect.top() + 3.0),
+            Vec2::new(bar_w, 2.0),
+        );
+        painter.rect_filled(accent_bar, CornerRadius::same(1), bright);
+
+        let initials = title_initials(&entry.display_name);
+        painter.text(
+            Pos2::new(crest_rect.center().x, crest_rect.center().y + 2.0),
+            egui::Align2::CENTER_CENTER,
+            initials,
+            FontId::proportional(theme::FONT_SIZE_CAPTION),
+            cp.text_primary,
+        );
+    }
+
+    // 5. Crisp top-right kind tag pill on medium/large covers.
+    if rect.width() >= 90.0 {
+        let tag_label = match entry.kind {
+            EntryKind::SzvdBase => "SZVD",
+            EntryKind::SzvdDelta => "DELTA",
+            EntryKind::LooseDir => "LOOSE",
+        };
+        let tag_galley =
+            egui::WidgetText::from(theme::text_badge(tag_label).strong().color(cp.text_primary))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Small,
+                );
+        let pill_size = tag_galley.size() + Vec2::new(10.0, 4.0);
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 8.0 - pill_size.x, rect.top() + 8.0),
+            pill_size,
+        );
+        painter.rect(
+            pill_rect,
+            CornerRadius::same(4),
+            cp.bg_canvas.gamma_multiply(0.86),
+            Stroke::new(1.0, cp.border_subtle),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            pill_rect.center() - tag_galley.size() * 0.5,
+            tag_galley,
+            cp.text_primary,
+        );
+    }
+
+    // 6. Outer crisp border painted LAST (zero corner bleed).
+    let outer_border = if palette.is_dark {
+        palette.border_subtle
+    } else {
+        palette.border_hairline
     };
-    painter.rect(
+    painter.rect_stroke(
         rect,
-        CornerRadius::same(7),
-        bg,
-        Stroke::new(1.2, border),
+        outer_radius,
+        Stroke::new(1.0, outer_border),
         egui::StrokeKind::Inside,
     );
+}
 
-    // Subtle geometric accent strip along the top edge.
-    let top_bar = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + 4.0));
-    let bar_color = match entry.kind {
-        EntryKind::SzvdBase => palette.accent,
-        EntryKind::SzvdDelta => palette.badge_info_fg,
-        EntryKind::LooseDir => palette.text_muted,
-    };
-    painter.rect_filled(top_bar, CornerRadius::same(2), bar_color);
+fn procedural_motif_index(entry: &LibraryEntry) -> usize {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(entry.display_name.as_bytes());
+    hasher.update(entry.root_hash_hex.as_bytes());
+    let digest = hasher.finalize();
+    usize::from(digest.as_bytes()[0] % 4)
+}
 
-    // Monogram initials centered in the cover tile.
-    let initials = title_initials(&entry.display_name);
-    let center = Pos2::new(rect.center().x, rect.center().y - 6.0);
-    let initials_size = (rect.width() * 0.24).clamp(18.0, 34.0);
-    painter.text(
+fn format_poster_count(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+fn split_crest_title(name: &str) -> (String, String) {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    match words.as_slice() {
+        [] => ("NYXIA".to_string(), String::new()),
+        [only] => (only.to_ascii_uppercase(), String::new()),
+        [first, rest @ ..] => (
+            first.to_ascii_uppercase(),
+            rest.join(" ").to_ascii_uppercase(),
+        ),
+    }
+}
+
+fn regular_hexagon(center: Pos2, radius: f32) -> Vec<Pos2> {
+    let dx = radius * 0.866_025_4;
+    let dy = radius * 0.5;
+    vec![
+        Pos2::new(center.x, center.y - radius),
+        Pos2::new(center.x + dx, center.y - dy),
+        Pos2::new(center.x + dx, center.y + dy),
+        Pos2::new(center.x, center.y + radius),
+        Pos2::new(center.x - dx, center.y + dy),
+        Pos2::new(center.x - dx, center.y - dy),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_motif_diamond_hex(
+    painter: &egui::Painter,
+    bounds: Rect,
+    center: Pos2,
+    r: f32,
+    well_deep: Color32,
+    primary: Color32,
+    bright: Color32,
+    soft: Color32,
+    is_large: bool,
+) {
+    let top = Pos2::new(center.x, center.y - r * 1.06);
+    let right = Pos2::new(center.x + r * 0.96, center.y);
+    let bottom = Pos2::new(center.x, center.y + r * 1.06);
+    let left = Pos2::new(center.x - r * 0.96, center.y);
+
+    // Four faceted diamond quadrants for tactile bevel depth.
+    painter.add(egui::Shape::convex_polygon(
+        vec![center, top, right],
+        bright.gamma_multiply(0.46),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![center, left, top],
+        primary.gamma_multiply(0.32),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![center, right, bottom],
+        primary.gamma_multiply(0.28),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![center, bottom, left],
+        well_deep.lerp_to_gamma(primary, 0.24),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::closed_line(
+        vec![top, right, bottom, left],
+        Stroke::new(1.0, bright.gamma_multiply(0.48)),
+    ));
+
+    // Nested hexagon core.
+    let outer_hex = regular_hexagon(center, r * 0.44);
+    painter.add(egui::Shape::convex_polygon(
+        outer_hex,
+        well_deep.lerp_to_gamma(primary, 0.14),
+        Stroke::new(if is_large { 1.4 } else { 1.0 }, bright),
+    ));
+    let inner_hex = regular_hexagon(center, r * 0.27);
+    painter.add(egui::Shape::closed_line(
+        inner_hex,
+        Stroke::new(1.0, soft.gamma_multiply(0.55)),
+    ));
+
+    // Subtle geometric horizon polylines along the bottom of the art well.
+    if is_large {
+        let base_y = bounds.bottom() - 12.0;
+        let w = bounds.width();
+        let x0 = bounds.left();
+        let ridge_a = vec![
+            Pos2::new(x0, base_y + 4.0),
+            Pos2::new(x0 + w * 0.20, base_y - 10.0),
+            Pos2::new(x0 + w * 0.36, base_y + 2.0),
+            Pos2::new(x0 + w * 0.56, base_y - 16.0),
+            Pos2::new(x0 + w * 0.72, base_y - 4.0),
+            Pos2::new(x0 + w * 0.88, base_y - 18.0),
+            Pos2::new(bounds.right(), base_y - 6.0),
+        ];
+        painter.add(egui::Shape::line(
+            ridge_a,
+            Stroke::new(1.1, bright.gamma_multiply(0.50)),
+        ));
+        let ridge_b = vec![
+            Pos2::new(x0, base_y + 9.0),
+            Pos2::new(x0 + w * 0.28, base_y - 2.0),
+            Pos2::new(x0 + w * 0.52, base_y + 6.0),
+            Pos2::new(x0 + w * 0.78, base_y - 6.0),
+            Pos2::new(bounds.right(), base_y + 3.0),
+        ];
+        painter.add(egui::Shape::line(
+            ridge_b,
+            Stroke::new(1.0, primary.gamma_multiply(0.28)),
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_motif_isometric_lattice(
+    painter: &egui::Painter,
+    center: Pos2,
+    r: f32,
+    well_deep: Color32,
+    primary: Color32,
+    bright: Color32,
+    soft: Color32,
+    is_large: bool,
+) {
+    // Outer wireframe isometric lattice.
+    let outer = regular_hexagon(center, r * 1.04);
+    let lattice_stroke = Stroke::new(1.0, bright.gamma_multiply(0.22));
+    painter.add(egui::Shape::closed_line(outer.clone(), lattice_stroke));
+    for i in 0..3 {
+        painter.line_segment([outer[i], outer[i + 3]], lattice_stroke);
+    }
+    if is_large {
+        let mid_wire = regular_hexagon(center, r * 0.78);
+        painter.add(egui::Shape::closed_line(
+            mid_wire,
+            Stroke::new(1.0, primary.gamma_multiply(0.20)),
+        ));
+    }
+
+    // Core translucent hexagon + inner dark core.
+    let main_hex = regular_hexagon(center, r * 0.56);
+    painter.add(egui::Shape::convex_polygon(
+        main_hex.clone(),
+        primary.gamma_multiply(0.32),
+        Stroke::new(if is_large { 1.6 } else { 1.1 }, bright),
+    ));
+    let core_hex = regular_hexagon(center, r * 0.31);
+    painter.add(egui::Shape::convex_polygon(
+        core_hex,
+        well_deep,
+        Stroke::new(1.0, soft.gamma_multiply(0.65)),
+    ));
+
+    // Glowing vertex nodes around the main hexagon.
+    let node_r = if is_large { 2.3 } else { 1.3 };
+    for pt in main_hex {
+        painter.circle_filled(pt, node_r, soft);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_motif_faceted_prism(
+    painter: &egui::Painter,
+    bounds: Rect,
+    center: Pos2,
+    r: f32,
+    well_deep: Color32,
+    primary: Color32,
+    bright: Color32,
+    soft: Color32,
+    is_large: bool,
+) {
+    // Perspective floor grid lines behind the lower half of the prism.
+    if is_large {
+        let floor_col = primary.gamma_multiply(0.24);
+        let floor_stroke = Stroke::new(1.0, floor_col);
+        let horizon_y = center.y + r * 0.38;
+        for step in 0..4 {
+            let frac = step as f32 / 3.0;
+            let y = horizon_y + (bounds.bottom() - horizon_y) * (frac * frac * 0.85 + 0.08);
+            painter.line_segment(
+                [Pos2::new(bounds.left(), y), Pos2::new(bounds.right(), y)],
+                floor_stroke,
+            );
+        }
+        let vanish = Pos2::new(center.x, center.y + r * 0.05);
+        for i in 0..5 {
+            let bx = bounds.left() + bounds.width() * (i as f32 / 4.0);
+            let start = Pos2::new(vanish.x + (bx - vanish.x) * 0.35, horizon_y);
+            painter.line_segment([start, Pos2::new(bx, bounds.bottom())], floor_stroke);
+        }
+    }
+
+    // Tall 4-facet diamond prism.
+    let top = Pos2::new(center.x, center.y - r * 1.12);
+    let right = Pos2::new(center.x + r * 0.66, center.y - r * 0.04);
+    let bottom = Pos2::new(center.x, center.y + r * 1.02);
+    let left = Pos2::new(center.x - r * 0.66, center.y - r * 0.04);
+    let mid = Pos2::new(center.x, center.y - r * 0.04);
+
+    painter.add(egui::Shape::convex_polygon(
+        vec![mid, top, right],
+        bright.gamma_multiply(0.56),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![mid, left, top],
+        primary.gamma_multiply(0.42),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![mid, right, bottom],
+        well_deep.lerp_to_gamma(primary, 0.42),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![mid, bottom, left],
+        well_deep.lerp_to_gamma(primary, 0.22),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::closed_line(
+        vec![top, right, bottom, left],
+        Stroke::new(if is_large { 1.4 } else { 1.0 }, bright),
+    ));
+    painter.line_segment([left, right], Stroke::new(1.0, soft.gamma_multiply(0.45)));
+    painter.line_segment([top, bottom], Stroke::new(1.0, soft.gamma_multiply(0.32)));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_motif_concentric_target(
+    painter: &egui::Painter,
+    center: Pos2,
+    r: f32,
+    well_deep: Color32,
+    primary: Color32,
+    bright: Color32,
+    soft: Color32,
+    is_large: bool,
+) {
+    // Precision concentric rings + cardinal cross ticks.
+    painter.circle_stroke(
         center,
-        egui::Align2::CENTER_CENTER,
-        initials,
-        FontId::proportional(initials_size),
-        if palette.is_dark {
-            palette.accent_soft
-        } else {
-            palette.accent_bright
-        },
+        r * 0.94,
+        Stroke::new(1.0, bright.gamma_multiply(0.22)),
+    );
+    painter.circle_stroke(
+        center,
+        r * 0.72,
+        Stroke::new(1.0, primary.gamma_multiply(0.28)),
+    );
+    painter.circle_stroke(
+        center,
+        r * 0.50,
+        Stroke::new(1.0, bright.gamma_multiply(0.34)),
     );
 
-    // Bottom format pill strip inside cover tile.
-    painter.text(
-        Pos2::new(rect.center().x, rect.max.y - 12.0),
-        egui::Align2::CENTER_CENTER,
-        entry.kind.badge_label(),
-        FontId::proportional(9.5),
-        palette.text_muted,
-    );
+    if is_large {
+        let tick_stroke = Stroke::new(1.0, bright.gamma_multiply(0.35));
+        for i in 0..4 {
+            let ang = (i as f32) * (TAU / 4.0);
+            let dir = Vec2::new(ang.cos(), ang.sin());
+            painter.line_segment(
+                [center + dir * (r * 0.84), center + dir * (r * 1.06)],
+                tick_stroke,
+            );
+        }
+    }
+
+    // Partial bright sweep arc on upper-right quadrant.
+    let arc_r = r * 0.94;
+    let arc_steps = 18;
+    let start_ang = -TAU * 0.25;
+    let span = TAU * 0.30;
+    let mut arc_pts = Vec::with_capacity(arc_steps + 1);
+    for i in 0..=arc_steps {
+        let ang = start_ang + span * (i as f32 / arc_steps as f32);
+        arc_pts.push(Pos2::new(
+            center.x + arc_r * ang.cos(),
+            center.y + arc_r * ang.sin(),
+        ));
+    }
+    painter.add(egui::Shape::line(
+        arc_pts,
+        Stroke::new(if is_large { 2.0 } else { 1.3 }, bright),
+    ));
+
+    // Nested center hexagon + focus dot.
+    let outer_hex = regular_hexagon(center, r * 0.38);
+    painter.add(egui::Shape::convex_polygon(
+        outer_hex,
+        primary.gamma_multiply(0.32),
+        Stroke::new(if is_large { 1.4 } else { 1.0 }, bright),
+    ));
+    let inner_hex = regular_hexagon(center, r * 0.22);
+    painter.add(egui::Shape::convex_polygon(
+        inner_hex,
+        well_deep,
+        Stroke::new(1.0, soft.gamma_multiply(0.65)),
+    ));
+    painter.circle_filled(center, if is_large { 2.4 } else { 1.5 }, soft);
 }
 
 fn title_initials(name: &str) -> String {
@@ -865,12 +1458,12 @@ pub fn paint_cover_texture(
 
     egui::Image::new((texture.id(), inner.size()))
         .uv(uv)
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(7))
         .paint_at(ui, inner);
 
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(7),
+        CornerRadius::same(8),
         Stroke::new(1.0, palette.border_subtle),
         egui::StrokeKind::Inside,
     );

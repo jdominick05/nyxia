@@ -44,6 +44,7 @@ pub(super) fn danger_button<'a>(label: &'a str, palette: &'a ThemePalette) -> An
     theme::animated_danger_button(RichText::new(label).strong(), palette)
 }
 
+#[allow(dead_code)]
 pub(super) fn toggle_pill_button<'a>(
     label: &'a str,
     selected: bool,
@@ -377,21 +378,33 @@ fn read_clipboard_text() -> Option<String> {
     Some(cleaned)
 }
 
-pub(super) fn stat_card(
+fn flat_metric_column(
     ui: &mut Ui,
     palette: &ThemePalette,
     label: &str,
     value: &str,
     sublabel: &str,
     highlight: bool,
+    with_left_divider: bool,
 ) {
-    let frame = if highlight {
-        theme::accent_card_frame(palette)
-    } else {
-        theme::card_frame(palette)
-    };
-    frame
-        .inner_margin(Margin::symmetric(13, 11))
+    let col_rect = ui.max_rect();
+    if with_left_divider {
+        let x = col_rect.left() - 5.0;
+        ui.painter().line_segment(
+            [
+                Pos2::new(x, col_rect.top() + 3.0),
+                Pos2::new(x, col_rect.top() + 52.0),
+            ],
+            Stroke::new(1.0, palette.border_hairline),
+        );
+    }
+    egui::Frame::NONE
+        .inner_margin(Margin {
+            left: if with_left_divider { 8 } else { 0 },
+            right: 4,
+            top: 2,
+            bottom: 2,
+        })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -449,20 +462,20 @@ pub(super) fn render_job_progress_card(ui: &mut Ui, palette: &ThemePalette, job:
             theme::pill_badge(ui, badge_label, bg, fg, border);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(theme::text_caption(&job.target_label).color(palette.text_secondary));
+                ui.label(theme::text_mono_caption(&job.target_label).color(palette.text_secondary));
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         let frac = job.progress_fraction();
         let pct = frac * 100.0;
         ui.horizontal(|ui| {
-            let bar_w = (ui.available_width() - 68.0).max(160.0);
+            let bar_w = (ui.available_width() - 62.0).max(160.0);
             ui.add(
                 ProgressBar::new(frac)
                     .desired_width(bar_w)
-                    .desired_height(18.0)
+                    .desired_height(10.0)
                     .fill(palette.accent)
                     .animate(false),
             );
@@ -470,25 +483,37 @@ pub(super) fn render_job_progress_card(ui: &mut Ui, palette: &ThemePalette, job:
         });
 
         ui.add_space(10.0);
+        let (sep_rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().line_segment(
+            [
+                Pos2::new(sep_rect.left(), sep_rect.center().y),
+                Pos2::new(sep_rect.right(), sep_rect.center().y),
+            ],
+            Stroke::new(1.0, palette.border_hairline),
+        );
+        ui.add_space(10.0);
 
         ui.columns(4, |cols| {
-            stat_card(
+            flat_metric_column(
                 &mut cols[0],
                 palette,
                 "PROCESSED",
                 &library::format_iec_bytes(job.snapshot.bytes_done),
                 &format!("of {}", library::format_iec_bytes(job.snapshot.bytes_total)),
                 false,
+                false,
             );
-            stat_card(
+            flat_metric_column(
                 &mut cols[1],
                 palette,
                 "THROUGHPUT",
                 &format!("{:.1} MB/s", job.mb_per_sec),
                 "Multi-threaded pipeline",
                 false,
+                true,
             );
-            stat_card(
+            flat_metric_column(
                 &mut cols[2],
                 palette,
                 "SPACE SAVED",
@@ -498,8 +523,9 @@ pub(super) fn render_job_progress_card(ui: &mut Ui, palette: &ThemePalette, job:
                     library::format_iec_bytes(job.snapshot.written_bytes)
                 ),
                 true,
+                true,
             );
-            stat_card(
+            flat_metric_column(
                 &mut cols[3],
                 palette,
                 "ETA",
@@ -510,10 +536,11 @@ pub(super) fn render_job_progress_card(ui: &mut Ui, palette: &ThemePalette, job:
                     library::format_count(job.snapshot.files_total, "file", "files")
                 ),
                 false,
+                true,
             );
         });
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.label(theme::text_caption(&job.status_message).color(palette.text_secondary));
     });
 }
