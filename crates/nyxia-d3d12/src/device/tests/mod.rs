@@ -2386,6 +2386,13 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             .with_active_host_imports(Arc::clone(&active_host_imports)),
         );
         let deferred_host_handle_reaper = Arc::new(DeferredHostHandleReaper::new());
+        let deferred_buffer_reaper =
+            Arc::new(crate::resource::DeferredBufferReaper::new_detached());
+        let va_table = Arc::new(GpuVaTableOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&deferred_buffer_reaper),
+        ));
         let prewarm_host = Arc::clone(&host);
         DeviceState {
             xbox_inline_null_cbv_va: AtomicU64::new(0),
@@ -2402,7 +2409,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             deferred_view_reaper: Arc::new(DeferredTextureViewReaper::new()),
             deferred_texture_reaper: Arc::new(DeferredTextureReaper::new()),
             device_timeline: Arc::new(crate::resource::DeviceTimeline::new()),
-            deferred_buffer_reaper: Arc::new(crate::resource::DeferredBufferReaper::new_detached()),
+            deferred_buffer_reaper,
             deferred_host_handle_reaper: Arc::clone(&deferred_host_handle_reaper),
             root_sig_owners: Arc::new(Mutex::new(HashMap::new())),
             event_signaler: None,
@@ -2436,6 +2443,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             eager_pipelines: std::sync::atomic::AtomicBool::new(false),
             eager_translation: std::sync::atomic::AtomicBool::new(false),
             usage_journal: std::sync::OnceLock::new(),
+            va_table,
             com_this: AtomicUsize::new(0),
         }
     };
