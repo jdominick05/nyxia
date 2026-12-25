@@ -169,3 +169,23 @@ All subcommands support `-q` / `--quiet` to suppress live progress output on `st
 | `verify <file>` | `--base <base>`, `--threads <N>` | Verify header/footer CRC-32C, BLAKE3 Merkle tree, and chunk payloads. |
 | `info <file>` | — | Print container header, chunk statistics, and root digest. |
 | `extract <file> -o <output>` | `--overlay <delta>` *(repeatable)* | Extract a base container with optional stacked delta overlays. |
+
+### Worked Examples
+
+```bash
+# Compress a game folder into a single seekable .szvd archive
+cargo run --release -p nyxia-pack -- pack ./my_dumped_folder -o game.szvd --chunk-kib 128 --level 6
+
+# Check compression ratio, deduplication savings, and root digest
+cargo run --release -p nyxia-pack -- info game.szvd
+
+# Verify the archive against corruption or bit-rot (CRC-32C + BLAKE3 Merkle tree)
+cargo run --release -p nyxia-pack -- verify game.szvd
+
+# Create a small delta overlay from an updated folder without copying unchanged data
+cargo run --release -p nyxia-pack -- delta --base game.szvd ./updated_folder -o update.szvd
+cargo run --release -p nyxia-pack -- verify update.szvd --base game.szvd
+
+# Extract a base archive with one or more stacked delta overlays
+cargo run --release -p nyxia-pack -- extract game.szvd --overlay update.szvd -o ./restored_folder
+```

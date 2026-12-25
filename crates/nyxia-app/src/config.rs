@@ -217,7 +217,7 @@ pub struct NyxiaConfig {
     pub version: u32,
     /// Configured library directories scanned for `.szvd` archives and loose titles.
     pub library_dirs: Vec<PathBuf>,
-    /// Individual `.szvd` files explicitly added to the library.
+    /// Individual `.szvd` archives explicitly added to the library.
     pub library_files: Vec<PathBuf>,
     /// Active Dark or Light UI color theme preset.
     pub theme: ThemeId,
@@ -368,9 +368,9 @@ impl ConfigStorageStatus {
     #[must_use]
     pub fn summary_label(&self) -> &'static str {
         match self {
-            Self::PortableLoaded(_) => "Portable · Loaded",
-            Self::PortableNew(_) => "Portable · Ready",
-            Self::InMemoryFallback { .. } => "In-Memory Fallback",
+            Self::PortableLoaded(_) => "Portable · loaded",
+            Self::PortableNew(_) => "Portable · ready",
+            Self::InMemoryFallback { .. } => "In-memory fallback",
         }
     }
 }
@@ -430,19 +430,19 @@ pub fn save_config(path: &Path, cfg: &NyxiaConfig) -> Result<(), String> {
     let mut normalized = cfg.clone();
     normalized.normalize();
     let json = serde_json::to_string_pretty(&normalized)
-        .map_err(|e| format!("failed to serialize config: {e}"))?;
+        .map_err(|e| format!("Failed to serialize configuration: {e}"))?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
     }
     let tmp_path = path.with_extension("json.tmp");
     fs::write(&tmp_path, format!("{json}\n"))
-        .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+        .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to replace {}: {err}", path.display()));
+        return Err(format!("Failed to replace {}: {err}", path.display()));
     }
     Ok(())
 }

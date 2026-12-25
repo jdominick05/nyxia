@@ -1041,8 +1041,7 @@ pub fn compile_dxbc_to_spirv_with_root_options_meta(
             dxil_bytes,
             expected_stage,
             root_sig,
-        )
-        .map(CompiledSpirv::without_subgroup_size);
+        );
     }
     if container.has_dxil && container.shader_bytes.is_none() {
         return Err(ShaderBridgeError::UnsupportedDxil(
