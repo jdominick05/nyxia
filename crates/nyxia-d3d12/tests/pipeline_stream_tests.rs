@@ -101,7 +101,7 @@ impl<T> StreamSubobject<T> {
 #[allow(dead_code)]
 struct Align8([u8; 8]);
 
-/// Serializes tests that assert exact deltas on the process-global PSO milestone counters.
+/// Serializes tests that create pipelines or assert deltas on the process-global PSO milestone counters.
 static MILESTONE_LOCK: Mutex<()> = Mutex::new(());
 
 struct StreamBuilder {
@@ -1542,6 +1542,7 @@ fn slot47_trace_child_mode() {
     if std::env::var_os("NYXIA_SLOT47_TRACE_CHILD").is_none() {
         return;
     }
+    let _milestone_guard = MILESTONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     with_device(false, |_host, dev_ptr, f47, cs_rs, gfx_rs| {
         let mut b_cs = StreamBuilder::new();
         b_cs.push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, cs_rs)
@@ -1635,6 +1636,7 @@ fn slot47_emits_bounded_trace_and_pso_diag_when_enabled() {
 
 #[test]
 fn slot47_depth_only_stream_accepts_absent_or_empty_ps_and_rejects_invalid_combos() {
+    let _milestone_guard = MILESTONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     with_device(false, |host, dev_ptr, f47, _cs_rs, gfx_rs| {
         let before = snapshot_gpu_execution_milestones();
 
@@ -1782,6 +1784,7 @@ fn slot47_depth_only_stream_accepts_absent_or_empty_ps_and_rejects_invalid_combo
 
 #[test]
 fn slot47_depth_stencil1_depth_bounds_gating_and_forwarding() {
+    let _milestone_guard = MILESTONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ds1_enabled = D3D12_DEPTH_STENCIL_DESC1 {
         depth_enable: 1,
         depth_write_mask: 1,
@@ -1960,6 +1963,7 @@ fn vk_slot47_depth_only_and_depth_bounds_pass_validation() {
     use gantry_host::context::{Context, validation_errors};
     use gantry_host::vkhost::VkHost;
 
+    let _milestone_guard = MILESTONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(ctx) = Context::new(true, None, None) else {
         return;
     };
