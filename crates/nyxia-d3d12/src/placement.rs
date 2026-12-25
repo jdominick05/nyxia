@@ -321,6 +321,36 @@ mod platform {
         })
     }
 
+    /// Probe `[addr, addr + N)` through `VirtualQuery` + bounded `ReadProcessMemory` and copy
+    /// `N` bytes into local storage without a raw dereference; any unreadable/guard/unmapped
+    /// byte or short read returns `None`.
+    pub(crate) fn read_guest_bytes<const N: usize>(addr: usize) -> Option<[u8; N]> {
+        if addr == 0 || N == 0 || addr.checked_add(N).is_none() {
+            return None;
+        }
+        if !range_has_access(addr, N, ProbeAccess::Read, query_region) {
+            return None;
+        }
+        let mut bytes = [0u8; N];
+        let mut read = 0usize;
+        // SAFETY: The range walk confirmed all `N` bytes are committed/readable/non-guard.
+        // `ReadProcessMemory` copies into local storage and reports failure/short reads
+        // instead of faulting on a concurrent unmap between query and copy.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                addr as *const c_void,
+                bytes.as_mut_ptr().cast::<c_void>(),
+                N,
+                &mut read,
+            )
+        };
+        if ok == 0 || read != N {
+            return None;
+        }
+        Some(bytes)
+    }
+
     /// Probe `desc + 16` through `VirtualQuery` + bounded `ReadProcessMemory` and decode the
     /// little-endian 16-byte placement extension; any failure returns `None`.
     pub(crate) fn read_placement_extension(
@@ -330,27 +360,7 @@ mod platform {
             return None;
         }
         let ext_addr = (desc as usize).checked_add(size_of::<D3D12_DESCRIPTOR_HEAP_DESC>())?;
-        let ext_len = size_of::<DescriptorPlacementExtension>();
-        if !range_has_access(ext_addr, ext_len, ProbeAccess::Read, query_region) {
-            return None;
-        }
-        let mut bytes = [0u8; 16];
-        let mut read = 0usize;
-        // SAFETY: The range walk confirmed all 16 bytes are committed/readable/non-guard.
-        // `ReadProcessMemory` copies into local storage and reports failure/short reads
-        // instead of faulting on a concurrent unmap between query and copy.
-        let ok = unsafe {
-            ReadProcessMemory(
-                GetCurrentProcess(),
-                ext_addr as *const c_void,
-                bytes.as_mut_ptr().cast::<c_void>(),
-                ext_len,
-                &mut read,
-            )
-        };
-        if ok == 0 || read != ext_len {
-            return None;
-        }
+        let bytes = read_guest_bytes::<16>(ext_addr)?;
         let address = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
         let size = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
         Some(DescriptorPlacementExtension { address, size })
@@ -368,6 +378,88 @@ mod platform {
 mod platform {
     use super::*;
 
+    /// Copy `N` bytes from `[addr, addr + N)` through a fault-safe kernel `pipe` (`write` +
+    /// `read`) without a raw dereference; unmapped or `PROT_NONE` pages return `None` (`EFAULT`).
+    #[cfg(unix)]
+    pub(crate) fn read_guest_bytes<const N: usize>(addr: usize) -> Option<[u8; N]> {
+        use std::ffi::{c_int, c_void};
+
+        if addr == 0 || N == 0 || N > 512 || addr.checked_add(N).is_none() {
+            return None;
+        }
+
+        unsafe extern "C" {
+            fn pipe(fds: *mut c_int) -> c_int;
+            fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+            fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+            fn close(fd: c_int) -> c_int;
+        }
+
+        struct PipeGuard([c_int; 2]);
+        impl Drop for PipeGuard {
+            fn drop(&mut self) {
+                // SAFETY: Both descriptors were created by a successful `pipe` call.
+                unsafe {
+                    let _ = close(self.0[0]);
+                    let _ = close(self.0[1]);
+                }
+            }
+        }
+
+        let mut fds = [-1 as c_int; 2];
+        // SAFETY: `fds` is a valid 2-element `c_int` array.
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let guard = PipeGuard(fds);
+
+        let mut written = 0usize;
+        while written < N {
+            // SAFETY: `write` copies from user address `addr + written` inside the kernel and
+            // returns `-1` (`EFAULT`) instead of raising SIGSEGV on unreadable memory.
+            // `N <= 512 <= POSIX PIPE_BUF`, so writing into a fresh pipe cannot block.
+            let n = unsafe { write(guard.0[1], (addr + written) as *const c_void, N - written) };
+            if n > 0 {
+                written += n as usize;
+            } else if n < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            } else {
+                return None;
+            }
+        }
+
+        let mut bytes = [0u8; N];
+        let mut read_total = 0usize;
+        while read_total < N {
+            // SAFETY: `bytes[read_total..]` is valid local storage of length `N - read_total`.
+            let n = unsafe {
+                read(
+                    guard.0[0],
+                    bytes.as_mut_ptr().add(read_total).cast::<c_void>(),
+                    N - read_total,
+                )
+            };
+            if n > 0 {
+                read_total += n as usize;
+            } else if n < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            } else {
+                return None;
+            }
+        }
+        Some(bytes)
+    }
+
+    /// On non-Windows, non-Unix targets bounded guest-memory probing fails closed.
+    #[cfg(not(unix))]
+    pub(crate) fn read_guest_bytes<const N: usize>(_addr: usize) -> Option<[u8; N]> {
+        None
+    }
+
     /// Off Windows x86-64 the extension is never probed or read.
     pub(crate) fn read_placement_extension(
         _desc: *const D3D12_DESCRIPTOR_HEAP_DESC,
@@ -381,7 +473,7 @@ mod platform {
     }
 }
 
-pub(crate) use platform::{read_placement_extension, validate_placement_range};
+pub(crate) use platform::{read_guest_bytes, read_placement_extension, validate_placement_range};
 
 #[cfg(test)]
 mod tests {
@@ -1045,6 +1137,135 @@ mod tests {
             assert_ne!(ok, 0);
             assert!(validate_placement_range(base, 0x80));
             assert!(!validate_placement_range(base + 4096 - 0x40, 0x80));
+        }
+
+        #[test]
+        fn read_guest_bytes_reads_valid_and_rejects_guard_and_noaccess_boundaries() {
+            let mut payload = [0u8; 64];
+            for (i, byte) in payload.iter_mut().enumerate() {
+                *byte = (i as u8).wrapping_mul(3).wrapping_add(1);
+            }
+            assert_eq!(
+                read_guest_bytes::<64>(payload.as_ptr() as usize),
+                Some(payload)
+            );
+            assert_eq!(read_guest_bytes::<64>(0), None);
+            assert_eq!(read_guest_bytes::<64>(usize::MAX - 16), None);
+
+            // Straddling two committed readable pages succeeds.
+            let two_pages = VirtualRegion::new(2 * 4096);
+            let straddle_addr = two_pages.base() + 4096 - 56;
+            // SAFETY: Both pages are committed RW; 64 bytes stay within the 2-page region.
+            unsafe {
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), straddle_addr as *mut u8, 64);
+            }
+            assert_eq!(read_guest_bytes::<64>(straddle_addr), Some(payload));
+
+            // Making the second page PAGE_NOACCESS or PAGE_GUARD rejects without faulting.
+            for protect in [PAGE_NOACCESS, PAGE_READWRITE | PAGE_GUARD] {
+                let mut old = 0u32;
+                // SAFETY: Second page belongs to the live allocation.
+                let ok = unsafe {
+                    VirtualProtect(
+                        (two_pages.base() + 4096) as *mut c_void,
+                        4096,
+                        protect,
+                        &mut old,
+                    )
+                };
+                assert_ne!(ok, 0);
+                assert_eq!(read_guest_bytes::<64>(straddle_addr), None);
+                // First 56 bytes on the readable page remain readable.
+                assert_eq!(
+                    read_guest_bytes::<56>(straddle_addr),
+                    Some(payload[..56].try_into().unwrap())
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    mod unix_tests {
+        use super::*;
+        use std::ffi::{c_int, c_void};
+
+        const PROT_NONE: c_int = 0;
+        const PROT_READ: c_int = 1;
+        const PROT_WRITE: c_int = 2;
+        const MAP_PRIVATE: c_int = 0x02;
+        #[cfg(target_os = "linux")]
+        const MAP_ANONYMOUS: c_int = 0x20;
+        #[cfg(target_os = "macos")]
+        const MAP_ANONYMOUS: c_int = 0x1000;
+
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: c_int,
+                flags: c_int,
+                fd: c_int,
+                offset: isize,
+            ) -> *mut c_void;
+            fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+            fn munmap(addr: *mut c_void, len: usize) -> c_int;
+            fn sysconf(name: c_int) -> isize;
+        }
+
+        #[cfg(target_os = "linux")]
+        const SC_PAGESIZE: c_int = 30;
+        #[cfg(target_os = "macos")]
+        const SC_PAGESIZE: c_int = 29;
+
+        #[test]
+        fn read_guest_bytes_reads_valid_and_rejects_prot_none_boundary() {
+            let mut payload = [0u8; 64];
+            for (i, byte) in payload.iter_mut().enumerate() {
+                *byte = (i as u8).wrapping_mul(5).wrapping_add(7);
+            }
+            assert_eq!(
+                read_guest_bytes::<64>(payload.as_ptr() as usize),
+                Some(payload)
+            );
+            assert_eq!(read_guest_bytes::<64>(0), None);
+            assert_eq!(read_guest_bytes::<64>(usize::MAX - 16), None);
+
+            // SAFETY: Standard POSIX `sysconf(_SC_PAGESIZE)` returns the system page size.
+            let page_size = unsafe { sysconf(SC_PAGESIZE) } as usize;
+            assert!(page_size >= 4096);
+            // SAFETY: Anonymous private RW mapping of two pages.
+            let ptr = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    2 * page_size,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(ptr, usize::MAX as *mut c_void);
+
+            let base = ptr as usize;
+            let straddle_addr = base + page_size - 56;
+            // SAFETY: Both pages are RW; 64 bytes stay within the mapping.
+            unsafe {
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), straddle_addr as *mut u8, 64);
+            }
+            assert_eq!(read_guest_bytes::<64>(straddle_addr), Some(payload));
+
+            // SAFETY: Second page belongs to the mapping; mark unreadable.
+            let ok = unsafe { mprotect((base + page_size) as *mut c_void, page_size, PROT_NONE) };
+            assert_eq!(ok, 0);
+            assert_eq!(read_guest_bytes::<64>(straddle_addr), None);
+            assert_eq!(
+                read_guest_bytes::<56>(straddle_addr),
+                Some(payload[..56].try_into().unwrap())
+            );
+
+            // SAFETY: Unmap the 2-page region allocated above.
+            let unmapped = unsafe { munmap(ptr, 2 * page_size) };
+            assert_eq!(unmapped, 0);
         }
     }
 }

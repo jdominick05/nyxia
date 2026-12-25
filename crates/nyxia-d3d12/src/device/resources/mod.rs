@@ -41,8 +41,7 @@ use crate::types::{
     D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES,
     D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
     D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT_UNKNOWN,
-    DXGI_SAMPLE_DESC, d3d12_barrier_layout_to_gantry, d3d12_state_to_gantry,
-    dxgi_resource_to_format,
+    d3d12_barrier_layout_to_gantry, d3d12_state_to_gantry, dxgi_resource_to_format,
 };
 use gantry_host_api::GpuError;
 use gantry_host_api::resource::{
@@ -222,74 +221,6 @@ pub(super) fn validate_resource_barrier_layout(
     }
 }
 
-/// Read only the common 52-byte prefix of a `D3D12_RESOURCE_DESC` / `D3D12_RESOURCE_DESC1`.
-///
-/// # Safety
-/// `p_desc` must point to readable storage covering byte offsets `0..52` with the public
-/// `D3D12_RESOURCE_DESC` common field layout (a 56-byte prefix descriptor or the common
-/// prefix of a 64-byte `D3D12_RESOURCE_DESC1`). Each field is loaded with `read_unaligned`;
-/// the padding bytes at `4..8` and the trailing bytes at `52..64` (which hold the
-/// `D3D12_RESOURCE_DESC1` sampler-feedback tail) are never read.
-pub(super) unsafe fn read_resource_desc_prefix(
-    p_desc: *const D3D12_RESOURCE_DESC,
-) -> D3D12_RESOURCE_DESC {
-    let base = p_desc.cast::<u8>();
-    // SAFETY: Caller guarantees every common-prefix field range below is readable.
-    unsafe {
-        D3D12_RESOURCE_DESC {
-            dimension: std::ptr::read_unaligned(
-                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, dimension))
-                    .cast::<u32>(),
-            ),
-            alignment: std::ptr::read_unaligned(
-                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, alignment))
-                    .cast::<u64>(),
-            ),
-            width: std::ptr::read_unaligned(
-                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, width))
-                    .cast::<u64>(),
-            ),
-            height: std::ptr::read_unaligned(
-                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, height))
-                    .cast::<u32>(),
-            ),
-            depth_or_array_size: std::ptr::read_unaligned(
-                base.add(std::mem::offset_of!(
-                    D3D12_RESOURCE_DESC,
-                    depth_or_array_size
-                ))
-                .cast::<u16>(),
-            ),
-            mip_levels: std::ptr::read_unaligned(
-                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, mip_levels))
-                    .cast::<u16>(),
-            ),
-            format: std::ptr::read_unaligned(
-                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, format))
-                    .cast::<u32>(),
-            ),
-            sample_desc: DXGI_SAMPLE_DESC {
-                count: std::ptr::read_unaligned(
-                    base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, sample_desc))
-                        .cast::<u32>(),
-                ),
-                quality: std::ptr::read_unaligned(
-                    base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, sample_desc) + 4)
-                        .cast::<u32>(),
-                ),
-            },
-            layout: std::ptr::read_unaligned(
-                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, layout))
-                    .cast::<u32>(),
-            ),
-            flags: std::ptr::read_unaligned(
-                base.add(std::mem::offset_of!(D3D12_RESOURCE_DESC, flags))
-                    .cast::<u32>(),
-            ),
-        }
-    }
-}
-
 pub(super) fn validate_committed_heap_properties(
     hp: &D3D12_HEAP_PROPERTIES,
 ) -> Result<MemoryClass, HRESULT> {
@@ -434,9 +365,10 @@ enum InitialResourceSpec {
 
 /// Read a full 64-byte public `D3D12_RESOURCE_DESC1` and refuse non-zero sampler-feedback regions.
 ///
-/// Only public slots 69, 70, 76, and 77 call this helper. Xbox slot 127 intentionally keeps
-/// [`read_resource_desc_prefix`] so console callers passing 56-byte descriptors never read bytes
-/// `52..64`.
+/// Only public slots 69, 70, 76, and 77 call this helper. Xbox slot 127 uses its own bounded
+/// readability-probed `D3D12_RESOURCE_DESC1` reader in `device/xbox_slots/resources.rs` so
+/// unreadable ranges fail with `E_INVALIDARG` and nonzero sampler-feedback tails fail with
+/// `E_NOTIMPL`.
 ///
 /// # Safety
 /// `p_desc` must point to readable storage covering the full 64-byte `D3D12_RESOURCE_DESC1`.

@@ -341,8 +341,9 @@ pub struct D3D12_MIP_REGION {
 /// `SamplerFeedbackMipRegion` tail at byte offset 52.
 ///
 /// The common field prefix through `flags` occupies bytes `0..52` with the same field
-/// order and offsets as the 56-byte [`D3D12_RESOURCE_DESC`]. Nyxia's Xbox slot-127
-/// handler reads only that prefix and never reads or interprets bytes `52..64`.
+/// order and offsets as the 56-byte [`D3D12_RESOURCE_DESC`]. Both public `Create*Resource2/3`
+/// slots and Xbox slot 127 read the full 64-byte descriptor and refuse any nonzero
+/// `sampler_feedback_mip_region` tail with `E_NOTIMPL` (matching `sampler_feedback_tier: 0`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct D3D12_RESOURCE_DESC1 {
@@ -366,11 +367,35 @@ pub struct D3D12_RESOURCE_DESC1 {
     pub layout: D3D12_TEXTURE_LAYOUT,
     /// Resource flags.
     pub flags: D3D12_RESOURCE_FLAGS,
-    /// Sampler-feedback mip region tail (offset 52..64; not consumed by Nyxia).
+    /// Sampler-feedback mip region tail (offset 52..64; must be all zeros while
+    /// `sampler_feedback_tier == 0`).
     pub sampler_feedback_mip_region: D3D12_MIP_REGION,
 }
 
 impl D3D12_RESOURCE_DESC1 {
+    /// Promote a 56-byte [`D3D12_RESOURCE_DESC`] prefix to a 64-byte [`D3D12_RESOURCE_DESC1`]
+    /// with a zeroed `sampler_feedback_mip_region` tail.
+    #[must_use]
+    pub const fn from_prefix(prefix: D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            dimension: prefix.dimension,
+            alignment: prefix.alignment,
+            width: prefix.width,
+            height: prefix.height,
+            depth_or_array_size: prefix.depth_or_array_size,
+            mip_levels: prefix.mip_levels,
+            format: prefix.format,
+            sample_desc: prefix.sample_desc,
+            layout: prefix.layout,
+            flags: prefix.flags,
+            sampler_feedback_mip_region: D3D12_MIP_REGION {
+                width: 0,
+                height: 0,
+                depth: 0,
+            },
+        }
+    }
+
     /// Return the 56-byte common-prefix [`D3D12_RESOURCE_DESC`] (tail excluded).
     #[must_use]
     pub const fn prefix(&self) -> D3D12_RESOURCE_DESC {
