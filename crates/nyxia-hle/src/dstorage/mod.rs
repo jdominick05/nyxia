@@ -36,8 +36,9 @@ pub use self::exports::{
 pub use self::telemetry::{
     DSTORAGE_BCPACK_DISTINCT_DST_CAP, DSTORAGE_BCPACK_MODE_COUNT, DStorageDecompressKind,
     DStoragePhaseTimerSnapshot, DStoragePhaseTimers, DStoragePhaseTimersSnapshot,
-    DStorageTelemetrySnapshot, dstorage_phase_timers, dstorage_phase_timers_snapshot,
-    dstorage_telemetry_snapshot, format_dstorage_telemetry_summary, reset_dstorage_phase_timers,
+    DStorageTelemetrySnapshot, begin_dstorage_phase_timers_session, dstorage_phase_timers,
+    dstorage_phase_timers_snapshot, dstorage_telemetry_snapshot, format_dstorage_telemetry_summary,
+    reset_dstorage_phase_timers,
 };
 
 #[cfg(test)]

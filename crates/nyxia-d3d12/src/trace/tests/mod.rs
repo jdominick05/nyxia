@@ -3910,8 +3910,8 @@ fn d3d12_phase_timers_record_delta_and_reset() {
     timers.record_guest_pso_create_ns(PsoStageKind::Graphics, 600);
     timers.record_guest_pso_create_ns(PsoStageKind::Mesh, 25_000);
     timers.record_guest_pso_create_ns(PsoStageKind::Compute, 10_000);
-    timers.record_queue_submit_stall_ns(4_000);
-    timers.record_queue_submit_stall_ns(90_000);
+    timers.record_queue_submit_ns(4_000);
+    timers.record_queue_submit_ns(90_000);
 
     let snap1 = timers.snapshot();
     assert_eq!(snap1.spvcache_load.count, 1);
@@ -3930,13 +3930,13 @@ fn d3d12_phase_timers_record_delta_and_reset() {
     assert_eq!(snap1.guest_pso_create_by_stage[1].total_us, 25);
     assert_eq!(snap1.guest_pso_create_by_stage[2].count, 1);
     assert_eq!(snap1.guest_pso_create_by_stage[2].total_us, 10);
-    assert_eq!(snap1.queue_submit_stall.count, 2);
-    assert_eq!(snap1.queue_submit_stall.total_us, 94);
-    assert_eq!(snap1.queue_submit_stall.max_us, 90);
+    assert_eq!(snap1.queue_submit.count, 2);
+    assert_eq!(snap1.queue_submit.total_us, 94);
+    assert_eq!(snap1.queue_submit.max_us, 90);
 
     // Second window tests saturating_sub and high-water peak retention.
     timers.record_guest_pso_create_ns(PsoStageKind::Compute, 50_000);
-    timers.record_queue_submit_stall_ns(10_000);
+    timers.record_queue_submit_ns(10_000);
     let snap2 = timers.snapshot();
     let delta = snap2.saturating_sub(snap1);
     assert_eq!(delta.spvcache_load.count, 0);
@@ -3945,9 +3945,23 @@ fn d3d12_phase_timers_record_delta_and_reset() {
     assert_eq!(delta.guest_pso_create.max_us, 50);
     assert_eq!(delta.guest_pso_create_by_stage[2].count, 1);
     assert_eq!(delta.guest_pso_create_by_stage[2].max_us, 50);
-    assert_eq!(delta.queue_submit_stall.count, 1);
-    assert_eq!(delta.queue_submit_stall.total_us, 10);
-    assert_eq!(delta.queue_submit_stall.max_us, 0);
+    assert_eq!(delta.queue_submit.count, 1);
+    assert_eq!(delta.queue_submit.total_us, 10);
+    assert_eq!(delta.queue_submit.max_us, 0);
+
+    // Repeat session in the same process uses `begin_session()` so a smaller session-2 max_us
+    // is still reported accurately (never masked to 0 by session 1's higher peak).
+    let session2_base = timers.begin_session();
+    timers.record_guest_pso_create_ns(PsoStageKind::Graphics, 12_000);
+    timers.record_queue_submit_ns(15_000);
+    let session2_delta = timers.snapshot().saturating_sub(session2_base);
+    assert_eq!(session2_delta.guest_pso_create.count, 1);
+    assert_eq!(session2_delta.guest_pso_create.total_us, 12);
+    assert_eq!(session2_delta.guest_pso_create.max_us, 12);
+    assert_eq!(session2_delta.guest_pso_create_by_stage[0].max_us, 12);
+    assert_eq!(session2_delta.queue_submit.count, 1);
+    assert_eq!(session2_delta.queue_submit.total_us, 15);
+    assert_eq!(session2_delta.queue_submit.max_us, 15);
 
     timers.reset();
     assert_eq!(timers.snapshot(), D3d12PhaseTimersSnapshot::default());
@@ -4032,5 +4046,25 @@ fn frame_sink_milestone_observer_fires_once_and_never_enables_readback() {
             FrameSinkMilestone::FirstFrameWithDrawsOrDispatches,
             FrameSinkMilestone::FirstNonBlack,
         ]
+    );
+
+    // Without an observer AND without `retain_first_nonblack_frame`, publishing a non-black frame
+    // must NOT scan pixels or latch `FirstNonBlack`.
+    let unobserved_sink = FrameSink::new();
+    unobserved_sink.publish(PresentedFrame {
+        width: 1,
+        height: 1,
+        rgba8: vec![42, 0, 0, 255],
+        frame_index: 0,
+        elapsed_ms: 1.0,
+    });
+    let late_events = Arc::new(Mutex::new(Vec::new()));
+    let late_cb = Arc::clone(&late_events);
+    unobserved_sink.set_milestone_observer(Some(Arc::new(move |m, _at| {
+        late_cb.lock().unwrap().push(m);
+    })));
+    assert_eq!(
+        *late_events.lock().unwrap(),
+        vec![FrameSinkMilestone::FirstPresented]
     );
 }

@@ -429,6 +429,11 @@ impl AtomicPhaseTimerNs {
     }
 
     #[inline]
+    fn reset_max(&self) {
+        self.max_ns.store(0, Ordering::Release);
+    }
+
+    #[inline]
     fn reset(&self) {
         self.count.store(0, Ordering::Release);
         self.total_ns.store(0, Ordering::Release);
@@ -499,6 +504,28 @@ impl DStoragePhaseTimers {
         }
     }
 
+    /// Begin a new measurement session by clearing high-water marks (`max_us` and
+    /// `peak_queue_depth`) while keeping cumulative `count`/`total_ns` monotonic, and return the
+    /// session baseline snapshot (whose high-water fields are `0`).
+    ///
+    /// Repeat sessions in the same process therefore report their own session high-water marks via
+    /// `after.saturating_sub(baseline)` even when below a prior session's peak.
+    #[must_use]
+    pub fn begin_session(&self) -> DStoragePhaseTimersSnapshot {
+        self.submit_segment.reset_max();
+        self.decompress_zlib.reset_max();
+        self.decompress_bcpack.reset_max();
+        self.peak_queue_depth.store(0, Ordering::Release);
+        self.submit_to_completion.reset_max();
+        let mut baseline = self.snapshot();
+        baseline.submit_segment.max_us = 0;
+        baseline.decompress_zlib.max_us = 0;
+        baseline.decompress_bcpack.max_us = 0;
+        baseline.peak_queue_depth = 0;
+        baseline.submit_to_completion.max_us = 0;
+        baseline
+    }
+
     /// Reset all phase timers and peak queue depth to zero.
     pub fn reset(&self) {
         self.submit_segment.reset();
@@ -521,6 +548,13 @@ pub fn dstorage_phase_timers() -> &'static DStoragePhaseTimers {
 #[must_use]
 pub fn dstorage_phase_timers_snapshot() -> DStoragePhaseTimersSnapshot {
     DSTORAGE_PHASE_TIMERS.snapshot()
+}
+
+/// Begin a new measurement session on the process-global DirectStorage phase timers by clearing
+/// high-water marks (`max_us` and `peak_queue_depth`) and returning the session baseline.
+#[must_use]
+pub fn begin_dstorage_phase_timers_session() -> DStoragePhaseTimersSnapshot {
+    DSTORAGE_PHASE_TIMERS.begin_session()
 }
 
 /// Reset the process-global DirectStorage phase timers to zero.

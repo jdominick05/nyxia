@@ -148,8 +148,9 @@ impl LaunchSession {
         settings: Arc<Mutex<Demo3dSettings>>,
     ) -> Self {
         let session_started_at = Instant::now();
-        let baseline_dstorage_phase_timers = nyxia_hle::dstorage::dstorage_phase_timers_snapshot();
-        let baseline_d3d12_phase_timers = nyxia_d3d12::trace::snapshot_d3d12_phase_timers();
+        let baseline_dstorage_phase_timers =
+            nyxia_hle::dstorage::begin_dstorage_phase_timers_session();
+        let baseline_d3d12_phase_timers = nyxia_d3d12::trace::begin_d3d12_phase_timers_session();
         let timeline = Arc::new(TimeToFirst3dTracker::new(
             session_started_at,
             crate::perf_hud::query_host_commit_bytes(),
@@ -234,8 +235,9 @@ impl LaunchSession {
         settings: Arc<Mutex<BenchSessionSettings>>,
     ) -> Self {
         let session_started_at = Instant::now();
-        let baseline_dstorage_phase_timers = nyxia_hle::dstorage::dstorage_phase_timers_snapshot();
-        let baseline_d3d12_phase_timers = nyxia_d3d12::trace::snapshot_d3d12_phase_timers();
+        let baseline_dstorage_phase_timers =
+            nyxia_hle::dstorage::begin_dstorage_phase_timers_session();
+        let baseline_d3d12_phase_timers = nyxia_d3d12::trace::begin_d3d12_phase_timers_session();
         let timeline = Arc::new(TimeToFirst3dTracker::new(
             session_started_at,
             crate::perf_hud::query_host_commit_bytes(),
@@ -784,8 +786,9 @@ impl LaunchSession {
             shader_cache_override,
         );
         let session_started_at = Instant::now();
-        let baseline_dstorage_phase_timers = nyxia_hle::dstorage::dstorage_phase_timers_snapshot();
-        let baseline_d3d12_phase_timers = nyxia_d3d12::trace::snapshot_d3d12_phase_timers();
+        let baseline_dstorage_phase_timers =
+            nyxia_hle::dstorage::begin_dstorage_phase_timers_session();
+        let baseline_d3d12_phase_timers = nyxia_d3d12::trace::begin_d3d12_phase_timers_session();
         let timeline = Arc::new(TimeToFirst3dTracker::new(
             session_started_at,
             crate::perf_hud::query_host_commit_bytes(),

@@ -56,14 +56,14 @@ fn submit_ids_possibly_chunked(
     any_split_compute: bool,
     final_signal: Option<(FenceId, u64)>,
 ) -> GpuResult<()> {
-    struct SubmitStallTimerGuard(Instant);
-    impl Drop for SubmitStallTimerGuard {
+    struct SubmitCpuTimerGuard(Instant);
+    impl Drop for SubmitCpuTimerGuard {
         fn drop(&mut self) {
             let ns = u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            crate::trace::record_queue_submit_stall_ns(ns);
+            crate::trace::record_queue_submit_ns(ns);
         }
     }
-    let _submit_stall_timer = SubmitStallTimerGuard(Instant::now());
+    let _submit_cpu_timer = SubmitCpuTimerGuard(Instant::now());
 
     let use_chunked = ids.len() > 1 && (ids.len() > SUBMIT_CHUNK_MAX_SEGMENTS || any_split_compute);
     if !use_chunked {

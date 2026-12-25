@@ -43,10 +43,10 @@ use super::frames::{
 use super::summary::{
     BootProbeFacts, DStorageDeltaGuard, ExecuteIndirectDeltaGuard, FssmEmitDeltaGuard,
     HleTraceStderrGuard, HostResourcesSnapshotGuard, MilestoneDeltaGuard, PhaseTimersDeltaGuard,
-    ResourceMemoryProfileDeltaGuard, SessionHostShutdownGuard, UploadFlushDeltaGuard,
-    VkPipelineFeedbackSnapshotGuard, Wave67ProbeOutcomes, XboxExtSlotDeltaGuard,
-    append_recent_hle_calls, append_thread_summary, fault_exception_name, format_worker_fault_line,
-    thread_summary_has_live_threads,
+    ResourceMemoryProfileDeltaGuard, SessionHostShutdownGuard, TimeToFirst3dGuard,
+    UploadFlushDeltaGuard, VkPipelineFeedbackSnapshotGuard, Wave67ProbeOutcomes,
+    XboxExtSlotDeltaGuard, append_recent_hle_calls, append_thread_summary, fault_exception_name,
+    format_worker_fault_line, thread_summary_has_live_threads,
 };
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::veh::{DiagnosticVehGuard, veh};
@@ -291,23 +291,28 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let _kernel_guard = KernelContext::enter(&ctx);
     let capture_telemetry = matches!(stage, BootStage::Init | BootStage::Entry);
     // Snapshot phase-timer baselines BEFORE `init_d3d12_runtime` so `.spvcache` load and
-    // `VkPipelineCache` init durations are attributed to this probe window.
+    // `VkPipelineCache` init durations are attributed to this probe window, clearing session
+    // high-water marks so repeat probes in the same process report their own peaks.
     let mut phase_timers_guard = PhaseTimersDeltaGuard {
         before: capture_telemetry.then(|| {
             (
-                nyxia_hle::dstorage::dstorage_phase_timers_snapshot(),
-                nyxia_d3d12::trace::snapshot_d3d12_phase_timers(),
+                nyxia_hle::dstorage::begin_dstorage_phase_timers_session(),
+                nyxia_d3d12::trace::begin_d3d12_phase_timers_session(),
             )
         }),
         out: phase_timers_outcome,
         finalized: false,
     };
-    let timeline = capture_telemetry.then(|| {
-        Arc::new(TimeToFirst3dTracker::new(
-            session_started_at,
-            crate::perf_hud::query_host_commit_bytes(),
-        ))
-    });
+    let mut timeline_guard = TimeToFirst3dGuard {
+        tracker: capture_telemetry.then(|| {
+            Arc::new(TimeToFirst3dTracker::new(
+                session_started_at,
+                crate::perf_hud::query_host_commit_bytes(),
+            ))
+        }),
+        out: time_to_first_3d_outcome,
+        finalized: false,
+    };
 
     let mut gpu_note = String::new();
     let (
@@ -424,7 +429,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         finalized: false,
     };
     let frame_sink = d3d_ctx.as_ref().map(|c| Arc::clone(&c.frame_sink));
-    if let Some(tl) = timeline.as_ref() {
+    if let Some(tl) = timeline_guard.tracker() {
         tl.record_startup_barrier_end(
             std::time::Instant::now(),
             crate::perf_hud::query_host_commit_bytes(),
@@ -1111,8 +1116,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let xbox_cmdlist_ext_slots = xbox_ext_slots_guard.finalize();
     let dstorage = dstorage_guard.finalize();
     let phase_timers = phase_timers_guard.finalize();
-    let time_to_first_3d = timeline.as_ref().map(|tl| tl.snapshot());
-    *time_to_first_3d_outcome = time_to_first_3d.clone();
+    let time_to_first_3d = timeline_guard.finalize();
     if let Some(summary) = shader_cache_slot
         .lock()
         .unwrap_or_else(|p| p.into_inner())

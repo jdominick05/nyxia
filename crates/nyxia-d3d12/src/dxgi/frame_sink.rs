@@ -508,19 +508,21 @@ impl FrameSink {
             }
             let check_nonblack_for_capture =
                 guard.retain_first_nonblack_frame && guard.first_nonblack_frame.is_none();
-            let check_nonblack_for_milestone = guard.first_nonblack_at.is_none();
+            let check_nonblack_for_milestone =
+                guard.milestone_observer.is_some() && guard.first_nonblack_at.is_none();
             let is_nonblack = if check_nonblack_for_capture || check_nonblack_for_milestone {
                 frame_has_nonblack_rgb(&frame.rgba8)
             } else {
                 false
             };
+            let record_nonblack_milestone = guard.first_nonblack_at.is_none() && is_nonblack;
             if check_nonblack_for_capture && is_nonblack {
                 let arc = captured.unwrap_or_else(|| Arc::new(frame.clone()));
                 guard.first_nonblack_frame = Some((prev_count, arc));
             }
             if guard.first_presented_at.is_none()
                 || guard.first_frame_with_draws_or_dispatches_at.is_none()
-                || (check_nonblack_for_milestone && is_nonblack)
+                || record_nonblack_milestone
             {
                 let now = Instant::now();
                 if guard.first_presented_at.is_none() {
@@ -537,7 +539,7 @@ impl FrameSink {
                         Some((FrameSinkMilestone::FirstFrameWithDrawsOrDispatches, now));
                     fired_len += 1;
                 }
-                if check_nonblack_for_milestone && is_nonblack {
+                if record_nonblack_milestone {
                     guard.first_nonblack_at = Some(now);
                     fired[fired_len] = Some((FrameSinkMilestone::FirstNonBlack, now));
                     fired_len += 1;

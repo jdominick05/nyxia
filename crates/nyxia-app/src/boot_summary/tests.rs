@@ -1501,7 +1501,7 @@ fn time_to_first_3d_and_phase_timers_json_roundtrip_and_backward_compatibility()
                 max_us: 1_200,
             },
         ],
-        queue_submit_stall: nyxia_d3d12::trace::D3d12PhaseTimerSnapshot {
+        queue_submit: nyxia_d3d12::trace::D3d12PhaseTimerSnapshot {
             count: 9,
             total_us: 1_800,
             max_us: 500,
@@ -1581,7 +1581,7 @@ fn time_to_first_3d_and_phase_timers_json_roundtrip_and_backward_compatibility()
         6_000
     );
     assert_eq!(
-        value["phase_timers"]["d3d12"]["queue_submit_stall"]["max_us"],
+        value["phase_timers"]["d3d12"]["queue_submit"]["max_us"],
         500
     );
 

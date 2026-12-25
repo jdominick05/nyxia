@@ -7,9 +7,9 @@ use crate::boot_summary::{
     BootFaultSummary, BootGpuMilestonesSummary, BootProbeStatus, DStorageSummary,
     ExecuteIndirectSummary, FssmShaderCompilationSummary, GpuRuntimeKind, HostResourcesSummary,
     PhaseTimersSummary, PipelineCacheSummary, ResourceCounterSummary, ResourceMemoryProfileSummary,
-    ShaderCacheSummary, TimeToFirst3dSummary, UploadFlushSummary, VkPipelineFeedbackSummary,
-    Wave67StderrTelemetry, XboxExtSlotSummary, dstorage_telemetry_delta, xbox_ext_slot_stats_delta,
-    xbox_ext_slot_summaries_from_stats,
+    ShaderCacheSummary, TimeToFirst3dSummary, TimeToFirst3dTracker, UploadFlushSummary,
+    VkPipelineFeedbackSummary, Wave67StderrTelemetry, XboxExtSlotSummary, dstorage_telemetry_delta,
+    xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
 };
 use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver, UsageJournalSaver};
 use nyxia_d3d12::SessionHostGpu;
@@ -664,6 +664,34 @@ impl Drop for PhaseTimersDeltaGuard<'_> {
     }
 }
 
+pub(super) struct TimeToFirst3dGuard<'a> {
+    pub(super) tracker: Option<Arc<TimeToFirst3dTracker>>,
+    pub(super) out: &'a mut Option<TimeToFirst3dSummary>,
+    pub(super) finalized: bool,
+}
+
+impl TimeToFirst3dGuard<'_> {
+    pub(super) fn tracker(&self) -> Option<&Arc<TimeToFirst3dTracker>> {
+        self.tracker.as_ref()
+    }
+
+    pub(super) fn finalize(&mut self) -> Option<TimeToFirst3dSummary> {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(tracker) = self.tracker.as_ref() {
+                *self.out = Some(tracker.snapshot());
+            }
+        }
+        self.out.clone()
+    }
+}
+
+impl Drop for TimeToFirst3dGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -791,5 +819,37 @@ mod tests {
         assert!(shader_out.lock().unwrap().is_some());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn time_to_first_3d_guard_populates_outcome_on_early_drop() {
+        let t0 = std::time::Instant::now();
+        let mut timeline_out = None;
+        let mut timers_out = None;
+        {
+            let _timers_guard = PhaseTimersDeltaGuard {
+                before: Some((
+                    nyxia_hle::dstorage::begin_dstorage_phase_timers_session(),
+                    nyxia_d3d12::trace::begin_d3d12_phase_timers_session(),
+                )),
+                out: &mut timers_out,
+                finalized: false,
+            };
+            let timeline_guard = TimeToFirst3dGuard {
+                tracker: Some(Arc::new(TimeToFirst3dTracker::new(t0, Some(64_000)))),
+                out: &mut timeline_out,
+                finalized: false,
+            };
+            if let Some(tl) = timeline_guard.tracker() {
+                tl.record_startup_barrier_end(t0 + Duration::from_millis(25), Some(80_000));
+            }
+            // Drop both guards without calling `.finalize()` (simulating early setup-failure Err).
+        }
+        assert!(timers_out.is_some());
+        let tl = timeline_out.expect("time_to_first_3d must populate on early drop");
+        assert_eq!(tl.startup_barrier_end_ms, Some(25));
+        assert_eq!(tl.session_start_host_commit_bytes, Some(64_000));
+        assert_eq!(tl.startup_barrier_end_host_commit_bytes, Some(80_000));
+        assert_eq!(tl.host_commit_delta_startup_bytes, Some(16_000));
     }
 }

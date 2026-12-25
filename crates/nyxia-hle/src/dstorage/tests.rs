@@ -3232,6 +3232,23 @@ fn dstorage_phase_timers_record_delta_and_reset() {
     let delta_peak = timers.snapshot().saturating_sub(snap2);
     assert_eq!(delta_peak.peak_queue_depth, 19);
 
+    // Repeat session in the same process resets high-water marks via `begin_session()` so a
+    // smaller session-2 max_us / peak_queue_depth is still reported accurately (not 0).
+    let session2_base = timers.begin_session();
+    timers.record_submit_segment_ns(4_000);
+    timers.record_decompress_ns(DStorageDecompressKind::Zlib, 7_000);
+    timers.record_queue_depth(2);
+    timers.record_submit_to_completion_ns(15_000);
+    let session2_delta = timers.snapshot().saturating_sub(session2_base);
+    assert_eq!(session2_delta.submit_segment.count, 1);
+    assert_eq!(session2_delta.submit_segment.total_us, 4);
+    assert_eq!(session2_delta.submit_segment.max_us, 4);
+    assert_eq!(session2_delta.decompress_zlib.count, 1);
+    assert_eq!(session2_delta.decompress_zlib.max_us, 7);
+    assert_eq!(session2_delta.peak_queue_depth, 2);
+    assert_eq!(session2_delta.submit_to_completion.count, 1);
+    assert_eq!(session2_delta.submit_to_completion.max_us, 15);
+
     // Reset zeroes every timer and peak depth.
     timers.reset();
     assert_eq!(timers.snapshot(), DStoragePhaseTimersSnapshot::default());
@@ -3242,8 +3259,6 @@ fn dstorage_queue_submit_records_global_phase_timers() {
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
     use std::io::Write;
-
-    let before = dstorage_phase_timers_snapshot();
 
     let payload: Vec<u8> = (0..2048).map(|i| (i % 251) as u8).collect();
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
@@ -3304,26 +3319,44 @@ fn dstorage_queue_submit_records_global_phase_timers() {
         name: std::ptr::null(),
     };
 
+    let before_empty = begin_dstorage_phase_timers_session();
+    unsafe {
+        // Barrier-only Submit (zero requests) must NOT record a submit_to_completion sample.
+        queue_enqueue_status(queue, status, 1);
+        queue_submit(queue);
+    }
+    assert!(unsafe { status_is_complete(status, 1) });
+    let empty_delta = dstorage_phase_timers_snapshot().saturating_sub(before_empty);
+    assert_eq!(empty_delta.submit_segment.count, 0);
+    assert_eq!(empty_delta.submit_to_completion.count, 0);
+    assert_eq!(empty_delta.peak_queue_depth, 1);
+
+    let before = begin_dstorage_phase_timers_session();
+    let (fence, fence_log) = make_mock_fence(&MOCK_FENCE_VTBL, S_OK, None);
     unsafe {
         queue_enqueue_request_xbox(queue, &req_a);
         queue_enqueue_request_xbox(queue, &req_b);
+        // Enqueue TWO completion barriers in one Submit; submit_to_completion must increment once.
         queue_enqueue_status(queue, status, 0);
+        queue_enqueue_signal(queue, fence, 7);
         queue_submit(queue);
     }
 
     assert_eq!(dst_a, payload);
     assert_eq!(dst_b, payload);
     assert!(unsafe { status_is_complete(status, 0) });
+    assert_eq!(fence_log.signals(), vec![7]);
 
     let after = dstorage_phase_timers_snapshot();
     let delta = after.saturating_sub(before);
-    assert!(delta.submit_segment.count >= 1);
-    assert!(delta.decompress_zlib.count >= 1);
-    assert!(delta.submit_to_completion.count >= 1);
-    assert!(after.peak_queue_depth >= 3);
+    assert_eq!(delta.submit_segment.count, 1);
+    assert_eq!(delta.decompress_zlib.count, 1);
+    assert_eq!(delta.submit_to_completion.count, 1);
+    assert_eq!(delta.peak_queue_depth, 4);
 
     unsafe {
         assert_eq!(queue_release(queue), 0);
         assert_eq!(status_release(status), 0);
+        assert_eq!(mock_fence_release(fence), 0);
     }
 }

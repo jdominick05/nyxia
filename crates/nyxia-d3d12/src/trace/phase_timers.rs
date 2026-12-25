@@ -1,5 +1,5 @@
 //! Lock-free, O(1) bounded phase timers for D3D12 startup caches, guest PSO creation, and host
-//! queue submission stalls.
+//! queue submission CPU duration.
 //!
 //! All accumulators store atomic `u64` nanoseconds (converting to microseconds on snapshot) and
 //! `fetch_max` high-water marks so sub-microsecond operations accumulate accurately without
@@ -53,8 +53,9 @@ pub struct D3d12PhaseTimersSnapshot {
     pub guest_pso_create: D3d12PhaseTimerSnapshot,
     /// Per-stage guest `Create*PipelineState` wall-clock duration (`[graphics, mesh, compute]`).
     pub guest_pso_create_by_stage: [D3d12PhaseTimerSnapshot; 3],
-    /// Host `CommandQueue` submission stall duration (`count`, cumulative and worst/max us).
-    pub queue_submit_stall: D3d12PhaseTimerSnapshot,
+    /// Host `CommandQueue` `ExecuteCommandLists` submission CPU duration (`count`, cumulative and
+    /// worst/max us), including any driver-side `vkQueueSubmit` backpressure.
+    pub queue_submit: D3d12PhaseTimerSnapshot,
 }
 
 impl D3d12PhaseTimersSnapshot {
@@ -77,9 +78,7 @@ impl D3d12PhaseTimersSnapshot {
                 self.guest_pso_create_by_stage[2]
                     .saturating_sub(baseline.guest_pso_create_by_stage[2]),
             ],
-            queue_submit_stall: self
-                .queue_submit_stall
-                .saturating_sub(baseline.queue_submit_stall),
+            queue_submit: self.queue_submit.saturating_sub(baseline.queue_submit),
         }
     }
 }
@@ -117,6 +116,11 @@ impl AtomicPhaseTimerNs {
     }
 
     #[inline]
+    fn reset_max(&self) {
+        self.max_ns.store(0, Ordering::Release);
+    }
+
+    #[inline]
     fn reset(&self) {
         self.count.store(0, Ordering::Release);
         self.total_ns.store(0, Ordering::Release);
@@ -125,14 +129,14 @@ impl AtomicPhaseTimerNs {
 }
 
 /// Lock-free, O(1) bounded phase timers for D3D12 startup caches, guest PSO creation, and host
-/// queue submission stalls.
+/// queue submission CPU duration.
 #[derive(Debug, Default)]
 pub struct D3d12PhaseTimers {
     spvcache_load: AtomicPhaseTimerNs,
     vk_pipeline_cache_init: AtomicPhaseTimerNs,
     guest_pso_create: AtomicPhaseTimerNs,
     guest_pso_create_by_stage: [AtomicPhaseTimerNs; 3],
-    queue_submit_stall: AtomicPhaseTimerNs,
+    queue_submit: AtomicPhaseTimerNs,
 }
 
 impl D3d12PhaseTimers {
@@ -144,7 +148,7 @@ impl D3d12PhaseTimers {
             vk_pipeline_cache_init: AtomicPhaseTimerNs::new(),
             guest_pso_create: AtomicPhaseTimerNs::new(),
             guest_pso_create_by_stage: [const { AtomicPhaseTimerNs::new() }; 3],
-            queue_submit_stall: AtomicPhaseTimerNs::new(),
+            queue_submit: AtomicPhaseTimerNs::new(),
         }
     }
 
@@ -167,10 +171,10 @@ impl D3d12PhaseTimers {
         self.guest_pso_create_by_stage[stage as usize].record_ns(ns);
     }
 
-    /// Record one host queue submission stall duration in nanoseconds.
+    /// Record one host `CommandQueue` `ExecuteCommandLists` submission CPU duration in nanoseconds.
     #[inline]
-    pub fn record_queue_submit_stall_ns(&self, ns: u64) {
-        self.queue_submit_stall.record_ns(ns);
+    pub fn record_queue_submit_ns(&self, ns: u64) {
+        self.queue_submit.record_ns(ns);
     }
 
     /// Capture a plain-data read-only snapshot of all phase timers.
@@ -185,8 +189,34 @@ impl D3d12PhaseTimers {
                 self.guest_pso_create_by_stage[1].snapshot(),
                 self.guest_pso_create_by_stage[2].snapshot(),
             ],
-            queue_submit_stall: self.queue_submit_stall.snapshot(),
+            queue_submit: self.queue_submit.snapshot(),
         }
+    }
+
+    /// Begin a new measurement session by clearing high-water `max_us` marks while keeping
+    /// cumulative `count`/`total_ns` monotonic, and return the session baseline snapshot (with all
+    /// `max_us` fields set to `0`).
+    ///
+    /// Repeat sessions in the same process therefore report their own session high-water marks via
+    /// `after.saturating_sub(baseline)` even when below a prior session's peak.
+    #[must_use]
+    pub fn begin_session(&self) -> D3d12PhaseTimersSnapshot {
+        self.spvcache_load.reset_max();
+        self.vk_pipeline_cache_init.reset_max();
+        self.guest_pso_create.reset_max();
+        for stage in &self.guest_pso_create_by_stage {
+            stage.reset_max();
+        }
+        self.queue_submit.reset_max();
+        let mut baseline = self.snapshot();
+        baseline.spvcache_load.max_us = 0;
+        baseline.vk_pipeline_cache_init.max_us = 0;
+        baseline.guest_pso_create.max_us = 0;
+        for stage in &mut baseline.guest_pso_create_by_stage {
+            stage.max_us = 0;
+        }
+        baseline.queue_submit.max_us = 0;
+        baseline
     }
 
     /// Reset all phase timers to zero.
@@ -197,7 +227,7 @@ impl D3d12PhaseTimers {
         for stage in &self.guest_pso_create_by_stage {
             stage.reset();
         }
-        self.queue_submit_stall.reset();
+        self.queue_submit.reset();
     }
 }
 
@@ -218,6 +248,13 @@ pub fn d3d12_phase_timers() -> &'static D3d12PhaseTimers {
 #[must_use]
 pub fn snapshot_d3d12_phase_timers() -> D3d12PhaseTimersSnapshot {
     D3D12_PHASE_TIMERS.snapshot()
+}
+
+/// Begin a new measurement session on the process-global [`D3d12PhaseTimers`] by clearing
+/// high-water `max_us` marks and returning the session baseline.
+#[must_use]
+pub fn begin_d3d12_phase_timers_session() -> D3d12PhaseTimersSnapshot {
+    D3D12_PHASE_TIMERS.begin_session()
 }
 
 /// Reset the process-global [`D3d12PhaseTimers`] counters to zero.
@@ -249,10 +286,11 @@ pub fn record_guest_pso_create_ns(stage: PsoStageKind, ns: u64) {
     D3D12_PHASE_TIMERS.record_guest_pso_create_ns(stage, ns);
 }
 
-/// Record one host queue submission stall duration (nanoseconds) into the process-global phase timers.
+/// Record one host `CommandQueue` `ExecuteCommandLists` submission CPU duration (nanoseconds) into
+/// the process-global phase timers.
 #[inline]
-pub fn record_queue_submit_stall_ns(ns: u64) {
-    D3D12_PHASE_TIMERS.record_queue_submit_stall_ns(ns);
+pub fn record_queue_submit_ns(ns: u64) {
+    D3D12_PHASE_TIMERS.record_queue_submit_ns(ns);
 }
 
 /// RAII wall-clock timer recording guest `Create*PipelineState` duration on drop so every

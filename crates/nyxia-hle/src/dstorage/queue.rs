@@ -1296,7 +1296,6 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
     let mut batch_hr = S_OK;
     let mut segment: Vec<SegmentRequest> = Vec::new();
     let mut had_requests = false;
-    let mut saw_completion_barrier = false;
 
     for op in ops {
         match op {
@@ -1344,8 +1343,6 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                             TELEMETRY_STATUS_COMPLETED_ERR.fetch_add(1, Ordering::Relaxed);
                         }
                         batch_hr = S_OK;
-                        saw_completion_barrier = true;
-                        record_submit_to_completion_duration(submit_started.elapsed());
                     }
                     QueuedOp::Signal {
                         fence,
@@ -1365,8 +1362,6 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                             // SAFETY: balances the `IUnknown::AddRef` invoked in `queue_enqueue_signal`.
                             unsafe { invoke_com_release(fence) };
                         }
-                        saw_completion_barrier = true;
-                        record_submit_to_completion_duration(submit_started.elapsed());
                     }
                     QueuedOp::SetEvent(handle) => {
                         let ok = parent_ctx
@@ -1377,8 +1372,6 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                         } else {
                             TELEMETRY_EVENT_FAILED.fetch_add(1, Ordering::Relaxed);
                         }
-                        saw_completion_barrier = true;
-                        record_submit_to_completion_duration(submit_started.elapsed());
                     }
                     QueuedOp::Request(_) | QueuedOp::RequestXbox(_) => unreachable!(),
                 }
@@ -1398,7 +1391,9 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
             );
         }
     }
-    if had_requests && !saw_completion_barrier {
+    // Sample submit-to-completion latency once per non-empty `Submit` (skipping barrier-only
+    // submits with zero requests and avoiding double-counting submits with multiple barriers).
+    if had_requests {
         record_submit_to_completion_duration(submit_started.elapsed());
     }
     if crate::trace::hle_trace_stderr_enabled() {

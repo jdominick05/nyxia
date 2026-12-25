@@ -323,7 +323,7 @@ pub(crate) struct D3d12GuestPsoCreateByStageSummary {
     pub(crate) compute: PhaseTimerSummary,
 }
 
-/// Privacy-safe summary of bounded D3D12 startup cache, PSO creation, and queue submit timers.
+/// Privacy-safe summary of bounded D3D12 startup cache, PSO creation, and queue submit CPU timers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct D3d12PhaseTimersSummary {
     /// Persistent `.spvcache` disk load duration.
@@ -334,8 +334,9 @@ pub(crate) struct D3d12PhaseTimersSummary {
     pub(crate) guest_pso_create: PhaseTimerSummary,
     /// Per-stage guest `Create*PipelineState` duration breakdown.
     pub(crate) guest_pso_create_by_stage: D3d12GuestPsoCreateByStageSummary,
-    /// Host `CommandQueue` submission stall duration (`count`, cumulative and worst/max us).
-    pub(crate) queue_submit_stall: PhaseTimerSummary,
+    /// Host `CommandQueue` `ExecuteCommandLists` submission CPU duration (`count`, cumulative and
+    /// worst/max us), including any driver-side `vkQueueSubmit` backpressure.
+    pub(crate) queue_submit: PhaseTimerSummary,
 }
 
 impl D3d12PhaseTimersSummary {
@@ -349,7 +350,7 @@ impl D3d12PhaseTimersSummary {
                 mesh: PhaseTimerSummary::from_d3d12(snap.guest_pso_create_by_stage[1]),
                 compute: PhaseTimerSummary::from_d3d12(snap.guest_pso_create_by_stage[2]),
             },
-            queue_submit_stall: PhaseTimerSummary::from_d3d12(snap.queue_submit_stall),
+            queue_submit: PhaseTimerSummary::from_d3d12(snap.queue_submit),
         }
     }
 }
@@ -359,7 +360,7 @@ impl D3d12PhaseTimersSummary {
 pub(crate) struct PhaseTimersSummary {
     /// Bounded DirectStorage phase timers (`nyxia-hle`).
     pub(crate) dstorage: DStoragePhaseTimersSummary,
-    /// Bounded D3D12 startup cache, PSO creation, and queue submission stall timers (`nyxia-d3d12`).
+    /// Bounded D3D12 startup cache, PSO creation, and queue submission CPU timers (`nyxia-d3d12`).
     pub(crate) d3d12: D3d12PhaseTimersSummary,
 }
 
