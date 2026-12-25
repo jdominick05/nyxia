@@ -33,7 +33,7 @@
 ## Quick Start
 
 1. **Download & Extract:** Grab the latest portable archive (`.zip` for Windows or `.tar.gz` for Linux) from the [Releases page](https://github.com/jdominick05/nyxia/releases) and extract it anywhere—no installer required. *(See [SECURITY.md](SECURITY.md) to verify official release signatures.)*
-2. **Launch Nyxia:** Run `nyxia-app` to open the desktop library. Your configuration, saves, and shader cache stay portable right beside the app.
+2. **Launch Nyxia:** Run `nyxia-app` to open the desktop library. Your configuration (`nyxia-config.json`) stays right beside the app, while saves and the shader/pipeline cache default to your system's user data and cache directories (saves can be redirected with `--save-dir` or `NYXIA_SAVE_DIR`).
 3. **Add Your Games:** Point Nyxia at your legally dumped Xbox Series X|S game folder or compressed `.szvd` archive.
 4. **Play:** Connect a controller (or customize keyboard bindings in **Settings**) and click **Launch**.
 
@@ -73,7 +73,7 @@
 Every release includes the built-in 10-page **Nyxia Capability Bench** so you can verify your Vulkan 1.3 driver and help grow the [Verified GPU Matrix](docs/compatibility.md#verified-gpu-hardware-matrix-nyxia-benchszvd):
 
 1. Open `nyxia-app` and launch **Nyxia Capability Bench**.
-2. Click **Run All 10 & Copy Hardware Report**, then click **Open Hardware Issue** to share your privacy-safe results.
+2. Click **Run All 10 & Copy Report**, then click **Open Hardware Issue** to share your privacy-safe results.
 
 Want to run the benchmark from the CLI or with an AI coding agent? See [Reporting Compatibility Findings](docs/compatibility.md#reporting-compatibility-findings).
 
@@ -86,5 +86,6 @@ Want to run the benchmark from the CLI or with an AI coding agent? See [Reportin
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Building from source, verification gate, diagnostic probes, and UI golden checks.
 - [docs/architecture.md](docs/architecture.md) — Emulator stack, crate boundaries, and graphics/caching design.
+- [docs/compatibility.md](docs/compatibility.md) — Compatibility tiers, subsystem coverage, and GPU hardware matrix.
 - [docs/szvd-format.md](docs/szvd-format.md) — `.szvd` v1 binary specification, chunk cache tuning, and `nyxia-pack` CLI examples.
 - [SECURITY.md](SECURITY.md) — Verifying SLSA Level 3 release attestations, SHA-256 checksums, and reporting vulnerabilities.
