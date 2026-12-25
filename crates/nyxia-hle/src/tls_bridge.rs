@@ -12,10 +12,11 @@
 //! - Every host HLE export address (and `nyxia-hle` COM vtable slot) handed to
 //!   guest code is wrapped in a 24-byte `RX` stub that tail-jumps to
 //!   `nyxia_guest_to_host_bridge`, a `.seh_proc` Win64 frame that preserves the
-//!   real guest return address on the stack, copies up to 7 stack arguments
-//!   (supporting up to 11-argument Win64 calls), switches `gs:[0x58]` to
-//!   `host_tls_ptr`, calls the target, and restores `guest_tls_ptr` on return
-//!   (or during SEH unwinding via `nyxia_bridge_seh_handler`).
+//!   real guest return address on the stack, copies up to 12 stack arguments
+//!   (supporting up to 16-argument Win64 calls with 16-byte stack alignment),
+//!   switches `gs:[0x58]` to `host_tls_ptr`, calls the target, and restores
+//!   `guest_tls_ptr` on return (or during SEH unwinding via
+//!   `nyxia_bridge_seh_handler`).
 
 /// Returns `true` if the Win64 Slot-0 TLS trampoline bridge is available on this
 /// target and successfully reserved an inline TEB TLS slot (`slot < 64`).
@@ -58,6 +59,14 @@ pub fn wrap_host_thunks<'a>(addrs: impl IntoIterator<Item = &'a mut usize>) {
     {
         let _ = addrs;
     }
+}
+
+/// Wrap a slice of host HLE thunk addresses in-place, packing all newly emitted
+/// stubs into shared `RX` slabs before sealing W^X.
+///
+/// Suitable for registration with `nyxia_d3d12::set_com_vtable_slot_wrapper`.
+pub fn wrap_host_thunk_slice(addrs: &mut [usize]) {
+    wrap_host_thunks(addrs.iter_mut());
 }
 
 /// Wrap all non-null `usize`-sized function pointer slots in a `#[repr(C)]` COM vtable.
@@ -365,8 +374,11 @@ pub(crate) mod win64 {
         ".seh_proc nyxia_guest_to_host_bridge",
         ".seh_handler nyxia_bridge_seh_handler, @unwind",
         "nyxia_guest_to_host_bridge:",
-        "    sub rsp, 0x58",
-        "    .seh_stackalloc 0x58",
+        // Entry RSP is 8 mod 16 (caller pushed 8-byte return address).
+        // Allocate 0x88 = 0x20 shadow + 12*8 stack args (args 5..=16) + 0x08 alignment pad
+        // so RSP is 16-byte aligned immediately before `call r10`.
+        "    sub rsp, 0x88",
+        "    .seh_stackalloc 0x88",
         "    .seh_endprologue",
         "    mov eax, dword ptr [rip + NYXIA_SWAP_TEB_OFFSET]",
         "    test eax, eax",
@@ -376,33 +388,52 @@ pub(crate) mod win64 {
         "    jz 2f",
         "    cmp qword ptr [r11 + 0x10], 0",
         "    je 2f",
-        "    mov rax, qword ptr [rsp + 0x80]",
-        "    mov qword ptr [rsp + 0x20], rax",
-        "    mov rax, qword ptr [rsp + 0x88]",
-        "    mov qword ptr [rsp + 0x28], rax",
-        "    mov rax, qword ptr [rsp + 0x90]",
-        "    mov qword ptr [rsp + 0x30], rax",
-        "    mov rax, qword ptr [rsp + 0x98]",
-        "    mov qword ptr [rsp + 0x38], rax",
-        "    mov rax, qword ptr [rsp + 0xA0]",
-        "    mov qword ptr [rsp + 0x40], rax",
-        "    mov rax, qword ptr [rsp + 0xA8]",
-        "    mov qword ptr [rsp + 0x48], rax",
+        // Caller's return address is at [rsp + 0x88], home space at [rsp + 0x90..0xB0),
+        // and stack args 5..=16 at [rsp + 0xB0..0x110).
         "    mov rax, qword ptr [rsp + 0xB0]",
+        "    mov qword ptr [rsp + 0x20], rax",
+        "    mov rax, qword ptr [rsp + 0xB8]",
+        "    mov qword ptr [rsp + 0x28], rax",
+        "    mov rax, qword ptr [rsp + 0xC0]",
+        "    mov qword ptr [rsp + 0x30], rax",
+        "    mov rax, qword ptr [rsp + 0xC8]",
+        "    mov qword ptr [rsp + 0x38], rax",
+        "    mov rax, qword ptr [rsp + 0xD0]",
+        "    mov qword ptr [rsp + 0x40], rax",
+        "    mov rax, qword ptr [rsp + 0xD8]",
+        "    mov qword ptr [rsp + 0x48], rax",
+        "    mov rax, qword ptr [rsp + 0xE0]",
         "    mov qword ptr [rsp + 0x50], rax",
+        "    mov rax, qword ptr [rsp + 0xE8]",
+        "    mov qword ptr [rsp + 0x58], rax",
+        "    mov rax, qword ptr [rsp + 0xF0]",
+        "    mov qword ptr [rsp + 0x60], rax",
+        "    mov rax, qword ptr [rsp + 0xF8]",
+        "    mov qword ptr [rsp + 0x68], rax",
+        "    mov rax, qword ptr [rsp + 0x100]",
+        "    mov qword ptr [rsp + 0x70], rax",
+        "    mov rax, qword ptr [rsp + 0x108]",
+        "    mov qword ptr [rsp + 0x78], rax",
         "    mov qword ptr [r11 + 0x10], 0",
         "    mov rax, qword ptr [r11 + 0x00]",
         "    mov qword ptr gs:[0x58], rax",
         "    call r10",
         "    mov r10d, dword ptr [rip + NYXIA_SWAP_TEB_OFFSET]",
+        "    test r10d, r10d",
+        "    jz 3f",
         "    mov r11, qword ptr gs:[r10]",
+        "    test r11, r11",
+        "    jz 3f",
         "    mov r10, qword ptr [r11 + 0x08]",
+        "    test r10, r10",
+        "    jz 3f",
         "    mov qword ptr [r11 + 0x10], 1",
         "    mov qword ptr gs:[0x58], r10",
-        "    add rsp, 0x58",
+        "3:",
+        "    add rsp, 0x88",
         "    ret",
         "2:",
-        "    add rsp, 0x58",
+        "    add rsp, 0x88",
         "    jmp r10",
         ".seh_endproc",
     );
@@ -1113,5 +1144,387 @@ mod tests {
         }
         drop(new_table);
         drop(old_table);
+    }
+
+    const SIXTEEN_SENTINELS: [u64; 16] = [
+        0x1111_1111_1111_1111,
+        0x2222_2222_2222_2222,
+        0x3333_3333_3333_3333,
+        0x4444_4444_4444_4444,
+        0x5555_5555_5555_5555,
+        0x6666_6666_6666_6666,
+        0x7777_7777_7777_7777,
+        0x8888_8888_8888_8888,
+        0x9999_9999_9999_9999,
+        0xAAAA_AAAA_AAAA_AAAA,
+        0xBBBB_BBBB_BBBB_BBBB,
+        0xCCCC_CCCC_CCCC_CCCC,
+        0xDDDD_DDDD_DDDD_DDDD,
+        0xEEEE_EEEE_EEEE_EEEE,
+        0xFFFF_0000_FFFF_0000,
+        0x0123_4567_89AB_CDEF,
+    ];
+
+    nyxia_guest_fn! {
+    #[allow(clippy::too_many_arguments)]
+    extern "win64" fn twelve_word_host_fn(
+            a1: u64,
+            a2: u64,
+            a3: u64,
+            a4: u64,
+            a5: u64,
+            a6: u64,
+            a7: u64,
+            a8: u64,
+            a9: u64,
+            a10: u64,
+            a11: u64,
+            a12: u64,
+        ) -> u64 {
+            let args = [a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12];
+            let mut mismatch = 0u64;
+            for (i, (arg, expected)) in args.iter().zip(SIXTEEN_SENTINELS.iter()).enumerate() {
+                if arg != expected {
+                    mismatch |= 1u64 << i;
+                }
+            }
+            let cur_rsp: usize;
+            unsafe {
+                core::arch::asm!("mov {}, rsp", out(reg) cur_rsp, options(nomem, nostack, preserves_flags));
+            }
+            if (cur_rsp & 0xF) != 0 {
+                mismatch |= 1u64 << 62;
+            }
+            let expected_host_tls = EXPECTED_HOST_TLS.load(std::sync::atomic::Ordering::SeqCst);
+            let active_tls = unsafe { crate::tls::read_gs_tls_pointer() } as usize;
+            if active_tls != expected_host_tls {
+                mismatch |= 1u64 << 63;
+            }
+            mismatch
+        }
+    }
+
+    nyxia_guest_fn! {
+    #[allow(clippy::too_many_arguments)]
+    extern "win64" fn sixteen_word_host_fn(
+            a1: u64,
+            a2: u64,
+            a3: u64,
+            a4: u64,
+            a5: u64,
+            a6: u64,
+            a7: u64,
+            a8: u64,
+            a9: u64,
+            a10: u64,
+            a11: u64,
+            a12: u64,
+            a13: u64,
+            a14: u64,
+            a15: u64,
+            a16: u64,
+        ) -> u64 {
+            let args = [
+                a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16,
+            ];
+            let mut mismatch = 0u64;
+            for (i, (arg, expected)) in args.iter().zip(SIXTEEN_SENTINELS.iter()).enumerate() {
+                if arg != expected {
+                    mismatch |= 1u64 << i;
+                }
+            }
+            let cur_rsp: usize;
+            unsafe {
+                core::arch::asm!("mov {}, rsp", out(reg) cur_rsp, options(nomem, nostack, preserves_flags));
+            }
+            if (cur_rsp & 0xF) != 0 {
+                mismatch |= 1u64 << 62;
+            }
+            let expected_host_tls = EXPECTED_HOST_TLS.load(std::sync::atomic::Ordering::SeqCst);
+            let active_tls = unsafe { crate::tls::read_gs_tls_pointer() } as usize;
+            if active_tls != expected_host_tls {
+                mismatch |= 1u64 << 63;
+            }
+            mismatch
+        }
+    }
+
+    #[test]
+    fn trampoline_preserves_twelve_and_sixteen_win64_words_on_tls_swap_path() {
+        assert!(slot0_bridge_available());
+        let host_ptr = unsafe { crate::tls::read_gs_tls_pointer() };
+        EXPECTED_HOST_TLS.store(host_ptr as usize, std::sync::atomic::Ordering::SeqCst);
+        let mut guest_slot0 = 0x1122_3344_5566_7788u64;
+        let mut guest_table = [(&raw mut guest_slot0).cast::<u8>()];
+        let mut frame = Box::new(win64::ThreadTlsSwapFrame::new(
+            host_ptr,
+            guest_table.as_mut_ptr(),
+        ));
+
+        let stub12 = wrap_host_thunk(twelve_word_host_fn as *const () as usize);
+        let stub16 = wrap_host_thunk(sixteen_word_host_fn as *const () as usize);
+        assert_ne!(stub12, 0);
+        assert_ne!(stub16, 0);
+
+        let f12: nyxia_guest_fn_ptr!(
+            extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64
+        ) = unsafe { std::mem::transmute(stub12) };
+        let f16: nyxia_guest_fn_ptr!(
+            extern "win64" fn(
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+            ) -> u64
+        ) = unsafe { std::mem::transmute(stub16) };
+
+        assert_eq!(
+            f12(
+                SIXTEEN_SENTINELS[0],
+                SIXTEEN_SENTINELS[1],
+                SIXTEEN_SENTINELS[2],
+                SIXTEEN_SENTINELS[3],
+                SIXTEEN_SENTINELS[4],
+                SIXTEEN_SENTINELS[5],
+                SIXTEEN_SENTINELS[6],
+                SIXTEEN_SENTINELS[7],
+                SIXTEEN_SENTINELS[8],
+                SIXTEEN_SENTINELS[9],
+                SIXTEEN_SENTINELS[10],
+                SIXTEEN_SENTINELS[11],
+            ),
+            0,
+            "fast path must preserve 12 Win64 args, 16-byte stack alignment, and host TLS"
+        );
+        assert_eq!(
+            f16(
+                SIXTEEN_SENTINELS[0],
+                SIXTEEN_SENTINELS[1],
+                SIXTEEN_SENTINELS[2],
+                SIXTEEN_SENTINELS[3],
+                SIXTEEN_SENTINELS[4],
+                SIXTEEN_SENTINELS[5],
+                SIXTEEN_SENTINELS[6],
+                SIXTEEN_SENTINELS[7],
+                SIXTEEN_SENTINELS[8],
+                SIXTEEN_SENTINELS[9],
+                SIXTEEN_SENTINELS[10],
+                SIXTEEN_SENTINELS[11],
+                SIXTEEN_SENTINELS[12],
+                SIXTEEN_SENTINELS[13],
+                SIXTEEN_SENTINELS[14],
+                SIXTEEN_SENTINELS[15],
+            ),
+            0,
+            "fast path must preserve 16 Win64 args, 16-byte stack alignment, and host TLS"
+        );
+
+        win64::set_thread_swap_frame(&mut *frame);
+        {
+            let exec = GuestTlsExecScope::enter();
+            assert_eq!(
+                unsafe { crate::tls::read_gs_tls_pointer() },
+                guest_table.as_mut_ptr()
+            );
+            assert_eq!(frame.in_guest, 1);
+
+            let r12 = f12(
+                SIXTEEN_SENTINELS[0],
+                SIXTEEN_SENTINELS[1],
+                SIXTEEN_SENTINELS[2],
+                SIXTEEN_SENTINELS[3],
+                SIXTEEN_SENTINELS[4],
+                SIXTEEN_SENTINELS[5],
+                SIXTEEN_SENTINELS[6],
+                SIXTEEN_SENTINELS[7],
+                SIXTEEN_SENTINELS[8],
+                SIXTEEN_SENTINELS[9],
+                SIXTEEN_SENTINELS[10],
+                SIXTEEN_SENTINELS[11],
+            );
+            assert_eq!(
+                r12, 0,
+                "TLS-swap path must preserve 12 Win64 args, 16-byte alignment, and host TLS"
+            );
+            assert_eq!(
+                unsafe { crate::tls::read_gs_tls_pointer() },
+                guest_table.as_mut_ptr()
+            );
+            assert_eq!(frame.in_guest, 1);
+
+            let r16 = f16(
+                SIXTEEN_SENTINELS[0],
+                SIXTEEN_SENTINELS[1],
+                SIXTEEN_SENTINELS[2],
+                SIXTEEN_SENTINELS[3],
+                SIXTEEN_SENTINELS[4],
+                SIXTEEN_SENTINELS[5],
+                SIXTEEN_SENTINELS[6],
+                SIXTEEN_SENTINELS[7],
+                SIXTEEN_SENTINELS[8],
+                SIXTEEN_SENTINELS[9],
+                SIXTEEN_SENTINELS[10],
+                SIXTEEN_SENTINELS[11],
+                SIXTEEN_SENTINELS[12],
+                SIXTEEN_SENTINELS[13],
+                SIXTEEN_SENTINELS[14],
+                SIXTEEN_SENTINELS[15],
+            );
+            assert_eq!(
+                r16, 0,
+                "TLS-swap path must preserve 16 Win64 args, 16-byte alignment, and host TLS"
+            );
+            assert_eq!(
+                unsafe { crate::tls::read_gs_tls_pointer() },
+                guest_table.as_mut_ptr()
+            );
+            assert_eq!(frame.in_guest, 1);
+            drop(exec);
+        }
+        assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, host_ptr);
+        assert_eq!(frame.in_guest, 0);
+        win64::set_thread_swap_frame(std::ptr::null_mut());
+    }
+
+    nyxia_guest_fn! {
+    extern "win64" fn clear_swap_frame_in_callee() -> u64 {
+            win64::set_thread_swap_frame(std::ptr::null_mut());
+            0xCAFE_1234_5678_9ABC
+        }
+    }
+
+    nyxia_guest_fn! {
+    extern "win64" fn clear_guest_tls_ptr_in_callee() -> u64 {
+            let frame = win64::current_thread_swap_frame();
+            if !frame.is_null() {
+                unsafe {
+                    (*frame).guest_tls_ptr = std::ptr::null_mut();
+                }
+            }
+            0xDEAD_BEEF_1122_3344
+        }
+    }
+
+    #[test]
+    fn trampoline_skips_post_call_restore_on_null_frame_or_null_guest_tls_ptr() {
+        assert!(slot0_bridge_available());
+        let host_ptr = unsafe { crate::tls::read_gs_tls_pointer() };
+        let mut guest_slot0 = 0x1122_3344_5566_7788u64;
+        let mut guest_table = [(&raw mut guest_slot0).cast::<u8>()];
+
+        // Case 1: callee clears thread swap frame to null.
+        let mut frame1 = Box::new(win64::ThreadTlsSwapFrame::new(
+            host_ptr,
+            guest_table.as_mut_ptr(),
+        ));
+        win64::set_thread_swap_frame(&mut *frame1);
+        let stub1 = wrap_host_thunk(clear_swap_frame_in_callee as *const () as usize);
+        let f1: nyxia_guest_fn_ptr!(extern "win64" fn() -> u64) =
+            unsafe { std::mem::transmute(stub1) };
+        {
+            let exec = GuestTlsExecScope::enter();
+            assert_eq!(f1(), 0xCAFE_1234_5678_9ABC);
+            assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, host_ptr);
+            assert!(win64::current_thread_swap_frame().is_null());
+            assert_eq!(frame1.in_guest, 0);
+            drop(exec);
+        }
+        assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, host_ptr);
+
+        // Case 2: callee clears `frame.guest_tls_ptr` to null.
+        let mut frame2 = Box::new(win64::ThreadTlsSwapFrame::new(
+            host_ptr,
+            guest_table.as_mut_ptr(),
+        ));
+        win64::set_thread_swap_frame(&mut *frame2);
+        let stub2 = wrap_host_thunk(clear_guest_tls_ptr_in_callee as *const () as usize);
+        let f2: nyxia_guest_fn_ptr!(extern "win64" fn() -> u64) =
+            unsafe { std::mem::transmute(stub2) };
+        {
+            let exec = GuestTlsExecScope::enter();
+            assert_eq!(f2(), 0xDEAD_BEEF_1122_3344);
+            assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, host_ptr);
+            assert_eq!(frame2.in_guest, 0);
+            drop(exec);
+        }
+        assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, host_ptr);
+        win64::set_thread_swap_frame(std::ptr::null_mut());
+    }
+
+    extern "win64" fn packed_slab_target<const N: u64>() -> u64 {
+        N
+    }
+
+    #[test]
+    fn wrap_host_thunk_slice_packs_batch_into_single_rx_slab_page() {
+        assert!(slot0_bridge_available());
+        let orig: [usize; 18] = [
+            packed_slab_target::<1001> as *const () as usize,
+            packed_slab_target::<1002> as *const () as usize,
+            0,
+            packed_slab_target::<1003> as *const () as usize,
+            packed_slab_target::<1004> as *const () as usize,
+            packed_slab_target::<1005> as *const () as usize,
+            packed_slab_target::<1006> as *const () as usize,
+            packed_slab_target::<1007> as *const () as usize,
+            packed_slab_target::<1008> as *const () as usize,
+            packed_slab_target::<1009> as *const () as usize,
+            packed_slab_target::<1010> as *const () as usize,
+            packed_slab_target::<1011> as *const () as usize,
+            packed_slab_target::<1012> as *const () as usize,
+            packed_slab_target::<1013> as *const () as usize,
+            packed_slab_target::<1014> as *const () as usize,
+            packed_slab_target::<1015> as *const () as usize,
+            packed_slab_target::<1016> as *const () as usize,
+            packed_slab_target::<1001> as *const () as usize, // duplicate of index 0
+        ];
+        let mut slots = orig;
+        wrap_host_thunk_slice(&mut slots);
+
+        assert_eq!(slots[2], 0, "zero slot must remain zero");
+        assert_eq!(
+            slots[17], slots[0],
+            "duplicate target must reuse the same cached stub"
+        );
+
+        let page_base = slots[0] & !0xFFFusize;
+        let expected_vals = [
+            1001u64, 1002, 0, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013,
+            1014, 1015, 1016, 1001,
+        ];
+        let mut prev_stub = 0usize;
+        for (idx, (&stub, &orig_addr)) in slots.iter().zip(orig.iter()).enumerate() {
+            if idx == 2 {
+                continue;
+            }
+            assert_ne!(stub, 0);
+            assert_ne!(stub, orig_addr);
+            assert_eq!(
+                stub & !0xFFFusize,
+                page_base,
+                "slot {idx} must be packed onto the same 4 KiB RX slab page"
+            );
+            if idx > 0 && idx != 17 {
+                assert_eq!(stub - prev_stub, 24);
+            }
+            if idx != 17 {
+                prev_stub = stub;
+            }
+            let f: nyxia_guest_fn_ptr!(extern "win64" fn() -> u64) =
+                unsafe { std::mem::transmute(stub) };
+            assert_eq!(f(), expected_vals[idx]);
+        }
     }
 }

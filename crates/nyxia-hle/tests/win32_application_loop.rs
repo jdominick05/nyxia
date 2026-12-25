@@ -13,12 +13,13 @@ use nyxia_hle::kernel::abi::{
 use nyxia_hle::kernel::{KernelContext, register_kernel_exports};
 use nyxia_hle::pe::ImportSymbol;
 use nyxia_hle::user32::{
-    CREATESTRUCTW, GWLP_USERDATA, MSG, PM_REMOVE, WM_CREATE, WM_PAINT, WM_QUIT, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW, win64_create_window_ex_w, win64_def_window_proc_w, win64_destroy_window,
+    CREATESTRUCTA, CREATESTRUCTW, GWLP_USERDATA, MSG, PM_REMOVE, WM_CREATE, WM_PAINT, WM_QUIT,
+    WNDCLASSEXA, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, win64_create_window_ex_a,
+    win64_create_window_ex_w, win64_def_window_proc_w, win64_destroy_window,
     win64_dispatch_message_w, win64_get_window_long_ptr_w, win64_invalidate_rect,
-    win64_peek_message_w, win64_post_quit_message, win64_register_class_ex_w,
-    win64_set_window_long_ptr_w, win64_set_window_text_w, win64_show_window,
-    win64_translate_message, win64_validate_rect,
+    win64_peek_message_w, win64_post_quit_message, win64_register_class_ex_a,
+    win64_register_class_ex_w, win64_set_window_long_ptr_w, win64_set_window_text_w,
+    win64_show_window, win64_translate_message, win64_validate_rect,
 };
 use nyxia_os::{default_clock, default_memory};
 use nyxia_vfs::LooseDirVfs;
@@ -415,4 +416,207 @@ fn dispatch_message_without_wndproc_validates_wm_paint() {
         0
     );
     assert_eq!(win64_destroy_window(hwnd), 1);
+}
+
+struct AnsiCreateCapture {
+    lp_create_params: AtomicUsize,
+    lpsz_name: AtomicUsize,
+    lpsz_class: AtomicUsize,
+    cx: std::sync::atomic::AtomicI32,
+    cy: std::sync::atomic::AtomicI32,
+    dw_ex_style: std::sync::atomic::AtomicU32,
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn ansi_capture_wnd_proc(
+    hwnd: isize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if msg == WM_CREATE {
+        // SAFETY: `CreateWindowExA` passes a valid `CREATESTRUCTA` pointer as `lParam`.
+        let cs = unsafe { &*(lparam as *const CREATESTRUCTA) };
+        win64_set_window_long_ptr_w(hwnd, GWLP_USERDATA, cs.lp_create_params as isize);
+        if !cs.lp_create_params.is_null() {
+            // SAFETY: Test passes a live `AnsiCreateCapture` pointer as `lp_param`.
+            let cap = unsafe { &*(cs.lp_create_params as *const AnsiCreateCapture) };
+            cap.lp_create_params
+                .store(cs.lp_create_params as usize, Ordering::SeqCst);
+            cap.lpsz_name.store(cs.lpsz_name as usize, Ordering::SeqCst);
+            cap.lpsz_class
+                .store(cs.lpsz_class as usize, Ordering::SeqCst);
+            cap.cx.store(cs.cx, Ordering::SeqCst);
+            cap.cy.store(cs.cy, Ordering::SeqCst);
+            cap.dw_ex_style.store(cs.dw_ex_style, Ordering::SeqCst);
+        }
+        return 0;
+    }
+    win64_def_window_proc_w(hwnd, msg, wparam, lparam)
+}
+}
+
+#[test]
+fn create_window_ex_a_passes_createstructa_and_caps_ansi_strings() {
+    let dir = std::env::temp_dir().join(format!("nyxia-win32-ansi-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vfs = Arc::new(LooseDirVfs::open(&dir).unwrap());
+    let ctx = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+    let _scope = KernelContext::enter(&ctx);
+
+    // 1. Overlong (> 4096 bytes) ANSI class name and title are capped at 4096 bytes cleanly.
+    //    Two distinct suffixes past byte 4096 still match the same capped class name.
+    let mut reg_class = vec![b'C'; 4096];
+    reg_class.extend_from_slice(b"_REG_TAIL\0");
+    let mut lookup_class = vec![b'C'; 4096];
+    lookup_class.extend_from_slice(b"_OTHER_TAIL\0");
+    let mut long_title = vec![b'T'; 5000];
+    long_title.push(0);
+
+    let wcx = WNDCLASSEXA {
+        cb_size: std::mem::size_of::<WNDCLASSEXA>() as u32,
+        style: 0,
+        lpfn_wnd_proc: ansi_capture_wnd_proc as *const () as usize,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: 0x14000_0000,
+        h_icon: 0,
+        h_cursor: 0,
+        hbr_background: 0,
+        lpsz_menu_name: std::ptr::null(),
+        lpsz_class_name: reg_class.as_ptr(),
+        h_icon_sm: 0,
+    };
+    assert_ne!(unsafe { win64_register_class_ex_a(&wcx) }, 0);
+
+    let cap = Box::new(AnsiCreateCapture {
+        lp_create_params: AtomicUsize::new(0),
+        lpsz_name: AtomicUsize::new(0),
+        lpsz_class: AtomicUsize::new(0),
+        cx: std::sync::atomic::AtomicI32::new(0),
+        cy: std::sync::atomic::AtomicI32::new(0),
+        dw_ex_style: std::sync::atomic::AtomicU32::new(0),
+    });
+    let cap_ptr = (&*cap as *const AnsiCreateCapture) as *mut c_void;
+
+    let hwnd = unsafe {
+        win64_create_window_ex_a(
+            0x0004_0000,
+            lookup_class.as_ptr(),
+            long_title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            10,
+            20,
+            800,
+            600,
+            0,
+            0,
+            0x14000_0000,
+            cap_ptr,
+        )
+    };
+    assert_ne!(hwnd, 0);
+    assert_eq!(
+        cap.lp_create_params.load(Ordering::SeqCst),
+        cap_ptr as usize
+    );
+    assert_eq!(
+        cap.lpsz_name.load(Ordering::SeqCst),
+        long_title.as_ptr() as usize
+    );
+    assert_eq!(
+        cap.lpsz_class.load(Ordering::SeqCst),
+        lookup_class.as_ptr() as usize
+    );
+    assert_eq!(cap.cx.load(Ordering::SeqCst), 800);
+    assert_eq!(cap.cy.load(Ordering::SeqCst), 600);
+    assert_eq!(cap.dw_ex_style.load(Ordering::SeqCst), 0x0004_0000);
+    assert_eq!(
+        win64_get_window_long_ptr_w(hwnd, GWLP_USERDATA),
+        cap_ptr as isize
+    );
+    assert_eq!(win64_destroy_window(hwnd), 1);
+
+    // 2. On Windows x86_64, invoke `CreateWindowExA` through the TLS bridge trampoline to verify
+    //    argument 12 (`lp_param`) reaches `CREATESTRUCTA::lp_create_params` intact.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use nyxia_hle::tls_bridge::{GuestTlsExecScope, slot0_bridge_available, wrap_host_thunk};
+        assert!(slot0_bridge_available());
+        let stub = wrap_host_thunk(win64_create_window_ex_a as *const () as usize);
+        assert_ne!(stub, 0);
+        let bridged_create: nyxia_hle::nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(
+                u32,
+                *const u8,
+                *const u8,
+                u32,
+                i32,
+                i32,
+                i32,
+                i32,
+                isize,
+                isize,
+                isize,
+                *mut c_void,
+            ) -> isize
+        ) = unsafe { std::mem::transmute(stub) };
+
+        let _tls_guard = ctx.modules().enter_guest_static_tls().unwrap();
+        let cap2 = Box::new(AnsiCreateCapture {
+            lp_create_params: AtomicUsize::new(0),
+            lpsz_name: AtomicUsize::new(0),
+            lpsz_class: AtomicUsize::new(0),
+            cx: std::sync::atomic::AtomicI32::new(0),
+            cy: std::sync::atomic::AtomicI32::new(0),
+            dw_ex_style: std::sync::atomic::AtomicU32::new(0),
+        });
+        let cap2_ptr = (&*cap2 as *const AnsiCreateCapture) as *mut c_void;
+        let class_z = b"BridgedAnsiClass\0";
+        let title_z = b"BridgedAnsiTitle\0";
+        let wcx2 = WNDCLASSEXA {
+            lpsz_class_name: class_z.as_ptr(),
+            ..wcx
+        };
+        assert_ne!(unsafe { win64_register_class_ex_a(&wcx2) }, 0);
+
+        let hwnd2 = {
+            let _exec = GuestTlsExecScope::enter();
+            unsafe {
+                bridged_create(
+                    0x0000_0100,
+                    class_z.as_ptr(),
+                    title_z.as_ptr(),
+                    WS_OVERLAPPEDWINDOW,
+                    1,
+                    2,
+                    1280,
+                    720,
+                    0,
+                    0,
+                    0x14000_0000,
+                    cap2_ptr,
+                )
+            }
+        };
+        assert_ne!(hwnd2, 0);
+        assert_eq!(
+            cap2.lp_create_params.load(Ordering::SeqCst),
+            cap2_ptr as usize,
+            "arg 12 (lp_param) must survive the Win64 TLS bridge trampoline"
+        );
+        assert_eq!(
+            cap2.lpsz_name.load(Ordering::SeqCst),
+            title_z.as_ptr() as usize
+        );
+        assert_eq!(
+            cap2.lpsz_class.load(Ordering::SeqCst),
+            class_z.as_ptr() as usize
+        );
+        assert_eq!(cap2.cx.load(Ordering::SeqCst), 1280);
+        assert_eq!(cap2.cy.load(Ordering::SeqCst), 720);
+        assert_eq!(win64_destroy_window(hwnd2), 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

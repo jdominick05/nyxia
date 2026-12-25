@@ -159,6 +159,53 @@ pub struct CREATESTRUCTW {
     pub dw_ex_style: u32,
 }
 
+/// Win64 `CREATESTRUCTA` (`#[repr(C)]`, 80 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CREATESTRUCTA {
+    /// Application-defined creation parameter (`lpParam` from `CreateWindowExA`).
+    pub lp_create_params: *mut c_void,
+    /// Module instance (`HINSTANCE`).
+    pub h_instance: isize,
+    /// Menu handle (`HMENU`).
+    pub h_menu: isize,
+    /// Parent window handle (`HWND`).
+    pub hwnd_parent: isize,
+    /// Window height.
+    pub cy: i32,
+    /// Window width.
+    pub cx: i32,
+    /// Window Y position.
+    pub y: i32,
+    /// Window X position.
+    pub x: i32,
+    /// Window style.
+    pub style: i32,
+    /// Window title (ANSI).
+    pub lpsz_name: *const u8,
+    /// Window class name (ANSI).
+    pub lpsz_class: *const u8,
+    /// Extended window style.
+    pub dw_ex_style: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<CREATESTRUCTW>() == 80);
+    assert!(std::mem::size_of::<CREATESTRUCTA>() == 80);
+    assert!(std::mem::offset_of!(CREATESTRUCTA, lp_create_params) == 0x00);
+    assert!(std::mem::offset_of!(CREATESTRUCTA, h_instance) == 0x08);
+    assert!(std::mem::offset_of!(CREATESTRUCTA, h_menu) == 0x10);
+    assert!(std::mem::offset_of!(CREATESTRUCTA, hwnd_parent) == 0x18);
+    assert!(std::mem::offset_of!(CREATESTRUCTA, cy) == 0x20);
+    assert!(std::mem::offset_of!(CREATESTRUCTA, cx) == 0x24);
+    assert!(std::mem::offset_of!(CREATESTRUCTA, y) == 0x28);
+    assert!(std::mem::offset_of!(CREATESTRUCTA, x) == 0x2C);
+    assert!(std::mem::offset_of!(CREATESTRUCTA, style) == 0x30);
+    assert!(std::mem::offset_of!(CREATESTRUCTA, lpsz_name) == 0x38);
+    assert!(std::mem::offset_of!(CREATESTRUCTA, lpsz_class) == 0x40);
+    assert!(std::mem::offset_of!(CREATESTRUCTA, dw_ex_style) == 0x48);
+};
+
 #[derive(Clone, Debug)]
 struct WindowClass {
     wnd_proc: usize,
@@ -389,18 +436,18 @@ unsafe fn read_ansi_str(ptr: *const u8) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
-    let mut bytes = Vec::new();
-    let mut i = 0usize;
-    loop {
-        // SAFETY: caller guarantees NUL-terminated ANSI string.
-        let b = unsafe { *ptr.add(i) };
+    let mut len = 0usize;
+    while len < 4096 {
+        // SAFETY: Caller guarantees NUL-terminated ANSI string.
+        let b = unsafe { *ptr.add(len) };
         if b == 0 {
             break;
         }
-        bytes.push(b);
-        i += 1;
+        len += 1;
     }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    // SAFETY: `len` bytes are valid.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    Some(String::from_utf8_lossy(slice).into_owned())
 }
 
 nyxia_guest_fn! {
@@ -500,7 +547,7 @@ pub unsafe extern "win64" fn win64_create_window_ex_a(
             },
         );
     if wnd_proc != 0 && crate::error::may_invoke_guest_callback(wnd_proc) {
-        let create_struct = CREATESTRUCTW {
+        let create_struct = CREATESTRUCTA {
             lp_create_params: lp_param,
             h_instance,
             h_menu,
@@ -510,8 +557,8 @@ pub unsafe extern "win64" fn win64_create_window_ex_a(
             y,
             x,
             style: dw_style as i32,
-            lpsz_name: lp_window_name.cast::<u16>(),
-            lpsz_class: lp_class_name.cast::<u16>(),
+            lpsz_name: lp_window_name,
+            lpsz_class: lp_class_name,
             dw_ex_style,
         };
         type WndProcFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(isize, u32, usize, isize) -> isize);

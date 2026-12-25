@@ -770,7 +770,7 @@ where
         return Ok(());
     }
 
-    nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk);
+    nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk_slice);
 
     push_log(logs, "Initializing GPU host...");
     let SessionHostInit {

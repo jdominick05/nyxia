@@ -301,7 +301,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
     ) = if matches!(stage, BootStage::Init | BootStage::Entry) {
         nyxia_d3d12::init_renderdoc_capture_hook();
-        nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk);
+        nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk_slice);
         #[cfg(test)]
         if let Some(mock_host) = injected_host {
             let frame_sink = injected_frame_sink.unwrap_or_else(|| Arc::new(FrameSink::new()));

@@ -880,7 +880,9 @@ fn raise_exception_passes_arguments_to_veh() {
         unsafe { std::mem::transmute(resolve_fn(&reg, "kernel32", "RaiseException")) };
 
     VEH_SEEN_ARG0.store(0, Ordering::SeqCst);
-    let h = add_veh(1, sample_veh_handler as *const () as usize);
+    let handler_addr = sample_veh_handler as *const () as usize;
+    let _handler_span = nyxia_hle::seh::register_module_span(handler_addr, 0x100);
+    let h = add_veh(1, handler_addr);
     assert_ne!(h, 0);
     let args = [0xDEAD_BEEF_CAFE_BABEusize, 42];
     unsafe { raise_exc(0xE000_0001, 0, 2, args.as_ptr()) };

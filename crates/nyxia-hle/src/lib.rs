@@ -46,9 +46,9 @@ pub use exception_dispatch::{
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_MAXIMUM_PARAMETERS, EXCEPTION_NONCONTINUABLE,
     EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_SINGLE_STEP, EXCEPTION_STACK_OVERFLOW, ExceptionPointers,
     ExceptionRecord, HostExceptionDispatchGuard, MAX_VEH_HANDLERS, Win64ContextPrefix,
-    dispatch_synthetic_raise_exception, dispatch_unhandled_exception_filter,
-    dispatch_vectored_exception, register_vectored_exception_handler,
-    unregister_vectored_exception_handler,
+    clear_all_veh_slots, clear_veh_handlers_in_range, dispatch_synthetic_raise_exception,
+    dispatch_unhandled_exception_filter, dispatch_vectored_exception,
+    register_vectored_exception_handler, unregister_vectored_exception_handler,
 };
 pub use exports::{ExportKey, ExportRegistry, normalize_module_name};
 pub use gamecore::{
