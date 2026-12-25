@@ -3,15 +3,15 @@
 //! fail-closed `DeviceState::drop` when `wait_idle` fails, and `SetPipelineState`
 //! rollback on host bind failure.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::command::{
-    Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
-    DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
-    ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    Barrier, BarrierTarget, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable,
+    DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants,
+    RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
 };
 use gantry_host_api::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
@@ -32,19 +32,26 @@ use nyxia_d3d12::ID3D12Device;
 use nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList;
 use nyxia_d3d12::com::{
     ComPtr, IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_QUEUE, IID_ID3D12DESCRIPTOR_HEAP,
-    IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12PIPELINE_STATE, IID_ID3D12ROOT_SIGNATURE,
-    IUnknownVtbl, S_OK,
+    IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12HEAP, IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE,
+    IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
 };
 use nyxia_d3d12::device::create_device;
 use nyxia_d3d12::heap::ID3D12DescriptorHeap;
 use nyxia_d3d12::pipeline::ID3D12PipelineState;
 use nyxia_d3d12::queue::ID3D12CommandQueue;
+use nyxia_d3d12::resource::{ID3D12Resource, ResourceHandle};
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::types::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_GPU_DESCRIPTOR_HANDLE,
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     D3D12_SHADER_BYTECODE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 
@@ -54,6 +61,7 @@ enum DestroyEvent {
     ComputePso(ComputePipelineId),
     GraphicsPso(GraphicsPipelineId),
     DescriptorHeap(DescriptorHeapId),
+    Buffer(BufferId),
 }
 
 /// Tracking `HostGpu` wrapper over `MockHost` that records live handles,
@@ -65,10 +73,16 @@ struct LifetimeTrackingHost {
     live_compute_psos: Mutex<HashSet<ComputePipelineId>>,
     live_graphics_psos: Mutex<HashSet<GraphicsPipelineId>>,
     live_heaps: Mutex<HashSet<DescriptorHeapId>>,
+    live_memory_heaps: Mutex<HashSet<HeapId>>,
+    next_memory_heap: AtomicUsize,
+    live_buffers: Mutex<HashSet<BufferId>>,
     destroy_events: Mutex<Vec<DestroyEvent>>,
     invalid_handle_errors: AtomicUsize,
     wait_idle_calls: AtomicUsize,
     fail_wait_idle: AtomicBool,
+    hold_fence_at_override: AtomicBool,
+    fence_overrides: Mutex<HashMap<FenceId, u64>>,
+    created_fences: Mutex<Vec<FenceId>>,
     fail_bind_compute_pso: Mutex<Option<ComputePipelineId>>,
     bound_compute_psos: Mutex<Vec<ComputePipelineId>>,
     bound_graphics_psos: Mutex<Vec<GraphicsPipelineId>>,
@@ -81,6 +95,7 @@ impl LifetimeTrackingHost {
     fn new() -> Self {
         let mut features = MockHost::new().features().clone();
         features.descriptor_heap_roots = true;
+        features.placed_resources = true;
         Self {
             inner: MockHost::new(),
             features,
@@ -88,16 +103,30 @@ impl LifetimeTrackingHost {
             live_compute_psos: Mutex::new(HashSet::new()),
             live_graphics_psos: Mutex::new(HashSet::new()),
             live_heaps: Mutex::new(HashSet::new()),
+            live_memory_heaps: Mutex::new(HashSet::new()),
+            next_memory_heap: AtomicUsize::new(1),
+            live_buffers: Mutex::new(HashSet::new()),
             destroy_events: Mutex::new(Vec::new()),
             invalid_handle_errors: AtomicUsize::new(0),
             wait_idle_calls: AtomicUsize::new(0),
             fail_wait_idle: AtomicBool::new(false),
+            hold_fence_at_override: AtomicBool::new(false),
+            fence_overrides: Mutex::new(HashMap::new()),
+            created_fences: Mutex::new(Vec::new()),
             fail_bind_compute_pso: Mutex::new(None),
             bound_compute_psos: Mutex::new(Vec::new()),
             bound_graphics_psos: Mutex::new(Vec::new()),
             bound_heaps: Mutex::new(Vec::new()),
             root_constants_recorded: Mutex::new(Vec::new()),
             descriptor_tables_recorded: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_all_fences(&self, value: u64) {
+        let fences = self.created_fences.lock().unwrap().clone();
+        let mut overrides = self.fence_overrides.lock().unwrap();
+        for f in fences {
+            overrides.insert(f, value);
         }
     }
 
@@ -132,16 +161,29 @@ impl HostGpu for LifetimeTrackingHost {
         &self.features
     }
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
-        self.inner.create_buffer(desc)
+        let id = self.inner.create_buffer(desc)?;
+        self.live_buffers.lock().unwrap().insert(id);
+        Ok(id)
     }
     fn destroy_buffer(&self, buffer: BufferId) {
+        self.live_buffers.lock().unwrap().remove(&buffer);
+        self.destroy_events
+            .lock()
+            .unwrap()
+            .push(DestroyEvent::Buffer(buffer));
         self.inner.destroy_buffer(buffer);
     }
     fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
-        self.inner.buffer_desc(buffer)
+        if !self.live_buffers.lock().unwrap().contains(&buffer) {
+            return self.note_err(Err(GpuError::InvalidHandle));
+        }
+        self.note_err(self.inner.buffer_desc(buffer))
     }
     fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
-        self.inner.buffer_address(buffer)
+        if !self.live_buffers.lock().unwrap().contains(&buffer) {
+            return self.note_err(Err(GpuError::InvalidHandle));
+        }
+        self.note_err(self.inner.buffer_address(buffer))
     }
     fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
         self.inner.map_buffer(buffer, offset, size)
@@ -271,10 +313,26 @@ impl HostGpu for LifetimeTrackingHost {
         self.inner.reset_command_list(list)
     }
     fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
-        self.inner.barriers(list, barriers)
+        {
+            let live = self.live_buffers.lock().unwrap();
+            for b in barriers {
+                if let BarrierTarget::Buffer(buffer) = b.target
+                    && !live.contains(&buffer)
+                {
+                    return self.note_err(Err(GpuError::InvalidHandle));
+                }
+            }
+        }
+        self.note_err(self.inner.barriers(list, barriers))
     }
     fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
-        self.inner.copy_buffer(list, copy)
+        {
+            let live = self.live_buffers.lock().unwrap();
+            if !live.contains(&copy.src.buffer) || !live.contains(&copy.dst_buffer) {
+                return self.note_err(Err(GpuError::InvalidHandle));
+            }
+        }
+        self.note_err(self.inner.copy_buffer(list, copy))
     }
     fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
         self.inner.copy_texture(list, copy)
@@ -414,10 +472,19 @@ impl HostGpu for LifetimeTrackingHost {
         first_slot: u32,
         views: &[VertexBufferView],
     ) -> GpuResult<()> {
-        self.inner.set_vertex_buffers(list, first_slot, views)
+        {
+            let live = self.live_buffers.lock().unwrap();
+            if views.iter().any(|v| !live.contains(&v.buffer)) {
+                return self.note_err(Err(GpuError::InvalidHandle));
+            }
+        }
+        self.note_err(self.inner.set_vertex_buffers(list, first_slot, views))
     }
     fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
-        self.inner.set_index_buffer(list, view)
+        if !self.live_buffers.lock().unwrap().contains(&view.buffer) {
+            return self.note_err(Err(GpuError::InvalidHandle));
+        }
+        self.note_err(self.inner.set_index_buffer(list, view))
     }
     fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
         self.inner.draw(list, args)
@@ -429,18 +496,41 @@ impl HostGpu for LifetimeTrackingHost {
         self.inner.dispatch(list, args)
     }
     fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
-        self.inner.create_fence(initial_value)
+        let id = self.inner.create_fence(initial_value)?;
+        self.created_fences.lock().unwrap().push(id);
+        Ok(id)
     }
     fn destroy_fence(&self, fence: FenceId) {
         self.inner.destroy_fence(fence);
     }
     fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+        if self.hold_fence_at_override.load(Ordering::Acquire) {
+            return Ok(*self
+                .fence_overrides
+                .lock()
+                .unwrap()
+                .get(&fence)
+                .unwrap_or(&0));
+        }
         self.inner.fence_value(fence)
     }
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
         self.note_err(self.inner.submit(desc))
     }
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        if self.hold_fence_at_override.load(Ordering::Acquire) {
+            let cur = *self
+                .fence_overrides
+                .lock()
+                .unwrap()
+                .get(&fence)
+                .unwrap_or(&0);
+            return if cur >= value {
+                Ok(())
+            } else {
+                Err(GpuError::Timeout)
+            };
+        }
         self.inner.wait_fence(fence, value, timeout_ns)
     }
     fn wait_idle(&self) -> GpuResult<()> {
@@ -477,19 +567,27 @@ impl HostGpu for LifetimeTrackingHost {
     ) -> GpuResult<SwapchainInfo> {
         self.inner.resize_swapchain(swapchain, width, height)
     }
-    fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
-        self.inner.create_heap(desc)
+    fn create_heap(&self, _desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+        let idx = self.next_memory_heap.fetch_add(1, Ordering::AcqRel) as u32;
+        let id = HeapId::new(idx, 1);
+        self.live_memory_heaps.lock().unwrap().insert(id);
+        Ok(id)
     }
     fn destroy_heap(&self, heap: HeapId) {
-        self.inner.destroy_heap(heap);
+        self.live_memory_heaps.lock().unwrap().remove(&heap);
     }
     fn create_placed_buffer(
         &self,
         heap: HeapId,
-        offset: u64,
+        _offset: u64,
         desc: &BufferDesc,
     ) -> GpuResult<BufferId> {
-        self.inner.create_placed_buffer(heap, offset, desc)
+        if !self.live_memory_heaps.lock().unwrap().contains(&heap) {
+            return self.note_err(Err(GpuError::InvalidHandle));
+        }
+        let id = self.inner.create_buffer(desc)?;
+        self.live_buffers.lock().unwrap().insert(id);
+        Ok(id)
     }
     fn create_placed_texture(
         &self,
@@ -1044,6 +1142,493 @@ fn test5_set_pipeline_state_rollback_preserves_prior_compute_binding_on_error() 
         assert_eq!(com_release(cs_b), 0);
         assert_eq!(com_release(rs_a), 0);
         assert_eq!(com_release(rs_b), 0);
+    }
+    drop(dev);
+    assert_eq!(host.invalid_handles(), 0);
+}
+
+fn buffer_id_of(res: *mut c_void) -> BufferId {
+    match unsafe { &*(res as *const ID3D12Resource) }
+        .state
+        .inner
+        .handle
+    {
+        ResourceHandle::Buffer(id) => id,
+        other => panic!("expected buffer resource, got {other:?}"),
+    }
+}
+
+fn create_committed_buffer_com(
+    dev: &ComPtr<ID3D12Device>,
+    heap_type: u32,
+    size: u64,
+    flags: u32,
+    initial_state: u32,
+) -> *mut c_void {
+    let hp = D3D12_HEAP_PROPERTIES::new(heap_type);
+    let desc = D3D12_RESOURCE_DESC::buffer(size, flags);
+    let mut out = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_committed_resource)(
+            dev.as_void_ptr(),
+            &hp,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            initial_state,
+            std::ptr::null(),
+            &IID_ID3D12RESOURCE,
+            &mut out,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    out
+}
+
+fn create_placed_buffer_com(
+    dev: &ComPtr<ID3D12Device>,
+    heap: *mut c_void,
+    offset: u64,
+    size: u64,
+    flags: u32,
+    initial_state: u32,
+) -> *mut c_void {
+    let desc = D3D12_RESOURCE_DESC::buffer(size, flags);
+    let mut out = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_placed_resource)(
+            dev.as_void_ptr(),
+            heap,
+            offset,
+            &desc,
+            initial_state,
+            std::ptr::null(),
+            &IID_ID3D12RESOURCE,
+            &mut out,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    out
+}
+
+#[test]
+fn test6_committed_and_placed_buffers_released_before_close_and_submit_defer_until_ticket_completes()
+ {
+    let host = Arc::new(LifetimeTrackingHost::new());
+    host.hold_fence_at_override.store(true, Ordering::Release);
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+
+    let (queue, alloc, cl) = create_queue_alloc_list(&dev);
+    let cv = cmdlist_vtbl(cl);
+    let qv = queue_vtbl(queue);
+
+    // Create committed UPLOAD, committed DEFAULT, and heap-backed placed DEFAULT buffers.
+    let upload_buf = create_committed_buffer_com(
+        &dev,
+        D3D12_HEAP_TYPE_UPLOAD,
+        1024,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    );
+    let committed_buf = create_committed_buffer_com(
+        &dev,
+        D3D12_HEAP_TYPE_DEFAULT,
+        1024,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let heap_desc = D3D12_HEAP_DESC {
+        size_in_bytes: 64 * 1024,
+        properties: D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        alignment: 0,
+        flags: D3D12_HEAP_FLAG_NONE,
+    };
+    let mut heap = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_heap)(dev.as_void_ptr(), &heap_desc, &IID_ID3D12HEAP, &mut heap)
+        },
+        S_OK
+    );
+    let placed_buf = create_placed_buffer_com(
+        &dev,
+        heap,
+        0,
+        1024,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+
+    let upload_id = buffer_id_of(upload_buf);
+    let committed_id = buffer_id_of(committed_buf);
+    let placed_id = buffer_id_of(placed_buf);
+
+    // Reference all three buffers on the open command list.
+    unsafe {
+        let init_barriers = [
+            D3D12_RESOURCE_BARRIER::transition(
+                committed_buf,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                placed_buf,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+        ];
+        (cv.resource_barrier)(cl, 2, init_barriers.as_ptr());
+        (cv.copy_buffer_region)(cl, committed_buf, 0, upload_buf, 0, 512);
+        (cv.copy_buffer_region)(cl, placed_buf, 0, upload_buf, 512, 512);
+
+        // Release ALL three COM buffers to refcount 0 while the command list is STILL OPEN!
+        assert_eq!(com_release(upload_buf), 0);
+        assert_eq!(com_release(committed_buf), 0);
+        assert_eq!(com_release(placed_buf), 0);
+    }
+
+    // None of the buffers may be destroyed while the open command list pins the recording epoch.
+    assert!(
+        host.destroy_events().is_empty(),
+        "released buffers must stay live while command list is open: {:?}",
+        host.destroy_events()
+    );
+    {
+        let live = host.live_buffers.lock().unwrap();
+        assert!(live.contains(&upload_id));
+        assert!(live.contains(&committed_id));
+        assert!(live.contains(&placed_id));
+    }
+
+    // Close and submit with the queue timeline fence still held at 0.
+    host.set_all_fences(0);
+    unsafe {
+        assert_eq!((cv.close)(cl), S_OK);
+        let lists = [cl];
+        (qv.execute_command_lists)(queue, 1, lists.as_ptr());
+    }
+    assert_eq!(host.invalid_handles(), 0);
+    assert!(
+        host.destroy_events().is_empty(),
+        "released buffers must stay live while submitted ticket 1 is in flight: {:?}",
+        host.destroy_events()
+    );
+    assert_eq!(dev.state.deferred_buffer_reaper.pending_count(), 3);
+
+    // Advance the queue timeline fence past ticket 1 and trigger reap via a subsequent submit
+    // boundary (matching real steady-state frame execution with zero wait_idle()).
+    host.set_all_fences(1);
+    let mut cl2 = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_command_list)(
+                dev.as_void_ptr(),
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl2,
+            )
+        },
+        S_OK
+    );
+    unsafe {
+        assert_eq!((cmdlist_vtbl(cl2).close)(cl2), S_OK);
+        let lists = [cl2];
+        (qv.execute_command_lists)(queue, 1, lists.as_ptr());
+    }
+
+    assert_eq!(dev.state.deferred_buffer_reaper.pending_count(), 0);
+    assert_eq!(host.wait_idle_calls(), 0);
+    assert_eq!(host.invalid_handles(), 0);
+    let events = host.destroy_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| **e == DestroyEvent::Buffer(upload_id))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| **e == DestroyEvent::Buffer(committed_id))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| **e == DestroyEvent::Buffer(placed_id))
+            .count(),
+        1
+    );
+
+    // Advance fence past ticket 2 (the reap submit) so CommandQueueState::drop drains immediately.
+    host.set_all_fences(2);
+    unsafe {
+        assert_eq!(com_release(cl2), 0);
+        assert_eq!(com_release(cl), 0);
+        assert_eq!(com_release(alloc), 0);
+        assert_eq!(com_release(queue), 0);
+        assert_eq!(com_release(heap), 0);
+    }
+    drop(dev);
+    assert_eq!(host.invalid_handles(), 0);
+}
+
+#[test]
+fn test7_root_descriptor_buffer_released_before_dispatch_defers_until_ticket_completes() {
+    let host = Arc::new(LifetimeTrackingHost::new());
+    host.hold_fence_at_override.store(true, Ordering::Release);
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let spirv = minimal_spirv_bytes();
+
+    let rs = create_root_sig_com(
+        &dev,
+        vec![
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ],
+    );
+    let cs_pso = create_compute_pso_com(&dev, rs, &spirv);
+    let (queue, alloc, cl) = create_queue_alloc_list(&dev);
+    let cv = cmdlist_vtbl(cl);
+    let qv = queue_vtbl(queue);
+
+    let srv_buf = create_committed_buffer_com(
+        &dev,
+        D3D12_HEAP_TYPE_DEFAULT,
+        256,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    );
+    let uav_buf = create_committed_buffer_com(
+        &dev,
+        D3D12_HEAP_TYPE_DEFAULT,
+        256,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let srv_id = buffer_id_of(srv_buf);
+    let uav_id = buffer_id_of(uav_buf);
+    let srv_va =
+        unsafe { ((*(*(srv_buf as *const ID3D12Resource)).vtbl).get_gpu_virtual_address)(srv_buf) };
+    let uav_va =
+        unsafe { ((*(*(uav_buf as *const ID3D12Resource)).vtbl).get_gpu_virtual_address)(uav_buf) };
+
+    // Bind root SRV/UAV on a fresh command list (before any Dispatch/Copy/Barrier) and immediately
+    // Release() both buffers BEFORE Dispatch/Close/ExecuteCommandLists!
+    unsafe {
+        (cv.set_compute_root_signature)(cl, rs);
+        (cv.set_pipeline_state)(cl, cs_pso);
+        (cv.set_compute_root_shader_resource_view)(cl, 0, srv_va);
+        (cv.set_compute_root_unordered_access_view)(cl, 1, uav_va);
+        assert_eq!(com_release(srv_buf), 0);
+        assert_eq!(com_release(uav_buf), 0);
+    }
+
+    assert!(host.destroy_events().is_empty());
+    assert!(host.live_buffers.lock().unwrap().contains(&srv_id));
+    assert!(host.live_buffers.lock().unwrap().contains(&uav_id));
+
+    host.set_all_fences(0);
+    unsafe {
+        (cv.dispatch)(cl, 1, 1, 1);
+        assert_eq!((cv.close)(cl), S_OK);
+        let lists = [cl];
+        (qv.execute_command_lists)(queue, 1, lists.as_ptr());
+    }
+    assert_eq!(host.invalid_handles(), 0);
+    assert!(host.destroy_events().is_empty());
+
+    host.set_all_fences(1);
+    assert_eq!(
+        dev.state
+            .deferred_buffer_reaper
+            .reap_completed(host.as_ref()),
+        2
+    );
+    assert!(!host.live_buffers.lock().unwrap().contains(&srv_id));
+    assert!(!host.live_buffers.lock().unwrap().contains(&uav_id));
+    assert_eq!(host.wait_idle_calls(), 0);
+
+    unsafe {
+        assert_eq!(com_release(cl), 0);
+        assert_eq!(com_release(alloc), 0);
+        assert_eq!(com_release(queue), 0);
+        assert_eq!(com_release(cs_pso), 0);
+        assert_eq!(com_release(rs), 0);
+    }
+    drop(dev);
+    assert_eq!(host.invalid_handles(), 0);
+}
+
+#[test]
+fn test8_descriptor_heap_buffer_released_after_set_descriptor_heaps_before_first_draw_defers() {
+    use nyxia_d3d12::types::{
+        D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+    };
+
+    let host = Arc::new(LifetimeTrackingHost::new());
+    assert!(
+        host.features().descriptor_heap_roots,
+        "test requires descriptor_heap_roots = true (production VkHost mode)"
+    );
+    host.hold_fence_at_override.store(true, Ordering::Release);
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let spirv = minimal_spirv_bytes();
+
+    let rs = create_root_sig_com(&dev, sample_root_params());
+    let gfx_pso = create_graphics_pso_com(&dev, rs, &spirv);
+    let sv_heap = create_sv_srv_heap(&dev, 8);
+    let cpu0 = unsafe {
+        let vtbl = &*(*(sv_heap as *const ID3D12DescriptorHeap)).vtbl;
+        (vtbl.get_cpu_handle)(sv_heap)
+    };
+
+    // Create a minimal RTV target so `draw_instanced` opens a real render pass cleanly.
+    let rtv_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        num_descriptors: 1,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        node_mask: 0,
+    };
+    let mut rtv_heap = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_descriptor_heap)(
+                dev.as_void_ptr(),
+                &rtv_heap_desc,
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut rtv_heap,
+            )
+        },
+        S_OK
+    );
+    let rtv_handle = unsafe {
+        let vtbl = &*(*(rtv_heap as *const ID3D12DescriptorHeap)).vtbl;
+        (vtbl.get_cpu_handle)(rtv_heap)
+    };
+    let rt_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+    let rt_desc = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        4,
+        4,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    );
+    let mut rt_tex = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_committed_resource)(
+                dev.as_void_ptr(),
+                &rt_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &rt_desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut rt_tex,
+            )
+        },
+        S_OK
+    );
+    unsafe {
+        ((*dev.vtbl).create_render_target_view)(
+            dev.as_void_ptr(),
+            rt_tex,
+            std::ptr::null(),
+            rtv_handle,
+        );
+    }
+
+    // Create a committed DEFAULT buffer and write its CBV into the shader-visible descriptor heap.
+    let cbv_buf = create_committed_buffer_com(
+        &dev,
+        D3D12_HEAP_TYPE_DEFAULT,
+        256,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    );
+    let cbv_id = buffer_id_of(cbv_buf);
+    let cbv_va =
+        unsafe { ((*(*(cbv_buf as *const ID3D12Resource)).vtbl).get_gpu_virtual_address)(cbv_buf) };
+    let cbv_desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: cbv_va,
+        size_in_bytes: 256,
+    };
+    unsafe {
+        ((*dev.vtbl).create_constant_buffer_view)(dev.as_void_ptr(), &cbv_desc, cpu0);
+    }
+
+    let (queue, alloc, cl) = create_queue_alloc_list(&dev);
+    let cv = cmdlist_vtbl(cl);
+    let qv = queue_vtbl(queue);
+    let heaps = [sv_heap];
+
+    // On a fresh command list with NO active segment yet, call `SetDescriptorHeaps` (before any
+    // draw/dispatch/barrier/copy/root-table call) and immediately `Release()` the heap-referenced
+    // buffer to refcount 0!
+    unsafe {
+        (cv.set_descriptor_heaps)(cl, 1, heaps.as_ptr());
+        assert_eq!(com_release(cbv_buf), 0);
+    }
+
+    assert!(
+        host.destroy_events().is_empty(),
+        "buffer referenced via bound descriptor heap must not be destroyed before first draw: {:?}",
+        host.destroy_events()
+    );
+    assert!(host.live_buffers.lock().unwrap().contains(&cbv_id));
+
+    // Now record RTV + pipeline bind + first draw, Close, and submit while holding the queue fence
+    // at 0.
+    host.set_all_fences(0);
+    unsafe {
+        (cv.om_set_render_targets)(cl, 1, &rtv_handle, 0, std::ptr::null());
+        (cv.set_graphics_root_signature)(cl, rs);
+        (cv.set_pipeline_state)(cl, gfx_pso);
+        (cv.draw_instanced)(cl, 3, 1, 0, 0);
+        assert_eq!((cv.close)(cl), S_OK);
+        let lists = [cl];
+        (qv.execute_command_lists)(queue, 1, lists.as_ptr());
+    }
+    assert_eq!(host.invalid_handles(), 0);
+    assert!(
+        host.destroy_events().is_empty(),
+        "released buffer must stay live while submitted ticket 1 is in flight"
+    );
+
+    // Advance fence past ticket 1 and reap -> buffer is now destroyed with zero wait_idle calls.
+    host.set_all_fences(1);
+    assert_eq!(
+        dev.state
+            .deferred_buffer_reaper
+            .reap_completed(host.as_ref()),
+        1
+    );
+    assert!(!host.live_buffers.lock().unwrap().contains(&cbv_id));
+    assert_eq!(host.wait_idle_calls(), 0);
+
+    unsafe {
+        assert_eq!(com_release(cl), 0);
+        assert_eq!(com_release(alloc), 0);
+        assert_eq!(com_release(queue), 0);
+        assert_eq!(com_release(rt_tex), 0);
+        assert_eq!(com_release(rtv_heap), 0);
+        assert_eq!(com_release(gfx_pso), 0);
+        assert_eq!(com_release(sv_heap), 0);
+        assert_eq!(com_release(rs), 0);
     }
     drop(dev);
     assert_eq!(host.invalid_handles(), 0);

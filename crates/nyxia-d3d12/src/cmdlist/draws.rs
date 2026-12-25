@@ -1401,10 +1401,10 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_index_buffer(
         .unwrap_or_else(|p| p.into_inner());
     rec.index_buffer = Some(ib_view);
     rec.guest_index_buffer = Some((ib_view, v));
+    rec.ensure_recording_epoch();
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
-            rec.ensure_recording_epoch();
             let r = obj.state.host.set_index_buffer(cmd, ib_view);
             rec.record_op(r, ReplayOp::SetIndexBuffer(ib_view));
         }
@@ -1482,10 +1482,10 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
         rec.guest_vertex_buffers
             .insert(start_slot + idx as u32, (*host_vb, *guest_vb));
     }
+    rec.ensure_recording_epoch();
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
-            rec.ensure_recording_epoch();
             let r = obj.state.host.set_vertex_buffers(cmd, start_slot, &mapped);
             rec.record_op(
                 r,

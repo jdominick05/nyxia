@@ -1,15 +1,17 @@
-//! Device-owned timeline tracker and deferred reclamation queue for imported host buffers.
+//! Device-owned timeline tracker and deferred reclamation queue for owned host buffers.
 //!
 //! Pinned `VkHost` does not timeline-retire buffers: `destroy_buffer` frees immediately. Rather
-//! than stalling mid-frame with `HostGpu::wait_idle()` on every imported-buffer drop, watermark
-//! drain, or `UpdatePageMappingsX` slab eviction, [`DeviceTimeline`] records live queue timeline
-//! tickets and [`DeferredBufferReaper`] reclaims handles, pins, range guards, and guest
-//! allocations non-blockingly once all recorded tickets complete (using bounded `wait_fence`
-//! under watermark/OOM pressure, reserving `wait_idle()` strictly for device teardown).
+//! than stalling mid-frame with `HostGpu::wait_idle()` or destroying buffers still referenced by
+//! open/in-flight command lists on drop, watermark drain, or `UpdatePageMappingsX` slab eviction,
+//! [`DeviceTimeline`] records live queue timeline tickets and active recording epochs, and
+//! [`DeferredBufferReaper`] reclaims handles, pins, range guards, and guest allocations
+//! non-blockingly once all recorded epochs and tickets complete (using bounded `wait_fence` under
+//! watermark/OOM pressure, reserving `wait_idle()` strictly for device teardown or detached
+//! standalone resources).
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -368,7 +370,7 @@ impl DeviceTimeline {
     }
 }
 
-/// Imported host buffer handle plus lifetime pins/guards awaiting timeline completion.
+/// Owned host buffer handle plus optional lifetime pins/guards awaiting timeline completion.
 pub(crate) struct RetiredBuffer {
     pub(crate) buf_id: BufferId,
     pub(crate) estimated_bytes: u64,
@@ -429,13 +431,15 @@ impl DeferredBufferReaperInner {
     }
 }
 
-/// Device-owned timeline-deferred reclamation queue for imported host buffers.
+/// Device-owned timeline-deferred reclamation queue for owned host buffers (committed, placed,
+/// shadow/`GuestVaSync` upload, and host-imported).
 ///
-/// Replaces mid-frame `host.wait_idle()` calls on imported-buffer `Drop` with non-blocking
-/// timeline polling and bounded `wait_fence` pressure relief, reserving `host.wait_idle()`
-/// strictly for device teardown.
+/// Replaces synchronous `destroy_buffer` / mid-frame `host.wait_idle()` calls on buffer `Drop`
+/// with non-blocking timeline/epoch polling and bounded `wait_fence` pressure relief, reserving
+/// `host.wait_idle()` strictly for device teardown or detached standalone resources.
 pub struct DeferredBufferReaper {
     drain_lock: Mutex<()>,
+    reclaim_epoch: AtomicU64,
     timeline: Option<Arc<DeviceTimeline>>,
     inner: Mutex<DeferredBufferReaperInner>,
 }
@@ -461,6 +465,7 @@ impl DeferredBufferReaper {
     pub fn with_timeline(timeline: Arc<DeviceTimeline>) -> Self {
         Self {
             drain_lock: Mutex::new(()),
+            reclaim_epoch: AtomicU64::new(0),
             timeline: Some(timeline),
             inner: Mutex::new(DeferredBufferReaperInner {
                 retired: Vec::new(),
@@ -476,10 +481,16 @@ impl DeferredBufferReaper {
 
     /// Create an already-closed detached reaper for standalone resources constructed without a
     /// parent `DeviceState`.
+    ///
+    /// Detached reapers have no [`DeviceTimeline`] and route every owned buffer drop (imported and
+    /// non-imported alike) through `QuiesceAndDestroy` (`host.wait_idle()`), failing closed
+    /// (skipping `destroy_buffer` and leaking pins, range guards, and guest allocations) if
+    /// quiescence fails.
     #[must_use]
     pub(crate) fn new_detached() -> Self {
         Self {
             drain_lock: Mutex::new(()),
+            reclaim_epoch: AtomicU64::new(0),
             timeline: None,
             inner: Mutex::new(DeferredBufferReaperInner {
                 retired: Vec::new(),
@@ -586,6 +597,11 @@ impl DeferredBufferReaper {
         for alloc in to_free {
             alloc.free();
         }
+        if reclaimed > 0 {
+            // Bump `reclaim_epoch` strictly after freeing guest allocations so a concurrent OOM
+            // retry waiter observing `epoch_after > epoch_before` always sees the released VAs.
+            self.reclaim_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         reclaimed
     }
 
@@ -595,86 +611,115 @@ impl DeferredBufferReaper {
     pub fn drain_live(&self, host: &dyn HostGpu) -> usize {
         let (reclaimed, to_free) = {
             let _drain_guard = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
-            let entries = {
-                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                if inner.quiesce_failed
-                    || inner.closed
-                    || inner.detached
-                    || inner.retired.is_empty()
-                {
-                    return 0;
-                }
-                if let Some(ref timeline) = self.timeline {
-                    let mut unpinned = Vec::new();
-                    let mut i = 0;
-                    while i < inner.retired.len() {
-                        if timeline.is_epoch_active_pinned(inner.retired[i].retire_epoch) {
-                            i += 1;
-                        } else {
-                            let entry = inner.retired.swap_remove(i);
-                            inner.retired_bytes =
-                                inner.retired_bytes.saturating_sub(entry.estimated_bytes);
-                            unpinned.push(entry);
-                        }
-                    }
-                    if unpinned.is_empty() {
-                        return 0;
-                    }
-                    unpinned
-                } else {
-                    inner.retired_bytes = 0;
-                    std::mem::take(&mut inner.retired)
-                }
-            };
-            let ok = if let Some(ref timeline) = self.timeline {
-                let mut all_ok = true;
-                for entry in &entries {
-                    if timeline
-                        .wait_tickets_bounded(&entry.tickets, DEFAULT_TIMELINE_RECLAIM_TIMEOUT)
-                        .is_err()
-                        || timeline
-                            .wait_epoch_submitted_bounded(
-                                entry.retire_epoch,
-                                DEFAULT_TIMELINE_RECLAIM_TIMEOUT,
-                            )
-                            .is_err()
-                    {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                all_ok
-            } else {
-                host.wait_idle().is_ok()
-            };
-            if !ok {
-                self.mark_quiesce_failed();
-                for entry in entries {
-                    fail_closed_retired_buffer(entry);
-                }
-                return 0;
-            }
-            let count = entries.len();
-            let mut to_free = Vec::new();
-            for entry in entries {
-                if let Some(alloc) = destroy_retired_buffer_host_resources(host, entry) {
-                    to_free.push(alloc);
-                }
-            }
-            (count, to_free)
+            self.drain_live_locked(host)
         };
         for alloc in to_free {
             alloc.free();
         }
+        if reclaimed > 0 {
+            self.reclaim_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         reclaimed
     }
 
-    /// Retire an imported buffer on `ResourceInner::drop`.
+    /// Attempt to reclaim retired buffers and guest allocations during an OOM retry path.
     ///
-    /// - Live device-owned reaper: snapshots timeline tickets, queues the buffer, reaps any
-    ///   already-completed entries non-blockingly, and uses bounded `wait_fence` only if the
-    ///   watermark is reached (zero `host.wait_idle()` calls).
-    /// - Detached / post-teardown reaper: quiesces and destroys (or fails closed).
+    /// Returns `true` if this call (or a concurrent in-flight `drain_live` / `reap_completed`
+    /// that finished while this caller waited on `drain_lock`) successfully reclaimed at least one
+    /// retired buffer. Owned guest allocations reclaimed by this call are freed after dropping
+    /// `drain_lock` and before bumping `reclaim_epoch` / returning so callers observing
+    /// reclamation always see the released guest VAs without risking re-entrant deadlock on
+    /// `drain_lock`.
+    pub(crate) fn drain_live_for_oom(&self, host: &dyn HostGpu) -> bool {
+        let epoch_before = self.reclaim_epoch.load(Ordering::Acquire);
+        let (reclaimed, to_free, epoch_after) = {
+            let _drain_guard = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let (reclaimed, to_free) = self.drain_live_locked(host);
+            let epoch_after = self.reclaim_epoch.load(Ordering::Acquire);
+            (reclaimed, to_free, epoch_after)
+        };
+        for alloc in to_free {
+            alloc.free();
+        }
+        if reclaimed > 0 {
+            self.reclaim_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        reclaimed > 0 || epoch_after > epoch_before
+    }
+
+    fn drain_live_locked(&self, host: &dyn HostGpu) -> (usize, Vec<GuestAllocation>) {
+        let entries = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.quiesce_failed || inner.closed || inner.detached || inner.retired.is_empty() {
+                return (0, Vec::new());
+            }
+            if let Some(ref timeline) = self.timeline {
+                let mut unpinned = Vec::new();
+                let mut i = 0;
+                while i < inner.retired.len() {
+                    if timeline.is_epoch_active_pinned(inner.retired[i].retire_epoch) {
+                        i += 1;
+                    } else {
+                        let entry = inner.retired.swap_remove(i);
+                        inner.retired_bytes =
+                            inner.retired_bytes.saturating_sub(entry.estimated_bytes);
+                        unpinned.push(entry);
+                    }
+                }
+                if unpinned.is_empty() {
+                    return (0, Vec::new());
+                }
+                unpinned
+            } else {
+                inner.retired_bytes = 0;
+                std::mem::take(&mut inner.retired)
+            }
+        };
+        let ok = if let Some(ref timeline) = self.timeline {
+            let mut all_ok = true;
+            for entry in &entries {
+                if timeline
+                    .wait_tickets_bounded(&entry.tickets, DEFAULT_TIMELINE_RECLAIM_TIMEOUT)
+                    .is_err()
+                    || timeline
+                        .wait_epoch_submitted_bounded(
+                            entry.retire_epoch,
+                            DEFAULT_TIMELINE_RECLAIM_TIMEOUT,
+                        )
+                        .is_err()
+                {
+                    all_ok = false;
+                    break;
+                }
+            }
+            all_ok
+        } else {
+            host.wait_idle().is_ok()
+        };
+        if !ok {
+            self.mark_quiesce_failed();
+            for entry in entries {
+                fail_closed_retired_buffer(entry);
+            }
+            return (0, Vec::new());
+        }
+        let count = entries.len();
+        let mut to_free = Vec::new();
+        for entry in entries {
+            if let Some(alloc) = destroy_retired_buffer_host_resources(host, entry) {
+                to_free.push(alloc);
+            }
+        }
+        (count, to_free)
+    }
+
+    /// Retire an owned host buffer on `ResourceInner::drop`.
+    ///
+    /// - Live device-owned reaper: snapshots the active recording epoch and queue timeline
+    ///   tickets, queues the buffer, reaps any already-completed entries non-blockingly, and uses
+    ///   bounded `wait_fence` only if the watermark is reached (zero `host.wait_idle()` calls).
+    /// - Detached / post-teardown reaper: quiesces (`wait_tickets_bounded` when timeline-bound or
+    ///   `host.wait_idle()` when detached) and destroys (or fails closed on quiesce failure).
     pub(crate) fn retire_or_drain_on_resource_drop(
         &self,
         host: &dyn HostGpu,
@@ -859,6 +904,7 @@ mod tests {
         wait_idles: AtomicUsize,
         wait_fences: AtomicUsize,
         fail_next_submit: AtomicBool,
+        fail_wait_idle: AtomicBool,
         destroyed_buffers: Mutex<Vec<BufferId>>,
         destroyed_textures: Mutex<Vec<TextureId>>,
         fence_overrides: Mutex<HashMap<FenceId, u64>>,
@@ -873,6 +919,7 @@ mod tests {
                 wait_idles: AtomicUsize::new(0),
                 wait_fences: AtomicUsize::new(0),
                 fail_next_submit: AtomicBool::new(false),
+                fail_wait_idle: AtomicBool::new(false),
                 destroyed_buffers: Mutex::new(Vec::new()),
                 destroyed_textures: Mutex::new(Vec::new()),
                 fence_overrides: Mutex::new(HashMap::new()),
@@ -1128,6 +1175,9 @@ mod tests {
         }
         fn wait_idle(&self) -> GpuResult<()> {
             self.wait_idles.fetch_add(1, Ordering::AcqRel);
+            if self.fail_wait_idle.load(Ordering::Acquire) {
+                return Err(GpuError::DeviceLost);
+            }
             self.inner.wait_idle()
         }
         fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
@@ -1884,5 +1934,204 @@ mod tests {
             .map(|(e, _, _)| *e)
             .collect();
         assert_eq!(remaining, vec![e4]);
+    }
+
+    #[test]
+    fn detached_buffer_reaper_quiesces_and_fails_closed_on_wait_idle_error() {
+        let buf_desc = BufferDesc::new(
+            64,
+            BufferUsage {
+                vertex: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Device);
+
+        // 1. Standalone detached reaper with succeeding `wait_idle()` quiesces, destroys the
+        //    non-imported buffer, and frees its owned `GuestAllocation`.
+        let host_ok = Arc::new(CountingHost::new());
+        let host_ok_dyn: Arc<dyn HostGpu> = Arc::clone(&host_ok) as Arc<dyn HostGpu>;
+        let frees_ok = Arc::new(AtomicUsize::new(0));
+        let alloc_ok: Arc<dyn GuestResourceAllocator> =
+            Arc::new(TrackingAllocator(Arc::clone(&frees_ok)));
+        let detached_ok = DeferredBufferReaper::new_detached();
+        let buf_ok = host_ok.create_buffer(&buf_desc).unwrap();
+        detached_ok.retire_or_drain_on_resource_drop(
+            &*host_ok_dyn,
+            RetiredBuffer {
+                buf_id: buf_ok,
+                estimated_bytes: 64,
+                pin: None,
+                range_guard: None,
+                guest_allocation: Some(GuestAllocation::new(alloc_ok, 0x1000, 0, false)),
+                tickets: Vec::new(),
+                retire_epoch: 0,
+            },
+        );
+        assert_eq!(host_ok.wait_idles.load(Ordering::Acquire), 1);
+        assert_eq!(*host_ok.destroyed_buffers.lock().unwrap(), vec![buf_ok]);
+        assert_eq!(frees_ok.load(Ordering::Acquire), 1);
+        assert_eq!(detached_ok.pending_count(), 0);
+
+        // 2. Standalone detached reaper with failing `wait_idle()` fails closed: skips
+        //    `destroy_buffer`, intentionally leaks `GuestAllocation`, and short-circuits
+        //    subsequent drops without calling `wait_idle()` again.
+        let host_fail = Arc::new(CountingHost::new());
+        host_fail.fail_wait_idle.store(true, Ordering::Release);
+        let host_fail_dyn: Arc<dyn HostGpu> = Arc::clone(&host_fail) as Arc<dyn HostGpu>;
+        let frees_fail = Arc::new(AtomicUsize::new(0));
+        let alloc_fail: Arc<dyn GuestResourceAllocator> =
+            Arc::new(TrackingAllocator(Arc::clone(&frees_fail)));
+        let detached_fail = DeferredBufferReaper::new_detached();
+        let buf_fail1 = host_fail.create_buffer(&buf_desc).unwrap();
+        let buf_fail2 = host_fail.create_buffer(&buf_desc).unwrap();
+        detached_fail.retire_or_drain_on_resource_drop(
+            &*host_fail_dyn,
+            RetiredBuffer {
+                buf_id: buf_fail1,
+                estimated_bytes: 64,
+                pin: None,
+                range_guard: None,
+                guest_allocation: Some(GuestAllocation::new(
+                    Arc::clone(&alloc_fail),
+                    0x2000,
+                    0,
+                    false,
+                )),
+                tickets: Vec::new(),
+                retire_epoch: 0,
+            },
+        );
+        assert_eq!(host_fail.wait_idles.load(Ordering::Acquire), 1);
+        assert!(host_fail.destroyed_buffers.lock().unwrap().is_empty());
+        assert_eq!(frees_fail.load(Ordering::Acquire), 0);
+
+        detached_fail.retire_or_drain_on_resource_drop(
+            &*host_fail_dyn,
+            RetiredBuffer {
+                buf_id: buf_fail2,
+                estimated_bytes: 64,
+                pin: None,
+                range_guard: None,
+                guest_allocation: Some(GuestAllocation::new(alloc_fail, 0x3000, 0, false)),
+                tickets: Vec::new(),
+                retire_epoch: 0,
+            },
+        );
+        assert_eq!(host_fail.wait_idles.load(Ordering::Acquire), 1);
+        assert!(host_fail.destroyed_buffers.lock().unwrap().is_empty());
+        assert_eq!(frees_fail.load(Ordering::Acquire), 0);
+        assert_eq!(detached_fail.pending_count(), 0);
+    }
+
+    #[test]
+    fn buffer_reaper_drain_live_for_oom_reclaims_and_drops_lock_before_free() {
+        struct ReentrantBufferAllocator {
+            host: Arc<dyn HostGpu>,
+            reaper: Arc<DeferredBufferReaper>,
+            nested_buf: Mutex<Option<BufferId>>,
+            reentered_empty_oom: AtomicBool,
+            reentered_live_reclaimed: AtomicUsize,
+            frees: Mutex<Vec<usize>>,
+        }
+
+        impl GuestResourceAllocator for ReentrantBufferAllocator {
+            fn allocate(&self, _size: usize, _attributes: u64) -> GuestAllocationOutcome {
+                GuestAllocationOutcome::Skipped
+            }
+
+            fn free(&self, address: usize, _attributes: u64) {
+                self.frees.lock().unwrap().push(address);
+                if let Some(nested_id) = self.nested_buf.lock().unwrap().take() {
+                    let empty_oom = self.reaper.drain_live_for_oom(&*self.host);
+                    self.reentered_empty_oom.store(empty_oom, Ordering::SeqCst);
+                    self.reaper.retire_or_drain_on_resource_drop(
+                        &*self.host,
+                        RetiredBuffer {
+                            buf_id: nested_id,
+                            estimated_bytes: 64,
+                            pin: None,
+                            range_guard: None,
+                            guest_allocation: None,
+                            tickets: Vec::new(),
+                            retire_epoch: 0,
+                        },
+                    );
+                    let reclaimed = self.reaper.drain_live(&*self.host);
+                    self.reentered_live_reclaimed
+                        .store(reclaimed, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let host = Arc::new(CountingHost::new());
+        host.hold_fence_at_override.store(true, Ordering::Release);
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let fence = host.create_fence(0).unwrap();
+        host.advance_fence(fence, 0);
+        let queue_reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&host_dyn), fence));
+        queue_reaper.record_submitted(1);
+        let timeline = Arc::new(DeviceTimeline::new());
+        timeline.register_queue(&queue_reaper);
+
+        let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+        reaper.set_live_reclaim_watermarks(0, 0);
+        assert!(!reaper.drain_live_for_oom(&*host_dyn));
+
+        let buf_desc = BufferDesc::new(
+            64,
+            BufferUsage {
+                vertex: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Device);
+        let buf_a = host.create_buffer(&buf_desc).unwrap();
+        let buf_b = host.create_buffer(&buf_desc).unwrap();
+
+        // Pin an active recording epoch so `drain_live_for_oom` must leave `buf_a` intact.
+        let epoch = timeline.pin_recording_epoch();
+        let alloc = Arc::new(ReentrantBufferAllocator {
+            host: Arc::clone(&host_dyn),
+            reaper: Arc::clone(&reaper),
+            nested_buf: Mutex::new(Some(buf_b)),
+            reentered_empty_oom: AtomicBool::new(true),
+            reentered_live_reclaimed: AtomicUsize::new(99),
+            frees: Mutex::new(Vec::new()),
+        });
+        reaper.retire_or_drain_on_resource_drop(
+            &*host_dyn,
+            RetiredBuffer {
+                buf_id: buf_a,
+                estimated_bytes: 64,
+                pin: None,
+                range_guard: None,
+                guest_allocation: Some(GuestAllocation::new(
+                    Arc::clone(&alloc) as Arc<dyn GuestResourceAllocator>,
+                    0x4000,
+                    0,
+                    false,
+                )),
+                tickets: Vec::new(),
+                retire_epoch: 0,
+            },
+        );
+        assert_eq!(reaper.pending_count(), 1);
+        assert!(!reaper.drain_live_for_oom(&*host_dyn));
+        assert_eq!(reaper.pending_count(), 1);
+
+        // Release the active epoch and complete ticket 1; `drain_live_for_oom` must reclaim `buf_a`,
+        // release `drain_lock` before invoking `GuestResourceAllocator::free`, and allow re-entrant
+        // buffer retirement/reap without deadlocking.
+        timeline.release_recording_epoch(epoch);
+        host.advance_fence(fence, 1);
+        assert!(reaper.drain_live_for_oom(&*host_dyn));
+        assert_eq!(*alloc.frees.lock().unwrap(), vec![0x4000]);
+        assert!(!alloc.reentered_empty_oom.load(Ordering::SeqCst));
+        // `buf_b` reaped immediately on retire because ticket 1 is already complete.
+        assert_eq!(alloc.reentered_live_reclaimed.load(Ordering::SeqCst), 0);
+        assert!(host.buffer_desc(buf_a).is_err());
+        assert!(host.buffer_desc(buf_b).is_err());
+        assert_eq!(host.wait_idles.load(Ordering::Acquire), 0);
     }
 }

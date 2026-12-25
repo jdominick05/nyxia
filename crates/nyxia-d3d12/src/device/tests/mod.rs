@@ -18185,3 +18185,583 @@ fn recording_epoch_pins_open_and_closed_unsubmitted_cmdlists_and_ignores_idle() 
     drop(active_cl);
     drop(idle_cl);
 }
+
+#[test]
+fn committed_buffer_and_texture_oom_retry_reclaims_deferred_buffer_reaper() {
+    use crate::com::{
+        IID_ID3D12COMMAND_QUEUE, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12RESOURCE,
+    };
+    use crate::device::resources::dev_create_committed_resource;
+    use crate::device::sync::{dev_create_command_list, dev_create_command_queue};
+    use crate::exports::GuestAllocationOutcome;
+    use crate::queue::ID3D12CommandQueue;
+    use crate::types::D3D12_RESOURCE_STATE_COMMON;
+    use std::sync::atomic::AtomicU64;
+
+    struct SingleSlotGuestAllocator {
+        slot_va: usize,
+        in_use: AtomicBool,
+        alloc_failures: AtomicUsize,
+        frees: AtomicUsize,
+    }
+
+    impl GuestResourceAllocator for SingleSlotGuestAllocator {
+        fn allocate(&self, _size: usize, _attributes: u64) -> GuestAllocationOutcome {
+            if self
+                .in_use
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                GuestAllocationOutcome::Allocated(self.slot_va)
+            } else {
+                self.alloc_failures.fetch_add(1, Ordering::AcqRel);
+                GuestAllocationOutcome::Failed
+            }
+        }
+
+        fn free(&self, address: usize, _attributes: u64) {
+            assert_eq!(address, self.slot_va);
+            self.frees.fetch_add(1, Ordering::AcqRel);
+            self.in_use.store(false, Ordering::Release);
+        }
+    }
+
+    struct OomFenceHost {
+        inner: MockHost,
+        fence_val: AtomicU64,
+        fail_next_create_buffer_oom: AtomicBool,
+        fail_next_create_texture_oom: AtomicBool,
+        destroyed_buffers: Mutex<Vec<BufferId>>,
+    }
+
+    impl OomFenceHost {
+        fn new() -> Self {
+            Self {
+                inner: MockHost::new(),
+                fence_val: AtomicU64::new(0),
+                fail_next_create_buffer_oom: AtomicBool::new(false),
+                fail_next_create_texture_oom: AtomicBool::new(false),
+                destroyed_buffers: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HostGpu for OomFenceHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            if self
+                .fail_next_create_buffer_oom
+                .swap(false, Ordering::AcqRel)
+            {
+                return Err(GpuError::OutOfMemory);
+            }
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, id: BufferId) {
+            self.destroyed_buffers.lock().unwrap().push(id);
+            self.inner.destroy_buffer(id);
+        }
+        fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(id)
+        }
+        fn buffer_address(&self, id: BufferId) -> GpuResult<GpuAddress> {
+            self.inner.buffer_address(id)
+        }
+        fn map_buffer(&self, id: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+            self.inner.map_buffer(id, offset, size)
+        }
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            if self
+                .fail_next_create_texture_oom
+                .swap(false, Ordering::AcqRel)
+            {
+                return Err(GpuError::OutOfMemory);
+            }
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, id: TextureId) {
+            self.inner.destroy_texture(id);
+        }
+        fn texture_desc(&self, id: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(id)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, id: TextureViewId) {
+            self.inner.destroy_texture_view(id);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, id: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(id);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, id: RootSignatureId) {
+            self.inner.destroy_root_signature(id);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(id);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(id);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, id: CommandListId) {
+            self.inner.destroy_command_list(id);
+        }
+        fn begin_command_list(&self, cmd: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(cmd)
+        }
+        fn end_command_list(&self, cmd: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(cmd)
+        }
+        fn reset_command_list(&self, cmd: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(cmd)
+        }
+        fn barriers(&self, cmd: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(cmd, barriers)
+        }
+        fn copy_buffer(&self, cmd: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(cmd, copy)
+        }
+        fn copy_texture(&self, cmd: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(cmd, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            cmd: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(cmd, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            cmd: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(cmd, copy)
+        }
+        fn clear_render_target(
+            &self,
+            cmd: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(cmd, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            cmd: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(cmd, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            cmd: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(cmd, desc)
+        }
+        fn end_render_pass(&self, cmd: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(cmd)
+        }
+        fn set_viewports(&self, cmd: CommandListId, vps: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(cmd, vps)
+        }
+        fn set_scissors(&self, cmd: CommandListId, scs: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(cmd, scs)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            cmd: CommandListId,
+            pso: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(cmd, pso)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            cmd: CommandListId,
+            pso: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(cmd, pso)
+        }
+        fn set_root_constants(&self, cmd: CommandListId, rc: RootConstants<'_>) -> GpuResult<()> {
+            self.inner.set_root_constants(cmd, rc)
+        }
+        fn set_root_descriptor(&self, cmd: CommandListId, rd: RootDescriptor) -> GpuResult<()> {
+            self.inner.set_root_descriptor(cmd, rd)
+        }
+        fn set_descriptor_table(
+            &self,
+            cmd: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(cmd, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            cmd: CommandListId,
+            first: u32,
+            vbs: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(cmd, first, vbs)
+        }
+        fn set_index_buffer(&self, cmd: CommandListId, ib: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(cmd, ib)
+        }
+        fn draw(&self, cmd: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(cmd, args)
+        }
+        fn draw_indexed(&self, cmd: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(cmd, args)
+        }
+        fn dispatch(&self, cmd: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(cmd, args)
+        }
+        fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial)
+        }
+        fn destroy_fence(&self, id: FenceId) {
+            self.inner.destroy_fence(id);
+        }
+        fn fence_value(&self, _id: FenceId) -> GpuResult<u64> {
+            Ok(self.fence_val.load(Ordering::Acquire))
+        }
+        fn wait_fence(&self, _id: FenceId, value: u64, _timeout_ns: Option<u64>) -> GpuResult<()> {
+            if self.fence_val.load(Ordering::Acquire) >= value {
+                Ok(())
+            } else {
+                Err(GpuError::Timeout)
+            }
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+    }
+
+    let _milestone_guard = GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host = Arc::new(OomFenceHost::new());
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+    let allocator = Arc::new(SingleSlotGuestAllocator {
+        slot_va: 0x0010_0000,
+        in_use: AtomicBool::new(false),
+        alloc_failures: AtomicUsize::new(0),
+        frees: AtomicUsize::new(0),
+    });
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host_dyn),
+        None,
+        None,
+        Some(Arc::clone(&allocator) as Arc<dyn GuestResourceAllocator>),
+        None,
+        None,
+        DeviceOrigin::Windows,
+    );
+
+    let mut q_ptr: *mut c_void = std::ptr::null_mut();
+    let q_desc = D3D12_COMMAND_QUEUE_DESC::default();
+    assert_eq!(
+        unsafe {
+            dev_create_command_queue(
+                dev.as_void_ptr(),
+                &q_desc,
+                &IID_ID3D12COMMAND_QUEUE,
+                &mut q_ptr,
+            )
+        },
+        S_OK
+    );
+    let queue = unsafe { ComPtr::from_raw_owned(q_ptr as *mut ID3D12CommandQueue) };
+
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            dev_create_command_list(
+                dev.as_void_ptr(),
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let cl =
+        unsafe { ComPtr::from_raw_owned(cl_ptr as *mut crate::cmdlist::ID3D12GraphicsCommandList) };
+
+    // Submit ticket 1 with fence held at 0 so subsequently dropped committed buffers are deferred.
+    assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+    let lists = [cl.as_void_ptr()];
+    unsafe {
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, lists.as_ptr());
+    }
+
+    let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+    let buf_desc = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
+
+    // 1. Guest allocator OOM retry path: create buf1 (claims the only guest VA slot), release it
+    //    while ticket 1 is held so its GuestAllocation sits in `deferred_buffer_reaper`.
+    let mut buf1_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            dev_create_committed_resource(
+                dev.as_void_ptr(),
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut buf1_ptr,
+            )
+        },
+        S_OK
+    );
+    let buf1 = unsafe { ComPtr::from_raw_owned(buf1_ptr as *mut ID3D12Resource) };
+    let buf1_id = match buf1.state.inner.handle {
+        ResourceHandle::Buffer(id) => id,
+        _ => panic!("expected buffer"),
+    };
+    drop(buf1);
+    assert_eq!(dev.state.deferred_buffer_reaper.pending_count(), 1);
+    assert_eq!(allocator.frees.load(Ordering::Acquire), 0);
+
+    // Advance fence past ticket 1 without running a submit reap yet; creating `buf2` hits
+    // `GuestAllocationOutcome::Failed`, triggers `deferred_buffer_reaper.drain_live_for_oom`,
+    // reclaims `buf1` + its guest VA, and succeeds on retry!
+    host.fence_val.store(1, Ordering::Release);
+    let mut buf2_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            dev_create_committed_resource(
+                dev.as_void_ptr(),
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut buf2_ptr,
+            )
+        },
+        S_OK
+    );
+    assert_eq!(allocator.alloc_failures.load(Ordering::Acquire), 1);
+    assert_eq!(allocator.frees.load(Ordering::Acquire), 1);
+    assert_eq!(dev.state.deferred_buffer_reaper.pending_count(), 0);
+    assert!(host.destroyed_buffers.lock().unwrap().contains(&buf1_id));
+
+    // 2. Host `GpuError::OutOfMemory` retry path on both committed buffer and committed texture
+    //    (using a device without a single-slot guest allocator so `host.create_buffer` /
+    //    `host.create_texture` itself hits `OutOfMemory` while a retired buffer sits in
+    //    `deferred_buffer_reaper`).
+    let host2 = Arc::new(OomFenceHost::new());
+    let host2_dyn: Arc<dyn HostGpu> = Arc::clone(&host2) as Arc<dyn HostGpu>;
+    let dev2 = create_device(Arc::clone(&host2_dyn));
+    let mut q2_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            dev_create_command_queue(
+                dev2.as_void_ptr(),
+                &q_desc,
+                &IID_ID3D12COMMAND_QUEUE,
+                &mut q2_ptr,
+            )
+        },
+        S_OK
+    );
+    let queue2 = unsafe { ComPtr::from_raw_owned(q2_ptr as *mut ID3D12CommandQueue) };
+    let mut cl2_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            dev_create_command_list(
+                dev2.as_void_ptr(),
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl2_ptr,
+            )
+        },
+        S_OK
+    );
+    let cl2 = unsafe {
+        ComPtr::from_raw_owned(cl2_ptr as *mut crate::cmdlist::ID3D12GraphicsCommandList)
+    };
+    assert_eq!(unsafe { ((*cl2.vtbl).close)(cl2.as_void_ptr()) }, S_OK);
+    let lists2 = [cl2.as_void_ptr()];
+    unsafe {
+        ((*queue2.vtbl).execute_command_lists)(queue2.as_void_ptr(), 1, lists2.as_ptr());
+    }
+
+    let mut host_buf1_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            dev_create_committed_resource(
+                dev2.as_void_ptr(),
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut host_buf1_ptr,
+            )
+        },
+        S_OK
+    );
+    let host_buf1 = unsafe { ComPtr::from_raw_owned(host_buf1_ptr as *mut ID3D12Resource) };
+    drop(host_buf1);
+    assert_eq!(dev2.state.deferred_buffer_reaper.pending_count(), 1);
+    host2.fence_val.store(1, Ordering::Release);
+    host2
+        .fail_next_create_buffer_oom
+        .store(true, Ordering::Release);
+
+    let mut host_buf2_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            dev_create_committed_resource(
+                dev2.as_void_ptr(),
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut host_buf2_ptr,
+            )
+        },
+        S_OK
+    );
+    assert_eq!(dev2.state.deferred_buffer_reaper.pending_count(), 0);
+
+    // Also verify committed texture host OOM drains deferred buffers cleanly!
+    unsafe {
+        ((*queue2.vtbl).execute_command_lists)(queue2.as_void_ptr(), 1, lists2.as_ptr());
+    }
+    let host_buf2 = unsafe { ComPtr::from_raw_owned(host_buf2_ptr as *mut ID3D12Resource) };
+    drop(host_buf2);
+    assert_eq!(dev2.state.deferred_buffer_reaper.pending_count(), 1);
+    host2.fence_val.store(2, Ordering::Release);
+    host2
+        .fail_next_create_texture_oom
+        .store(true, Ordering::Release);
+    let tex_desc =
+        D3D12_RESOURCE_DESC::texture_2d(DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, D3D12_RESOURCE_FLAG_NONE);
+    let mut tex_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            dev_create_committed_resource(
+                dev2.as_void_ptr(),
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut tex_ptr,
+            )
+        },
+        S_OK
+    );
+    assert_eq!(dev2.state.deferred_buffer_reaper.pending_count(), 0);
+    let tex = unsafe { ComPtr::from_raw_owned(tex_ptr as *mut ID3D12Resource) };
+    drop(tex);
+    drop(cl2);
+    drop(queue2);
+    drop(dev2);
+    let buf2 = unsafe { ComPtr::from_raw_owned(buf2_ptr as *mut ID3D12Resource) };
+    drop(buf2);
+    drop(cl);
+    drop(queue);
+    drop(dev);
+}
