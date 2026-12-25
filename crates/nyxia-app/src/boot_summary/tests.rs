@@ -216,6 +216,8 @@ fn summary_json_schema_statuses_and_key_order() {
         assert_eq!(
             sorted_object_keys(&value["upload_flush"]),
             vec![
+                "buffer_sync_us",
+                "clean_scan_us",
                 "guest_va_sync_bytes",
                 "latency_buckets",
                 "max_submission_flush_buffers",
@@ -224,6 +226,8 @@ fn summary_json_schema_statuses_and_key_order() {
                 "shadow_bytes",
                 "submit_flush_calls",
                 "submit_flush_us",
+                "texture_prepare_us",
+                "texture_staging_submit_us",
                 "unmap_flush_calls",
                 "unmap_flush_us",
                 "upload_flush_buffers",
@@ -644,6 +648,10 @@ fn summary_json_schema_statuses_and_key_order() {
         worst_flush_bytes: 16_384,
         worst_flush_buffers: 3,
         worst_single_buffer_bytes: 8_192,
+        clean_scan_us: 11,
+        texture_prepare_us: 19,
+        texture_staging_submit_us: 7,
+        buffer_sync_us: 5,
     };
     let upload_json = render_boot_summary_json(&with_upload).unwrap();
     let upload_decoded: BootProbeSummary = serde_json::from_str(&upload_json).unwrap();

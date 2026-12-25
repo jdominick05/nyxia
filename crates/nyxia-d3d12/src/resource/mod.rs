@@ -52,14 +52,17 @@ pub use reaper::{
 pub(crate) use reaper::{RetiredTexture, destroy_retired_texture, fail_closed_retired_texture};
 #[allow(unused_imports)]
 pub(crate) use upload::is_writable_page_protection;
+#[cfg(test)]
+pub(crate) use upload::parallel_texture_prepare_workers;
 pub use upload::{
     ActiveHostImportRegistry, DEFAULT_PENDING_TILED_BUDGET_BYTES, DIRTY_PAGE_WATCH_MIN_BYTES,
     DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD, GUEST_VA_SYNC_COLD_MIN_BYTES,
     GUEST_VA_SYNC_COLD_STREAK_THRESHOLD, HostImportRangeGuard, LINEAR_COLD_STREAK_THRESHOLD,
     MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT, MAX_COLD_LINEAR_SCANS_PER_SUBMIT,
-    MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT, MAX_PENDING_TILED_SCANS_PER_SUBMIT, UploadTracker,
-    parse_force_full_flush_env, parse_upload_pending_budget_bytes, upload_force_full_flush,
-    upload_pending_budget_bytes,
+    MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT, MAX_PENDING_TILED_SCANS_PER_SUBMIT,
+    PARALLEL_TEXTURE_PREPARE_MAX_WORKERS, PARALLEL_TEXTURE_PREPARE_MIN_BYTES,
+    PARALLEL_TEXTURE_PREPARE_MIN_COUNT, UploadTracker, parse_force_full_flush_env,
+    parse_upload_pending_budget_bytes, upload_force_full_flush, upload_pending_budget_bytes,
 };
 pub(crate) use upload::{
     GuestAllocation, GuestVaSync, UploadFlushOutcome, coalesce_dirty_pages,
@@ -932,7 +935,8 @@ impl ResourceInner {
                 && (outcome.buffers > 0 || outcome.skipped_clean > 0)
             {
                 let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                crate::trace::upload_flush_stats().record_unmap_flush(
+                let flush_stats = crate::trace::upload_flush_stats();
+                flush_stats.record_unmap_flush(
                     outcome.buffers,
                     outcome.shadow_bytes,
                     outcome.guest_va_sync_bytes,
@@ -940,6 +944,11 @@ impl ResourceInner {
                     outcome.skipped_clean,
                     outcome.largest_single_buffer_bytes(),
                 );
+                if outcome.buffers == 0 && outcome.skipped_clean > 0 {
+                    flush_stats.record_subphase_us(elapsed_us, 0, 0, 0);
+                } else {
+                    flush_stats.record_subphase_us(0, 0, 0, elapsed_us);
+                }
                 crate::trace::trace_upload_flush(
                     "unmap",
                     outcome.buffers,
@@ -981,14 +990,9 @@ impl ResourceInner {
                 .flush_span(buf_id, shadow.backing.as_slice(), 0..size)
                 .unwrap_or(0);
             let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            crate::trace::upload_flush_stats().record_unmap_flush(
-                u64::from(bytes > 0),
-                bytes,
-                0,
-                elapsed_us,
-                0,
-                bytes,
-            );
+            let flush_stats = crate::trace::upload_flush_stats();
+            flush_stats.record_unmap_flush(u64::from(bytes > 0), bytes, 0, elapsed_us, 0, bytes);
+            flush_stats.record_subphase_us(0, 0, 0, elapsed_us);
             crate::trace::trace_upload_flush(
                 "unmap",
                 u64::from(bytes > 0),
@@ -1008,7 +1012,9 @@ impl ResourceInner {
         }
         let Some(span) = shadow.pending_dirty.take() else {
             let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            crate::trace::upload_flush_stats().record_unmap_flush(0, 0, 0, elapsed_us, 1, 0);
+            let flush_stats = crate::trace::upload_flush_stats();
+            flush_stats.record_unmap_flush(0, 0, 0, elapsed_us, 1, 0);
+            flush_stats.record_subphase_us(elapsed_us, 0, 0, 0);
             crate::trace::trace_upload_flush("unmap", 0, 0, 0, 0, 1, elapsed_us);
             return;
         };
@@ -1024,8 +1030,9 @@ impl ResourceInner {
             .unwrap_or(0);
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let buffers = u64::from(bytes > 0);
-        crate::trace::upload_flush_stats()
-            .record_unmap_flush(buffers, bytes, 0, elapsed_us, 0, bytes);
+        let flush_stats = crate::trace::upload_flush_stats();
+        flush_stats.record_unmap_flush(buffers, bytes, 0, elapsed_us, 0, bytes);
+        flush_stats.record_subphase_us(0, 0, 0, elapsed_us);
         crate::trace::trace_upload_flush("unmap", buffers, bytes, bytes, 0, 0, elapsed_us);
     }
 }

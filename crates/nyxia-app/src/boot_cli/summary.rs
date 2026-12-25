@@ -468,6 +468,10 @@ pub(crate) fn upload_flush_summary_from_snapshot(
         worst_flush_bytes: snapshot.worst_flush_bytes,
         worst_flush_buffers: snapshot.worst_flush_buffers,
         worst_single_buffer_bytes: snapshot.worst_single_buffer_bytes,
+        clean_scan_us: snapshot.clean_scan_us,
+        texture_prepare_us: snapshot.texture_prepare_us,
+        texture_staging_submit_us: snapshot.texture_staging_submit_us,
+        buffer_sync_us: snapshot.buffer_sync_us,
     }
 }
 

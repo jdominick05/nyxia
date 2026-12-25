@@ -703,8 +703,16 @@ fn wave67_telemetry_json_roundtrip_includes_all_fields_and_seven_execute_indirec
         worst_flush_bytes: 32_768,
         worst_flush_buffers: 6,
         worst_single_buffer_bytes: 16_384,
+        clean_scan_us: 111,
+        texture_prepare_us: 450,
+        texture_staging_submit_us: 320,
+        buffer_sync_us: 353,
     };
     let upload_summary = upload_flush_summary_from_snapshot(upload_snap);
+    assert_eq!(upload_summary.clean_scan_us, 111);
+    assert_eq!(upload_summary.texture_prepare_us, 450);
+    assert_eq!(upload_summary.texture_staging_submit_us, 320);
+    assert_eq!(upload_summary.buffer_sync_us, 353);
 
     let mem_snap = ResourceMemoryProfileSnapshot {
         buffers_created: 12,
@@ -1156,6 +1164,10 @@ fn wave67_summary_json_backward_compat_with_legacy_v1_and_partial_upload_flush()
             worst_flush_bytes: 0,
             worst_flush_buffers: 0,
             worst_single_buffer_bytes: 0,
+            clean_scan_us: 0,
+            texture_prepare_us: 0,
+            texture_staging_submit_us: 0,
+            buffer_sync_us: 0,
         }
     );
     assert_eq!(

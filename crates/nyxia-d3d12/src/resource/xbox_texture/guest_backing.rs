@@ -1,5 +1,6 @@
 //! Guest UMA texture backing metadata, dirty tracking, detiling, and upload preparation.
 
+use std::ops::Range;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -31,9 +32,51 @@ use crate::types::{
     DXGI_FORMAT_B4G4R4A4_UNORM, dxgi_format_block_info, unpack_b4g4r4a4_to_b8g8r8a8,
 };
 
+/// Per-subresource raw tiled baseline tracking state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in super::super) enum TiledSubresourceBaseline {
+    /// Subresource has never been uploaded while tracked (known zero on host); clean iff
+    /// `subresource_has_nonzero` is false.
+    UnuploadedZero,
+    /// Subresource was uploaded from the exact raw guest bytes stored in
+    /// `TiledRawBaseline::bytes[range]`. Clean iff the current clamped covering range equals
+    /// `range` and `&guest_bytes[range] == &bytes[range]`.
+    Captured(Range<usize>),
+    /// Subresource had a prior baseline that was invalidated by an overlapping subresource write
+    /// or a covering-range overflow; must be re-checked or re-uploaded on the next scan.
+    Invalidated,
+}
+
+/// Raw tiled guest baseline for zero-detile clean checks on mapped/ever-mapped tiled textures.
+pub(in super::super) struct TiledRawBaseline {
+    pub(in super::super) bytes: Vec<u8>,
+    pub(in super::super) sub_states: Vec<TiledSubresourceBaseline>,
+}
+
+/// Raw tiled guest bytes captured atomically alongside a detiled subresource snapshot at prepare
+/// time so commit never recaptures guest memory (TOCTOU-safe).
+pub(super) enum RawTiledCapture {
+    /// Linear texture or unmapped tiled texture that does not maintain a raw tiled baseline.
+    NotNeeded,
+    /// Clamped covering byte range and exact raw tiled guest bytes from which `detiled` was
+    /// produced.
+    Captured { range: Range<usize>, bytes: Vec<u8> },
+    /// `covering_byte_range_2d`/`3d` overflowed (`None`); commit must retain/update the detiled
+    /// `last_flushed` fallback for this subresource.
+    CoveringRangeOverflow,
+}
+
+/// Self-contained prepared snapshot for a single subresource.
+pub(in super::super) struct PreparedSubresourceSnapshot {
+    pub(super) sub_idx: usize,
+    pub(super) detiled: Vec<u8>,
+    pub(super) raw_tiled: RawTiledCapture,
+}
+
 pub(in super::super) struct XboxTextureUploadState {
     last_submitted_value: u64,
     pub(in super::super) last_flushed: Option<Vec<u8>>,
+    pub(in super::super) raw_tiled_baseline: Option<TiledRawBaseline>,
     /// Subresource indices of a tiled texture that were all-zero (or unreadable) at creation time
     /// and await async population (e.g. DirectStorage streaming).
     pub(in super::super) pending_unpopulated: Vec<usize>,
@@ -44,6 +87,7 @@ impl Default for XboxTextureUploadState {
         Self {
             last_submitted_value: 0,
             last_flushed: None,
+            raw_tiled_baseline: None,
             pending_unpopulated: Vec::new(),
         }
     }
@@ -171,8 +215,37 @@ impl XboxTextureGuestBacking {
             .fold(0u64, |acc, sub| acc.saturating_add(sub.size as u64))
     }
 
+    /// Estimated guest bytes to be scanned/prepared for this texture during a flush pass
+    /// (used to threshold bounded parallel preparation without acquiring host resources).
+    pub(crate) fn estimated_prepare_bytes(&self) -> u64 {
+        if self.layout.is_tiled()
+            && !self.ever_mapped.load(Ordering::Acquire)
+            && self.map_count.load(Ordering::Acquire) == 0
+            && self.has_pending.load(Ordering::Acquire)
+        {
+            self.pending_scan_bytes()
+        } else {
+            self.layout.total_size as u64
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn has_last_flushed(&self) -> bool {
+        let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+        st.last_flushed.is_some() || st.raw_tiled_baseline.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_raw_tiled_baseline(&self) -> bool {
+        self.upload_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .raw_tiled_baseline
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_detiled_last_flushed(&self) -> bool {
         self.upload_state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -400,50 +473,152 @@ impl XboxTextureGuestBacking {
         }
     }
 
-    fn snapshot_subresource(&self, guest_bytes: &[u8], sub_idx: usize) -> Vec<u8> {
-        let sub = &self.layout.subresources[sub_idx];
-        if let Some(mode) = self.layout.swizzle_mode {
-            #[cfg(test)]
-            self.detile_count.fetch_add(1, Ordering::AcqRel);
-            let mut out = vec![0u8; sub.logical_size];
-            if self.layout.is_3d {
-                detile_subresource_3d(
-                    DetileParams3d {
-                        mode,
-                        elem_bytes: self.layout.block_bytes,
-                        width_el: sub.row_bytes / self.layout.block_bytes,
-                        height_el: sub.rows,
-                        depth: sub.depth,
-                        padded_width_el: sub.padded_width,
-                        slice_stride: sub.slice_stride,
-                        macro_block_offset: sub.macro_block_offset,
-                        tail_coord_x: sub.mip_tail_coord_x,
-                        tail_coord_y: sub.mip_tail_coord_y,
-                        tail_coord_z: sub.mip_tail_coord_z,
-                    },
-                    guest_bytes,
-                    &mut out,
-                );
-            } else {
-                detile_subresource_2d(
-                    DetileParams2d {
-                        mode,
-                        elem_bytes: self.layout.block_bytes,
-                        width_el: sub.row_bytes / self.layout.block_bytes,
-                        height_el: sub.rows,
-                        padded_width_el: sub.padded_width,
-                        base_offset: sub.offset,
-                        tail_coord_x: sub.mip_tail_coord_x,
-                        tail_coord_y: sub.mip_tail_coord_y,
-                    },
-                    guest_bytes,
-                    &mut out,
-                );
-            }
-            out
+    fn tiled_covering_byte_range(&self, sub_idx: usize, src_len: usize) -> Option<Range<usize>> {
+        let mode = self.layout.swizzle_mode?;
+        let sub = self.layout.subresources.get(sub_idx)?;
+        let width_el = sub.row_bytes / self.layout.block_bytes;
+        if self.layout.is_3d {
+            covering_byte_range_3d(
+                DetileParams3d {
+                    mode,
+                    elem_bytes: self.layout.block_bytes,
+                    width_el,
+                    height_el: sub.rows,
+                    depth: sub.depth,
+                    padded_width_el: sub.padded_width,
+                    slice_stride: sub.slice_stride,
+                    macro_block_offset: sub.macro_block_offset,
+                    tail_coord_x: sub.mip_tail_coord_x,
+                    tail_coord_y: sub.mip_tail_coord_y,
+                    tail_coord_z: sub.mip_tail_coord_z,
+                },
+                src_len,
+            )
         } else {
-            guest_bytes[sub.offset..sub.offset + sub.size].to_vec()
+            covering_byte_range_2d(
+                DetileParams2d {
+                    mode,
+                    elem_bytes: self.layout.block_bytes,
+                    width_el,
+                    height_el: sub.rows,
+                    padded_width_el: sub.padded_width,
+                    base_offset: sub.offset,
+                    tail_coord_x: sub.mip_tail_coord_x,
+                    tail_coord_y: sub.mip_tail_coord_y,
+                },
+                src_len,
+            )
         }
+    }
+
+    fn detile_tiled_subresource(
+        &self,
+        src: &[u8],
+        sub_idx: usize,
+        rebase_offset_to_zero: bool,
+    ) -> Vec<u8> {
+        let sub = &self.layout.subresources[sub_idx];
+        let mode = self
+            .layout
+            .swizzle_mode
+            .expect("detile_tiled_subresource requires a tiled layout");
+        #[cfg(test)]
+        self.detile_count.fetch_add(1, Ordering::AcqRel);
+        let mut out = vec![0u8; sub.logical_size];
+        if self.layout.is_3d {
+            detile_subresource_3d(
+                DetileParams3d {
+                    mode,
+                    elem_bytes: self.layout.block_bytes,
+                    width_el: sub.row_bytes / self.layout.block_bytes,
+                    height_el: sub.rows,
+                    depth: sub.depth,
+                    padded_width_el: sub.padded_width,
+                    slice_stride: sub.slice_stride,
+                    macro_block_offset: if rebase_offset_to_zero {
+                        0
+                    } else {
+                        sub.macro_block_offset
+                    },
+                    tail_coord_x: sub.mip_tail_coord_x,
+                    tail_coord_y: sub.mip_tail_coord_y,
+                    tail_coord_z: sub.mip_tail_coord_z,
+                },
+                src,
+                &mut out,
+            );
+        } else {
+            detile_subresource_2d(
+                DetileParams2d {
+                    mode,
+                    elem_bytes: self.layout.block_bytes,
+                    width_el: sub.row_bytes / self.layout.block_bytes,
+                    height_el: sub.rows,
+                    padded_width_el: sub.padded_width,
+                    base_offset: if rebase_offset_to_zero { 0 } else { sub.offset },
+                    tail_coord_x: sub.mip_tail_coord_x,
+                    tail_coord_y: sub.mip_tail_coord_y,
+                },
+                src,
+                &mut out,
+            );
+        }
+        out
+    }
+
+    /// Atomically capture a subresource snapshot from `guest_bytes`.
+    ///
+    /// For tiled textures with `capture_raw_baseline == true` and a valid covering byte range,
+    /// copies the clamped raw tiled range ONCE and detiles directly from that copy so the
+    /// committed raw baseline and uploaded detiled pixels can never disagree under concurrent
+    /// guest CPU writes (TOCTOU-safe).
+    fn capture_subresource_snapshot(
+        &self,
+        guest_bytes: &[u8],
+        sub_idx: usize,
+        capture_raw_baseline: bool,
+    ) -> PreparedSubresourceSnapshot {
+        let sub = &self.layout.subresources[sub_idx];
+        if !self.layout.is_tiled() {
+            return PreparedSubresourceSnapshot {
+                sub_idx,
+                detiled: guest_bytes[sub.offset..sub.offset + sub.size].to_vec(),
+                raw_tiled: RawTiledCapture::NotNeeded,
+            };
+        }
+        if !capture_raw_baseline {
+            return PreparedSubresourceSnapshot {
+                sub_idx,
+                detiled: self.detile_tiled_subresource(guest_bytes, sub_idx, false),
+                raw_tiled: RawTiledCapture::NotNeeded,
+            };
+        }
+        match self.tiled_covering_byte_range(sub_idx, guest_bytes.len()) {
+            Some(range) => {
+                let raw_bytes = guest_bytes[range.clone()].to_vec();
+                let detiled = self.detile_tiled_subresource(&raw_bytes, sub_idx, true);
+                PreparedSubresourceSnapshot {
+                    sub_idx,
+                    detiled,
+                    raw_tiled: RawTiledCapture::Captured {
+                        range,
+                        bytes: raw_bytes,
+                    },
+                }
+            }
+            None => PreparedSubresourceSnapshot {
+                sub_idx,
+                detiled: self.detile_tiled_subresource(guest_bytes, sub_idx, false),
+                raw_tiled: RawTiledCapture::CoveringRangeOverflow,
+            },
+        }
+    }
+
+    #[inline]
+    fn needs_tiled_raw_baseline(&self) -> bool {
+        self.layout.is_tiled()
+            && (self.ever_mapped.load(Ordering::Acquire)
+                || self.map_count.load(Ordering::Acquire) > 0)
     }
 
     /// Perform the one-time creation scan for an Xbox texture backing.
@@ -690,14 +865,161 @@ impl XboxTextureGuestBacking {
         undefined_indices
     }
 
+    fn commit_baselines_locked(
+        &self,
+        st: &mut XboxTextureUploadState,
+        valid_subs: &[usize],
+        snapshots: Vec<PreparedSubresourceSnapshot>,
+    ) -> u64 {
+        let is_tiled = self.layout.is_tiled();
+        let keep_baseline = !is_tiled
+            || self.ever_mapped.load(Ordering::Acquire)
+            || self.map_count.load(Ordering::Acquire) > 0;
+        let mut total_guest_bytes = 0u64;
+        if !keep_baseline {
+            for snap in snapshots {
+                let sub = &self.layout.subresources[snap.sub_idx];
+                total_guest_bytes = total_guest_bytes.saturating_add(sub.logical_size as u64);
+            }
+            return total_guest_bytes;
+        }
+        if !is_tiled {
+            let snap_len = self.layout.total_size;
+            let prev = st.last_flushed.get_or_insert_with(|| vec![0u8; snap_len]);
+            if prev.len() != snap_len {
+                *prev = vec![0u8; snap_len];
+            }
+            for snap in snapshots {
+                let sub = &self.layout.subresources[snap.sub_idx];
+                prev[sub.offset..sub.offset + sub.size].copy_from_slice(&snap.detiled);
+                total_guest_bytes = total_guest_bytes.saturating_add(sub.size as u64);
+            }
+            return total_guest_bytes;
+        }
+
+        // Tiled texture with `keep_baseline == true`: commit captured raw tiled bytes without
+        // recapturing guest memory, falling back to `last_flushed` only when a subresource's
+        // covering byte range overflowed.
+        let sub_count = self.layout.subresources.len();
+        let total_size = self.layout.total_size;
+        let logical_total = self.layout.logical_total_size;
+        let mut saw_overflow = false;
+        let mut saw_not_needed = false;
+        for snap in snapshots {
+            let sub = &self.layout.subresources[snap.sub_idx];
+            total_guest_bytes = total_guest_bytes.saturating_add(sub.logical_size as u64);
+            match snap.raw_tiled {
+                RawTiledCapture::Captured { range, bytes } => {
+                    let had_detiled = st.last_flushed.is_some();
+                    let baseline = st.raw_tiled_baseline.get_or_insert_with(|| {
+                        let init_state = if had_detiled {
+                            TiledSubresourceBaseline::Invalidated
+                        } else {
+                            TiledSubresourceBaseline::UnuploadedZero
+                        };
+                        TiledRawBaseline {
+                            bytes: vec![0u8; total_size],
+                            sub_states: vec![init_state; sub_count],
+                        }
+                    });
+                    if baseline.bytes.len() != total_size || baseline.sub_states.len() != sub_count
+                    {
+                        let init_state = if had_detiled {
+                            TiledSubresourceBaseline::Invalidated
+                        } else {
+                            TiledSubresourceBaseline::UnuploadedZero
+                        };
+                        *baseline = TiledRawBaseline {
+                            bytes: vec![0u8; total_size],
+                            sub_states: vec![init_state; sub_count],
+                        };
+                    }
+                    if !range.is_empty() {
+                        // If this subresource's covering range overlaps another captured
+                        // subresource (e.g. shared mip tail or interleaved 3D slices) that was NOT
+                        // part of this upload, invalidate that sibling whenever the overlapping
+                        // raw bytes actually changed so its updates are never silently absorbed.
+                        for (other_idx, other_state) in baseline.sub_states.iter_mut().enumerate() {
+                            if valid_subs.binary_search(&other_idx).is_ok() {
+                                continue;
+                            }
+                            if let TiledSubresourceBaseline::Captured(other_range) = other_state {
+                                let ov_start = range.start.max(other_range.start);
+                                let ov_end = range.end.min(other_range.end);
+                                if ov_start < ov_end {
+                                    let new_slice =
+                                        &bytes[(ov_start - range.start)..(ov_end - range.start)];
+                                    if &baseline.bytes[ov_start..ov_end] != new_slice {
+                                        *other_state = TiledSubresourceBaseline::Invalidated;
+                                    }
+                                }
+                            }
+                        }
+                        baseline.bytes[range.clone()].copy_from_slice(&bytes);
+                    }
+                    baseline.sub_states[snap.sub_idx] = TiledSubresourceBaseline::Captured(range);
+                    if let Some(prev) = st.last_flushed.as_mut()
+                        && prev.len() == logical_total
+                    {
+                        prev[sub.logical_offset..sub.logical_offset + sub.logical_size]
+                            .copy_from_slice(&snap.detiled);
+                    }
+                }
+                RawTiledCapture::CoveringRangeOverflow => {
+                    saw_overflow = true;
+                    if let Some(baseline) = st.raw_tiled_baseline.as_mut()
+                        && let Some(slot) = baseline.sub_states.get_mut(snap.sub_idx)
+                    {
+                        *slot = TiledSubresourceBaseline::Invalidated;
+                    }
+                    let prev = st
+                        .last_flushed
+                        .get_or_insert_with(|| vec![0u8; logical_total]);
+                    if prev.len() != logical_total {
+                        *prev = vec![0u8; logical_total];
+                    }
+                    prev[sub.logical_offset..sub.logical_offset + sub.logical_size]
+                        .copy_from_slice(&snap.detiled);
+                }
+                RawTiledCapture::NotNeeded => {
+                    saw_not_needed = true;
+                    if let Some(baseline) = st.raw_tiled_baseline.as_mut()
+                        && let Some(slot) = baseline.sub_states.get_mut(snap.sub_idx)
+                    {
+                        *slot = TiledSubresourceBaseline::Invalidated;
+                    }
+                    if let Some(prev) = st.last_flushed.as_mut()
+                        && prev.len() == logical_total
+                    {
+                        prev[sub.logical_offset..sub.logical_offset + sub.logical_size]
+                            .copy_from_slice(&snap.detiled);
+                    }
+                }
+            }
+        }
+        // Drop the detiled fallback once every subresource is tracked cleanly by the raw baseline
+        // so mapped tiled textures never double retained CPU memory.
+        if !saw_overflow
+            && !saw_not_needed
+            && st.last_flushed.is_some()
+            && st.raw_tiled_baseline.as_ref().is_some_and(|b| {
+                b.sub_states
+                    .iter()
+                    .all(|s| !matches!(s, TiledSubresourceBaseline::Invalidated))
+            })
+        {
+            st.last_flushed = None;
+        }
+        total_guest_bytes
+    }
+
     pub(super) fn commit_uploaded_snapshots(
         &self,
         ticket: u64,
         undefined_indices: &[usize],
         valid_subs: &[usize],
-        snapshots: Vec<(usize, Vec<u8>)>,
+        snapshots: Vec<PreparedSubresourceSnapshot>,
     ) -> u64 {
-        let is_tiled = self.layout.is_tiled();
         let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
         st.last_submitted_value = st.last_submitted_value.max(ticket);
         if !undefined_indices.is_empty() {
@@ -713,36 +1035,7 @@ impl XboxTextureGuestBacking {
                 }
             }
         }
-        let keep_last_flushed = !is_tiled
-            || self.ever_mapped.load(Ordering::Acquire)
-            || self.map_count.load(Ordering::Acquire) > 0;
-        let mut total_guest_bytes = 0u64;
-        if keep_last_flushed {
-            let snap_len = if is_tiled {
-                self.layout.logical_total_size
-            } else {
-                self.layout.total_size
-            };
-            let prev = st.last_flushed.get_or_insert_with(|| vec![0u8; snap_len]);
-            if prev.len() != snap_len {
-                *prev = vec![0u8; snap_len];
-            }
-            for (sub_idx, snap) in snapshots {
-                let sub = &self.layout.subresources[sub_idx];
-                let (dst_off, dst_size) = if is_tiled {
-                    (sub.logical_offset, sub.logical_size)
-                } else {
-                    (sub.offset, sub.size)
-                };
-                prev[dst_off..dst_off + dst_size].copy_from_slice(&snap);
-                total_guest_bytes = total_guest_bytes.saturating_add(dst_size as u64);
-            }
-        } else {
-            for (sub_idx, _) in snapshots {
-                let sub = &self.layout.subresources[sub_idx];
-                total_guest_bytes = total_guest_bytes.saturating_add(sub.logical_size as u64);
-            }
-        }
+        let total_guest_bytes = self.commit_baselines_locked(&mut st, valid_subs, snapshots);
         if !st.pending_unpopulated.is_empty() {
             st.pending_unpopulated
                 .retain(|idx| valid_subs.binary_search(idx).is_err());
@@ -770,13 +1063,13 @@ impl XboxTextureGuestBacking {
         self.upload_subresources_with_snapshots(host, subresources, None)
     }
 
-    /// Internal variant of [`Self::upload_subresources`] accepting pre-detiled snapshots from
+    /// Internal variant of [`Self::upload_subresources`] accepting pre-captured snapshots from
     /// [`Self::upload_dirty_subresources`] so dirty tiled subresources are detiled only once.
-    pub(crate) fn upload_subresources_with_snapshots(
+    pub(super) fn upload_subresources_with_snapshots(
         &self,
         host: &Arc<dyn HostGpu>,
         subresources: &[usize],
-        pre_detiled: Option<Vec<(usize, Vec<u8>)>>,
+        pre_snapped: Option<Vec<PreparedSubresourceSnapshot>>,
     ) -> GpuResult<u64> {
         if self.destroyed.load(Ordering::Acquire) || subresources.is_empty() {
             return Ok(0);
@@ -793,7 +1086,7 @@ impl XboxTextureGuestBacking {
         valid_subs.sort_unstable();
         valid_subs.dedup();
 
-        let readable_len = if pre_detiled.is_some() {
+        let readable_len = if pre_snapped.is_some() {
             self.layout.total_size
         } else {
             let len = self.readable_guest_len();
@@ -821,8 +1114,8 @@ impl XboxTextureGuestBacking {
             .reaper
             .acquire_staging_buffer(host.as_ref(), staging_total)?;
 
-        let in_place_linear = pre_detiled.is_none() && !is_tiled && !unpack_b4g4r4a4;
-        let mut snapshots: Vec<(usize, Vec<u8>)> = Vec::new();
+        let in_place_linear = pre_snapped.is_none() && !is_tiled && !unpack_b4g4r4a4;
+        let mut snapshots: Vec<PreparedSubresourceSnapshot> = Vec::new();
         if in_place_linear {
             // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
             // committed, readable, and bounded by `isize::MAX`.
@@ -838,19 +1131,21 @@ impl XboxTextureGuestBacking {
                 let range = sub.offset..sub.offset + sub.size;
                 prev[range.clone()].copy_from_slice(&guest_bytes[range]);
             }
-        } else if let Some(provided) = pre_detiled {
+        } else if let Some(provided) = pre_snapped {
             snapshots = provided;
-            snapshots.sort_unstable_by_key(|(idx, _)| *idx);
+            snapshots.sort_unstable_by_key(|snap| snap.sub_idx);
         } else {
             // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
             // committed, readable, and bounded by `isize::MAX`.
             let guest_bytes =
                 unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+            let capture_raw = self.needs_tiled_raw_baseline();
             snapshots.reserve(plans.len());
             for plan in &plans {
-                snapshots.push((
+                snapshots.push(self.capture_subresource_snapshot(
+                    guest_bytes,
                     plan.sub_idx,
-                    self.snapshot_subresource(guest_bytes, plan.sub_idx),
+                    capture_raw,
                 ));
             }
         }
@@ -870,7 +1165,7 @@ impl XboxTextureGuestBacking {
                     let snap: &[u8] = if let Some(prev) = prev_slice {
                         &prev[sub.offset..sub.offset + sub.size]
                     } else {
-                        snapshots[plan_idx].1.as_slice()
+                        snapshots[plan_idx].detiled.as_slice()
                     };
                     if let Err(e) = self.write_snapshot_to_mapped(
                         &mut mapped,
@@ -891,6 +1186,7 @@ impl XboxTextureGuestBacking {
         if let Err(e) = write_res {
             if in_place_linear {
                 st.last_flushed = None;
+                st.raw_tiled_baseline = None;
             }
             host.destroy_buffer(staging_id);
             return Err(e);
@@ -913,6 +1209,7 @@ impl XboxTextureGuestBacking {
             Err(e) => {
                 if in_place_linear {
                     st.last_flushed = None;
+                    st.raw_tiled_baseline = None;
                 }
                 host.destroy_buffer(staging_id);
                 return Err(e);
@@ -944,6 +1241,7 @@ impl XboxTextureGuestBacking {
         if let Err(e) = rec_res {
             if in_place_linear {
                 st.last_flushed = None;
+                st.raw_tiled_baseline = None;
             }
             host.destroy_command_list(cmd);
             host.destroy_buffer(staging_id);
@@ -961,12 +1259,14 @@ impl XboxTextureGuestBacking {
             Ok(None) => {
                 if in_place_linear {
                     st.last_flushed = None;
+                    st.raw_tiled_baseline = None;
                 }
                 return Ok(0);
             }
             Err(e) => {
                 if in_place_linear {
                     st.last_flushed = None;
+                    st.raw_tiled_baseline = None;
                 }
                 return Err(e);
             }
@@ -987,41 +1287,16 @@ impl XboxTextureGuestBacking {
             }
         }
 
-        let keep_last_flushed = !is_tiled
-            || self.ever_mapped.load(Ordering::Acquire)
-            || self.map_count.load(Ordering::Acquire) > 0;
-        let mut total_guest_bytes = 0u64;
-        if in_place_linear {
+        let total_guest_bytes = if in_place_linear {
+            let mut sum = 0u64;
             for plan in &plans {
                 let sub = &self.layout.subresources[plan.sub_idx];
-                total_guest_bytes = total_guest_bytes.saturating_add(sub.size as u64);
+                sum = sum.saturating_add(sub.size as u64);
             }
-        } else if keep_last_flushed {
-            let snap_len = if is_tiled {
-                self.layout.logical_total_size
-            } else {
-                self.layout.total_size
-            };
-            let prev = st.last_flushed.get_or_insert_with(|| vec![0u8; snap_len]);
-            if prev.len() != snap_len {
-                *prev = vec![0u8; snap_len];
-            }
-            for (sub_idx, snap) in snapshots {
-                let sub = &self.layout.subresources[sub_idx];
-                let (dst_off, dst_size) = if is_tiled {
-                    (sub.logical_offset, sub.logical_size)
-                } else {
-                    (sub.offset, sub.size)
-                };
-                prev[dst_off..dst_off + dst_size].copy_from_slice(&snap);
-                total_guest_bytes = total_guest_bytes.saturating_add(dst_size as u64);
-            }
+            sum
         } else {
-            for (sub_idx, _) in snapshots {
-                let sub = &self.layout.subresources[sub_idx];
-                total_guest_bytes = total_guest_bytes.saturating_add(sub.logical_size as u64);
-            }
-        }
+            self.commit_baselines_locked(&mut st, &valid_subs, snapshots)
+        };
         if !st.pending_unpopulated.is_empty() {
             st.pending_unpopulated
                 .retain(|idx| valid_subs.binary_search(idx).is_err());
@@ -1083,9 +1358,192 @@ impl XboxTextureGuestBacking {
         self.prepare_upload_from_subs(host, &newly_populated, None, inline_trace, owner_resource)
     }
 
-    /// Compare guest UMA memory against the last flushed snapshot (detiling tiled subresources
-    /// ONCE) and return a [`PreparedTextureUpload`] ready for [`super::TextureUploadBatch`], or `None`
-    /// when all subresources are clean or unreadable.
+    /// Scan guest UMA memory against the stored baseline (`raw_tiled_baseline` for tiled textures
+    /// with zero allocation and zero CPU detiling on clean subresources, falling back to detiled
+    /// `last_flushed` only before a raw baseline exists or when `covering_byte_range_*` overflows).
+    ///
+    /// Returns `None` when destroyed or when all subresources are clean (recording a clean scan),
+    /// or `Some((dirty_subs, pre_snapped))` when at least one subresource must upload.
+    fn scan_dirty_subresources(
+        &self,
+        readable_len: usize,
+    ) -> Option<(Vec<usize>, Option<Vec<PreparedSubresourceSnapshot>>)> {
+        let is_tiled = self.layout.is_tiled();
+        let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+        if self.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+        // committed, readable, and bounded by `isize::MAX`.
+        let guest_bytes =
+            unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+
+        if !is_tiled {
+            let snap_len = self.layout.total_size;
+            let subs: Vec<usize> = match st.last_flushed.as_ref() {
+                Some(prev) if prev.len() == snap_len => self
+                    .layout
+                    .subresources
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, sub)| {
+                        let range = sub.offset..sub.offset + sub.size;
+                        (guest_bytes[range.clone()] != prev[range]).then_some(idx)
+                    })
+                    .collect(),
+                _ => (0..self.layout.subresources.len())
+                    .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
+                    .collect(),
+            };
+            if subs.is_empty() {
+                self.record_clean_scan();
+                return None;
+            }
+            return Some((subs, None));
+        }
+
+        let capture_raw = self.needs_tiled_raw_baseline();
+        let logical_total = self.layout.logical_total_size;
+        let detiled_prev = st
+            .last_flushed
+            .as_ref()
+            .filter(|prev| prev.len() == logical_total);
+
+        if let Some(raw) = st.raw_tiled_baseline.as_ref()
+            && raw.bytes.len() == self.layout.total_size
+            && raw.sub_states.len() == self.layout.subresources.len()
+        {
+            let mut subs = Vec::new();
+            let mut snaps = Vec::new();
+            for (idx, sub) in self.layout.subresources.iter().enumerate() {
+                match &raw.sub_states[idx] {
+                    TiledSubresourceBaseline::Captured(prev_range) => {
+                        match self.tiled_covering_byte_range(idx, readable_len) {
+                            Some(cur_range) => {
+                                // Fast path: compare raw guest bytes over the clamped covering
+                                // range with ZERO heap allocation and ZERO CPU detiling.
+                                // A clamped-range/length mismatch counts as dirty.
+                                if cur_range == *prev_range
+                                    && guest_bytes[cur_range.clone()]
+                                        == raw.bytes[cur_range.clone()]
+                                {
+                                    continue;
+                                }
+                                let snap = if capture_raw {
+                                    let raw_bytes = guest_bytes[cur_range.clone()].to_vec();
+                                    let detiled =
+                                        self.detile_tiled_subresource(&raw_bytes, idx, true);
+                                    PreparedSubresourceSnapshot {
+                                        sub_idx: idx,
+                                        detiled,
+                                        raw_tiled: RawTiledCapture::Captured {
+                                            range: cur_range,
+                                            bytes: raw_bytes,
+                                        },
+                                    }
+                                } else {
+                                    PreparedSubresourceSnapshot {
+                                        sub_idx: idx,
+                                        detiled: self.detile_tiled_subresource(
+                                            guest_bytes,
+                                            idx,
+                                            false,
+                                        ),
+                                        raw_tiled: RawTiledCapture::NotNeeded,
+                                    }
+                                };
+                                subs.push(idx);
+                                snaps.push(snap);
+                            }
+                            None => {
+                                let detiled =
+                                    self.detile_tiled_subresource(guest_bytes, idx, false);
+                                if let Some(prev) = detiled_prev {
+                                    let range =
+                                        sub.logical_offset..sub.logical_offset + sub.logical_size;
+                                    if detiled.as_slice() == &prev[range] {
+                                        continue;
+                                    }
+                                }
+                                subs.push(idx);
+                                snaps.push(PreparedSubresourceSnapshot {
+                                    sub_idx: idx,
+                                    detiled,
+                                    raw_tiled: if capture_raw {
+                                        RawTiledCapture::CoveringRangeOverflow
+                                    } else {
+                                        RawTiledCapture::NotNeeded
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    TiledSubresourceBaseline::UnuploadedZero => {
+                        if !self.subresource_has_nonzero(guest_bytes, idx) {
+                            continue;
+                        }
+                        subs.push(idx);
+                        snaps.push(self.capture_subresource_snapshot(
+                            guest_bytes,
+                            idx,
+                            capture_raw,
+                        ));
+                    }
+                    TiledSubresourceBaseline::Invalidated => {
+                        let snap = self.capture_subresource_snapshot(guest_bytes, idx, capture_raw);
+                        if matches!(snap.raw_tiled, RawTiledCapture::CoveringRangeOverflow)
+                            && let Some(prev) = detiled_prev
+                        {
+                            let range = sub.logical_offset..sub.logical_offset + sub.logical_size;
+                            if snap.detiled.as_slice() == &prev[range] {
+                                continue;
+                            }
+                        }
+                        subs.push(idx);
+                        snaps.push(snap);
+                    }
+                }
+            }
+            if subs.is_empty() {
+                self.record_clean_scan();
+                return None;
+            }
+            return Some((subs, Some(snaps)));
+        }
+
+        if let Some(prev) = detiled_prev {
+            // One-cycle fallback when a detiled baseline exists without a raw baseline.
+            let mut subs = Vec::new();
+            let mut snaps = Vec::new();
+            for (idx, sub) in self.layout.subresources.iter().enumerate() {
+                let snap = self.capture_subresource_snapshot(guest_bytes, idx, capture_raw);
+                let range = sub.logical_offset..sub.logical_offset + sub.logical_size;
+                if snap.detiled.as_slice() != &prev[range] {
+                    subs.push(idx);
+                    snaps.push(snap);
+                }
+            }
+            if subs.is_empty() {
+                self.record_clean_scan();
+                return None;
+            }
+            return Some((subs, Some(snaps)));
+        }
+
+        let subs: Vec<usize> = (0..self.layout.subresources.len())
+            .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
+            .collect();
+        if subs.is_empty() {
+            self.record_clean_scan();
+            return None;
+        }
+        Some((subs, None))
+    }
+
+    /// Compare guest UMA memory against the last flushed baseline (zero-detile raw check for
+    /// mapped/ever-mapped tiled textures; detiling dirty tiled subresources ONCE) and return a
+    /// [`PreparedTextureUpload`] ready for [`super::TextureUploadBatch`], or `None` when all
+    /// subresources are clean or unreadable.
     pub(crate) fn prepare_dirty_upload(
         self: &Arc<Self>,
         host: &Arc<dyn HostGpu>,
@@ -1099,77 +1557,17 @@ impl XboxTextureGuestBacking {
         if readable_len == 0 {
             return Ok(None);
         }
-        let is_tiled = self.layout.is_tiled();
-        let snap_len = if is_tiled {
-            self.layout.logical_total_size
-        } else {
-            self.layout.total_size
+        let Some((dirty_subs, pre_snapped)) = self.scan_dirty_subresources(readable_len) else {
+            return Ok(None);
         };
-        let (dirty_subs, pre_detiled): (Vec<usize>, Option<Vec<(usize, Vec<u8>)>>) = {
-            let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
-            if self.destroyed.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
-            // committed, readable, and bounded by `isize::MAX`.
-            let guest_bytes =
-                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
-            match st.last_flushed.as_ref() {
-                Some(prev) if prev.len() == snap_len => {
-                    if is_tiled {
-                        let mut subs = Vec::new();
-                        let mut snaps = Vec::new();
-                        for (idx, sub) in self.layout.subresources.iter().enumerate() {
-                            let detiled = self.snapshot_subresource(guest_bytes, idx);
-                            let range = sub.logical_offset..sub.logical_offset + sub.logical_size;
-                            if detiled.as_slice() != &prev[range] {
-                                subs.push(idx);
-                                snaps.push((idx, detiled));
-                            }
-                        }
-                        if subs.is_empty() {
-                            self.record_clean_scan();
-                            return Ok(None);
-                        }
-                        (subs, Some(snaps))
-                    } else {
-                        let subs: Vec<usize> = self
-                            .layout
-                            .subresources
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, sub)| {
-                                let range = sub.offset..sub.offset + sub.size;
-                                (guest_bytes[range.clone()] != prev[range]).then_some(idx)
-                            })
-                            .collect();
-                        if subs.is_empty() {
-                            self.record_clean_scan();
-                            return Ok(None);
-                        }
-                        (subs, None)
-                    }
-                }
-                _ => {
-                    let subs: Vec<usize> = (0..self.layout.subresources.len())
-                        .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
-                        .collect();
-                    if subs.is_empty() {
-                        self.record_clean_scan();
-                        return Ok(None);
-                    }
-                    (subs, None)
-                }
-            }
-        };
-        self.prepare_upload_from_subs(host, &dirty_subs, pre_detiled, inline_trace, owner_resource)
+        self.prepare_upload_from_subs(host, &dirty_subs, pre_snapped, inline_trace, owner_resource)
     }
 
-    pub(crate) fn prepare_upload_from_subs(
+    pub(in super::super) fn prepare_upload_from_subs(
         self: &Arc<Self>,
         host: &Arc<dyn HostGpu>,
         subresources: &[usize],
-        pre_detiled: Option<Vec<(usize, Vec<u8>)>>,
+        pre_snapped: Option<Vec<PreparedSubresourceSnapshot>>,
         inline_trace: bool,
         owner_resource: Option<Arc<super::super::ResourceInner>>,
     ) -> GpuResult<Option<PreparedTextureUpload>> {
@@ -1192,8 +1590,8 @@ impl XboxTextureGuestBacking {
         if staging_total == 0 {
             return Ok(None);
         }
-        let snapshots = if let Some(mut provided) = pre_detiled {
-            provided.sort_unstable_by_key(|(idx, _)| *idx);
+        let snapshots = if let Some(mut provided) = pre_snapped {
+            provided.sort_unstable_by_key(|snap| snap.sub_idx);
             provided
         } else {
             let readable_len = self.readable_guest_len();
@@ -1204,13 +1602,11 @@ impl XboxTextureGuestBacking {
             // committed, readable, and bounded by `isize::MAX`.
             let guest_bytes =
                 unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+            let capture_raw = self.needs_tiled_raw_baseline();
             plans
                 .iter()
                 .map(|plan| {
-                    (
-                        plan.sub_idx,
-                        self.snapshot_subresource(guest_bytes, plan.sub_idx),
-                    )
+                    self.capture_subresource_snapshot(guest_bytes, plan.sub_idx, capture_raw)
                 })
                 .collect()
         };
@@ -1273,10 +1669,11 @@ impl XboxTextureGuestBacking {
         self.upload_subresources(host, &newly_populated)
     }
 
-    /// Compare guest UMA memory against the last flushed snapshot (or check for any non-zero byte
+    /// Compare guest UMA memory against the last flushed baseline (or check for any non-zero byte
     /// when never flushed) and asynchronously upload only dirty subresources.
     ///
-    /// Detiles dirty tiled subresources ONCE and passes the pre-detiled snapshots into
+    /// Performs zero-detile raw checks on clean mapped/ever-mapped tiled subresources, detiles
+    /// dirty tiled subresources ONCE, and passes the pre-captured snapshots into
     /// [`Self::upload_subresources_with_snapshots`]. Never holds `upload_state` across upload
     /// submission. Returns `0` with zero GPU work when the range is unreadable or all subresources
     /// are clean.
@@ -1288,70 +1685,10 @@ impl XboxTextureGuestBacking {
         if readable_len == 0 {
             return Ok(0);
         }
-        let is_tiled = self.layout.is_tiled();
-        let snap_len = if is_tiled {
-            self.layout.logical_total_size
-        } else {
-            self.layout.total_size
+        let Some((dirty_subs, pre_snapped)) = self.scan_dirty_subresources(readable_len) else {
+            return Ok(0);
         };
-        let (dirty_subs, pre_detiled): (Vec<usize>, Option<Vec<(usize, Vec<u8>)>>) = {
-            let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
-            if self.destroyed.load(Ordering::Acquire) {
-                return Ok(0);
-            }
-            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
-            // committed, readable, and bounded by `isize::MAX`.
-            let guest_bytes =
-                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
-            match st.last_flushed.as_ref() {
-                Some(prev) if prev.len() == snap_len => {
-                    if is_tiled {
-                        let mut subs = Vec::new();
-                        let mut snaps = Vec::new();
-                        for (idx, sub) in self.layout.subresources.iter().enumerate() {
-                            let detiled = self.snapshot_subresource(guest_bytes, idx);
-                            let range = sub.logical_offset..sub.logical_offset + sub.logical_size;
-                            if detiled.as_slice() != &prev[range] {
-                                subs.push(idx);
-                                snaps.push((idx, detiled));
-                            }
-                        }
-                        if subs.is_empty() {
-                            self.record_clean_scan();
-                            return Ok(0);
-                        }
-                        (subs, Some(snaps))
-                    } else {
-                        let subs: Vec<usize> = self
-                            .layout
-                            .subresources
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, sub)| {
-                                let range = sub.offset..sub.offset + sub.size;
-                                (guest_bytes[range.clone()] != prev[range]).then_some(idx)
-                            })
-                            .collect();
-                        if subs.is_empty() {
-                            self.record_clean_scan();
-                            return Ok(0);
-                        }
-                        (subs, None)
-                    }
-                }
-                _ => {
-                    let subs: Vec<usize> = (0..self.layout.subresources.len())
-                        .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
-                        .collect();
-                    if subs.is_empty() {
-                        self.record_clean_scan();
-                        return Ok(0);
-                    }
-                    (subs, None)
-                }
-            }
-        };
-        self.upload_subresources_with_snapshots(host, &dirty_subs, pre_detiled)
+        self.upload_subresources_with_snapshots(host, &dirty_subs, pre_snapped)
     }
 
     /// Wait for any pending upload submissions owned by this backing and destroy staging buffers.

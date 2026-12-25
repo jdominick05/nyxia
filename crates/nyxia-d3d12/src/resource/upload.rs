@@ -11,7 +11,7 @@ use gantry_host_api::resource::MemoryClass;
 use gantry_host_api::{GpuError, GpuResult, HostGpu};
 
 use super::xbox_texture::{
-    BATCH_STAGING_CHUNK_BYTES, TextureUploadBatch, XboxTextureGuestBacking,
+    BATCH_STAGING_CHUNK_BYTES, PreparedTextureUpload, TextureUploadBatch, XboxTextureGuestBacking,
     XboxTextureStagingReaper,
 };
 use super::{
@@ -70,6 +70,37 @@ pub const MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT: usize = 16;
 ///
 /// Explicitly mapped or draw-referenced textures bypass this budget completely.
 pub const DEFAULT_PENDING_TILED_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Minimum number of Xbox texture candidates in a single [`UploadTracker::flush_all_mapped`]
+/// pass before fanning out pure-CPU preparation across bounded worker threads.
+pub const PARALLEL_TEXTURE_PREPARE_MIN_COUNT: usize = 2;
+
+/// Minimum aggregate guest texture scan bytes across candidates in a single
+/// [`UploadTracker::flush_all_mapped`] pass before fanning out pure-CPU preparation across
+/// bounded worker threads (`256 KiB`).
+pub const PARALLEL_TEXTURE_PREPARE_MIN_BYTES: u64 = 256 * 1024;
+
+/// Upper bound on worker threads used for parallel Xbox texture preparation.
+pub const PARALLEL_TEXTURE_PREPARE_MAX_WORKERS: usize = 8;
+
+/// Compute the bounded worker count for pure-CPU Xbox texture preparation given the candidate
+/// count, aggregate estimated scan bytes, and host parallelism.
+#[inline]
+pub(crate) fn parallel_texture_prepare_workers(
+    candidate_count: usize,
+    total_scan_bytes: u64,
+    available_parallelism: usize,
+) -> usize {
+    if candidate_count < PARALLEL_TEXTURE_PREPARE_MIN_COUNT
+        || total_scan_bytes < PARALLEL_TEXTURE_PREPARE_MIN_BYTES
+    {
+        return 1;
+    }
+    available_parallelism
+        .min(PARALLEL_TEXTURE_PREPARE_MAX_WORKERS)
+        .min(candidate_count)
+        .max(1)
+}
 
 /// Parse the `NYXIA_UPLOAD_PENDING_BUDGET_BYTES` env value (defaulting to
 /// [`DEFAULT_PENDING_TILED_BUDGET_BYTES`] when unset, empty, zero, or invalid).
@@ -814,6 +845,8 @@ pub struct UploadTracker {
     batch_chunk_bytes: AtomicU64,
     dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
     force_full_flush: Arc<AtomicBool>,
+    #[cfg(test)]
+    parallel_prepare_worker_override: AtomicUsize,
 }
 
 impl Default for UploadTracker {
@@ -844,6 +877,8 @@ impl UploadTracker {
             batch_chunk_bytes: AtomicU64::new(BATCH_STAGING_CHUNK_BYTES),
             dirty_page_tracker,
             force_full_flush: Arc::new(AtomicBool::new(upload_force_full_flush())),
+            #[cfg(test)]
+            parallel_prepare_worker_override: AtomicUsize::new(0),
         }
     }
 
@@ -887,6 +922,8 @@ impl UploadTracker {
             batch_chunk_bytes: AtomicU64::new(BATCH_STAGING_CHUNK_BYTES),
             dirty_page_tracker,
             force_full_flush: Arc::new(AtomicBool::new(upload_force_full_flush())),
+            #[cfg(test)]
+            parallel_prepare_worker_override: AtomicUsize::new(0),
         }
     }
 
@@ -973,6 +1010,14 @@ impl UploadTracker {
     pub(crate) fn set_batch_chunk_bytes(&self, bytes: u64) {
         self.batch_chunk_bytes
             .store(bytes.max(1), Ordering::Relaxed);
+    }
+
+    /// Override the worker count used for parallel texture preparation in tests (`0` = auto,
+    /// `1` = sequential, `N > 1` = up to `N` workers once count/byte thresholds are met).
+    #[cfg(test)]
+    pub(crate) fn set_parallel_prepare_worker_override(&self, workers: usize) {
+        self.parallel_prepare_worker_override
+            .store(workers, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -1262,76 +1307,79 @@ impl UploadTracker {
                     }
                 }
             }
-            fn push_placed(&mut self, batch: &mut TextureUploadBatch, res: Arc<ResourceInner>) {
-                if matches!(res.handle, ResourceHandle::Texture { .. }) {
-                    match res.prepare_xbox_texture_upload() {
-                        Ok(Some(prepared)) => batch.push(prepared, |r| self.record_chunk(r)),
-                        Ok(None) => {
-                            if res.xbox_texture_backing.as_ref().is_some_and(|b| {
-                                if b.is_destroyed() {
-                                    return false;
-                                }
-                                let mapped = b.map_count.load(Ordering::Acquire) > 0;
-                                let ever_mapped = b.ever_mapped.load(Ordering::Acquire);
-                                let tiled = b.layout.is_tiled();
-                                let eligible = if res.force_full_flush.load(Ordering::Relaxed) {
-                                    mapped
-                                        || ever_mapped
-                                        || is_linear_texture_layout(res.desc.layout)
-                                        || (tiled && b.has_pending_unpopulated())
-                                } else if tiled {
-                                    mapped || ever_mapped || b.has_pending_unpopulated()
-                                } else {
-                                    mapped
-                                        || ever_mapped
-                                        || is_linear_texture_layout(res.desc.layout)
-                                };
-                                eligible && (mapped || res.is_non_writable_xbox_texture())
-                            }) {
-                                self.skipped_clean = self.skipped_clean.saturating_add(1);
-                            }
-                        }
-                        Err(err) => {
-                            if self.first_err.is_none() {
-                                self.first_err = Some(err);
-                            }
-                        }
-                    }
-                } else {
-                    self.record_outcome(res.flush_upload_detailed());
-                }
-            }
-            fn push_inline(
-                &mut self,
-                batch: &mut TextureUploadBatch,
-                backing: &Arc<XboxTextureGuestBacking>,
-                host: &Arc<dyn HostGpu>,
-            ) {
-                match backing.prepare_pending_upload(host, true, None) {
-                    Ok(Some(prepared)) => batch.push(prepared, |r| self.record_chunk(r)),
-                    Ok(None) => self.skipped_clean = self.skipped_clean.saturating_add(1),
-                    Err(err) => {
-                        if self.first_err.is_none() {
-                            self.first_err = Some(err);
-                        }
-                    }
-                }
-            }
         }
+        enum PreparedCandidateOutcome {
+            Prepared(PreparedTextureUpload),
+            SkippedClean,
+            NoOp,
+            Err(GpuError),
+        }
+        let prepare_candidate = |entry: &DeferredXboxEntry| -> PreparedCandidateOutcome {
+            match entry {
+                DeferredXboxEntry::Placed(res) => match res.prepare_xbox_texture_upload() {
+                    Ok(Some(prepared)) => PreparedCandidateOutcome::Prepared(prepared),
+                    Ok(None) => {
+                        if res.xbox_texture_backing.as_ref().is_some_and(|b| {
+                            if b.is_destroyed() {
+                                return false;
+                            }
+                            let mapped = b.map_count.load(Ordering::Acquire) > 0;
+                            let ever_mapped = b.ever_mapped.load(Ordering::Acquire);
+                            let tiled = b.layout.is_tiled();
+                            let eligible = if res.force_full_flush.load(Ordering::Relaxed) {
+                                mapped
+                                    || ever_mapped
+                                    || is_linear_texture_layout(res.desc.layout)
+                                    || (tiled && b.has_pending_unpopulated())
+                            } else if tiled {
+                                mapped || ever_mapped || b.has_pending_unpopulated()
+                            } else {
+                                mapped || ever_mapped || is_linear_texture_layout(res.desc.layout)
+                            };
+                            eligible && (mapped || res.is_non_writable_xbox_texture())
+                        }) {
+                            PreparedCandidateOutcome::SkippedClean
+                        } else {
+                            PreparedCandidateOutcome::NoOp
+                        }
+                    }
+                    Err(err) => PreparedCandidateOutcome::Err(err),
+                },
+                DeferredXboxEntry::Inline(backing, host) => {
+                    match backing.prepare_pending_upload(host, true, None) {
+                        Ok(Some(prepared)) => PreparedCandidateOutcome::Prepared(prepared),
+                        Ok(None) => PreparedCandidateOutcome::SkippedClean,
+                        Err(err) => PreparedCandidateOutcome::Err(err),
+                    }
+                }
+            }
+        };
+
         let mut accum = FlushAccum::default();
-        let mut batch = TextureUploadBatch::new(self.batch_chunk_bytes.load(Ordering::Relaxed));
+        let mut clean_scan_us = 0u64;
+        let mut texture_prepare_us = 0u64;
+        let mut texture_staging_submit_us = 0u64;
+        let mut buffer_sync_us = 0u64;
+
+        let mut hot_buffers: Vec<Arc<ResourceInner>> = Vec::new();
+        let mut texture_candidates: Vec<DeferredXboxEntry> =
+            Vec::with_capacity(inline_snapshot.len());
         for res in snapshot {
-            accum.push_placed(&mut batch, res);
+            if matches!(res.handle, ResourceHandle::Texture { .. }) {
+                texture_candidates.push(DeferredXboxEntry::Placed(res));
+            } else {
+                hot_buffers.push(res);
+            }
         }
         for (backing, host) in inline_snapshot {
-            accum.push_inline(&mut batch, &backing, &host);
+            texture_candidates.push(DeferredXboxEntry::Inline(backing, host));
         }
+
         let pending_budget = self.pending_budget_bytes.load(Ordering::Relaxed);
-        let drain_pending_budgeted = |accum: &mut FlushAccum,
-                                      batch: &mut TextureUploadBatch,
-                                      entries: &[DeferredXboxEntry],
-                                      cursor: &AtomicUsize,
-                                      budget_bytes: u64| {
+        let collect_pending_budgeted = |out: &mut Vec<DeferredXboxEntry>,
+                                        entries: Vec<DeferredXboxEntry>,
+                                        cursor: &AtomicUsize,
+                                        budget_bytes: u64| {
             let total = entries.len();
             if total == 0 {
                 return;
@@ -1354,19 +1402,23 @@ impl UploadTracker {
                 spent_bytes = spent_bytes.saturating_add(entry_bytes);
                 scanned += 1;
                 match entry {
-                    DeferredXboxEntry::Placed(res) => accum.push_placed(batch, Arc::clone(res)),
+                    DeferredXboxEntry::Placed(res) => {
+                        out.push(DeferredXboxEntry::Placed(Arc::clone(res)));
+                    }
                     DeferredXboxEntry::Inline(backing, host) => {
-                        accum.push_inline(batch, backing, host);
+                        out.push(DeferredXboxEntry::Inline(
+                            Arc::clone(backing),
+                            Arc::clone(host),
+                        ));
                     }
                 }
             }
             cursor.store((start + scanned) % total, Ordering::Relaxed);
         };
-        let drain_bounded_count = |accum: &mut FlushAccum,
-                                   batch: &mut TextureUploadBatch,
-                                   entries: &[DeferredXboxEntry],
-                                   cursor: &AtomicUsize,
-                                   budget: usize| {
+        let collect_bounded_count = |out: &mut Vec<DeferredXboxEntry>,
+                                     entries: Vec<DeferredXboxEntry>,
+                                     cursor: &AtomicUsize,
+                                     budget: usize| {
             let total = entries.len();
             if total == 0 {
                 return;
@@ -1379,35 +1431,169 @@ impl UploadTracker {
             };
             for offset in 0..count {
                 match &entries[(start + offset) % total] {
-                    DeferredXboxEntry::Placed(res) => accum.push_placed(batch, Arc::clone(res)),
+                    DeferredXboxEntry::Placed(res) => {
+                        out.push(DeferredXboxEntry::Placed(Arc::clone(res)));
+                    }
                     DeferredXboxEntry::Inline(backing, host) => {
-                        accum.push_inline(batch, backing, host);
+                        out.push(DeferredXboxEntry::Inline(
+                            Arc::clone(backing),
+                            Arc::clone(host),
+                        ));
                     }
                 }
             }
         };
-        drain_pending_budgeted(
-            &mut accum,
-            &mut batch,
-            &pending_tiled_hot,
+        collect_pending_budgeted(
+            &mut texture_candidates,
+            pending_tiled_hot,
             &self.pending_tiled_cursor,
             pending_budget,
         );
-        drain_pending_budgeted(
-            &mut accum,
-            &mut batch,
-            &pending_tiled_cold,
+        collect_pending_budgeted(
+            &mut texture_candidates,
+            pending_tiled_cold,
             &self.cold_pending_tiled_cursor,
             pending_budget,
         );
-        drain_bounded_count(
-            &mut accum,
-            &mut batch,
-            &cold_xbox_textures,
+        collect_bounded_count(
+            &mut texture_candidates,
+            cold_xbox_textures,
             &self.cold_linear_cursor,
             MAX_COLD_LINEAR_SCANS_PER_SUBMIT,
         );
-        batch.flush(|r| accum.record_chunk(r));
+
+        // Flush non-texture Upload/GuestVaSync buffers sequentially.
+        for res in hot_buffers {
+            let buf_started = Instant::now();
+            let outcome = res.flush_upload_detailed();
+            let buf_us = u64::try_from(buf_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            match &outcome {
+                Ok(o) if o.buffers == 0 && o.skipped_clean > 0 => {
+                    clean_scan_us = clean_scan_us.saturating_add(buf_us);
+                }
+                Ok(o) if o.buffers > 0 => {
+                    buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
+                }
+                Err(_) => {
+                    buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
+                }
+                _ => {}
+            }
+            accum.record_outcome(outcome);
+        }
+
+        // Pure-CPU Xbox texture preparation across bounded `std::thread::scope` workers when
+        // work exceeds the count/byte threshold. Workers perform ZERO host calls; staging,
+        // submission, and commit stay strictly on the submit thread in original snapshot order.
+        if !texture_candidates.is_empty() {
+            let total_scan_bytes: u64 = texture_candidates.iter().fold(0u64, |acc, entry| {
+                let bytes = match entry {
+                    DeferredXboxEntry::Placed(res) => res
+                        .xbox_texture_backing
+                        .as_ref()
+                        .map_or(0, |b| b.estimated_prepare_bytes()),
+                    DeferredXboxEntry::Inline(backing, _) => backing.estimated_prepare_bytes(),
+                };
+                acc.saturating_add(bytes)
+            });
+            let available_parallelism = {
+                #[cfg(test)]
+                {
+                    let override_workers = self
+                        .parallel_prepare_worker_override
+                        .load(Ordering::Relaxed);
+                    if override_workers > 0 {
+                        override_workers
+                    } else {
+                        std::thread::available_parallelism().map_or(1, |n| n.get())
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    std::thread::available_parallelism().map_or(1, |n| n.get())
+                }
+            };
+            let worker_count = parallel_texture_prepare_workers(
+                texture_candidates.len(),
+                total_scan_bytes,
+                available_parallelism,
+            );
+
+            let prep_started = Instant::now();
+            let mut outcomes: Vec<PreparedCandidateOutcome> =
+                Vec::with_capacity(texture_candidates.len());
+            if worker_count <= 1 {
+                for entry in &texture_candidates {
+                    outcomes.push(prepare_candidate(entry));
+                }
+            } else {
+                let next_idx = AtomicUsize::new(0);
+                let slots: Vec<Mutex<Option<PreparedCandidateOutcome>>> = (0..texture_candidates
+                    .len())
+                    .map(|_| Mutex::new(None))
+                    .collect();
+                let candidates_ref = &texture_candidates;
+                let next_ref = &next_idx;
+                let slots_ref = &slots;
+                let prepare_ref = &prepare_candidate;
+                std::thread::scope(|s| {
+                    let worker_loop = move || loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= candidates_ref.len() {
+                            break;
+                        }
+                        let outcome = prepare_ref(&candidates_ref[idx]);
+                        *slots_ref[idx].lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome);
+                    };
+                    for _ in 1..worker_count {
+                        s.spawn(worker_loop);
+                    }
+                    worker_loop();
+                });
+                for slot in slots {
+                    let outcome = slot
+                        .into_inner()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .unwrap_or(PreparedCandidateOutcome::NoOp);
+                    outcomes.push(outcome);
+                }
+            }
+            let prep_us = u64::try_from(prep_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let any_prepared = outcomes
+                .iter()
+                .any(|o| matches!(o, PreparedCandidateOutcome::Prepared(_)));
+            if any_prepared {
+                texture_prepare_us = texture_prepare_us.saturating_add(prep_us);
+            } else {
+                clean_scan_us = clean_scan_us.saturating_add(prep_us);
+            }
+
+            let submit_started = Instant::now();
+            let mut batch = TextureUploadBatch::new(self.batch_chunk_bytes.load(Ordering::Relaxed));
+            for outcome in outcomes {
+                match outcome {
+                    PreparedCandidateOutcome::Prepared(prepared) => {
+                        batch.push(prepared, |r| accum.record_chunk(r));
+                    }
+                    PreparedCandidateOutcome::SkippedClean => {
+                        accum.skipped_clean = accum.skipped_clean.saturating_add(1);
+                    }
+                    PreparedCandidateOutcome::NoOp => {}
+                    PreparedCandidateOutcome::Err(err) => {
+                        if accum.first_err.is_none() {
+                            accum.first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            batch.flush(|r| accum.record_chunk(r));
+            if any_prepared {
+                texture_staging_submit_us = texture_staging_submit_us.saturating_add(
+                    u64::try_from(submit_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                );
+            }
+        }
+
         if !cold_guest_va_sync.is_empty() {
             let total = cold_guest_va_sync.len();
             let (start, count) = if total <= MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT {
@@ -1419,9 +1605,22 @@ impl UploadTracker {
                 (raw % total, MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT)
             };
             for offset in 0..count {
-                accum.record_outcome(
-                    cold_guest_va_sync[(start + offset) % total].flush_upload_detailed(),
-                );
+                let buf_started = Instant::now();
+                let outcome = cold_guest_va_sync[(start + offset) % total].flush_upload_detailed();
+                let buf_us = u64::try_from(buf_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                match &outcome {
+                    Ok(o) if o.buffers == 0 && o.skipped_clean > 0 => {
+                        clean_scan_us = clean_scan_us.saturating_add(buf_us);
+                    }
+                    Ok(o) if o.buffers > 0 => {
+                        buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
+                    }
+                    Err(_) => {
+                        buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
+                    }
+                    _ => {}
+                }
+                accum.record_outcome(outcome);
             }
         }
         let FlushAccum {
@@ -1435,13 +1634,20 @@ impl UploadTracker {
         if buffers > 0 || skipped_clean > 0 {
             let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             let total_bytes = shadow_bytes.saturating_add(guest_va_sync_bytes);
-            crate::trace::upload_flush_stats().record_submit_batch(
+            let flush_stats = crate::trace::upload_flush_stats();
+            flush_stats.record_submit_batch(
                 buffers,
                 shadow_bytes,
                 guest_va_sync_bytes,
                 elapsed_us,
                 skipped_clean,
                 largest_single_buffer_bytes,
+            );
+            flush_stats.record_subphase_us(
+                clean_scan_us,
+                texture_prepare_us,
+                texture_staging_submit_us,
+                buffer_sync_us,
             );
             crate::trace::trace_upload_flush(
                 "submit",

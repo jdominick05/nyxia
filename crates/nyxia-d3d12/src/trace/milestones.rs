@@ -1200,6 +1200,16 @@ pub struct UploadFlushStats {
     pub worst_flush_buffers: AtomicU64,
     /// Largest single buffer flushed during the worst-duration flush event.
     pub worst_single_buffer_bytes: AtomicU64,
+    /// Cumulative wall microseconds spent on clean-only upload-flush scans.
+    pub clean_scan_us: AtomicU64,
+    /// Cumulative wall microseconds spent preparing/detiling dirty Xbox UMA textures (measured
+    /// once around the prepare phase, never summed across parallel workers).
+    pub texture_prepare_us: AtomicU64,
+    /// Cumulative wall microseconds spent mapping staging buffers and submitting texture upload
+    /// batches.
+    pub texture_staging_submit_us: AtomicU64,
+    /// Cumulative wall microseconds spent synchronizing shadow and `GuestVaSync` upload buffers.
+    pub buffer_sync_us: AtomicU64,
 }
 
 /// Plain-data snapshot of [`UploadFlushStats`].
@@ -1224,6 +1234,10 @@ pub struct UploadFlushSnapshot {
     pub worst_flush_bytes: u64,
     pub worst_flush_buffers: u64,
     pub worst_single_buffer_bytes: u64,
+    pub clean_scan_us: u64,
+    pub texture_prepare_us: u64,
+    pub texture_staging_submit_us: u64,
+    pub buffer_sync_us: u64,
 }
 
 impl UploadFlushSnapshot {
@@ -1309,6 +1323,14 @@ impl UploadFlushSnapshot {
             } else {
                 0
             },
+            clean_scan_us: self.clean_scan_us.saturating_sub(baseline.clean_scan_us),
+            texture_prepare_us: self
+                .texture_prepare_us
+                .saturating_sub(baseline.texture_prepare_us),
+            texture_staging_submit_us: self
+                .texture_staging_submit_us
+                .saturating_sub(baseline.texture_staging_submit_us),
+            buffer_sync_us: self.buffer_sync_us.saturating_sub(baseline.buffer_sync_us),
         }
     }
 }
@@ -1344,6 +1366,10 @@ impl UploadFlushStats {
             worst_flush_bytes: AtomicU64::new(0),
             worst_flush_buffers: AtomicU64::new(0),
             worst_single_buffer_bytes: AtomicU64::new(0),
+            clean_scan_us: AtomicU64::new(0),
+            texture_prepare_us: AtomicU64::new(0),
+            texture_staging_submit_us: AtomicU64::new(0),
+            buffer_sync_us: AtomicU64::new(0),
         }
     }
 
@@ -1377,6 +1403,10 @@ impl UploadFlushStats {
             worst_flush_bytes: self.worst_flush_bytes.load(Ordering::Relaxed),
             worst_flush_buffers: self.worst_flush_buffers.load(Ordering::Relaxed),
             worst_single_buffer_bytes: self.worst_single_buffer_bytes.load(Ordering::Relaxed),
+            clean_scan_us: self.clean_scan_us.load(Ordering::Relaxed),
+            texture_prepare_us: self.texture_prepare_us.load(Ordering::Relaxed),
+            texture_staging_submit_us: self.texture_staging_submit_us.load(Ordering::Relaxed),
+            buffer_sync_us: self.buffer_sync_us.load(Ordering::Relaxed),
         }
     }
 
@@ -1404,6 +1434,10 @@ impl UploadFlushStats {
         self.worst_flush_bytes.store(0, Ordering::Relaxed);
         self.worst_flush_buffers.store(0, Ordering::Relaxed);
         self.worst_single_buffer_bytes.store(0, Ordering::Relaxed);
+        self.clean_scan_us.store(0, Ordering::Relaxed);
+        self.texture_prepare_us.store(0, Ordering::Relaxed);
+        self.texture_staging_submit_us.store(0, Ordering::Relaxed);
+        self.buffer_sync_us.store(0, Ordering::Relaxed);
     }
 
     fn update_worst_offender(
@@ -1516,6 +1550,32 @@ impl UploadFlushStats {
             largest_single_buffer_bytes,
         );
     }
+
+    /// Accumulate wall-clock sub-phase durations (microseconds) for an upload-flush operation.
+    pub fn record_subphase_us(
+        &self,
+        clean_scan_us: u64,
+        texture_prepare_us: u64,
+        texture_staging_submit_us: u64,
+        buffer_sync_us: u64,
+    ) {
+        if clean_scan_us > 0 {
+            self.clean_scan_us
+                .fetch_add(clean_scan_us, Ordering::Relaxed);
+        }
+        if texture_prepare_us > 0 {
+            self.texture_prepare_us
+                .fetch_add(texture_prepare_us, Ordering::Relaxed);
+        }
+        if texture_staging_submit_us > 0 {
+            self.texture_staging_submit_us
+                .fetch_add(texture_staging_submit_us, Ordering::Relaxed);
+        }
+        if buffer_sync_us > 0 {
+            self.buffer_sync_us
+                .fetch_add(buffer_sync_us, Ordering::Relaxed);
+        }
+    }
 }
 
 static UPLOAD_FLUSH_STATS: UploadFlushStats = UploadFlushStats::new();
@@ -1542,13 +1602,17 @@ pub fn reset_upload_flush_stats() {
 #[must_use]
 pub fn format_upload_flush_summary(snap: &UploadFlushSnapshot) -> String {
     format!(
-        "calls(total={}, submit={}, unmap={}) us(total={}, submit={}, unmap={}) buffers={} bytes(total={}, shadow={}, guest_va_sync={}) skipped_clean={} buckets(<100us={}, 100us..1ms={}, 1ms..10ms={}, 10ms..100ms={}, 100ms..500ms={}, >=500ms={}) worst(us={}, bytes={}, buffers={}, largest_buf_bytes={})",
+        "calls(total={}, submit={}, unmap={}) us(total={}, submit={}, unmap={}) phases_us(clean_scan={}, tex_prepare={}, tex_submit={}, buffer_sync={}) buffers={} bytes(total={}, shadow={}, guest_va_sync={}) skipped_clean={} buckets(<100us={}, 100us..1ms={}, 1ms..10ms={}, 10ms..100ms={}, 100ms..500ms={}, >=500ms={}) worst(us={}, bytes={}, buffers={}, largest_buf_bytes={})",
         snap.upload_flush_calls,
         snap.submit_flush_calls,
         snap.unmap_flush_calls,
         snap.upload_flush_us,
         snap.submit_flush_us,
         snap.unmap_flush_us,
+        snap.clean_scan_us,
+        snap.texture_prepare_us,
+        snap.texture_staging_submit_us,
+        snap.buffer_sync_us,
         snap.upload_flush_buffers,
         snap.upload_flush_bytes,
         snap.shadow_bytes,

@@ -122,6 +122,20 @@ pub(crate) struct UploadFlushSummary {
     /// Largest single buffer flushed during the worst-duration flush event (`0` if baseline not exceeded).
     #[serde(default)]
     pub(crate) worst_single_buffer_bytes: u64,
+    /// Cumulative wall microseconds spent on clean-only upload-flush scans.
+    #[serde(default)]
+    pub(crate) clean_scan_us: u64,
+    /// Cumulative wall microseconds spent preparing/detiling dirty Xbox UMA textures (measured
+    /// once around the prepare phase, never summed across parallel workers).
+    #[serde(default)]
+    pub(crate) texture_prepare_us: u64,
+    /// Cumulative wall microseconds spent mapping staging buffers and submitting texture upload
+    /// batches.
+    #[serde(default)]
+    pub(crate) texture_staging_submit_us: u64,
+    /// Cumulative wall microseconds spent synchronizing shadow and `GuestVaSync` upload buffers.
+    #[serde(default)]
+    pub(crate) buffer_sync_us: u64,
 }
 
 /// Guest resource lifecycle, live/peak residency, and CPU shadow duplication profile.

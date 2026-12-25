@@ -1923,13 +1923,8 @@ fn static_unmapped_tiled_texture_skips_last_flushed_until_mapped() {
     let tiled_backing = Arc::clone(res_tiled.state.inner.xbox_texture_backing.as_ref().unwrap());
     assert!(tiled_backing.upload_initial_or_mark_pending(&host, true, true) > 0);
     assert!(
-        tiled_backing
-            .upload_state
-            .lock()
-            .unwrap()
-            .last_flushed
-            .is_none(),
-        "static unmapped tiled texture must not allocate last_flushed"
+        !tiled_backing.has_last_flushed(),
+        "static unmapped tiled texture must not allocate a baseline"
     );
 
     // Linear texture STILL allocates last_flushed for dirty tracking.
@@ -1983,12 +1978,8 @@ fn static_unmapped_tiled_texture_skips_last_flushed_until_mapped() {
     let uploaded = tiled_backing.upload_dirty_subresources(&host).unwrap();
     assert_eq!(uploaded, (32 * 32 * 4) as u64);
     assert!(
-        tiled_backing
-            .upload_state
-            .lock()
-            .unwrap()
-            .last_flushed
-            .is_some()
+        tiled_backing.has_raw_tiled_baseline() && !tiled_backing.has_detiled_last_flushed(),
+        "mapped tiled texture must populate raw_tiled_baseline without duplicating detiled last_flushed"
     );
     {
         let st = state.lock().unwrap();
@@ -3793,7 +3784,7 @@ fn ever_mapped_tiled_texture_demotes_when_unmapped_keeps_snapshot_and_repromotes
                 .as_ref()
                 .unwrap();
             assert_eq!(b.clean_submit_streak(), 0);
-            assert!(b.upload_state.lock().unwrap().last_flushed.is_some());
+            assert!(b.has_raw_tiled_baseline() && !b.has_detiled_last_flushed());
             break;
         }
     }

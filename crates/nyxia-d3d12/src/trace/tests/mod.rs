@@ -1338,6 +1338,8 @@ fn upload_flush_stats_accumulate_peak_delta_and_format() {
     stats.record_submit_batch(2, 4096, 1024, 15, 1, 4096);
     stats.record_submit_batch(1, 0, 8192, 9, 3, 8192);
     stats.record_unmap_flush(1, 256, 0, 4, 2, 256);
+    stats.record_subphase_us(5, 11, 7, 5);
+    stats.record_subphase_us(2, 3, 1, 4);
 
     let snap = stats.snapshot();
     assert_eq!(snap.upload_flush_calls, 3);
@@ -1359,6 +1361,10 @@ fn upload_flush_stats_accumulate_peak_delta_and_format() {
     assert_eq!(snap.worst_flush_bytes, 5120);
     assert_eq!(snap.worst_flush_buffers, 2);
     assert_eq!(snap.worst_single_buffer_bytes, 4096);
+    assert_eq!(snap.clean_scan_us, 7);
+    assert_eq!(snap.texture_prepare_us, 14);
+    assert_eq!(snap.texture_staging_submit_us, 8);
+    assert_eq!(snap.buffer_sync_us, 9);
 
     let base = UploadFlushSnapshot {
         upload_flush_calls: 1,
@@ -1380,6 +1386,10 @@ fn upload_flush_stats_accumulate_peak_delta_and_format() {
         worst_flush_bytes: 5120,
         worst_flush_buffers: 2,
         worst_single_buffer_bytes: 4096,
+        clean_scan_us: 5,
+        texture_prepare_us: 11,
+        texture_staging_submit_us: 10,
+        buffer_sync_us: 4,
     };
     let delta = snap.saturating_sub(base);
     assert_eq!(delta.upload_flush_calls, 2);
@@ -1401,6 +1411,16 @@ fn upload_flush_stats_accumulate_peak_delta_and_format() {
     assert_eq!(delta.worst_flush_bytes, 0);
     assert_eq!(delta.worst_flush_buffers, 0);
     assert_eq!(delta.worst_single_buffer_bytes, 0);
+    assert_eq!(delta.clean_scan_us, 2);
+    assert_eq!(delta.texture_prepare_us, 3);
+    assert_eq!(delta.texture_staging_submit_us, 0);
+    assert_eq!(delta.buffer_sync_us, 5);
+
+    let summary = format_upload_flush_summary(&snap);
+    assert!(
+        summary.contains("phases_us(clean_scan=7, tex_prepare=14, tex_submit=8, buffer_sync=9)")
+    );
+    assert!(!summary.contains("0x"));
 
     let line = format_upload_flush_trace("submit", 2, 8192, 4096, 4096, 1, 7);
     assert_eq!(
