@@ -566,6 +566,8 @@ fn d3d_context_builder_composes_and_committed_resource_calls_title_hooks() {
 struct CountingMockHost {
     inner: gantry_host_api::mock::MockHost,
     features_override: Option<gantry_host_api::device::Features>,
+    device_memory_budget_override: Option<u64>,
+    memory_budget_usage_override: Option<gantry_host_api::device::MemoryBudgetUsage>,
     wait_idle_calls: Arc<AtomicUsize>,
     events: Arc<Mutex<Vec<&'static str>>>,
     dropped: Arc<AtomicBool>,
@@ -578,6 +580,8 @@ impl CountingMockHost {
         let host: Arc<dyn HostGpu> = Arc::new(Self {
             inner: gantry_host_api::mock::MockHost::new(),
             features_override: None,
+            device_memory_budget_override: None,
+            memory_budget_usage_override: None,
             wait_idle_calls: Arc::clone(&wait_idle_calls),
             events: Arc::new(Mutex::new(Vec::new())),
             dropped: Arc::clone(&dropped),
@@ -591,6 +595,8 @@ impl CountingMockHost {
         Arc::new(Self {
             inner: gantry_host_api::mock::MockHost::new(),
             features_override: Some(features),
+            device_memory_budget_override: None,
+            memory_budget_usage_override: None,
             wait_idle_calls: Arc::new(AtomicUsize::new(0)),
             events: Arc::new(Mutex::new(Vec::new())),
             dropped: Arc::new(AtomicBool::new(false)),
@@ -604,11 +610,28 @@ impl CountingMockHost {
         let host: Arc<dyn HostGpu> = Arc::new(Self {
             inner: gantry_host_api::mock::MockHost::new(),
             features_override: Some(features),
+            device_memory_budget_override: None,
+            memory_budget_usage_override: None,
             wait_idle_calls: Arc::new(AtomicUsize::new(0)),
             events: Arc::clone(&events),
             dropped: Arc::new(AtomicBool::new(false)),
         });
         (host, events)
+    }
+
+    fn create_with_memory_telemetry(
+        device_memory_budget: u64,
+        memory_budget_usage: Option<gantry_host_api::device::MemoryBudgetUsage>,
+    ) -> Arc<dyn HostGpu> {
+        Arc::new(Self {
+            inner: gantry_host_api::mock::MockHost::new(),
+            features_override: None,
+            device_memory_budget_override: Some(device_memory_budget),
+            memory_budget_usage_override: memory_budget_usage,
+            wait_idle_calls: Arc::new(AtomicUsize::new(0)),
+            events: Arc::new(Mutex::new(Vec::new())),
+            dropped: Arc::new(AtomicBool::new(false)),
+        })
     }
 }
 
@@ -623,12 +646,20 @@ impl HostGpu for CountingMockHost {
         self.inner.adapter_info()
     }
     fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
-        self.inner.device_info()
+        let mut info = self.inner.device_info();
+        if let Some(budget) = self.device_memory_budget_override {
+            info.memory_budget = budget;
+        }
+        info
     }
     fn features(&self) -> &gantry_host_api::device::Features {
         self.features_override
             .as_ref()
             .unwrap_or_else(|| self.inner.features())
+    }
+    fn memory_budget_usage(&self) -> Option<gantry_host_api::device::MemoryBudgetUsage> {
+        self.memory_budget_usage_override
+            .or_else(|| self.inner.memory_budget_usage())
     }
     fn create_buffer(
         &self,
@@ -1342,6 +1373,7 @@ fn launch_session_stop_revokes_session_host_without_blocking() {
         audio_muted: Arc::new(AtomicBool::new(false)),
         audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
         session_host: Arc::clone(&slot),
+        kernel: Arc::new(Mutex::new(None)),
         shader_cache: Arc::new(Mutex::new(None)),
         cache_savers: CacheSaverSlots::new(),
         telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
@@ -1387,6 +1419,7 @@ fn launch_session_audio_volume_mute_and_pause_helpers() {
         audio_muted: Arc::new(AtomicBool::new(false)),
         audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
         session_host,
+        kernel: Arc::new(Mutex::new(None)),
         shader_cache: Arc::new(Mutex::new(None)),
         cache_savers: CacheSaverSlots::new(),
         telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
@@ -1679,6 +1712,7 @@ fn launch_session_stop_drops_native_presenter_before_host_revocation_and_signals
         audio_muted: Arc::new(AtomicBool::new(false)),
         audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
         session_host: Arc::clone(&slot),
+        kernel: Arc::new(Mutex::new(None)),
         shader_cache: Arc::new(Mutex::new(None)),
         cache_savers: CacheSaverSlots::new(),
         telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
@@ -1817,6 +1851,7 @@ fn launch_session_stop_flushes_caches_once_when_worker_stays_blocked() {
         audio_muted: Arc::new(AtomicBool::new(false)),
         audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
         session_host: Arc::clone(&slot),
+        kernel: Arc::new(Mutex::new(None)),
         shader_cache: Arc::new(Mutex::new(Some(Arc::clone(&shader_cache)))),
         cache_savers: Arc::clone(&cache_savers),
         telemetry: Arc::clone(&telemetry),
@@ -1962,6 +1997,7 @@ fn launch_session_stop_native_with_savers_blocks_flush_caches_until_host_release
         audio_muted: Arc::new(AtomicBool::new(false)),
         audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
         session_host: Arc::clone(&slot),
+        kernel: Arc::new(Mutex::new(None)),
         shader_cache: Arc::new(Mutex::new(None)),
         cache_savers: Arc::clone(&cache_savers),
         telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
@@ -4671,4 +4707,126 @@ fn tracked_presenter_host_forwards_timestamp_query_methods() {
     assert_eq!(spy.wrote.load(Ordering::Acquire), 2);
     assert_eq!(spy.resolved.load(Ordering::Acquire), 1);
     assert_eq!(spy.destroyed.load(Ordering::Acquire), 1);
+}
+
+fn empty_test_launch_session() -> LaunchSession {
+    LaunchSession {
+        title_name: "HUD Telemetry Test".to_string(),
+        frame_sink: Arc::new(FrameSink::new()),
+        input_target: Arc::new(Mutex::new(None)),
+        logs: Arc::new(Mutex::new(Vec::new())),
+        state: Arc::new(Mutex::new(RuntimeState::Stopped)),
+        validation_errors: Arc::new(AtomicUsize::new(0)),
+        frame_cap: Arc::new(AtomicU8::new(frame_cap_to_u8(FrameCapMode::Fps60))),
+        demo3d_settings: None,
+        bench_settings: None,
+        bench_paused: None,
+        audio_muted: Arc::new(AtomicBool::new(false)),
+        audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        session_host: Arc::new(Mutex::new(None)),
+        kernel: Arc::new(Mutex::new(None)),
+        shader_cache: Arc::new(Mutex::new(None)),
+        cache_savers: CacheSaverSlots::new(),
+        telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
+        native_presenter: Arc::new(Mutex::new(None)),
+        native_presenter_dropped: Arc::new(AtomicBool::new(true)),
+        native_presenter_attached: Arc::new(AtomicBool::new(false)),
+        native_present_fallback: Arc::new(Mutex::new(None)),
+        native_teardown_done: Arc::new(AtomicBool::new(false)),
+        capture_first_nonblack: false,
+        stop_initiated: AtomicBool::new(false),
+        session_started_at: Instant::now(),
+        high_res_timer: None,
+        audio_stream: None,
+        join_handle: None,
+    }
+}
+
+#[test]
+fn launch_session_vram_accessors_forward_live_fallback_and_revocation() {
+    use gantry_host_api::device::MemoryBudgetUsage;
+
+    let session = empty_test_launch_session();
+    assert_eq!(session.memory_budget_usage(), None);
+    assert_eq!(session.device_memory_budget(), None);
+
+    // Live VK_EXT_memory_budget + non-zero DeviceInfo fallback
+    let expected_live = MemoryBudgetUsage {
+        device_local_usage: 512 * 1024 * 1024,
+        device_local_budget: 8 * 1024 * 1024 * 1024,
+    };
+    let live_host = Arc::new(SessionHostGpu::new(
+        CountingMockHost::create_with_memory_telemetry(4 * 1024 * 1024 * 1024, Some(expected_live)),
+    ));
+    *session.session_host.lock().unwrap() = Some(Arc::clone(&live_host));
+    assert_eq!(session.memory_budget_usage(), Some(expected_live));
+    assert_eq!(session.device_memory_budget(), Some(4 * 1024 * 1024 * 1024));
+
+    // Revoking SessionHostGpu makes live memory_budget_usage return None while cached
+    // DeviceInfo::memory_budget stays safe and non-panicking.
+    assert!(live_host.shutdown());
+    assert_eq!(session.memory_budget_usage(), None);
+    assert_eq!(session.device_memory_budget(), Some(4 * 1024 * 1024 * 1024));
+
+    // Host without live budget and with zero static DeviceInfo budget -> both None.
+    let zero_host = Arc::new(SessionHostGpu::new(
+        CountingMockHost::create_with_memory_telemetry(0, None),
+    ));
+    *session.session_host.lock().unwrap() = Some(zero_host);
+    assert_eq!(session.memory_budget_usage(), None);
+    assert_eq!(session.device_memory_budget(), None);
+}
+
+#[test]
+fn launch_session_guest_faults_reads_live_kernel_and_preserves_teardown_count() {
+    let tmp = TempDir::new("guest-faults-accessor").unwrap();
+    let vfs: Arc<dyn TitleVfs> = Arc::new(LooseDirVfs::open(tmp.path()).unwrap());
+    let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn HostClock> = Arc::from(default_clock());
+    let kernel = KernelContext::new(vfs, mem, clock);
+
+    let session = empty_test_launch_session();
+    assert_eq!(session.guest_faults(), None);
+
+    *session.kernel.lock().unwrap() = Some(Arc::downgrade(&kernel));
+    assert_eq!(session.guest_faults(), Some(0));
+
+    // Weak reference on LaunchSession must not keep KernelContext alive.
+    let weak_check = Arc::downgrade(&kernel);
+    drop(kernel);
+    assert!(weak_check.upgrade().is_none());
+    assert_eq!(session.guest_faults(), None);
+
+    // Recorded teardown count in telemetry is preserved after KernelContext drops.
+    session.telemetry.lock().unwrap().worker_fault_count = Some(3);
+    assert_eq!(session.guest_faults(), Some(3));
+}
+
+#[test]
+fn launch_session_gpu_frame_ms_returns_none_when_detached_or_unsupported() {
+    let session = empty_test_launch_session();
+    assert_eq!(session.gpu_frame_ms(), None);
+
+    // Attached presenter on a host with single_plane_swapchain=true and timestamps=false -> None.
+    let (mock_host, _events) = CountingMockHost::create_with_swapchain();
+    let session_host = Arc::new(SessionHostGpu::new(mock_host));
+    let presenter_dropped = Arc::new(AtomicBool::new(false));
+    let tracked_host: Arc<dyn HostGpu> = Arc::new(TrackedPresenterHost {
+        inner: session_host,
+        dropped: Arc::clone(&presenter_dropped),
+    });
+    let target = NativeWindowTarget {
+        hwnd: 0x5540,
+        hinstance: 0x1000,
+        initial_width: 640,
+        initial_height: 360,
+    };
+    let (presenter, _) = try_create_native_presenter(tracked_host, target, FrameCapMode::Fps60)
+        .expect("presenter created");
+    *session.native_presenter.lock().unwrap() = Some(Arc::downgrade(&presenter));
+    assert_eq!(session.gpu_frame_ms(), None);
+
+    drop(presenter);
+    assert!(presenter_dropped.load(Ordering::Acquire));
+    assert_eq!(session.gpu_frame_ms(), None);
 }
