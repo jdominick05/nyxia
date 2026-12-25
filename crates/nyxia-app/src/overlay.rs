@@ -1203,12 +1203,12 @@ pub fn format_compilation_pill_host_detail(created_in_burst: u64, total_created:
     format!("+{created_in_burst} {noun} created · {total_created} total")
 }
 
-/// Detail lines for the compilation pill, one per counter that has activity.
+/// Detail lines for the compilation pill, one per counter that advanced in the current burst.
 ///
-/// The prepared-PSO line is included only once a PSO has been prepared this session, and the
-/// host line only once the host has created a pipeline, so a purely host-driven pill never shows
-/// `+0 PSOs prepared` and a deferred pill never shows `+0 host pipelines created`. The two counts
-/// are never summed.
+/// The prepared-PSO line is included only when `psos_in_burst > 0`, and the host line only when
+/// `host_in_burst > 0`, so a host-driven burst after startup never shows `+0 PSOs prepared`, a
+/// deferred burst never shows `+0 host pipelines created`, and an in-flight compile with no
+/// completions yet shows no detail lines. The two counts are never summed.
 #[must_use]
 pub fn compilation_pill_detail_lines(
     psos_in_burst: u64,
@@ -1217,10 +1217,10 @@ pub fn compilation_pill_detail_lines(
     host_total: u64,
 ) -> Vec<String> {
     let mut lines = Vec::with_capacity(2);
-    if psos_in_burst > 0 || psos_total > 0 {
+    if psos_in_burst > 0 {
         lines.push(format_compilation_pill_detail(psos_in_burst, psos_total));
     }
-    if host_in_burst > 0 || host_total > 0 {
+    if host_in_burst > 0 {
         lines.push(format_compilation_pill_host_detail(
             host_in_burst,
             host_total,
@@ -1231,11 +1231,11 @@ pub fn compilation_pill_detail_lines(
 
 /// Render the live bottom-left shader compilation pill.
 ///
-/// Unlike [`render_toast`] it has no fixed expiry: the caller shows it for exactly as long as
-/// the compilation tracker reports activity plus its idle grace. The count reflects completed
-/// creations (there is no in-flight gauge), so it is labelled "prepared"/"created", never "in
-/// flight". Prepared PSOs and host pipelines are shown on separate lines and never summed; the
-/// host line is omitted until the host has created any pipeline (deferred pipelines).
+/// Unlike [`render_toast`] it has no fixed expiry: the caller shows it for as long as compilation
+/// is in flight or within the tracker's idle grace, using a single calm dark-slate translucent
+/// palette and `"Compiling shaders…"` headline throughout its entire display life (including
+/// fade-out). The numeric lines reflect completed creations (`prepared`/`created`), kept on
+/// separate lines and omitted whenever a counter's burst delta is zero.
 pub(crate) fn render_compilation_pill(
     ctx: &egui::Context,
     session_id: u64,
@@ -1248,32 +1248,12 @@ pub(crate) fn render_compilation_pill(
     }
 
     let time_secs = ctx.input(|i| i.time);
-    let (fill_base, border_base, headline_base, detail_base, bar_fill_base, bar_track_base) =
-        if pill.active {
-            (
-                Color32::from_rgba_unmultiplied(12, 16, 22, 208),
-                palette.accent,
-                Color32::from_rgb(238, 243, 248),
-                palette.text_muted,
-                palette.accent,
-                Color32::from_rgba_unmultiplied(156, 168, 186, 40),
-            )
-        } else {
-            let ok_bg = Color32::from_rgba_unmultiplied(
-                palette.badge_ok_bg.r(),
-                palette.badge_ok_bg.g(),
-                palette.badge_ok_bg.b(),
-                220,
-            );
-            (
-                ok_bg,
-                palette.badge_ok_fg,
-                palette.badge_ok_fg,
-                palette.text_secondary,
-                palette.badge_ok_fg,
-                Color32::from_rgba_unmultiplied(156, 168, 186, 36),
-            )
-        };
+    let fill_base = Color32::from_rgba_unmultiplied(12, 16, 22, 208);
+    let border_base = palette.accent;
+    let headline_base = Color32::from_rgb(238, 243, 248);
+    let detail_base = Color32::from_rgb(156, 168, 186);
+    let bar_fill_base = palette.accent;
+    let bar_track_base = Color32::from_rgba_unmultiplied(156, 168, 186, 40);
 
     let fill = scale_color_alpha(fill_base, alpha);
     let border = scale_color_alpha(border_base, alpha);
@@ -1282,26 +1262,16 @@ pub(crate) fn render_compilation_pill(
     let bar_fill = scale_color_alpha(bar_fill_base, alpha);
     let bar_track = scale_color_alpha(bar_track_base, alpha);
 
-    let dot_color = if pill.active {
-        let pulse = 0.55 + 0.45 * (0.5 + 0.5 * (time_secs * 5.0).sin()) as f32;
-        scale_color_alpha(palette.accent_bright, alpha * pulse)
-    } else {
-        scale_color_alpha(palette.badge_ok_fg, alpha)
-    };
+    let pulse = 0.55 + 0.45 * (0.5 + 0.5 * (time_secs * 5.0).sin()) as f32;
+    let dot_color = scale_color_alpha(palette.accent_bright, alpha * pulse);
     let rate_color = scale_color_alpha(palette.accent_bright, alpha);
-    let headline = if pill.active {
-        "Compiling shaders…"
-    } else {
-        "Shaders ready"
-    };
+    let headline = "Compiling shaders…";
     let rate_suffix = if pill.active {
         format_pill_rate_suffix(pill.psos_per_sec)
     } else {
         None
     };
-    let sweep = pill
-        .active
-        .then(|| indeterminate_sweep_span(time_secs, 0.34));
+    let sweep = Some(indeterminate_sweep_span(time_secs, 0.34));
 
     Area::new(egui::Id::unique(("nyxia_compilation_pill", session_id)))
         .order(Order::Tooltip)
@@ -1378,17 +1348,28 @@ mod tests {
     }
 
     #[test]
-    fn pill_detail_lines_omit_zero_counters_and_never_sum() {
-        // Host-driven pill: no `+0 PSOs prepared` line.
+    fn pill_detail_lines_omit_zero_burst_counters_and_never_sum() {
+        // Host-driven pill: no `+0 PSOs prepared` line even when `psos_total > 0` from startup.
         assert_eq!(
             compilation_pill_detail_lines(0, 0, 3, 9),
             vec!["+3 host pipelines created \u{b7} 9 total".to_string()]
         );
-        // Deferred (PSO-driven) pill: no `+0 host pipelines created` line.
+        assert_eq!(
+            compilation_pill_detail_lines(0, 120, 3, 9),
+            vec!["+3 host pipelines created \u{b7} 9 total".to_string()]
+        );
+        // Deferred (PSO-driven) pill: no `+0 host pipelines created` even when `host_total > 0`.
         assert_eq!(
             compilation_pill_detail_lines(12, 40, 0, 0),
             vec!["+12 PSOs prepared \u{b7} 40 total".to_string()]
         );
+        assert_eq!(
+            compilation_pill_detail_lines(12, 40, 0, 18),
+            vec!["+12 PSOs prepared \u{b7} 40 total".to_string()]
+        );
+        // In-flight compile with nonzero prior session totals but 0 completed in the current burst:
+        // emit NO `+0` lines.
+        assert!(compilation_pill_detail_lines(0, 50, 0, 12).is_empty());
         // Both active: two separate lines, each with its own number.
         let both = compilation_pill_detail_lines(12, 40, 3, 9);
         assert_eq!(both.len(), 2);
@@ -1688,6 +1669,18 @@ mod tests {
         }
     }
 
+    fn collect_rect_shapes(shape: &egui::Shape, out: &mut Vec<(egui::Rect, Color32)>) {
+        match shape {
+            egui::Shape::Rect(r) => out.push((r.rect, r.fill)),
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_rect_shapes(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[test]
     fn render_compilation_pill_renders_active_settling_and_faded_states() {
         let ctx = egui::Context::default();
@@ -1748,8 +1741,10 @@ mod tests {
             "unexpected pill width: {max_shape_w}"
         );
 
-        // Settling pill mid-fade (both dark and light themes).
-        let settling_pill = CompilationPillState {
+        // Fading pill mid-fade (both dark and light themes): keeps the same calm dark-slate
+        // "Compiling shaders…" treatment and NEVER flashes green "Shaders ready", while omitting
+        // the stale throughput suffix.
+        let fading_pill = CompilationPillState {
             active: false,
             fade_alpha: 0.5,
             ..active_pill
@@ -1757,6 +1752,7 @@ mod tests {
         for (idx, theme_id) in [
             crate::theme::ThemeId::EmeraldDark,
             crate::theme::ThemeId::EmeraldLight,
+            crate::theme::ThemeId::BlueDark,
         ]
         .into_iter()
         .enumerate()
@@ -1764,24 +1760,63 @@ mod tests {
             let pal = theme_id.palette();
             let sid = 10 + idx as u64;
             let mut warm = ctx.run_pass(raw_input.clone(), |c| {
-                render_compilation_pill(c, sid, &pal, &settling_pill);
+                render_compilation_pill(c, sid, &pal, &fading_pill);
             });
             warm.textures_delta.clear();
-            let mut settling_out = ctx.run_pass(raw_input.clone(), |c| {
-                render_compilation_pill(c, sid, &pal, &settling_pill);
+            let mut fading_out = ctx.run_pass(raw_input.clone(), |c| {
+                render_compilation_pill(c, sid, &pal, &fading_pill);
             });
-            settling_out.textures_delta.clear();
+            fading_out.textures_delta.clear();
             let mut s_texts = Vec::new();
-            for clipped in &settling_out.shapes {
+            for clipped in &fading_out.shapes {
                 collect_shape_texts(&clipped.shape, &mut s_texts);
             }
             let joined = s_texts.join("\n");
             assert!(
-                joined.contains("Shaders ready"),
-                "missing `Shaders ready` for {theme_id:?}:\n{joined}"
+                joined.contains("Compiling shaders…"),
+                "missing calm `Compiling shaders…` during fade for {theme_id:?}:\n{joined}"
+            );
+            assert!(
+                !joined.contains("Shaders ready"),
+                "must never flash `Shaders ready` for {theme_id:?}:\n{joined}"
             );
             assert!(!joined.contains("· 18.4/s"));
             assert!(!joined.contains('✓'));
+            // Verify fading pill keeps the calm dark-slate fill (never green badge_ok_bg) and
+            // retains the narrower indeterminate sweep rather than filling the full track solidly.
+            let mut rects = Vec::new();
+            for clipped in &fading_out.shapes {
+                collect_rect_shapes(&clipped.shape, &mut rects);
+            }
+            let pill_bg = rects
+                .iter()
+                .filter(|(r, c)| r.height() > 10.0 && c.a() > 0)
+                .max_by(|(a, _), (b, _)| a.width().total_cmp(&b.width()))
+                .map(|(_, c)| *c)
+                .expect("fading pill background rect");
+            assert!(
+                pill_bg.r() <= pill_bg.g() && pill_bg.g() <= pill_bg.b(),
+                "fading pill background must stay dark-slate (not green badge_ok_bg) for {theme_id:?}: {pill_bg:?}"
+            );
+            assert!(
+                pill_bg.a() < 208,
+                "fading pill background alpha must be reduced at fade_alpha=0.5 for {theme_id:?}: {pill_bg:?}"
+            );
+            let bar_rects: Vec<egui::Rect> = rects
+                .iter()
+                .filter(|(r, _)| (r.height() - 3.0).abs() < 0.25)
+                .map(|(r, _)| *r)
+                .collect();
+            assert_eq!(
+                bar_rects.len(),
+                2,
+                "expected track + sweep bar rects for {theme_id:?}"
+            );
+            assert!(
+                bar_rects[1].width() < bar_rects[0].width() * 0.5,
+                "fading bar must stay an indeterminate sweep, not a solid full bar ({:?})",
+                bar_rects
+            );
         }
 
         // Zero fade_alpha emits no shapes.
