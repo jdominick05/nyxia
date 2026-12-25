@@ -78,7 +78,11 @@ pub fn show_launch_viewports(
 
     let icon = Arc::new(artwork::build_nx_window_icon(env.palette));
     let single_window = title_windows.len() == 1;
-    let palette = env.palette;
+    // All in-game viewport surfaces (Shift+Tab overlay, F3 HUD, startup screen, compilation pill,
+    // toast, and native overlay layers) render over dark backdrops, so derive the paired dark
+    // palette even when the launcher is using a Light theme.
+    let overlay_palette = env.palette.for_dark_overlay();
+    let palette = &overlay_palette;
     let mut claimed_parents: Vec<usize> = title_windows
         .iter()
         .filter_map(|w| w.native_surface.as_ref()?.parent_hwnd())

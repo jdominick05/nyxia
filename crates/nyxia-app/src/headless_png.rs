@@ -174,6 +174,19 @@ pub fn render_showcase_rgba(tab: Tab, theme_id: ThemeId, width: usize, height: u
 
 fn render_app_rgba(app: &mut NyxiaApp, width: usize, height: usize) -> Vec<u8> {
     let bg = app.palette().bg_canvas.to_array();
+    render_egui_closure_rgba(width, height, bg, 0.0, |c| app.render_ui(c))
+}
+
+/// Deterministically render an arbitrary `egui` UI closure into a tight `width * height * 4` RGBA8
+/// buffer using the pure-Rust software rasterizer (shared by showcase goldens and visual tests).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn render_egui_closure_rgba(
+    width: usize,
+    height: usize,
+    bg: [u8; 4],
+    time_secs: f64,
+    mut render: impl FnMut(&Context),
+) -> Vec<u8> {
     let ctx = Context::default();
     let mut textures: HashMap<TextureId, TextureBuffer> = HashMap::new();
     let pixels_per_point = 1.0f32;
@@ -186,13 +199,13 @@ fn render_app_rgba(app: &mut NyxiaApp, width: usize, height: usize) -> Vec<u8> {
                 Pos2::ZERO,
                 Vec2::new(width as f32, height as f32),
             )),
-            time: Some(0.0),
+            time: Some(time_secs),
             predicted_dt: 1.0 / 60.0,
             focused: true,
             ..Default::default()
         };
 
-        let mut full_output = ctx.run_pass(raw_input, |c| app.render_ui(c));
+        let mut full_output = ctx.run_pass(raw_input, |c| render(c));
         for (id, deltas) in &full_output.textures_delta.set {
             for delta in deltas {
                 if let Some(pos) = delta.pos {
@@ -223,6 +236,69 @@ fn render_app_rgba(app: &mut NyxiaApp, width: usize, height: usize) -> Vec<u8> {
         &final_primitives,
         &textures,
     )
+}
+
+/// Alpha-composite straight-alpha [`nyxia_d3d12::NativeOverlayLayer`] subrects over a solid
+/// opaque backdrop into a `width * height * 4` RGBA8 buffer for visual snapshot verification.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn composite_native_layers_rgba(
+    width: usize,
+    height: usize,
+    backdrop: [u8; 4],
+    layers: &[nyxia_d3d12::NativeOverlayLayer],
+) -> Vec<u8> {
+    let mut out = vec![0u8; width * height * 4];
+    for px in out.chunks_exact_mut(4) {
+        px.copy_from_slice(&backdrop);
+    }
+    for layer in layers {
+        let Some(expected_len) = (layer.width as usize)
+            .checked_mul(layer.height as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            continue;
+        };
+        if layer.rgba8.len() < expected_len {
+            continue;
+        }
+        for sy in 0..layer.height {
+            let Ok(sy_i32) = i32::try_from(sy) else {
+                break;
+            };
+            let Some(dy) = layer.y.checked_add(sy_i32) else {
+                continue;
+            };
+            if dy < 0 || dy >= height as i32 {
+                continue;
+            }
+            for sx in 0..layer.width {
+                let Ok(sx_i32) = i32::try_from(sx) else {
+                    break;
+                };
+                let Some(dx) = layer.x.checked_add(sx_i32) else {
+                    continue;
+                };
+                if dx < 0 || dx >= width as i32 {
+                    continue;
+                }
+                let src_off = ((sy as usize) * (layer.width as usize) + (sx as usize)) * 4;
+                let sa = f32::from(layer.rgba8[src_off + 3]) / 255.0;
+                if sa <= 0.0 {
+                    continue;
+                }
+                let dst_off = ((dy as usize) * width + (dx as usize)) * 4;
+                let inv = 1.0 - sa;
+                for c in 0..3 {
+                    let s = f32::from(layer.rgba8[src_off + c]);
+                    let d = f32::from(out[dst_off + c]);
+                    out[dst_off + c] = (s * sa + d * inv).round().clamp(0.0, 255.0) as u8;
+                }
+                out[dst_off + 3] = 255;
+            }
+        }
+    }
+    out
 }
 
 fn rasterize_primitives(
