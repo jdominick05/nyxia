@@ -5,7 +5,7 @@ use crate::heap::{CpuDescriptorSlot, UavTextureSubresource};
 use crate::resource::{DualDepthUavState, ID3D12Resource, ResourceHandle};
 use crate::trace::{
     DepthUavViewDiag, classify_host_pipeline_error, is_depth_or_typeless_texture,
-    trace_depth_uav_view, trace_device_slot, trace_rtv_dsv_create,
+    trace_create_rtas_srv, trace_depth_uav_view, trace_device_slot, trace_rtv_dsv_create,
     trace_va_translate_miss_with_span,
 };
 use crate::types::{
@@ -17,10 +17,11 @@ use crate::types::{
     D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY, D3D12_DSV_DIMENSION_UNKNOWN,
     D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SRV_DIMENSION_TEXTURE1D,
-    D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SRV_DIMENSION_TEXTURE3D,
-    D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_UNKNOWN, dxgi_to_format,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_SRV_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE,
+    D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_UNKNOWN,
+    dxgi_to_format,
 };
 use gantry_host_api::descriptor::{BufferView, Descriptor};
 use gantry_host_api::resource::{Format, TextureViewDesc, TextureViewDimension};
@@ -225,6 +226,20 @@ fn build_clamped_buffer_view(
     }
 }
 
+/// Validate a raytracing acceleration structure SRV `Location` guest VA before encoding
+/// `BufferView::raw(location, 0)` into a descriptor slot.
+///
+/// Requires a non-zero, 4-byte-aligned, canonical low-half 48-bit address (`(location >> 48) == 0`
+/// and `BufferView::is_canonical_48bit_range(location, 0)`) so Gantry's `write_descriptors`
+/// encodes `[lo, hi, 0, 0]` cleanly and never rejects a non-canonical address.
+#[inline]
+pub(in crate::device) const fn is_valid_rtas_srv_location(location: u64) -> bool {
+    location != 0
+        && location.is_multiple_of(4)
+        && (location >> 48) == 0
+        && BufferView::is_canonical_48bit_range(location, 0)
+}
+
 nyxia_guest_fn! {
 pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
     this: *mut c_void,
@@ -242,6 +257,37 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
     else {
         return;
     };
+    if !desc.is_null() {
+        // SAFETY: Checked non-null; copied with an unaligned read.
+        let d = unsafe { std::ptr::read_unaligned(desc) };
+        if d.view_dimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
+            let location = d.first_element_or_mip;
+            let valid = dev.state.device_origin == DeviceOrigin::Xbox
+                && is_valid_rtas_srv_location(location);
+            let bv = if valid {
+                BufferView::raw(location, 0)
+            } else {
+                BufferView::raw(0, 0)
+            };
+            let ok = write_shader_descriptor(
+                &dev.state,
+                &resolved.entry,
+                resolved.slot,
+                Descriptor::Buffer(bv),
+            );
+            let status = if !ok {
+                "host-write-failed"
+            } else if valid {
+                "written"
+            } else if dev.state.device_origin != DeviceOrigin::Xbox {
+                "null-non-xbox"
+            } else {
+                "null-invalid-location"
+            };
+            trace_create_rtas_srv(this, !resource.is_null(), dest, location, status);
+            return;
+        }
+    }
     if resource.is_null() {
         let _ = write_shader_descriptor(
             &dev.state,

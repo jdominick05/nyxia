@@ -14,7 +14,8 @@ use crate::types::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_STATES, D3D12_SAMPLER_DESC_X,
-    D3D12_SHADER_RESOURCE_VIEW_DESC_X, D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE1D,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_X, D3D12_SRV_DIMENSION_BUFFER,
+    D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_SRV_DIMENSION_TEXTURE1D,
     D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
     D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE,
     D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_UAV_DIMENSION_BUFFER,
@@ -28,7 +29,7 @@ use std::sync::atomic::Ordering;
 
 use super::super::descriptors::{
     ResolvedUavSubresource, depth_stencil_plane_srv_format, format_name,
-    resolve_descriptor_destination, resolve_dual_uav_storage_format,
+    is_valid_rtas_srv_location, resolve_descriptor_destination, resolve_dual_uav_storage_format,
     resolve_non_dual_depth_srv_format, resolve_or_auto_import_xbox_host_address,
     resolve_uav_texture_subresource, resolve_uav_texture_view_dimension, srv_aspect_for_format,
     write_shader_descriptor, write_shader_descriptor_with_uav_subresource,
@@ -190,7 +191,15 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
         trace.status = "skipped-wrong-origin";
         return E_INVALIDARG;
     }
-    if p_resource_desc.is_null() || p_srv_desc_x.is_null() {
+    if p_srv_desc_x.is_null() {
+        trace.status = "skipped-null-desc";
+        return E_INVALIDARG;
+    }
+    // SAFETY: `p_srv_desc_x` was checked non-null; copied with an unaligned read.
+    let srv_desc = unsafe { std::ptr::read_unaligned(p_srv_desc_x) };
+    if srv_desc.view_dimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
+        && p_resource_desc.is_null()
+    {
         trace.status = "skipped-null-desc";
         return E_INVALIDARG;
     }
@@ -200,10 +209,36 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
         trace.status = "skipped-invalid-handle";
         return E_INVALIDARG;
     };
-    // SAFETY: Both descriptor pointers were checked non-null; copied with unaligned reads.
-    let res_desc = unsafe { std::ptr::read_unaligned(p_resource_desc) };
-    let srv_desc = unsafe { std::ptr::read_unaligned(p_srv_desc_x) };
     trace.desc = Some(srv_desc);
+
+    if srv_desc.view_dimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
+        let location = if srv_desc.first_element_or_mip != 0 {
+            srv_desc.first_element_or_mip
+        } else {
+            srv_desc.gpu_virtual_address
+        };
+        let valid = is_valid_rtas_srv_location(location);
+        let bv = if valid {
+            BufferView::raw(location, 0)
+        } else {
+            BufferView::raw(0, 0)
+        };
+        return if write_shader_descriptor(
+            &dev.state,
+            &resolved.entry,
+            resolved.slot,
+            Descriptor::Buffer(bv),
+        ) {
+            trace.status = if valid { "written" } else { "null-written" };
+            S_OK
+        } else {
+            trace.status = "host-write-failed";
+            E_FAIL
+        };
+    }
+
+    // SAFETY: `p_resource_desc` was checked non-null for all non-RTAS dimensions; copied with an unaligned read.
+    let res_desc = unsafe { std::ptr::read_unaligned(p_resource_desc) };
 
     if res_desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
         && srv_desc.view_dimension == D3D12_SRV_DIMENSION_BUFFER

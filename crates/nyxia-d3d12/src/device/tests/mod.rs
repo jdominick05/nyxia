@@ -251,6 +251,7 @@ macro_rules! forward_hostgpu_rest {
     };
 }
 
+mod rtas_srv;
 mod uav_dimensions;
 
 struct ProxyHost {

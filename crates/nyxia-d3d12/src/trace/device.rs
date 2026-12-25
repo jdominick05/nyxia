@@ -772,6 +772,46 @@ pub struct XboxCreateSrvXInlineMeta {
     pub uploaded: u64,
 }
 
+/// Format one `CreateShaderResourceView` (slot 18) raytracing acceleration structure
+/// (`D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`, dim=11) trace line.
+#[must_use]
+pub fn format_create_rtas_srv_trace(
+    this: *mut c_void,
+    resource_present: bool,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    location: u64,
+    status: &str,
+) -> String {
+    format!(
+        "[nyxia-d3d12] CreateShaderResourceView(slot=18, this={this:p}, resource={}, dim=11, dest={:#x}, location={location:#x}, status={status})",
+        if resource_present { "present" } else { "null" },
+        dest.ptr,
+    )
+}
+
+/// Emit one `CreateShaderResourceView` (slot 18) dim=11 trace line (capped at 64 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_create_rtas_srv(
+    this: *mut c_void,
+    resource_present: bool,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    location: u64,
+    status: &str,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_create_rtas_srv_trace(this, resource_present, dest, location, status)
+    );
+}
+
 /// Format one Xbox-origin slot-70 `CreateShaderResourceViewX` trace line with optional inline
 /// texture upload metadata.
 #[must_use]

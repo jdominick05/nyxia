@@ -17109,3 +17109,529 @@ fn fssm_multilevel_rt_load_and_bvh_e2e() {
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+/// Build a clean-room `NOBC` + `XBCH` v3 + `FSSM` v0x101 compute DXBC container for `#972`:
+/// - `local_size = [1, 1, 1]` (zero wave-size ops -> `required_subgroup_size == None`, portable to
+///   Mesa Lavapipe `SubgroupSize=8`).
+/// - Param 0 (`s[0:1]`): descriptor table (2 SRV slots at byte offsets `0` and `32`).
+/// - Param 1 (`s[4:7]`): root UAV `u0` (output buffer).
+/// - For BOTH slot 0 (valid `CreateShaderResourceView(NULL, dim=11, Location=guest_va)`) and
+///   slot 1 (zeroed `[0, 0, 0, 0]` descriptor slot), loads `[w0, w1]`, computes the shifted
+///   40-bit pointer `((addr >> 8) << 8) | 0x30`, dereferences via `s_load_dword`, and stores
+///   the results (plus a non-zero execution marker) into `u0`.
+fn build_fssm_rtas_srv_shifted_va_dxbc() -> Vec<u8> {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use nyxia_d3d12::nobc_fssm::{
+        FSSM_MAGIC, FSSM_VERSION, NOBC_MAGIC, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION,
+    };
+
+    // SMEM `s_load_dwordx2 s[sdst:sdst+1], s[sbase:sbase+1], offset` (op=0x01, soffset=NULL/125)
+    let enc_s_ldx2 = |sdst: u32, sbase: u32, off: u32| -> [u32; 2] {
+        [
+            0xF404_0000 | (sdst << 6) | (sbase >> 1),
+            (125 << 25) | (off & 0x1F_FFFF),
+        ]
+    };
+    // SMEM `s_load_dword sdst, s[sbase:sbase+1], offset` (op=0x00, soffset=NULL/125)
+    let enc_s_ld = |sdst: u32, sbase: u32, off: u32| -> [u32; 2] {
+        [
+            0xF400_0000 | (sdst << 6) | (sbase >> 1),
+            (125 << 25) | (off & 0x1F_FFFF),
+        ]
+    };
+    // SOP2 `op sdst, ssrc0, ssrc1`: `0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0`
+    let enc_sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| -> u32 {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+    };
+    let s_or_b64 = |sdst: u32, ssrc0: u32, ssrc1: u32| enc_sop2(0x11, sdst, ssrc0, ssrc1);
+    let s_lshl_b64 = |sdst: u32, ssrc0: u32, ssrc1: u32| enc_sop2(0x1F, sdst, ssrc0, ssrc1);
+    let s_lshr_b64 = |sdst: u32, ssrc0: u32, ssrc1: u32| enc_sop2(0x21, sdst, ssrc0, ssrc1);
+    // VOP1 `v_mov_b32 vdst, src0` (op=0x01)
+    let v_mov_imm = |vdst: u32, imm: u32| -> u32 { 0x7E00_0200 | (vdst << 17) | (128 + imm) };
+    let v_mov_s = |vdst: u32, ssrc: u32| -> u32 { 0x7E00_0200 | (vdst << 17) | ssrc };
+    let v_mov_lit = |vdst: u32, lit: u32| -> [u32; 2] { [0x7E00_02FF | (vdst << 17), lit] };
+    // MUBUF `buffer_store_dword vdata, voffset, s[srsrc:srsrc+3], null offen offset:off` (op=0x1C)
+    let enc_mubuf_st = |vdata: u32, voff: u32, srsrc: u32, off: u32| -> [u32; 2] {
+        [
+            0xE000_0000 | (0x1C << 18) | (1 << 12) | (off & 0xFFF),
+            (125 << 24) | ((srsrc >> 2) << 16) | (vdata << 8) | voff,
+        ]
+    };
+
+    let mut isa: Vec<u32> = Vec::new();
+    // Slot 0 (offset 0): valid RTAS SRV `[lo, hi]` -> `((addr >> 8) << 8) | 0x30` -> load dword -> s12
+    isa.extend_from_slice(&enc_s_ldx2(8, 0, 0x00));
+    isa.push(s_lshr_b64(8, 8, 128 + 8));
+    isa.push(s_lshl_b64(8, 8, 128 + 8));
+    isa.push(s_or_b64(8, 8, 128 + 0x30));
+    isa.extend_from_slice(&enc_s_ld(12, 8, 0x00));
+
+    // Slot 1 (offset 0x20): zeroed `[0, 0, 0, 0]` SRV -> `((0 >> 8) << 8) | 0x30` -> load dword -> s13
+    isa.extend_from_slice(&enc_s_ldx2(10, 0, 0x20));
+    isa.push(s_lshr_b64(10, 10, 128 + 8));
+    isa.push(s_lshl_b64(10, 10, 128 + 8));
+    isa.push(s_or_b64(10, 10, 128 + 0x30));
+    isa.extend_from_slice(&enc_s_ld(13, 10, 0x00));
+
+    // Write `[s12, s13, 0xA5A5_5A5A]` into root UAV `s[4:7]` at byte offsets 0, 4, 8.
+    isa.push(v_mov_imm(0, 0));
+    isa.push(v_mov_s(1, 12));
+    isa.extend_from_slice(&enc_mubuf_st(1, 0, 4, 0));
+    isa.push(v_mov_s(1, 13));
+    isa.extend_from_slice(&enc_mubuf_st(1, 0, 4, 4));
+    isa.extend_from_slice(&v_mov_lit(1, 0xA5A5_5A5A));
+    isa.extend_from_slice(&enc_mubuf_st(1, 0, 4, 8));
+    isa.push(S_ENDPGM);
+
+    let isa_bytes: Vec<u8> = isa.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let code_off = 0x140usize;
+    let code_size = isa_bytes.len();
+    let code_end = code_off + code_size;
+    let ud_off = code_end;
+    let user_data: [(u32, u32, u32, u32); 2] = [
+        (0, 2, 0, 0), // param 0: descriptor table (uvec2) -> s[0:1]
+        (1, 4, 0, 4), // param 1: root UAV u0 (uvec4) -> s[4:7]
+    ];
+    let total_len = ud_off + user_data.len() * 20;
+    let mut fssm = vec![0u8; total_len];
+    fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    fssm[0x08..0x0C].copy_from_slice(&((total_len - 16) as u32).to_le_bytes());
+    fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+    fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    fssm[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    fssm[0xF0..0xF4].copy_from_slice(&(ud_off as u32).to_le_bytes());
+    fssm[0xFC..0x100].copy_from_slice(&(user_data.len() as u32).to_le_bytes());
+    fssm[0x138..0x13C].copy_from_slice(&(8u32 << 1).to_le_bytes()); // USER_SGPR = 8
+    fssm[0x13C..0x140].copy_from_slice(&1u32.to_le_bytes()); // local_size.x = 1
+    fssm[code_off..code_end].copy_from_slice(&isa_bytes);
+    for (idx, &(param_index, dword_count, root_dword_offset, sgpr_start)) in
+        user_data.iter().enumerate()
+    {
+        let off = ud_off + idx * 20;
+        fssm[off..off + 4].copy_from_slice(&param_index.to_le_bytes());
+        fssm[off + 4..off + 8].copy_from_slice(&dword_count.to_le_bytes());
+        fssm[off + 8..off + 12].copy_from_slice(&root_dword_offset.to_le_bytes());
+        fssm[off + 12..off + 16].copy_from_slice(&sgpr_start.to_le_bytes());
+        fssm[off + 16..off + 20].copy_from_slice(&0u32.to_le_bytes());
+    }
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&fssm).expect("zlib write");
+    let compressed = enc.finish().expect("zlib finish");
+    let mut xbch = vec![0u8; XBCH_HEADER_BYTES + compressed.len()];
+    xbch[0x00..0x04].copy_from_slice(&XBCH_MAGIC);
+    xbch[0x04..0x08].copy_from_slice(&XBCH_VERSION.to_le_bytes());
+    xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+    xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+    xbch[XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+    let program_version = (5u32 << 16) | (6u32 << 4);
+    let total_dxil_len = 24 + NOBC_MAGIC.len() + xbch.len();
+    let mut dxil = Vec::with_capacity(total_dxil_len);
+    dxil.extend_from_slice(&program_version.to_le_bytes());
+    dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+    dxil.extend_from_slice(b"DXIL");
+    dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    dxil.extend_from_slice(&16u32.to_le_bytes());
+    dxil.extend_from_slice(&(NOBC_MAGIC.len() as u32).to_le_bytes());
+    dxil.extend_from_slice(&NOBC_MAGIC);
+    dxil.extend_from_slice(&xbch);
+
+    build_dxbc_blob(&[(b"DXIL", &dxil)])
+}
+
+/// Live GPU E2E proof for `#972`: executes a real `gfx10-spv`-compiled FSSM compute shader that
+/// loads descriptor-table SRV slots created via `CreateShaderResourceView(NULL, dim=11, ...)`
+/// and dereferences the shifted 40-bit pointer `((addr >> 8) << 8) | 0x30` through `#935`'s
+/// `GpuVaTable` translation pass for BOTH:
+/// - slot 0: a valid mapped guest VA -> reads expected non-zero sentinel dword at `guest_va + 0x30`,
+/// - slot 1: a zeroed `[0, 0, 0, 0]` slot -> safely reads `0` from `zero_sentinel_bda` with 0 faults.
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn fssm_rtas_srv_shifted_va_table_and_null_slot_e2e() {
+    use gantry_host_api::descriptor::DescriptorKind;
+    use gantry_host_api::pipeline::TableRange;
+    use nyxia_d3d12::com::IID_ID3D12DEVICE;
+    use nyxia_d3d12::heap::{DESCRIPTOR_HANDLE_INCREMENT, ID3D12DescriptorHeap};
+    use nyxia_d3d12::types::{
+        D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_SHADER_RESOURCE_VIEW_DESC,
+        D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE, DXGI_FORMAT_UNKNOWN,
+    };
+    use nyxia_d3d12::{
+        D3D12RuntimeContext, FrameSink, ID3D12Device, win64_d3d12_xbox_create_device,
+    };
+
+    const RTAS_BYTES: u64 = 256;
+    const OUT_BYTES: u64 = 64;
+    const SYNTH_RTAS_VA: u64 = 0x7_3010_0000;
+    const EXPECTED_SENTINEL: u32 = 0xC0DE_9720;
+
+    let rs = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 2)],
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ],
+        static_samplers: Vec::new(),
+    };
+    let dxbc = build_fssm_rtas_srv_shifted_va_dxbc();
+
+    // Structural pre-flight proof: Lavapipe-portable (`required_subgroup_size == None`) and
+    // rewritten cleanly to VA-translated BDA (`uses_va_translated_bda == true`, `uses_unrooted_bda == false`).
+    {
+        let container = nyxia_d3d12::dxbc::parse_dxbc_container(&dxbc).expect("parse dxbc");
+        let dxil = container.dxil_bytes.expect("dxil");
+        let compiled = nyxia_d3d12::nobc_fssm::compile_nobc_fssm_to_spirv_with_meta(
+            &container,
+            dxil,
+            gantry_host_api::pipeline::ShaderStage::Compute,
+            Some(&rs),
+        )
+        .expect("compile #972 fssm dxbc");
+        assert_eq!(
+            compiled.required_subgroup_size, None,
+            "#972 E2E shader must not require a fixed subgroup size (portable to Lavapipe SubgroupSize=8)"
+        );
+        let meta = nyxia_d3d12::pipeline::parse_compute_spirv_meta_with_roots(
+            &compiled.words,
+            Some(&rs.parameters),
+        );
+        assert!(
+            meta.uses_va_translated_bda
+                && !meta.uses_unrooted_bda
+                && !meta.uses_unguarded_psb_bitcast,
+            "#972 E2E shader must rewrite shifted table-loaded pointer cleanly via F_va: {meta:?}"
+        );
+    }
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let rt_ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
+    let _rt_guard = rt_ctx.enter();
+
+    let mut riid_bytes = [0u8; 16];
+    riid_bytes[0..4].copy_from_slice(&IID_ID3D12DEVICE.data1.to_le_bytes());
+    riid_bytes[4..6].copy_from_slice(&IID_ID3D12DEVICE.data2.to_le_bytes());
+    riid_bytes[6..8].copy_from_slice(&IID_ID3D12DEVICE.data3.to_le_bytes());
+    riid_bytes[8..16].copy_from_slice(&IID_ID3D12DEVICE.data4);
+
+    let nyrs = rs.encode();
+
+    unsafe {
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &riid_bytes,
+                &mut dev_ptr,
+            ),
+            S_OK
+        );
+        let dev = &*(dev_ptr as *const ID3D12Device);
+        let dvt = &*dev.vtbl;
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dev_ptr, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dev_ptr,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dev_ptr,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr,
+            ),
+            S_OK
+        );
+
+        let upload_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+
+        let create_buf =
+            |hp: &D3D12_HEAP_PROPERTIES, bytes: u64, flags: u32, state: u32| -> *mut c_void {
+                let desc = D3D12_RESOURCE_DESC::buffer(bytes, flags);
+                let mut ptr: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    (dvt.create_committed_resource)(
+                        dev_ptr,
+                        hp,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        state,
+                        std::ptr::null(),
+                        &IID_ID3D12RESOURCE,
+                        &mut ptr,
+                    ),
+                    S_OK
+                );
+                ptr
+            };
+
+        let rtas_up = create_buf(&upload_hp, RTAS_BYTES, 0, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let rtas_uav = create_buf(
+            &default_hp,
+            RTAS_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let out_uav = create_buf(
+            &default_hp,
+            OUT_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let out_rb = create_buf(&readback_hp, OUT_BYTES, 0, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        // Write sentinel dword at offset 0x30 in rtas_up.
+        let mut rtas_payload = vec![0u8; RTAS_BYTES as usize];
+        rtas_payload[0x30..0x34].copy_from_slice(&EXPECTED_SENTINEL.to_le_bytes());
+        let rtas_up_vt = &*(*(rtas_up as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (rtas_up_vt.map)(rtas_up, 0, std::ptr::null(), &mut mapped),
+            S_OK
+        );
+        std::ptr::copy_nonoverlapping(rtas_payload.as_ptr(), mapped as *mut u8, rtas_payload.len());
+        (rtas_up_vt.unmap)(rtas_up, 0, std::ptr::null());
+
+        // Map `SYNTH_RTAS_VA` in the device VA table to `rtas_uav`'s host buffer.
+        let rtas_res = &*(rtas_uav as *const nyxia_d3d12::resource::ID3D12Resource);
+        let rtas_buf_id = match rtas_res.state.inner.handle {
+            nyxia_d3d12::resource::ResourceHandle::Buffer(id) => id,
+            _ => panic!("expected buffer handle"),
+        };
+        dev.state
+            .buffer_addrs
+            .insert(SYNTH_RTAS_VA, RTAS_BYTES, rtas_buf_id);
+
+        // Create shader-visible CBV_SRV_UAV heap with 2 slots:
+        // - slot 0: valid `CreateShaderResourceView(NULL, dim=11, Location=SYNTH_RTAS_VA)`
+        // - slot 1: zeroed `CreateShaderResourceView(NULL, dim=11, Location=0)` -> `[0, 0, 0, 0]`
+        let mut heap_ptr: *mut c_void = std::ptr::null_mut();
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 2,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        };
+        assert_eq!(
+            (dvt.create_descriptor_heap)(
+                dev_ptr,
+                &heap_desc,
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut heap_ptr,
+            ),
+            S_OK
+        );
+        let hvt = &*(*(heap_ptr as *const ID3D12DescriptorHeap)).vtbl;
+        let cpu0 = (hvt.get_cpu_handle)(heap_ptr);
+        let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu0.ptr + DESCRIPTOR_HANDLE_INCREMENT,
+        };
+        let gpu0 = (hvt.get_gpu_handle)(heap_ptr);
+
+        let srv_valid = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            shader_4_component_mapping: 0x1688,
+            first_element_or_mip: SYNTH_RTAS_VA,
+            num_elements_or_mips: 0,
+            structure_byte_stride: 0,
+        };
+        let srv_zero = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            shader_4_component_mapping: 0x1688,
+            first_element_or_mip: 0,
+            num_elements_or_mips: 0,
+            structure_byte_stride: 0,
+        };
+        (dvt.create_shader_resource_view)(dev_ptr, std::ptr::null_mut(), &srv_valid, cpu0);
+        (dvt.create_shader_resource_view)(dev_ptr, std::ptr::null_mut(), &srv_zero, cpu1);
+
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dev_ptr,
+                0,
+                nyrs.as_ptr() as *const c_void,
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            ),
+            S_OK
+        );
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: dxbc.as_ptr() as *const c_void,
+                byte_length: dxbc.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dev_ptr,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            ),
+            S_OK
+        );
+
+        let out_vt = &*(*(out_uav as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let out_va = (out_vt.get_gpu_virtual_address)(out_uav);
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        let xvt =
+            &*(cl_vt as *const _ as *const nyxia_d3d12::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+
+        let b_up = [
+            D3D12_RESOURCE_BARRIER::transition(
+                rtas_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                out_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+        ];
+        (xvt.resource_barrier)(cl_ptr, b_up.len() as u32, b_up.as_ptr());
+        (xvt.copy_buffer_region)(cl_ptr, rtas_uav, 0, rtas_up, 0, RTAS_BYTES);
+
+        let b_ready = [D3D12_RESOURCE_BARRIER::transition(
+            rtas_uav,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )];
+        (xvt.resource_barrier)(cl_ptr, b_ready.len() as u32, b_ready.as_ptr());
+
+        let heaps = [heap_ptr];
+        (xvt.set_descriptor_heaps)(cl_ptr, 1, heaps.as_ptr());
+        (xvt.set_pipeline_state)(cl_ptr, pso_ptr);
+        (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (xvt.set_compute_root_descriptor_table)(cl_ptr, 0, gpu0);
+        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 1, out_va);
+        (xvt.dispatch)(cl_ptr, 1, 1, 1);
+
+        let b_rb = [D3D12_RESOURCE_BARRIER::transition(
+            out_uav,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        (xvt.resource_barrier)(cl_ptr, b_rb.len() as u32, b_rb.as_ptr());
+        (xvt.copy_buffer_region)(cl_ptr, out_rb, 0, out_uav, 0, OUT_BYTES);
+        assert_eq!((xvt.close)(cl_ptr), S_OK);
+
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        let out_rb_vt = &*(*(out_rb as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut rb_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (out_rb_vt.map)(out_rb, 0, std::ptr::null(), &mut rb_ptr),
+            S_OK
+        );
+        let mut out_words = [0u32; 4];
+        std::ptr::copy_nonoverlapping(
+            rb_ptr as *const u32,
+            out_words.as_mut_ptr(),
+            out_words.len(),
+        );
+        (out_rb_vt.unmap)(out_rb, 0, std::ptr::null());
+
+        assert_eq!(
+            out_words[2], 0xA5A5_5A5A,
+            "compute shader execution marker must match, got {out_words:#x?}"
+        );
+        assert_eq!(
+            out_words[0], EXPECTED_SENTINEL,
+            "slot 0 (valid dim=11 RTAS SRV) must read sentinel at guest_va + 0x30, got {out_words:#x?}"
+        );
+        assert_eq!(
+            out_words[1], 0,
+            "slot 1 (zeroed [0,0,0,0] RTAS SRV) must safely read 0 from zero_sentinel_bda, got {out_words:#x?}"
+        );
+
+        dev.state.buffer_addrs.remove_by_id(rtas_buf_id);
+        for ptr in [
+            pso_ptr, rs_ptr, heap_ptr, out_rb, out_uav, rtas_uav, rtas_up, fence_ptr, cl_ptr,
+            alloc_ptr, queue_ptr, dev_ptr,
+        ] {
+            com_release(ptr);
+        }
+    }
+
+    let _ = host.wait_idle();
+    drop(_rt_guard);
+    drop(rt_ctx);
+    drop(host);
+
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "fssm_rtas_srv_shifted_va_table_and_null_slot_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
