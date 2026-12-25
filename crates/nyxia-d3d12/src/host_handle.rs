@@ -835,6 +835,9 @@ impl HostGpu for RetiringRootSignatureHost {
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
         self.inner.wait_fence(fence, value, timeout_ns)
     }
+    fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
+        self.inner.signal_fence(fence, value)
+    }
     fn wait_idle(&self) -> GpuResult<()> {
         self.inner.wait_idle()
     }
@@ -1399,5 +1402,30 @@ mod tests {
         assert!(inner.closed);
         assert!(!inner.device_draining);
         assert!(inner.seen_root_signatures.is_empty());
+    }
+
+    #[test]
+    fn retiring_root_signature_host_forwards_signal_fence() {
+        let mock: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let rs_id = mock
+            .create_root_signature(&RootSignatureDesc {
+                parameters: &[],
+                static_samplers: &[],
+            })
+            .expect("create root signature");
+        let reaper = Arc::new(DeferredHostHandleReaper::new());
+        let owned = Arc::new(OwnedRootSignature::new(Arc::clone(&mock), rs_id, reaper));
+        let retiring = RetiringRootSignatureHost::new(Arc::clone(&mock), owned);
+
+        let fence = retiring.create_fence(0).expect("create fence");
+        assert_eq!(retiring.signal_fence(fence, 42), Ok(()));
+        assert_eq!(mock.fence_value(fence), Ok(42));
+
+        // Stale handle error propagates cleanly through the forwarding wrapper.
+        retiring.destroy_fence(fence);
+        assert_eq!(
+            retiring.signal_fence(fence, 43),
+            Err(gantry_host_api::GpuError::InvalidHandle)
+        );
     }
 }

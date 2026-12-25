@@ -572,6 +572,13 @@ impl HostGpu for TrackedPresenterHost {
     ) -> gantry_host_api::GpuResult<()> {
         self.inner.wait_fence(fence, value, timeout_ns)
     }
+    fn signal_fence(
+        &self,
+        fence: gantry_host_api::FenceId,
+        value: u64,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.signal_fence(fence, value)
+    }
     fn wait_idle(&self) -> gantry_host_api::GpuResult<()> {
         self.inner.wait_idle()
     }
