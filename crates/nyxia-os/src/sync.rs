@@ -422,6 +422,14 @@ impl HostMutex {
         guard.owner_thread.is_some()
     }
 
+    /// Return `true` if the mutex is currently owned by the calling thread.
+    #[must_use]
+    pub fn is_owned_by_current_thread(&self) -> bool {
+        let tid = current_thread_id();
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.owner_thread == Some(tid) && guard.recursion_count > 0
+    }
+
     /// Attempt to acquire ownership without blocking.
     pub fn try_acquire(&self) -> bool {
         let tid = current_thread_id();

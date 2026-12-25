@@ -649,9 +649,24 @@ impl KernelContext {
         }
         let cv = self.get_or_insert_cv(cv_addr);
         let cs = self.get_or_insert_cs(cs_addr);
+        if !cs.is_owned_by_current_thread() {
+            set_last_error(ERROR_ACCESS_DENIED);
+            if let Some(waited_us) = probe.finish() {
+                log_slow_wait_trace(waited_us, false, true, timeout_ms, || {
+                    format!(
+                        "SleepConditionVariableCS(cv={cv_addr:#x}, cs={cs_addr:#x}, timeout_ms={timeout_ms}) -> result=0 (waited_us={waited_us})"
+                    )
+                });
+            }
+            return false;
+        }
         let waiter = cv.register_waiter();
         let Ok(recursion_count) = cs.release_all() else {
-            let _ = cv.remove_waiter(&waiter);
+            if !cv.remove_waiter(&waiter) {
+                // Defensive: if a concurrent wake popped our waiter before removal, forward it
+                // so a real sleeper cannot lose a wake token.
+                cv.wake_one();
+            }
             set_last_error(ERROR_ACCESS_DENIED);
             if let Some(waited_us) = probe.finish() {
                 log_slow_wait_trace(waited_us, false, true, timeout_ms, || {

@@ -1299,7 +1299,15 @@ pub struct WindowsPageWatch {
     page_size: usize,
     next_id: AtomicU64,
     entries: Mutex<HashMap<u64, WatchEntry>>,
+    /// Lazily grown scratch buffer for watched regions larger than `STACK_PROBE_CAP` pages
+    /// so repeated dirty polls reuse storage instead of reallocating per submit.
+    scratch: Mutex<Vec<usize>>,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<usize>() == std::mem::size_of::<*mut c_void>());
+    assert!(std::mem::align_of::<usize>() == std::mem::align_of::<*mut c_void>());
+};
 
 impl std::fmt::Debug for WindowsPageWatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1317,6 +1325,42 @@ impl WindowsPageWatch {
             page_size: query_page_size(),
             next_id: AtomicU64::new(1),
             entries: Mutex::new(HashMap::new()),
+            scratch: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn poll_dirty_pages_full(
+        &self,
+        base: usize,
+        size: usize,
+        max_pages: usize,
+        flags: u32,
+    ) -> OsResult<Vec<usize>> {
+        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if scratch.len() < max_pages {
+            scratch.resize(max_pages, 0);
+        }
+        let mut full_count = max_pages;
+        let mut granularity = 0u32;
+        // SAFETY: `base..base+size` is a live `MEM_WRITE_WATCH` reservation,
+        // `scratch.len() >= max_pages`, and `usize` matches `*mut c_void` size and alignment.
+        let status = unsafe {
+            GetWriteWatch(
+                flags,
+                base as *const c_void,
+                size,
+                scratch.as_mut_ptr().cast::<*mut c_void>(),
+                &mut full_count,
+                &mut granularity,
+            )
+        };
+        if status != 0 {
+            return Err(OsError::Io(std::io::Error::last_os_error()));
+        }
+        if full_count == 0 {
+            Ok(Vec::new())
+        } else {
+            Ok(scratch[..full_count].to_vec())
         }
     }
 }
@@ -1367,84 +1411,67 @@ impl PageWatch for WindowsPageWatch {
         let max_pages = size.div_ceil(self.page_size).max(1);
         let flags = if reset { WRITE_WATCH_FLAG_RESET } else { 0 };
         let mut stack_buf: [*mut c_void; STACK_PROBE_CAP] = [std::ptr::null_mut(); STACK_PROBE_CAP];
-        let mut count = STACK_PROBE_CAP;
         let mut granularity = 0u32;
 
-        // SAFETY: `base..base+size` is a live `MEM_WRITE_WATCH` reservation and `stack_buf`
-        // holds `STACK_PROBE_CAP` slots. Caller's exact `flags` are preserved so `reset == false`
-        // never clears dirty bits.
-        let status = unsafe {
-            GetWriteWatch(
-                flags,
-                base as *const c_void,
-                size,
-                stack_buf.as_mut_ptr(),
-                &mut count,
-                &mut granularity,
-            )
-        };
-
-        let dirty: Vec<usize> = if status == 0 {
-            if count == 0 {
-                Vec::new()
-            } else if count < STACK_PROBE_CAP || max_pages <= STACK_PROBE_CAP {
-                stack_buf[..count].iter().map(|&p| p as usize).collect()
-            } else {
-                // Probe filled all 512 slots on a region larger than 512 pages: fall back to a
-                // full-sized buffer to capture any additional dirty pages.
-                let mut addrs: Vec<*mut c_void> = vec![std::ptr::null_mut(); max_pages];
-                let mut full_count = max_pages;
-                // SAFETY: `base..base+size` is a live `MEM_WRITE_WATCH` reservation and `addrs`
-                // holds `max_pages` slots.
-                let fallback_status = unsafe {
-                    GetWriteWatch(
-                        flags,
-                        base as *const c_void,
-                        size,
-                        addrs.as_mut_ptr(),
-                        &mut full_count,
-                        &mut granularity,
-                    )
-                };
-                if fallback_status != 0 {
-                    return Err(OsError::Io(std::io::Error::last_os_error()));
-                }
-                if reset {
-                    // With `WRITE_WATCH_FLAG_RESET`, the probe already cleared the 512 dirty
-                    // pages it returned; combine them with the remaining dirty pages.
-                    let mut all = Vec::with_capacity(count + full_count);
-                    all.extend(stack_buf[..count].iter().map(|&p| p as usize));
-                    all.extend(addrs[..full_count].iter().map(|&p| p as usize));
-                    all
-                } else {
-                    // Without `WRITE_WATCH_FLAG_RESET`, the probe left dirty bits intact so the
-                    // full-sized call returned the complete dirty set.
-                    addrs[..full_count].iter().map(|&p| p as usize).collect()
-                }
-            }
-        } else {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-                return Err(OsError::Io(err));
-            }
-            let mut addrs: Vec<*mut c_void> = vec![std::ptr::null_mut(); max_pages];
-            let mut full_count = max_pages;
-            // SAFETY: `base..base+size` is a live `MEM_WRITE_WATCH` reservation and `addrs`
-            // holds `max_pages` slots.
-            let fallback_status = unsafe {
+        let dirty: Vec<usize> = if max_pages <= STACK_PROBE_CAP {
+            // The entire region fits in the stack buffer: issue one single atomic
+            // `GetWriteWatch` call with the caller's exact `flags` and zero heap allocation.
+            let mut count = max_pages;
+            // SAFETY: `base..base+size` is a live `MEM_WRITE_WATCH` reservation and
+            // `stack_buf` has `STACK_PROBE_CAP >= max_pages` slots.
+            let status = unsafe {
                 GetWriteWatch(
                     flags,
                     base as *const c_void,
                     size,
-                    addrs.as_mut_ptr(),
-                    &mut full_count,
+                    stack_buf.as_mut_ptr(),
+                    &mut count,
                     &mut granularity,
                 )
             };
-            if fallback_status != 0 {
+            if status != 0 {
                 return Err(OsError::Io(std::io::Error::last_os_error()));
             }
-            addrs[..full_count].iter().map(|&p| p as usize).collect()
+            if count == 0 {
+                Vec::new()
+            } else {
+                stack_buf[..count].iter().map(|&p| p as usize).collect()
+            }
+        } else {
+            // Region exceeds 512 pages: probe FIRST with `flags = 0` (never passing
+            // `WRITE_WATCH_FLAG_RESET` to a truncated probe buffer) so zero-dirty polls and
+            // small `reset == false` polls avoid touching the full-sized scratch buffer.
+            let mut count = STACK_PROBE_CAP;
+            // SAFETY: `base..base+size` is a live `MEM_WRITE_WATCH` reservation and
+            // `stack_buf` holds `STACK_PROBE_CAP` slots.
+            let probe_status = unsafe {
+                GetWriteWatch(
+                    0,
+                    base as *const c_void,
+                    size,
+                    stack_buf.as_mut_ptr(),
+                    &mut count,
+                    &mut granularity,
+                )
+            };
+            if probe_status == 0 {
+                if count == 0 {
+                    Vec::new()
+                } else if !reset && count < STACK_PROBE_CAP {
+                    stack_buf[..count].iter().map(|&p| p as usize).collect()
+                } else {
+                    // Either `reset == true` with >=1 dirty page, or the probe filled all
+                    // 512 slots: issue one single atomic `GetWriteWatch` with the caller's
+                    // exact `flags` into the lazily grown scratch buffer.
+                    self.poll_dirty_pages_full(base, size, max_pages, flags)?
+                }
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+                    return Err(OsError::Io(err));
+                }
+                self.poll_dirty_pages_full(base, size, max_pages, flags)?
+            }
         };
 
         if let Some(cb) = callback {
@@ -2125,10 +2152,11 @@ mod tests {
 
         watch.reset_dirty_pages(&handle).unwrap();
 
-        // 0 dirty pages with reset=false and reset=true.
+        // 0 dirty pages with reset=false and reset=true must never grow the scratch buffer.
         assert!(watch.poll_dirty_pages(&handle, false).unwrap().is_empty());
         assert!(watch.poll_dirty_pages(&handle, true).unwrap().is_empty());
         assert_eq!(cb_hits.load(Ordering::Relaxed), 0);
+        assert!(watch.scratch.lock().unwrap().is_empty());
 
         let touch_pages = |indices: &[usize]| -> BTreeSet<usize> {
             let mut expected = BTreeSet::new();
@@ -2143,7 +2171,8 @@ mod tests {
             expected
         };
 
-        // < 512 dirty pages (19 pages), reset=false must preserve dirty bits, reset=true clears.
+        // < 512 dirty pages (19 pages), reset=false must preserve dirty bits without growing
+        // the scratch buffer; reset=true atomically fetches and clears.
         let small_indices: Vec<usize> = (0..19).map(|i| i * 37).collect();
         let small_expected = touch_pages(&small_indices);
 
@@ -2155,6 +2184,7 @@ mod tests {
             small_expected
         );
         assert_eq!(cb_hits.load(Ordering::Relaxed), small_expected.len());
+        assert!(watch.scratch.lock().unwrap().is_empty());
 
         let poll_no_reset_2 = watch.poll_dirty_pages(&handle, false).unwrap();
         assert_eq!(poll_no_reset_2.len(), small_expected.len());
