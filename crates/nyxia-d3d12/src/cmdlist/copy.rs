@@ -40,8 +40,28 @@ use super::barriers::{
 };
 use super::readback::PendingB4g4r4a4Readback;
 use super::recording::{Recording, ReplayOp};
-use super::roots::ffi_array;
-use super::{ID3D12GraphicsCommandList, default_kind_for_type, is_active_cmdlist};
+use super::roots::{checked_ffi_slice_len, ffi_array};
+use super::{
+    ID3D12GraphicsCommandList, default_kind_for_type, ffi_read_aligned, ffi_read_opt_aligned,
+    is_active_cmdlist,
+};
+
+/// Validate optional clear-rectangle array arguments (`NumRects`, `pRects`) before handle
+/// resolution, recording lock, render-pass ending, or host calls without dereferencing memory.
+///
+/// Public D3D12 permits `num_rects == 0` (ignoring `rects`, including `NULL`) for a full-view
+/// clear. Positive counts require a non-null, naturally aligned `D3D12_RECT` pointer and a
+/// checked slice-safe byte layout via [`checked_ffi_slice_len`]. Because `HostGpu` clear APIs
+/// take no sub-rectangle list and element memory is never read, we validate pointer/layout
+/// metadata directly without forming a `&[D3D12_RECT]` slice over unread memory.
+fn validate_clear_rects(num_rects: u32, rects: *const D3D12_RECT) -> bool {
+    if num_rects == 0 {
+        return true;
+    }
+    !rects.is_null()
+        && (rects as usize).is_multiple_of(align_of::<D3D12_RECT>())
+        && checked_ffi_slice_len::<D3D12_RECT>(num_rects as usize).is_some()
+}
 
 fn subresource_plane(rd: &D3D12_RESOURCE_DESC, subresource_index: u32) -> u32 {
     let mips = u32::from(rd.mip_levels).max(1);
@@ -166,20 +186,56 @@ pub(super) unsafe extern "win64" fn cmd_copy_texture_region(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    if dst_loc.is_null() || src_loc.is_null() {
+    // Validate nullability and natural alignment of `dst_loc`, `src_loc`, and optional `src_box`
+    // before reading any of them, then copy each once into an owned value before resource
+    // resolution, taking the recording lock, or ending any active render pass.
+    // `src_box == NULL` remains valid and denotes a whole-subresource copy.
+    if dst_loc.is_null()
+        || !(dst_loc as usize).is_multiple_of(align_of::<D3D12_TEXTURE_COPY_LOCATION>())
+        || src_loc.is_null()
+        || !(src_loc as usize).is_multiple_of(align_of::<D3D12_TEXTURE_COPY_LOCATION>())
+        || (!src_box.is_null() && !(src_box as usize).is_multiple_of(align_of::<D3D12_BOX>()))
+    {
         return;
     }
-    // SAFETY: Checked non-null.
-    let dst = unsafe { &*dst_loc };
-    // SAFETY: Checked non-null.
-    let src = unsafe { &*src_loc };
-    // SAFETY: Valid `ID3D12Resource` pointers.
+    // SAFETY: Non-null and natural alignment of `dst_loc`, `src_loc`, and any non-null `src_box`
+    // were validated above; each is copied once into an owned value.
+    let Some(dst) = (unsafe { ffi_read_aligned(dst_loc) }) else {
+        return;
+    };
+    // SAFETY: Validated non-null and aligned above.
+    let Some(src) = (unsafe { ffi_read_aligned(src_loc) }) else {
+        return;
+    };
+    // SAFETY: Validated null or aligned above.
+    let Some(src_box_val) = (unsafe { ffi_read_opt_aligned(src_box) }) else {
+        return;
+    };
+    if dst.resource.is_null()
+        || src.resource.is_null()
+        || !(dst.resource as usize).is_multiple_of(align_of::<ID3D12Resource>())
+        || !(src.resource as usize).is_multiple_of(align_of::<ID3D12Resource>())
+    {
+        return;
+    }
+    // SAFETY: Both resource pointers were checked non-null and aligned to `ID3D12Resource`.
     let (Some(dst_res), Some(src_res)) =
         (unsafe { ID3D12Resource::from_raw(dst.resource) }, unsafe {
             ID3D12Resource::from_raw(src.resource)
         })
     else {
         return;
+    };
+    let (box_extent, src_offset) = match src_box_val {
+        None => (None, Offset3::ZERO),
+        Some(b) => (
+            Some(Extent3::new(
+                b.right.saturating_sub(b.left),
+                b.bottom.saturating_sub(b.top),
+                b.back.saturating_sub(b.front).max(1),
+            )),
+            Offset3::new(b.left, b.top, b.front),
+        ),
     };
 
     let mut rec = obj
@@ -190,25 +246,6 @@ pub(super) unsafe extern "win64" fn cmd_copy_texture_region(
     rec.end_pass_if_active(&*obj.state.host);
     let Some(cmd) = rec.active_segment_id_pinned() else {
         return;
-    };
-
-    let box_extent = if src_box.is_null() {
-        None
-    } else {
-        // SAFETY: Checked non-null.
-        let b = unsafe { &*src_box };
-        Some(Extent3::new(
-            b.right.saturating_sub(b.left),
-            b.bottom.saturating_sub(b.top),
-            b.back.saturating_sub(b.front).max(1),
-        ))
-    };
-    let src_offset = if src_box.is_null() {
-        Offset3::ZERO
-    } else {
-        // SAFETY: Checked non-null.
-        let b = unsafe { &*src_box };
-        Offset3::new(b.left, b.top, b.front)
     };
 
     let emit_copy_trace = |rd: &crate::types::D3D12_RESOURCE_DESC,
@@ -270,8 +307,8 @@ pub(super) unsafe extern "win64" fn cmd_copy_texture_region(
                     Some(ResourceState::CopySource),
                 );
             }
-            emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
-            emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
+            emit_copy_trace(&dst_res.state.inner.desc, &dst, "CopyDest", "copy_dst");
+            emit_copy_trace(&src_res.state.inner.desc, &src, "CopySource", "copy_src");
             // SAFETY: `dst.ty == PLACED_FOOTPRINT`.
             let fp = unsafe { dst.u.placed_footprint };
             let extent = box_extent.unwrap_or_else(|| {
@@ -449,8 +486,8 @@ pub(super) unsafe extern "win64" fn cmd_copy_texture_region(
                     Some(ResourceState::CopyDest),
                 );
             }
-            emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
-            emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
+            emit_copy_trace(&dst_res.state.inner.desc, &dst, "CopyDest", "copy_dst");
+            emit_copy_trace(&src_res.state.inner.desc, &src, "CopySource", "copy_src");
             // SAFETY: `src.ty == PLACED_FOOTPRINT`.
             let fp = unsafe { src.u.placed_footprint };
             let extent = box_extent.unwrap_or_else(|| {
@@ -714,8 +751,8 @@ pub(super) unsafe extern "win64" fn cmd_copy_texture_region(
                     Some(ResourceState::CopyDest),
                 );
             }
-            emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
-            emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
+            emit_copy_trace(&dst_res.state.inner.desc, &dst, "CopyDest", "copy_dst");
+            emit_copy_trace(&src_res.state.inner.desc, &src, "CopySource", "copy_src");
             let extent = box_extent.unwrap_or_else(|| {
                 default_subresource_extent(&src_res.state.inner.desc, src_sub.subresource.base_mip)
             });
@@ -930,8 +967,8 @@ pub(super) unsafe extern "win64" fn cmd_clear_depth_stencil_view(
     clear_flags: D3D12_CLEAR_FLAGS,
     depth: f32,
     stencil: u8,
-    _num_rects: u32,
-    _rects: *const D3D12_RECT,
+    num_rects: u32,
+    rects: *const D3D12_RECT,
 ) {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -944,6 +981,19 @@ pub(super) unsafe extern "win64" fn cmd_clear_depth_stencil_view(
         );
         return;
     };
+    // Validate rect array arguments before handle resolution, pass ending, or host calls.
+    // Valid non-empty rect arrays still perform a full clear because `HostGpu` depth-stencil
+    // clear APIs take no sub-rectangles.
+    if !validate_clear_rects(num_rects, rects) {
+        crate::trace::trace_cmdlist_rt_rejected(
+            "ClearDepthStencilView",
+            "invalid_rects",
+            1,
+            false,
+            true,
+        );
+        return;
+    }
     let Some(resolved) = obj.state.descriptors.resolve_cpu_handle(dsv) else {
         let reason = if dsv.ptr == 0 {
             "zero_handle"
@@ -1151,8 +1201,8 @@ pub(super) unsafe extern "win64" fn cmd_clear_render_target_view(
     this: *mut c_void,
     rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
     color_rgba: *const [f32; 4],
-    _num_rects: u32,
-    _rects: *const D3D12_RECT,
+    num_rects: u32,
+    rects: *const D3D12_RECT,
 ) {
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -1169,6 +1219,19 @@ pub(super) unsafe extern "win64" fn cmd_clear_render_target_view(
         crate::trace::trace_cmdlist_rt_rejected(
             "ClearRenderTargetView",
             "null_color",
+            1,
+            false,
+            false,
+        );
+        return;
+    }
+    // Validate rect array arguments before handle resolution, reading `color_rgba`, pass ending,
+    // or host calls. Valid non-empty rect arrays still perform a full clear because
+    // `HostGpu::clear_render_target` takes no sub-rectangles.
+    if !validate_clear_rects(num_rects, rects) {
+        crate::trace::trace_cmdlist_rt_rejected(
+            "ClearRenderTargetView",
+            "invalid_rects",
             1,
             false,
             false,
