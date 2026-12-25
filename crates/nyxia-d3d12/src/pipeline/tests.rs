@@ -1009,6 +1009,8 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
         ComputeSpirvMeta {
             workgroup_size: [64, 1, 1],
             uses_unrooted_bda: false,
+            uses_unguarded_psb_bitcast: false,
+            uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
         }
     );
@@ -1025,6 +1027,8 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
         ComputeSpirvMeta {
             workgroup_size: [24, 3, 5],
             uses_unrooted_bda: false,
+            uses_unguarded_psb_bitcast: false,
+            uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
         }
     );
@@ -1071,6 +1075,8 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
         ComputeSpirvMeta {
             workgroup_size: [64, 1, 1],
             uses_unrooted_bda: false,
+            uses_unguarded_psb_bitcast: false,
+            uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
         }
     );
@@ -1120,6 +1126,8 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
         ComputeSpirvMeta {
             workgroup_size: [64, 1, 1],
             uses_unrooted_bda: true,
+            uses_unguarded_psb_bitcast: false,
+            uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
         }
     );
@@ -1152,6 +1160,8 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
         ComputeSpirvMeta {
             workgroup_size: [8, 8, 1],
             uses_unrooted_bda: true,
+            uses_unguarded_psb_bitcast: true,
+            uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: true,
         }
     );
@@ -1259,6 +1269,8 @@ fn parse_compute_spirv_meta_handles_local_size_id_and_fallbacks() {
         ComputeSpirvMeta {
             workgroup_size: [32, 4, 2],
             uses_unrooted_bda: false,
+            uses_unguarded_psb_bitcast: false,
+            uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
         }
     );
@@ -2976,55 +2988,59 @@ fn guarded_psb_bitcast_read_only_gate_rejects_writes_and_untracked_sinks() {
         let meta = parse_compute_spirv_meta(&spv);
         SpirvPsbFlags {
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
+            uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
         }
     };
 
-    // Read-only guarded OpLoad and OpAtomicLoad stay admitted (`false`).
-    assert!(
-        !run_guarded(8, &|b, n, ptr, _| {
-            let v = *n;
-            *n += 1;
-            b.push(spv_inst(61, &[2, v, ptr, 2, 4]));
-        })
-        .uses_unbounded_psb_bitcast
-    );
-    assert!(
-        !run_guarded(8, &|b, n, ptr, _| {
-            let v = *n;
-            *n += 1;
-            b.push(spv_inst(227, &[2, v, ptr, 16, 29])); // OpAtomicLoad
-        })
-        .uses_unbounded_psb_bitcast
-    );
+    // Read-only guarded OpLoad and OpAtomicLoad stay admitted (all flags false).
+    let ro_load = run_guarded(8, &|b, n, ptr, _| {
+        let v = *n;
+        *n += 1;
+        b.push(spv_inst(61, &[2, v, ptr, 2, 4]));
+    });
+    assert!(!ro_load.uses_unguarded_psb_bitcast);
+    assert!(!ro_load.uses_guarded_mutating_psb_bitcast);
+    assert!(!ro_load.uses_unbounded_psb_bitcast);
 
-    // Guarded OpStore -> rejected (`true`).
-    assert!(
-        run_guarded(8, &|b, _, ptr, _| {
-            b.push(spv_inst(62, &[ptr, 15, 2, 4]));
-        })
-        .uses_unbounded_psb_bitcast
-    );
+    let ro_atomic_load = run_guarded(8, &|b, n, ptr, _| {
+        let v = *n;
+        *n += 1;
+        b.push(spv_inst(227, &[2, v, ptr, 16, 29])); // OpAtomicLoad
+    });
+    assert!(!ro_atomic_load.uses_unguarded_psb_bitcast);
+    assert!(!ro_atomic_load.uses_guarded_mutating_psb_bitcast);
+    assert!(!ro_atomic_load.uses_unbounded_psb_bitcast);
 
-    // Guarded OpCopyMemory / OpCopyMemorySized destinations -> rejected (`true`).
-    assert!(
-        run_guarded(8, &|b, n, ptr, _| {
-            let local = *n;
-            *n += 1;
-            b.push(spv_inst(59, &[27, local, 7]));
-            b.push(spv_inst(63, &[ptr, local, 2, 4])); // OpCopyMemory dst=ptr
-        })
-        .uses_unbounded_psb_bitcast
-    );
-    assert!(
-        run_guarded(8, &|b, n, ptr, _| {
-            let local = *n;
-            *n += 1;
-            b.push(spv_inst(59, &[27, local, 7]));
-            b.push(spv_inst(64, &[ptr, local, 17, 2, 4])); // OpCopyMemorySized dst=ptr
-        })
-        .uses_unbounded_psb_bitcast
-    );
+    // Guarded OpStore -> guarded mutating only (`unguarded = false, guarded_mutating = true`).
+    let guarded_store = run_guarded(8, &|b, _, ptr, _| {
+        b.push(spv_inst(62, &[ptr, 15, 2, 4]));
+    });
+    assert!(!guarded_store.uses_unguarded_psb_bitcast);
+    assert!(guarded_store.uses_guarded_mutating_psb_bitcast);
+    assert!(guarded_store.uses_unbounded_psb_bitcast);
+
+    // Guarded OpCopyMemory / OpCopyMemorySized destinations -> guarded mutating only.
+    let guarded_copy = run_guarded(8, &|b, n, ptr, _| {
+        let local = *n;
+        *n += 1;
+        b.push(spv_inst(59, &[27, local, 7]));
+        b.push(spv_inst(63, &[ptr, local, 2, 4])); // OpCopyMemory dst=ptr
+    });
+    assert!(!guarded_copy.uses_unguarded_psb_bitcast);
+    assert!(guarded_copy.uses_guarded_mutating_psb_bitcast);
+    assert!(guarded_copy.uses_unbounded_psb_bitcast);
+
+    let guarded_copy_sized = run_guarded(8, &|b, n, ptr, _| {
+        let local = *n;
+        *n += 1;
+        b.push(spv_inst(59, &[27, local, 7]));
+        b.push(spv_inst(64, &[ptr, local, 17, 2, 4])); // OpCopyMemorySized dst=ptr
+    });
+    assert!(!guarded_copy_sized.uses_unguarded_psb_bitcast);
+    assert!(guarded_copy_sized.uses_guarded_mutating_psb_bitcast);
+    assert!(guarded_copy_sized.uses_unbounded_psb_bitcast);
 
     // Guarded mutating atomics (int, CAS, masked sub-dword CAS loop, flag, EXT float) -> rejected.
     let mutating_cases: Vec<(&str, u32, MutatingEmit)> = vec![
@@ -3215,6 +3231,14 @@ fn guarded_psb_bitcast_read_only_gate_rejects_writes_and_untracked_sinks() {
     for (name, ptr_ty, emit_op) in mutating_cases {
         let flags = run_guarded(ptr_ty, &|b, n, ptr, _| emit_op(b, n, ptr));
         assert!(
+            !flags.uses_unguarded_psb_bitcast,
+            "{name} is a proven #715-guarded mutating sink and must keep uses_unguarded_psb_bitcast false"
+        );
+        assert!(
+            flags.uses_guarded_mutating_psb_bitcast,
+            "{name} must set uses_guarded_mutating_psb_bitcast"
+        );
+        assert!(
             flags.uses_unbounded_psb_bitcast,
             "{name} must set uses_unbounded_psb_bitcast"
         );
@@ -3335,54 +3359,88 @@ fn guarded_psb_bitcast_read_only_gate_rejects_writes_and_untracked_sinks() {
         })
         .uses_unbounded_psb_bitcast
     );
-    // Untracked consumers: OpConvertPtrToU, non-PSB OpBitcast, store into Private var, OpPtrEqual.
-    assert!(
+    // Untracked consumers: OpConvertPtrToU, non-PSB OpBitcast, store into Private var, OpPtrEqual,
+    // OpExtInst, unknown callee, pointer chase -> all must fail closed under
+    // `uses_unguarded_psb_bitcast == true` and `uses_guarded_mutating_psb_bitcast == false`.
+    let assert_untracked = |label: &str, flags: SpirvPsbFlags| {
+        assert!(
+            flags.uses_unguarded_psb_bitcast,
+            "{label} must set uses_unguarded_psb_bitcast"
+        );
+        assert!(
+            !flags.uses_guarded_mutating_psb_bitcast,
+            "{label} must keep uses_guarded_mutating_psb_bitcast false"
+        );
+        assert!(
+            flags.uses_unbounded_psb_bitcast,
+            "{label} must set uses_unbounded_psb_bitcast"
+        );
+    };
+    assert_untracked(
+        "OpConvertPtrToU",
         run_guarded(8, &|b, n, ptr, _| {
             let u = *n;
             *n += 1;
             b.push(spv_inst(117, &[21, u, ptr])); // OpConvertPtrToU
-        })
-        .uses_unbounded_psb_bitcast
+        }),
     );
-    assert!(
+    assert_untracked(
+        "non-PSB OpBitcast",
         run_guarded(8, &|b, n, ptr, _| {
             let v = *n;
             *n += 1;
             b.push(spv_inst(124, &[3, v, ptr])); // non-PSB OpBitcast
-        })
-        .uses_unbounded_psb_bitcast
+        }),
     );
-    assert!(
+    assert_untracked(
+        "store tainted ptr into Private memory",
         run_guarded(8, &|b, _, ptr, _| {
             b.push(spv_inst(62, &[32, ptr])); // store tainted ptr into Private memory
-        })
-        .uses_unbounded_psb_bitcast
+        }),
     );
-    assert!(
+    assert_untracked(
+        "OpPtrEqual",
         run_guarded(8, &|b, n, ptr, _| {
             let eq = *n;
             *n += 1;
             b.push(spv_inst(401, &[9, eq, ptr, ptr])); // OpPtrEqual (unhandled -> fail closed)
-        })
-        .uses_unbounded_psb_bitcast
+        }),
     );
-    // Unknown callee consuming tainted pointer -> fail closed.
-    assert!(
+    assert_untracked(
+        "OpExtInst",
+        run_guarded(8, &|b, n, ptr, _| {
+            let r = *n;
+            *n += 1;
+            b.push(spv_inst(12, &[2, r, 1, 1, ptr])); // OpExtInst consuming tainted ptr
+        }),
+    );
+    // Unknown callee consuming tainted pointer -> fail closed under unguarded.
+    assert_untracked(
+        "unknown callee",
         run_guarded(8, &|b, n, ptr, _| {
             let r = *n;
             *n += 1;
             b.push(spv_inst(57, &[2, r, 999, ptr]));
-        })
-        .uses_unbounded_psb_bitcast
+        }),
     );
-    // Pointer chase (loading ptr PSB from tainted ptr PSB) -> fail closed.
-    assert!(
+    // Pointer chase (loading ptr PSB from tainted ptr PSB) -> fail closed under unguarded.
+    assert_untracked(
+        "PSB pointer chase OpLoad",
         run_guarded(26, &|b, n, ptr, _| {
             let p2 = *n;
             *n += 1;
             b.push(spv_inst(61, &[8, p2, ptr, 2, 8]));
-        })
-        .uses_unbounded_psb_bitcast
+        }),
+    );
+    // Mixed guarded OpStore + untracked consumer (OpExtInst) in same function: unguarded dominates!
+    assert_untracked(
+        "mixed guarded OpStore + OpExtInst",
+        run_guarded(8, &|b, n, ptr, _| {
+            let r = *n;
+            *n += 1;
+            b.push(spv_inst(62, &[ptr, 15, 2, 4]));
+            b.push(spv_inst(12, &[2, r, 1, 1, ptr]));
+        }),
     );
 
     // Interprocedural:
@@ -3443,9 +3501,15 @@ fn guarded_psb_bitcast_read_only_gate_rejects_writes_and_untracked_sinks() {
         funcs.push(spv_inst(56, &[]));
         build_compute(funcs)
     };
-    assert!(parse_compute_spirv_meta(&build_interproc(true, false)).uses_unbounded_psb_bitcast);
+    let interproc_write = parse_compute_spirv_meta(&build_interproc(true, false));
+    assert!(!interproc_write.uses_unguarded_psb_bitcast);
+    assert!(interproc_write.uses_guarded_mutating_psb_bitcast);
+    assert!(interproc_write.uses_unbounded_psb_bitcast);
     assert!(!parse_compute_spirv_meta(&build_interproc(false, false)).uses_unbounded_psb_bitcast);
-    assert!(parse_compute_spirv_meta(&build_interproc(true, true)).uses_unbounded_psb_bitcast);
+    let interproc_two_hop = parse_compute_spirv_meta(&build_interproc(true, true));
+    assert!(!interproc_two_hop.uses_unguarded_psb_bitcast);
+    assert!(interproc_two_hop.uses_guarded_mutating_psb_bitcast);
+    assert!(interproc_two_hop.uses_unbounded_psb_bitcast);
     assert!(!parse_compute_spirv_meta(&build_interproc(false, true)).uses_unbounded_psb_bitcast);
 
     let build_ret_ptr = |caller_writes: bool, dead_writer: bool| {
@@ -3505,8 +3569,9 @@ fn guarded_psb_bitcast_read_only_gate_rejects_writes_and_untracked_sinks() {
     assert!(!parse_compute_spirv_meta(&build_ret_ptr(false, false)).uses_unbounded_psb_bitcast);
     assert!(!parse_compute_spirv_meta(&build_ret_ptr(false, true)).uses_unbounded_psb_bitcast);
 
-    // Unguarded read-only OpLoad PSB bitcast stays rejected (`true`).
-    {
+    // Unguarded read-only OpLoad AND unguarded OpStore PSB bitcasts both set
+    // `uses_unguarded_psb_bitcast = true` and `uses_guarded_mutating_psb_bitcast = false`.
+    for do_store in [false, true] {
         let mut next = 100u32;
         let mut body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next])];
         next += 1;
@@ -3515,12 +3580,98 @@ fn guarded_psb_bitcast_read_only_gate_rejects_writes_and_untracked_sinks() {
         let ptr = next;
         let val = next + 1;
         body.push(spv_inst(124, &[8, ptr, addr]));
-        body.push(spv_inst(61, &[2, val, ptr, 2, 4]));
+        if do_store {
+            body.push(spv_inst(62, &[ptr, 15, 2, 4]));
+        } else {
+            body.push(spv_inst(61, &[2, val, ptr, 2, 4]));
+        }
         body.push(spv_inst(253, &[]));
         body.push(spv_inst(56, &[]));
         let meta = parse_compute_spirv_meta(&build_compute(body));
         assert!(!meta.uses_unrooted_bda);
+        assert!(meta.uses_unguarded_psb_bitcast);
+        assert!(!meta.uses_guarded_mutating_psb_bitcast);
         assert!(meta.uses_unbounded_psb_bitcast);
+    }
+
+    // Mixed guarded mutating + unguarded across two bitcasts in the same function:
+    // unguarded dominates (`unguarded = true, guarded_mutating = false`).
+    {
+        let mut next = 100u32;
+        let mut body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next])];
+        next += 1;
+        let (base, sz) = emit_vsharp_root(&mut body, &mut next);
+        let cond = emit_bounds_cond(&mut body, &mut next, sz, sz, 17);
+        let (t, m) = (next, next + 1);
+        next += 2;
+        body.push(spv_inst(247, &[m, 0]));
+        body.push(spv_inst(250, &[cond, t, m]));
+        body.push(spv_inst(248, &[t]));
+        let addr1 = emit_add_u64(&mut body, &mut next, base, sz);
+        let ptr1 = next;
+        next += 1;
+        body.push(spv_inst(124, &[8, ptr1, addr1]));
+        body.push(spv_inst(62, &[ptr1, 15, 2, 4]));
+        body.push(spv_inst(249, &[m]));
+        body.push(spv_inst(248, &[m]));
+        // Second bitcast outside the guard -> unguarded!
+        let addr2 = emit_add_u64(&mut body, &mut next, base, sz);
+        let ptr2 = next;
+        let val2 = next + 1;
+        body.push(spv_inst(124, &[8, ptr2, addr2]));
+        body.push(spv_inst(61, &[2, val2, ptr2, 2, 4]));
+        body.push(spv_inst(253, &[]));
+        body.push(spv_inst(56, &[]));
+        let meta = parse_compute_spirv_meta(&build_compute(body));
+        assert!(meta.uses_unguarded_psb_bitcast);
+        assert!(!meta.uses_guarded_mutating_psb_bitcast);
+        assert!(meta.uses_unbounded_psb_bitcast);
+    }
+
+    // Multi-stage graphics union: guarded mutating stage + unguarded stage -> unguarded dominates.
+    {
+        let mut next_g = 100u32;
+        let mut guarded_body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next_g])];
+        next_g += 1;
+        let (base, sz) = emit_vsharp_root(&mut guarded_body, &mut next_g);
+        let cond = emit_bounds_cond(&mut guarded_body, &mut next_g, sz, sz, 17);
+        let (t, m) = (next_g, next_g + 1);
+        next_g += 2;
+        guarded_body.push(spv_inst(247, &[m, 0]));
+        guarded_body.push(spv_inst(250, &[cond, t, m]));
+        guarded_body.push(spv_inst(248, &[t]));
+        let addr = emit_add_u64(&mut guarded_body, &mut next_g, base, sz);
+        let ptr = next_g;
+        guarded_body.push(spv_inst(124, &[8, ptr, addr]));
+        guarded_body.push(spv_inst(62, &[ptr, 15, 2, 4]));
+        guarded_body.push(spv_inst(249, &[m]));
+        guarded_body.push(spv_inst(248, &[m]));
+        guarded_body.push(spv_inst(253, &[]));
+        guarded_body.push(spv_inst(56, &[]));
+        let guarded_spv = build_compute(guarded_body);
+
+        let mut next_u = 100u32;
+        let mut unguarded_body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next_u])];
+        next_u += 1;
+        let (base_u, sz_u) = emit_vsharp_root(&mut unguarded_body, &mut next_u);
+        let addr_u = emit_add_u64(&mut unguarded_body, &mut next_u, base_u, sz_u);
+        let ptr_u = next_u;
+        let val_u = next_u + 1;
+        unguarded_body.push(spv_inst(124, &[8, ptr_u, addr_u]));
+        unguarded_body.push(spv_inst(61, &[2, val_u, ptr_u, 2, 4]));
+        unguarded_body.push(spv_inst(253, &[]));
+        unguarded_body.push(spv_inst(56, &[]));
+        let unguarded_spv = build_compute(unguarded_body);
+
+        let only_guarded = parse_graphics_spirv_meta_with_roots(&[&guarded_spv], None);
+        assert!(!only_guarded.uses_unguarded_psb_bitcast);
+        assert!(only_guarded.uses_guarded_mutating_psb_bitcast);
+        assert!(only_guarded.uses_unbounded_psb_bitcast);
+
+        let mixed = parse_graphics_spirv_meta_with_roots(&[&guarded_spv, &unguarded_spv], None);
+        assert!(mixed.uses_unguarded_psb_bitcast);
+        assert!(!mixed.uses_guarded_mutating_psb_bitcast);
+        assert!(mixed.uses_unbounded_psb_bitcast);
     }
 
     // OpConvertUToPtr + PSB->PSB OpBitcast + OpStore is NOT a non-PSB->PSB bitcast.

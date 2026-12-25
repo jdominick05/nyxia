@@ -255,23 +255,42 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
             trace.status = "unmapped-va";
             return S_OK;
         };
-        let (address, rem) = match resolve_or_auto_import_xbox_host_address(
-            &dev.state,
-            guest_addr,
-            requested_size.max(1),
-        ) {
-            Ok(res) => res,
-            Err(reason) => {
-                trace_va_translate_miss_with_span(
-                    "CreateShaderResourceViewX",
-                    reason,
-                    requested_size.max(1),
-                );
-                trace.status = "unmapped-va";
-                return S_OK;
-            }
+        let placed_rem = dev.state.buffer_addrs.resolve_placed_remaining(guest_addr);
+        let lookup_span = placed_rem
+            .map_or(requested_size, |r| requested_size.min(r))
+            .max(1);
+        let (address, rem) =
+            match resolve_or_auto_import_xbox_host_address(&dev.state, guest_addr, lookup_span) {
+                Ok(res) => res,
+                Err(reason) => {
+                    trace_va_translate_miss_with_span(
+                        "CreateShaderResourceViewX",
+                        reason,
+                        lookup_span,
+                    );
+                    trace.status = "unmapped-va";
+                    return S_OK;
+                }
+            };
+        let placed_rem = dev
+            .state
+            .buffer_addrs
+            .resolve_placed_remaining(guest_addr)
+            .or(placed_rem);
+        let bounded_rem = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
+        let raw_size = requested_size.min(bounded_rem);
+        let unit = if stride > 0 {
+            u64::from(stride)
+        } else if let Some(fmt) = typed_fmt {
+            u64::from(fmt.bytes_per_pixel().unwrap_or(4))
+        } else {
+            1
         };
-        let size = requested_size.min(rem);
+        let size = if unit > 1 {
+            (raw_size / unit) * unit
+        } else {
+            raw_size
+        };
         if size == 0 {
             trace_va_translate_miss_with_span(
                 "CreateShaderResourceViewX",
@@ -951,23 +970,42 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             trace.status = "unmapped-va";
             return;
         };
-        let (address, rem) = match resolve_or_auto_import_xbox_host_address(
-            &dev.state,
-            guest_addr,
-            requested_size.max(1),
-        ) {
-            Ok(res) => res,
-            Err(reason) => {
-                trace_va_translate_miss_with_span(
-                    "CreateUnorderedAccessViewX",
-                    reason,
-                    requested_size.max(1),
-                );
-                trace.status = "unmapped-va";
-                return;
-            }
+        let placed_rem = dev.state.buffer_addrs.resolve_placed_remaining(guest_addr);
+        let lookup_span = placed_rem
+            .map_or(requested_size, |r| requested_size.min(r))
+            .max(1);
+        let (address, rem) =
+            match resolve_or_auto_import_xbox_host_address(&dev.state, guest_addr, lookup_span) {
+                Ok(res) => res,
+                Err(reason) => {
+                    trace_va_translate_miss_with_span(
+                        "CreateUnorderedAccessViewX",
+                        reason,
+                        lookup_span,
+                    );
+                    trace.status = "unmapped-va";
+                    return;
+                }
+            };
+        let placed_rem = dev
+            .state
+            .buffer_addrs
+            .resolve_placed_remaining(guest_addr)
+            .or(placed_rem);
+        let bounded_rem = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
+        let raw_size = requested_size.min(bounded_rem);
+        let unit = if stride > 0 {
+            u64::from(stride)
+        } else if let Some(fmt) = typed_fmt {
+            u64::from(fmt.bytes_per_pixel().unwrap_or(4))
+        } else {
+            1
         };
-        let size = requested_size.min(rem);
+        let size = if unit > 1 {
+            (raw_size / unit) * unit
+        } else {
+            raw_size
+        };
         if size == 0 {
             trace_va_translate_miss_with_span(
                 "CreateUnorderedAccessViewX",

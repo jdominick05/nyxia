@@ -19,13 +19,13 @@ const BUFFER_ADDR_LARGE_THRESHOLD: u64 = 16 * 1024 * 1024;
 #[derive(Default)]
 struct BufferAddressRegistryInner {
     /// Small/normal ranges (`size <= BUFFER_ADDR_LARGE_THRESHOLD`) keyed by base VA.
-    /// Each bucket stores `(seq, size, id)` in ascending insertion order.
-    by_base: BTreeMap<u64, Vec<(u64, u64, BufferId)>>,
+    /// Each bucket stores `(seq, size, id, is_uma_slab)` in ascending insertion order.
+    by_base: BTreeMap<u64, Vec<(u64, u64, BufferId, bool)>>,
     /// Global maximum size of any entry currently in `by_base` (monotonically bounded by
     /// `BUFFER_ADDR_LARGE_THRESHOLD` unless empty).
     small_max_size: u64,
-    /// Large ranges (`size > BUFFER_ADDR_LARGE_THRESHOLD`): `(seq, base, size, id)`.
-    large: Vec<(u64, u64, u64, BufferId)>,
+    /// Large ranges (`size > BUFFER_ADDR_LARGE_THRESHOLD`): `(seq, base, size, id, is_uma_slab)`.
+    large: Vec<(u64, u64, u64, BufferId, bool)>,
     /// Reverse index from `BufferId` to `(base, is_large)` for O(log N) drop removal.
     by_id: HashMap<BufferId, Vec<(u64, bool)>>,
     /// Monotonic sequence counter preserving LIFO newest-covering-entry resolution.
@@ -35,21 +35,21 @@ struct BufferAddressRegistryInner {
 impl BufferAddressRegistryInner {
     fn for_each_covering<F>(&self, address: u64, mut f: F)
     where
-        F: FnMut(u64, u64, u64, BufferId),
+        F: FnMut(u64, u64, u64, BufferId, bool),
     {
         if self.small_max_size > 0 {
             let min_base = address.saturating_sub(self.small_max_size.saturating_sub(1));
             for (&base, bucket) in self.by_base.range(min_base..=address).rev() {
-                for &(seq, size, id) in bucket.iter().rev() {
+                for &(seq, size, id, is_uma_slab) in bucket.iter().rev() {
                     if address >= base && address < base.saturating_add(size) {
-                        f(seq, base, size, id);
+                        f(seq, base, size, id, is_uma_slab);
                     }
                 }
             }
         }
-        for &(seq, base, size, id) in self.large.iter().rev() {
+        for &(seq, base, size, id, is_uma_slab) in self.large.iter().rev() {
             if address >= base && address < base.saturating_add(size) {
-                f(seq, base, size, id);
+                f(seq, base, size, id, is_uma_slab);
             }
         }
     }
@@ -144,8 +144,20 @@ impl BufferAddressRegistry {
         }
     }
 
-    /// Register a buffer's `(gpu_address, size, id)`.
+    /// Register a logically bounded buffer's `(gpu_address, size, id)` (`is_uma_slab = false`).
     pub fn insert(&self, address: u64, size: u64, id: BufferId) {
+        self.insert_with_provenance(address, size, id, false);
+    }
+
+    /// Register an auto-imported UMA slab or `GuestVaSync` fallback buffer (`is_uma_slab = true`).
+    ///
+    /// Used exclusively by [`UmaAutoImporter`] so root-descriptor provenance can distinguish
+    /// unclamped UMA slab remainders from logically bounded committed/placed/inline buffers.
+    pub fn insert_uma_slab(&self, address: u64, size: u64, id: BufferId) {
+        self.insert_with_provenance(address, size, id, true);
+    }
+
+    fn insert_with_provenance(&self, address: u64, size: u64, id: BufferId, is_uma_slab: bool) {
         if address == 0 || size == 0 {
             return;
         }
@@ -154,7 +166,7 @@ impl BufferAddressRegistry {
         let seq = inner.next_seq;
         let is_large = size > BUFFER_ADDR_LARGE_THRESHOLD;
         if is_large {
-            inner.large.push((seq, address, size, id));
+            inner.large.push((seq, address, size, id, is_uma_slab));
         } else {
             if size > inner.small_max_size {
                 inner.small_max_size = size;
@@ -163,7 +175,7 @@ impl BufferAddressRegistry {
                 .by_base
                 .entry(address)
                 .or_default()
-                .push((seq, size, id));
+                .push((seq, size, id, is_uma_slab));
         }
         inner.by_id.entry(id).or_default().push((address, is_large));
     }
@@ -182,14 +194,14 @@ impl BufferAddressRegistry {
             if is_large {
                 had_large = true;
             } else if let Some(bucket) = inner.by_base.get_mut(&base) {
-                bucket.retain(|&(_, _, entry_id)| entry_id != id);
+                bucket.retain(|&(_, _, entry_id, _)| entry_id != id);
                 if bucket.is_empty() {
                     inner.by_base.remove(&base);
                 }
             }
         }
         if had_large {
-            inner.large.retain(|&(_, _, _, entry_id)| entry_id != id);
+            inner.large.retain(|&(_, _, _, entry_id, _)| entry_id != id);
         }
         if inner.by_base.is_empty() {
             inner.small_max_size = 0;
@@ -213,16 +225,24 @@ impl BufferAddressRegistry {
         inner.by_base.values().map(Vec::len).sum::<usize>() + inner.large.len()
     }
 
-    pub(super) fn resolve_raw(&self, address: u64) -> Option<(BufferId, u64, u64)> {
+    pub(super) fn resolve_raw_with_provenance(
+        &self,
+        address: u64,
+    ) -> Option<(BufferId, u64, u64, bool)> {
         let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        let mut best: Option<(u64, BufferId, u64, u64)> = None;
-        inner.for_each_covering(address, |seq, base, size, id| {
-            if best.is_none_or(|(best_seq, _, _, _)| seq > best_seq) {
+        let mut best: Option<(u64, BufferId, u64, u64, bool)> = None;
+        inner.for_each_covering(address, |seq, base, size, id, is_uma_slab| {
+            if best.is_none_or(|(best_seq, _, _, _, _)| seq > best_seq) {
                 let offset = address - base;
-                best = Some((seq, id, offset, size - offset));
+                best = Some((seq, id, offset, size - offset, is_uma_slab));
             }
         });
-        best.map(|(_, id, offset, rem)| (id, offset, rem))
+        best.map(|(_, id, offset, rem, is_uma_slab)| (id, offset, rem, is_uma_slab))
+    }
+
+    pub(super) fn resolve_raw(&self, address: u64) -> Option<(BufferId, u64, u64)> {
+        self.resolve_raw_with_provenance(address)
+            .map(|(id, offset, rem, _)| (id, offset, rem))
     }
 
     pub(super) fn resolve_covering_raw(
@@ -232,7 +252,7 @@ impl BufferAddressRegistry {
     ) -> Option<(BufferId, u64, u64)> {
         let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
         let mut best: Option<(u64, BufferId, u64, u64)> = None;
-        inner.for_each_covering(address, |seq, base, size, id| {
+        inner.for_each_covering(address, |seq, base, size, id, _| {
             let offset = address - base;
             let rem = size - offset;
             if rem >= min_span && best.is_none_or(|(best_seq, _, _, _)| seq > best_seq) {
@@ -242,26 +262,27 @@ impl BufferAddressRegistry {
         best.map(|(_, id, offset, rem)| (id, offset, rem))
     }
 
-    pub(super) fn resolve_host_address_raw(
+    pub(super) fn resolve_host_address_raw_with_provenance(
         &self,
         host: &dyn HostGpu,
         gpu_va: u64,
-    ) -> Option<(u64, u64)> {
-        let (buf_id, offset, rem) = self.resolve_raw(gpu_va)?;
+    ) -> Option<(u64, u64, bool)> {
+        let (buf_id, offset, rem, is_uma_slab) = self.resolve_raw_with_provenance(gpu_va)?;
         let base = host.buffer_address(buf_id).ok().filter(|&b| b != 0)?;
-        base.checked_add(offset).map(|addr| (addr, rem))
+        base.checked_add(offset)
+            .map(|addr| (addr, rem, is_uma_slab))
     }
 
-    pub(super) fn resolve_host_address_covering_raw(
+    pub(super) fn resolve_host_address_covering_raw_with_provenance(
         &self,
         host: &dyn HostGpu,
         gpu_va: u64,
         min_span: u64,
-    ) -> Option<(u64, u64)> {
+    ) -> Option<(u64, u64, bool)> {
         let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        let mut best: Option<(u64, u64, u64)> = None;
-        inner.for_each_covering(gpu_va, |seq, base, size, id| {
-            if best.is_some_and(|(best_seq, _, _)| seq <= best_seq) {
+        let mut best: Option<(u64, u64, u64, bool)> = None;
+        inner.for_each_covering(gpu_va, |seq, base, size, id, is_uma_slab| {
+            if best.is_some_and(|(best_seq, _, _, _)| seq <= best_seq) {
                 return;
             }
             let offset = gpu_va - base;
@@ -271,10 +292,10 @@ impl BufferAddressRegistry {
                 && host_base != 0
                 && let Some(addr) = host_base.checked_add(offset)
             {
-                best = Some((seq, addr, rem));
+                best = Some((seq, addr, rem, is_uma_slab));
             }
         });
-        best.map(|(_, addr, rem)| (addr, rem))
+        best.map(|(_, addr, rem, is_uma_slab)| (addr, rem, is_uma_slab))
     }
 
     /// Resolve a GPU virtual address to `(BufferId, offset, remaining_size)`.
@@ -290,14 +311,36 @@ impl BufferAddressRegistry {
         self.resolve_covering_raw(effective, min_span)
     }
 
+    /// Resolve a guest GPU virtual address to `(host_addr, remaining_size, is_uma_slab)`.
+    pub fn resolve_host_address_with_provenance(
+        &self,
+        host: &dyn HostGpu,
+        gpu_va: u64,
+    ) -> Option<(u64, u64, bool)> {
+        let effective = self.translate_lookup_va(gpu_va, 1);
+        self.resolve_host_address_raw_with_provenance(host, effective)
+    }
+
     /// Resolve a guest GPU virtual address to its live host buffer device address and remaining
     /// byte count.
     ///
     /// Returns `None` if `gpu_va` is unregistered, the host reports an error or zero device
     /// address for the backing buffer, or `base + offset` overflows.
     pub fn resolve_host_address(&self, host: &dyn HostGpu, gpu_va: u64) -> Option<(u64, u64)> {
-        let effective = self.translate_lookup_va(gpu_va, 1);
-        self.resolve_host_address_raw(host, effective)
+        self.resolve_host_address_with_provenance(host, gpu_va)
+            .map(|(addr, rem, _)| (addr, rem))
+    }
+
+    /// Resolve a guest GPU virtual address to `(host_addr, remaining_size, is_uma_slab)`,
+    /// preferring the newest entry whose `remaining_size >= min_span`.
+    pub fn resolve_host_address_covering_with_provenance(
+        &self,
+        host: &dyn HostGpu,
+        gpu_va: u64,
+        min_span: u64,
+    ) -> Option<(u64, u64, bool)> {
+        let effective = self.translate_lookup_va(gpu_va, min_span);
+        self.resolve_host_address_covering_raw_with_provenance(host, effective, min_span)
     }
 
     /// Resolve a guest GPU virtual address to its live host buffer device address and remaining
@@ -308,8 +351,21 @@ impl BufferAddressRegistry {
         gpu_va: u64,
         min_span: u64,
     ) -> Option<(u64, u64)> {
-        let effective = self.translate_lookup_va(gpu_va, min_span);
-        self.resolve_host_address_covering_raw(host, effective, min_span)
+        self.resolve_host_address_covering_with_provenance(host, gpu_va, min_span)
+            .map(|(addr, rem, _)| (addr, rem))
+    }
+
+    /// Whether the newest live backing entry covering `gpu_va` (using the same LIFO and
+    /// `UpdatePageMappingsX` backing-alias lookup rules as [`Self::resolve_placed_remaining`])
+    /// is an unclamped UMA slab (`is_uma_slab && placed_rem.is_none()`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn resolve_is_unclamped_uma_slab(&self, gpu_va: u64) -> bool {
+        if gpu_va == 0 || self.resolve_placed_remaining(gpu_va).is_some() {
+            return false;
+        }
+        let effective = self.translate_lookup_va(gpu_va, 1);
+        self.resolve_raw_with_provenance(effective)
+            .is_some_and(|(_, _, _, is_uma_slab)| is_uma_slab)
     }
 
     /// Register a live placed buffer's logical `(base_va, logical_size)` span and return a unique
@@ -1164,7 +1220,7 @@ impl UmaAutoImporter {
                         touches_physical,
                     });
                     self.buffer_addrs
-                        .insert(clamped_start, clamped_size, buf_id);
+                        .insert_uma_slab(clamped_start, clamped_size, buf_id);
                     crate::frame_inspect::register_buffer_if_enabled(&self.host, buf_id);
                     return Ok((clamped_start, clamped_size, buf_id));
                 }
@@ -1374,7 +1430,7 @@ impl UmaAutoImporter {
             state.no_import_fallback_bytes = new_total;
             state.no_import_fallback_count = cur_count.saturating_add(1);
         }
-        self.buffer_addrs.insert(fb_start, fb_size, buf_id);
+        self.buffer_addrs.insert_uma_slab(fb_start, fb_size, buf_id);
         crate::trace::trace_uma_overlap_fallback(fb_size);
         Ok((fb_start, fb_size, buf_id))
     }
@@ -1832,6 +1888,30 @@ impl UmaAutoImporter {
         .map(|((id, off), rem)| (id, off, rem))
     }
 
+    /// Resolve a guest VA to `(host_device_address, remaining_size, is_uma_slab)`, auto-importing
+    /// a committed readable Xbox UMA window on miss or when a prior capped window ends before
+    /// `min_span_bytes` inside a larger committed guest region.
+    pub fn resolve_or_auto_import_host_address_with_provenance(
+        &self,
+        guest_va: u64,
+        min_span_bytes: u64,
+    ) -> Result<(u64, u64, bool), &'static str> {
+        self.ensure_imported(
+            guest_va,
+            min_span_bytes,
+            false,
+            |reg, host, va, span| {
+                reg.resolve_host_address_covering_raw_with_provenance(host, va, span)
+                    .map(|(addr, rem, is_uma)| ((addr, is_uma), rem))
+            },
+            |reg, host, va| {
+                reg.resolve_host_address_raw_with_provenance(host, va)
+                    .map(|(addr, rem, is_uma)| ((addr, is_uma), rem))
+            },
+        )
+        .map(|((addr, is_uma), rem)| (addr, rem, is_uma))
+    }
+
     /// Resolve a guest VA to `(host_device_address, remaining_size)`, auto-importing a committed
     /// readable Xbox UMA window on miss or when a prior capped window ends before `min_span_bytes`
     /// inside a larger committed guest region.
@@ -1840,13 +1920,8 @@ impl UmaAutoImporter {
         guest_va: u64,
         min_span_bytes: u64,
     ) -> Result<(u64, u64), &'static str> {
-        self.ensure_imported(
-            guest_va,
-            min_span_bytes,
-            false,
-            |reg, host, va, span| reg.resolve_host_address_covering_raw(host, va, span),
-            |reg, host, va| reg.resolve_host_address_raw(host, va),
-        )
+        self.resolve_or_auto_import_host_address_with_provenance(guest_va, min_span_bytes)
+            .map(|(addr, rem, _)| (addr, rem))
     }
 }
 

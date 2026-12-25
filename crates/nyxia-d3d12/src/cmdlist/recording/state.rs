@@ -10,10 +10,59 @@ use gantry_host_api::{CommandListId, DescriptorHeapId, GpuError, GpuResult, Host
 use std::sync::Arc;
 
 use super::{
-    BoundGraphicsPso, BoundTable, COMPUTE_SEGMENT_MAX_DISPATCHES, Recording, ReplayOp, Segment,
+    BoundGraphicsPso, BoundTable, COMPUTE_SEGMENT_MAX_DISPATCHES, PhaseRootState, Recording,
+    ReplayOp, Segment,
 };
 
+/// Shared Xbox-only PSB-bitcast gate predicate (#730, #923).
+///
+/// Returns `Some(frame_inspect_reason)` when an Xbox draw or dispatch must be skipped:
+/// - `uses_unguarded` -> `Some("unbounded_psb_bitcast")` (always fail closed).
+/// - `uses_guarded_mutating && phase_root.has_unclamped_uma_root_descriptor()` ->
+///   `Some("guarded_mutating_psb_unclamped_uma")` (fail closed while any bound root descriptor
+///   exposes an unclamped UMA slab remainder).
+/// - Otherwise `None` (admit).
+#[inline]
+pub(in crate::cmdlist) fn xbox_psb_bitcast_skip_reason(
+    is_xbox: bool,
+    uses_unguarded: bool,
+    uses_guarded_mutating: bool,
+    phase_root: &PhaseRootState,
+) -> Option<&'static str> {
+    if !is_xbox {
+        return None;
+    }
+    if uses_unguarded {
+        Some("unbounded_psb_bitcast")
+    } else if uses_guarded_mutating && phase_root.has_unclamped_uma_root_descriptor() {
+        Some("guarded_mutating_psb_unclamped_uma")
+    } else {
+        None
+    }
+}
+
 impl Recording {
+    /// Evaluate the shared Xbox PSB-bitcast gate for the active compute PSO and root bindings.
+    #[inline]
+    pub(in crate::cmdlist) fn xbox_compute_psb_bitcast_skip_reason(&self) -> Option<&'static str> {
+        xbox_psb_bitcast_skip_reason(
+            self.is_xbox,
+            self.compute_pso_uses_unguarded_psb_bitcast,
+            self.compute_pso_uses_guarded_mutating_psb_bitcast,
+            &self.compute_root,
+        )
+    }
+
+    /// Evaluate the shared Xbox PSB-bitcast gate for the active graphics/mesh PSO and root bindings.
+    #[inline]
+    pub(in crate::cmdlist) fn xbox_graphics_psb_bitcast_skip_reason(&self) -> Option<&'static str> {
+        xbox_psb_bitcast_skip_reason(
+            self.is_xbox,
+            self.graphics_pso_uses_unguarded_psb_bitcast,
+            self.graphics_pso_uses_guarded_mutating_psb_bitcast,
+            &self.graphics_root,
+        )
+    }
     pub(in crate::cmdlist) fn descriptor_heap_ids(&self) -> Vec<DescriptorHeapId> {
         self.descriptor_heaps.iter().map(|h| h.id()).collect()
     }
@@ -318,6 +367,10 @@ impl Recording {
                         tmpl.note_bound();
                         if let Some(meta) = tmpl.resolved_meta() {
                             self.graphics_pso_uses_unrooted_bda = meta.uses_unrooted_bda;
+                            self.graphics_pso_uses_unguarded_psb_bitcast =
+                                meta.uses_unguarded_psb_bitcast;
+                            self.graphics_pso_uses_guarded_mutating_psb_bitcast =
+                                meta.uses_guarded_mutating_psb_bitcast;
                             self.graphics_pso_uses_unbounded_psb_bitcast =
                                 meta.uses_unbounded_psb_bitcast;
                         }
@@ -345,6 +398,15 @@ impl Recording {
                 match mesh.get_or_create(host) {
                     Ok(pipe_id) => {
                         mesh.note_bound();
+                        if let Some(meta) = mesh.resolved_meta() {
+                            self.graphics_pso_uses_unrooted_bda = meta.uses_unrooted_bda;
+                            self.graphics_pso_uses_unguarded_psb_bitcast =
+                                meta.uses_unguarded_psb_bitcast;
+                            self.graphics_pso_uses_guarded_mutating_psb_bitcast =
+                                meta.uses_guarded_mutating_psb_bitcast;
+                            self.graphics_pso_uses_unbounded_psb_bitcast =
+                                meta.uses_unbounded_psb_bitcast;
+                        }
                         if self.bound_graphics_variant != Some(pipe_id) {
                             let r = host.bind_graphics_pipeline(cmd, pipe_id);
                             if r.is_ok() {
@@ -387,6 +449,11 @@ impl Recording {
         } else {
             self.record_err_for("SetPipelineState", Err(err));
             self.graphics_pso = None;
+            self.graphics_pso_uses_unrooted_bda = false;
+            self.graphics_pso_uses_unguarded_psb_bitcast = false;
+            self.graphics_pso_uses_guarded_mutating_psb_bitcast = false;
+            self.graphics_pso_uses_unbounded_psb_bitcast = false;
+            self.graphics_root.pso_params = None;
             self.bound_graphics_variant = None;
         }
     }
@@ -404,6 +471,8 @@ impl Recording {
             self.compute_pso = None;
             self.compute_workgroup_size = [1, 1, 1];
             self.compute_pso_uses_unrooted_bda = false;
+            self.compute_pso_uses_unguarded_psb_bitcast = false;
+            self.compute_pso_uses_guarded_mutating_psb_bitcast = false;
             self.compute_pso_uses_unbounded_psb_bitcast = false;
             self.compute_root.pso_params = None;
         }
@@ -418,6 +487,8 @@ impl Recording {
                 self.compute_pso = None;
                 self.compute_workgroup_size = [1, 1, 1];
                 self.compute_pso_uses_unrooted_bda = false;
+                self.compute_pso_uses_unguarded_psb_bitcast = false;
+                self.compute_pso_uses_guarded_mutating_psb_bitcast = false;
                 self.compute_pso_uses_unbounded_psb_bitcast = false;
                 self.compute_root.pso_params = None;
             }
@@ -425,6 +496,8 @@ impl Recording {
                 self.unavailable_graphics_pso = Some(info);
                 self.graphics_pso = None;
                 self.graphics_pso_uses_unrooted_bda = false;
+                self.graphics_pso_uses_unguarded_psb_bitcast = false;
+                self.graphics_pso_uses_guarded_mutating_psb_bitcast = false;
                 self.graphics_pso_uses_unbounded_psb_bitcast = false;
                 self.graphics_root.pso_params = None;
                 self.bound_graphics_variant = None;

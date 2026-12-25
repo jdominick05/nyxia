@@ -9,8 +9,16 @@ use crate::root_sig::RootParamMeta;
 pub struct GraphicsSpirvMeta {
     /// Whether any stage converts an unrooted address to a `PhysicalStorageBuffer` pointer.
     pub uses_unrooted_bda: bool,
-    /// Whether any stage bitcasts a non-`PhysicalStorageBuffer` value to a
-    /// `PhysicalStorageBuffer` pointer without an exact bounds guard.
+    /// Whether any stage performs a non-PSB -> `PhysicalStorageBuffer` `OpBitcast` that lacks an
+    /// exact `#715` bounds guard, reaches an untracked/escaping consumer, or failed convergence.
+    /// Always skipped on Xbox command lists.
+    pub uses_unguarded_psb_bitcast: bool,
+    /// Whether `!uses_unguarded_psb_bitcast` and at least one stage's `#715`-guarded PSB bitcast
+    /// reaches a proven mutating memory operation (`OpStore` dest, `OpCopyMemory*` dest, or
+    /// mutating `OpAtomic*`). Admitted on Xbox when no bound root descriptor exposes an unclamped
+    /// UMA slab remainder.
+    pub uses_guarded_mutating_psb_bitcast: bool,
+    /// Legacy union (`uses_unguarded_psb_bitcast || uses_guarded_mutating_psb_bitcast`).
     pub uses_unbounded_psb_bitcast: bool,
 }
 
@@ -34,12 +42,17 @@ pub struct ComputeSpirvMeta {
     /// `PhysicalStorageBuffer` pointer types or dereference host-translated root descriptors and
     /// 1-hop descriptor-table/heap entries.
     pub uses_unrooted_bda: bool,
-    /// `true` when any function reachable from the `"main"` `GLCompute` entry point performs
-    /// `OpBitcast` converting a non-`PhysicalStorageBuffer` value directly to a
-    /// `PhysicalStorageBuffer` (`5349`) pointer type that is either not guarded by an exact
-    /// `#715` overflow-safe V# byte-size bounds check or whose derived pointer reaches a
-    /// mutating memory operation or untracked consumer (only `#715`-guarded read-only `OpLoad` /
-    /// `OpAtomicLoad` bitcasts are admitted on Xbox command lists).
+    /// `true` when any function reachable from `"main"` executes a non-PSB ->
+    /// `PhysicalStorageBuffer` (`5349`) `OpBitcast` that lacks an exact `#715` overflow-safe V#
+    /// byte-size bounds check, reaches an untracked/escaping consumer, or fails taint convergence.
+    /// Always skipped on Xbox command lists.
+    pub uses_unguarded_psb_bitcast: bool,
+    /// `true` when `!uses_unguarded_psb_bitcast` and at least one `#715`-guarded PSB bitcast
+    /// reachable from `"main"` reaches a proven mutating memory operation (`OpStore` dest,
+    /// `OpCopyMemory*` dest, or mutating `OpAtomic*`). Admitted on Xbox when every bound root
+    /// descriptor is logically bounded (no unclamped UMA slab remainder).
+    pub uses_guarded_mutating_psb_bitcast: bool,
+    /// Legacy union (`uses_unguarded_psb_bitcast || uses_guarded_mutating_psb_bitcast`).
     pub uses_unbounded_psb_bitcast: bool,
 }
 
@@ -48,6 +61,8 @@ impl Default for ComputeSpirvMeta {
         Self {
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: false,
+            uses_unguarded_psb_bitcast: false,
+            uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
         }
     }
@@ -162,6 +177,8 @@ pub fn parse_compute_spirv_meta_with_roots(
     ComputeSpirvMeta {
         workgroup_size,
         uses_unrooted_bda: psb_flags.uses_unrooted_bda,
+        uses_unguarded_psb_bitcast: psb_flags.uses_unguarded_psb_bitcast,
+        uses_guarded_mutating_psb_bitcast: psb_flags.uses_guarded_mutating_psb_bitcast,
         uses_unbounded_psb_bitcast: psb_flags.uses_unbounded_psb_bitcast,
     }
 }
@@ -180,8 +197,14 @@ pub(crate) fn parse_graphics_spirv_meta_with_roots(
     for words in stage_words {
         let flags = parse_spirv_psb_flags(words, root_params);
         meta.uses_unrooted_bda |= flags.uses_unrooted_bda;
-        meta.uses_unbounded_psb_bitcast |= flags.uses_unbounded_psb_bitcast;
+        meta.uses_unguarded_psb_bitcast |= flags.uses_unguarded_psb_bitcast;
+        meta.uses_guarded_mutating_psb_bitcast |= flags.uses_guarded_mutating_psb_bitcast;
     }
+    if meta.uses_unguarded_psb_bitcast {
+        meta.uses_guarded_mutating_psb_bitcast = false;
+    }
+    meta.uses_unbounded_psb_bitcast =
+        meta.uses_unguarded_psb_bitcast || meta.uses_guarded_mutating_psb_bitcast;
     meta
 }
 

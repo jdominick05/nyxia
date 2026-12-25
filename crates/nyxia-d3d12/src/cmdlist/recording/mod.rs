@@ -29,7 +29,7 @@ use gantry_host_api::{
     GraphicsPipelineId, HostGpu, TextureId, TextureViewId,
 };
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -476,6 +476,9 @@ pub(super) struct PhaseRootState {
     pub(super) pso_params: Option<Arc<Vec<RootParamMeta>>>,
     pub(super) constants: HashMap<u32, Vec<u32>>,
     pub(super) descriptors: HashMap<u32, (u64, u64)>,
+    /// Bound root descriptor parameter indices whose recorded span came from an unclamped UMA
+    /// auto-import / `GuestVaSync` slab (`is_uma_slab && placed_rem.is_none()` at bind time).
+    pub(super) unclamped_uma_descriptors: HashSet<u32>,
     pub(super) tables: HashMap<u32, BoundTable>,
     pub(super) dirty: bool,
 }
@@ -486,6 +489,7 @@ impl PhaseRootState {
         self.params.clear();
         self.constants.clear();
         self.descriptors.clear();
+        self.unclamped_uma_descriptors.clear();
         self.tables.clear();
         self.dirty = false;
     }
@@ -493,6 +497,31 @@ impl PhaseRootState {
     pub(super) fn clear_all(&mut self) {
         self.clear();
         self.pso_params = None;
+    }
+
+    /// Record a bound root descriptor `(address, size)` together with its snapshotted UMA
+    /// provenance (`is_unclamped_uma`), replacing any prior binding on `param`.
+    pub(super) fn set_descriptor(
+        &mut self,
+        param: u32,
+        address: u64,
+        size: u64,
+        is_unclamped_uma: bool,
+    ) {
+        self.descriptors.insert(param, (address, size));
+        if is_unclamped_uma {
+            self.unclamped_uma_descriptors.insert(param);
+        } else {
+            self.unclamped_uma_descriptors.remove(&param);
+        }
+        self.dirty = true;
+    }
+
+    /// Whether any currently bound root descriptor in this phase resolved to an unclamped UMA
+    /// slab remainder (`is_uma_slab && placed_rem.is_none()`).
+    #[inline]
+    pub(super) fn has_unclamped_uma_root_descriptor(&self) -> bool {
+        !self.unclamped_uma_descriptors.is_empty()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -964,15 +993,23 @@ pub(super) struct Recording {
     pub(super) compute_workgroup_size: [u32; 3],
     /// Whether `compute_pso`'s `"main"` entry converts unrooted addresses to `PhysicalStorageBuffer`.
     pub(super) compute_pso_uses_unrooted_bda: bool,
-    /// Whether `compute_pso`'s `"main"` entry (or a reachable helper) executes `OpBitcast` from a
-    /// non-PSB value directly to `PhysicalStorageBuffer`.
+    /// Whether `compute_pso` has an unguarded / untracked / non-converged non-PSB -> PSB bitcast.
+    pub(super) compute_pso_uses_unguarded_psb_bitcast: bool,
+    /// Whether `!compute_pso_uses_unguarded_psb_bitcast` and a `#715`-guarded PSB bitcast reaches
+    /// a proven mutating memory op.
+    pub(super) compute_pso_uses_guarded_mutating_psb_bitcast: bool,
+    /// Legacy union (`unguarded || guarded_mutating`).
     pub(super) compute_pso_uses_unbounded_psb_bitcast: bool,
     pub(super) graphics_pso: Option<BoundGraphicsPso>,
     /// Whether `graphics_pso`'s vertex/mesh or fragment `"main"` entry converts unrooted addresses
     /// to `PhysicalStorageBuffer`.
     pub(super) graphics_pso_uses_unrooted_bda: bool,
-    /// Whether `graphics_pso`'s vertex/mesh or fragment `"main"` entry (or a reachable helper)
-    /// executes `OpBitcast` from a non-PSB value directly to `PhysicalStorageBuffer`.
+    /// Whether `graphics_pso` has an unguarded / untracked / non-converged non-PSB -> PSB bitcast.
+    pub(super) graphics_pso_uses_unguarded_psb_bitcast: bool,
+    /// Whether `!graphics_pso_uses_unguarded_psb_bitcast` and a `#715`-guarded PSB bitcast reaches
+    /// a proven mutating memory op.
+    pub(super) graphics_pso_uses_guarded_mutating_psb_bitcast: bool,
+    /// Legacy union (`unguarded || guarded_mutating`).
     pub(super) graphics_pso_uses_unbounded_psb_bitcast: bool,
     pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
     pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,

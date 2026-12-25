@@ -366,7 +366,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
         }
         return;
     }
-    if obj.state.is_xbox && rec.graphics_pso_uses_unbounded_psb_bitcast {
+    if let Some(reason) = rec.xbox_graphics_psb_bitcast_skip_reason() {
         crate::trace::record_unbounded_psb_bitcast_draw_skipped();
         crate::trace::trace_unbounded_psb_bitcast_draw_skipped(
             "draw",
@@ -379,11 +379,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
             let ord = rec
                 .bound_graphics_variant
                 .and_then(|id| crate::frame_inspect::lookup_graphics_pso_ordinal(&obj.state.host, id));
-            rec.record_frame_inspect_skip(
-                "unbounded_psb_bitcast_draws",
-                ord,
-                "unbounded_psb_bitcast",
-            );
+            rec.record_frame_inspect_skip("unbounded_psb_bitcast_draws", ord, reason);
         }
         return;
     }
@@ -545,7 +541,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
         }
         return;
     }
-    if obj.state.is_xbox && rec.graphics_pso_uses_unbounded_psb_bitcast {
+    if let Some(reason) = rec.xbox_graphics_psb_bitcast_skip_reason() {
         crate::trace::record_unbounded_psb_bitcast_draw_skipped();
         crate::trace::trace_unbounded_psb_bitcast_draw_skipped(
             "draw_indexed",
@@ -558,11 +554,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
             let ord = rec
                 .bound_graphics_variant
                 .and_then(|id| crate::frame_inspect::lookup_graphics_pso_ordinal(&obj.state.host, id));
-            rec.record_frame_inspect_skip(
-                "unbounded_psb_bitcast_draws",
-                ord,
-                "unbounded_psb_bitcast",
-            );
+            rec.record_frame_inspect_skip("unbounded_psb_bitcast_draws", ord, reason);
         }
         return;
     }
@@ -772,7 +764,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
         }
         return;
     }
-    if obj.state.is_xbox && rec.compute_pso_uses_unbounded_psb_bitcast {
+    if let Some(reason) = rec.xbox_compute_psb_bitcast_skip_reason() {
         crate::trace::record_unbounded_psb_bitcast_dispatch_skipped();
         crate::trace::trace_unbounded_psb_bitcast_dispatch_skipped(
             gx,
@@ -785,11 +777,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
             let ord = rec.compute_pso.as_ref().and_then(|p| {
                 crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
             });
-            rec.record_frame_inspect_skip(
-                "unbounded_psb_bitcast_dispatches",
-                ord,
-                "unbounded_psb_bitcast",
-            );
+            rec.record_frame_inspect_skip("unbounded_psb_bitcast_dispatches", ord, reason);
         }
         return;
     }
@@ -1135,6 +1123,9 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_root.pso_params = pso.state.root_params.clone();
             rec.compute_workgroup_size = meta.workgroup_size;
             rec.compute_pso_uses_unrooted_bda = meta.uses_unrooted_bda;
+            rec.compute_pso_uses_unguarded_psb_bitcast = meta.uses_unguarded_psb_bitcast;
+            rec.compute_pso_uses_guarded_mutating_psb_bitcast =
+                meta.uses_guarded_mutating_psb_bitcast;
             rec.compute_pso_uses_unbounded_psb_bitcast = meta.uses_unbounded_psb_bitcast;
             let changed = rec.compute_pso.as_ref().map(|p| p.id()) != Some(id);
             if changed {
@@ -1205,9 +1196,12 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             // deferred graphics PSO's flags come from its single-flight translation, which
             // completed before `prepared_gfx` could succeed, never from construction-time
             // placeholders.
-            let (uses_unrooted_bda, uses_unbounded_psb_bitcast) = pso.state.graphics_guard_flags();
-            rec.graphics_pso_uses_unrooted_bda = uses_unrooted_bda;
-            rec.graphics_pso_uses_unbounded_psb_bitcast = uses_unbounded_psb_bitcast;
+            let guard_meta = pso.state.graphics_guard_flags();
+            rec.graphics_pso_uses_unrooted_bda = guard_meta.uses_unrooted_bda;
+            rec.graphics_pso_uses_unguarded_psb_bitcast = guard_meta.uses_unguarded_psb_bitcast;
+            rec.graphics_pso_uses_guarded_mutating_psb_bitcast =
+                guard_meta.uses_guarded_mutating_psb_bitcast;
+            rec.graphics_pso_uses_unbounded_psb_bitcast = guard_meta.uses_unbounded_psb_bitcast;
             if pso_changed {
                 rec.graphics_pso = Some(BoundGraphicsPso::Vertex(Arc::clone(tmpl)));
             }
@@ -1272,9 +1266,12 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             // Resolved (translated) guard flags are bound together with the host pipeline: a
             // deferred mesh PSO's flags come from its single-flight translation, which completed
             // before `prepared_mesh` could succeed, never from construction-time placeholders.
-            let (uses_unrooted_bda, uses_unbounded_psb_bitcast) = pso.state.graphics_guard_flags();
-            rec.graphics_pso_uses_unrooted_bda = uses_unrooted_bda;
-            rec.graphics_pso_uses_unbounded_psb_bitcast = uses_unbounded_psb_bitcast;
+            let guard_meta = pso.state.graphics_guard_flags();
+            rec.graphics_pso_uses_unrooted_bda = guard_meta.uses_unrooted_bda;
+            rec.graphics_pso_uses_unguarded_psb_bitcast = guard_meta.uses_unguarded_psb_bitcast;
+            rec.graphics_pso_uses_guarded_mutating_psb_bitcast =
+                guard_meta.uses_guarded_mutating_psb_bitcast;
+            rec.graphics_pso_uses_unbounded_psb_bitcast = guard_meta.uses_unbounded_psb_bitcast;
             if pso_changed {
                 rec.graphics_pso = Some(BoundGraphicsPso::Mesh(Arc::clone(mesh)));
             }

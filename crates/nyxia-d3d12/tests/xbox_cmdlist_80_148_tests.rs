@@ -1395,10 +1395,11 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
 
     // Compile all five real-translator compute shaders through `CreateComputePipelineState`:
     // 1. Real DXIL rooted UAV compute shader (`fill_cs_6_0.dxil`, LocalSize [8, 8, 1]):
-    //    `uses_unrooted_bda == false` (host-rooted root UAV), and all
-    //    `OpBitcast -> PhysicalStorageBuffer` sites are `#715`-bounds-checked, BUT it executes
-    //    `OpStore` through the bitcast pointer, so under #730 `uses_unbounded_psb_bitcast == true`
-    //    and Xbox command lists skip it while non-Xbox command lists still execute it.
+    //    `uses_unrooted_bda == false` (host-rooted root UAV), `uses_unguarded_psb_bitcast == false`,
+    //    and `uses_guarded_mutating_psb_bitcast == true` (`#715`-bounds-checked `OpStore`). Under
+    //    #923, Xbox admits it when all bound root descriptors are logically bounded (committed,
+    //    placed, or slot-148 inline upload) and skips it only when an unclamped UMA slab root is
+    //    bound.
     let dxil_non_bda_pso = create_pso(FILL_CS_DXIL);
     // 2. Real SM5-DXBC non-BDA compute shader (LocalSize [8, 8, 1])
     let sm5_bytes = build_sm5_non_bda_compute_dxbc();
@@ -1446,6 +1447,23 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
         .expect("uav buf");
     let uav_va = 0x0000_0040_0000_0000u64;
     dev.state.buffer_addrs.insert(uav_va, 4096, uav_buf);
+    let uma_slab_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                65536,
+                BufferUsage {
+                    unordered_access: true,
+                    constant: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("uma slab buf");
+    let uma_slab_va = 0x0000_0050_0000_0000u64;
+    dev.state
+        .buffer_addrs
+        .insert_uma_slab(uma_slab_va, 65536, uma_slab_buf);
 
     let before = snapshot_gpu_execution_milestones();
 
@@ -1459,17 +1477,23 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
         (xvt.set_pipeline_state)(cl_ptr, nyxs_cbv_bda_pso);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 64, 1, 1, 0x8020);
 
-        // Allocate a slot-148 inline upload block and bind it as root CBV with empty tables.
+        // Allocate a slot-148 inline upload block and bind it as root CBV with bounded UAV.
         let inline_cbv = (xvt.xbox_discovery.inline_upload_alloc)(cl_ptr, 128, 256);
         assert!(!inline_cbv.is_null());
         (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 1, inline_cbv as u64);
 
-        // 1. Real DXIL (`fill_cs_6_0.dxil`, LocalSize [8, 8, 1]) is rooted (`!uses_unrooted_bda`)
-        //    and `#715`-bounds-checked, but performs `OpStore` through the bitcast PSB pointer
-        //    (`uses_unbounded_psb_bitcast` per #730), so Xbox skips it under
-        //    `unbounded_psb_bitcast_dispatches_skipped`.
+        // 1a. Real DXIL (`fill_cs_6_0.dxil`, LocalSize [8, 8, 1]) is `#715`-guarded mutating:
+        //     with logically bounded roots (`inline_cbv` + committed `uav_va`), Xbox ADMITS it
+        //     (#923): (24, 9, 1) -> (3, 2, 1).
         (xvt.set_pipeline_state)(cl_ptr, dxil_non_bda_pso);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 24, 9, 1, 0x8020);
+
+        // 1b. Rebinding root UAV to an unclamped UMA slab skips the same `#715`-guarded mutating
+        //     DXIL shader under `unbounded_psb_bitcast_dispatches_skipped` (#923).
+        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 2, uma_slab_va);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 24, 9, 1, 0x8020);
+        // Restore bounded root UAV.
+        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 2, uav_va);
 
         // 2. SM5-DXBC (`LocalSize [8, 8, 1]`): (16, 16, 1) -> (2, 2, 1) executes on Xbox.
         (xvt.set_pipeline_state)(cl_ptr, sm5_non_bda_pso);
@@ -1499,11 +1523,12 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
     );
     assert_eq!(
         delta.unbounded_psb_bitcast_dispatches_skipped, 1,
-        "rooted #715-bounds-checked DXIL shader with OpStore through PSB bitcast must be skipped on Xbox (#730)"
+        "rooted #715-bounds-checked DXIL shader with OpStore must skip on Xbox when an unclamped UMA slab root is bound (#923)"
     );
     assert_eq!(
         *host_impl.dispatches.lock().unwrap(),
         vec![
+            DispatchArgs::new(3, 2, 1), // post-slot-148 DXIL guarded-mutating with bounded roots (#923)
             DispatchArgs::new(2, 2, 1), // post-slot-148 SM5-DXBC non-BDA
             DispatchArgs::new(3, 1, 1), // post-slot-148 gfx10-spv non-BDA
         ]
@@ -1548,6 +1573,7 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
     assert_eq!(
         *host_impl.dispatches.lock().unwrap(),
         vec![
+            DispatchArgs::new(3, 2, 1), // DXIL guarded-mutating with bounded roots (Xbox, #923)
             DispatchArgs::new(2, 2, 1), // post-slot-148 SM5-DXBC non-BDA (Xbox)
             DispatchArgs::new(3, 1, 1), // post-slot-148 gfx10-spv non-BDA (Xbox)
             DispatchArgs::new(3, 2, 1), // DXIL compute pass-through (Desktop)
@@ -1555,6 +1581,8 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
     );
     drop(desktop_cl);
 
+    dev.state.buffer_addrs.remove_by_id(uma_slab_buf);
+    host.destroy_buffer(uma_slab_buf);
     dev.state.buffer_addrs.remove_by_id(uav_buf);
     host.destroy_buffer(uav_buf);
     unsafe {
@@ -2001,23 +2029,47 @@ fn xbox_guarded_psb_read_only_executes_while_writes_skip_and_desktop_runs() {
         .expect("uav buf");
     let uav_va = 0x0000_0060_0000_0000u64;
     dev.state.buffer_addrs.insert(uav_va, 4096, uav_buf);
+    let uma_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                65536,
+                BufferUsage {
+                    unordered_access: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("uma buf");
+    let uma_va = 0x0000_0070_0000_0000u64;
+    dev.state
+        .buffer_addrs
+        .insert_uma_slab(uma_va, 65536, uma_buf);
 
     let before = snapshot_gpu_execution_milestones();
     unsafe {
         (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
-        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 0, uav_va);
+        // Unclamped UMA slab root descriptor: guarded read-only executes, guarded writes skip (#923).
+        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 0, uma_va);
 
-        // Guarded read-only (OpLoad + OpAtomicLoad) -> executes on Xbox.
+        // Guarded read-only (OpLoad + OpAtomicLoad) -> executes on Xbox even with unclamped UMA.
         (xvt.set_pipeline_state)(cl_ptr, ro_pso);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 64, 1, 1, 0x20);
 
-        // Guarded OpStore -> skipped on Xbox.
+        // Guarded OpStore with unclamped UMA root -> skipped on Xbox.
         (xvt.set_pipeline_state)(cl_ptr, store_pso);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 128, 1, 1, 0x20);
 
-        // Guarded OpAtomicIAdd -> skipped on Xbox.
+        // Guarded OpAtomicIAdd with unclamped UMA root -> skipped on Xbox.
         (xvt.set_pipeline_state)(cl_ptr, atomic_pso);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 192, 1, 1, 0x20);
+
+        // Rebind to committed (logically bounded) root UAV -> guarded OpStore & OpAtomicIAdd execute (#923).
+        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 0, uav_va);
+        (xvt.set_pipeline_state)(cl_ptr, store_pso);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 256, 1, 1, 0x20);
+        (xvt.set_pipeline_state)(cl_ptr, atomic_pso);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 320, 1, 1, 0x20);
     }
     assert_eq!(unsafe { (xvt.close)(cl_ptr) }, S_OK);
     let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
@@ -2025,10 +2077,14 @@ fn xbox_guarded_psb_read_only_executes_while_writes_skip_and_desktop_runs() {
     assert_eq!(delta.unbounded_psb_bitcast_dispatches_skipped, 2);
     assert_eq!(
         *host_impl.dispatches.lock().unwrap(),
-        vec![DispatchArgs::new(1, 1, 1)]
+        vec![
+            DispatchArgs::new(1, 1, 1), // Xbox guarded read-only (unclamped UMA)
+            DispatchArgs::new(4, 1, 1), // Xbox guarded OpStore (committed root)
+            DispatchArgs::new(5, 1, 1), // Xbox guarded OpAtomicIAdd (committed root)
+        ]
     );
 
-    // Non-Xbox desktop command list still executes guarded PSB OpStore and OpAtomicIAdd.
+    // Non-Xbox desktop command list still executes guarded PSB OpStore and OpAtomicIAdd even with UMA slab.
     let desktop_cl = nyxia_d3d12::cmdlist::new_command_list(
         Arc::clone(&host),
         Arc::clone(&dev.state.descriptors),
@@ -2064,12 +2120,16 @@ fn xbox_guarded_psb_read_only_executes_while_writes_skip_and_desktop_runs() {
         *host_impl.dispatches.lock().unwrap(),
         vec![
             DispatchArgs::new(1, 1, 1), // Xbox guarded read-only
+            DispatchArgs::new(4, 1, 1), // Xbox guarded OpStore (committed root)
+            DispatchArgs::new(5, 1, 1), // Xbox guarded OpAtomicIAdd (committed root)
             DispatchArgs::new(2, 1, 1), // Desktop guarded OpStore
             DispatchArgs::new(3, 1, 1), // Desktop guarded OpAtomicIAdd
         ]
     );
     drop(desktop_cl);
 
+    dev.state.buffer_addrs.remove_by_id(uma_buf);
+    host.destroy_buffer(uma_buf);
     dev.state.buffer_addrs.remove_by_id(uav_buf);
     host.destroy_buffer(uav_buf);
     unsafe {

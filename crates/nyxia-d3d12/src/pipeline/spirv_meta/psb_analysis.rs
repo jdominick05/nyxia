@@ -46,6 +46,8 @@ fn collect_heap_uvec4_members(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in super::super) struct SpirvPsbFlags {
     pub(in super::super) uses_unrooted_bda: bool,
+    pub(in super::super) uses_unguarded_psb_bitcast: bool,
+    pub(in super::super) uses_guarded_mutating_psb_bitcast: bool,
     pub(in super::super) uses_unbounded_psb_bitcast: bool,
 }
 
@@ -53,12 +55,18 @@ pub(in super::super) struct SpirvPsbFlags {
 /// - `uses_unrooted_bda`: whether any target entry point in `entry_ids` (directly or through
 ///   helper `OpFunctionCall`s) converts an unrooted address to a `PhysicalStorageBuffer` pointer
 ///   type (`OpConvertUToPtr` or `OpBitcast`).
-/// - `uses_unbounded_psb_bitcast`: whether any function reachable from `entry_ids` executes
+/// - `uses_unguarded_psb_bitcast`: whether any function reachable from `entry_ids` executes
 ///   `OpBitcast` from a non-`PhysicalStorageBuffer` value to a `PhysicalStorageBuffer` pointer
-///   type that is either not function-locally guarded by an exact `#715` overflow-safe V#
-///   byte-size bounds check correlated to the bitcast address, or whose derived pointer reaches
-///   a mutating memory operation (`OpStore`, `OpCopyMemory*` destination, mutating `OpAtomic*`)
-///   or an untracked consumer (only proven read-only `OpLoad` / `OpAtomicLoad` uses are admitted).
+///   type that is not function-locally guarded by an exact `#715` overflow-safe V# byte-size
+///   bounds check correlated to the bitcast address, OR whose derived pointer reaches an
+///   untracked consumer (non-memory / pointer-escaping / unknown-callee / unhandled opcode), OR
+///   whose taint propagation fails to converge. Always fails closed on Xbox.
+/// - `uses_guarded_mutating_psb_bitcast`: `!uses_unguarded_psb_bitcast` AND a reachable
+///   `#715`-guarded bitcast-derived pointer reaches a proven mutating memory operation (`OpStore`
+///   destination, `OpCopyMemory*` destination, or mutating `OpAtomic*` pointer). Safe on Xbox
+///   when every bound root descriptor is logically bounded (no unclamped UMA slab remainder).
+/// - `uses_unbounded_psb_bitcast`: legacy OR
+///   (`uses_unguarded_psb_bitcast || uses_guarded_mutating_psb_bitcast`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn analyze_psb_in_entries(
     words: &[u32],
@@ -277,15 +285,19 @@ pub(super) fn analyze_psb_in_entries(
     // - `unrooted`: function performs a direct unrooted PSB conversion.
     // - `unguarded_psb_bitcast`: function performs a non-PSB -> PSB `OpBitcast` not guarded by
     //   an exact `#715` bounds check.
-    // - `psb_write_sink`: bitcast/param taint reaching any mutating memory op or untracked sink.
-    // - `psb_taint_calls`: `(callee_id, arg_taints)` for interprocedural write-sink propagation.
+    // - `mutating_sink`: bitcast/param taint reaching a proven mutating memory op (`OpStore` dest,
+    //   `OpCopyMemory*` dest, or mutating `OpAtomic*` pointer).
+    // - `untracked_sink`: bitcast/param taint reaching an untracked/escaping consumer or failing
+    //   convergence (always fails closed under `uses_unguarded_psb_bitcast`).
+    // - `psb_taint_calls`: `(callee_id, arg_taints)` for interprocedural sink propagation.
     // - `param_sinks`: each sink requires caller arguments satisfying `cond`.
     // - `calls`: `(callee_id, arg_origins)` for interprocedural sink propagation.
     #[derive(Default)]
     struct FuncSummary {
         unrooted: bool,
         unguarded_psb_bitcast: bool,
-        psb_write_sink: PsbTaint,
+        mutating_sink: PsbTaint,
+        untracked_sink: PsbTaint,
         psb_taint_calls: Vec<(u32, Vec<PsbTaint>)>,
         param_sinks: Vec<ParamSink>,
         calls: Vec<(u32, Vec<AddrOrigin>)>,
@@ -952,7 +964,8 @@ pub(super) fn analyze_psb_in_entries(
             summaries[idx] = FuncSummary {
                 unrooted,
                 unguarded_psb_bitcast,
-                psb_write_sink: PsbTaint::EMPTY,
+                mutating_sink: PsbTaint::EMPTY,
+                untracked_sink: PsbTaint::EMPTY,
                 psb_taint_calls: Vec::new(),
                 param_sinks,
                 calls,
@@ -1116,8 +1129,10 @@ pub(super) fn analyze_psb_in_entries(
                 }
             }
 
-            let mut write_sink = if !intra_converged {
-                // Fail closed if intraprocedural taint propagation did not converge.
+            let mut mutating_sink = PsbTaint::EMPTY;
+            let mut untracked_sink = if !intra_converged {
+                // Fail closed into `uses_unguarded_psb_bitcast` if intraprocedural taint
+                // propagation did not converge.
                 if val_taints.values().any(|t| t.bitcast)
                     || local_var_taints.values().any(|t| t.bitcast)
                 {
@@ -1153,30 +1168,49 @@ pub(super) fn analyze_psb_in_entries(
                     | OP_TERMINATE_INVOCATION => {}
                     OP_VARIABLE => {
                         if ops.len() >= 4 && !local_vars.contains(&ops[1]) {
-                            write_sink =
-                                write_sink.union(get_taint(&val_taints, &local_var_taints, ops[3]));
+                            untracked_sink = untracked_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                ops[3],
+                            ));
                         }
                     }
                     OP_LOAD if ops.len() >= 3 => {
                         if !local_vars.contains(&ops[2]) && psb_ptr_types.contains(&ops[0]) {
                             // Loading a PSB pointer value out of tainted PSB memory is untracked.
-                            write_sink =
-                                write_sink.union(get_taint(&val_taints, &local_var_taints, ops[2]));
+                            untracked_sink = untracked_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                ops[2],
+                            ));
                         }
                     }
                     OP_STORE if ops.len() >= 2 => {
                         if !local_vars.contains(&ops[0]) {
-                            write_sink = write_sink
-                                .union(get_taint(&val_taints, &local_var_taints, ops[0]))
-                                .union(get_taint(&val_taints, &local_var_taints, ops[1]));
+                            // Writing through a tainted PSB destination pointer is a proven
+                            // mutating memory sink; storing a tainted PSB pointer *value* into
+                            // non-local memory escapes the pointer to untracked storage.
+                            mutating_sink = mutating_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                ops[0],
+                            ));
+                            untracked_sink = untracked_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                ops[1],
+                            ));
                         }
                     }
                     OP_COPY_MEMORY if ops.len() >= 2 => {
                         if !local_vars.contains(&ops[0]) {
-                            write_sink =
-                                write_sink.union(get_taint(&val_taints, &local_var_taints, ops[0]));
+                            mutating_sink = mutating_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                ops[0],
+                            ));
                             if local_vars.contains(&ops[1]) {
-                                write_sink = write_sink.union(
+                                untracked_sink = untracked_sink.union(
                                     local_var_taints
                                         .get(&ops[1])
                                         .copied()
@@ -1187,10 +1221,13 @@ pub(super) fn analyze_psb_in_entries(
                     }
                     OP_COPY_MEMORY_SIZED if ops.len() >= 3 => {
                         if !local_vars.contains(&ops[0]) {
-                            write_sink =
-                                write_sink.union(get_taint(&val_taints, &local_var_taints, ops[0]));
+                            mutating_sink = mutating_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                ops[0],
+                            ));
                             if local_vars.contains(&ops[1]) {
-                                write_sink = write_sink.union(
+                                untracked_sink = untracked_sink.union(
                                     local_var_taints
                                         .get(&ops[1])
                                         .copied()
@@ -1198,8 +1235,8 @@ pub(super) fn analyze_psb_in_entries(
                                 );
                             }
                         }
-                        write_sink =
-                            write_sink.union(get_taint(&val_taints, &local_var_taints, ops[2]));
+                        untracked_sink =
+                            untracked_sink.union(get_taint(&val_taints, &local_var_taints, ops[2]));
                     }
                     OP_ACCESS_CHAIN
                     | OP_IN_BOUNDS_ACCESS_CHAIN
@@ -1208,8 +1245,11 @@ pub(super) fn analyze_psb_in_entries(
                         if ops.len() >= 3 =>
                     {
                         for &idx_id in &ops[3..] {
-                            write_sink =
-                                write_sink.union(get_taint(&val_taints, &local_var_taints, idx_id));
+                            untracked_sink = untracked_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                idx_id,
+                            ));
                         }
                     }
                     OP_COPY_OBJECT
@@ -1219,29 +1259,48 @@ pub(super) fn analyze_psb_in_entries(
                     | OP_VECTOR_SHUFFLE => {}
                     OP_PHI => {}
                     OP_SELECT if ops.len() == 5 => {
-                        write_sink =
-                            write_sink.union(get_taint(&val_taints, &local_var_taints, ops[2]));
+                        untracked_sink =
+                            untracked_sink.union(get_taint(&val_taints, &local_var_taints, ops[2]));
                     }
                     OP_BITCAST if ops.len() == 3 => {
                         if !psb_ptr_types.contains(&ops[0]) {
-                            write_sink =
-                                write_sink.union(get_taint(&val_taints, &local_var_taints, ops[2]));
+                            untracked_sink = untracked_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                ops[2],
+                            ));
                         }
                     }
                     OP_ATOMIC_LOAD if ops.len() >= 3 => {
                         if psb_ptr_types.contains(&ops[0]) {
-                            write_sink =
-                                write_sink.union(get_taint(&val_taints, &local_var_taints, ops[2]));
+                            untracked_sink = untracked_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                ops[2],
+                            ));
                         }
                         for &op_id in &ops[3..] {
-                            write_sink =
-                                write_sink.union(get_taint(&val_taints, &local_var_taints, op_id));
+                            untracked_sink = untracked_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                op_id,
+                            ));
                         }
                     }
                     OP_ATOMIC_STORE | OP_ATOMIC_FLAG_CLEAR => {
-                        for &op_id in ops {
-                            write_sink =
-                                write_sink.union(get_taint(&val_taints, &local_var_taints, op_id));
+                        if let Some(&ptr_id) = ops.first() {
+                            mutating_sink = mutating_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                ptr_id,
+                            ));
+                        }
+                        for &op_id in ops.iter().skip(1) {
+                            untracked_sink = untracked_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                op_id,
+                            ));
                         }
                     }
                     OP_ATOMIC_EXCHANGE
@@ -1262,19 +1321,32 @@ pub(super) fn analyze_psb_in_entries(
                     | OP_ATOMIC_F_MIN_EXT
                     | OP_ATOMIC_F_MAX_EXT
                     | OP_ATOMIC_F_ADD_EXT => {
-                        for &op_id in ops.iter().skip(2) {
-                            write_sink =
-                                write_sink.union(get_taint(&val_taints, &local_var_taints, op_id));
+                        if let Some(&ptr_id) = ops.get(2) {
+                            mutating_sink = mutating_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                ptr_id,
+                            ));
+                        }
+                        for &op_id in ops.iter().skip(3) {
+                            untracked_sink = untracked_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                op_id,
+                            ));
                         }
                     }
                     OP_BRANCH_CONDITIONAL | OP_SWITCH if !ops.is_empty() => {
-                        write_sink =
-                            write_sink.union(get_taint(&val_taints, &local_var_taints, ops[0]));
+                        untracked_sink =
+                            untracked_sink.union(get_taint(&val_taints, &local_var_taints, ops[0]));
                     }
                     OP_EXT_INST | OP_EXT_INST_WITH_FORWARD_REFS_KHR if ops.len() >= 4 => {
                         for &op_id in &ops[4..] {
-                            write_sink =
-                                write_sink.union(get_taint(&val_taints, &local_var_taints, op_id));
+                            untracked_sink = untracked_sink.union(get_taint(
+                                &val_taints,
+                                &local_var_taints,
+                                op_id,
+                            ));
                         }
                     }
                     OP_FUNCTION_CALL if ops.len() >= 3 => {
@@ -1288,7 +1360,7 @@ pub(super) fn analyze_psb_in_entries(
                         } else {
                             // Fail closed when any tainted value is passed to an unknown callee.
                             for at in arg_taints {
-                                write_sink = write_sink.union(at);
+                                untracked_sink = untracked_sink.union(at);
                             }
                         }
                     }
@@ -1297,12 +1369,13 @@ pub(super) fn analyze_psb_in_entries(
                             ret_taint.union(get_taint(&val_taints, &local_var_taints, ops[0]));
                     }
                     _ => {
-                        // Any other/unhandled opcode consuming a tainted ID fails closed.
+                        // Any other/unhandled opcode consuming a tainted ID fails closed into
+                        // `uses_unguarded_psb_bitcast`.
                         for &op_id in ops {
                             if let Some(&t) = val_taints.get(&op_id) {
-                                write_sink = write_sink.union(t);
+                                untracked_sink = untracked_sink.union(t);
                             } else if let Some(&t) = local_var_taints.get(&op_id) {
-                                write_sink = write_sink.union(t);
+                                untracked_sink = untracked_sink.union(t);
                             }
                         }
                     }
@@ -1313,7 +1386,8 @@ pub(super) fn analyze_psb_in_entries(
                 func_ret_taints[idx] = ret_taint;
                 ret_taint_changed = true;
             }
-            summaries[idx].psb_write_sink = write_sink;
+            summaries[idx].mutating_sink = mutating_sink;
+            summaries[idx].untracked_sink = untracked_sink;
             summaries[idx].psb_taint_calls = taint_calls;
         }
         if !ret_taint_changed {
@@ -1323,7 +1397,7 @@ pub(super) fn analyze_psb_in_entries(
     }
     if !ret_taint_converged {
         for summary in &mut summaries {
-            summary.psb_write_sink.bitcast = true;
+            summary.untracked_sink.bitcast = true;
         }
     }
 
@@ -1334,7 +1408,8 @@ pub(super) fn analyze_psb_in_entries(
         let mut changed = false;
         for idx in 0..summaries.len() {
             let mut new_unrooted = summaries[idx].unrooted;
-            let mut new_write_sink = summaries[idx].psb_write_sink;
+            let mut new_mutating_sink = summaries[idx].mutating_sink;
+            let mut new_untracked_sink = summaries[idx].untracked_sink;
             let mut add_sinks: Vec<ParamSink> = Vec::new();
             for (callee_id, arg_origins) in &summaries[idx].calls {
                 let Some(&c_idx) = fn_index.get(callee_id) else {
@@ -1363,17 +1438,26 @@ pub(super) fn analyze_psb_in_entries(
                 let Some(&c_idx) = fn_index.get(callee_id) else {
                     continue;
                 };
-                let callee_sink = summaries[c_idx].psb_write_sink;
-                if !callee_sink.is_empty() {
-                    new_write_sink = new_write_sink.union(callee_sink.instantiate(arg_taints));
+                let callee_mut = summaries[c_idx].mutating_sink;
+                if !callee_mut.is_empty() {
+                    new_mutating_sink = new_mutating_sink.union(callee_mut.instantiate(arg_taints));
+                }
+                let callee_untracked = summaries[c_idx].untracked_sink;
+                if !callee_untracked.is_empty() {
+                    new_untracked_sink =
+                        new_untracked_sink.union(callee_untracked.instantiate(arg_taints));
                 }
             }
             if new_unrooted && !summaries[idx].unrooted {
                 summaries[idx].unrooted = true;
                 changed = true;
             }
-            if new_write_sink != summaries[idx].psb_write_sink {
-                summaries[idx].psb_write_sink = new_write_sink;
+            if new_mutating_sink != summaries[idx].mutating_sink {
+                summaries[idx].mutating_sink = new_mutating_sink;
+                changed = true;
+            }
+            if new_untracked_sink != summaries[idx].untracked_sink {
+                summaries[idx].untracked_sink = new_untracked_sink;
                 changed = true;
             }
             if !add_sinks.is_empty() {
@@ -1389,7 +1473,7 @@ pub(super) fn analyze_psb_in_entries(
     if !sinks_converged {
         for summary in &mut summaries {
             if !summary.psb_taint_calls.is_empty() {
-                summary.psb_write_sink.bitcast = true;
+                summary.untracked_sink.bitcast = true;
             }
         }
     }
@@ -1400,23 +1484,29 @@ pub(super) fn analyze_psb_in_entries(
             .is_some_and(|&idx| summaries[idx].unrooted)
     });
 
-    // Exact DFS reachability over the call graph from `entry_ids` for `unbounded_psb_bitcast`:
-    // fail closed on any reachable unguarded bitcast OR any reachable bitcast-derived mutation
-    // or untracked consumer.
+    // Exact DFS reachability over the call graph from `entry_ids`:
+    // - `uses_unguarded_psb_bitcast`: any reachable unguarded bitcast OR untracked/escaping
+    //   consumer OR non-converged analysis (dominates `uses_guarded_mutating_psb_bitcast`).
+    // - `uses_guarded_mutating_psb_bitcast`: `!uses_unguarded_psb_bitcast` AND any reachable
+    //   proven mutating memory sink (`OpStore` dest, `OpCopyMemory*` dest, mutating `OpAtomic*`).
     let mut visited = vec![false; summaries.len()];
     let mut stack: Vec<usize> = entry_ids
         .iter()
         .filter_map(|id| fn_index.get(id).copied())
         .collect();
-    let mut uses_unbounded_psb_bitcast = false;
+    let mut uses_unguarded_psb_bitcast = false;
+    let mut has_mutating_psb_bitcast = false;
     while let Some(idx) = stack.pop() {
         if visited[idx] {
             continue;
         }
         visited[idx] = true;
-        if summaries[idx].unguarded_psb_bitcast || summaries[idx].psb_write_sink.bitcast {
-            uses_unbounded_psb_bitcast = true;
+        if summaries[idx].unguarded_psb_bitcast || summaries[idx].untracked_sink.bitcast {
+            uses_unguarded_psb_bitcast = true;
             break;
+        }
+        if summaries[idx].mutating_sink.bitcast {
+            has_mutating_psb_bitcast = true;
         }
         for (callee_id, _) in &summaries[idx].calls {
             if let Some(&c_idx) = fn_index.get(callee_id)
@@ -1426,9 +1516,14 @@ pub(super) fn analyze_psb_in_entries(
             }
         }
     }
+    let uses_guarded_mutating_psb_bitcast = !uses_unguarded_psb_bitcast && has_mutating_psb_bitcast;
+    let uses_unbounded_psb_bitcast =
+        uses_unguarded_psb_bitcast || uses_guarded_mutating_psb_bitcast;
 
     SpirvPsbFlags {
         uses_unrooted_bda,
+        uses_unguarded_psb_bitcast,
+        uses_guarded_mutating_psb_bitcast,
         uses_unbounded_psb_bitcast,
     }
 }
