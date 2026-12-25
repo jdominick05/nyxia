@@ -44,7 +44,8 @@ use crate::overlay::{
     render_compilation_pill, render_in_game_overlay, render_startup_pipeline_screen, render_toast,
 };
 use crate::perf_hud::{
-    FrameTimeHistory, PerfHudSnapshot, fssm_counters_delta, query_memory_snapshot, render_perf_hud,
+    FrameTimeHistory, PerfHudSnapshot, VramSampleCache, fssm_counters_delta, query_memory_snapshot,
+    render_perf_hud,
 };
 use crate::runtime::{LaunchSession, LaunchSessionTelemetry, RuntimeState};
 use crate::theme::{self, ThemePalette};
@@ -383,6 +384,7 @@ pub enum LaunchTarget {
 pub struct GameWindowState {
     pub overlay: OverlayState,
     pub frame_history: FrameTimeHistory,
+    pub vram_cache: VramSampleCache,
     pub baseline_milestones: GpuExecutionMilestonesSnapshot,
     pub baseline_fssm: FssmEmitCounters,
     pub initial_pos: Option<Pos2>,
@@ -408,6 +410,7 @@ impl GameWindowState {
         Self {
             overlay: OverlayState::default(),
             frame_history: FrameTimeHistory::default(),
+            vram_cache: VramSampleCache::default(),
             baseline_milestones: snapshot_gpu_execution_milestones(),
             baseline_fssm: fssm_emit_counters(),
             initial_pos,
@@ -1222,6 +1225,18 @@ pub fn show_launch_viewports(
             // 3-tier F3 performance HUD
             let perf_level = env.game_window_cfg.perf_overlay;
             if perf_level != crate::perf_hud::PerfOverlayLevel::Off {
+                let detailed_or_dev = matches!(
+                    perf_level,
+                    crate::perf_hud::PerfOverlayLevel::Detailed
+                        | crate::perf_hud::PerfOverlayLevel::Developer
+                );
+                if detailed_or_dev {
+                    win.game_window.vram_cache.refresh_if_due(
+                        tracker_now,
+                        || win.session.memory_budget_usage(),
+                        || win.session.device_memory_budget(),
+                    );
+                }
                 let milestones = snapshot_gpu_execution_milestones()
                     .saturating_sub(win.game_window.baseline_milestones);
                 let fssm = fssm_counters_delta(fssm_emit_counters(), win.game_window.baseline_fssm);
@@ -1235,14 +1250,27 @@ pub fn show_launch_viewports(
                     one_percent_low_fps: win.game_window.frame_history.one_percent_low_fps(),
                     cpu_frame_ms: (!win.game_window.frame_history.is_empty())
                         .then_some(win.game_window.frame_history.mean_ms()),
-                    gpu_frame_ms: None,
+                    gpu_frame_ms: detailed_or_dev
+                        .then(|| win.session.gpu_frame_ms())
+                        .flatten(),
                     gpu_util_pct: None,
-                    system_mem: query_memory_snapshot(),
+                    dedicated_vram: win.game_window.vram_cache.live_budget_usage(),
+                    device_memory_budget: win.game_window.vram_cache.device_memory_budget(),
+                    system_mem: if detailed_or_dev {
+                        query_memory_snapshot()
+                    } else {
+                        Default::default()
+                    },
                     milestones,
                     resources: res_stats,
                     shader_cache: cache_stats,
                     fssm_fallbacks: fssm,
                     validation_errors: val_errs,
+                    guest_faults: if perf_level == crate::perf_hud::PerfOverlayLevel::Developer {
+                        win.session.guest_faults()
+                    } else {
+                        None
+                    },
                     present_mode_label: win.native_present_status.label(),
                     nyxia_sha: version::GIT_SHA,
                     gantry_sha: version::GANTRY_GIT_SHA,
@@ -2932,6 +2960,7 @@ mod tests {
                 guest_faults: 2,
                 guest_breakpoints: 1,
             },
+            worker_fault_count: None,
             pipeline_cache_summary: None,
             shader_cache_load_outcome: None,
             shader_cache_summary: None,
