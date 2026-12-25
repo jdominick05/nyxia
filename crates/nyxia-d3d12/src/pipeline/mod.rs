@@ -11,9 +11,9 @@ pub use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTem
 #[cfg(test)]
 use spirv_meta::{AddrOrigin, ClauseSet, ParamClause, SpirvPsbFlags};
 pub use spirv_meta::{
-    ComputeSpirvMeta, GraphicsSpirvMeta, parse_compute_spirv_meta,
-    parse_compute_spirv_meta_with_roots, parse_spirv_unbounded_psb_bitcast,
-    parse_spirv_unrooted_bda,
+    ComputeSpirvMeta, FssmVaRewriteOutcome, FssmVaRewriteStats, GraphicsSpirvMeta,
+    MAX_FSSM_VA_HELPER_WORDS, parse_compute_spirv_meta, parse_compute_spirv_meta_with_roots,
+    parse_spirv_unbounded_psb_bitcast, parse_spirv_unrooted_bda, rewrite_fssm_compute_va_table,
 };
 pub(crate) use spirv_meta::{parse_graphics_spirv_meta_with_roots, sanitize_workgroup_size};
 #[allow(unused_imports)]

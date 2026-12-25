@@ -8926,6 +8926,7 @@ fn vertex_fragment_compare_clamp_and_approx_retry_preserve_inline_static_sampler
                 force_sampler_table: false,
                 inline_sampler_base_offset: Some(3),
                 param_widths: None,
+                ..Default::default()
             },
             0,
         )
@@ -8954,6 +8955,7 @@ fn vertex_fragment_compare_clamp_and_approx_retry_preserve_inline_static_sampler
                 force_sampler_table: true,
                 inline_sampler_base_offset: None,
                 param_widths: None,
+                ..Default::default()
             },
             0,
         )

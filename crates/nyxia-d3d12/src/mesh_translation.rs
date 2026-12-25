@@ -264,6 +264,7 @@ pub(crate) fn translate_mesh(
         force_sampler_table: ps_has_table,
         inline_sampler_base_offset,
         param_widths: ps_for_ms_pw,
+        ..ShaderCompileOptions::default()
     };
     let ms_compiled = match ctx
         .shader_cache
@@ -346,6 +347,7 @@ pub(crate) fn translate_mesh(
             force_sampler_table: ps_has_table || retry_force_sampler,
             inline_sampler_base_offset: None,
             param_widths: retry_param_widths.or(ps_initial_pw),
+            ..ShaderCompileOptions::default()
         };
         let compiled = match ctx
             .shader_cache

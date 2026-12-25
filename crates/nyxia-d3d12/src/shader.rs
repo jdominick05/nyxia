@@ -954,8 +954,7 @@ impl ParamWidthsSpec {
     }
 }
 
-/// Optional root-layout and parameter-width coordination knobs for paired
-/// graphics shader compilation.
+/// Optional root-layout, parameter-width, and BVH lowering knobs for shader compilation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShaderCompileOptions {
     /// Force the push-constant `RootBlock` to include the trailing `sampler_table`
@@ -968,6 +967,12 @@ pub struct ShaderCompileOptions {
     /// graphics stage. Normalized to `None` when no row has any 16-bit dword so
     /// all-f32 cache keys remain unchanged.
     pub param_widths: Option<ParamWidthsSpec>,
+    /// Opt-in software BVH lowering (`BvhMode::Software(BvhSpec::rdna2_public_spec())` +
+    /// `BvhAddressMode::GuestVaHook`) for `NOBC+FSSM` compute shaders (`#935`).
+    ///
+    /// Defaults to `false` (preserving `BvhMode::StubMiss` on the production compute path until
+    /// `#936` enables it globally with telemetry).
+    pub fssm_bvh_software_guest_va: bool,
 }
 
 /// Compiled SPIR-V 1.6 words paired with optional required subgroup size,
@@ -1947,6 +1952,7 @@ impl ShaderCache {
             force_sampler_table: norm_force,
             inline_sampler_base_offset: norm_base,
             param_widths: norm_param_widths,
+            fssm_bvh_software_guest_va: options.fssm_bvh_software_guest_va,
         };
         let mut hasher = blake3::Hasher::new();
         hasher.update(bytes);
@@ -1972,6 +1978,9 @@ impl ShaderCache {
                 hasher.update(b"NYXIPW\0\x01");
                 hasher.update(&pw.present_mask.to_le_bytes());
                 hasher.update(&pw.rows);
+            }
+            if norm_options.fssm_bvh_software_guest_va {
+                hasher.update(b"NYXIBVH\0\x01");
             }
         }
         let digest: [u8; 32] = *hasher.finalize().as_bytes();

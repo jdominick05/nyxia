@@ -23,7 +23,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::parse::{SpirvFunc, SpirvFuncInst};
-use crate::cmdlist::va_table::{VA_SENTINEL_OFFSET_MASK_16, VA_TABLE_SHADER_BINDING_DWORDS};
+use crate::cmdlist::va_table::{
+    VA_SENTINEL_OFFSET_MASK_16, VA_SENTINEL_TAIL_SLACK_BYTES, VA_TABLE_SHADER_BINDING_DWORDS,
+};
 use crate::root_sig::RootParamMeta;
 
 const OP_FUNCTION_CALL: u32 = 57;
@@ -36,6 +38,7 @@ const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
 const OP_COMPOSITE_CONSTRUCT: u32 = 80;
 const OP_COMPOSITE_EXTRACT: u32 = 81;
 const OP_COPY_OBJECT: u32 = 83;
+const OP_U_CONVERT: u32 = 113;
 const OP_CONVERT_U_TO_PTR: u32 = 120;
 const OP_BITCAST: u32 = 124;
 const OP_I_ADD: u32 = 128;
@@ -909,37 +912,333 @@ pub(super) fn is_verified_va_translate_helper(
     true
 }
 
-/// Structurally verified VA-guarded `OpBitcast` result IDs within one caller function.
+/// Compute the exact byte width of a `PhysicalStorageBuffer` pointee type (scalar, vector, or
+/// `Offset`-decorated struct), capped at [`VA_SENTINEL_TAIL_SLACK_BYTES`] so sentinel accesses
+/// can never leave the 68 KiB sentinel allocation. Returns `None` for unknown/unsized types.
+pub(super) fn pointee_byte_size(
+    ty: u32,
+    int_types: &HashMap<u32, (u32, u32)>,
+    float_types: &HashMap<u32, u32>,
+    vec_types: &HashMap<u32, (u32, u32)>,
+    struct_members: &HashMap<u32, Vec<u32>>,
+    member_offsets: &HashMap<(u32, u32), u32>,
+    depth: usize,
+) -> Option<u32> {
+    if depth > 4 {
+        return None;
+    }
+    if let Some(&(width, _)) = int_types.get(&ty) {
+        return matches!(width, 8 | 16 | 32 | 64).then_some(width / 8);
+    }
+    if let Some(&width) = float_types.get(&ty) {
+        return matches!(width, 16 | 32 | 64).then_some(width / 8);
+    }
+    if let Some(&(elem, count)) = vec_types.get(&ty) {
+        if !(2..=4).contains(&count) {
+            return None;
+        }
+        let elem_bytes = pointee_byte_size(
+            elem,
+            int_types,
+            float_types,
+            vec_types,
+            struct_members,
+            member_offsets,
+            depth + 1,
+        )?;
+        let total = elem_bytes.checked_mul(count)?;
+        return (u64::from(total) <= VA_SENTINEL_TAIL_SLACK_BYTES).then_some(total);
+    }
+    if let Some(members) = struct_members.get(&ty) {
+        if members.is_empty() {
+            return None;
+        }
+        let mut max_end = 0u32;
+        for (i, &m_ty) in members.iter().enumerate() {
+            let off = *member_offsets.get(&(ty, u32::try_from(i).ok()?))?;
+            let m_size = pointee_byte_size(
+                m_ty,
+                int_types,
+                float_types,
+                vec_types,
+                struct_members,
+                member_offsets,
+                depth + 1,
+            )?;
+            let end = off.checked_add(m_size)?;
+            max_end = max_end.max(end);
+        }
+        return (max_end > 0 && u64::from(max_end) <= VA_SENTINEL_TAIL_SLACK_BYTES)
+            .then_some(max_end);
+    }
+    None
+}
+
+/// Structurally verify whether `func` is a sound `DontInline` BVH VA-translation hook
+/// `(guest_va: u64, byte_len: u32) -> u64` (`#935` / Gantry BV4 `BvhAddressMode::GuestVaHook`)
+/// that delegates directly to a verified `va_helper_ids` helper with `is_write = false` and
+/// returns `valid ? host_bda_u64 : 0u64` (never `guest_va`, never a non-zero sentinel on miss).
+///
+/// Never consults debug names (`OpName`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn is_verified_bvh_va_hook(
+    words: &[u32],
+    func: &SpirvFunc,
+    va_helper_ids: &HashSet<u32>,
+    int32_types: &HashMap<u32, u32>,
+    int64_types: &HashMap<u32, u32>,
+    vec_types: &HashMap<u32, (u32, u32)>,
+    psb_ptr_types: &HashSet<u32>,
+    const_u64_words: &HashMap<u32, (u32, u64)>,
+    const_false_ids: &HashSet<u32>,
+) -> bool {
+    if va_helper_ids.is_empty() {
+        return false;
+    }
+    let is_u32 = |ty: u32| int32_types.get(&ty) == Some(&0);
+    let is_u64 = |ty: u32| int64_types.get(&ty) == Some(&0);
+    let is_uvec2 = |ty: u32| {
+        vec_types
+            .get(&ty)
+            .is_some_and(|&(elem, count)| count == 2 && is_u32(elem))
+    };
+    let const_u64_val = |id: u32| -> Option<u64> {
+        let &(ty, val) = const_u64_words.get(&id)?;
+        is_u64(ty).then_some(val)
+    };
+
+    // 1. Exact signature: `DontInline (u64, u32) -> u64`.
+    if (func.func_control & FUNC_CONTROL_DONT_INLINE) == 0 {
+        return false;
+    }
+    if func.params.len() != 2 || !is_u64(func.return_type) {
+        return false;
+    }
+    let (p0_ty, p_guest_va) = func.params[0];
+    let (p1_ty, p_byte_len) = func.params[1];
+    if !is_u64(p0_ty) || !is_u32(p1_ty) {
+        return false;
+    }
+
+    // 2. Forbid all memory ops, PSB conversions, and calls to non-verified functions.
+    let mut def_inst: HashMap<u32, &SpirvFuncInst> = HashMap::new();
+    let mut return_vals: Vec<u32> = Vec::new();
+    let mut va_calls: Vec<(u32, u32, u32, u32)> = Vec::new(); // (res_id, arg_va, arg_len, arg_write)
+
+    for inst in &func.insts {
+        let ops = inst.ops(words);
+        match inst.opcode {
+            OP_LOAD | OP_STORE | OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED | OP_CONVERT_U_TO_PTR
+            | OP_RETURN => return false,
+            op if is_atomic_op(op) => return false,
+            OP_BITCAST => {
+                if ops.len() != 3 || psb_ptr_types.contains(&ops[0]) {
+                    return false;
+                }
+            }
+            OP_FUNCTION_CALL => {
+                if ops.len() != 6 || !va_helper_ids.contains(&ops[2]) {
+                    return false;
+                }
+                va_calls.push((ops[1], ops[3], ops[4], ops[5]));
+            }
+            OP_RETURN_VALUE => {
+                if ops.len() != 1 {
+                    return false;
+                }
+                return_vals.push(ops[0]);
+            }
+            _ => {}
+        }
+
+        let result_id = match inst.opcode {
+            OP_FUNCTION_CALL
+            | OP_COMPOSITE_CONSTRUCT
+            | OP_COMPOSITE_EXTRACT
+            | OP_COPY_OBJECT
+            | OP_U_CONVERT
+            | OP_BITCAST
+            | OP_SELECT
+            | OP_SHIFT_RIGHT_LOGICAL
+            | OP_SHIFT_LEFT_LOGICAL
+            | OP_BITWISE_OR
+                if ops.len() >= 2 =>
+            {
+                Some(ops[1])
+            }
+            _ => None,
+        };
+        if let Some(rid) = result_id
+            && def_inst.insert(rid, inst).is_some()
+        {
+            return false;
+        }
+    }
+
+    if va_calls.is_empty() || return_vals.is_empty() {
+        return false;
+    }
+
+    let get_def = |id: u32, expected_op: u32| -> Option<&[u32]> {
+        let inst = def_inst.get(&id)?;
+        (inst.opcode == expected_op).then(|| inst.ops(words))
+    };
+
+    // Match `u64 -> uvec2` split of `p_guest_va`.
+    let is_split_guest_va = |id: u32| -> bool {
+        if let Some(bc) = get_def(id, OP_BITCAST)
+            && bc.len() == 3
+            && is_uvec2(bc[0])
+            && bc[2] == p_guest_va
+        {
+            return true;
+        }
+        let Some(ctor) = get_def(id, OP_COMPOSITE_CONSTRUCT) else {
+            return false;
+        };
+        if ctor.len() != 4 || !is_uvec2(ctor[0]) {
+            return false;
+        }
+        let lo_ok = get_def(ctor[2], OP_U_CONVERT)
+            .is_some_and(|ops| ops.len() == 3 && is_u32(ops[0]) && ops[2] == p_guest_va);
+        let hi_ok = get_def(ctor[3], OP_U_CONVERT).is_some_and(|ops| {
+            ops.len() == 3
+                && is_u32(ops[0])
+                && get_def(ops[2], OP_SHIFT_RIGHT_LOGICAL).is_some_and(|sh| {
+                    sh.len() == 4
+                        && is_u64(sh[0])
+                        && sh[2] == p_guest_va
+                        && const_u64_val(sh[3]) == Some(32)
+                })
+        });
+        lo_ok && hi_ok
+    };
+
+    // Collect verified `F_va` calls with `(split(p_guest_va), p_byte_len, false)`.
+    let mut verified_calls: HashSet<u32> = HashSet::new();
+    for &(res_id, arg_va, arg_len, arg_write) in &va_calls {
+        if is_split_guest_va(arg_va)
+            && arg_len == p_byte_len
+            && const_false_ids.contains(&arg_write)
+        {
+            verified_calls.insert(res_id);
+        }
+    }
+    if verified_calls.is_empty() {
+        return false;
+    }
+
+    // Match `uvec2 -> u64` join of `bda_uvec2 = OpCompositeExtract(call_res, 0)`.
+    let match_join_bda_u64 = |id: u32, call_res: u32| -> bool {
+        let is_bda_uvec2 = |v: u32| {
+            get_def(v, OP_COMPOSITE_EXTRACT)
+                .is_some_and(|ops| ops.len() == 4 && ops[2] == call_res && ops[3] == 0)
+        };
+        if let Some(bc) = get_def(id, OP_BITCAST)
+            && bc.len() == 3
+            && is_u64(bc[0])
+            && is_bda_uvec2(bc[2])
+        {
+            return true;
+        }
+        let Some(or_ops) = get_def(id, OP_BITWISE_OR) else {
+            return false;
+        };
+        if or_ops.len() != 4 || !is_u64(or_ops[0]) {
+            return false;
+        }
+        let is_lo64 = |v: u32| {
+            get_def(v, OP_U_CONVERT).is_some_and(|cv| {
+                cv.len() == 3
+                    && is_u64(cv[0])
+                    && get_def(cv[2], OP_COMPOSITE_EXTRACT)
+                        .is_some_and(|ex| ex.len() == 4 && is_bda_uvec2(ex[2]) && ex[3] == 0)
+            })
+        };
+        let is_hi64_sh = |v: u32| {
+            get_def(v, OP_SHIFT_LEFT_LOGICAL).is_some_and(|sh| {
+                sh.len() == 4
+                    && is_u64(sh[0])
+                    && const_u64_val(sh[3]) == Some(32)
+                    && get_def(sh[2], OP_U_CONVERT).is_some_and(|cv| {
+                        cv.len() == 3
+                            && is_u64(cv[0])
+                            && get_def(cv[2], OP_COMPOSITE_EXTRACT).is_some_and(|ex| {
+                                ex.len() == 4 && is_bda_uvec2(ex[2]) && ex[3] == 1
+                            })
+                    })
+            })
+        };
+        (is_lo64(or_ops[2]) && is_hi64_sh(or_ops[3]))
+            || (is_lo64(or_ops[3]) && is_hi64_sh(or_ops[2]))
+    };
+
+    // Every `OpReturnValue` MUST return `OpSelect %u64 %valid %bda_u64 %u64_0` from the SAME
+    // verified `F_va` call.
+    for ret_id in return_vals {
+        let Some(sel) = get_def(ret_id, OP_SELECT) else {
+            return false;
+        };
+        if sel.len() != 5 || !is_u64(sel[0]) || const_u64_val(sel[4]) != Some(0) {
+            return false;
+        }
+        let Some(valid_ex) = get_def(sel[2], OP_COMPOSITE_EXTRACT) else {
+            return false;
+        };
+        if valid_ex.len() != 4 || valid_ex[3] != 1 || !verified_calls.contains(&valid_ex[2]) {
+            return false;
+        }
+        if !match_join_bda_u64(sel[3], valid_ex[2]) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Structurally verified VA-guarded PSB conversion result IDs within one caller function.
 #[derive(Default)]
 pub(super) struct CallerVaGuardResult {
     /// Result IDs of `OpBitcast` instructions in `func` proven safely guarded by a verified
     /// VA-table helper call (matching `access_bytes`, `is_write`, and `valid_id` selection for
     /// atomics).
     pub(super) guarded_bitcast_ids: HashSet<u32>,
+    /// Result IDs of `OpConvertUToPtr` instructions in `func` proven safely guarded by a verified
+    /// BVH VA-translation hook (`translated_addr != 0`, read-only `OpLoad`, and offset+width
+    /// proven `<= byte_len`).
+    pub(super) guarded_convert_u_to_ptr_ids: HashSet<u32>,
 }
 
-/// Analyze one caller function `func` and return the exact set of non-PSB -> PSB `OpBitcast`
-/// result IDs structurally proven safe via a verified VA-table helper in `va_helper_ids`.
+/// Analyze one caller function `func` and return the exact sets of non-PSB -> PSB `OpBitcast`
+/// and `OpConvertUToPtr` result IDs structurally proven safe via a verified VA-table helper in
+/// `va_helper_ids` or a verified BVH VA-translation hook in `bvh_va_hook_ids`.
 ///
 /// Any conversion that fails ANY safety invariant (wrong `is_write` for load/store, missing
 /// `valid_id` selection guard for an atomic, `elem_bytes > access_bytes`, mismatched `call_res`,
-/// or escaping/untracked pointer consumer) is omitted so the caller remains strictly fail-closed.
+/// missing `translated_addr != 0` guard or OOB offset in BVH helper, or escaping/untracked
+/// pointer consumer) is omitted so the caller remains strictly fail-closed.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_va_guarded_bitcasts_in_caller(
     words: &[u32],
     func: &SpirvFunc,
     va_helper_ids: &HashSet<u32>,
+    bvh_va_hook_ids: &HashSet<u32>,
+    int_types: &HashMap<u32, (u32, u32)>,
     int32_types: &HashMap<u32, u32>,
-    float32_types: &HashSet<u32>,
+    int64_types: &HashMap<u32, u32>,
+    float_types: &HashMap<u32, u32>,
     vec_types: &HashMap<u32, (u32, u32)>,
+    struct_members: &HashMap<u32, Vec<u32>>,
+    member_offsets: &HashMap<(u32, u32), u32>,
     ptr_types: &HashMap<u32, (u32, u32)>,
     psb_ptr_types: &HashSet<u32>,
     psb_ptr_vals: &HashSet<u32>,
     const_u32_words: &HashMap<u32, (u32, u32)>,
+    const_u64_words: &HashMap<u32, (u32, u64)>,
     const_true_ids: &HashSet<u32>,
     const_false_ids: &HashSet<u32>,
 ) -> CallerVaGuardResult {
-    if va_helper_ids.is_empty() {
+    if va_helper_ids.is_empty() && bvh_va_hook_ids.is_empty() {
         return CallerVaGuardResult::default();
     }
 
@@ -948,19 +1247,25 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
         int32_types.get(&ty)?;
         Some(raw)
     };
+    let const_u64_val = |id: u32| -> Option<u64> {
+        let &(ty, raw) = const_u64_words.get(&id)?;
+        int64_types.get(&ty)?;
+        Some(raw)
+    };
     let psb_ptr_elem_bytes = |ptr_ty: u32| -> Option<u32> {
         let &(sc, pointee) = ptr_types.get(&ptr_ty)?;
         if sc != STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER {
             return None;
         }
-        if int32_types.contains_key(&pointee) || float32_types.contains(&pointee) {
-            return Some(4);
-        }
-        let &(elem, count) = vec_types.get(&pointee)?;
-        if (int32_types.contains_key(&elem) || float32_types.contains(&elem)) && count == 4 {
-            return Some(16);
-        }
-        None
+        pointee_byte_size(
+            pointee,
+            int_types,
+            float_types,
+            vec_types,
+            struct_members,
+            member_offsets,
+            0,
+        )
     };
 
     #[derive(Clone, Copy)]
@@ -976,18 +1281,23 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
     }
 
     let mut va_calls: HashMap<u32, VaCall> = HashMap::new();
+    let mut bvh_calls: HashMap<u32, u32> = HashMap::new(); // translated_addr_id -> byte_len_u32_id
+    let mut bvh_nz_conds: HashMap<u32, u32> = HashMap::new(); // cond_id -> translated_addr_id
+    let mut def_inst: HashMap<u32, &SpirvFuncInst> = HashMap::new();
+    let mut dup_defs: HashSet<u32> = HashSet::new();
     let mut bda_to_call: HashMap<u32, u32> = HashMap::new();
     let mut valid_to_call: HashMap<u32, u32> = HashMap::new();
     let mut blocks: Vec<RawBlock> = Vec::new();
     let mut label_to_block: HashMap<u32, usize> = HashMap::new();
     let mut candidate_bitcasts: Vec<(usize, u32, u32, u32)> = Vec::new(); // (block_idx, ptr_ty, res_id, call_id)
+    let mut candidate_converts: Vec<(usize, u32, u32, u32)> = Vec::new(); // (block_idx, ptr_ty, res_id, addr_id)
     let mut cur_block: Option<usize> = None;
     let mut pending_merge: Option<u32> = None;
     let mut prev_was_sel_merge = false;
     let mut merge_conflict = false;
     let mut terminated = false;
 
-    // Pass 1: track VA helper calls, extracts, candidate bitcasts, and CFG blocks.
+    // Pass 1: track VA helper calls, BVH hook calls, extracts, candidate conversions, and CFG blocks.
     for inst in &func.insts {
         let ops = inst.ops(words);
         if inst.opcode == OP_LABEL {
@@ -1009,6 +1319,20 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
             merge_conflict = false;
             terminated = false;
             continue;
+        }
+
+        match inst.opcode {
+            OP_COPY_OBJECT | OP_U_CONVERT | OP_I_ADD | OP_SELECT | OP_I_NOT_EQUAL
+            | OP_FUNCTION_CALL
+                if ops.len() >= 2 =>
+            {
+                let rid = ops[1];
+                if !dup_defs.contains(&rid) && def_inst.insert(rid, inst).is_some() {
+                    def_inst.remove(&rid);
+                    dup_defs.insert(rid);
+                }
+            }
+            _ => {}
         }
 
         match inst.opcode {
@@ -1037,6 +1361,16 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
                     }
                 }
             }
+            OP_FUNCTION_CALL if ops.len() == 5 && bvh_va_hook_ids.contains(&ops[2]) => {
+                bvh_calls.insert(ops[1], ops[4]);
+            }
+            OP_I_NOT_EQUAL if ops.len() == 4 => {
+                if bvh_calls.contains_key(&ops[2]) && const_u64_val(ops[3]) == Some(0) {
+                    bvh_nz_conds.insert(ops[1], ops[2]);
+                } else if bvh_calls.contains_key(&ops[3]) && const_u64_val(ops[2]) == Some(0) {
+                    bvh_nz_conds.insert(ops[1], ops[3]);
+                }
+            }
             OP_COMPOSITE_EXTRACT if ops.len() == 4 => {
                 let call_id = ops[2];
                 if va_calls.contains_key(&call_id) {
@@ -1054,6 +1388,9 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
                 if let Some(&cid) = valid_to_call.get(&ops[2]) {
                     valid_to_call.insert(ops[1], cid);
                 }
+                if let Some(&tid) = bvh_nz_conds.get(&ops[2]) {
+                    bvh_nz_conds.insert(ops[1], tid);
+                }
             }
             OP_BITCAST
                 if ops.len() == 3
@@ -1064,6 +1401,14 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
                     && !terminated
                 {
                     candidate_bitcasts.push((b_idx, ops[0], ops[1], call_id));
+                }
+            }
+            OP_CONVERT_U_TO_PTR if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) => {
+                if let Some(b_idx) = cur_block
+                    && !terminated
+                    && !bvh_calls.is_empty()
+                {
+                    candidate_converts.push((b_idx, ops[0], ops[1], ops[2]));
                 }
             }
             _ => {}
@@ -1148,7 +1493,7 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
         }
     }
 
-    if candidate_bitcasts.is_empty() || blocks.is_empty() {
+    if (candidate_bitcasts.is_empty() && candidate_converts.is_empty()) || blocks.is_empty() {
         return CallerVaGuardResult::default();
     }
 
@@ -1179,15 +1524,17 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
         }
     }
 
-    // Collect `valid_id` selection headers for guarding atomic consumers.
-    struct ValidGuardHeader {
+    // Collect reachable selection headers (`valid_id` for atomics, `bvh_nz` + general conditions
+    // for BVH-hook offset-bound verification).
+    struct SelGuardHeader {
         hdr_idx: usize,
         true_idx: usize,
         merge_idx: usize,
-        call_id: u32,
+        key_id: u32,
         region_cache: Option<Vec<bool>>,
     }
-    let mut valid_headers: Vec<ValidGuardHeader> = Vec::new();
+    let mut valid_headers: Vec<SelGuardHeader> = Vec::new();
+    let mut all_sel_headers: Vec<SelGuardHeader> = Vec::new();
     for (h_idx, block) in blocks.iter().enumerate() {
         if !reachable_from_entry[h_idx] {
             continue;
@@ -1198,25 +1545,33 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
         if true_lbl == merge_lbl || true_lbl == false_lbl {
             continue;
         }
-        let Some(&call_id) = valid_to_call.get(&cond_id) else {
-            continue;
-        };
         let (Some(&merge_idx), Some(&true_idx)) = (
             label_to_block.get(&merge_lbl),
             label_to_block.get(&true_lbl),
         ) else {
             continue;
         };
-        valid_headers.push(ValidGuardHeader {
-            hdr_idx: h_idx,
-            true_idx,
-            merge_idx,
-            call_id,
-            region_cache: None,
-        });
+        if let Some(&call_id) = valid_to_call.get(&cond_id) {
+            valid_headers.push(SelGuardHeader {
+                hdr_idx: h_idx,
+                true_idx,
+                merge_idx,
+                key_id: call_id,
+                region_cache: None,
+            });
+        }
+        if !candidate_converts.is_empty() {
+            all_sel_headers.push(SelGuardHeader {
+                hdr_idx: h_idx,
+                true_idx,
+                merge_idx,
+                key_id: cond_id,
+                region_cache: None,
+            });
+        }
     }
 
-    let header_guards_block = |gh: &mut ValidGuardHeader, target_idx: usize| -> bool {
+    let header_guards_block = |gh: &mut SelGuardHeader, target_idx: usize| -> bool {
         if target_idx == gh.hdr_idx || target_idx == gh.merge_idx {
             return false;
         }
@@ -1265,10 +1620,10 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
     };
 
     let is_block_valid_guarded_for_call =
-        |headers: &mut [ValidGuardHeader], b_idx: usize, call_id: u32| -> bool {
+        |headers: &mut [SelGuardHeader], b_idx: usize, call_id: u32| -> bool {
             headers
                 .iter_mut()
-                .any(|gh| gh.call_id == call_id && header_guards_block(gh, b_idx))
+                .any(|gh| gh.key_id == call_id && header_guards_block(gh, b_idx))
         };
 
     // Pass 2: verify every candidate bitcast's element width and ALL uses of its resulting PSB ptr.
@@ -1436,15 +1791,395 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
             }
         }
 
-        // Also ensure a bitcast with zero consumers cannot bypass fail-closed admission if unused,
-        // or if all uses are verified safe (and `bc_block` is valid).
         let _ = bc_block;
         if all_uses_safe && saw_consumer {
             guarded_bitcast_ids.insert(ptr_res_id);
         }
     }
 
+    // Pass 3: verify BVH-hook-guarded `OpConvertUToPtr` sites (`#935`).
+    let mut guarded_convert_u_to_ptr_ids = HashSet::new();
+    if !candidate_converts.is_empty() && !bvh_calls.is_empty() {
+        /// Maximum unsigned value representable by scalar integer type `ty` (width `1..=64`).
+        fn int_type_max_u64(ty: u32, int_types: &HashMap<u32, (u32, u32)>) -> Option<u64> {
+            let &(width, _signed) = int_types.get(&ty)?;
+            match width {
+                1..=63 => Some((1u64 << width) - 1),
+                64 => Some(u64::MAX),
+                _ => None,
+            }
+        }
+
+        /// Width-aware unsigned interval evaluator for BVH hook `byte_len` and load offsets.
+        ///
+        /// Fails closed (`None`) on any wrap/truncation past the instruction's result integer
+        /// bit-width (e.g. wrapping 32-bit `OpIAdd` or narrowing `OpUConvert`) so `min_byte_len`
+        /// can NEVER exceed the wrapped runtime minimum.
+        #[allow(clippy::too_many_arguments)]
+        fn eval_u64_range(
+            id: u32,
+            words: &[u32],
+            def_inst: &HashMap<u32, &SpirvFuncInst>,
+            const_u32_words: &HashMap<u32, (u32, u32)>,
+            const_u64_words: &HashMap<u32, (u32, u64)>,
+            int_types: &HashMap<u32, (u32, u32)>,
+            int32_types: &HashMap<u32, u32>,
+            int64_types: &HashMap<u32, u32>,
+            active_true_conds: &HashSet<u32>,
+            depth: usize,
+        ) -> Option<(u64, u64)> {
+            if depth > 16 {
+                return None;
+            }
+            if let Some(&(ty, raw)) = const_u32_words.get(&id)
+                && int32_types.contains_key(&ty)
+            {
+                let v = u64::from(raw);
+                return Some((v, v));
+            }
+            if let Some(&(ty, raw)) = const_u64_words.get(&id)
+                && int64_types.contains_key(&ty)
+            {
+                return Some((raw, raw));
+            }
+            let inst = def_inst.get(&id)?;
+            let ops = inst.ops(words);
+            if ops.is_empty() {
+                return None;
+            }
+            let res_max = int_type_max_u64(ops[0], int_types)?;
+            match inst.opcode {
+                OP_COPY_OBJECT | OP_U_CONVERT if ops.len() == 3 => {
+                    let (lo, hi) = eval_u64_range(
+                        ops[2],
+                        words,
+                        def_inst,
+                        const_u32_words,
+                        const_u64_words,
+                        int_types,
+                        int32_types,
+                        int64_types,
+                        active_true_conds,
+                        depth + 1,
+                    )?;
+                    // Fail closed if a narrowing conversion can truncate/wrap above `res_max`.
+                    if hi > res_max {
+                        return None;
+                    }
+                    Some((lo, hi))
+                }
+                OP_SELECT if ops.len() == 5 => {
+                    let (lo, hi) = if active_true_conds.contains(&ops[2]) {
+                        eval_u64_range(
+                            ops[3],
+                            words,
+                            def_inst,
+                            const_u32_words,
+                            const_u64_words,
+                            int_types,
+                            int32_types,
+                            int64_types,
+                            active_true_conds,
+                            depth + 1,
+                        )?
+                    } else {
+                        let (t_min, t_max) = eval_u64_range(
+                            ops[3],
+                            words,
+                            def_inst,
+                            const_u32_words,
+                            const_u64_words,
+                            int_types,
+                            int32_types,
+                            int64_types,
+                            active_true_conds,
+                            depth + 1,
+                        )?;
+                        let (f_min, f_max) = eval_u64_range(
+                            ops[4],
+                            words,
+                            def_inst,
+                            const_u32_words,
+                            const_u64_words,
+                            int_types,
+                            int32_types,
+                            int64_types,
+                            active_true_conds,
+                            depth + 1,
+                        )?;
+                        (t_min.min(f_min), t_max.max(f_max))
+                    };
+                    if hi > res_max {
+                        return None;
+                    }
+                    Some((lo, hi))
+                }
+                OP_I_ADD if ops.len() == 4 => {
+                    let (a_min, a_max) = eval_u64_range(
+                        ops[2],
+                        words,
+                        def_inst,
+                        const_u32_words,
+                        const_u64_words,
+                        int_types,
+                        int32_types,
+                        int64_types,
+                        active_true_conds,
+                        depth + 1,
+                    )?;
+                    let (b_min, b_max) = eval_u64_range(
+                        ops[3],
+                        words,
+                        def_inst,
+                        const_u32_words,
+                        const_u64_words,
+                        int_types,
+                        int32_types,
+                        int64_types,
+                        active_true_conds,
+                        depth + 1,
+                    )?;
+                    let sum_min = a_min.checked_add(b_min)?;
+                    let sum_max = a_max.checked_add(b_max)?;
+                    // Fail closed if the addition can wrap modulo `2^result_width`.
+                    if sum_max > res_max {
+                        return None;
+                    }
+                    Some((sum_min, sum_max))
+                }
+                _ => None,
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn resolve_bvh_addr_and_max_off(
+            id: u32,
+            words: &[u32],
+            bvh_calls: &HashMap<u32, u32>,
+            def_inst: &HashMap<u32, &SpirvFuncInst>,
+            const_u32_words: &HashMap<u32, (u32, u32)>,
+            const_u64_words: &HashMap<u32, (u32, u64)>,
+            int_types: &HashMap<u32, (u32, u32)>,
+            int32_types: &HashMap<u32, u32>,
+            int64_types: &HashMap<u32, u32>,
+            active_true_conds: &HashSet<u32>,
+            depth: usize,
+        ) -> Option<(u32, u64)> {
+            if depth > 16 {
+                return None;
+            }
+            if bvh_calls.contains_key(&id) {
+                return Some((id, 0));
+            }
+            let inst = def_inst.get(&id)?;
+            let ops = inst.ops(words);
+            match inst.opcode {
+                OP_COPY_OBJECT if ops.len() == 3 && int64_types.contains_key(&ops[0]) => {
+                    resolve_bvh_addr_and_max_off(
+                        ops[2],
+                        words,
+                        bvh_calls,
+                        def_inst,
+                        const_u32_words,
+                        const_u64_words,
+                        int_types,
+                        int32_types,
+                        int64_types,
+                        active_true_conds,
+                        depth + 1,
+                    )
+                }
+                OP_I_ADD if ops.len() == 4 && int64_types.contains_key(&ops[0]) => {
+                    if let Some((base, off_a)) = resolve_bvh_addr_and_max_off(
+                        ops[2],
+                        words,
+                        bvh_calls,
+                        def_inst,
+                        const_u32_words,
+                        const_u64_words,
+                        int_types,
+                        int32_types,
+                        int64_types,
+                        active_true_conds,
+                        depth + 1,
+                    ) && let Some((_, off_b)) = eval_u64_range(
+                        ops[3],
+                        words,
+                        def_inst,
+                        const_u32_words,
+                        const_u64_words,
+                        int_types,
+                        int32_types,
+                        int64_types,
+                        active_true_conds,
+                        0,
+                    ) {
+                        return Some((base, off_a.checked_add(off_b)?));
+                    }
+                    if let Some((base, off_b)) = resolve_bvh_addr_and_max_off(
+                        ops[3],
+                        words,
+                        bvh_calls,
+                        def_inst,
+                        const_u32_words,
+                        const_u64_words,
+                        int_types,
+                        int32_types,
+                        int64_types,
+                        active_true_conds,
+                        depth + 1,
+                    ) && let Some((_, off_a)) = eval_u64_range(
+                        ops[2],
+                        words,
+                        def_inst,
+                        const_u32_words,
+                        const_u64_words,
+                        int_types,
+                        int32_types,
+                        int64_types,
+                        active_true_conds,
+                        0,
+                    ) {
+                        return Some((base, off_b.checked_add(off_a)?));
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+
+        for (conv_block, ptr_ty, ptr_res_id, addr_id) in candidate_converts {
+            let Some(elem_bytes) = psb_ptr_elem_bytes(ptr_ty) else {
+                continue;
+            };
+            let mut active_true_conds: HashSet<u32> = HashSet::new();
+            for gh in &mut all_sel_headers {
+                if header_guards_block(gh, conv_block) {
+                    active_true_conds.insert(gh.key_id);
+                }
+            }
+            let Some((translated_addr_id, max_off)) = resolve_bvh_addr_and_max_off(
+                addr_id,
+                words,
+                &bvh_calls,
+                &def_inst,
+                const_u32_words,
+                const_u64_words,
+                int_types,
+                int32_types,
+                int64_types,
+                &active_true_conds,
+                0,
+            ) else {
+                continue;
+            };
+            // Must be strictly inside a `translated_addr != 0u64` selection true-edge region!
+            let nz_guarded = active_true_conds
+                .iter()
+                .any(|cond| bvh_nz_conds.get(cond) == Some(&translated_addr_id));
+            if !nz_guarded {
+                continue;
+            }
+            let Some(&byte_len_id) = bvh_calls.get(&translated_addr_id) else {
+                continue;
+            };
+            let Some((min_byte_len, _)) = eval_u64_range(
+                byte_len_id,
+                words,
+                &def_inst,
+                const_u32_words,
+                const_u64_words,
+                int_types,
+                int32_types,
+                int64_types,
+                &active_true_conds,
+                0,
+            ) else {
+                continue;
+            };
+            if max_off
+                .checked_add(u64::from(elem_bytes))
+                .is_none_or(|end| end > min_byte_len)
+            {
+                continue;
+            }
+
+            // Collect transitive `OpCopyObject` aliases of `ptr_res_id`.
+            let mut ptr_set: HashSet<u32> = HashSet::new();
+            ptr_set.insert(ptr_res_id);
+            let mut alias_changed = true;
+            while alias_changed {
+                alias_changed = false;
+                for inst in &func.insts {
+                    let ops = inst.ops(words);
+                    if inst.opcode == OP_COPY_OBJECT && ops.len() == 3 && ptr_set.contains(&ops[2])
+                    {
+                        alias_changed |= ptr_set.insert(ops[1]);
+                    }
+                }
+            }
+
+            // Verify EVERY use of `ptr_set` is strictly a read-only `OpLoad` inside a
+            // `translated_addr != 0u64` guarded block.
+            let mut all_uses_safe = true;
+            let mut saw_consumer = false;
+            for (inst, &b_opt) in func.insts.iter().zip(inst_blocks.iter()) {
+                let ops = inst.ops(words);
+                let operand_slice = match inst.opcode {
+                    OP_LOAD
+                    | OP_COPY_OBJECT
+                    | OP_BITCAST
+                    | OP_CONVERT_U_TO_PTR
+                    | OP_FUNCTION_CALL
+                    | OP_PHI
+                    | OP_SELECT
+                    | OP_COMPOSITE_CONSTRUCT
+                    | OP_COMPOSITE_EXTRACT
+                        if ops.len() >= 2 =>
+                    {
+                        &ops[2..]
+                    }
+                    _ => ops,
+                };
+                if !operand_slice.iter().any(|id| ptr_set.contains(id)) {
+                    continue;
+                }
+                let Some(use_block) = b_opt else {
+                    all_uses_safe = false;
+                    break;
+                };
+                match inst.opcode {
+                    OP_COPY_OBJECT if ops.len() == 3 && ptr_set.contains(&ops[1]) => {}
+                    OP_LOAD if ops.len() >= 3 && ptr_set.contains(&ops[2]) => {
+                        if psb_ptr_types.contains(&ops[0]) {
+                            all_uses_safe = false;
+                            break;
+                        }
+                        let use_guarded = all_sel_headers.iter_mut().any(|gh| {
+                            bvh_nz_conds.get(&gh.key_id) == Some(&translated_addr_id)
+                                && header_guards_block(gh, use_block)
+                        });
+                        if !use_guarded {
+                            all_uses_safe = false;
+                            break;
+                        }
+                        saw_consumer = true;
+                    }
+                    _ => {
+                        all_uses_safe = false;
+                        break;
+                    }
+                }
+            }
+
+            if all_uses_safe && saw_consumer {
+                guarded_convert_u_to_ptr_ids.insert(ptr_res_id);
+            }
+        }
+    }
+
     CallerVaGuardResult {
         guarded_bitcast_ids,
+        guarded_convert_u_to_ptr_ids,
     }
 }

@@ -12935,3 +12935,875 @@ fn dxil_va_translate_second_order_and_oob_safety_e2e() {
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+/// Build a clean-room `NOBC` + `XBCH` v3 + `FSSM` v0x101 compute DXBC container for `#935` E2E:
+/// - `local_size = [4, 1, 1]` (lanes 0..1 active under EXEC, lanes 2..3 EXEC-masked inactive)
+/// - Root UAV `u0` in `s[0:3]`
+/// - Second-order `global_load_dword`, `global_store_dword`, `global_atomic_add` (predicated!)
+/// - `image_bvh64_intersect_ray` against both a mapped synthetic-VA BVH (`box32` + `triangle`)
+///   and an unmapped OOB BVH (`0xDEAD_0000_0000` -> `[0xFFFF_FFFF; 4]`)
+fn build_fssm_va_bvh_e2e_spirv(rs: &NyrsRootSignature) -> (Vec<u32>, usize) {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use nyxia_d3d12::dxbc::parse_dxbc_container;
+    use nyxia_d3d12::nobc_fssm::{
+        FSSM_MAGIC, FSSM_VERSION, NOBC_MAGIC, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC,
+        XBCH_VERSION, compile_nobc_fssm_to_spirv_with_options_meta,
+    };
+    use nyxia_d3d12::shader::ShaderCompileOptions;
+
+    let enc_mubuf_load = |vdst: u32, voff: u32, srsrc: u32, offset: u32| -> [u32; 2] {
+        [
+            0xE000_0000 | (0x0C << 18) | (1 << 12) | (offset & 0xFFF),
+            (125 << 24) | ((srsrc >> 2) << 16) | (vdst << 8) | voff,
+        ]
+    };
+    let enc_mubuf_store = |vdata: u32, voff: u32, srsrc: u32, offset: u32| -> [u32; 2] {
+        [
+            0xE000_0000 | (0x1C << 18) | (1 << 12) | (offset & 0xFFF),
+            (125 << 24) | ((srsrc >> 2) << 16) | (vdata << 8) | voff,
+        ]
+    };
+    let enc_global_load = |vdst: u32, vaddr: u32, offset: u32| -> [u32; 2] {
+        [
+            0xDC00_8000 | (0x0C << 18) | (offset & 0xFFF),
+            (vdst << 24) | (0x7D << 16) | vaddr,
+        ]
+    };
+    let enc_global_store = |vaddr: u32, vdata: u32, offset: u32| -> [u32; 2] {
+        [
+            0xDC00_8000 | (0x1C << 18) | (offset & 0xFFF),
+            (0x7D << 16) | (vdata << 8) | vaddr,
+        ]
+    };
+    let enc_global_atomic_add = |vdst: u32, vaddr: u32, vdata: u32| -> [u32; 2] {
+        [
+            0xDC00_8000 | (0x32 << 18) | (1 << 16),
+            (vdst << 24) | (0x7D << 16) | (vdata << 8) | vaddr,
+        ]
+    };
+    let enc_image_bvh64 = |vdst: u32, vaddr: u32, srsrc: u32| -> [u32; 2] {
+        let op: u32 = 0xE7;
+        [
+            0xF000_0000
+                | ((op & 0x7F) << 18)
+                | (1 << 15)
+                | (1 << 12)
+                | (0xF << 8)
+                | ((op >> 7) & 1),
+            ((srsrc >> 2) << 16) | (vdst << 8) | vaddr,
+        ]
+    };
+
+    let mut isa: Vec<u32> = Vec::new();
+    // v1 = v0 * 128 (per-lane input byte offset)
+    isa.push(0x3402_0087); // v_lshlrev_b32 v1, 7, v0
+    // Load shared BVH T# descriptors from u0[512..544] into s[4:7] (mapped) and s[8:11] (unmapped)
+    isa.push(0xF428_0100);
+    isa.push(0xFA00_0200); // s_buffer_load_dwordx4 s[4:7], s[0:3], 512
+    isa.push(0xF428_0200);
+    isa.push(0xFA00_0210); // s_buffer_load_dwordx4 s[8:11], s[0:3], 528
+
+    // Load per-lane second-order guest VAs from u0[v1 + 0..16]:
+    // v[2:3] = ptr_va, v[4:5] = ptr_store_va
+    isa.extend_from_slice(&enc_mubuf_load(2, 1, 0, 0));
+    isa.extend_from_slice(&enc_mubuf_load(3, 1, 0, 4));
+    isa.extend_from_slice(&enc_mubuf_load(4, 1, 0, 8));
+    isa.extend_from_slice(&enc_mubuf_load(5, 1, 0, 12));
+    // Load 12 BVH ray/node-ptr dwords into v[10:21] from u0[v1 + 16..64]
+    for i in 0..12u32 {
+        isa.extend_from_slice(&enc_mubuf_load(10 + i, 1, 0, 16 + i * 4));
+    }
+    // Load per-lane store payload into v6 from u0[v1 + 64]
+    isa.extend_from_slice(&enc_mubuf_load(6, 1, 0, 64));
+    // Load per-lane atomic delta into v7 from u0[v1 + 68]
+    isa.extend_from_slice(&enc_mubuf_load(7, 1, 0, 68));
+
+    // Initialize output VGPRs with distinct sentinels so EXEC-masked lanes (2 & 3) MUST preserve them!
+    // v30..v32 = data outputs, v34..v37 = mapped BVH outputs, v38..v41 = unmapped BVH outputs
+    for (reg, lit) in [
+        (30u32, 0xAAAA_0000u32),
+        (31, 0xAAAA_0001),
+        (32, 0xAAAA_0002),
+        (34, 0x5555_0000),
+        (35, 0x5555_0001),
+        (36, 0x5555_0002),
+        (37, 0x5555_0003),
+        (38, 0x6666_0000),
+        (39, 0x6666_0001),
+        (40, 0x6666_0002),
+        (41, 0x6666_0003),
+    ] {
+        isa.push(0x7E00_02FF | (reg << 17));
+        isa.push(lit);
+    }
+
+    // Narrow EXEC to lanes 0 and 1 (`v0 < 2`); lanes 2 and 3 become EXEC-masked inactive!
+    isa.push(0xBE8C_047E); // s_mov_b64 s[12:13], exec
+    isa.push(0x7DA8_0082); // v_cmpx_gt_u32 2, v0 (true iff 2 > v0)
+
+    // Predicated second-order guest-VA ops (active lanes 0 & 1 only):
+    // 1. global_store_dword(ptr_store_va + 4, v6):
+    //    - Lane 0: writes 0xCAFE_BABE to SYNTH_DATA_VA + 12 (data[3])
+    //    - Lane 1: writes 0x7F7F_0000 to unmapped 0xDEAD_0000_5674 (sink_sentinel)
+    isa.extend_from_slice(&enc_global_store(4, 6, 4));
+    // 2. global_load_dword v30, ptr_va:
+    //    - Lane 0: reads 0x1234_5678 from SYNTH_DATA_VA + 0
+    //    - Lane 1: reads 0 from zero_sentinel (unmapped 0xDEAD_0000_5674 -> NEVER 0x7F7F_0000!)
+    isa.extend_from_slice(&enc_global_load(30, 2, 0));
+    // 3. global_atomic_add v31, ptr_store_va, v7 (glc):
+    //    - Lane 0: adds 10 to SYNTH_DATA_VA + 8 (old=100, new=110)
+    //    - Lane 1: unmapped 0xDEAD_0000_5670 -> skipped, returns 0!
+    isa.extend_from_slice(&enc_global_atomic_add(31, 4, 7));
+    // 4. global_load_dword v32, ptr_store_va + 4 (after store!):
+    //    - Lane 0: reads back 0xCAFE_BABE from SYNTH_DATA_VA + 12
+    //    - Lane 1: reads 0 from zero_sentinel (proving OOB store to sink_sentinel did NOT pollute!)
+    isa.extend_from_slice(&enc_global_load(32, 4, 4));
+    // 5. Translated `image_bvh64_intersect_ray` against mapped synthetic-VA BVH (`s[4:7]`):
+    //    - Lane 0: box32 node -> sorted hit child pointers
+    //    - Lane 1: triangle node -> exact triangle hit
+    isa.extend_from_slice(&enc_image_bvh64(34, 10, 4));
+    // 6. Translated `image_bvh64_intersect_ray` against unmapped OOB BVH (`s[8:11]`):
+    //    - Both active lanes -> `gantry_bvh_translate_va` returns 0u64 -> `[0xFFFF_FFFF; 4]`
+    isa.extend_from_slice(&enc_image_bvh64(38, 10, 8));
+
+    // Restore EXEC for all 4 lanes and store every lane's outputs into `u0[576 + lane * 64 ..]`.
+    isa.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    isa.push(0x3430_0086); // v_lshlrev_b32 v24, 6, v0 (v24 = lane * 64)
+    for (slot, reg) in [
+        (0u32, 30u32),
+        (1, 31),
+        (2, 32),
+        (3, 0),
+        (4, 34),
+        (5, 35),
+        (6, 36),
+        (7, 37),
+        (8, 38),
+        (9, 39),
+        (10, 40),
+        (11, 41),
+    ] {
+        isa.extend_from_slice(&enc_mubuf_store(reg, 24, 0, 576 + slot * 4));
+    }
+    isa.push(S_ENDPGM);
+
+    let isa_bytes: Vec<u8> = isa.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let code_off = 0x140usize;
+    let code_size = isa_bytes.len();
+    let code_end = code_off + code_size;
+    let ud_off = code_end;
+    let total_len = ud_off + 20;
+    let mut fssm = vec![0u8; total_len];
+    fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    fssm[0x08..0x0C].copy_from_slice(&((total_len - 16) as u32).to_le_bytes());
+    fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+    fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    fssm[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    fssm[0xF0..0xF4].copy_from_slice(&(ud_off as u32).to_le_bytes());
+    fssm[0xFC..0x100].copy_from_slice(&1u32.to_le_bytes());
+    fssm[0x138..0x13C].copy_from_slice(&(4u32 << 1).to_le_bytes()); // USER_SGPR = 4
+    fssm[0x13C..0x140].copy_from_slice(&4u32.to_le_bytes()); // local_size.x = 4
+    fssm[code_off..code_end].copy_from_slice(&isa_bytes);
+    // Single user_data entry: param 0 (4 dwords, offset 0) -> s[0:3]
+    fssm[ud_off..ud_off + 4].copy_from_slice(&0u32.to_le_bytes());
+    fssm[ud_off + 4..ud_off + 8].copy_from_slice(&4u32.to_le_bytes());
+    fssm[ud_off + 8..ud_off + 12].copy_from_slice(&0u32.to_le_bytes());
+    fssm[ud_off + 12..ud_off + 16].copy_from_slice(&0u32.to_le_bytes());
+    fssm[ud_off + 16..ud_off + 20].copy_from_slice(&0u32.to_le_bytes());
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&fssm).expect("zlib write");
+    let compressed = enc.finish().expect("zlib finish");
+    let mut xbch = vec![0u8; XBCH_HEADER_BYTES + compressed.len()];
+    xbch[0x00..0x04].copy_from_slice(&XBCH_MAGIC);
+    xbch[0x04..0x08].copy_from_slice(&XBCH_VERSION.to_le_bytes());
+    xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+    xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+    xbch[XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+    let program_version = (5u32 << 16) | (6u32 << 4);
+    let total_dxil_len = 24 + NOBC_MAGIC.len() + xbch.len();
+    let mut dxil = Vec::with_capacity(total_dxil_len);
+    dxil.extend_from_slice(&program_version.to_le_bytes());
+    dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+    dxil.extend_from_slice(b"DXIL");
+    dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    dxil.extend_from_slice(&16u32.to_le_bytes());
+    dxil.extend_from_slice(&(NOBC_MAGIC.len() as u32).to_le_bytes());
+    dxil.extend_from_slice(&NOBC_MAGIC);
+    dxil.extend_from_slice(&xbch);
+
+    let dxbc = build_dxbc_blob(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse dxbc");
+    let compiled = compile_nobc_fssm_to_spirv_with_options_meta(
+        &container,
+        &dxil,
+        ShaderStage::Compute,
+        Some(rs),
+        ShaderCompileOptions {
+            fssm_bvh_software_guest_va: true,
+            ..ShaderCompileOptions::default()
+        },
+    )
+    .expect("compile FSSM BVH + VA translate E2E shader");
+    let word_count = compiled.words.len();
+    (compiled.words, word_count)
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn fssm_va_translate_bvh_second_order_oob_and_exec_e2e() {
+    use std::time::Instant;
+
+    use nyxia_d3d12::cmdlist::VA_SENTINEL_ALLOC_BYTES;
+    use nyxia_d3d12::com::IID_ID3D12DEVICE;
+    use nyxia_d3d12::pipeline::parse_compute_spirv_meta_with_roots;
+    use nyxia_d3d12::{
+        D3D12RuntimeContext, FrameSink, ID3D12Device, win64_d3d12_xbox_create_device,
+    };
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+
+    let rt_ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
+    let _rt_guard = rt_ctx.enter();
+
+    let mut riid_bytes = [0u8; 16];
+    riid_bytes[0..4].copy_from_slice(&IID_ID3D12DEVICE.data1.to_le_bytes());
+    riid_bytes[4..6].copy_from_slice(&IID_ID3D12DEVICE.data2.to_le_bytes());
+    riid_bytes[6..8].copy_from_slice(&IID_ID3D12DEVICE.data3.to_le_bytes());
+    riid_bytes[8..16].copy_from_slice(&IID_ID3D12DEVICE.data4);
+
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let nyrs = rs.encode();
+
+    let (spirv_words, spirv_word_count) = build_fssm_va_bvh_e2e_spirv(&rs);
+    let meta = parse_compute_spirv_meta_with_roots(&spirv_words, Some(&rs.parameters));
+    assert!(!meta.uses_unrooted_bda);
+    assert!(!meta.uses_unguarded_psb_bitcast);
+    assert!(meta.uses_va_translated_bda);
+    assert_eq!(meta.va_table_root_param, Some(1));
+    let spirv_bytes: Vec<u8> = spirv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    const CTRL_BYTES: u64 = 1024;
+    const DATA_BYTES: u64 = 64;
+    const BVH_BYTES: u64 = 256;
+    const SYNTH_DATA_VA: u64 = 0x7_0000_2000;
+    const SYNTH_BVH_VA: u64 = 0x7_0000_4000;
+    const UNMAPPED_OOB_VA: u64 = 0xDEAD_0000_5670;
+    const UNMAPPED_BVH_VA: u64 = 0xDEAD_0000_0000;
+
+    let make_bvh_tsharp = |base: u64, size_42: u64| -> [u32; 4] {
+        let base_40 = base >> 8;
+        [
+            base_40 as u32,
+            (((base_40 >> 32) as u32) & 0xFF) | (1u32 << 31), // sort_enable = 1
+            size_42 as u32,
+            (((size_42 >> 32) as u32) & 0x3FF) | (8u32 << 28), // type = 8, tri_mode = 0
+        ]
+    };
+
+    let pso_compile_ms;
+
+    unsafe {
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &riid_bytes,
+                &mut dev_ptr,
+            ),
+            S_OK
+        );
+        let dev = &*(dev_ptr as *const ID3D12Device);
+        let dvt = &*dev.vtbl;
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dev_ptr, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dev_ptr,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dev_ptr,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr,
+            ),
+            S_OK
+        );
+
+        let upload_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+
+        let mut ctrl_up: *mut c_void = std::ptr::null_mut();
+        let mut ctrl_uav: *mut c_void = std::ptr::null_mut();
+        let mut ctrl_rb: *mut c_void = std::ptr::null_mut();
+        let mut data_up: *mut c_void = std::ptr::null_mut();
+        let mut data_uav: *mut c_void = std::ptr::null_mut();
+        let mut data_rb: *mut c_void = std::ptr::null_mut();
+        let mut bvh_up: *mut c_void = std::ptr::null_mut();
+        let mut bvh_uav: *mut c_void = std::ptr::null_mut();
+
+        for (out, hp, bytes, flags, state) in [
+            (
+                &mut ctrl_up,
+                &upload_hp,
+                CTRL_BYTES,
+                0,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            ),
+            (
+                &mut ctrl_uav,
+                &default_hp,
+                CTRL_BYTES,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            (
+                &mut ctrl_rb,
+                &readback_hp,
+                CTRL_BYTES,
+                0,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            (
+                &mut data_up,
+                &upload_hp,
+                DATA_BYTES,
+                0,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            ),
+            (
+                &mut data_uav,
+                &default_hp,
+                DATA_BYTES,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            (
+                &mut data_rb,
+                &readback_hp,
+                DATA_BYTES,
+                0,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            (
+                &mut bvh_up,
+                &upload_hp,
+                BVH_BYTES,
+                0,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            ),
+            (
+                &mut bvh_uav,
+                &default_hp,
+                BVH_BYTES,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+        ] {
+            assert_eq!(
+                (dvt.create_committed_resource)(
+                    dev_ptr,
+                    hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC::buffer(bytes, flags),
+                    state,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    out,
+                ),
+                S_OK
+            );
+        }
+
+        let ctrl_res = &*(ctrl_uav as *const nyxia_d3d12::resource::ID3D12Resource);
+        let data_res = &*(data_uav as *const nyxia_d3d12::resource::ID3D12Resource);
+        let bvh_res = &*(bvh_uav as *const nyxia_d3d12::resource::ID3D12Resource);
+        let ctrl_va = ((*ctrl_res.vtbl).get_gpu_virtual_address)(ctrl_uav);
+        let data_host_bda = ((*data_res.vtbl).get_gpu_virtual_address)(data_uav);
+        let bvh_host_bda = ((*bvh_res.vtbl).get_gpu_virtual_address)(bvh_uav);
+        assert_ne!(data_host_bda, SYNTH_DATA_VA);
+        assert_ne!(bvh_host_bda, SYNTH_BVH_VA);
+
+        let data_buf_id = match data_res.state.inner.handle {
+            nyxia_d3d12::resource::ResourceHandle::Buffer(id) => id,
+            _ => panic!("expected buffer"),
+        };
+        let bvh_buf_id = match bvh_res.state.inner.handle {
+            nyxia_d3d12::resource::ResourceHandle::Buffer(id) => id,
+            _ => panic!("expected buffer"),
+        };
+        // Register synthetic guest VAs -> real host BDAs so BOTH global_* and BVH MUST translate!
+        dev.state
+            .buffer_addrs
+            .insert(SYNTH_DATA_VA, DATA_BYTES, data_buf_id);
+        dev.state
+            .buffer_addrs
+            .insert(SYNTH_BVH_VA, BVH_BYTES, bvh_buf_id);
+
+        // Populate target `data_uav` initial dwords.
+        let mut data_init = [0u32; (DATA_BYTES / 4) as usize];
+        data_init[0] = 0x1234_5678;
+        data_init[2] = 100;
+        {
+            let vt = &*(*(data_up as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.map)(data_up, 0, std::ptr::null(), &mut mapped), S_OK);
+            std::ptr::copy_nonoverlapping(
+                data_init.as_ptr() as *const u8,
+                mapped as *mut u8,
+                DATA_BYTES as usize,
+            );
+            (vt.unmap)(data_up, 0, std::ptr::null());
+        }
+
+        // Populate synthetic-VA BVH buffer (`bvh_uav`):
+        // - Granule 0 (+0..+128): RDNA2 `box32` node (`ptr = 5`) with 2 hitting children:
+        //   - child 0 (`0x2005`): z in [4.0, 6.0] (farther)
+        //   - child 1 (`0x1005`): z in [1.0, 2.0] (nearer -> sorted FIRST!)
+        //   - child 2 & 3: empty (`0xFFFF_FFFF`)
+        // - Granule 2 (+128..+192): RDNA2 `triangle` node (`ptr = 16`, tag 0) at z = 2.0:
+        //   - v0=(0,0,2), v1=(2,0,2), v2=(0,2,2), tri_id=0x0F_04_06_09
+        let mut bvh_init = [0u32; (BVH_BYTES / 4) as usize];
+        // box32 children [0..4]
+        bvh_init[0] = 0x2005;
+        bvh_init[1] = 0x1005;
+        bvh_init[2] = u32::MAX;
+        bvh_init[3] = u32::MAX;
+        // child 0 bounds at dword 4 (+16)
+        for (k, v) in [-1.0f32, -1.0, 4.0, 1.0, 1.0, 6.0].into_iter().enumerate() {
+            bvh_init[4 + k] = v.to_bits();
+        }
+        // child 1 bounds at dword 10 (+40)
+        for (k, v) in [-1.0f32, -1.0, 1.0, 1.0, 1.0, 2.0].into_iter().enumerate() {
+            bvh_init[10 + k] = v.to_bits();
+        }
+        // triangle node at dword 32 (+128)
+        for (k, v) in [0.0f32, 0.0, 2.0, 2.0, 0.0, 2.0, 0.0, 2.0, 2.0]
+            .into_iter()
+            .enumerate()
+        {
+            bvh_init[32 + k] = v.to_bits();
+        }
+        bvh_init[32 + 15] = 0x0F_04_06_09; // tri_id at +60
+        {
+            let vt = &*(*(bvh_up as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.map)(bvh_up, 0, std::ptr::null(), &mut mapped), S_OK);
+            std::ptr::copy_nonoverlapping(
+                bvh_init.as_ptr() as *const u8,
+                mapped as *mut u8,
+                BVH_BYTES as usize,
+            );
+            (vt.unmap)(bvh_up, 0, std::ptr::null());
+        }
+
+        // Populate `ctrl_uav` per-lane inputs (4 lanes * 128B = 512B) + shared BVH T# descriptors.
+        let mut ctrl_init = [0u32; (CTRL_BYTES / 4) as usize];
+        let write_lane = |buf: &mut [u32],
+                          lane: usize,
+                          ptr_va: u64,
+                          ptr_store_va: u64,
+                          bvh_ptr: u64,
+                          store_val: u32,
+                          atomic_delta: u32| {
+            let base = lane * 32;
+            buf[base] = ptr_va as u32;
+            buf[base + 1] = (ptr_va >> 32) as u32;
+            buf[base + 2] = ptr_store_va as u32;
+            buf[base + 3] = (ptr_store_va >> 32) as u32;
+            // BVH 12 dwords at base + 4..16: ptr64, extent, orig(3), dir(3), inv_dir(3)
+            buf[base + 4] = bvh_ptr as u32;
+            buf[base + 5] = (bvh_ptr >> 32) as u32;
+            buf[base + 6] = 10.0f32.to_bits();
+            buf[base + 7] = 0.25f32.to_bits();
+            buf[base + 8] = 0.25f32.to_bits();
+            buf[base + 9] = 0.0f32.to_bits();
+            buf[base + 10] = 0.0f32.to_bits();
+            buf[base + 11] = 0.0f32.to_bits();
+            buf[base + 12] = 1.0f32.to_bits();
+            buf[base + 13] = f32::INFINITY.to_bits();
+            buf[base + 14] = f32::INFINITY.to_bits();
+            buf[base + 15] = 1.0f32.to_bits();
+            buf[base + 16] = store_val;
+            buf[base + 17] = atomic_delta;
+        };
+        // Lane 0 (active): mapped data VA + box32 node ptr (`5`)
+        write_lane(
+            &mut ctrl_init,
+            0,
+            SYNTH_DATA_VA,
+            SYNTH_DATA_VA + 8,
+            5,
+            0xCAFE_BABE,
+            10,
+        );
+        // Lane 1 (active): unmapped OOB data VA (`0xDEAD_0000_5674` load after store!) + triangle node ptr (`16`)
+        write_lane(
+            &mut ctrl_init,
+            1,
+            UNMAPPED_OOB_VA + 4,
+            UNMAPPED_OOB_VA,
+            16,
+            0x7F7F_0000,
+            99,
+        );
+        // Lane 2 (EXEC-masked inactive): poisoned unmapped VA + mapped store VA (must NOT touch memory!)
+        write_lane(
+            &mut ctrl_init,
+            2,
+            0xDEAD_0000_1230,
+            SYNTH_DATA_VA + 8,
+            5,
+            0xBAD0_0002,
+            50,
+        );
+        // Lane 3 (EXEC-masked inactive): valid VAs (must NOT touch memory or atomic counter!)
+        write_lane(
+            &mut ctrl_init,
+            3,
+            SYNTH_DATA_VA,
+            SYNTH_DATA_VA + 8,
+            5,
+            0xBAD0_0003,
+            75,
+        );
+        // Shared BVH T# descriptors at dword 128 (+512) and dword 132 (+528)
+        let t_mapped = make_bvh_tsharp(SYNTH_BVH_VA, 15);
+        let t_unmapped = make_bvh_tsharp(UNMAPPED_BVH_VA, 15);
+        ctrl_init[128..132].copy_from_slice(&t_mapped);
+        ctrl_init[132..136].copy_from_slice(&t_unmapped);
+        {
+            let vt = &*(*(ctrl_up as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.map)(ctrl_up, 0, std::ptr::null(), &mut mapped), S_OK);
+            std::ptr::copy_nonoverlapping(
+                ctrl_init.as_ptr() as *const u8,
+                mapped as *mut u8,
+                CTRL_BYTES as usize,
+            );
+            (vt.unmap)(ctrl_up, 0, std::ptr::null());
+        }
+
+        // Create root signature & Xbox compute PSO from the `#935`-rewritten FSSM+BVH SPIR-V!
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dev_ptr,
+                0,
+                nyrs.as_ptr() as *const c_void,
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            ),
+            S_OK
+        );
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: spirv_bytes.as_ptr() as *const c_void,
+                byte_length: spirv_bytes.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let t_create = Instant::now();
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dev_ptr,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            ),
+            S_OK
+        );
+        let create_ms = t_create.elapsed().as_secs_f64() * 1000.0;
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        let xvt =
+            &*(cl_vt as *const _ as *const nyxia_d3d12::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+
+        let b_up = [
+            D3D12_RESOURCE_BARRIER::transition(
+                ctrl_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                data_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                bvh_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+        ];
+        (xvt.resource_barrier)(cl_ptr, 3, b_up.as_ptr());
+        (xvt.copy_buffer_region)(cl_ptr, ctrl_uav, 0, ctrl_up, 0, CTRL_BYTES);
+        (xvt.copy_buffer_region)(cl_ptr, data_uav, 0, data_up, 0, DATA_BYTES);
+        (xvt.copy_buffer_region)(cl_ptr, bvh_uav, 0, bvh_up, 0, BVH_BYTES);
+        let b_uav = [
+            D3D12_RESOURCE_BARRIER::transition(
+                ctrl_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                data_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                bvh_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+        ];
+        (xvt.resource_barrier)(cl_ptr, 3, b_uav.as_ptr());
+
+        let t_bind = Instant::now();
+        (xvt.set_pipeline_state)(cl_ptr, pso_ptr);
+        pso_compile_ms = create_ms + t_bind.elapsed().as_secs_f64() * 1000.0;
+        (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 0, ctrl_va);
+        (xvt.dispatch)(cl_ptr, 1, 1, 1);
+
+        let b_rb = [
+            D3D12_RESOURCE_BARRIER::transition(
+                ctrl_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                data_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ),
+        ];
+        (xvt.resource_barrier)(cl_ptr, 2, b_rb.as_ptr());
+        (xvt.copy_buffer_region)(cl_ptr, ctrl_rb, 0, ctrl_uav, 0, CTRL_BYTES);
+        (xvt.copy_buffer_region)(cl_ptr, data_rb, 0, data_uav, 0, DATA_BYTES);
+        assert_eq!((xvt.close)(cl_ptr), S_OK);
+
+        // Execute and sync via `#933` `GpuVaTableOwner`!
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        let va_binding = dev
+            .state
+            .va_table
+            .current_va_table_binding()
+            .expect("VA table published after ExecuteCommandLists");
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+        let _ = host.wait_idle();
+
+        let mut ctrl_out = [0u32; (CTRL_BYTES / 4) as usize];
+        {
+            let vt = &*(*(ctrl_rb as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.map)(ctrl_rb, 0, std::ptr::null(), &mut mapped), S_OK);
+            std::ptr::copy_nonoverlapping(
+                mapped as *const u8,
+                ctrl_out.as_mut_ptr() as *mut u8,
+                CTRL_BYTES as usize,
+            );
+            (vt.unmap)(ctrl_rb, 0, std::ptr::null());
+        }
+        let mut data_out = [0u32; (DATA_BYTES / 4) as usize];
+        {
+            let vt = &*(*(data_rb as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.map)(data_rb, 0, std::ptr::null(), &mut mapped), S_OK);
+            std::ptr::copy_nonoverlapping(
+                mapped as *const u8,
+                data_out.as_mut_ptr() as *mut u8,
+                DATA_BYTES as usize,
+            );
+            (vt.unmap)(data_rb, 0, std::ptr::null());
+        }
+
+        let lane_out = |lane: usize| -> &[u32] {
+            let base = 144 + lane * 16; // byte 576 / 4 = 144
+            &ctrl_out[base..base + 12]
+        };
+
+        // Lane 0 (active, mapped synthetic guest VAs):
+        let l0 = lane_out(0);
+        assert_eq!(l0[0], 0x1234_5678, "lane 0 second-order global_load_dword");
+        assert_eq!(
+            l0[1], 100,
+            "lane 0 second-order global_atomic_add old value"
+        );
+        assert_eq!(
+            l0[2], 0xCAFE_BABE,
+            "lane 0 read-after-write global_store_dword"
+        );
+        assert_eq!(l0[3], 0, "lane 0 id");
+        assert_eq!(
+            &l0[4..8],
+            &[0x1005, 0x2005, u32::MAX, u32::MAX],
+            "lane 0 box32 BVH intersection via synthetic VA (nearer child 0x1005 sorted first!)"
+        );
+        assert_eq!(
+            &l0[8..12],
+            &[u32::MAX; 4],
+            "lane 0 unmapped OOB BVH T# must yield [0xFFFF_FFFF; 4]"
+        );
+
+        // Lane 1 (active, OOB data VA + mapped triangle BVH node):
+        let l1 = lane_out(1);
+        assert_eq!(
+            l1[0], 0,
+            "lane 1 unmapped OOB global_load_dword must read 0 from zero_sentinel (never sink garbage!)"
+        );
+        assert_eq!(
+            l1[1], 0,
+            "lane 1 unmapped OOB global_atomic_add must skip and return 0"
+        );
+        assert_eq!(
+            l1[2], 0,
+            "lane 1 OOB load after OOB store at same address must still read 0"
+        );
+        assert_eq!(l1[3], 1, "lane 1 id");
+        let tri_t_num = f32::from_bits(l1[4]);
+        let tri_t_denom = f32::from_bits(l1[5]);
+        assert!(
+            tri_t_denom != 0.0 && ((tri_t_num / tri_t_denom) - 2.0).abs() < 1e-4,
+            "lane 1 triangle hit distance expected 2.0, got {tri_t_num}/{tri_t_denom}"
+        );
+        assert_eq!(l1[6], 0x0F_04_06_09, "lane 1 triangle_id");
+        assert_eq!(l1[7], 1, "lane 1 triangle hit_status");
+        assert_eq!(
+            &l1[8..12],
+            &[u32::MAX; 4],
+            "lane 1 unmapped OOB BVH T# must yield [0xFFFF_FFFF; 4]"
+        );
+
+        // Lanes 2 & 3 (EXEC-masked inactive): MUST preserve old VGPR sentinels!
+        for (lane, expected_id) in [(2usize, 2u32), (3, 3)] {
+            let l = lane_out(lane);
+            assert_eq!(l[0], 0xAAAA_0000, "inactive lane {lane} preserved v30");
+            assert_eq!(l[1], 0xAAAA_0001, "inactive lane {lane} preserved v31");
+            assert_eq!(l[2], 0xAAAA_0002, "inactive lane {lane} preserved v32");
+            assert_eq!(l[3], expected_id, "inactive lane {lane} id");
+            assert_eq!(
+                &l[4..8],
+                &[0x5555_0000, 0x5555_0001, 0x5555_0002, 0x5555_0003],
+                "inactive lane {lane} preserved mapped BVH VGPR sentinels"
+            );
+            assert_eq!(
+                &l[8..12],
+                &[0x6666_0000, 0x6666_0001, 0x6666_0002, 0x6666_0003],
+                "inactive lane {lane} preserved unmapped BVH VGPR sentinels"
+            );
+        }
+
+        // Verify target buffer mutations landed ONLY from active lane 0!
+        assert_eq!(
+            data_out[2], 110,
+            "data[2] must be 110 (only active lane 0 added 10; inactive lanes 2 & 3 skipped!)"
+        );
+        assert_eq!(
+            data_out[3], 0xCAFE_BABE,
+            "data[3] must be 0xCAFE_BABE (untouched by inactive lanes 2 & 3!)"
+        );
+
+        // Verify dedicated read-only zero_sentinel remained 100% zero across all 68 KiB!
+        {
+            let mut zeros = vec![0xFFu8; VA_SENTINEL_ALLOC_BYTES as usize];
+            let mut mapped = host
+                .map_buffer(va_binding.zero_sentinel_buffer, 0, VA_SENTINEL_ALLOC_BYTES)
+                .expect("map zero sentinel");
+            mapped.read(0, &mut zeros).expect("read zero sentinel");
+            host.unmap_buffer(mapped);
+            assert!(
+                zeros.iter().all(|&b| b == 0),
+                "zero_sentinel was polluted by OOB stores or atomics!"
+            );
+        }
+
+        dev.state.buffer_addrs.remove_by_id(data_buf_id);
+        dev.state.buffer_addrs.remove_by_id(bvh_buf_id);
+        for ptr in [
+            pso_ptr, rs_ptr, bvh_uav, bvh_up, data_rb, data_uav, data_up, ctrl_rb, ctrl_uav,
+            ctrl_up, fence_ptr, cl_ptr, alloc_ptr, queue_ptr, dev_ptr,
+        ] {
+            com_release(ptr);
+        }
+    }
+
+    let _ = host.wait_idle();
+    drop(_rt_guard);
+    drop(rt_ctx);
+    drop(host);
+
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "fssm_va_translate_bvh_second_order_oob_and_exec_e2e PASS: adapter={adapter_name} | spirv_words={spirv_word_count} | pso_compile_ms={pso_compile_ms:.2} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}

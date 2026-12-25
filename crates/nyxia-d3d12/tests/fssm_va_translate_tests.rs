@@ -1,0 +1,1397 @@
+//! Clean-room unit, SPIR-V validation, and negative tamper-matrix tests for `#935` (`N-RT-5`):
+//! post-emission FSSM SPIR-V Guest-VA -> Host-BDA & `gantry_bvh_translate_va` translation pass.
+
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use gantry_host_api::pipeline::ShaderStage;
+use gfx10_spv::io::{Input, Io};
+use gfx10_spv::ir::{self, Reg};
+use gfx10_spv::spirv::{
+    BvhAddressMode, BvhMode, BvhSpec, EmitOptions, RootBlock, RootShape, SgprBinding,
+    emit_compute_root_with,
+};
+
+use nyxia_d3d12::dxbc::parse_dxbc_container;
+use nyxia_d3d12::nobc_fssm::{
+    FSSM_MAGIC, FSSM_VERSION, NOBC_MAGIC, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION,
+    compile_nobc_fssm_to_spirv_with_meta, compile_nobc_fssm_to_spirv_with_options_meta,
+};
+use nyxia_d3d12::pipeline::{
+    FssmVaRewriteOutcome, MAX_FSSM_VA_HELPER_WORDS, parse_compute_spirv_meta_with_roots,
+    rewrite_fssm_compute_va_table,
+};
+use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
+use nyxia_d3d12::shader::ShaderCompileOptions;
+
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+const OP_CAPABILITY: u32 = 17;
+const OP_EXTENSION: u32 = 10;
+const OP_MEMORY_MODEL: u32 = 14;
+const OP_ENTRY_POINT: u32 = 15;
+const OP_EXECUTION_MODE: u32 = 16;
+const OP_TYPE_VOID: u32 = 19;
+const OP_TYPE_INT: u32 = 21;
+const OP_TYPE_VECTOR: u32 = 23;
+const OP_TYPE_STRUCT: u32 = 30;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_TYPE_FUNCTION: u32 = 33;
+const OP_CONSTANT_TRUE: u32 = 41;
+const OP_CONSTANT_FALSE: u32 = 42;
+const OP_CONSTANT: u32 = 43;
+const OP_FUNCTION: u32 = 54;
+const OP_FUNCTION_PARAMETER: u32 = 55;
+const OP_FUNCTION_END: u32 = 56;
+const OP_FUNCTION_CALL: u32 = 57;
+const OP_VARIABLE: u32 = 59;
+const OP_LOAD: u32 = 61;
+const OP_STORE: u32 = 62;
+const OP_ACCESS_CHAIN: u32 = 65;
+const OP_DECORATE: u32 = 71;
+const OP_MEMBER_DECORATE: u32 = 72;
+const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+const OP_COMPOSITE_EXTRACT: u32 = 81;
+const OP_U_CONVERT: u32 = 113;
+const OP_CONVERT_PTR_TO_U: u32 = 117;
+const OP_BITCAST: u32 = 124;
+const OP_I_ADD: u32 = 128;
+const OP_SELECT: u32 = 169;
+const OP_I_NOT_EQUAL: u32 = 171;
+const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
+const OP_ATOMIC_I_ADD: u32 = 234;
+const OP_LABEL: u32 = 248;
+const OP_BRANCH_CONDITIONAL: u32 = 250;
+const OP_RETURN: u32 = 253;
+const OP_RETURN_VALUE: u32 = 254;
+const FUNC_CONTROL_DONT_INLINE: u32 = 2;
+const SC_PUSH_CONSTANT: u32 = 9;
+const SC_PSB: u32 = 5349;
+
+// ---------------------------------------------------------------------------
+// Clean-room GFX10.3 instruction encoders & NOBC+FSSM compute container builder
+// ---------------------------------------------------------------------------
+
+fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// `buffer_load_dword vdst, voffset, srsrc, null offen offset:imm` (GFX10 op=0x0C)
+fn enc_mubuf_load(vdst: u32, voff: u32, srsrc: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xE000_0000 | (0x0C << 18) | (1 << 12) | (offset & 0xFFF);
+    let w1 = (125 << 24) | ((srsrc >> 2) << 16) | (vdst << 8) | voff;
+    [w0, w1]
+}
+
+/// `buffer_store_dword vdata, voffset, srsrc, null offen offset:imm` (GFX10 op=0x1C)
+fn enc_mubuf_store(vdata: u32, voff: u32, srsrc: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xE000_0000 | (0x1C << 18) | (1 << 12) | (offset & 0xFFF);
+    let w1 = (125 << 24) | ((srsrc >> 2) << 16) | (vdata << 8) | voff;
+    [w0, w1]
+}
+
+/// `global_load_dword vdst, v[vaddr:vaddr+1], off offset:imm` (FLAT seg=2, GFX10 op=0x0C, saddr=NULL/0x7D)
+fn enc_global_load_dword(vdst: u32, vaddr: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xDC00_8000 | (0x0C << 18) | (offset & 0xFFF);
+    let w1 = (vdst << 24) | (0x7D << 16) | vaddr;
+    [w0, w1]
+}
+
+/// `global_load_dwordx4 v[vdst:vdst+3], v[vaddr:vaddr+1], off offset:imm` (GFX10 op=0x0E)
+fn enc_global_load_dwordx4(vdst: u32, vaddr: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xDC00_8000 | (0x0E << 18) | (offset & 0xFFF);
+    let w1 = (vdst << 24) | (0x7D << 16) | vaddr;
+    [w0, w1]
+}
+
+/// `global_load_ubyte vdst, v[vaddr:vaddr+1], off offset:imm` (GFX10 op=0x08)
+fn enc_global_load_ubyte(vdst: u32, vaddr: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xDC00_8000 | (0x08 << 18) | (offset & 0xFFF);
+    let w1 = (vdst << 24) | (0x7D << 16) | vaddr;
+    [w0, w1]
+}
+
+/// `global_store_dword v[vaddr:vaddr+1], vdata, off offset:imm` (op=0x1C)
+fn enc_global_store_dword(vaddr: u32, vdata: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xDC00_8000 | (0x1C << 18) | (offset & 0xFFF);
+    let w1 = (0x7D << 16) | (vdata << 8) | vaddr;
+    [w0, w1]
+}
+
+/// `global_store_byte v[vaddr:vaddr+1], vdata, off offset:imm` (op=0x18)
+fn enc_global_store_byte(vaddr: u32, vdata: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xDC00_8000 | (0x18 << 18) | (offset & 0xFFF);
+    let w1 = (0x7D << 16) | (vdata << 8) | vaddr;
+    [w0, w1]
+}
+
+/// `global_atomic_add vdst, v[vaddr:vaddr+1], vdata, off glc` (op=0x32, glc=1)
+fn enc_global_atomic_add(vdst: u32, vaddr: u32, vdata: u32) -> [u32; 2] {
+    let w0 = 0xDC00_8000 | (0x32 << 18) | (1 << 16);
+    let w1 = (vdst << 24) | (0x7D << 16) | (vdata << 8) | vaddr;
+    [w0, w1]
+}
+
+/// `global_atomic_cmpswap vdst, v[vaddr:vaddr+1], v[vdata:vdata+1], off glc` (op=0x31, glc=1)
+fn enc_global_atomic_cmpswap(vdst: u32, vaddr: u32, vdata: u32) -> [u32; 2] {
+    let w0 = 0xDC00_8000 | (0x31 << 18) | (1 << 16);
+    let w1 = (vdst << 24) | (0x7D << 16) | (vdata << 8) | vaddr;
+    [w0, w1]
+}
+
+/// `s_load_dword sdst, s[sbase:sbase+1], offset` (SMEM op=0x00, soffset=NULL/125)
+fn enc_s_load_dword(sdst: u32, sbase: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xF400_0000 | (sdst << 6) | (sbase >> 1);
+    let w1 = (125 << 25) | (offset & 0x1F_FFFF);
+    [w0, w1]
+}
+
+/// `image_bvh64_intersect_ray v[vdst:vdst+3], v[vaddr:vaddr+11], s[srsrc:srsrc+3] dmask:0xf unorm r128`
+fn enc_image_bvh64(vdst: u32, vaddr: u32, srsrc: u32) -> [u32; 2] {
+    let op: u32 = 0xE7;
+    let w0 = 0xF000_0000
+        | ((op & 0x7F) << 18)
+        | (1 << 15) // r128
+        | (1 << 12) // unorm
+        | (0xF << 8) // dmask
+        | ((op >> 7) & 1);
+    let w1 = ((srsrc >> 2) << 16) | (vdst << 8) | vaddr;
+    [w0, w1]
+}
+
+/// Build a clean-room `NOBC` + `XBCH` v3 + `FSSM` v0x101 compute DXBC container.
+///
+/// `user_data` entries are `(param_index, dword_count, root_dword_offset, sgpr_start)`.
+fn build_fssm_compute_dxbc(
+    isa_words: &[u32],
+    num_thread_x: u32,
+    user_sgpr_count: u32,
+    user_data: &[(u32, u32, u32, u32)],
+) -> (Vec<u8>, Vec<u8>) {
+    let isa = words_to_bytes(isa_words);
+    let code_off = 0x140usize;
+    let code_size = isa.len();
+    let code_end = code_off + code_size;
+    let ud_off = code_end;
+    let total_len = ud_off + user_data.len() * 20;
+    let mut fssm = vec![0u8; total_len];
+    fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    fssm[0x08..0x0C].copy_from_slice(&((total_len - 16) as u32).to_le_bytes());
+    fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+    fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    fssm[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    if user_data.is_empty() {
+        fssm[0xF0..0xF4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        fssm[0xFC..0x100].copy_from_slice(&0u32.to_le_bytes());
+    } else {
+        fssm[0xF0..0xF4].copy_from_slice(&(ud_off as u32).to_le_bytes());
+        fssm[0xFC..0x100].copy_from_slice(&(user_data.len() as u32).to_le_bytes());
+    }
+    // COMPUTE_PGM_RSRC2: USER_SGPR in bits [5:1], TIDIG_COMP_CNT=0 (v0 active).
+    let rsrc2 = (user_sgpr_count & 0x1F) << 1;
+    fssm[0x138..0x13C].copy_from_slice(&rsrc2.to_le_bytes());
+    fssm[0x13C..0x140].copy_from_slice(&num_thread_x.to_le_bytes());
+    fssm[code_off..code_end].copy_from_slice(&isa);
+    for (i, &(param_index, dword_count, root_dword_offset, sgpr_start)) in
+        user_data.iter().enumerate()
+    {
+        let base = ud_off + i * 20;
+        fssm[base..base + 4].copy_from_slice(&param_index.to_le_bytes());
+        fssm[base + 4..base + 8].copy_from_slice(&dword_count.to_le_bytes());
+        fssm[base + 8..base + 12].copy_from_slice(&root_dword_offset.to_le_bytes());
+        fssm[base + 12..base + 16].copy_from_slice(&sgpr_start.to_le_bytes());
+        fssm[base + 16..base + 20].copy_from_slice(&0u32.to_le_bytes());
+    }
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&fssm).expect("zlib write");
+    let compressed = enc.finish().expect("zlib finish");
+
+    let mut xbch = vec![0u8; XBCH_HEADER_BYTES + compressed.len()];
+    xbch[0x00..0x04].copy_from_slice(&XBCH_MAGIC);
+    xbch[0x04..0x08].copy_from_slice(&XBCH_VERSION.to_le_bytes());
+    xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+    xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+    xbch[XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+    let program_version = (5u32 << 16) | (6u32 << 4);
+    let total_dxil_len = 24 + NOBC_MAGIC.len() + xbch.len();
+    let mut dxil = Vec::with_capacity(total_dxil_len);
+    dxil.extend_from_slice(&program_version.to_le_bytes());
+    dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+    dxil.extend_from_slice(b"DXIL");
+    dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    dxil.extend_from_slice(&16u32.to_le_bytes());
+    dxil.extend_from_slice(&(NOBC_MAGIC.len() as u32).to_le_bytes());
+    dxil.extend_from_slice(&NOBC_MAGIC);
+    dxil.extend_from_slice(&xbch);
+
+    let header_len = 36usize;
+    let mut dxbc = Vec::with_capacity(header_len + 8 + dxil.len());
+    dxbc.extend_from_slice(b"DXBC");
+    dxbc.extend_from_slice(&[0u8; 16]);
+    dxbc.extend_from_slice(&1u32.to_le_bytes());
+    dxbc.extend_from_slice(&((header_len + 8 + dxil.len()) as u32).to_le_bytes());
+    dxbc.extend_from_slice(&1u32.to_le_bytes());
+    dxbc.extend_from_slice(&(header_len as u32).to_le_bytes());
+    dxbc.extend_from_slice(b"DXIL");
+    dxbc.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
+    dxbc.extend_from_slice(&dxil);
+    (dxbc, dxil)
+}
+
+fn validate_spirv_if_available(label: &str, words: &[u32]) {
+    let mut cmd = Command::new("spirv-val");
+    cmd.args(["--target-env", "vulkan1.3", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else {
+        eprintln!("[fssm_va_translate_tests] spirv-val not on PATH; skipping ({label})");
+        return;
+    };
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(&words_to_bytes(words))
+        .expect("write spirv");
+    let out = child.wait_with_output().expect("wait spirv-val");
+    assert!(
+        out.status.success(),
+        "spirv-val failed for {label}:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn emit_inst(dst: &mut Vec<u32>, op: u32, ops: &[u32]) {
+    dst.push((((ops.len() + 1) as u32) << 16) | (op & 0xFFFF));
+    dst.extend_from_slice(ops);
+}
+
+fn emit_str_words(s: &str) -> Vec<u32> {
+    let mut bytes = s.as_bytes().to_vec();
+    bytes.push(0);
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// Find the word span `(start, end)` of the first function matching `pred`.
+fn find_func_span(
+    words: &[u32],
+    pred: impl Fn(u32, u32, u32, &[(u32, u32)]) -> bool,
+) -> Option<(usize, usize)> {
+    let mut at = 5usize;
+    while at < words.len() {
+        let wc = (words[at] >> 16) as usize;
+        let op = words[at] & 0xFFFF;
+        if op == OP_FUNCTION {
+            let start = at;
+            let ret_ty = words[at + 1];
+            let fn_id = words[at + 2];
+            let ctrl = words[at + 3];
+            let mut params = Vec::new();
+            at += wc;
+            while at < words.len() {
+                let iwc = (words[at] >> 16) as usize;
+                let iop = words[at] & 0xFFFF;
+                if iop == OP_FUNCTION_PARAMETER {
+                    params.push((words[at + 1], words[at + 2]));
+                } else if iop == OP_FUNCTION_END {
+                    let end = at + iwc;
+                    if pred(ret_ty, fn_id, ctrl, &params) {
+                        return Some((start, end));
+                    }
+                    at = end;
+                    break;
+                }
+                at += iwc;
+            }
+            continue;
+        }
+        at += wc;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 1. Zero-op proof for already-rooted FSSM shaders
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rooted_fssm_compute_is_byte_identical_noop() {
+    // Rooted MUBUF: load dword at v0*4 from root UAV s[0:3], store back at offset 4.
+    let mut isa = Vec::new();
+    isa.push(0x7E02_0280); // v_mov_b32 v1, 0
+    isa.extend_from_slice(&enc_mubuf_load(2, 1, 0, 0));
+    isa.extend_from_slice(&enc_mubuf_store(2, 1, 0, 4));
+    isa.push(S_ENDPGM);
+
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let (dxbc, dxil) = build_fssm_compute_dxbc(&isa, 1, 4, &[(0, 4, 0, 0)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse dxbc");
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("compile rooted fssm");
+
+    validate_spirv_if_available("rooted_fssm_compute", &compiled.words);
+    assert_eq!(
+        rewrite_fssm_compute_va_table(&compiled.words, &rs.parameters),
+        FssmVaRewriteOutcome::NoOp,
+        "rooted FSSM compute shader must be a 100% no-op"
+    );
+    let meta = parse_compute_spirv_meta_with_roots(&compiled.words, Some(&rs.parameters));
+    assert!(!meta.uses_unrooted_bda);
+    assert!(!meta.uses_va_translated_bda);
+    assert_eq!(meta.va_table_root_param, None);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Unrooted FSSM global_load / global_store / global_atomic / s_load rewrite
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unrooted_fssm_global_load_store_atomic_and_sload_rewrite_and_validate() {
+    // s[0:3] = root UAV u0 (contains second-order guest VA at offset 0..8)
+    // s[4:5] = root constants b0 (2 dwords: raw guest VA for s_load_dword)
+    let mut isa = Vec::new();
+    isa.push(0x7E02_0280); // v_mov_b32 v1, 0
+    // Load 64-bit guest VA from u0[0..8] into v[2:3]
+    isa.extend_from_slice(&enc_mubuf_load(2, 1, 0, 0));
+    isa.extend_from_slice(&enc_mubuf_load(3, 1, 0, 4));
+    // Unrooted global_load_dword v4, v[2:3], off
+    isa.extend_from_slice(&enc_global_load_dword(4, 2, 0));
+    // Unrooted global_load_dwordx4 v[8:11], v[2:3], off offset:16
+    isa.extend_from_slice(&enc_global_load_dwordx4(8, 2, 16));
+    // Unrooted global_store_dword v[2:3], v4, off offset:32
+    isa.extend_from_slice(&enc_global_store_dword(2, 4, 32));
+    // Unrooted global_atomic_add v5, v[2:3], v4, off glc
+    isa.extend_from_slice(&enc_global_atomic_add(5, 2, 4));
+    // Unrooted global_atomic_cmpswap v6, v[2:3], v[8:9], off glc
+    isa.extend_from_slice(&enc_global_atomic_cmpswap(6, 2, 8));
+    // Unrooted s_load_dword s6, s[4:5], 0
+    isa.extend_from_slice(&enc_s_load_dword(6, 4, 0));
+    isa.push(0x7E0E_0206); // v_mov_b32 v7, s6
+    // Store results back to rooted UAV u0
+    isa.extend_from_slice(&enc_mubuf_store(5, 1, 0, 64));
+    isa.extend_from_slice(&enc_mubuf_store(6, 1, 0, 68));
+    isa.extend_from_slice(&enc_mubuf_store(7, 1, 0, 72));
+    isa.push(S_ENDPGM);
+
+    let rs = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+        ],
+        static_samplers: Vec::new(),
+    };
+
+    // First emit raw gfx10-spv words (before rewrite) so we can inspect exact stats.
+    let prog = ir::build(&words_to_bytes(&isa), false, 256).expect("ir::build");
+    let root_block =
+        RootBlock::layout(&[RootShape::Descriptor, RootShape::Constants(2)], false).expect("root");
+    let bindings = [
+        (0, SgprBinding::Descriptor { field: 0, dword: 0 }),
+        (1, SgprBinding::Descriptor { field: 0, dword: 1 }),
+        (2, SgprBinding::Descriptor { field: 0, dword: 2 }),
+        (3, SgprBinding::Descriptor { field: 0, dword: 3 }),
+        (4, SgprBinding::Constant { field: 1, dword: 0 }),
+        (5, SgprBinding::Constant { field: 1, dword: 1 }),
+    ];
+    let raw_mod = emit_compute_root_with(
+        &prog,
+        &Io {
+            inputs: Vec::new(),
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        },
+        &root_block,
+        &bindings,
+        [1, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("raw emit");
+
+    let pre_meta = parse_compute_spirv_meta_with_roots(&raw_mod.words, Some(&rs.parameters));
+    assert!(pre_meta.uses_unrooted_bda, "pre-rewrite must be unrooted");
+    assert!(!pre_meta.uses_va_translated_bda);
+
+    let FssmVaRewriteOutcome::Rewritten { words, stats } =
+        rewrite_fssm_compute_va_table(&raw_mod.words, &rs.parameters)
+    else {
+        panic!("expected FssmVaRewriteOutcome::Rewritten");
+    };
+    validate_spirv_if_available("unrooted_fssm_global_ops", &words);
+    assert!(
+        stats.helper_words <= MAX_FSSM_VA_HELPER_WORDS,
+        "helper_words {} exceeds budget {}",
+        stats.helper_words,
+        MAX_FSSM_VA_HELPER_WORDS
+    );
+    assert!(stats.rewritten_load_sites >= 6); // 1 + 4 + 1 s_load
+    assert!(stats.rewritten_store_sites >= 1);
+    assert!(stats.rewritten_atomic_sites >= 2);
+    assert!(!stats.bvh_hook_replaced);
+
+    println!(
+        "[#935 metrics] global_ops: helper_words={}, orig_words={}, rewritten_words={}, delta=+{} words",
+        stats.helper_words,
+        stats.original_words,
+        stats.rewritten_words,
+        stats.rewritten_words - stats.original_words
+    );
+
+    let post_meta = parse_compute_spirv_meta_with_roots(&words, Some(&rs.parameters));
+    assert!(!post_meta.uses_unrooted_bda);
+    assert!(!post_meta.uses_unguarded_psb_bitcast);
+    assert!(post_meta.uses_va_translated_bda);
+    assert_eq!(post_meta.va_table_root_param, Some(2));
+
+    // Also verify end-to-end through `compile_nobc_fssm_to_spirv_with_meta`!
+    let (dxbc, dxil) = build_fssm_compute_dxbc(&isa, 1, 6, &[(0, 4, 0, 0), (1, 2, 0, 4)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse dxbc");
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("compile unrooted fssm");
+    validate_spirv_if_available("unrooted_fssm_end_to_end", &compiled.words);
+    let e2e_meta = parse_compute_spirv_meta_with_roots(&compiled.words, Some(&rs.parameters));
+    assert!(!e2e_meta.uses_unrooted_bda);
+    assert!(e2e_meta.uses_va_translated_bda);
+    assert_eq!(e2e_meta.va_table_root_param, Some(2));
+}
+
+// ---------------------------------------------------------------------------
+// 3. Mixed rooted MUBUF + EXEC-predicated unrooted global_* (helper cloning)
+//    & subword CAS RMW loop (`global_load_ubyte` / `global_store_byte`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mixed_rooted_and_exec_predicated_unrooted_clones_shared_helpers_and_handles_subword_cas() {
+    // Narrow EXEC on v0 < 2 so `global_load_dword` and `global_store_dword` call `gfx10-spv`'s
+    // `guarded_load_helper` / `guarded_store_helper` — the SAME helpers called by rooted MUBUF!
+    let mut isa = Vec::new();
+    isa.push(0x7E02_0280); // v_mov_b32 v1, 0
+    // Rooted MUBUF loads guest VA into v[2:3] (calls guarded_load_helper with ROOTED addr)
+    isa.extend_from_slice(&enc_mubuf_load(2, 1, 0, 0));
+    isa.extend_from_slice(&enc_mubuf_load(3, 1, 0, 4));
+    isa.push(0x7E08_0280); // v_mov_b32 v4, 0 (old dst for EXEC select)
+    isa.push(0x7E0A_0280); // v_mov_b32 v5, 0 (old dst for subword load)
+    isa.push(0xBE88_047E); // s_mov_b64 s[8:9], exec
+    // v_cmpx_lt_u32 v0, 2 (VOPC op 0x51: v0 < 2 -> src0 = v0 (256), vsrc1 = 2? Wait: src0=2 (0x82), vsrc1=v0 -> v_cmpx_gt_u32 2, v0 -> op 0x54!)
+    isa.push(0x7DA8_0082); // v_cmpx_gt_u32 2, v0 (true when 2 > v0, i.e., v0 < 2)
+    // Predicated unrooted global_load_dword & global_store_dword (calls guarded_load/store_helper with UNROOTED addr!)
+    isa.extend_from_slice(&enc_global_load_dword(4, 2, 0));
+    isa.extend_from_slice(&enc_global_store_dword(2, 4, 8));
+    // Subword unrooted load & CAS store!
+    isa.extend_from_slice(&enc_global_load_ubyte(5, 2, 12));
+    isa.extend_from_slice(&enc_global_store_byte(2, 5, 13));
+    isa.push(0xBEFE_0408); // s_mov_b64 exec, s[8:9]
+    // Rooted MUBUF store (calls guarded_store_helper with ROOTED addr!)
+    isa.extend_from_slice(&enc_mubuf_store(4, 1, 0, 16));
+    isa.extend_from_slice(&enc_mubuf_store(5, 1, 0, 20));
+    isa.push(S_ENDPGM);
+
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let prog = ir::build(&words_to_bytes(&isa), false, 256).expect("ir::build");
+    let v0_val = prog
+        .inputs
+        .iter()
+        .find(|(r, _)| *r == Reg::V(0))
+        .map(|(_, v)| *v)
+        .expect("v0 input");
+    let root_block = RootBlock::layout(&[RootShape::Descriptor], false).expect("root");
+    let bindings = [
+        (0, SgprBinding::Descriptor { field: 0, dword: 0 }),
+        (1, SgprBinding::Descriptor { field: 0, dword: 1 }),
+        (2, SgprBinding::Descriptor { field: 0, dword: 2 }),
+        (3, SgprBinding::Descriptor { field: 0, dword: 3 }),
+    ];
+    let raw_mod = emit_compute_root_with(
+        &prog,
+        &Io {
+            inputs: vec![(v0_val, Input::ThreadIdInGroup(0))],
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        },
+        &root_block,
+        &bindings,
+        [4, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("raw emit");
+
+    let FssmVaRewriteOutcome::Rewritten { words, stats } =
+        rewrite_fssm_compute_va_table(&raw_mod.words, &rs.parameters)
+    else {
+        panic!("expected mixed rooted+unrooted shader to rewrite cleanly");
+    };
+    validate_spirv_if_available("mixed_rooted_unrooted_subword_cas", &words);
+    assert!(
+        stats.cloned_helpers >= 2,
+        "expected guarded_load_helper and guarded_store_helper to be cloned to preserve rooted MUBUF callers, got {}",
+        stats.cloned_helpers
+    );
+    let meta = parse_compute_spirv_meta_with_roots(&words, Some(&rs.parameters));
+    assert!(!meta.uses_unrooted_bda);
+    assert!(!meta.uses_unguarded_psb_bitcast);
+    assert!(meta.uses_va_translated_bda);
+    assert_eq!(meta.va_table_root_param, Some(1));
+}
+
+// ---------------------------------------------------------------------------
+// 4. Gantry BV4 `image_bvh64_intersect_ray` (`BvhMode::Software` + `GuestVaHook`)
+// ---------------------------------------------------------------------------
+
+fn build_bvh64_fssm_isa() -> Vec<u32> {
+    let mut isa = Vec::new();
+    isa.push(0x7E02_0280); // v_mov_b32 v1, 0
+    // Load BVH T# from root UAV u0[0..16] into s[4:7] via s_buffer_load_dwordx4
+    isa.push(0xF428_0100); // s_buffer_load_dwordx4 s[4:7], s[0:3], null
+    isa.push(0xFA00_0000);
+    // Load 12 ray/node-ptr address dwords into v[2:13] from u0[16..64]
+    for i in 0..12u32 {
+        isa.extend_from_slice(&enc_mubuf_load(2 + i, 1, 0, 16 + i * 4));
+    }
+    // image_bvh64_intersect_ray v[16:19], v[2:13], s[4:7] dmask:0xf unorm r128
+    isa.extend_from_slice(&enc_image_bvh64(16, 2, 4));
+    // Store 4 BVH output dwords to u0[64..80]
+    for i in 0..4u32 {
+        isa.extend_from_slice(&enc_mubuf_store(16 + i, 1, 0, 64 + i * 4));
+    }
+    isa.push(S_ENDPGM);
+    isa
+}
+
+#[test]
+fn bvh64_fssm_keeps_stub_miss_by_default_and_rewrites_guest_va_hook_when_enabled() {
+    let isa = build_bvh64_fssm_isa();
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let (dxbc, dxil) = build_fssm_compute_dxbc(&isa, 1, 4, &[(0, 4, 0, 0)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse dxbc");
+
+    // Scope boundary (#935 vs #936): default option keeps `BvhMode::StubMiss` (rooted, no VA pass).
+    let default_compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("default bvh stub compile");
+    validate_spirv_if_available("bvh64_default_stub", &default_compiled.words);
+    let default_meta =
+        parse_compute_spirv_meta_with_roots(&default_compiled.words, Some(&rs.parameters));
+    assert!(!default_meta.uses_unrooted_bda);
+    assert!(!default_meta.uses_va_translated_bda);
+
+    // Opt-in `fssm_bvh_software_guest_va: true`: emits `BvhMode::Software` + `GuestVaHook`,
+    // then `#935` replaces `gantry_bvh_translate_va` to call `F_va(..., false)` -> `valid ? bda : 0`.
+    let sw_opts = ShaderCompileOptions {
+        fssm_bvh_software_guest_va: true,
+        ..ShaderCompileOptions::default()
+    };
+    let sw_compiled = compile_nobc_fssm_to_spirv_with_options_meta(
+        &container,
+        &dxil,
+        ShaderStage::Compute,
+        Some(&rs),
+        sw_opts,
+    )
+    .expect("software bvh + va rewrite compile");
+    validate_spirv_if_available("bvh64_software_va_rewritten", &sw_compiled.words);
+
+    let sw_meta = parse_compute_spirv_meta_with_roots(&sw_compiled.words, Some(&rs.parameters));
+    assert!(
+        !sw_meta.uses_unrooted_bda,
+        "rewritten BVH must not be unrooted"
+    );
+    assert!(!sw_meta.uses_unguarded_psb_bitcast);
+    assert!(
+        sw_meta.uses_va_translated_bda,
+        "rewritten BVH must require VA table"
+    );
+    assert_eq!(sw_meta.va_table_root_param, Some(1));
+
+    // Also measure raw pre-rewrite vs post-rewrite word counts directly.
+    let prog = ir::build(&words_to_bytes(&isa), false, 256).expect("ir::build");
+    let root_block = RootBlock::layout(&[RootShape::Descriptor], false).expect("root");
+    let bindings = [
+        (0, SgprBinding::Descriptor { field: 0, dword: 0 }),
+        (1, SgprBinding::Descriptor { field: 0, dword: 1 }),
+        (2, SgprBinding::Descriptor { field: 0, dword: 2 }),
+        (3, SgprBinding::Descriptor { field: 0, dword: 3 }),
+    ];
+    let raw_bvh = emit_compute_root_with(
+        &prog,
+        &Io {
+            inputs: Vec::new(),
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        },
+        &root_block,
+        &bindings,
+        [1, 1, 1],
+        0,
+        EmitOptions::default()
+            .with_bvh_mode(BvhMode::Software(BvhSpec::rdna2_public_spec()))
+            .with_bvh_address_mode(BvhAddressMode::GuestVaHook),
+    )
+    .expect("raw bvh emit");
+
+    // Pre-rewrite Gantry default `gantry_bvh_translate_va` MUST fail closed (`uses_unrooted_bda`).
+    let pre_meta = parse_compute_spirv_meta_with_roots(&raw_bvh.words, Some(&rs.parameters));
+    assert!(
+        pre_meta.uses_unrooted_bda,
+        "unrewritten default gantry_bvh_translate_va returning guest_va MUST fail closed!"
+    );
+    assert!(!pre_meta.uses_va_translated_bda);
+
+    let FssmVaRewriteOutcome::Rewritten { words, stats } =
+        rewrite_fssm_compute_va_table(&raw_bvh.words, &rs.parameters)
+    else {
+        panic!("expected BVH module rewrite");
+    };
+    assert!(stats.bvh_hook_replaced);
+    assert!(stats.helper_words <= MAX_FSSM_VA_HELPER_WORDS);
+    println!(
+        "[#935 metrics] bvh64_software: helper_words={}, orig_words={}, rewritten_words={}, delta=+{} words",
+        stats.helper_words,
+        stats.original_words,
+        stats.rewritten_words,
+        stats.rewritten_words - stats.original_words
+    );
+    assert_eq!(words.len(), sw_compiled.words.len());
+}
+
+// ---------------------------------------------------------------------------
+// 5. Synthetic SPIR-V: OpBitcast (uvec2 & u64), vector load/store, OpAccessChain,
+//    trailing static sampler shift, empty root sig, escaping pointer fail-closed
+// ---------------------------------------------------------------------------
+
+/// Build a minimal valid Vulkan 1.3 SPIR-V compute module exercising unrooted `OpBitcast`
+/// (16B `uvec4` load/store), constant `OpAccessChain` into a PSB struct, optional trailing
+/// `sampler_table` `uvec2`, or an escaping `OpConvertPtrToU`.
+fn build_synthetic_psb_module(
+    with_trailing_sampler: bool,
+    with_access_chain: bool,
+    with_escape: bool,
+) -> (Vec<u32>, Vec<RootParamMeta>) {
+    // Guest root_params: [Constants(2)] (va_base = 2, byte_end = 8)
+    let root_params = vec![RootParamMeta::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 2,
+    }];
+    let mut w = vec![SPIRV_MAGIC, 0x0001_0600, 0, 128, 0];
+
+    emit_inst(&mut w, OP_CAPABILITY, &[1]); // Shader
+    emit_inst(&mut w, OP_CAPABILITY, &[11]); // Int64
+    emit_inst(&mut w, OP_CAPABILITY, &[5347]); // PhysicalStorageBufferAddresses
+    let ext_ops = emit_str_words("SPV_KHR_physical_storage_buffer");
+    emit_inst(&mut w, OP_EXTENSION, &ext_ops);
+    emit_inst(&mut w, OP_MEMORY_MODEL, &[5348, 1]); // PhysicalStorageBuffer64, GLSL450
+
+    let fn_main = 1u32;
+    let var_pc = 2u32;
+    let mut ep = vec![5, fn_main];
+    ep.extend(emit_str_words("main"));
+    ep.push(var_pc);
+    emit_inst(&mut w, OP_ENTRY_POINT, &ep);
+    emit_inst(&mut w, OP_EXECUTION_MODE, &[fn_main, 17, 1, 1, 1]);
+
+    // Annotations
+    let ty_pc_struct = 10u32;
+    let ty_data_struct = 11u32;
+    emit_inst(&mut w, OP_DECORATE, &[ty_pc_struct, 2]); // Block
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_pc_struct, 0, 35, 0]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_pc_struct, 1, 35, 4]);
+    if with_trailing_sampler {
+        emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_pc_struct, 2, 35, 8]);
+    }
+    if with_access_chain {
+        emit_inst(&mut w, OP_DECORATE, &[ty_data_struct, 2]); // Block
+        emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_data_struct, 0, 35, 0]);
+        emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_data_struct, 1, 35, 8]);
+    }
+
+    // Types & constants
+    let ty_void = 20u32;
+    let ty_u32 = 21u32;
+    let ty_u64 = 22u32;
+    let ty_v2u32 = 23u32;
+    let ty_v4u32 = 24u32;
+    let ptr_pc_struct = 25u32;
+    let ptr_pc_u32 = 26u32;
+    let ptr_pc_v2u32 = 27u32;
+    let ptr_psb_v4u32 = 28u32;
+    let ptr_psb_data = 29u32;
+    let ptr_psb_v2u32 = 30u32;
+    let ty_fn_void = 31u32;
+    let c0 = 32u32;
+    let c1 = 33u32;
+    let c2 = 34u32;
+
+    emit_inst(&mut w, OP_TYPE_VOID, &[ty_void]);
+    emit_inst(&mut w, OP_TYPE_INT, &[ty_u32, 32, 0]);
+    emit_inst(&mut w, OP_TYPE_INT, &[ty_u64, 64, 0]);
+    emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v2u32, ty_u32, 2]);
+    emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
+    if with_trailing_sampler {
+        emit_inst(
+            &mut w,
+            OP_TYPE_STRUCT,
+            &[ty_pc_struct, ty_u32, ty_u32, ty_v2u32],
+        );
+    } else {
+        emit_inst(&mut w, OP_TYPE_STRUCT, &[ty_pc_struct, ty_u32, ty_u32]);
+    }
+    if with_access_chain {
+        emit_inst(&mut w, OP_TYPE_STRUCT, &[ty_data_struct, ty_u32, ty_v2u32]);
+    }
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ptr_pc_struct, SC_PUSH_CONSTANT, ty_pc_struct],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ptr_pc_u32, SC_PUSH_CONSTANT, ty_u32],
+    );
+    if with_trailing_sampler {
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ptr_pc_v2u32, SC_PUSH_CONSTANT, ty_v2u32],
+        );
+    }
+    emit_inst(&mut w, OP_TYPE_POINTER, &[ptr_psb_v4u32, SC_PSB, ty_v4u32]);
+    if with_access_chain {
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ptr_psb_data, SC_PSB, ty_data_struct],
+        );
+        emit_inst(&mut w, OP_TYPE_POINTER, &[ptr_psb_v2u32, SC_PSB, ty_v2u32]);
+    }
+    emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn_void, ty_void]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c0, 0]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c1, 1]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c2, 2]);
+    emit_inst(
+        &mut w,
+        OP_VARIABLE,
+        &[ptr_pc_struct, var_pc, SC_PUSH_CONSTANT],
+    );
+
+    // Function main
+    emit_inst(&mut w, OP_FUNCTION, &[ty_void, fn_main, 0, ty_fn_void]);
+    emit_inst(&mut w, OP_LABEL, &[40]);
+    // Load unrooted guest VA (uvec2) from root constants 0, 1
+    emit_inst(&mut w, OP_ACCESS_CHAIN, &[ptr_pc_u32, 41, var_pc, c0]);
+    emit_inst(&mut w, OP_LOAD, &[ty_u32, 42, 41]);
+    emit_inst(&mut w, OP_ACCESS_CHAIN, &[ptr_pc_u32, 43, var_pc, c1]);
+    emit_inst(&mut w, OP_LOAD, &[ty_u32, 44, 43]);
+    emit_inst(&mut w, OP_COMPOSITE_CONSTRUCT, &[ty_v2u32, 45, 42, 44]);
+    if with_trailing_sampler {
+        // Reference trailing sampler_table at member index 2 (must shift to 10!)
+        emit_inst(&mut w, OP_ACCESS_CHAIN, &[ptr_pc_v2u32, 46, var_pc, c2]);
+        emit_inst(&mut w, OP_LOAD, &[ty_v2u32, 47, 46]);
+    }
+    // Unrooted OpBitcast uvec2 -> ptr PSB v4u32 (16B load + separate 16B store)
+    emit_inst(&mut w, OP_BITCAST, &[ptr_psb_v4u32, 50, 45]);
+    emit_inst(&mut w, OP_LOAD, &[ty_v4u32, 51, 50, 2, 16]);
+    emit_inst(&mut w, OP_BITCAST, &[ptr_psb_v4u32, 52, 45]);
+    emit_inst(&mut w, OP_STORE, &[52, 51, 2, 16]);
+    if with_access_chain {
+        emit_inst(&mut w, OP_BITCAST, &[ptr_psb_data, 53, 45]);
+        emit_inst(&mut w, OP_ACCESS_CHAIN, &[ptr_psb_v2u32, 54, 53, c1]);
+        emit_inst(&mut w, OP_LOAD, &[ty_v2u32, 55, 54, 2, 8]);
+        emit_inst(&mut w, OP_STORE, &[54, 55, 2, 8]);
+    }
+    if with_escape {
+        emit_inst(&mut w, OP_BITCAST, &[ptr_psb_v4u32, 56, 45]);
+        emit_inst(&mut w, OP_CONVERT_PTR_TO_U, &[ty_u64, 57, 56]);
+    }
+    emit_inst(&mut w, OP_RETURN, &[]);
+    emit_inst(&mut w, OP_FUNCTION_END, &[]);
+    (w, root_params)
+}
+
+#[test]
+fn synthetic_bitcast_access_chain_trailing_sampler_and_escape_fail_closed() {
+    // 1. Vector OpBitcast + constant OpAccessChain + trailing sampler_table shift!
+    let (words, root_params) = build_synthetic_psb_module(true, true, false);
+    validate_spirv_if_available("synth_pre", &words);
+    let FssmVaRewriteOutcome::Rewritten { words: rw, stats } =
+        rewrite_fssm_compute_va_table(&words, &root_params)
+    else {
+        panic!("expected synthetic OpBitcast + OpAccessChain + trailing sampler to rewrite");
+    };
+    validate_spirv_if_available("synth_post_sampler_shift", &rw);
+    assert_eq!(stats.rewritten_load_sites, 2);
+    assert_eq!(stats.rewritten_store_sites, 2);
+    let meta = parse_compute_spirv_meta_with_roots(&rw, Some(&root_params));
+    assert!(!meta.uses_unrooted_bda);
+    assert!(!meta.uses_unguarded_psb_bitcast);
+    assert!(meta.uses_va_translated_bda);
+    assert_eq!(meta.va_table_root_param, Some(1));
+
+    // 2. Escaping pointer (`OpConvertPtrToU`) MUST fail closed (`LeftUnrewritten`)!
+    let (esc_words, esc_params) = build_synthetic_psb_module(false, false, true);
+    assert_eq!(
+        rewrite_fssm_compute_va_table(&esc_words, &esc_params),
+        FssmVaRewriteOutcome::LeftUnrewritten,
+        "escaping PSB pointer must leave module unrewritten"
+    );
+    let esc_meta = parse_compute_spirv_meta_with_roots(&esc_words, Some(&esc_params));
+    assert!(esc_meta.uses_unrooted_bda);
+    assert!(!esc_meta.uses_va_translated_bda);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Negative Tamper Matrix (EVERY tamper MUST fail closed!)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn negative_tamper_matrix_all_rejected_fail_closed() {
+    // Baseline rewritten BVH64 + global load/store/atomic module!
+    let mut isa = build_bvh64_fssm_isa();
+    // Insert unrooted global_load + global_store + global_atomic_add before s_endpgm
+    isa.pop(); // remove s_endpgm
+    isa.extend_from_slice(&enc_mubuf_load(20, 1, 0, 80));
+    isa.extend_from_slice(&enc_mubuf_load(21, 1, 0, 84));
+    isa.extend_from_slice(&enc_global_load_dword(22, 20, 0));
+    isa.extend_from_slice(&enc_global_store_dword(20, 22, 4));
+    isa.extend_from_slice(&enc_global_atomic_add(23, 20, 22));
+    isa.extend_from_slice(&enc_mubuf_store(23, 1, 0, 88));
+    isa.push(S_ENDPGM);
+
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let (dxbc, dxil) = build_fssm_compute_dxbc(&isa, 1, 4, &[(0, 4, 0, 0)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse dxbc");
+    let compiled = compile_nobc_fssm_to_spirv_with_options_meta(
+        &container,
+        &dxil,
+        ShaderStage::Compute,
+        Some(&rs),
+        ShaderCompileOptions {
+            fssm_bvh_software_guest_va: true,
+            ..ShaderCompileOptions::default()
+        },
+    )
+    .expect("compile combined bvh + global ops");
+    validate_spirv_if_available("tamper_baseline_valid", &compiled.words);
+
+    let base_meta = parse_compute_spirv_meta_with_roots(&compiled.words, Some(&rs.parameters));
+    assert!(!base_meta.uses_unrooted_bda);
+    assert!(!base_meta.uses_unguarded_psb_bitcast);
+    assert!(base_meta.uses_va_translated_bda);
+
+    // Helper: inspect `u32` and `u64` constants and `bool` true/false IDs in the baseline module.
+    let mut const_true = 0u32;
+    let mut const_false = 0u32;
+    let mut u32_ty = 0u32;
+    let mut u64_ty = 0u32;
+    let mut c_u32_4 = 0u32;
+    let mut c_u64_non0 = 0u32;
+    let mut at = 5usize;
+    while at < compiled.words.len() {
+        let wc = (compiled.words[at] >> 16) as usize;
+        let op = compiled.words[at] & 0xFFFF;
+        let ops = &compiled.words[at + 1..at + wc];
+        match op {
+            OP_TYPE_INT if ops.len() == 3 && ops[1] == 32 && ops[2] == 0 => u32_ty = ops[0],
+            OP_TYPE_INT if ops.len() == 3 && ops[1] == 64 && ops[2] == 0 => u64_ty = ops[0],
+            OP_CONSTANT_TRUE if ops.len() == 2 => const_true = ops[1],
+            OP_CONSTANT_FALSE if ops.len() == 2 => const_false = ops[1],
+            OP_CONSTANT if ops.len() == 3 && ops[0] == u32_ty && ops[2] == 4 => c_u32_4 = ops[1],
+            OP_CONSTANT if ops.len() == 4 && ops[0] == u64_ty && (ops[2] != 0 || ops[3] != 0) => {
+                if c_u64_non0 == 0 {
+                    c_u64_non0 = ops[1];
+                }
+            }
+            OP_FUNCTION => break,
+            _ => {}
+        }
+        at += wc;
+    }
+    assert_ne!(const_true, 0);
+    assert_ne!(const_false, 0);
+    assert_ne!(c_u32_4, 0);
+    assert_ne!(c_u64_non0, 0);
+
+    // Locate `F_va` (3 params, DontInline) and `gantry_bvh_translate_va` (2 params, u64 ret, DontInline).
+    let (va_start, va_end) = find_func_span(&compiled.words, |_, _, ctrl, params| {
+        (ctrl & FUNC_CONTROL_DONT_INLINE) != 0 && params.len() == 3
+    })
+    .expect("locate F_va");
+    let va_fn_id = compiled.words[va_start + 2];
+
+    let (hook_start, hook_end) = find_func_span(&compiled.words, |ret_ty, _, ctrl, params| {
+        (ctrl & FUNC_CONTROL_DONT_INLINE) != 0
+            && ret_ty == u64_ty
+            && params.len() == 2
+            && params[0].0 == u64_ty
+            && params[1].0 == u32_ty
+    })
+    .expect("locate gantry_bvh_translate_va");
+
+    let assert_refused = |label: &str, tampered: &[u32]| {
+        let m = parse_compute_spirv_meta_with_roots(tampered, Some(&rs.parameters));
+        assert!(
+            m.uses_unrooted_bda && !m.uses_va_translated_bda,
+            "tamper '{label}' MUST fail closed (uses_unrooted_bda=true, uses_va_translated_bda=false), got {m:?}"
+        );
+    };
+
+    // Tamper 1: Guest-derived table index inside `F_va` (replace `mid << 5` operand with `guest_lo`).
+    {
+        let mut t = compiled.words.clone();
+        // Find `guest_lo` (first OpCompositeExtract of param 0 lane 0) and first `OpShiftLeftLogical` in `F_va`.
+        let p_guest_va = t[va_start + 5 + 2]; // OpFunctionParameter 0 result ID
+        let mut guest_lo = 0u32;
+        let mut patched = false;
+        let mut pos = va_start;
+        while pos < va_end {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if op == OP_COMPOSITE_EXTRACT && t[pos + 3] == p_guest_va && t[pos + 4] == 0 {
+                guest_lo = t[pos + 2];
+            } else if op == OP_SHIFT_LEFT_LOGICAL && guest_lo != 0 {
+                t[pos + 3] = guest_lo;
+                patched = true;
+                break;
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        assert_refused("guest_derived_table_index", &t);
+    }
+
+    // Tamper 2: `gantry_bvh_translate_va` returns raw `guest_va` directly (instead of `valid ? bda : 0`).
+    {
+        let mut t = compiled.words.clone();
+        let p_guest_va = t[hook_start + 5 + 2];
+        let mut patched = false;
+        let mut pos = hook_start;
+        while pos < hook_end {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if op == OP_RETURN_VALUE {
+                t[pos + 1] = p_guest_va;
+                patched = true;
+                break;
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        assert_refused("bvh_hook_returns_raw_guest_va", &t);
+    }
+
+    // Tamper 3: `gantry_bvh_translate_va` returns non-zero on `!valid` (replaces `0u64` in `OpSelect`).
+    {
+        let mut t = compiled.words.clone();
+        let mut patched = false;
+        let mut pos = hook_start;
+        while pos < hook_end {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if op == OP_SELECT && wc == 6 {
+                t[pos + 5] = c_u64_non0;
+                patched = true;
+                break;
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        assert_refused("bvh_hook_nonzero_on_miss", &t);
+    }
+
+    // Tamper 4: `gantry_bvh_translate_va` passes `is_write = true` to `F_va`.
+    {
+        let mut t = compiled.words.clone();
+        let mut patched = false;
+        let mut pos = hook_start;
+        while pos < hook_end {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if op == OP_FUNCTION_CALL && t[pos + 3] == va_fn_id {
+                t[pos + 6] = const_true;
+                patched = true;
+                break;
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        assert_refused("bvh_hook_wrong_is_write", &t);
+    }
+
+    // Tamper 5: `gantry_bvh_translate_va` passes constant `4` instead of `p_byte_len`.
+    {
+        let mut t = compiled.words.clone();
+        let mut patched = false;
+        let mut pos = hook_start;
+        while pos < hook_end {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if op == OP_FUNCTION_CALL && t[pos + 3] == va_fn_id {
+                t[pos + 5] = c_u32_4;
+                patched = true;
+                break;
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        assert_refused("bvh_hook_wrong_byte_len", &t);
+    }
+
+    // Tamper 6: `bvh_helper` drops the `translated_addr != 0` guard (swaps true/false branch targets!).
+    {
+        let mut t = compiled.words.clone();
+        let hook_fn_id = t[hook_start + 2];
+        let mut translated_id = 0u32;
+        let mut nz_cond = 0u32;
+        let mut patched = false;
+        let mut pos = 5usize;
+        while pos < t.len() {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if op == OP_FUNCTION_CALL && wc == 6 && t[pos + 3] == hook_fn_id {
+                translated_id = t[pos + 2];
+            } else if op == OP_I_NOT_EQUAL
+                && translated_id != 0
+                && (t[pos + 3] == translated_id || t[pos + 4] == translated_id)
+            {
+                nz_cond = t[pos + 2];
+            } else if op == OP_BRANCH_CONDITIONAL && nz_cond != 0 && t[pos + 1] == nz_cond {
+                t.swap(pos + 2, pos + 3);
+                patched = true;
+                break;
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        assert_refused("bvh_helper_missing_nonzero_guard", &t);
+    }
+
+    // Tamper 7: Wrong `is_write` on load call (`false` -> `true`) in caller (`main`).
+    {
+        let mut t = compiled.words.clone();
+        let mut patched = false;
+        let mut pos = 5usize;
+        while pos < t.len() {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if pos < hook_start || pos >= hook_end {
+                if op == OP_FUNCTION_CALL
+                    && wc == 7
+                    && t[pos + 3] == va_fn_id
+                    && t[pos + 6] == const_false
+                {
+                    t[pos + 6] = const_true;
+                    patched = true;
+                    break;
+                }
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        assert_refused("load_call_wrong_is_write_true", &t);
+    }
+
+    // Tamper 8: Wrong `is_write` on unconditional store call (`true` -> `false`) inside `main`.
+    {
+        let (main_start, main_end) = find_func_span(&compiled.words, |_, _, ctrl, params| {
+            ctrl == 0 && params.is_empty()
+        })
+        .expect("locate main");
+        let mut t = compiled.words.clone();
+        let mut patched = false;
+        let mut pos = main_start;
+        while pos < main_end {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if op == OP_FUNCTION_CALL
+                && wc == 7
+                && t[pos + 3] == va_fn_id
+                && t[pos + 6] == const_true
+            {
+                t[pos + 6] = const_false;
+                patched = true;
+                break;
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        assert_refused("store_call_wrong_is_write_false", &t);
+    }
+
+    // Tamper 9: Unguarded atomic (swap true/false branch targets on atomic's `valid` guard).
+    {
+        let mut t = compiled.words.clone();
+        let mut patched = false;
+        // Find the function containing `OP_ATOMIC_I_ADD` and flip its preceding `OpBranchConditional`.
+        let mut last_br_cond = None;
+        let mut pos = 5usize;
+        while pos < t.len() {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if op == OP_BRANCH_CONDITIONAL {
+                last_br_cond = Some(pos);
+            } else if op == OP_ATOMIC_I_ADD
+                && let Some(br_pos) = last_br_cond
+            {
+                t.swap(br_pos + 2, br_pos + 3);
+                patched = true;
+                break;
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        assert_refused("unguarded_atomic_branch_inverted", &t);
+    }
+
+    // Tamper 10: Partially rewritten module (unrewritten `OpConvertUToPtr` in `main` alongside
+    // valid rewritten sites — replace one `OpBitcast` in `main` with raw `OpConvertUToPtr` of u64).
+    {
+        // Build a module with a second unrooted site tampered to read from `guest_va` directly.
+        let mut t = compiled.words.clone();
+        let mut patched = false;
+        let mut pos = 5usize;
+        while pos < t.len() {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            // Inside `F_va` or caller, find first `OpBitcast` in `main` after a `va_fn_id` call and
+            // change its source operand to the `va_v2` argument (the raw untranslated guest VA!).
+            if pos < hook_start || pos >= hook_end {
+                if op == OP_FUNCTION_CALL && wc == 7 && t[pos + 3] == va_fn_id {
+                    let raw_guest_v2 = t[pos + 4];
+                    // Next `OpBitcast` within 4 instructions is the PSB pointer bitcast.
+                    let mut scan = pos + wc;
+                    for _ in 0..4 {
+                        if scan >= t.len() {
+                            break;
+                        }
+                        let swc = (t[scan] >> 16) as usize;
+                        let sop = t[scan] & 0xFFFF;
+                        if sop == OP_BITCAST && swc == 4 {
+                            t[scan + 3] = raw_guest_v2;
+                            patched = true;
+                            break;
+                        }
+                        scan += swc;
+                    }
+                    if patched {
+                        break;
+                    }
+                }
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        assert_refused("partially_rewritten_raw_guest_va_bitcast", &t);
+    }
+
+    // Tamper 11: `bvh_helper` performs `OpStore` through `translated_addr`!
+    {
+        let mut t = compiled.words.clone();
+        let hook_fn_id = t[hook_start + 2];
+        let mut in_bvh_helper = false;
+        let mut patched = false;
+        let mut pos = 5usize;
+        while pos < t.len() {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if op == OP_FUNCTION_CALL && wc == 6 && t[pos + 3] == hook_fn_id {
+                in_bvh_helper = true;
+            } else if op == OP_FUNCTION_END {
+                in_bvh_helper = false;
+            } else if in_bvh_helper && op == OP_LOAD && wc >= 4 {
+                // Replace `OpLoad %u32 %val %ptr ...` with `OpStore %ptr %c_u32_4` + `OpCopyObject`?
+                // Even simpler: keep word count identical (`wc == 6`: OpLoad %ty %res %ptr Aligned 4)
+                // by replacing `OpLoad` with `OpStore %ptr %c_u32_4 Aligned 4` (5 words) + `OpNop` (1 word)!
+                let ptr_id = t[pos + 3];
+                if wc == 6 {
+                    t[pos] = (5u32 << 16) | OP_STORE;
+                    t[pos + 1] = ptr_id;
+                    t[pos + 2] = c_u32_4;
+                    t[pos + 3] = 2; // Aligned
+                    t[pos + 4] = 4;
+                    t[pos + 5] = (1u32 << 16) | 0; // OpNop
+                    patched = true;
+                    break;
+                }
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        assert_refused("bvh_helper_store_through_translated_addr", &t);
+    }
+
+    // Tamper 12: Wrapping 32-bit `OpIAdd` (`0xFFFFFFF0u32 + 24u32` == `8u32` at runtime) passed
+    // as `byte_len` to `gantry_bvh_translate_va`. Width-blind `u64` interval evaluation would
+    // see `0x1_0000_0008` and falsely admit 64/128-byte BVH loads; verifier MUST fail closed.
+    {
+        let mut t = compiled.words.clone();
+        let hook_fn_id = t[hook_start + 2];
+        let mut bound = t[3];
+        let c_hi = bound;
+        bound += 1;
+        let c_24 = bound;
+        bound += 1;
+        let wrapped_len = bound;
+        bound += 1;
+        t[3] = bound;
+
+        // Locate the first `OpFunction` to insert new `u32` constants right before functions.
+        let mut first_fn_pos = 5usize;
+        while first_fn_pos < t.len() {
+            let wc = (t[first_fn_pos] >> 16) as usize;
+            if (t[first_fn_pos] & 0xFFFF) == OP_FUNCTION {
+                break;
+            }
+            first_fn_pos += wc;
+        }
+        let const_words = [
+            (4u32 << 16) | OP_CONSTANT,
+            u32_ty,
+            c_hi,
+            0xFFFF_FFF0u32,
+            (4u32 << 16) | OP_CONSTANT,
+            u32_ty,
+            c_24,
+            24u32,
+        ];
+        t.splice(first_fn_pos..first_fn_pos, const_words);
+
+        // Locate `bvh_helper`'s call to `hook_fn_id`, insert `OpIAdd %u32 %wrapped_len %c_hi %c_24`,
+        // and pass `%wrapped_len` as the `byte_len` argument.
+        let mut patched = false;
+        let mut pos = 5usize;
+        while pos < t.len() {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if op == OP_FUNCTION_CALL && wc == 6 && t[pos + 3] == hook_fn_id {
+                t[pos + 5] = wrapped_len;
+                let add_inst = [(5u32 << 16) | OP_I_ADD, u32_ty, wrapped_len, c_hi, c_24];
+                t.splice(pos..pos, add_inst);
+                patched = true;
+                break;
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        validate_spirv_if_available("tamper_wrapping_u32_add_byte_len", &t);
+        assert_refused("bvh_helper_wrapping_u32_add_byte_len", &t);
+    }
+
+    // Tamper 13: Narrowing `OpUConvert` (`u64 -> u32` truncating `0x1_0000_0008` to `8u32`)
+    // passed as `byte_len` to `gantry_bvh_translate_va`. Must fail closed.
+    {
+        let mut t = compiled.words.clone();
+        let hook_fn_id = t[hook_start + 2];
+        let mut bound = t[3];
+        let c_u64_trunc = bound;
+        bound += 1;
+        let narrowed_len = bound;
+        bound += 1;
+        t[3] = bound;
+
+        let mut first_fn_pos = 5usize;
+        while first_fn_pos < t.len() {
+            let wc = (t[first_fn_pos] >> 16) as usize;
+            if (t[first_fn_pos] & 0xFFFF) == OP_FUNCTION {
+                break;
+            }
+            first_fn_pos += wc;
+        }
+        let const_words = [
+            (5u32 << 16) | OP_CONSTANT,
+            u64_ty,
+            c_u64_trunc,
+            8u32, // low 32 bits (runtime truncated value)
+            1u32, // high 32 bits (non-zero -> >= 2^32)
+        ];
+        t.splice(first_fn_pos..first_fn_pos, const_words);
+
+        let mut patched = false;
+        let mut pos = 5usize;
+        while pos < t.len() {
+            let wc = (t[pos] >> 16) as usize;
+            let op = t[pos] & 0xFFFF;
+            if op == OP_FUNCTION_CALL && wc == 6 && t[pos + 3] == hook_fn_id {
+                t[pos + 5] = narrowed_len;
+                let conv_inst = [
+                    (4u32 << 16) | OP_U_CONVERT,
+                    u32_ty,
+                    narrowed_len,
+                    c_u64_trunc,
+                ];
+                t.splice(pos..pos, conv_inst);
+                patched = true;
+                break;
+            }
+            pos += wc;
+        }
+        assert!(patched);
+        validate_spirv_if_available("tamper_narrowing_uconvert_byte_len", &t);
+        assert_refused("bvh_helper_narrowing_uconvert_byte_len", &t);
+    }
+}
+
+#[test]
+fn id_bound_near_u32_max_fails_closed_without_panic() {
+    for bad_bound in [u32::MAX, u32::MAX - 1, 0x003F_FFFFu32, 0x003F_0000u32] {
+        let (mut words, root_params) = build_synthetic_psb_module(false, false, false);
+        words[3] = bad_bound;
+        let outcome = rewrite_fssm_compute_va_table(&words, &root_params);
+        assert!(
+            matches!(outcome, FssmVaRewriteOutcome::LeftUnrewritten),
+            "crafted SPIR-V with bound={bad_bound:#x} must return LeftUnrewritten without panicking"
+        );
+    }
+}
