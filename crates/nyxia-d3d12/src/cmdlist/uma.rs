@@ -364,7 +364,6 @@ impl BufferAddressRegistry {
                 .push((seq, size, id, is_uma_slab));
         }
         inner.by_id.entry(id).or_default().push((address, is_large));
-        drop(inner);
         self.telemetry.insert_count.fetch_add(1, Ordering::Relaxed);
         self.telemetry.mutation_gen.fetch_add(1, Ordering::Release);
     }
@@ -396,7 +395,6 @@ impl BufferAddressRegistry {
         if inner.by_base.is_empty() {
             inner.small_max_size = 0;
         }
-        drop(inner);
         self.telemetry
             .remove_count
             .fetch_add(removed_count.max(1), Ordering::Relaxed);
@@ -414,37 +412,33 @@ impl BufferAddressRegistry {
         let mut map_ops = 0u64;
         let mut unmap_ops = 0u64;
         let mut remapped_pages = 0u64;
-        {
-            let mut aliases = self
-                .sparse_aliases
-                .write()
-                .unwrap_or_else(|p| p.into_inner());
-            for &op in ops {
-                match op {
-                    XboxPageMappingOp::Map {
-                        dest_va,
-                        backing_va,
-                        byte_len,
-                    } => {
-                        if byte_len == 0 {
-                            continue;
-                        }
-                        insert_sparse_alias_run(&mut aliases, dest_va, byte_len, backing_va);
-                        map_ops = map_ops.saturating_add(1);
-                        remapped_pages =
-                            remapped_pages.saturating_add(byte_len.div_ceil(PAGE_SIZE));
+        let mut aliases = self
+            .sparse_aliases
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        for &op in ops {
+            match op {
+                XboxPageMappingOp::Map {
+                    dest_va,
+                    backing_va,
+                    byte_len,
+                } => {
+                    if byte_len == 0 {
+                        continue;
                     }
-                    XboxPageMappingOp::Unmap { dest_va, byte_len } => {
-                        if byte_len == 0 {
-                            continue;
-                        }
-                        if let Some(end) = dest_va.checked_add(byte_len) {
-                            erase_sparse_alias_range(&mut aliases, dest_va, end);
-                        }
-                        unmap_ops = unmap_ops.saturating_add(1);
-                        remapped_pages =
-                            remapped_pages.saturating_add(byte_len.div_ceil(PAGE_SIZE));
+                    insert_sparse_alias_run(&mut aliases, dest_va, byte_len, backing_va);
+                    map_ops = map_ops.saturating_add(1);
+                    remapped_pages = remapped_pages.saturating_add(byte_len.div_ceil(PAGE_SIZE));
+                }
+                XboxPageMappingOp::Unmap { dest_va, byte_len } => {
+                    if byte_len == 0 {
+                        continue;
                     }
+                    if let Some(end) = dest_va.checked_add(byte_len) {
+                        erase_sparse_alias_range(&mut aliases, dest_va, end);
+                    }
+                    unmap_ops = unmap_ops.saturating_add(1);
+                    remapped_pages = remapped_pages.saturating_add(byte_len.div_ceil(PAGE_SIZE));
                 }
             }
         }
@@ -461,6 +455,9 @@ impl BufferAddressRegistry {
             self.telemetry
                 .page_mapping_remapped_pages
                 .fetch_add(remapped_pages, Ordering::Relaxed);
+            // Bump `mutation_gen` while still holding `sparse_aliases` write lock so
+            // `snapshot_raw_state` (which acquires all three read locks in canonical order)
+            // always observes an exact linearizable generation.
             self.telemetry.mutation_gen.fetch_add(1, Ordering::Release);
         }
     }
@@ -551,28 +548,29 @@ impl BufferAddressRegistry {
         }
     }
 
-    /// Capture a point-in-time raw copy of backing entries, placed extents, and tracked sparse
-    /// aliases under short leaf read locks so GPU VA table construction never holds registry
-    /// locks while calling `HostGpu::buffer_address` / `HostGpu::buffer_desc`.
+    /// Capture an atomic, linearizable point-in-time raw copy of backing entries, placed extents,
+    /// and tracked sparse aliases by acquiring all three read locks in canonical order
+    /// (`entries` -> `placed_extents` -> `sparse_aliases`). All mutators bump `mutation_gen`
+    /// while holding their write lock, so concurrent updates can never produce a torn
+    /// mixed-generation snapshot. All locks are released before calling `HostGpu`.
     pub(crate) fn snapshot_raw_state(&self) -> RawVaRegistrySnapshot {
+        let entries_guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let placed_guard = self
+            .placed_extents
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let aliases_guard = self
+            .sparse_aliases
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let mutation_gen = self.telemetry.mutation_gen.load(Ordering::Acquire);
-        let (entries, live_id_count, large_entry_count) = {
-            let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
-            let total = inner.by_base.values().map(Vec::len).sum::<usize>() + inner.large.len();
-            let mut out = Vec::with_capacity(total);
-            for (&base, bucket) in &inner.by_base {
-                for &(seq, size, id, is_uma_slab) in bucket {
-                    out.push(RawBackingEntry {
-                        seq,
-                        base,
-                        size,
-                        id,
-                        is_uma_slab,
-                    });
-                }
-            }
-            for &(seq, base, size, id, is_uma_slab) in &inner.large {
-                out.push(RawBackingEntry {
+
+        let total_entries =
+            entries_guard.by_base.values().map(Vec::len).sum::<usize>() + entries_guard.large.len();
+        let mut entries = Vec::with_capacity(total_entries);
+        for (&base, bucket) in &entries_guard.by_base {
+            for &(seq, size, id, is_uma_slab) in bucket {
+                entries.push(RawBackingEntry {
                     seq,
                     base,
                     size,
@@ -580,47 +578,48 @@ impl BufferAddressRegistry {
                     is_uma_slab,
                 });
             }
-            (out, inner.by_id.len(), inner.large.len())
-        };
-        let placed_extents = {
-            let inner = self
-                .placed_extents
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            let total = inner.by_base.values().map(Vec::len).sum::<usize>() + inner.large.len();
-            let mut out = Vec::with_capacity(total);
-            for (&base, bucket) in &inner.by_base {
-                for &(token, logical_size) in bucket {
-                    out.push(RawPlacedExtent {
-                        token,
-                        base,
-                        logical_size,
-                    });
-                }
-            }
-            for &(token, base, logical_size) in &inner.large {
-                out.push(RawPlacedExtent {
+        }
+        for &(seq, base, size, id, is_uma_slab) in &entries_guard.large {
+            entries.push(RawBackingEntry {
+                seq,
+                base,
+                size,
+                id,
+                is_uma_slab,
+            });
+        }
+        let live_id_count = entries_guard.by_id.len();
+        let large_entry_count = entries_guard.large.len();
+
+        let total_placed =
+            placed_guard.by_base.values().map(Vec::len).sum::<usize>() + placed_guard.large.len();
+        let mut placed_extents = Vec::with_capacity(total_placed);
+        for (&base, bucket) in &placed_guard.by_base {
+            for &(token, logical_size) in bucket {
+                placed_extents.push(RawPlacedExtent {
                     token,
                     base,
                     logical_size,
                 });
             }
-            out
-        };
-        let sparse_aliases = {
-            let guard = self
-                .sparse_aliases
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            guard
-                .iter()
-                .map(|(&dest_va, run)| RawSparseAlias {
-                    dest_va,
-                    byte_len: run.byte_len,
-                    backing_va: run.backing_va,
-                })
-                .collect::<Vec<_>>()
-        };
+        }
+        for &(token, base, logical_size) in &placed_guard.large {
+            placed_extents.push(RawPlacedExtent {
+                token,
+                base,
+                logical_size,
+            });
+        }
+
+        let sparse_aliases = aliases_guard
+            .iter()
+            .map(|(&dest_va, run)| RawSparseAlias {
+                dest_va,
+                byte_len: run.byte_len,
+                backing_va: run.backing_va,
+            })
+            .collect::<Vec<_>>();
+
         let telemetry = BufferAddressRegistryTelemetry {
             live_id_count,
             live_entry_count: entries.len(),
@@ -643,6 +642,10 @@ impl BufferAddressRegistry {
                 .load(Ordering::Relaxed),
             mutation_generation: mutation_gen,
         };
+        drop(aliases_guard);
+        drop(placed_guard);
+        drop(entries_guard);
+
         RawVaRegistrySnapshot {
             mutation_gen,
             entries,
@@ -827,7 +830,6 @@ impl BufferAddressRegistry {
                 .push((token, logical_size));
         }
         inner.by_token.insert(token, (base, is_large));
-        drop(inner);
         self.telemetry
             .placed_insert_count
             .fetch_add(1, Ordering::Relaxed);
@@ -855,7 +857,6 @@ impl BufferAddressRegistry {
                 inner.small_max_size = 0;
             }
         }
-        drop(inner);
         self.telemetry
             .placed_remove_count
             .fetch_add(1, Ordering::Relaxed);

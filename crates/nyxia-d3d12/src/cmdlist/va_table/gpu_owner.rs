@@ -72,36 +72,109 @@ struct GpuVaTableOwnerState {
     retired_for_drop: bool,
 }
 
-/// RAII upload handle returned by [`GpuVaTableOwner::sync_snapshot_with_copy`].
+struct PendingDeviceLocalTable {
+    binding: VaTableBinding,
+    snapshot: Arc<VaTableSnapshot>,
+    staging: (BufferId, u64),
+    owner_state: Arc<Mutex<GpuVaTableOwnerState>>,
+}
+
+/// Submission-gated RAII upload handle returned by [`GpuVaTableOwner::sync_snapshot_with_copy`].
 ///
-/// Retains the transient `MemoryClass::Upload` staging buffer used by the recorded GPU copy until
-/// the caller submits the command list and calls [`Self::retire`] (or drops this guard), at which
-/// point the staging buffer retires non-blockingly through [`DeferredBufferReaper`].
+/// # Submission-Publication Contract (`#934` / `#935`)
+///
+/// Recording `copy_buffer` + visibility barrier into a command list does **not** publish the new
+/// device-local table into [`GpuVaTableOwner::current_va_table_binding`] yet:
+///
+/// 1. The command list that recorded the copy binds [`Self::binding`] directly for its own
+///    subsequent dispatches/draws (which are ordered after the copy via the recorded barrier).
+/// 2. Other queues calling [`GpuVaTableOwner::current_va_table_binding`] continue observing only
+///    previously *committed* (submitted or host-written) tables, never an uncopied buffer.
+/// 3. Once `HostGpu::submit` accepts the command list containing the copy, the caller invokes
+///    [`Self::commit_after_submit`], which publishes [`Self::binding`] as the active device-local
+///    binding (retiring any superseded table buffer and the transient staging buffer through
+///    [`DeferredBufferReaper`]).
+/// 4. If the command list is reset, dropped, or fails to submit without calling
+///    [`Self::commit_after_submit`], dropping [`VaTableUpload`] (or calling [`Self::discard`])
+///    leaves `active_binding` untouched so subsequent syncs self-heal cleanly and retires both the
+///    unsubmitted table buffer and staging buffer through [`DeferredBufferReaper`].
 pub struct VaTableUpload {
-    /// Active immutable GPU VA->BDA table binding ready to bind into shader root constants.
+    /// Immutable GPU VA->BDA table binding valid within the recording command list after its
+    /// recorded copy + visibility barrier.
     pub binding: VaTableBinding,
     /// `true` when this call recorded a fresh GPU copy + visibility barrier; `false` when the
-    /// previously uploaded device-local snapshot was still up to date.
+    /// already-committed device-local snapshot matched the current registry generation.
     pub uploaded_new_version: bool,
     host: Arc<dyn HostGpu>,
     reaper: Arc<DeferredBufferReaper>,
-    staging: Option<(BufferId, u64)>,
+    pending: Option<PendingDeviceLocalTable>,
 }
 
 impl VaTableUpload {
-    /// Explicitly retire any transient upload staging buffer through [`DeferredBufferReaper`]
-    /// after the command list containing the copy has been submitted.
-    pub fn retire(mut self) {
-        if let Some((buf_id, size)) = self.staging.take() {
+    /// Publish this submitted device-local table into [`GpuVaTableOwner::current_va_table_binding`]
+    /// and retire any superseded previous table buffer plus the transient staging buffer through
+    /// [`DeferredBufferReaper`].
+    ///
+    /// Call **only after** `HostGpu::submit` succeeds for the command list carrying the copy.
+    pub fn commit_after_submit(mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let mut to_retire: Vec<(BufferId, u64)> = Vec::with_capacity(2);
+        {
+            let mut state = pending
+                .owner_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let should_publish = !state.retired_for_drop
+                && state
+                    .active_binding
+                    .is_none_or(|cur| pending.binding.header.version > cur.header.version);
+            if should_publish {
+                if let Some(prev) = state.active_binding.replace(pending.binding) {
+                    to_retire.push((prev.table_buffer, prev.table_byte_size));
+                }
+                state.active_storage = Some(TableStorageKind::DeviceLocal);
+                state.latest_snapshot = Some(pending.snapshot);
+            } else {
+                to_retire.push((
+                    pending.binding.table_buffer,
+                    pending.binding.table_byte_size,
+                ));
+            }
+        }
+        to_retire.push(pending.staging);
+        for (buf_id, size) in to_retire {
             self.reaper.retire_buffer(&*self.host, buf_id, size);
+        }
+    }
+
+    /// Discard an unsubmitted or failed copy upload without touching the owner's active binding,
+    /// retiring both the unsubmitted table buffer and staging buffer through
+    /// [`DeferredBufferReaper`].
+    pub fn discard(mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.reaper.retire_buffer(
+                &*self.host,
+                pending.binding.table_buffer,
+                pending.binding.table_byte_size,
+            );
+            self.reaper
+                .retire_buffer(&*self.host, pending.staging.0, pending.staging.1);
         }
     }
 }
 
 impl Drop for VaTableUpload {
     fn drop(&mut self) {
-        if let Some((buf_id, size)) = self.staging.take() {
-            self.reaper.retire_buffer(&*self.host, buf_id, size);
+        if let Some(pending) = self.pending.take() {
+            self.reaper.retire_buffer(
+                &*self.host,
+                pending.binding.table_buffer,
+                pending.binding.table_byte_size,
+            );
+            self.reaper
+                .retire_buffer(&*self.host, pending.staging.0, pending.staging.1);
         }
     }
 }
@@ -112,15 +185,16 @@ impl Drop for VaTableUpload {
 /// - **Dedicated separate sentinels:** `zero_sentinel` (`68 KiB`, read-only zero-filled) and
 ///   `sink_sentinel` (`68 KiB`, separate writable device-local scratch sink) are allocated lazily
 ///   on first sync so unused devices incur zero overhead, and are never aliased.
-/// - **Immutable per-submission table versions:** Each dirty sync allocates a fresh immutable
-///   GPU table buffer and retires the superseded buffer via [`DeferredBufferReaper`] (backed by
-///   `DeviceTimeline` epochs and submission tickets — never mutating or freeing a buffer still
-///   referenced by an open or in-flight submission).
+/// - **Immutable per-submission table versions:** Each dirty sync builds the CPU snapshot outside
+///   `state` (so `current_va_table_binding()` never convoys behind snapshot building), allocates a
+///   fresh immutable GPU table buffer, and retires superseded buffers via [`DeferredBufferReaper`]
+///   (backed by `DeviceTimeline` epochs and submission tickets — never mutating or freeing a
+///   buffer still referenced by an open or in-flight submission).
 pub struct GpuVaTableOwner {
     host: Arc<dyn HostGpu>,
     buffer_addrs: Arc<BufferAddressRegistry>,
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
-    state: Mutex<GpuVaTableOwnerState>,
+    state: Arc<Mutex<GpuVaTableOwnerState>>,
 }
 
 impl GpuVaTableOwner {
@@ -136,12 +210,12 @@ impl GpuVaTableOwner {
             host,
             buffer_addrs,
             deferred_buffer_reaper,
-            state: Mutex::new(GpuVaTableOwnerState::default()),
+            state: Arc::new(Mutex::new(GpuVaTableOwnerState::default())),
         }
     }
 
-    /// Return the latest published read-only [`VaTableBinding`] for `#934`/`#935` private root
-    /// constant binding without mutating GPU state, or `None` if no snapshot has been published.
+    /// Return the latest committed, read-only [`VaTableBinding`] for `#934`/`#935` private root
+    /// constant binding without mutating GPU state, or `None` if no snapshot has been committed.
     #[must_use]
     pub fn current_va_table_binding(&self) -> Option<VaTableBinding> {
         self.state
@@ -150,7 +224,7 @@ impl GpuVaTableOwner {
             .active_binding
     }
 
-    /// Return the latest snapshot build and fragmentation telemetry, if any snapshot was built.
+    /// Return the latest committed snapshot build and fragmentation telemetry, if any.
     #[must_use]
     pub fn latest_stats(&self) -> Option<VaTableBuildStats> {
         self.state
@@ -161,7 +235,7 @@ impl GpuVaTableOwner {
             .map(|s| s.stats)
     }
 
-    /// Return the latest immutable CPU [`VaTableSnapshot`], if any snapshot was built.
+    /// Return the latest committed immutable CPU [`VaTableSnapshot`], if any.
     #[must_use]
     pub fn latest_snapshot(&self) -> Option<Arc<VaTableSnapshot>> {
         self.state
@@ -265,8 +339,9 @@ impl GpuVaTableOwner {
     /// host-visible `MemoryClass::Upload` buffer whenever the registry mutation generation has
     /// advanced (or no snapshot has been published yet).
     ///
-    /// Superseded table buffers are retired non-blockingly through [`DeferredBufferReaper`] so
-    /// in-flight submissions continue reading their exact immutable version with zero races.
+    /// Because host-visible upload bytes are written synchronously on the CPU before return, this
+    /// path publishes immediately into [`Self::current_va_table_binding`] and retires superseded
+    /// table buffers non-blockingly through [`DeferredBufferReaper`].
     pub fn sync_snapshot(&self) -> GpuResult<VaTableBinding> {
         self.sync_upload_impl(false)
     }
@@ -289,57 +364,70 @@ impl GpuVaTableOwner {
             }
         }
 
-        let mut retired_prev: Option<(BufferId, u64)> = None;
-        let binding = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let sentinels = self.ensure_sentinels_locked(&mut state)?;
-            let gen_now = self.buffer_addrs.mutation_generation();
-            if !force
-                && let Some(binding) = state.active_binding
-                && binding.mutation_generation == gen_now
-            {
-                return Ok(binding);
-            }
-            let version = state.next_version.saturating_add(1);
-            let snapshot = build_va_table_snapshot(&self.buffer_addrs, &*self.host, version);
-            let payload = snapshot.to_gpu_bytes();
-            let byte_size = payload.len() as u64;
+        // Build CPU snapshot and populate the immutable host-visible buffer OUTSIDE `self.state`
+        // so concurrent readers (`current_va_table_binding()`) never stall behind snapshot builds.
+        let mut snapshot = build_va_table_snapshot(&self.buffer_addrs, &*self.host, 0);
+        let payload = snapshot.to_gpu_bytes();
+        let byte_size = payload.len() as u64;
 
-            let desc = BufferDesc::new(
-                byte_size,
-                BufferUsage {
-                    shader_read: true,
-                    copy_source: true,
-                    copy_dest: true,
-                    ..BufferUsage::default()
-                },
-            )
-            .in_memory(MemoryClass::Upload);
-            let table_buf = self.host.create_buffer(&desc)?;
-            let write_res = self
-                .host
-                .map_buffer(table_buf, 0, byte_size)
-                .and_then(|mut mapped| {
-                    let r = mapped.write(0, &payload);
-                    self.host.unmap_buffer(mapped);
-                    r
-                });
-            if let Err(err) = write_res {
+        let desc = BufferDesc::new(
+            byte_size,
+            BufferUsage {
+                shader_read: true,
+                copy_source: true,
+                copy_dest: true,
+                ..BufferUsage::default()
+            },
+        )
+        .in_memory(MemoryClass::Upload);
+        let table_buf = self.host.create_buffer(&desc)?;
+        let write_res = self
+            .host
+            .map_buffer(table_buf, 0, byte_size)
+            .and_then(|mut mapped| {
+                let r = mapped.write(0, &payload);
+                self.host.unmap_buffer(mapped);
+                r
+            });
+        if let Err(err) = write_res {
+            self.host.destroy_buffer(table_buf);
+            return Err(err);
+        }
+        let table_bda = match self.host.buffer_address(table_buf) {
+            Ok(bda) if bda != 0 => bda,
+            Ok(_) => {
+                self.host.destroy_buffer(table_buf);
+                return Err(GpuError::Unsupported("va table buffer missing BDA"));
+            }
+            Err(err) => {
                 self.host.destroy_buffer(table_buf);
                 return Err(err);
             }
-            let table_bda = match self.host.buffer_address(table_buf) {
-                Ok(bda) if bda != 0 => bda,
-                Ok(_) => {
-                    self.host.destroy_buffer(table_buf);
-                    return Err(GpuError::Unsupported("va table buffer missing BDA"));
-                }
+        };
+
+        let mut retired_buf: Option<(BufferId, u64)> = None;
+        let binding = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let sentinels = match self.ensure_sentinels_locked(&mut state) {
+                Ok(s) => s,
                 Err(err) => {
+                    drop(state);
                     self.host.destroy_buffer(table_buf);
                     return Err(err);
                 }
             };
-
+            if !force
+                && let Some(existing) = state.active_binding
+                && existing.mutation_generation >= snapshot.mutation_generation
+            {
+                // A concurrent sync already published an equal-or-newer generation; destroy our
+                // never-published buffer cleanly outside the lock.
+                drop(state);
+                self.host.destroy_buffer(table_buf);
+                return Ok(existing);
+            }
+            let version = state.next_version.saturating_add(1);
+            snapshot.version = version;
             let entry_count = u32::try_from(snapshot.entries.len()).unwrap_or(u32::MAX);
             let binding = VaTableBinding {
                 header: VaTableHeader {
@@ -357,7 +445,7 @@ impl GpuVaTableOwner {
                 mutation_generation: snapshot.mutation_generation,
             };
             if let Some(prev) = state.active_binding.replace(binding) {
-                retired_prev = Some((prev.table_buffer, prev.table_byte_size));
+                retired_buf = Some((prev.table_buffer, prev.table_byte_size));
             }
             state.active_storage = Some(TableStorageKind::HostUpload);
             state.latest_snapshot = Some(Arc::new(snapshot));
@@ -365,23 +453,28 @@ impl GpuVaTableOwner {
             binding
         };
 
-        if let Some((prev_id, prev_bytes)) = retired_prev {
+        if let Some((prev_id, prev_bytes)) = retired_buf {
             self.deferred_buffer_reaper
                 .retire_buffer(&*self.host, prev_id, prev_bytes);
         }
         Ok(binding)
     }
 
-    /// Synchronize the GPU VA->BDA table into a fresh immutable `MemoryClass::Device` buffer by
-    /// recording a staging `copy_buffer` + transfer-to-shader-read visibility barrier onto `cmd`.
+    /// Prepare a fresh immutable `MemoryClass::Device` VA->BDA table by recording a staging
+    /// `copy_buffer` + transfer-to-shader-read visibility barrier onto `cmd`.
     ///
-    /// - Emits a [`GlobalBarrier`] (`COPY / COPY_WRITE -> SHADING / SHADER_READ`, adapted via
-    ///   [`adapt_global_barrier_for_kind`] for `cmd_kind`) when `host.features().global_barriers`
-    ///   is available (`#931`), falling back to a `Barrier::Buffer` (`CopyDest -> ShaderResource`)
-    ///   on minimal hosts.
-    /// - Retires the superseded previous table buffer via [`DeferredBufferReaper`] (`#932`).
-    /// - Returns a [`VaTableUpload`] retaining the transient staging buffer until the caller
-    ///   submits `cmd` and calls [`VaTableUpload::retire`] (or drops the handle).
+    /// - Builds the CPU snapshot **outside** `self.state` so `current_va_table_binding()` never
+    ///   convoys behind snapshot flattening.
+    /// - Does **not** publish to `active_binding` until the caller invokes
+    ///   [`VaTableUpload::commit_after_submit`] after `HostGpu::submit` succeeds. If `cmd` is
+    ///   discarded without submitting, dropping [`VaTableUpload`] retires both buffers cleanly
+    ///   without poisoning `active_binding`.
+    /// - Emits a queue-kind-tightened [`GlobalBarrier`] (`COPY / COPY_WRITE -> SHADING /
+    ///   SHADER_READ`) when `host.features().global_barriers` is available (`#931`), falling back
+    ///   to `Barrier::buffer(table_buf, CopyDest, ShaderResource)` on minimal hosts.
+    /// - If the post-copy barrier fails after `copy_buffer` has already been recorded into `cmd`,
+    ///   retires both `table_buf` and `staging_buf` through [`DeferredBufferReaper`] instead of
+    ///   destroying them synchronously.
     pub fn sync_snapshot_with_copy(
         &self,
         cmd: CommandListId,
@@ -399,151 +492,152 @@ impl GpuVaTableOwner {
                     uploaded_new_version: false,
                     host: Arc::clone(&self.host),
                     reaper: Arc::clone(&self.deferred_buffer_reaper),
-                    staging: None,
+                    pending: None,
                 });
             }
         }
 
-        let mut retired_prev: Option<(BufferId, u64)> = None;
-        let (binding, staging_buf, byte_size) = {
+        // Build CPU snapshot outside `self.state`.
+        let mut snapshot = build_va_table_snapshot(&self.buffer_addrs, &*self.host, 0);
+        let payload = snapshot.to_gpu_bytes();
+        let byte_size = payload.len() as u64;
+
+        // Ensure sentinels and re-check whether a committed device-local table already matches.
+        let (sentinels, version) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let sentinels = self.ensure_sentinels_locked(&mut state)?;
-            let gen_now = self.buffer_addrs.mutation_generation();
             if state.active_storage == Some(TableStorageKind::DeviceLocal)
-                && let Some(binding) = state.active_binding
-                && binding.mutation_generation == gen_now
+                && let Some(existing) = state.active_binding
+                && existing.mutation_generation >= snapshot.mutation_generation
             {
                 return Ok(VaTableUpload {
-                    binding,
+                    binding: existing,
                     uploaded_new_version: false,
                     host: Arc::clone(&self.host),
                     reaper: Arc::clone(&self.deferred_buffer_reaper),
-                    staging: None,
+                    pending: None,
                 });
             }
             let version = state.next_version.saturating_add(1);
-            let snapshot = build_va_table_snapshot(&self.buffer_addrs, &*self.host, version);
-            let payload = snapshot.to_gpu_bytes();
-            let byte_size = payload.len() as u64;
-
-            let staging_desc = BufferDesc::new(
-                byte_size,
-                BufferUsage {
-                    copy_source: true,
-                    ..BufferUsage::default()
-                },
-            )
-            .in_memory(MemoryClass::Upload);
-            let staging_buf = self.host.create_buffer(&staging_desc)?;
-            let write_res =
-                self.host
-                    .map_buffer(staging_buf, 0, byte_size)
-                    .and_then(|mut mapped| {
-                        let r = mapped.write(0, &payload);
-                        self.host.unmap_buffer(mapped);
-                        r
-                    });
-            if let Err(err) = write_res {
-                self.host.destroy_buffer(staging_buf);
-                return Err(err);
-            }
-
-            let device_desc = BufferDesc::new(
-                byte_size,
-                BufferUsage {
-                    shader_read: true,
-                    copy_dest: true,
-                    copy_source: true,
-                    ..BufferUsage::default()
-                },
-            )
-            .in_memory(MemoryClass::Device);
-            let table_buf = match self.host.create_buffer(&device_desc) {
-                Ok(id) => id,
-                Err(err) => {
-                    self.host.destroy_buffer(staging_buf);
-                    return Err(err);
-                }
-            };
-            let table_bda = match self.host.buffer_address(table_buf) {
-                Ok(bda) if bda != 0 => bda,
-                Ok(_) => {
-                    self.host.destroy_buffer(table_buf);
-                    self.host.destroy_buffer(staging_buf);
-                    return Err(GpuError::Unsupported("va table buffer missing BDA"));
-                }
-                Err(err) => {
-                    self.host.destroy_buffer(table_buf);
-                    self.host.destroy_buffer(staging_buf);
-                    return Err(err);
-                }
-            };
-
-            let copy_res = self.host.copy_buffer(
-                cmd,
-                &BufferCopy::new(BufferRange::new(staging_buf, 0, byte_size), table_buf, 0),
-            );
-            if let Err(err) = copy_res {
-                self.host.destroy_buffer(table_buf);
-                self.host.destroy_buffer(staging_buf);
-                return Err(err);
-            }
-
-            let barrier_res = if self.host.features().global_barriers {
-                let gb = va_table_upload_visibility_barrier_for_kind(cmd_kind);
-                self.host.global_barriers(cmd, &[gb])
-            } else {
-                self.host.barriers(
-                    cmd,
-                    &[Barrier::buffer(
-                        table_buf,
-                        ResourceState::CopyDest,
-                        ResourceState::ShaderResource,
-                    )],
-                )
-            };
-            if let Err(err) = barrier_res {
-                self.host.destroy_buffer(table_buf);
-                self.host.destroy_buffer(staging_buf);
-                return Err(err);
-            }
-
-            let entry_count = u32::try_from(snapshot.entries.len()).unwrap_or(u32::MAX);
-            let binding = VaTableBinding {
-                header: VaTableHeader {
-                    table_bda,
-                    entry_count,
-                    flags: 0,
-                    zero_sentinel_bda: sentinels.zero_bda,
-                    sink_sentinel_bda: sentinels.sink_bda,
-                    version,
-                },
-                table_buffer: table_buf,
-                table_byte_size: byte_size,
-                zero_sentinel_buffer: sentinels.zero_buf,
-                sink_sentinel_buffer: sentinels.sink_buf,
-                mutation_generation: snapshot.mutation_generation,
-            };
-            if let Some(prev) = state.active_binding.replace(binding) {
-                retired_prev = Some((prev.table_buffer, prev.table_byte_size));
-            }
-            state.active_storage = Some(TableStorageKind::DeviceLocal);
-            state.latest_snapshot = Some(Arc::new(snapshot));
             state.next_version = version;
-            (binding, staging_buf, byte_size)
+            (sentinels, version)
+        };
+        snapshot.version = version;
+
+        let staging_desc = BufferDesc::new(
+            byte_size,
+            BufferUsage {
+                copy_source: true,
+                ..BufferUsage::default()
+            },
+        )
+        .in_memory(MemoryClass::Upload);
+        let staging_buf = self.host.create_buffer(&staging_desc)?;
+        let write_res = self
+            .host
+            .map_buffer(staging_buf, 0, byte_size)
+            .and_then(|mut mapped| {
+                let r = mapped.write(0, &payload);
+                self.host.unmap_buffer(mapped);
+                r
+            });
+        if let Err(err) = write_res {
+            self.host.destroy_buffer(staging_buf);
+            return Err(err);
+        }
+
+        let device_desc = BufferDesc::new(
+            byte_size,
+            BufferUsage {
+                shader_read: true,
+                copy_dest: true,
+                copy_source: true,
+                ..BufferUsage::default()
+            },
+        )
+        .in_memory(MemoryClass::Device);
+        let table_buf = match self.host.create_buffer(&device_desc) {
+            Ok(id) => id,
+            Err(err) => {
+                self.host.destroy_buffer(staging_buf);
+                return Err(err);
+            }
+        };
+        let table_bda = match self.host.buffer_address(table_buf) {
+            Ok(bda) if bda != 0 => bda,
+            Ok(_) => {
+                self.host.destroy_buffer(table_buf);
+                self.host.destroy_buffer(staging_buf);
+                return Err(GpuError::Unsupported("va table buffer missing BDA"));
+            }
+            Err(err) => {
+                self.host.destroy_buffer(table_buf);
+                self.host.destroy_buffer(staging_buf);
+                return Err(err);
+            }
         };
 
-        if let Some((prev_id, prev_bytes)) = retired_prev {
-            self.deferred_buffer_reaper
-                .retire_buffer(&*self.host, prev_id, prev_bytes);
+        let copy_res = self.host.copy_buffer(
+            cmd,
+            &BufferCopy::new(BufferRange::new(staging_buf, 0, byte_size), table_buf, 0),
+        );
+        if let Err(err) = copy_res {
+            self.host.destroy_buffer(table_buf);
+            self.host.destroy_buffer(staging_buf);
+            return Err(err);
         }
+
+        let barrier_res = if self.host.features().global_barriers {
+            let gb = va_table_upload_visibility_barrier_for_kind(cmd_kind);
+            self.host.global_barriers(cmd, &[gb])
+        } else {
+            self.host.barriers(
+                cmd,
+                &[Barrier::buffer(
+                    table_buf,
+                    ResourceState::CopyDest,
+                    ResourceState::ShaderResource,
+                )],
+            )
+        };
+        if let Err(err) = barrier_res {
+            // `copy_buffer` was already recorded into `cmd`: retire both buffers through
+            // `DeferredBufferReaper` rather than destroying them synchronously.
+            self.deferred_buffer_reaper
+                .retire_buffer(&*self.host, table_buf, byte_size);
+            self.deferred_buffer_reaper
+                .retire_buffer(&*self.host, staging_buf, byte_size);
+            return Err(err);
+        }
+
+        let entry_count = u32::try_from(snapshot.entries.len()).unwrap_or(u32::MAX);
+        let binding = VaTableBinding {
+            header: VaTableHeader {
+                table_bda,
+                entry_count,
+                flags: 0,
+                zero_sentinel_bda: sentinels.zero_bda,
+                sink_sentinel_bda: sentinels.sink_bda,
+                version,
+            },
+            table_buffer: table_buf,
+            table_byte_size: byte_size,
+            zero_sentinel_buffer: sentinels.zero_buf,
+            sink_sentinel_buffer: sentinels.sink_buf,
+            mutation_generation: snapshot.mutation_generation,
+        };
 
         Ok(VaTableUpload {
             binding,
             uploaded_new_version: true,
             host: Arc::clone(&self.host),
             reaper: Arc::clone(&self.deferred_buffer_reaper),
-            staging: Some((staging_buf, byte_size)),
+            pending: Some(PendingDeviceLocalTable {
+                binding,
+                snapshot: Arc::new(snapshot),
+                staging: (staging_buf, byte_size),
+                owner_state: Arc::clone(&self.state),
+            }),
         })
     }
 

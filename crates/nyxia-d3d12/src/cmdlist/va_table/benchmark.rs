@@ -40,11 +40,15 @@ pub const L2_CACHE_BYTES_RDNA3: u64 = 4 * 1024 * 1024;
 /// Cache line width used to model distinct cache-line touches per lookup.
 const CACHE_LINE_BYTES: u64 = 64;
 
-/// Single L2 leaf entry in the benchmark 2-level 64 KiB sparse page directory.
+/// Single L2 leaf entry in the benchmark 2-level 64 KiB sparse page directory (16 bytes).
+///
+/// Stores the in-page `(valid_start_off, valid_len)` window alongside `host_bda` so both
+/// page-aligned and single sub-page intervals preserve exact bounds within a 64 KiB page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PageDirL2Entry {
     host_bda: u64,
-    valid_len: u64,
+    valid_start_off: u32,
+    valid_len: u32,
 }
 
 /// Reference 2-level 64 KiB sparse page directory over a 40-bit guest VA space.
@@ -62,6 +66,10 @@ pub struct TwoLevelPageDirectory {
 
 impl TwoLevelPageDirectory {
     /// Build a 2-level 64 KiB sparse page directory directly from a flattened [`VaTableSnapshot`].
+    ///
+    /// Note: each 16-byte L2 leaf slot models one contiguous `(valid_start_off, valid_len)`
+    /// sub-range within a 64 KiB page; benchmark profiles place at most one interval per 64 KiB
+    /// page (a fundamental page-table limitation that the interval table avoids naturally).
     #[must_use]
     pub fn build_from_snapshot(snapshot: &VaTableSnapshot) -> Self {
         let mut l2_tables: BTreeMap<usize, Vec<PageDirL2Entry>> = BTreeMap::new();
@@ -82,17 +90,15 @@ impl TwoLevelPageDirectory {
 
                 let valid_start = start.max(page_va);
                 let valid_end = end.min(page_end);
-                // Store base host BDA aligned to `page_va` (if `start == page_va`) and clamped
-                // `valid_len` within the 64 KiB page. Sub-page starts are represented conservatively
-                // by clamping only when aligned to the page start (or storing the sub-page span).
-                if valid_start == page_va && valid_end > valid_start {
+                if valid_end > valid_start {
                     let delta = valid_start - start;
                     if table[l2_idx].host_bda == 0 {
                         populated_pages += 1;
                     }
                     table[l2_idx] = PageDirL2Entry {
                         host_bda: entry.host_bda_start.saturating_add(delta),
-                        valid_len: valid_end - valid_start,
+                        valid_start_off: (valid_start - page_va) as u32,
+                        valid_len: (valid_end - valid_start) as u32,
                     };
                 }
                 page_va = page_end;
@@ -142,7 +148,11 @@ impl TwoLevelPageDirectory {
             return (false, 2);
         }
         let page_off = guest_va & (PAGE_DIR_PAGE_BYTES - 1);
-        let hit = page_off < leaf.valid_len && access_bytes <= (leaf.valid_len - page_off);
+        let start_off = u64::from(leaf.valid_start_off);
+        let valid_len = u64::from(leaf.valid_len);
+        let hit = page_off >= start_off
+            && (page_off - start_off) < valid_len
+            && access_bytes <= (valid_len - (page_off - start_off));
         (hit, 2)
     }
 }

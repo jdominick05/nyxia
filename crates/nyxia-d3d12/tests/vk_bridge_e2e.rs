@@ -11965,7 +11965,7 @@ fn vk_bridge_va_table_gpu_lookup_and_sentinels_e2e_zero_validation_errors() {
         .expect("submit 1");
     host.wait_fence(fence, 1, Some(5_000_000_000))
         .expect("wait 1");
-    upload1.retire();
+    upload1.commit_after_submit();
     host.destroy_command_list(cmd1);
 
     // Read back outputs from Pass 1.
@@ -12117,7 +12117,7 @@ fn vk_bridge_va_table_gpu_lookup_and_sentinels_e2e_zero_validation_errors() {
         .expect("submit 2");
     host.wait_fence(fence, 2, Some(5_000_000_000))
         .expect("wait 2");
-    upload2.retire();
+    upload2.commit_after_submit();
     host.destroy_command_list(cmd2);
 
     let out2 = read_outputs();

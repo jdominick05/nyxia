@@ -47,6 +47,7 @@ struct VaTestHost {
     copy_count: AtomicUsize,
     fence_overrides: Mutex<HashMap<FenceId, u64>>,
     hold_fences: AtomicBool,
+    fail_global_barriers: AtomicBool,
 }
 
 impl VaTestHost {
@@ -66,6 +67,7 @@ impl VaTestHost {
             copy_count: AtomicUsize::new(0),
             fence_overrides: Mutex::new(HashMap::new()),
             hold_fences: AtomicBool::new(false),
+            fail_global_barriers: AtomicBool::new(false),
         }
     }
 
@@ -239,6 +241,9 @@ impl HostGpu for VaTestHost {
     fn global_barriers(&self, _cmd: CommandListId, barriers: &[GlobalBarrier]) -> GpuResult<()> {
         if !self.features.global_barriers {
             return Err(gantry_host_api::GpuError::Unsupported("global barriers"));
+        }
+        if self.fail_global_barriers.load(Ordering::Acquire) {
+            return Err(gantry_host_api::GpuError::DeviceLost);
         }
         self.recorded_global_barriers
             .lock()
@@ -880,14 +885,32 @@ fn gpu_owner_retires_superseded_versions_via_deferred_buffer_reaper_without_muta
             gantry_host_api::execution::SyncStages::COMPUTE_SHADING
         );
     }
-    // v2 is pinned by active recording epoch, so not destroyed yet!
+    // Before `commit_after_submit()`, the owner's `current_va_table_binding()` MUST still report
+    // `b2` (never the unsubmitted/uncopied v3!), and `b2` is NOT retired yet!
+    assert_eq!(owner.current_va_table_binding(), Some(b2));
     assert!(!host.was_destroyed(b2.table_buffer));
 
+    let v3_binding = upload.binding;
     host.end_command_list(cmd).expect("end");
     queue_reaper.record_submitted(2);
     timeline.transition_epoch_to_submitted(epoch, &queue_reaper, 2);
-    upload.retire();
+    upload.commit_after_submit();
+    assert_eq!(owner.current_va_table_binding(), Some(v3_binding));
     assert!(!host.was_destroyed(b2.table_buffer));
+
+    // Subsequent sync at the same generation hits the committed device-local fast path.
+    let cmd_cached = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd_cached");
+    host.begin_command_list(cmd_cached).expect("begin cached");
+    let cached_upload = owner
+        .sync_snapshot_with_copy(cmd_cached, CommandListKind::Compute)
+        .expect("cached sync");
+    assert!(!cached_upload.uploaded_new_version);
+    assert_eq!(cached_upload.binding, v3_binding);
+    cached_upload.commit_after_submit();
+    host.end_command_list(cmd_cached).expect("end cached");
+    host.destroy_command_list(cmd_cached);
 
     // Complete ticket 2 -> both v2 and the copy staging buffer reap cleanly!
     host.set_fence_override(fence, 2);
@@ -899,6 +922,103 @@ fn gpu_owner_retires_superseded_versions_via_deferred_buffer_reaper_without_muta
     drop(owner);
     let _ = reaper.reap_completed(&*host);
     host.destroy_fence(fence);
+}
+
+#[test]
+fn unsubmitted_device_local_upload_never_pollutes_active_binding_and_self_heals() {
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let owner = GpuVaTableOwner::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&reg),
+        Arc::clone(&reaper),
+    );
+
+    let (buf1, _) = host.alloc_real(4096);
+    reg.insert(0x1000_0000, 4096, buf1);
+
+    let cmd1 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd1");
+    host.begin_command_list(cmd1).expect("begin cmd1");
+    let upload1 = owner
+        .sync_snapshot_with_copy(cmd1, CommandListKind::Compute)
+        .expect("sync 1");
+    assert!(upload1.uploaded_new_version);
+    let abandoned_table_buf = upload1.binding.table_buffer;
+    // Another queue inspecting `current_va_table_binding()` before submit sees `None`, never the
+    // uncopied buffer!
+    assert!(owner.current_va_table_binding().is_none());
+
+    // Discard `cmd1` without submitting -> drops `upload1` without calling `commit_after_submit`.
+    drop(upload1);
+    host.end_command_list(cmd1).expect("end cmd1");
+    host.destroy_command_list(cmd1);
+    assert!(owner.current_va_table_binding().is_none());
+    assert!(host.was_destroyed(abandoned_table_buf));
+
+    // Next sync self-heals: records a fresh copy (`uploaded_new_version == true`) at the SAME
+    // registry generation, and publishes cleanly once committed after submit!
+    let cmd2 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd2");
+    host.begin_command_list(cmd2).expect("begin cmd2");
+    let upload2 = owner
+        .sync_snapshot_with_copy(cmd2, CommandListKind::Compute)
+        .expect("sync 2");
+    assert!(upload2.uploaded_new_version);
+    assert_eq!(upload2.binding.header.version, 2);
+    assert!(owner.current_va_table_binding().is_none());
+
+    let committed_binding = upload2.binding;
+    host.end_command_list(cmd2).expect("end cmd2");
+    upload2.commit_after_submit();
+    assert_eq!(owner.current_va_table_binding(), Some(committed_binding));
+    assert_eq!(host.copy_count.load(Ordering::Relaxed), 2);
+    host.destroy_command_list(cmd2);
+}
+
+#[test]
+fn post_copy_barrier_failure_retires_buffers_through_reaper_instead_of_immediate_destroy() {
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let owner = GpuVaTableOwner::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&reg),
+        Arc::clone(&reaper),
+    );
+
+    let (buf1, _) = host.alloc_real(4096);
+    reg.insert(0x1000_0000, 4096, buf1);
+
+    let cmd = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd");
+    host.begin_command_list(cmd).expect("begin");
+    // Pin an active recording epoch so `DeferredBufferReaper` must hold any retired buffers until
+    // the command list resets/completes.
+    let epoch = timeline.pin_recording_epoch();
+    host.fail_global_barriers.store(true, Ordering::Release);
+
+    let res = owner.sync_snapshot_with_copy(cmd, CommandListKind::Compute);
+    assert!(res.is_err());
+    assert_eq!(host.copy_count.load(Ordering::Relaxed), 1);
+    assert!(owner.current_va_table_binding().is_none());
+    // Both `table_buf` and `staging_buf` were retired into `DeferredBufferReaper`, NOT destroyed
+    // synchronously while `cmd`'s recording epoch is pinned!
+    assert_eq!(reaper.pending_count(), 2);
+    assert!(host.destroyed_buffers.lock().unwrap().is_empty());
+
+    // Release the unsubmitted recording epoch -> both buffers now reap cleanly!
+    timeline.release_recording_epoch(epoch);
+    assert_eq!(reaper.reap_completed(&*host), 2);
+    assert_eq!(host.destroyed_buffers.lock().unwrap().len(), 2);
+    host.end_command_list(cmd).expect("end");
+    host.destroy_command_list(cmd);
 }
 
 #[test]
