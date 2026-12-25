@@ -422,6 +422,14 @@ impl HostMutex {
         guard.owner_thread.is_some()
     }
 
+    /// Return `true` if the mutex is currently owned by the calling thread.
+    #[must_use]
+    pub fn is_owned_by_current_thread(&self) -> bool {
+        let tid = current_thread_id();
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.owner_thread == Some(tid) && guard.recursion_count > 0
+    }
+
     /// Attempt to acquire ownership without blocking.
     pub fn try_acquire(&self) -> bool {
         let tid = current_thread_id();
@@ -512,6 +520,46 @@ impl HostMutex {
             self.broadcaster.notify_all();
         }
         Ok(())
+    }
+
+    /// Release all recursive acquisitions held by the calling thread, returning the
+    /// previous recursion count.
+    ///
+    /// Returns [`OsError::InvalidArgument`] if the calling thread does not own the mutex.
+    pub fn release_all(&self) -> OsResult<u32> {
+        let tid = current_thread_id();
+        let prev_count = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.owner_thread != Some(tid) || guard.recursion_count == 0 {
+                return Err(OsError::InvalidArgument(
+                    "calling thread does not own HostMutex",
+                ));
+            }
+            let prev = guard.recursion_count;
+            guard.recursion_count = 0;
+            guard.owner_thread = None;
+            self.cv.notify_one();
+            prev
+        };
+        self.broadcaster.notify_all();
+        Ok(prev_count)
+    }
+
+    /// Block until the mutex is unowned (or already owned by the calling thread), then
+    /// restore ownership with the exact recursion `count`.
+    ///
+    /// If `count == 0`, this is a no-op so the non-zero recursion invariant is preserved.
+    pub fn reacquire_count(&self, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let tid = current_thread_id();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.owner_thread.is_some() && guard.owner_thread != Some(tid) {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.owner_thread = Some(tid);
+        guard.recursion_count = count;
     }
 }
 
@@ -658,10 +706,17 @@ impl AddressWaiter {
         }
     }
 
-    fn wake(&self) {
+    fn mark_woken(&self) {
         let mut guard = self.woken.lock().unwrap_or_else(|e| e.into_inner());
         *guard = true;
+    }
+
+    fn notify(&self) {
         self.cv.notify_one();
+    }
+
+    fn is_woken(&self) -> bool {
+        *self.woken.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn wait_timeout(&self, deadline: Option<Instant>) -> WaitResult {
@@ -702,6 +757,35 @@ impl AddressWaitTable {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Remove `waiter` from `key`'s queue if it is still queued.
+    ///
+    /// Returns `true` if `waiter` was still queued and removed, or `false` if a concurrent
+    /// wake already popped and flagged it under the queue lock.
+    fn remove_waiter(&self, key: usize, waiter: &Arc<AddressWaiter>) -> bool {
+        let mut guard = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = false;
+        if let Some(queue) = guard.get_mut(&key) {
+            let before = queue.len();
+            queue.retain(|entry| !Arc::ptr_eq(entry, waiter));
+            removed = queue.len() < before;
+            if queue.is_empty() {
+                guard.remove(&key);
+            }
+        }
+        removed
+    }
+
+    /// Finalize a timed-out wait: remove `waiter` if still queued, otherwise treat an
+    /// already-popped-and-flagged waiter as [`WaitResult::Signaled`] so no wake token is lost.
+    fn resolve_timeout(&self, key: usize, waiter: &Arc<AddressWaiter>) -> WaitResult {
+        let was_queued = self.remove_waiter(key, waiter);
+        if !was_queued && waiter.is_woken() {
+            WaitResult::Signaled
+        } else {
+            WaitResult::TimedOut
+        }
     }
 
     /// Block if the 1, 2, 4, or 8 bytes at `address` equal `compare`, until woken or `timeout` elapses.
@@ -745,13 +829,7 @@ impl AddressWaitTable {
         let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         let res = waiter.wait_timeout(deadline);
         if res == WaitResult::TimedOut {
-            let mut guard = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(queue) = guard.get_mut(&key) {
-                queue.retain(|entry| !Arc::ptr_eq(entry, &waiter));
-                if queue.is_empty() {
-                    guard.remove(&key);
-                }
-            }
+            return Ok(self.resolve_timeout(key, &waiter));
         }
         Ok(res)
     }
@@ -761,13 +839,16 @@ impl AddressWaitTable {
         let waiter = {
             let mut guard = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
             let w = guard.get_mut(&address).and_then(VecDeque::pop_front);
+            if let Some(ref popped) = w {
+                popped.mark_woken();
+            }
             if guard.get(&address).is_some_and(VecDeque::is_empty) {
                 guard.remove(&address);
             }
             w
         };
         if let Some(w) = waiter {
-            w.wake();
+            w.notify();
         }
     }
 
@@ -775,11 +856,17 @@ impl AddressWaitTable {
     pub fn wake_all(&self, address: usize) {
         let waiters = {
             let mut guard = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&address)
+            let removed = guard.remove(&address);
+            if let Some(ref queue) = removed {
+                for w in queue {
+                    w.mark_woken();
+                }
+            }
+            removed
         };
         if let Some(queue) = waiters {
             for w in queue {
-                w.wake();
+                w.notify();
             }
         }
     }
@@ -817,6 +904,117 @@ unsafe fn bytes_equal_at(address: *const u8, compare: &[u8]) -> bool {
                 *slot = unsafe { std::ptr::read_volatile(address.add(i)) };
             }
             &buf[..n] == compare
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{AddressWaitTable, AddressWaiter, WaitResult};
+
+    #[test]
+    fn address_wait_table_resolve_timeout_preserves_popped_wake_single_and_all() {
+        let table = AddressWaitTable::new();
+        let key = 0x1000usize;
+
+        let w1 = Arc::new(AddressWaiter::new());
+        let w2 = Arc::new(AddressWaiter::new());
+        {
+            let mut guard = table.waiters.lock().unwrap();
+            let q = guard.entry(key).or_default();
+            q.push_back(Arc::clone(&w1));
+            q.push_back(Arc::clone(&w2));
+        }
+
+        // Simulate `wake_single` popping and flagging `w1` right as `w1` times out.
+        table.wake_single(key);
+        assert!(w1.is_woken());
+        assert!(!w2.is_woken());
+        assert_eq!(table.resolve_timeout(key, &w1), WaitResult::Signaled);
+
+        // `w2` is still queued and unflagged, so its timeout removes it cleanly.
+        assert_eq!(table.resolve_timeout(key, &w2), WaitResult::TimedOut);
+        assert!(table.waiters.lock().unwrap().is_empty());
+
+        // Same linearization for `wake_all`.
+        let w3 = Arc::new(AddressWaiter::new());
+        let w4 = Arc::new(AddressWaiter::new());
+        {
+            let mut guard = table.waiters.lock().unwrap();
+            let q = guard.entry(key).or_default();
+            q.push_back(Arc::clone(&w3));
+            q.push_back(Arc::clone(&w4));
+        }
+        table.wake_all(key);
+        assert_eq!(table.resolve_timeout(key, &w3), WaitResult::Signaled);
+        assert_eq!(table.resolve_timeout(key, &w4), WaitResult::Signaled);
+        assert!(table.waiters.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn address_wait_table_stress_timeout_vs_wake_single_loses_zero_wakes() {
+        let table = Arc::new(AddressWaitTable::new());
+        let key = 0x2000usize;
+
+        for iter in 0..120u64 {
+            let short_timeout = Duration::from_micros(50 + (iter % 7) * 50);
+            let w_a = Arc::new(AddressWaiter::new());
+            let w_b = Arc::new(AddressWaiter::new());
+            {
+                let mut guard = table.waiters.lock().unwrap();
+                let q = guard.entry(key).or_default();
+                q.push_back(Arc::clone(&w_a));
+                q.push_back(Arc::clone(&w_b));
+            }
+
+            let barrier = Arc::new(Barrier::new(3));
+
+            let t_a = Arc::clone(&table);
+            let b_a = Arc::clone(&barrier);
+            let h_a = thread::spawn(move || {
+                b_a.wait();
+                let res = w_a.wait_timeout(Instant::now().checked_add(short_timeout));
+                if res == WaitResult::TimedOut {
+                    t_a.resolve_timeout(key, &w_a)
+                } else {
+                    res
+                }
+            });
+
+            let t_b = Arc::clone(&table);
+            let b_b = Arc::clone(&barrier);
+            let h_b = thread::spawn(move || {
+                b_b.wait();
+                let res = w_b.wait_timeout(Instant::now().checked_add(Duration::from_secs(2)));
+                if res == WaitResult::TimedOut {
+                    t_b.resolve_timeout(key, &w_b)
+                } else {
+                    res
+                }
+            });
+
+            barrier.wait();
+            table.wake_single(key);
+
+            let res_a = h_a.join().unwrap();
+            if res_a == WaitResult::Signaled {
+                // Waiter A consumed the wake token; wake B so it exits promptly.
+                table.wake_all(key);
+                let _ = h_b.join().unwrap();
+            } else {
+                // Waiter A timed out without consuming the wake token, so waiter B MUST have
+                // received that single wake rather than hanging until its 2s timeout.
+                let res_b = h_b.join().unwrap();
+                assert_eq!(
+                    res_b,
+                    WaitResult::Signaled,
+                    "lost wake_single token on iteration {iter}: waiter A timed out and waiter B also timed out"
+                );
+            }
         }
     }
 }
