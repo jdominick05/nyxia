@@ -1,0 +1,1013 @@
+use std::collections::hash_map::Entry;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use gantry_host_api::command::{
+    Barrier, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, CommandListKind,
+    DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, IndirectArgs,
+    RenderPassDesc, RenderPassDescEx, RootConstants, RootDescriptor, ScissorRect, SubmitDesc,
+    TextureCopy, TextureResolve, VertexBufferView, Viewport,
+};
+use gantry_host_api::descriptor::{
+    Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+};
+use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features, MemoryBudgetUsage};
+use gantry_host_api::execution::{GlobalBarrier, MemoryCopy, ValueWait, ValueWrite};
+use gantry_host_api::pipeline::{
+    ComputePipelineDesc, GraphicsPipelineDesc, GraphicsPipelineDescEx, MeshPipelineDesc,
+    MeshPipelineDescEx, RootSignatureDesc, RootSignatureDescEx,
+};
+use gantry_host_api::query::{QueryHeapDesc, QueryRange};
+use gantry_host_api::resource::{
+    BufferDesc, GpuAddress, MemoryHeapDesc, MemoryRequirements, SubresourceRange, TextureDesc,
+    TextureViewDesc,
+};
+use gantry_host_api::sparse::{TileMapping, TilePoolDesc};
+use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+use gantry_host_api::{
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuError, GpuResult,
+    GraphicsPipelineId, HeapId, HostGpu, MappedRange, QueryHeapId, RootSignatureId, SwapchainId,
+    TextureId, TextureViewId, TilePoolId,
+};
+
+use super::counters::{ResourceTracker, estimate_texture_bytes};
+use super::{ActiveMapping, MappingKey, SessionHostGpu};
+
+struct InFlightCompileGuard<'a>(&'a AtomicU64);
+
+impl<'a> InFlightCompileGuard<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightCompileGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl HostGpu for SessionHostGpu {
+    // ── device ──────────────────────────────────────────────────────────────
+
+    fn adapter_info(&self) -> &AdapterInfo {
+        &self.adapter_info
+    }
+
+    fn device_info(&self) -> DeviceInfo {
+        self.inner_arc()
+            .map_or(self.cached_device_info, |h| h.device_info())
+    }
+
+    fn features(&self) -> &Features {
+        &self.features
+    }
+
+    // ── buffers ─────────────────────────────────────────────────────────────
+
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        let id = self.require_inner()?.create_buffer(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.buffers,
+                &mut t.stats.buffers,
+                &mut t.stats.live_buffer_bytes,
+                &mut t.stats.peak_buffer_bytes,
+                id,
+                desc.size,
+            );
+        });
+        Ok(id)
+    }
+
+    fn destroy_buffer(&self, buffer: BufferId) {
+        if let Some(inner) = self.inner_arc() {
+            inner.destroy_buffer(buffer);
+            self.track_resources(|t| {
+                ResourceTracker::remove_sized(
+                    &mut t.buffers,
+                    &mut t.stats.buffers,
+                    &mut t.stats.live_buffer_bytes,
+                    buffer,
+                );
+            });
+        }
+    }
+
+    fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+        self.require_inner()?.buffer_desc(buffer)
+    }
+
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+        self.require_inner()?.buffer_address(buffer)
+    }
+
+    fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        let inner = self.require_inner()?;
+        let inner_range = inner.map_buffer(buffer, offset, size)?;
+        let key = MappingKey {
+            buffer: inner_range.buffer(),
+            offset: inner_range.offset(),
+            len: inner_range.len(),
+            address: inner_range.address(),
+        };
+        let inner_token = inner_range.host();
+        let _ = inner_range;
+        let inserted = {
+            let mut mappings = self
+                .active_mappings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match mappings.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(ActiveMapping { inner, inner_token });
+                    None
+                }
+                Entry::Occupied(_) => Some(inner),
+            }
+        };
+        if let Some(dup_inner) = inserted {
+            // SAFETY: `dup_inner` just returned this exact range with `inner_token`.
+            let dup_range = unsafe {
+                MappedRange::new(key.buffer, key.offset, key.len, key.address, inner_token)
+            };
+            dup_inner.unmap_buffer(dup_range);
+            return Err(GpuError::InvalidArgument("duplicate active buffer mapping"));
+        }
+        // SAFETY: `ActiveMapping` retains `inner` until `unmap_buffer` removes `key`,
+        // keeping `key.address..key.address + key.len` valid even across a concurrent
+        // `shutdown()`. `self.session_token` is unique to this `SessionHostGpu`.
+        Ok(unsafe {
+            MappedRange::new(
+                key.buffer,
+                key.offset,
+                key.len,
+                key.address,
+                self.session_token,
+            )
+        })
+    }
+
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        if range.host() != self.session_token {
+            return;
+        }
+        let key = MappingKey {
+            buffer: range.buffer(),
+            offset: range.offset(),
+            len: range.len(),
+            address: range.address(),
+        };
+        let entry = {
+            let mut mappings = self
+                .active_mappings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            mappings.remove(&key)
+        };
+        let Some(entry) = entry else {
+            return;
+        };
+        // SAFETY: `entry` was inserted by `map_buffer` on this `SessionHostGpu` with the
+        // matching `entry.inner` and `entry.inner_token` that minted the mapping.
+        let inner_range = unsafe {
+            MappedRange::new(
+                key.buffer,
+                key.offset,
+                key.len,
+                key.address,
+                entry.inner_token,
+            )
+        };
+        entry.inner.unmap_buffer(inner_range);
+        drop(entry.inner);
+    }
+
+    // ── textures and views ───────────────────────────────────────────────────
+
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        let id = self.require_inner()?.create_texture(desc)?;
+        let estimated_bytes = estimate_texture_bytes(desc);
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.textures,
+                &mut t.stats.textures,
+                &mut t.stats.live_texture_estimated_bytes,
+                &mut t.stats.peak_texture_estimated_bytes,
+                id,
+                estimated_bytes,
+            );
+        });
+        Ok(id)
+    }
+
+    fn destroy_texture(&self, texture: TextureId) {
+        if let Some(inner) = self.inner_arc() {
+            inner.destroy_texture(texture);
+            self.track_resources(|t| {
+                ResourceTracker::remove_sized(
+                    &mut t.textures,
+                    &mut t.stats.textures,
+                    &mut t.stats.live_texture_estimated_bytes,
+                    texture,
+                );
+            });
+        }
+    }
+
+    fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+        self.require_inner()?.texture_desc(texture)
+    }
+
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        let id = self.require_inner()?.create_texture_view(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(&mut t.texture_views, &mut t.stats.texture_views, id);
+        });
+        Ok(id)
+    }
+
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        if let Some(inner) = self.inner_arc() {
+            inner.destroy_texture_view(view);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(
+                    &mut t.texture_views,
+                    &mut t.stats.texture_views,
+                    view,
+                );
+            });
+        }
+    }
+
+    // ── descriptors ──────────────────────────────────────────────────────────
+
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        let id = self.require_inner()?.create_descriptor_heap(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.descriptor_heaps,
+                &mut t.stats.descriptor_heaps,
+                id,
+            );
+        });
+        Ok(id)
+    }
+
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        if let Some(inner) = self.inner_arc() {
+            inner.destroy_descriptor_heap(heap);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(
+                    &mut t.descriptor_heaps,
+                    &mut t.stats.descriptor_heaps,
+                    heap,
+                );
+            });
+        }
+    }
+
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.require_inner()?
+            .write_descriptors(heap, first, descriptors)
+    }
+
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.require_inner()?.copy_descriptors(copies)
+    }
+
+    fn descriptors_written(&self, range: DescriptorRange) {
+        if let Some(inner) = self.inner_arc() {
+            inner.descriptors_written(range);
+        }
+    }
+
+    // ── pipelines ────────────────────────────────────────────────────────────
+
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        let id = self.require_inner()?.create_root_signature(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.root_signatures,
+                &mut t.stats.root_signatures,
+                id,
+            );
+        });
+        Ok(id)
+    }
+
+    fn destroy_root_signature(&self, signature: RootSignatureId) {
+        if let Some(inner) = self.inner_arc() {
+            inner.destroy_root_signature(signature);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(
+                    &mut t.root_signatures,
+                    &mut t.stats.root_signatures,
+                    signature,
+                );
+            });
+        }
+    }
+
+    fn create_graphics_pipeline(
+        &self,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        let inner = self.require_inner()?;
+        let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let id = inner.create_graphics_pipeline(desc)?;
+        self.pipeline_creations.fetch_add(1, Ordering::Release);
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.graphics_pipelines,
+                &mut t.stats.graphics_pipelines,
+                id,
+            );
+        });
+        Ok(id)
+    }
+
+    fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+        if let Some(inner) = self.inner_arc() {
+            inner.destroy_graphics_pipeline(pipeline);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(
+                    &mut t.graphics_pipelines,
+                    &mut t.stats.graphics_pipelines,
+                    pipeline,
+                );
+            });
+        }
+    }
+
+    fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        let inner = self.require_inner()?;
+        let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let id = inner.create_compute_pipeline(desc)?;
+        self.pipeline_creations.fetch_add(1, Ordering::Release);
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.compute_pipelines,
+                &mut t.stats.compute_pipelines,
+                id,
+            );
+        });
+        Ok(id)
+    }
+
+    fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+        if let Some(inner) = self.inner_arc() {
+            inner.destroy_compute_pipeline(pipeline);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(
+                    &mut t.compute_pipelines,
+                    &mut t.stats.compute_pipelines,
+                    pipeline,
+                );
+            });
+        }
+    }
+
+    // ── command lists ────────────────────────────────────────────────────────
+
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        let id = self.require_inner()?.create_command_list(kind)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(&mut t.command_lists, &mut t.stats.command_lists, id);
+        });
+        Ok(id)
+    }
+
+    fn destroy_command_list(&self, list: CommandListId) {
+        if let Some(inner) = self.inner_arc() {
+            inner.destroy_command_list(list);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(
+                    &mut t.command_lists,
+                    &mut t.stats.command_lists,
+                    list,
+                );
+            });
+        }
+    }
+
+    fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.require_inner()?.begin_command_list(list)
+    }
+
+    fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.require_inner()?.end_command_list(list)
+    }
+
+    fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.require_inner()?.reset_command_list(list)
+    }
+
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.require_inner()?.barriers(list, barriers)
+    }
+
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.require_inner()?.copy_buffer(list, copy)
+    }
+
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.require_inner()?.copy_texture(list, copy)
+    }
+
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.require_inner()?.copy_buffer_to_texture(list, copy)
+    }
+
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.require_inner()?.copy_texture_to_buffer(list, copy)
+    }
+
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.require_inner()?.clear_render_target(list, view, color)
+    }
+
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.require_inner()?
+            .clear_depth_stencil(list, view, depth, stencil)
+    }
+
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.require_inner()?.begin_render_pass(list, desc)
+    }
+
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.require_inner()?.end_render_pass(list)
+    }
+
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.require_inner()?.set_viewports(list, viewports)
+    }
+
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.require_inner()?.set_scissors(list, scissors)
+    }
+
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.require_inner()?.bind_graphics_pipeline(list, pipeline)
+    }
+
+    fn bind_compute_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.require_inner()?.bind_compute_pipeline(list, pipeline)
+    }
+
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.require_inner()?.set_root_constants(list, constants)
+    }
+
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.require_inner()?.set_root_descriptor(list, descriptor)
+    }
+
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.require_inner()?.set_descriptor_table(list, table)
+    }
+
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.require_inner()?
+            .set_vertex_buffers(list, first_slot, views)
+    }
+
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.require_inner()?.set_index_buffer(list, view)
+    }
+
+    fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.require_inner()?.draw(list, args)
+    }
+
+    fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.require_inner()?.draw_indexed(list, args)
+    }
+
+    fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        self.require_inner()?.dispatch(list, args)
+    }
+
+    // ── fences and submission ────────────────────────────────────────────────
+
+    fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+        let id = self.require_inner()?.create_fence(initial_value)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(&mut t.fences, &mut t.stats.fences, id);
+        });
+        Ok(id)
+    }
+
+    fn destroy_fence(&self, fence: FenceId) {
+        if let Some(inner) = self.inner_arc() {
+            inner.destroy_fence(fence);
+            self.track_resources(|t| {
+                ResourceTracker::remove_handle(&mut t.fences, &mut t.stats.fences, fence);
+            });
+        }
+    }
+
+    fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+        self.require_inner()?.fence_value(fence)
+    }
+
+    fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        self.require_inner()?.submit(desc)
+    }
+
+    fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.require_inner()?.wait_fence(fence, value, timeout_ns)
+    }
+
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.require_inner()?.wait_idle()
+    }
+
+    // ── swapchain ────────────────────────────────────────────────────────────
+
+    fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+        self.require_inner()?.create_swapchain(desc)
+    }
+
+    fn destroy_swapchain(&self, swapchain: SwapchainId) {
+        if let Some(inner) = self.inner_arc() {
+            inner.destroy_swapchain(swapchain);
+        }
+    }
+
+    fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+        self.require_inner()?.swapchain_info(swapchain)
+    }
+
+    fn acquire_next_image(
+        &self,
+        swapchain: SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<AcquiredImage> {
+        self.require_inner()?
+            .acquire_next_image(swapchain, timeout_ns)
+    }
+
+    fn present(&self, swapchain: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        self.require_inner()?.present(swapchain, image)
+    }
+
+    fn resize_swapchain(
+        &self,
+        swapchain: SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<SwapchainInfo> {
+        self.require_inner()?
+            .resize_swapchain(swapchain, width, height)
+    }
+
+    // ── indirect draws (RFC 0009) ────────────────────────────────────────────
+
+    fn draw_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.require_inner()?.draw_indirect(list, args)
+    }
+
+    fn draw_indexed_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.require_inner()?.draw_indexed_indirect(list, args)
+    }
+
+    fn dispatch_indirect(&self, list: CommandListId, address: GpuAddress) -> GpuResult<()> {
+        self.require_inner()?.dispatch_indirect(list, address)
+    }
+
+    // ── queries and timestamps (RFC 0009) ────────────────────────────────────
+
+    fn create_query_heap(&self, desc: &QueryHeapDesc) -> GpuResult<QueryHeapId> {
+        self.require_inner()?.create_query_heap(desc)
+    }
+
+    fn destroy_query_heap(&self, heap: QueryHeapId) {
+        if let Some(inner) = self.inner_arc() {
+            inner.destroy_query_heap(heap);
+        }
+    }
+
+    fn reset_queries(&self, list: CommandListId, range: QueryRange) -> GpuResult<()> {
+        self.require_inner()?.reset_queries(list, range)
+    }
+
+    fn begin_query(&self, list: CommandListId, heap: QueryHeapId, index: u32) -> GpuResult<()> {
+        self.require_inner()?.begin_query(list, heap, index)
+    }
+
+    fn end_query(&self, list: CommandListId, heap: QueryHeapId, index: u32) -> GpuResult<()> {
+        self.require_inner()?.end_query(list, heap, index)
+    }
+
+    fn resolve_queries(
+        &self,
+        list: CommandListId,
+        range: QueryRange,
+        destination: GpuAddress,
+    ) -> GpuResult<()> {
+        self.require_inner()?
+            .resolve_queries(list, range, destination)
+    }
+
+    fn write_timestamp(&self, list: CommandListId, heap: QueryHeapId, index: u32) -> GpuResult<()> {
+        self.require_inner()?.write_timestamp(list, heap, index)
+    }
+
+    // ── mesh shaders (RFC 0009 / RFC 0014) ───────────────────────────────────
+
+    fn create_mesh_pipeline(&self, desc: &MeshPipelineDesc<'_>) -> GpuResult<GraphicsPipelineId> {
+        let inner = self.require_inner()?;
+        let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let id = inner.create_mesh_pipeline(desc)?;
+        self.pipeline_creations.fetch_add(1, Ordering::Release);
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.graphics_pipelines,
+                &mut t.stats.graphics_pipelines,
+                id,
+            );
+        });
+        Ok(id)
+    }
+
+    fn draw_mesh_tasks(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        self.require_inner()?.draw_mesh_tasks(list, args)
+    }
+
+    fn create_mesh_pipeline_ex(
+        &self,
+        desc: &MeshPipelineDescEx<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        let inner = self.require_inner()?;
+        let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let id = inner.create_mesh_pipeline_ex(desc)?;
+        self.pipeline_creations.fetch_add(1, Ordering::Release);
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.graphics_pipelines,
+                &mut t.stats.graphics_pipelines,
+                id,
+            );
+        });
+        Ok(id)
+    }
+
+    fn draw_mesh_tasks_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.require_inner()?.draw_mesh_tasks_indirect(list, args)
+    }
+
+    // ── sparse resources (RFC 0009) ──────────────────────────────────────────
+
+    fn create_reserved_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        let id = self.require_inner()?.create_reserved_buffer(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.buffers,
+                &mut t.stats.buffers,
+                &mut t.stats.live_buffer_bytes,
+                &mut t.stats.peak_buffer_bytes,
+                id,
+                desc.size,
+            );
+        });
+        Ok(id)
+    }
+
+    fn create_reserved_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        let id = self.require_inner()?.create_reserved_texture(desc)?;
+        let estimated_bytes = estimate_texture_bytes(desc);
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.textures,
+                &mut t.stats.textures,
+                &mut t.stats.live_texture_estimated_bytes,
+                &mut t.stats.peak_texture_estimated_bytes,
+                id,
+                estimated_bytes,
+            );
+        });
+        Ok(id)
+    }
+
+    fn create_tile_pool(&self, desc: &TilePoolDesc) -> GpuResult<TilePoolId> {
+        self.require_inner()?.create_tile_pool(desc)
+    }
+
+    fn destroy_tile_pool(&self, pool: TilePoolId) {
+        if let Some(inner) = self.inner_arc() {
+            inner.destroy_tile_pool(pool);
+        }
+    }
+
+    fn update_tile_mappings(&self, mappings: &[TileMapping]) -> GpuResult<()> {
+        self.require_inner()?.update_tile_mappings(mappings)
+    }
+
+    // ── global barriers (RFC 0010) ───────────────────────────────────────────
+
+    fn global_barriers(&self, list: CommandListId, barriers: &[GlobalBarrier]) -> GpuResult<()> {
+        self.require_inner()?.global_barriers(list, barriers)
+    }
+
+    // ── memory commands (RFC 0010) ───────────────────────────────────────────
+
+    fn copy_memory(&self, list: CommandListId, copy: MemoryCopy) -> GpuResult<()> {
+        self.require_inner()?.copy_memory(list, copy)
+    }
+
+    fn write_value(&self, list: CommandListId, write: ValueWrite) -> GpuResult<()> {
+        self.require_inner()?.write_value(list, write)
+    }
+
+    // ── value waits (RFC 0010) ───────────────────────────────────────────────
+
+    fn wait_value(&self, list: CommandListId, wait: ValueWait) -> GpuResult<()> {
+        self.require_inner()?.wait_value(list, wait)
+    }
+
+    // ── selective depth/stencil clears ──────────────────────────────────────
+
+    fn clear_depth_stencil_planes(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: Option<f32>,
+        stencil: Option<u8>,
+    ) -> GpuResult<()> {
+        self.require_inner()?
+            .clear_depth_stencil_planes(list, view, depth, stencil)
+    }
+
+    // ── extended samplers (RFC 0012) ─────────────────────────────────────────
+
+    fn create_root_signature_ex(
+        &self,
+        desc: &RootSignatureDescEx<'_>,
+    ) -> GpuResult<RootSignatureId> {
+        let id = self.require_inner()?.create_root_signature_ex(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.root_signatures,
+                &mut t.stats.root_signatures,
+                id,
+            );
+        });
+        Ok(id)
+    }
+
+    // ── descriptor heap roots (RFC 0013) ─────────────────────────────────────
+
+    fn set_descriptor_heaps(
+        &self,
+        list: CommandListId,
+        heaps: &[DescriptorHeapId],
+    ) -> GpuResult<()> {
+        self.require_inner()?.set_descriptor_heaps(list, heaps)
+    }
+
+    // ── stencil reference ────────────────────────────────────────────────────
+
+    fn set_stencil_reference(&self, list: CommandListId, reference: u32) -> GpuResult<()> {
+        self.require_inner()?.set_stencil_reference(list, reference)
+    }
+
+    // ── depth bounds ─────────────────────────────────────────────────────────
+
+    fn set_depth_bounds(
+        &self,
+        list: CommandListId,
+        min_depth: f32,
+        max_depth: f32,
+    ) -> GpuResult<()> {
+        self.require_inner()?
+            .set_depth_bounds(list, min_depth, max_depth)
+    }
+
+    // ── graphics subgroup-size pinning ───────────────────────────────────────
+
+    fn create_graphics_pipeline_ex(
+        &self,
+        desc: &GraphicsPipelineDescEx<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        let inner = self.require_inner()?;
+        let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let id = inner.create_graphics_pipeline_ex(desc)?;
+        self.pipeline_creations.fetch_add(1, Ordering::Release);
+        self.track_resources(|t| {
+            ResourceTracker::insert_handle(
+                &mut t.graphics_pipelines,
+                &mut t.stats.graphics_pipelines,
+                id,
+            );
+        });
+        Ok(id)
+    }
+
+    // ── blend factor, sparse render targets, multi/counted indirect dispatch ──
+
+    fn set_blend_factor(&self, list: CommandListId, factor: [f32; 4]) -> GpuResult<()> {
+        self.require_inner()?.set_blend_factor(list, factor)
+    }
+
+    fn begin_render_pass_ex(
+        &self,
+        list: CommandListId,
+        desc: &RenderPassDescEx<'_>,
+    ) -> GpuResult<()> {
+        self.require_inner()?.begin_render_pass_ex(list, desc)
+    }
+
+    fn dispatch_indirect_ex(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.require_inner()?.dispatch_indirect_ex(list, args)
+    }
+
+    // ── host memory import ───────────────────────────────────────────────────
+
+    fn host_memory_import_alignment(&self) -> Option<u64> {
+        self.inner_arc()
+            .and_then(|h| h.host_memory_import_alignment())
+    }
+
+    unsafe fn import_host_buffer(&self, desc: &BufferDesc, host_ptr: usize) -> GpuResult<BufferId> {
+        let inner = self.require_inner()?;
+        // SAFETY: caller upholds `HostGpu::import_host_buffer` preconditions.
+        let id = unsafe { inner.import_host_buffer(desc, host_ptr)? };
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.buffers,
+                &mut t.stats.buffers,
+                &mut t.stats.live_buffer_bytes,
+                &mut t.stats.peak_buffer_bytes,
+                id,
+                desc.size,
+            );
+        });
+        Ok(id)
+    }
+
+    // ── placed resources & aliased heaps (RFC 0021) ──────────────────────────
+
+    fn buffer_memory_requirements(&self, desc: &BufferDesc) -> GpuResult<MemoryRequirements> {
+        self.require_inner()?.buffer_memory_requirements(desc)
+    }
+
+    fn texture_memory_requirements(&self, desc: &TextureDesc) -> GpuResult<MemoryRequirements> {
+        self.require_inner()?.texture_memory_requirements(desc)
+    }
+
+    fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+        let id = self.require_inner()?.create_heap(desc)?;
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.heaps,
+                &mut t.stats.heaps,
+                &mut t.stats.live_heap_bytes,
+                &mut t.stats.peak_heap_bytes,
+                id,
+                desc.size,
+            );
+        });
+        Ok(id)
+    }
+
+    fn destroy_heap(&self, heap: HeapId) {
+        if let Some(inner) = self.inner_arc() {
+            inner.destroy_heap(heap);
+            self.track_resources(|t| {
+                ResourceTracker::remove_sized(
+                    &mut t.heaps,
+                    &mut t.stats.heaps,
+                    &mut t.stats.live_heap_bytes,
+                    heap,
+                );
+            });
+        }
+    }
+
+    fn create_placed_buffer(
+        &self,
+        heap: HeapId,
+        offset: u64,
+        desc: &BufferDesc,
+    ) -> GpuResult<BufferId> {
+        let id = self
+            .require_inner()?
+            .create_placed_buffer(heap, offset, desc)?;
+        // Placed buffers share backing memory with `heap` (already counted in `live_heap_bytes`).
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.buffers,
+                &mut t.stats.buffers,
+                &mut t.stats.live_buffer_bytes,
+                &mut t.stats.peak_buffer_bytes,
+                id,
+                0,
+            );
+        });
+        Ok(id)
+    }
+
+    fn create_placed_texture(
+        &self,
+        heap: HeapId,
+        offset: u64,
+        desc: &TextureDesc,
+    ) -> GpuResult<TextureId> {
+        let id = self
+            .require_inner()?
+            .create_placed_texture(heap, offset, desc)?;
+        // Placed textures share backing memory with `heap` (already counted in `live_heap_bytes`).
+        self.track_resources(|t| {
+            ResourceTracker::insert_sized(
+                &mut t.textures,
+                &mut t.stats.textures,
+                &mut t.stats.live_texture_estimated_bytes,
+                &mut t.stats.peak_texture_estimated_bytes,
+                id,
+                0,
+            );
+        });
+        Ok(id)
+    }
+
+    // ── transfer clears and resolve ──────────────────────────────────────────
+
+    fn resolve_texture(&self, list: CommandListId, resolve: &TextureResolve) -> GpuResult<()> {
+        self.require_inner()?.resolve_texture(list, resolve)
+    }
+
+    fn fill_buffer(&self, list: CommandListId, fill: &BufferFill) -> GpuResult<()> {
+        self.require_inner()?.fill_buffer(list, fill)
+    }
+
+    fn clear_color_texture(
+        &self,
+        list: CommandListId,
+        texture: TextureId,
+        subresource: SubresourceRange,
+        color: ClearColor,
+    ) -> GpuResult<()> {
+        self.require_inner()?
+            .clear_color_texture(list, texture, subresource, color)
+    }
+
+    // ── live memory budget & usage ───────────────────────────────────────────
+
+    fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
+        self.inner_arc().and_then(|h| h.memory_budget_usage())
+    }
+}

@@ -1,0 +1,264 @@
+//! Revocable [`HostGpu`] proxy for deterministic session teardown.
+//!
+//! [`SessionHostGpu`] wraps a session's `Arc<dyn HostGpu>` so a session owner
+//! (such as `--boot-probe` or a future GUI launcher) can revoke future GPU calls,
+//! optionally quiesce via `wait_idle()`, and drop the underlying `VkHost`
+//! (`vkDestroyDevice`) on every exit path — even if guest code leaks D3D12 COM
+//! objects that hold `Arc<SessionHostGpu>` references.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[cfg(doc)]
+use gantry_host_api::MappedRange;
+use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu, HostToken};
+
+mod counters;
+mod host_gpu_impl;
+#[cfg(test)]
+mod tests;
+
+use counters::ResourceTracker;
+pub(crate) use counters::estimate_texture_bytes;
+pub use counters::{ResourceCounterSnapshot, SessionHostResourceStats};
+
+static NEXT_SESSION_HOST_TOKEN: AtomicU64 = AtomicU64::new(0x5345_5353_0000_0001);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MappingKey {
+    buffer: BufferId,
+    offset: u64,
+    len: u64,
+    address: usize,
+}
+
+struct ActiveMapping {
+    inner: Arc<dyn HostGpu>,
+    inner_token: HostToken,
+}
+
+/// Revocable wrapper around an `Arc<dyn HostGpu>`.
+///
+/// While active, every [`HostGpu`] method forwards directly to the inner host
+/// without holding any internal mutex across the forwarded call. Once
+/// [`shutdown`](Self::shutdown) or [`shutdown_quiesce`](Self::shutdown_quiesce)
+/// is called:
+/// - metadata getters (`adapter_info`, `features`, `device_info`) return cached
+///   snapshots without failing or panicking;
+/// - `host_memory_import_alignment` and `memory_budget_usage` return `None`;
+/// - `destroy_*` and `descriptors_written` become no-ops;
+/// - every `GpuResult<T>` method returns `Err(GpuError::DeviceLost)`;
+/// - [`resource_stats`](Self::resource_stats) continues returning the final
+///   live, peak, and cumulative handle counters and byte estimates;
+/// - any previously returned [`MappedRange`] keeps its inner `Arc<dyn HostGpu>`
+///   alive until `unmap_buffer` completes, preventing use-after-free across a
+///   concurrent shutdown.
+pub struct SessionHostGpu {
+    revoked: AtomicBool,
+    inner: Mutex<Option<Arc<dyn HostGpu>>>,
+    adapter_info: AdapterInfo,
+    features: Features,
+    cached_device_info: DeviceInfo,
+    session_token: HostToken,
+    active_mappings: Mutex<HashMap<MappingKey, ActiveMapping>>,
+    resources: Mutex<ResourceTracker>,
+    pipeline_creations: Arc<AtomicU64>,
+    in_flight_compiles: Arc<AtomicU64>,
+}
+
+impl SessionHostGpu {
+    /// Wrap `inner`, caching static metadata (`adapter_info`, `features`, and
+    /// fallback `device_info`) and assigning a unique [`HostToken`].
+    #[must_use]
+    pub fn new(inner: Arc<dyn HostGpu>) -> Self {
+        let adapter_info = inner.adapter_info().clone();
+        let features = *inner.features();
+        let cached_device_info = inner.device_info();
+        let session_token = HostToken::new(NEXT_SESSION_HOST_TOKEN.fetch_add(1, Ordering::Relaxed));
+        Self {
+            revoked: AtomicBool::new(false),
+            inner: Mutex::new(Some(inner)),
+            adapter_info,
+            features,
+            cached_device_info,
+            session_token,
+            active_mappings: Mutex::new(HashMap::new()),
+            resources: Mutex::new(ResourceTracker::default()),
+            pipeline_creations: Arc::new(AtomicU64::new(0)),
+            in_flight_compiles: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Return a shared counter incremented on every successful host pipeline creation.
+    ///
+    /// Used by persistent `VkPipelineCache` savers to skip redundant multi-GiB
+    /// `vkGetPipelineCacheData` serialization on clean exits where no new
+    /// pipelines were created since seeding.
+    #[must_use]
+    pub fn pipeline_creations_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.pipeline_creations)
+    }
+
+    /// Return a shared counter of host pipeline creations currently in flight for this session.
+    #[must_use]
+    pub fn in_flight_compiles_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.in_flight_compiles)
+    }
+
+    /// Return the number of host pipeline creations currently in flight for this session.
+    #[must_use]
+    pub fn in_flight_compiles(&self) -> u64 {
+        self.in_flight_compiles.load(Ordering::Acquire)
+    }
+
+    /// Return a snapshot of live, peak, and cumulative host resource counters
+    /// and byte estimates tracked by this session.
+    ///
+    /// Remains readable after [`shutdown`](Self::shutdown) or
+    /// [`shutdown_quiesce`](Self::shutdown_quiesce).
+    #[must_use]
+    pub fn resource_stats(&self) -> SessionHostResourceStats {
+        self.resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats
+    }
+
+    fn track_resources<F>(&self, f: F)
+    where
+        F: FnOnce(&mut ResourceTracker),
+    {
+        let mut tracker = self.resources.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut tracker);
+    }
+
+    /// Returns `true` after [`shutdown`](Self::shutdown) or
+    /// [`shutdown_quiesce`](Self::shutdown_quiesce) has revoked the session.
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    /// Revoke future calls, attempt `wait_idle()` (ignoring errors), and drop
+    /// the session's reference to the inner [`HostGpu`].
+    ///
+    /// Returns `true` on the first call that revoked the session, `false` on
+    /// subsequent calls.
+    pub fn shutdown(&self) -> bool {
+        self.shutdown_quiesce(true)
+    }
+
+    /// Revoke future calls and drop the session's reference to the inner
+    /// [`HostGpu`].
+    ///
+    /// When `quiesce` is `true`, calls `inner.wait_idle()` (ignoring any `Err`)
+    /// before dropping `inner`. When `quiesce` is `false` (for example on a
+    /// timeout or when a detached worker may still be blocked inside `inner`),
+    /// skips `wait_idle()` so shutdown is strictly non-blocking.
+    ///
+    /// Returns `true` on the first call that revoked the session, `false` on
+    /// subsequent calls.
+    pub fn shutdown_quiesce(&self, quiesce: bool) -> bool {
+        let taken = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = guard.take();
+            if inner.is_some() {
+                self.revoked.store(true, Ordering::Release);
+            }
+            inner
+        };
+        let Some(inner) = taken else {
+            return false;
+        };
+        if quiesce {
+            let _ = inner.wait_idle();
+        }
+        drop(inner);
+        true
+    }
+
+    /// Revoke future calls, release tracked opaque GPU-only objects directly on
+    /// the inner [`HostGpu`], and drop the session's reference to `inner`.
+    ///
+    /// Used before persisting a `VkPipelineCache` while another holder still
+    /// keeps `Arc<VkHost>` alive: destroying live pipelines, texture views, and
+    /// textures reclaims driver commit memory before `vkGetPipelineCacheData`
+    /// allocates its output buffer while keeping compiled pipeline cache blobs
+    /// intact.
+    ///
+    /// - When `quiesce` is `true`, calls `inner.wait_idle()` (ignoring any
+    ///   `Err`) first so completed submissions allow immediate driver
+    ///   reclamation rather than deferred retirement.
+    /// - Drains only `graphics_pipelines`, `compute_pipelines`,
+    ///   `texture_views`, and `textures` without mutating
+    ///   [`resource_stats`](Self::resource_stats), preserving exact
+    ///   pre-teardown live, peak, and cumulative counts and byte estimates.
+    /// - Leaves `buffers` and `heaps` untouched because detached guest CPU
+    ///   threads may still hold mapped pointers.
+    /// - Destroys drained handles in strict dependency order:
+    ///   `graphics_pipelines`, `compute_pipelines`, `texture_views`, then
+    ///   `textures`.
+    ///
+    /// Returns `true` on the first call that revoked the session, `false` on
+    /// subsequent calls.
+    pub fn shutdown_and_release_resources(&self, quiesce: bool) -> bool {
+        let taken = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = guard.take();
+            if inner.is_some() {
+                self.revoked.store(true, Ordering::Release);
+            }
+            inner
+        };
+        let Some(inner) = taken else {
+            return false;
+        };
+        if quiesce {
+            let _ = inner.wait_idle();
+        }
+        let (graphics_pipelines, compute_pipelines, texture_views, textures) = {
+            let mut tracker = self.resources.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                std::mem::take(&mut tracker.graphics_pipelines),
+                std::mem::take(&mut tracker.compute_pipelines),
+                std::mem::take(&mut tracker.texture_views),
+                std::mem::take(&mut tracker.textures),
+            )
+        };
+        for pipeline in graphics_pipelines {
+            inner.destroy_graphics_pipeline(pipeline);
+        }
+        for pipeline in compute_pipelines {
+            inner.destroy_compute_pipeline(pipeline);
+        }
+        for view in texture_views {
+            inner.destroy_texture_view(view);
+        }
+        for texture in textures.into_keys() {
+            inner.destroy_texture(texture);
+        }
+        drop(inner);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_mapping_count(&self) -> usize {
+        self.active_mappings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    fn inner_arc(&self) -> Option<Arc<dyn HostGpu>> {
+        if self.revoked.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn require_inner(&self) -> GpuResult<Arc<dyn HostGpu>> {
+        self.inner_arc().ok_or(GpuError::DeviceLost)
+    }
+}
