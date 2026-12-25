@@ -33,11 +33,12 @@ impl NyxiaApp {
             .resizable(false)
             .exact_size(176.0)
             .show_separator_line(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(rail_bg)
-                    .inner_margin(Margin::symmetric(10, 18)),
-            )
+            .frame(egui::Frame::NONE.fill(rail_bg).inner_margin(Margin {
+                left: 10,
+                right: 10,
+                top: 36,
+                bottom: 18,
+            }))
             .show(ui, |ui| {
                 let panel_clip = ui.clip_rect();
                 let right_x = panel_clip.right() - 0.5;
@@ -48,6 +49,18 @@ impl NyxiaApp {
                     ],
                     Stroke::new(1.0, palette.border_hairline),
                 );
+
+                if !self.deterministic {
+                    let drag_band = Rect::from_min_size(
+                        panel_clip.min,
+                        Vec2::new(panel_clip.width(), super::chrome::CHROME_BAR_HEIGHT),
+                    );
+                    super::chrome::attach_window_drag_area(
+                        ui,
+                        drag_band,
+                        ui.make_persistent_id("nyxia_settings_rail_drag"),
+                    );
+                }
 
                 // Quiet micro-header aligned with category icons below.
                 ui.horizontal(|ui| {
@@ -182,7 +195,7 @@ impl NyxiaApp {
             ui.label(theme::text_caption(section.subtitle()).color(palette.text_muted));
         });
 
-        ui.add_space(16.0);
+        ui.add_space(12.0);
 
         ScrollArea::vertical()
             .id_salt(("nyxia_settings_detail", section as usize))
@@ -263,7 +276,7 @@ impl NyxiaApp {
             self.set_theme(ui.ctx(), new_theme);
         }
 
-        ui.add_space(18.0);
+        ui.add_space(14.0);
 
         section_heading(ui, palette, "Cover Artwork", None);
         grouped_card(ui, palette, |ui| {
@@ -366,7 +379,7 @@ impl NyxiaApp {
             }
         });
 
-        ui.add_space(18.0);
+        ui.add_space(14.0);
 
         section_heading(ui, palette, "Storage & Config", None);
         theme::card_frame(palette)

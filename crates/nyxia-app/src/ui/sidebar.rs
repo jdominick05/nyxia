@@ -1,8 +1,6 @@
 use std::f32::consts::TAU;
 
-use egui::{
-    Color32, CornerRadius, FontId, Margin, Painter, Pos2, Rect, RichText, Stroke, Ui, Vec2,
-};
+use egui::{Color32, CornerRadius, Margin, Painter, Pos2, Rect, Stroke, Ui, Vec2};
 
 use super::{NyxiaApp, Tab};
 use crate::config::ConfigStorageStatus;
@@ -31,7 +29,12 @@ impl NyxiaApp {
             .frame(
                 egui::Frame::NONE
                     .fill(palette.bg_sidebar)
-                    .inner_margin(Margin::symmetric(12, 14)),
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 12,
+                        top: 0,
+                        bottom: 14,
+                    }),
             )
             .show(ui, |ui| {
                 let panel_clip = ui.clip_rect();
@@ -44,29 +47,41 @@ impl NyxiaApp {
                     Stroke::new(1.0, palette.border_hairline),
                 );
 
-                // Brand header: 32px NX hex badge + "Nyxia" + quiet "Series X|S" pill.
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
-                    theme::paint_nx_badge(ui, 32.0, palette);
-                    ui.label(
-                        RichText::new("Nyxia")
-                            .font(FontId::proportional(17.0))
-                            .strong()
-                            .color(palette.text_primary),
-                    );
-                    egui::Frame::NONE
-                        .fill(palette.bg_inset)
-                        .stroke(Stroke::new(1.0, palette.border_subtle))
-                        .corner_radius(CornerRadius::same(5))
-                        .inner_margin(Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.label(theme::text_badge("Series X|S").color(palette.text_muted));
-                        });
+                // Minimal centered NX hexagonal brand header (~56px to hairline divider).
+                let mut header_bottom_y = panel_clip.top() + 56.0;
+                let mut badge_rect = Rect::NOTHING;
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add_space(9.0);
+                    badge_rect = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let pad = ((ui.available_width() - 38.0) * 0.5).max(0.0);
+                            ui.add_space(pad);
+                            theme::paint_nx_badge(ui, 38.0, palette)
+                        })
+                        .inner;
+                    ui.add_space(9.0);
+                    header_bottom_y = ui.cursor().top();
+                    paint_full_width_hairline(ui, panel_clip, palette.border_hairline);
                 });
 
-                ui.add_space(10.0);
-                paint_full_width_hairline(ui, panel_clip, palette.border_hairline);
-                ui.add_space(12.0);
+                if !self.deterministic {
+                    let header_band = Rect::from_min_max(
+                        panel_clip.min,
+                        Pos2::new(panel_clip.right(), header_bottom_y),
+                    );
+                    let drag_resp = super::chrome::attach_window_drag_area(
+                        ui,
+                        header_band,
+                        ui.make_persistent_id("nyxia_sidebar_brand_drag"),
+                    );
+                    if ui.rect_contains_pointer(badge_rect) {
+                        drag_resp.on_hover_text(version::window_title());
+                    }
+                }
+
+                ui.add_space(6.0);
 
                 // Single-line navigation items (no "NAVIGATION" header or 2-line cards).
                 let count = self.library_entries.len();
