@@ -33,7 +33,8 @@ use gantry_host_api::{GpuError, GpuResult, HostGpu};
 use nyxia_d3d12::com::{E_FAIL, E_NOTIMPL, GUID, HRESULT, IID_ID3D12FENCE, S_OK};
 use nyxia_d3d12::device::create_device;
 use nyxia_d3d12::fence::{
-    FenceEventSignaler, ID3D12Fence, ID3D12FenceVtbl, new_fence, new_fence_with_flags,
+    FENCE_SIGNAL_HIGH_VALUE_THRESHOLD, FenceEventSignaler, ID3D12Fence, ID3D12FenceVtbl, new_fence,
+    new_fence_with_flags,
 };
 use nyxia_d3d12::queue::new_command_queue;
 use nyxia_d3d12::resource::UploadTracker;
@@ -748,5 +749,81 @@ fn fence_signal_wakes_host_wait_fence_without_submit() {
     assert_eq!(
         unsafe { (fvt.get_completed_value)(fence.as_void_ptr()) },
         42
+    );
+}
+
+#[test]
+fn fence_signal_sentinel_values_skip_host_signal_and_return_s_ok() {
+    // Active MockHost: normal values advance the host timeline, while high-bit / u64::MAX
+    // sentinel values stay shadow-only S_OK without invoking `host.signal_fence`.
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let id = host.create_fence(0).expect("create fence");
+    let fence = new_fence(Arc::clone(&host), id, 0, None);
+    let fvt = unsafe { &*fence.vtbl };
+    let mirror = unsafe { (fvt.get_completed_value_pointer)(fence.as_void_ptr()) };
+
+    assert_eq!(unsafe { (fvt.signal)(fence.as_void_ptr(), 7) }, S_OK);
+    assert_eq!(host.fence_value(id), Ok(7));
+    assert_eq!(read_mirror_acquire(mirror), 7);
+
+    assert_eq!(
+        unsafe { (fvt.signal)(fence.as_void_ptr(), FENCE_SIGNAL_HIGH_VALUE_THRESHOLD) },
+        S_OK
+    );
+    assert_eq!(
+        host.fence_value(id),
+        Ok(7),
+        "high-bit sentinel must not invoke host.signal_fence"
+    );
+    assert_eq!(
+        unsafe { (fvt.get_completed_value)(fence.as_void_ptr()) },
+        FENCE_SIGNAL_HIGH_VALUE_THRESHOLD
+    );
+    assert_eq!(
+        read_mirror_acquire(mirror),
+        FENCE_SIGNAL_HIGH_VALUE_THRESHOLD
+    );
+
+    assert_eq!(unsafe { (fvt.signal)(fence.as_void_ptr(), u64::MAX) }, S_OK);
+    assert_eq!(
+        host.fence_value(id),
+        Ok(7),
+        "u64::MAX sentinel must not invoke host.signal_fence"
+    );
+    assert_eq!(
+        unsafe { (fvt.get_completed_value)(fence.as_void_ptr()) },
+        u64::MAX
+    );
+    assert_eq!(read_mirror_acquire(mirror), u64::MAX);
+
+    // Revoked session (`signal_fence` returns `DeviceLost`): normal values map to E_FAIL,
+    // while sentinel values still bypass `host.signal_fence` and return S_OK.
+    let session = Arc::new(SessionHostGpu::new(Arc::new(MockHost::new())));
+    let session_dyn: Arc<dyn HostGpu> = Arc::clone(&session) as Arc<dyn HostGpu>;
+    let id2 = session_dyn.create_fence(0).expect("create fence 2");
+    let fence2 = new_fence(Arc::clone(&session_dyn), id2, 0, None);
+    let fvt2 = unsafe { &*fence2.vtbl };
+    assert!(session.shutdown());
+
+    assert_eq!(unsafe { (fvt2.signal)(fence2.as_void_ptr(), 3) }, E_FAIL);
+    assert_eq!(
+        unsafe { (fvt2.get_completed_value)(fence2.as_void_ptr()) },
+        3
+    );
+    assert_eq!(
+        unsafe { (fvt2.signal)(fence2.as_void_ptr(), FENCE_SIGNAL_HIGH_VALUE_THRESHOLD) },
+        S_OK
+    );
+    assert_eq!(
+        unsafe { (fvt2.get_completed_value)(fence2.as_void_ptr()) },
+        FENCE_SIGNAL_HIGH_VALUE_THRESHOLD
+    );
+    assert_eq!(
+        unsafe { (fvt2.signal)(fence2.as_void_ptr(), u64::MAX) },
+        S_OK
+    );
+    assert_eq!(
+        unsafe { (fvt2.get_completed_value)(fence2.as_void_ptr()) },
+        u64::MAX
     );
 }
