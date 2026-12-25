@@ -6,7 +6,8 @@ use super::NyxiaApp;
 use super::widgets::{accent_button, text_input_with_menu, theme_swatch_button};
 use crate::artwork;
 use crate::config::{
-    ConfigStorageStatus, MouseReleaseShortcut, NyxiaConfig, UserProfileConfig, default_thread_count,
+    ConfigStorageStatus, DEFAULT_SAVE_SLOT_ID, MouseReleaseShortcut, NyxiaConfig,
+    UserProfileConfig, default_thread_count,
 };
 use crate::input_mapping::{
     BindableKey, ControlSlot, InputMapping, InputPreset, contextual_hotkey_note,
@@ -14,6 +15,10 @@ use crate::input_mapping::{
 };
 use crate::library::{self, format_count};
 use crate::perf_hud::PerfOverlayLevel;
+use crate::save_slots::{
+    SaveRootSource, create_save_slot, delete_save_slot, delete_save_slot_data, duplicate_save_slot,
+    rename_save_slot, resolve_active_slot_paths, select_active_save_slot,
+};
 use crate::theme::{self, ThemeId, ThemePalette};
 use crate::upscale::{FrameCapMode, Fsr4Tier, UpscalerBackend, UpscalerQuality};
 
@@ -196,6 +201,12 @@ impl NyxiaApp {
                             self.config = NyxiaConfig::default();
                             self.capturing_control = None;
                             self.controls_feedback = None;
+                            self.save_custom_root_input.clear();
+                            self.save_new_slot_label.clear();
+                            self.save_rename_slot_id = None;
+                            self.save_rename_label_input.clear();
+                            self.save_pending_delete_slot_id = None;
+                            self.save_settings_feedback = None;
                             self.packer_chunk_kib = self.config.default_chunk_kib;
                             self.packer_zstd_level = self.config.default_zstd_level;
                             self.packer_threads = default_thread_count();
@@ -203,6 +214,7 @@ impl NyxiaApp {
                             self.applied_theme = None;
                             self.ensure_theme_applied(ui.ctx());
                             self.persist_config();
+                            self.refresh_save_overview();
                             self.rescan_library();
                         }
                     });
@@ -736,6 +748,9 @@ impl NyxiaApp {
 
             ui.add_space(5.0);
             self.render_user_profile_card(ui, palette);
+
+            ui.add_space(5.0);
+            self.render_game_saves_card(ui, palette);
 
             ui.add_space(5.0);
             self.render_controls_card(ui, palette);
@@ -1409,5 +1424,670 @@ impl NyxiaApp {
                     ui.label(theme::text_caption(msg).color(palette.accent_soft));
                 }
             });
+    }
+
+    fn render_game_saves_card(&mut self, ui: &mut Ui, palette: &ThemePalette) {
+        let session_active = self.has_active_title_session();
+        let loc = self.save_overview.location.clone();
+        let source = loc.source();
+        let is_external_override = loc.is_overridden_by_cli_or_env();
+        let is_persistent = loc.is_persistent();
+
+        let (badge_bg, badge_fg, badge_border) = match source {
+            SaveRootSource::CliFlag | SaveRootSource::EnvVar => (
+                palette.badge_info_bg,
+                palette.badge_info_fg,
+                palette.badge_info_border,
+            ),
+            SaveRootSource::ConfigCustom | SaveRootSource::PlatformDefault => {
+                (palette.accent_soft_bg, palette.accent_soft, palette.border)
+            }
+            SaveRootSource::DisabledByConfig | SaveRootSource::DisabledByEnv => (
+                palette.badge_warn_bg,
+                palette.badge_warn_fg,
+                palette.badge_warn_border,
+            ),
+        };
+
+        let mut persist = false;
+        let mut refresh_overview = false;
+
+        theme::card_frame(palette)
+            .inner_margin(Margin::symmetric(13, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::text_section_title("Game saves").color(palette.text_primary));
+                    theme::pill_badge(
+                        ui,
+                        source.badge_label(),
+                        badge_bg,
+                        badge_fg,
+                        badge_border,
+                    );
+                    if session_active {
+                        let lock_label = self.locked_save_slot_id().map_or_else(
+                            || "LOCKED IN SESSION".to_string(),
+                            |id| format!("LOCKED · {id}"),
+                        );
+                        theme::pill_badge(
+                            ui,
+                            &lock_label,
+                            palette.badge_warn_bg,
+                            palette.badge_warn_fg,
+                            palette.badge_warn_border,
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(accent_button("Manage Saves...", palette))
+                            .clicked()
+                        {
+                            self.open_save_manager_modal();
+                        }
+                        let open_btn = ui.add_enabled(
+                            is_persistent,
+                            theme::animated_button("Open Folder", palette),
+                        );
+                        let open_btn = if !is_persistent {
+                            open_btn.on_disabled_hover_text(
+                                "Save persistence is currently ephemeral (no host folder).",
+                            )
+                        } else {
+                            open_btn
+                        };
+                        if open_btn.clicked() && !self.deterministic {
+                            match resolve_active_slot_paths(&loc, &self.config.game_saves) {
+                                Ok(Some(paths)) => {
+                                    match super::open_local_folder(&paths.slot_dir) {
+                                        Ok(()) => {
+                                            self.save_settings_feedback = Some(Ok(format!(
+                                                "Opened save folder for slot '{}'.",
+                                                paths.slot_id
+                                            )));
+                                        }
+                                        Err(err) => {
+                                            self.save_settings_feedback = Some(Err(err));
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    self.save_settings_feedback = Some(Err(
+                                        "Save storage is ephemeral (no folder to open)."
+                                            .to_string(),
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.save_settings_feedback = Some(Err(err.to_string()));
+                                }
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+
+                // Persistence toggle
+                let mut enabled = self.config.game_saves.enabled;
+                let toggle_resp = ui.add_enabled(
+                    !is_external_override && !session_active,
+                    egui::Checkbox::new(
+                        &mut enabled,
+                        theme::text_body(
+                            "Enable persistent game saves (XGameSave + console drives)",
+                        )
+                        .color(palette.text_secondary),
+                    ),
+                );
+                let toggle_resp = if is_external_override {
+                    toggle_resp.on_disabled_hover_text(
+                        "Persistence is controlled by --save-dir or NYXIA_SAVE_DIR for this session.",
+                    )
+                } else if session_active {
+                    toggle_resp.on_disabled_hover_text(
+                        "Stop active game sessions before changing save persistence.",
+                    )
+                } else {
+                    toggle_resp
+                };
+                if toggle_resp.changed() && !self.deterministic {
+                    self.config.game_saves.enabled = enabled;
+                    self.save_settings_feedback = Some(Ok(if enabled {
+                        "Persistent game saves enabled.".to_string()
+                    } else {
+                        "Game saves set to ephemeral (in-memory only).".to_string()
+                    }));
+                    persist = true;
+                    refresh_overview = true;
+                }
+
+                ui.add_space(3.0);
+
+                // Effective save root & storage usage
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        theme::text_caption("Effective save root:").color(palette.text_secondary),
+                    );
+                    ui.label(
+                        theme::text_mono_value(&self.save_overview.display_root)
+                            .color(palette.text_primary),
+                    );
+                    ui.label(
+                        theme::text_caption(format!("({})", source.display_label()))
+                            .color(palette.text_muted),
+                    );
+                });
+                ui.label(
+                    theme::text_caption(format!(
+                        "{} · {} · {} · {} used",
+                        format_count(self.config.game_saves.slots.len() as u64, "slot", "slots"),
+                        format_count(
+                            self.save_overview.total_containers as u64,
+                            "container",
+                            "containers"
+                        ),
+                        format_count(self.save_overview.total_blobs as u64, "blob", "blobs"),
+                        library::format_iec_bytes(self.save_overview.total_used_bytes),
+                    ))
+                    .color(palette.text_muted),
+                );
+
+                // Explicit explanation whenever CLI or env override wins
+                if is_external_override {
+                    ui.add_space(4.0);
+                    let override_note = match source {
+                        SaveRootSource::CliFlag => {
+                            "Overridden by --save-dir CLI flag: custom folder and persistence settings are disabled so the launcher always uses the active CLI root."
+                        }
+                        SaveRootSource::EnvVar => {
+                            "Overridden by NYXIA_SAVE_DIR: custom folder and persistence settings are disabled while this environment variable is set."
+                        }
+                        SaveRootSource::DisabledByEnv => {
+                            "NYXIA_SAVE_DIR disables persistence for this session (ephemeral mode). Unset NYXIA_SAVE_DIR to edit save storage settings."
+                        }
+                        _ => "",
+                    };
+                    egui::Frame::NONE
+                        .fill(badge_bg)
+                        .stroke(Stroke::new(1.0, badge_border))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(theme::text_caption(override_note).color(badge_fg));
+                        });
+                }
+
+                // Custom root folder editor (locked when CLI/env wins or session is active)
+                ui.add_space(4.0);
+                let can_edit_root = !is_external_override && !session_active;
+                ui.add_enabled_ui(can_edit_root, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            theme::text_body("Custom folder:")
+                                .strong()
+                                .color(palette.text_secondary),
+                        );
+                        text_input_with_menu(
+                            ui,
+                            palette,
+                            &mut self.save_custom_root_input,
+                            270.0,
+                            "Platform default save folder",
+                            false,
+                        );
+                        if ui
+                            .add(theme::animated_button("Apply", palette))
+                            .clicked()
+                            && !self.deterministic
+                        {
+                            let trimmed = self.save_custom_root_input.trim();
+                            if trimmed.is_empty() {
+                                self.config.game_saves.custom_root = None;
+                                self.save_custom_root_input.clear();
+                                self.save_settings_feedback = Some(Ok(
+                                    "Reset custom save folder to platform default.".to_string(),
+                                ));
+                                persist = true;
+                                refresh_overview = true;
+                            } else {
+                                let candidate = PathBuf::from(trimmed);
+                                if matches!(std::fs::metadata(&candidate), Ok(m) if !m.is_dir()) {
+                                    self.save_settings_feedback = Some(Err(
+                                        "Custom save folder must be a directory, not a file."
+                                            .to_string(),
+                                    ));
+                                } else {
+                                    self.config.game_saves.custom_root = Some(candidate);
+                                    self.save_custom_root_input = trimmed.to_string();
+                                    self.save_settings_feedback =
+                                        Some(Ok("Updated custom save folder.".to_string()));
+                                    persist = true;
+                                    refresh_overview = true;
+                                }
+                            }
+                        }
+                        if ui
+                            .add(theme::animated_button("Browse...", palette))
+                            .clicked()
+                            && !self.deterministic
+                            && let Some(dir) = rfd::FileDialog::new()
+                                .set_title("Select custom game save folder")
+                                .pick_folder()
+                        {
+                            self.save_custom_root_input = dir.display().to_string();
+                            self.config.game_saves.custom_root = Some(dir);
+                            self.save_settings_feedback =
+                                Some(Ok("Updated custom save folder.".to_string()));
+                            persist = true;
+                            refresh_overview = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                self.config.game_saves.custom_root.is_some(),
+                                theme::animated_button("Reset to Default", palette),
+                            )
+                            .clicked()
+                            && !self.deterministic
+                        {
+                            self.config.game_saves.custom_root = None;
+                            self.save_custom_root_input.clear();
+                            self.save_settings_feedback = Some(Ok(
+                                "Save folder reset to platform default.".to_string(),
+                            ));
+                            persist = true;
+                            refresh_overview = true;
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // Save slot selector & CRUD
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        theme::text_body("Save slots")
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                    ui.label(
+                        theme::text_caption(if session_active {
+                            "Slot switching and edits are locked while a title is running."
+                        } else {
+                            "Default uses flat gamesave/ & console/; custom slots isolate under slots/<id>/."
+                        })
+                        .color(palette.text_muted),
+                    );
+                });
+
+                ui.add_space(4.0);
+                let slots_snapshot = self.config.game_saves.slots.clone();
+                let active_id = self.config.game_saves.active_slot_id.clone();
+
+                let mut select_slot_id: Option<String> = None;
+                let mut duplicate_slot_id: Option<(String, String)> = None;
+                let mut commit_rename: Option<(String, String)> = None;
+                let mut cancel_rename = false;
+
+                for slot in &slots_snapshot {
+                    let is_active = slot.id == active_id;
+                    let is_default = slot.id == DEFAULT_SAVE_SLOT_ID;
+                    let is_renaming = self.save_rename_slot_id.as_deref() == Some(slot.id.as_str());
+
+                    ui.horizontal(|ui| {
+                        if is_active {
+                            theme::pill_badge(
+                                ui,
+                                "ACTIVE",
+                                palette.accent_soft_bg,
+                                palette.accent_bright,
+                                palette.accent,
+                            );
+                        } else {
+                            let sel_btn = ui.add_enabled(
+                                !session_active,
+                                theme::animated_small_button("Select", palette),
+                            );
+                            if sel_btn.clicked() && !self.deterministic {
+                                select_slot_id = Some(slot.id.clone());
+                            }
+                        }
+
+                        if is_renaming {
+                            text_input_with_menu(
+                                ui,
+                                palette,
+                                &mut self.save_rename_label_input,
+                                180.0,
+                                "Slot display label",
+                                false,
+                            );
+                            if ui
+                                .add_enabled(
+                                    !session_active,
+                                    accent_button("Save name", palette).small(),
+                                )
+                                .clicked()
+                                && !self.deterministic
+                            {
+                                commit_rename = Some((
+                                    slot.id.clone(),
+                                    self.save_rename_label_input.clone(),
+                                ));
+                            }
+                            if ui
+                                .add(theme::animated_small_button("Cancel", palette))
+                                .clicked()
+                            {
+                                cancel_rename = true;
+                            }
+                        } else {
+                            ui.label(
+                                theme::text_body(&slot.label)
+                                    .strong()
+                                    .color(palette.text_primary),
+                            );
+                            ui.label(
+                                theme::text_mono_caption(format!("[{}]", slot.id))
+                                    .color(palette.text_muted),
+                            );
+                            let layout_note = if is_default {
+                                "flat root"
+                            } else {
+                                "isolated"
+                            };
+                            ui.label(
+                                theme::text_caption(format!("· {layout_note}"))
+                                    .color(palette.text_muted),
+                            );
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let can_delete = !session_active && !is_default && !is_active;
+                            let del_btn = ui.add_enabled(
+                                can_delete,
+                                theme::animated_danger_button("Delete", palette).small(),
+                            );
+                            let del_btn = if is_default {
+                                del_btn.on_disabled_hover_text(
+                                    "The built-in default save slot cannot be deleted.",
+                                )
+                            } else if is_active {
+                                del_btn.on_disabled_hover_text(
+                                    "Switch to another slot before deleting the active slot.",
+                                )
+                            } else if session_active {
+                                del_btn.on_disabled_hover_text(
+                                    "Stop active game sessions before deleting save slots.",
+                                )
+                            } else {
+                                del_btn
+                            };
+                            if del_btn.clicked() && !self.deterministic {
+                                self.save_pending_delete_slot_id = Some(slot.id.clone());
+                                self.save_settings_feedback = None;
+                            }
+
+                            let dup_btn = ui.add_enabled(
+                                !session_active,
+                                theme::animated_small_button("Duplicate", palette),
+                            );
+                            if dup_btn.clicked() && !self.deterministic {
+                                duplicate_slot_id =
+                                    Some((slot.id.clone(), format!("{} Copy", slot.label)));
+                            }
+
+                            if !is_renaming {
+                                let ren_btn = ui.add_enabled(
+                                    !session_active,
+                                    theme::animated_small_button("Rename", palette),
+                                );
+                                if ren_btn.clicked() && !self.deterministic {
+                                    self.save_rename_slot_id = Some(slot.id.clone());
+                                    self.save_rename_label_input = slot.label.clone();
+                                    self.save_settings_feedback = None;
+                                }
+                            }
+                        });
+                    });
+                }
+
+                if let Some(target_id) = select_slot_id {
+                    match select_active_save_slot(&mut self.config.game_saves, &target_id) {
+                        Ok(()) => {
+                            self.save_pending_delete_slot_id = None;
+                            self.save_settings_feedback =
+                                Some(Ok(format!("Active save slot set to '{target_id}'.")));
+                            persist = true;
+                            refresh_overview = true;
+                        }
+                        Err(err) => {
+                            self.save_settings_feedback = Some(Err(err.to_string()));
+                        }
+                    }
+                }
+
+                if let Some((slot_id, new_label)) = commit_rename {
+                    match rename_save_slot(&mut self.config.game_saves, &slot_id, &new_label) {
+                        Ok(updated) => {
+                            self.save_rename_slot_id = None;
+                            self.save_rename_label_input.clear();
+                            self.save_settings_feedback = Some(Ok(format!(
+                                "Renamed slot '{}' to '{}' (folder ID unchanged).",
+                                updated.id, updated.label
+                            )));
+                            persist = true;
+                        }
+                        Err(err) => {
+                            self.save_settings_feedback = Some(Err(err.to_string()));
+                        }
+                    }
+                } else if cancel_rename {
+                    self.save_rename_slot_id = None;
+                    self.save_rename_label_input.clear();
+                }
+
+                if let Some((src_id, new_label)) = duplicate_slot_id {
+                    match duplicate_save_slot(
+                        &mut self.config.game_saves,
+                        loc.root(),
+                        &src_id,
+                        &new_label,
+                    ) {
+                        Ok(created) => {
+                            self.save_settings_feedback = Some(Ok(format!(
+                                "Duplicated slot '{src_id}' -> '{}' [{}].",
+                                created.label, created.id
+                            )));
+                            persist = true;
+                            refresh_overview = true;
+                        }
+                        Err(err) => {
+                            self.save_settings_feedback = Some(Err(err.to_string()));
+                        }
+                    }
+                }
+
+                // Inline delete confirmation for custom slots
+                if let Some(pending_del_id) = self.save_pending_delete_slot_id.clone() {
+                    if session_active {
+                        self.save_pending_delete_slot_id = None;
+                    } else if let Some(slot_entry) = self
+                        .config
+                        .game_saves
+                        .slots
+                        .iter()
+                        .find(|s| s.id == pending_del_id)
+                        .cloned()
+                    {
+                        ui.add_space(4.0);
+                        egui::Frame::NONE
+                            .fill(palette.badge_err_bg)
+                            .stroke(Stroke::new(1.0, palette.danger))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        theme::text_caption(format!(
+                                            "Delete slot '{}' [{}] and permanently remove its isolated save files?",
+                                            slot_entry.label, slot_entry.id
+                                        ))
+                                        .color(palette.text_primary),
+                                    );
+                                    if ui
+                                        .add(
+                                            theme::animated_danger_button("Confirm delete", palette)
+                                                .small(),
+                                        )
+                                        .clicked()
+                                        && !self.deterministic
+                                    {
+                                        let disk_res = match loc.root() {
+                                            Some(root) => {
+                                                delete_save_slot_data(root, &slot_entry.id)
+                                            }
+                                            None => Ok(false),
+                                        };
+                                        match disk_res {
+                                            Ok(_) => match delete_save_slot(
+                                                &mut self.config.game_saves,
+                                                &slot_entry.id,
+                                            ) {
+                                                Ok(removed) => {
+                                                    self.save_pending_delete_slot_id = None;
+                                                    if self.save_rename_slot_id.as_deref()
+                                                        == Some(removed.id.as_str())
+                                                    {
+                                                        self.save_rename_slot_id = None;
+                                                    }
+                                                    self.save_settings_feedback = Some(Ok(format!(
+                                                        "Deleted save slot '{}' [{}].",
+                                                        removed.label, removed.id
+                                                    )));
+                                                    persist = true;
+                                                    refresh_overview = true;
+                                                }
+                                                Err(err) => {
+                                                    self.save_pending_delete_slot_id = None;
+                                                    self.save_settings_feedback =
+                                                        Some(Err(err.to_string()));
+                                                }
+                                            },
+                                            Err(err) => {
+                                                self.save_pending_delete_slot_id = None;
+                                                self.save_settings_feedback =
+                                                    Some(Err(err.to_string()));
+                                            }
+                                        }
+                                    }
+                                    if ui
+                                        .add(theme::animated_small_button("Cancel", palette))
+                                        .clicked()
+                                    {
+                                        self.save_pending_delete_slot_id = None;
+                                    }
+                                });
+                            });
+                    } else {
+                        self.save_pending_delete_slot_id = None;
+                    }
+                }
+
+                // Create / duplicate active slot input row
+                ui.add_space(4.0);
+                ui.add_enabled_ui(!session_active, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        text_input_with_menu(
+                            ui,
+                            palette,
+                            &mut self.save_new_slot_label,
+                            210.0,
+                            "New slot label (e.g. Challenge Run)...",
+                            false,
+                        );
+                        if ui
+                            .add(theme::animated_button("+ Create slot", palette))
+                            .clicked()
+                            && !self.deterministic
+                        {
+                            let label = self.save_new_slot_label.clone();
+                            match create_save_slot(&mut self.config.game_saves, &label) {
+                                Ok(created) => {
+                                    self.save_new_slot_label.clear();
+                                    self.save_settings_feedback = Some(Ok(format!(
+                                        "Created save slot '{}' [{}].",
+                                        created.label, created.id
+                                    )));
+                                    persist = true;
+                                    refresh_overview = true;
+                                }
+                                Err(err) => {
+                                    self.save_settings_feedback = Some(Err(err.to_string()));
+                                }
+                            }
+                        }
+                        if ui
+                            .add(theme::animated_button("Duplicate active", palette))
+                            .clicked()
+                            && !self.deterministic
+                        {
+                            let src_id = self.config.game_saves.active_slot_id.clone();
+                            let active_label = self
+                                .config
+                                .game_saves
+                                .slots
+                                .iter()
+                                .find(|s| s.id == src_id)
+                                .map_or("Default", |s| s.label.as_str())
+                                .to_string();
+                            let raw_label = self.save_new_slot_label.trim();
+                            let dup_label = if raw_label.is_empty() {
+                                format!("{active_label} Copy")
+                            } else {
+                                raw_label.to_string()
+                            };
+                            match duplicate_save_slot(
+                                &mut self.config.game_saves,
+                                loc.root(),
+                                &src_id,
+                                &dup_label,
+                            ) {
+                                Ok(created) => {
+                                    self.save_new_slot_label.clear();
+                                    self.save_settings_feedback = Some(Ok(format!(
+                                        "Duplicated active slot '{src_id}' -> '{}' [{}].",
+                                        created.label, created.id
+                                    )));
+                                    persist = true;
+                                    refresh_overview = true;
+                                }
+                                Err(err) => {
+                                    self.save_settings_feedback = Some(Err(err.to_string()));
+                                }
+                            }
+                        }
+                    });
+                });
+
+                if let Some(feedback) = &self.save_settings_feedback {
+                    ui.add_space(3.0);
+                    let (msg, color) = match feedback {
+                        Ok(s) => (s.as_str(), palette.accent_bright),
+                        Err(e) => (e.as_str(), palette.danger),
+                    };
+                    ui.label(theme::text_caption(msg).color(color));
+                }
+            });
+
+        if persist && !self.deterministic {
+            self.persist_config();
+        }
+        if refresh_overview && !self.deterministic {
+            self.refresh_save_overview();
+        }
     }
 }

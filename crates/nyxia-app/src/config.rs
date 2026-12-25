@@ -180,9 +180,9 @@ impl SaveSlotEntry {
 
 /// Persistent game save storage and named save slot configuration in `nyxia-config.json`.
 ///
-/// Part 1 of #646 defines this portable schema and the slot resolution helpers in
-/// `crate::save_slots`; Part 2 wires `resolve_active_slot_paths` into the GUI
-/// Settings/Save Manager views and runtime/CLI/boot-probe launch paths.
+/// Resolved via [`crate::save_slots`] (precedence: `--save-dir` > `NYXIA_SAVE_DIR` >
+/// `game_saves` config > platform default) across the Settings UI, Save Manager,
+/// launcher sessions, and CLI/boot-probe paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameSaveConfig {

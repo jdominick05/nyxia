@@ -17,9 +17,11 @@ mod widgets;
 #[cfg(test)]
 mod tests;
 
-pub use url::{open_external_https_url, validate_https_url};
+#[cfg(test)]
+pub use url::prepare_local_folder_for_open;
+pub use url::{open_external_https_url, open_local_folder, validate_https_url};
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -159,6 +161,48 @@ impl TitleWindowSession {
     }
 }
 
+/// Snapshot of resolved save storage state displayed in the Settings `Game Saves` card.
+#[derive(Debug, Clone)]
+pub(super) struct GameSaveOverviewSnapshot {
+    pub(super) location: crate::save_slots::EffectiveSaveLocation,
+    pub(super) display_root: String,
+    pub(super) total_used_bytes: u64,
+    pub(super) total_containers: usize,
+    pub(super) total_blobs: usize,
+}
+
+/// Confirmation state for destructive or overwriting Save Manager actions.
+#[derive(Debug, Clone)]
+pub(super) enum SaveManagerConfirmAction {
+    DeleteContainer {
+        slot_id: String,
+        scid: String,
+        xuid: u64,
+        container_name: String,
+        display_name: String,
+    },
+    ClearSlot {
+        slot_id: String,
+        slot_label: String,
+    },
+    ImportOccupiedSlot {
+        slot_id: String,
+        slot_label: String,
+        source_dir: PathBuf,
+    },
+}
+
+/// Modal state for the Save Manager (`nyxia_hle` browse + loose export/import/delete).
+#[derive(Debug, Clone, Default)]
+pub(super) struct SaveManagerModalState {
+    pub(super) open: bool,
+    pub(super) selected_slot_id: String,
+    pub(super) inventory: Option<Result<nyxia_hle::GameSaveInventory, String>>,
+    pub(super) expanded_containers: BTreeSet<(String, u64, String)>,
+    pub(super) pending_action: Option<SaveManagerConfirmAction>,
+    pub(super) feedback: Option<Result<String, String>>,
+}
+
 /// Main Nyxia application state shared between live `eframe` and headless PNG dumps.
 pub struct NyxiaApp {
     pub active_tab: Tab,
@@ -224,6 +268,14 @@ pub struct NyxiaApp {
     pending_launch: Option<LaunchRequest>,
     shader_cache_snapshot: crate::pipeline_cache::DiskCacheSnapshot,
     shader_cache_feedback: Option<String>,
+    save_overview: GameSaveOverviewSnapshot,
+    save_custom_root_input: String,
+    save_new_slot_label: String,
+    save_rename_slot_id: Option<String>,
+    save_rename_label_input: String,
+    save_pending_delete_slot_id: Option<String>,
+    save_settings_feedback: Option<Result<String, String>>,
+    save_manager: SaveManagerModalState,
     capturing_control: Option<crate::input_mapping::ControlSlot>,
     controls_feedback: Option<Result<String, String>>,
     gamepad_poller: HostGamepadPoller,

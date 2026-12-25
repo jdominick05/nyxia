@@ -214,6 +214,7 @@ impl NyxiaApp {
         let native_target = native_surface
             .as_ref()
             .map(NativePresentationSurface::target);
+        let save_slot_paths = self.resolve_launch_save_slot_paths();
         let session = LaunchSession::start_title(
             entry.display_name.clone(),
             entry.path.clone(),
@@ -224,7 +225,7 @@ impl NyxiaApp {
             self.pipeline_cache_path.clone(),
             self.shader_cache_path.clone(),
             self.config.shader_cache_enabled,
-            self.save_dir_path.clone(),
+            save_slot_paths,
             native_target,
             false,
             false,
@@ -296,6 +297,7 @@ impl NyxiaApp {
             .as_ref()
             .map(NativePresentationSurface::target);
         let capture_first_nonblack = req.dump_first_nonblack_frame.is_some();
+        let save_slot_paths = self.resolve_launch_save_slot_paths();
         let session = LaunchSession::start_title(
             entry.display_name.clone(),
             entry.path.clone(),
@@ -306,7 +308,7 @@ impl NyxiaApp {
             self.pipeline_cache_path.clone(),
             self.shader_cache_path.clone(),
             self.config.shader_cache_enabled,
-            self.save_dir_path.clone(),
+            save_slot_paths,
             native_target,
             req.trace_hle,
             capture_first_nonblack,
@@ -356,6 +358,7 @@ impl NyxiaApp {
         }
         if removed_any && !self.deterministic {
             self.refresh_shader_cache_snapshot();
+            self.refresh_save_overview();
         }
         if outcome.config_dirty && !self.deterministic {
             self.persist_config();

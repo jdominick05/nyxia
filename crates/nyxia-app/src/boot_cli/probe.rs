@@ -18,6 +18,9 @@ use crate::pipeline_cache::{
     format_usage_journal_load_diagnostic, load_pipeline_cache_bytes_with_outcome,
     load_usage_journal, resolve_shader_cache_path, resolve_usage_journal_path,
 };
+use crate::save_slots::{
+    SaveSlotPaths, resolve_active_slot_paths, resolve_effective_save_root_for_process,
+};
 use anyhow::{Result, bail};
 use gantry_host::context::Context as GantryContext;
 use gantry_host::vkhost::VkHost;
@@ -215,7 +218,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     dump_frame_at: &[(u64, PathBuf)],
     pipeline_cache: Option<&Path>,
     shader_cache: Option<&Path>,
-    save_dir: Option<&Path>,
+    save_slot_paths: Option<&SaveSlotPaths>,
     session_started_at: std::time::Instant,
     dump_outcome: &mut FirstFrameDumpOutcome,
     nonblack_dump_outcome: &mut FirstNonBlackFrameDumpOutcome,
@@ -269,13 +272,13 @@ fn run_boot_probe_with_facts_and_dump_inner(
 
     let memory: Arc<dyn HostMemory> = Arc::from(default_memory());
     let clock: Arc<dyn HostClock> = Arc::from(default_clock());
-    let ctx = match save_dir {
-        Some(dir) => KernelContext::with_storage_roots(
+    let ctx = match save_slot_paths {
+        Some(paths) => KernelContext::with_storage_roots(
             Arc::clone(&vfs),
             Arc::clone(&memory),
             clock,
-            crate::save_storage::console_storage_dir(dir),
-            Some(crate::save_storage::gamesave_storage_dir(dir)),
+            paths.console_dir.clone(),
+            Some(paths.gamesave_dir.clone()),
         ),
         None => KernelContext::new(Arc::clone(&vfs), Arc::clone(&memory), clock),
     };
@@ -1183,7 +1186,21 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
     let mut vk_pipeline_feedback_outcome = None;
     let mut time_to_first_3d_outcome = None;
     let mut phase_timers_outcome = None;
-    let resolved_save_dir = crate::save_storage::resolve_save_dir(opts.save_dir, false);
+    let config_path = crate::config::resolve_portable_config_path();
+    let (loaded_cfg, cfg_status) = crate::config::load_config(&config_path);
+    let game_saves_cfg = if matches!(
+        cfg_status,
+        crate::config::ConfigStorageStatus::PortableLoaded(_)
+    ) {
+        loaded_cfg.game_saves
+    } else {
+        crate::config::GameSaveConfig::default()
+    };
+    let effective_save_location =
+        resolve_effective_save_root_for_process(opts.save_dir, &game_saves_cfg, false);
+    let resolved_save_slot_paths =
+        resolve_active_slot_paths(&effective_save_location, &game_saves_cfg)
+            .map_err(|e| anyhow::anyhow!("resolve active save slot: {e}"))?;
     match run_boot_probe_with_facts_and_dump_inner(
         opts.path,
         opts.entry,
@@ -1198,7 +1215,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
         opts.dump_frame_at,
         opts.pipeline_cache,
         opts.shader_cache,
-        resolved_save_dir.as_deref(),
+        resolved_save_slot_paths.as_ref(),
         started,
         &mut dump_outcome,
         &mut nonblack_dump_outcome,
