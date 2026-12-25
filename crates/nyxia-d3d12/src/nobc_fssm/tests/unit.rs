@@ -6979,3 +6979,207 @@ fn gantry_25046a9_outer_selection_x_with_in_loop_unreachable_multi_exit_emits_an
     );
     validate_spirv_if_available(&module.words);
 }
+
+#[test]
+fn gantry_db91f4b_v_mov_b32_mask_dword_read_emits_and_validates() {
+    let sop1 = |op: u32, sdst: u32, src0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | src0;
+    let vop3 = |op: u32, vdst: u32, src0: u32, src1: u32| -> [u32; 2] {
+        [0xD400_0000 | (op << 16) | vdst, (src1 << 9) | src0]
+    };
+    let v_mov_b32 = |vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (0x01 << 9) | src0;
+    let global_store_dword = |vaddr: u32, vdata: u32, saddr: u32, off: u32| -> [u32; 2] {
+        [
+            0xDC70_8000 | (off & 0x0FFF),
+            (saddr << 16) | (vdata << 8) | vaddr,
+        ]
+    };
+    const EXEC_LO: u32 = 126;
+    const OP_CAPABILITY: u32 = 17;
+    const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    // Synthetic wave32 compute shader: v_cmp_eq_u32 writes a mask SGPR (s4),
+    // and plain v_mov_b32 reads s4 into VGPRs under both full EXEC and narrowed
+    // EXEC (via v_cmpx_lt_u32), then stores both results.
+    // Fails on gantry 25046a9 ("raw mask read") and passes on db91f4b (gfx10-spv #93).
+    let mut words = Vec::new();
+    words.extend(vop3(0xC2, 4, 256, 0)); // v_cmp_eq_u32 s4, v0, s0
+    words.push(v_mov_b32(1, 4)); // v_mov_b32 v1, s4 (full EXEC)
+    words.push(v_mov_b32(2, 128 + 55)); // v_mov_b32 v2, 55 (inactive-lane sentinel)
+    words.push(sop1(0x03, 10, EXEC_LO)); // s_mov_b32 s10, exec_lo
+    words.extend(vop3(0xD1, 0, 256, 1)); // v_cmpx_lt_u32 v0, s1 (narrow EXEC)
+    words.push(v_mov_b32(2, 4)); // v_mov_b32 v2, s4 (narrowed EXEC)
+    words.push(sop1(0x03, EXEC_LO, 10)); // s_mov_b32 exec_lo, s10 (restore EXEC)
+    words.push(v_mov_b32(3, 128)); // v3 = 0
+    words.extend(global_store_dword(3, 1, 2, 0));
+    words.extend(global_store_dword(3, 2, 2, 4));
+    words.push(S_ENDPGM);
+
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = ir::build(&code, false, 1).expect("build synthetic IR");
+    let has_inst = |name: &str| {
+        program
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|inst| inst.name() == name)
+    };
+    assert!(has_inst("v_cmp_eq_u32"), "expected v_cmp_eq_u32 in IR");
+    assert!(has_inst("v_cmpx_lt_u32"), "expected v_cmpx_lt_u32 in IR");
+    assert!(has_inst("v_mov_b32"), "expected v_mov_b32 in IR");
+
+    let root_block = RootBlock::layout(&[RootShape::Constants(4)], false).expect("root layout");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+    ];
+    let mut inputs = Vec::new();
+    if let Some(&(_, tid)) = program.inputs.iter().find(|(reg, _)| *reg == Reg::V(0)) {
+        inputs.push((tid, Input::ThreadIdInGroup(0)));
+    }
+    let io = Io {
+        inputs,
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let module = emit_compute_root_with(
+        &program,
+        &io,
+        &root_block,
+        &bindings,
+        [32, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("expected plain v_mov_b32 reading wave-mask SGPR to emit");
+    assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+    let has_ballot_cap = {
+        let mut found = false;
+        let mut i = 5usize;
+        while i < module.words.len() {
+            let wc = (module.words[i] >> 16) as usize;
+            let op = module.words[i] & 0xFFFF;
+            if wc == 0 || i + wc > module.words.len() {
+                break;
+            }
+            if op == OP_CAPABILITY && wc >= 2 && module.words[i + 1] == CAP_GROUP_NON_UNIFORM_BALLOT
+            {
+                found = true;
+                break;
+            }
+            i += wc;
+        }
+        found
+    };
+    assert!(
+        has_ballot_cap,
+        "expected OpCapability GroupNonUniformBallot for v_mov_b32 mask-dword read"
+    );
+    validate_spirv_if_available(&module.words);
+}
+
+#[test]
+fn gantry_db91f4b_in_loop_ladder_unreachable_multi_exit_inner_loop_emits_and_validates() {
+    let s_mov_imm = |sdst: u32, imm: u32| 0xBE80_0300 | (sdst << 16) | (128 + imm);
+    let s_add_u32 =
+        |sdst: u32, ssrc0: u32, ssrc1: u32| 0x8000_0000 | (sdst << 16) | (ssrc1 << 8) | ssrc0;
+    let s_add_u32_imm =
+        |sdst: u32, ssrc0: u32, imm: u32| 0x8000_0000 | (sdst << 16) | ((128 + imm) << 8) | ssrc0;
+    let s_cmp_eq_imm = |ssrc0: u32, imm: u32| 0xBF00_0000 | ((128 + imm) << 8) | ssrc0;
+    let s_branch = |simm16: i16| 0xBF82_0000 | (simm16 as u16 as u32);
+    let s_cbranch_scc1 = |simm16: i16| 0xBF85_0000 | (simm16 as u16 as u32);
+    let v_mov_b32 = |vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (0x01 << 9) | src0;
+    let global_store_dword = |vaddr: u32, vdata: u32, saddr: u32| -> [u32; 2] {
+        [0xDC70_8000, (saddr << 16) | (vdata << 8) | vaddr]
+    };
+    const OP_UNREACHABLE: u32 = 255;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    // Synthetic wave32 compute shader with an enclosing loop containing a
+    // selection ladder (OH -> {ArmA, ArmB} -> {InnerLoop, Bypass}) whose arm
+    // enters a to_unreachable multi-exit inner loop (LadderStep::Loop) exiting
+    // directly to the enclosing loop's continue (OH) and merge (OuterExit1/2)
+    // targets. Fails on gantry 25046a9 and passes on db91f4b (gfx10-spv #94).
+    let mut words = vec![
+        s_mov_imm(4, 0),         //  0: s4 = 0 (outer counter)
+        s_mov_imm(5, 0),         //  1: s5 = 0 (accumulator)
+        s_mov_imm(7, 1),         //  2: s7 = 1 (state carried across loop)
+        s_add_u32_imm(4, 4, 1),  //  3: OH: s4 += 1
+        s_cmp_eq_imm(0, 0),      //  4: if s0 == 0 goto ArmA (10); else ArmB (6)
+        s_cbranch_scc1(4),       //  5: -> ArmA (10)
+        s_add_u32_imm(7, 7, 3),  //  6: ArmB: s7 += 3
+        s_cmp_eq_imm(1, 0),      //  7: if s1 == 0 goto InnerLoop (14); else Bypass (32)
+        s_cbranch_scc1(5),       //  8: -> InnerLoop (14)
+        s_branch(22),            //  9: -> Bypass (32)
+        s_add_u32_imm(7, 7, 1),  // 10: ArmA: s7 += 1
+        s_cmp_eq_imm(1, 0),      // 11: if s1 == 0 goto InnerLoop (14); else Bypass (32)
+        s_cbranch_scc1(1),       // 12: -> InnerLoop (14)
+        s_branch(18),            // 13: -> Bypass (32)
+        s_mov_imm(6, 0),         // 14: InnerLoop: s6 = 0
+        s_add_u32_imm(6, 6, 1),  // 15: IH: s6 += 1
+        s_cmp_eq_imm(6, 2),      // 16: if s6 == 2 goto InnerExitB (22)
+        s_cbranch_scc1(4),       // 17: -> InnerExitB (22)
+        s_add_u32(7, 7, 4),      // 18: IL: s7 += s4
+        s_cmp_eq_imm(0, 0),      // 19: if s0 == 0 goto InnerExitA (27)
+        s_cbranch_scc1(6),       // 20: -> InnerExitA (27)
+        s_branch(-7),            // 21: -> IH (15)
+        s_add_u32(5, 5, 7),      // 22: InnerExitB: s5 += s7
+        s_add_u32_imm(5, 5, 7),  // 23: s5 += 7
+        s_cmp_eq_imm(4, 2),      // 24: if s4 == 2 goto OuterExit2 (39)
+        s_cbranch_scc1(13),      // 25: -> OuterExit2 (39)
+        s_branch(-24),           // 26: -> OH (3)
+        s_add_u32(5, 5, 7),      // 27: InnerExitA: s5 += s7
+        s_add_u32_imm(5, 5, 13), // 28: s5 += 13
+        s_cmp_eq_imm(4, 2),      // 29: if s4 == 2 goto OuterExit1 (37)
+        s_cbranch_scc1(6),       // 30: -> OuterExit1 (37)
+        s_branch(-29),           // 31: -> OH (3)
+        s_add_u32(5, 5, 7),      // 32: Bypass: s5 += s7
+        s_add_u32_imm(5, 5, 19), // 33: s5 += 19
+        s_cmp_eq_imm(4, 2),      // 34: if s4 == 2 goto OuterExit2 (39)
+        s_cbranch_scc1(3),       // 35: -> OuterExit2 (39)
+        s_branch(-34),           // 36: -> OH (3)
+        s_add_u32_imm(5, 5, 29), // 37: OuterExit1: s5 += 29
+        s_branch(2),             // 38: -> Join (41)
+        s_add_u32_imm(5, 5, 31), // 39: OuterExit2: s5 += 31
+        s_branch(0),             // 40: -> Join (41)
+        v_mov_b32(0, 128),       // 41: Join: v0 = 0
+        v_mov_b32(1, 5),         // 42: v1 = s5
+    ];
+    words.extend(global_store_dword(0, 1, 2)); // 43..45: store to s[2:3]
+    words.push(S_ENDPGM); // 45
+
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = ir::build(&code, false, 0).expect("build synthetic IR");
+    let root_block = RootBlock::layout(&[RootShape::Constants(4)], false).expect("root layout");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+    ];
+    let io = Io {
+        inputs: Vec::new(),
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let module = emit_compute_root_with(
+        &program,
+        &io,
+        &root_block,
+        &bindings,
+        [1, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("expected in-loop ladder with unreachable multi-exit inner loop to emit");
+    assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+    assert!(
+        spirv_has_opcode(&module.words, OP_UNREACHABLE),
+        "expected OpUnreachable for synthetic in-loop multi-exit dispatch merge"
+    );
+    validate_spirv_if_available(&module.words);
+}
