@@ -16,49 +16,28 @@
 </p>
 
 <p align="center">
-  <a href="#why-nyxia">Features</a> ·
-  <a href="#current-progress">Status</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#in-game-controls">Controls</a> ·
+  <a href="#system-requirements">Requirements</a> ·
   <a href="docs/compatibility.md">Compatibility</a> ·
   <a href="docs/faq.md">FAQ</a> ·
   <a href="docs/roadmap.md">Roadmap</a> ·
-  <a href="docs/architecture.md">Architecture</a> ·
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 ---
 
 > [!NOTE]
-> **Pre-Alpha Status (`v0.1.0-alpha.7+`):** Nyxia now boots an **unmodified commercial Xbox Series X|S title on real Vulkan 1.3 hardware with full 2D rendering parity** — progressing through the account sign-in prompt, 4K video playback, interactive setup and menu UI, live controller/keyboard input, and initial level/asset streaming. **3D world initialization and rendering** are the active **`v0.1.0-alpha.8`** milestone.
->
-> **What works today:**
-> - **Retail title boot & 2D presentation (`v0.1.0-alpha.7+`):** Offline local user profile (`Nyxia User`), full offline GDK provider suite (`XUser`, `XAsync`, composite `XTaskQueue`, `XNetworking`, `XGameSave`, `XPersistentLocalStorage`, `XPackage`, `XStore`, `XDisplay`, `XSpeechSynthesizer`), sandboxed writable console virtual drives (`settings:`, `t:`, `p:`, `pls:`), `XMem` physical-page backing/aliasing, `IDStorageFactoryX2` / `IDStorageQueueX` (zlib + physical-page transfers), clean-room AMD GFX10/RDNA2 swizzle detiling (`SW_256B` / `SW_4KB` / `SW_64KB`, 2D thin + 3D thick), inline static sampler lowering, 16-byte CBV stride, VS `ISGN`/`ISG1` semantic matching, and zero-copy UMA slabs with pooled dynamic staging uploads.
-> - **Chrome-free game window & warm-boot caching:** Direct pop-out window (`--launch`), GPU-resident Vulkan swapchain presentation (`NativeSwapchainPresenter` with async readback fallback when overlays/screenshots are active), startup shader/pipeline progress screen, 3-tier `F3` performance HUD, `Shift+Tab` in-game overlay, `F11`/`Alt+Enter` borderless fullscreen, `F12` PNG screenshots, configurable keyboard-to-gamepad input mapping + live `IGameInput` support, compressed `.spvcache` v3 disk cache (with negative/budget entries, 30 s checkpoints, and Settings cache management), and `VkPipelineCache` persistence.
-> - **Diagnostics, bench & storage toolkit:** Bundled 10-page **`Nyxia Capability Bench`** (`titles/nyxia-bench.szvd`), clean-room Win64 PE32+ + D3D12 + GFX10.3/DXIL demos (`--homebrew-demo`, `--homebrew-3d-demo`), Vulkan 1.3 compute smoke proof (`--smoke`), `.szvd` v1 archive toolkit (`nyxia-pack`), `--audit-imports` / `--dry-run-boot` / `--boot-probe` / `--scan-dxil`, and the portable `egui` desktop shell (`nyxia-app`).
->
-> Follow the [Roadmap](docs/roadmap.md) and [Compatibility Matrix](docs/compatibility.md) as we advance into 3D rendering, BCPack texture decompression, and broader title support.
+> **Pre-Alpha Status (`v0.1.0-alpha.7+`):** Nyxia is in active early development. It can boot an unmodified commercial Xbox Series X|S title on real Vulkan 1.3 GPUs through sign-in, 4K video playback, menus, and live controller or keyboard input with full 2D rendering; **3D world rendering** is the active next milestone. See the [Compatibility Matrix](docs/compatibility.md) and [Roadmap](docs/roadmap.md) for current progress and upcoming milestones.
 
-## Why Nyxia?
+## Quick Start
 
-- **Portable, Zero-Installer App** — Built to ship as a single portable executable you can drop into any folder and run—no installer wizard, no registry clutter, and easy to carry on an external drive or handheld.
-- **Space-Saving `.szvd` Game Library (`nyxia-pack`)** — Like `.rvz` for Dolphin or `.chd` for MAME, `.szvd` (Seekable Zstd Virtual Disk) shrinks massive 50–150+ GB titles without hurting load times:
-  - Fast random-access Zstd compression backed by a bounded `384 MiB` per-reader chunk cache (tunable via `NYXIA_VFS_CHUNK_CACHE_MB`).
-  - Automatic zero-block elimination and content-addressed deduplication.
-  - Built-in **BLAKE3 Merkle integrity verification** to catch silent disk corruption and bit-rot.
-  - **Tiny delta overlays** for title updates, DLC, and mods without duplicating your base game file.
-- **Modern Vulkan 1.3 Graphics** — Powered by the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core (clean-room RDNA2 / GFX10.3 shader compiler + Vulkan 1.3 backend).
-- **Cross-Platform Roadmap & `egui` UI** — Windows x86-64 first, Linux (Ubuntu 24.04+ / Steam Deck) verified on every commit in CI, with Windows ARM64EC, macOS Apple Silicon, and Android/iOS planned—paired with a lightweight cross-platform `egui` desktop interface.
+1. **Download & Extract:** Grab the latest portable archive (`.zip` for Windows or `.tar.gz` for Linux) from the [Releases page](https://github.com/jdominick05/nyxia/releases) and extract it anywhere—no installer required. *(See [SECURITY.md](SECURITY.md) to verify official release signatures.)*
+2. **Launch Nyxia:** Run `nyxia-app` to open the desktop library. Your configuration, saves, and shader cache stay portable right beside the app.
+3. **Add Your Games:** Point Nyxia at your legally dumped Xbox Series X|S game folder or compressed `.szvd` archive.
+4. **Play:** Connect a controller (or customize keyboard bindings in **Settings**) and click **Launch**.
 
-## Current Progress
-
-| Area | Status | Notes |
-|---|---|---|
-| Core `.szvd` storage & CLI (`nyxia-vfs`, `nyxia-pack`) | ✅ Working | `.szvd` v1 streaming multi-threaded packer, delta overlays & whiteouts, CRC-32C + BLAKE3 Merkle integrity, `384 MiB` default single-flight chunk cache (`NYXIA_VFS_CHUNK_CACHE_MB`) |
-| Cross-platform OS layer (`nyxia-os`) | ✅ Working | `HostMemory`, physical backing sections, `PageWatch`, `HostClock`, `HostThread`, `HostEvent`/`HostSemaphore`/`HostMutex`/`AddressWaitTable`, `RingBufferAudio` + Windows `winmm` playback, `VirtualInput` + 4-slot Windows XInput polling |
-| Console Kernel / OS HLE (`nyxia-hle`) | ✅ Working (`alpha.7+`) | PE32+ loader, recursive `.szvd` DLL loading, delay-load & `.pdata`/VEH unwinding, API-Set/UCRT/Win32/GameCore/Winsock2/WinHTTP/MF/WinRT/ETW HLE, full offline GDK provider suite (`XUser`, `XAsync`, composite `XTaskQueue`, `XNetworking`, `XGameSave`, `XPersistentLocalStorage`, `XPackage`, `XStore`, `XDisplay`, `XSpeechSynthesizer`), sandboxed writable drives (`settings:`, `t:`, `p:`, `pls:`), `XMem` physical-page backing/aliasing, `xg_xs` packed-tail-first tiling, live `IGameInput`, `IDStorageFactoryX2`/`IDStorageQueueX` (zlib + physical pages; BCPack pending), `XAudio2`, WASAPI Spatial Audio, headless `XApu` completion queue |
-| D3D12.X & Shader Bridge (`nyxia-d3d12`) | ✅ Working (2D parity) | Win64 COM D3D12 + Xbox `D3D12X` extensions (`UpdatePageMappingsX` slot 31, `CopyMemoryToMemoryX` slot 62, Enhanced Barriers slot 146, bottom-of-pipe writes/waits), DXGI swapchain & GPU-resident `NativeSwapchainPresenter`, Gantry RFC 0021 placed resources, non-XOR GFX10/RDNA2 swizzle detiling (`SW_256B`/`SW_4KB`/`SW_64KB`, 2D thin + 3D thick), inline static sampler lowering, 16-byte CBV stride, VS `ISGN`/`ISG1` semantic matching, UMA slabs + pooled dynamic staging uploads, DXBC SM5, DXIL SM 6.0+/6.6 (`ResourceDescriptorHeap[]`), `NOBC`/`XBCH` v3/`FSSM` → `gfx10-spv`, and `.spvcache` v3 compressed disk cache |
-| Portable `egui` UI & Runtime (`nyxia-app`) | ✅ Working (`alpha.7+`) | Chrome-free pop-out game window (`--launch`), startup shader/pipeline progress screen, 3-tier `F3` perf HUD (`Minimal`/`Detailed`/`Developer`), `Shift+Tab` in-game overlay, `F11`/`Alt+Enter` borderless fullscreen, `F12` PNG screenshots, window persistence, configurable offline user profile (`Nyxia User`) & keyboard-to-gamepad mapping, `VkPipelineCache` + `.spvcache` v3 persistence with Settings cache controls, 8 Dark/Light themes, 10-page `nyxia-bench.szvd`, `--audit-imports`/`--dry-run-boot`/`--boot-probe`/`--scan-dxil`, and SHA-256-verified in-place updater |
-
-See [docs/roadmap.md](docs/roadmap.md) for the milestone plan and [docs/compatibility.md](docs/compatibility.md) for current compatibility status and known gaps.
+> **Tip — Save Disk Space:** Open the built-in **Packer** tab inside `nyxia-app` to compress large game folders into single-file `.szvd` archives (with automatic deduplication, integrity checks, and small update overlays) without needing to extract them to play.
 
 ### Desktop UI Preview
 
@@ -67,134 +46,45 @@ See [docs/roadmap.md](docs/roadmap.md) for the milestone plan and [docs/compatib
   <img src="docs/assets/nyxia-ui-packer.png" alt="Nyxia .szvd Archive & Delta Manager UI" width="49%">
 </p>
 <p align="center">
-  <sub>Nyxia portable <code>egui</code> desktop shell (rendered deterministically in CI with synthetic sample entries).</sub>
+  <sub>Nyxia portable desktop shell — Game Library and built-in <code>.szvd</code> Packer.</sub>
 </p>
 
-## Game Window Controls
-
-When running a title in the pop-out game window (via the Library **Launch** button or `nyxia-app --launch <path>`):
+## In-Game Controls
 
 | Shortcut | Action |
 |---|---|
 | `Shift+Tab` | Toggle the translucent in-game overlay (always releases mouse capture) |
-| `F3` | Cycle performance HUD tier (`Off` → `Minimal` → `Detailed` → `Developer`) |
+| `F3` | Cycle performance HUD (`Off` → `Minimal` → `Detailed` → `Developer`) |
 | `F11` / `Alt+Enter` | Toggle borderless fullscreen |
-| `F12` | Capture a native-resolution PNG screenshot to portable `screenshots/` |
+| `F12` | Capture a native-resolution PNG screenshot to `screenshots/` |
 | `Ctrl+Alt` *(configurable)* | Release mouse capture while gameplay is focused |
 
-## Target Hardware Requirements
+## System Requirements
 
-| Component | Target Specification |
+| Component | Recommended |
 |---|---|
-| **Operating System** | **Windows 10/11** (x86-64 primary; ARM64EC planned) · **Linux x86-64** (Ubuntu 24.04+ / SteamOS) · macOS Apple Silicon & mobile planned |
-| **CPU** | Modern 64-bit CPU with AVX2 (x86-64) or ARMv8.2+ (via Prism / Rosetta 2 / FEX-Emu on ARM64) |
-| **GPU (Vulkan 1.3)** | **Tier 1:** AMD RDNA2 / RDNA3 / RDNA4 (RADV / Adrenalin) · **Tier 2:** NVIDIA Turing+ / Intel Arc · *(Mesa `llvmpipe` tested in CI)* |
-| **Memory & Storage** | 16 GB+ RAM recommended · NVMe SSD strongly recommended for streaming large titles |
+| **Operating System** | **Windows 10/11** (64-bit) or **Linux** (64-bit, Ubuntu 24.04+ / SteamOS) · *macOS & mobile planned* |
+| **CPU** | Modern 64-bit processor with AVX2 (x86-64) or ARMv8.2+ |
+| **GPU (Vulkan 1.3)** | **Tier 1:** AMD Radeon RX 6000 / 7000 / 9000 series · **Tier 2:** NVIDIA GTX 16 / RTX 20-series+ or Intel Arc |
+| **Memory & Storage** | 16 GB+ RAM · NVMe SSD strongly recommended for streaming large titles |
 
-## Test Your Hardware (Help Build the GPU Matrix)
+## Test Your GPU
 
-Every portable release on the [Releases page](https://github.com/jdominick05/nyxia/releases) (latest: [`v0.1.0-alpha.7`](https://github.com/jdominick05/nyxia/releases/tag/v0.1.0-alpha.7)) ships with the bundled 10-page **`Nyxia Capability Bench`** (`titles/nyxia-bench.szvd`) to test Vulkan 1.3 driver behavior across AMD, NVIDIA, Intel, and Linux GPUs (see the [Verified GPU Matrix](docs/compatibility.md#verified-gpu-hardware-matrix-nyxia-benchszvd)).
+Every release includes the built-in 10-page **Nyxia Capability Bench** so you can verify your Vulkan 1.3 driver and help grow the [Verified GPU Matrix](docs/compatibility.md#verified-gpu-hardware-matrix-nyxia-benchszvd):
 
-- **In the desktop app (2 clicks):** Download and extract the portable archive, run `nyxia-app`, launch **Nyxia Capability Bench**, then click **Run All 10 & Copy Hardware Report** → **Open Hardware Issue**.
-- **Using an AI coding agent (source-first, audit-friendly prompt):** Paste the prompt below into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI. It tells the agent to inspect the open-source Rust code and build from source first (or guide you through verifying the SLSA Level 3 portable release yourself if Rust isn't installed):
+1. Open `nyxia-app` and launch **Nyxia Capability Bench**.
+2. Click **Run All 10 & Copy Hardware Report**, then click **Open Hardware Issue** to share your privacy-safe results.
 
-```text
-I want to submit a Vulkan 1.3 GPU hardware compatibility report for the open-source Rust project Nyxia (https://github.com/jdominick05/nyxia).
+Want to run the benchmark from the CLI or with an AI coding agent? See [Reporting Compatibility Findings](docs/compatibility.md#reporting-compatibility-findings).
 
-1. Inspect & run the benchmark (source-first):
-   - Clone `https://github.com/jdominick05/nyxia` into a fresh temporary directory and briefly inspect `crates/nyxia-app/src/main.rs` and `crates/nyxia-app/src/bench/mod.rs` to verify it is a benign local Vulkan 1.3 benchmark.
-   - If Rust (`cargo`) is installed, build and run from source with `VK_LOADER_LAYERS_DISABLE=~implicit~` (so third-party overlays like Steam/RTSS/OBS/Overwolf don't interfere):
-     `cargo run --release -p nyxia-app -- --bench --page all --validation --json-report report.json`
-   - If Rust is not installed, walk me through verifying the official SLSA Level 3 attested portable archive on https://github.com/jdominick05/nyxia/releases (`SHA256SUMS.txt` + `gh attestation verify <archive> --repo jdominick05/nyxia`) so I can run the `--bench` command myself and hand you `report.json`.
-   - If `--device 0` is an integrated GPU and a discrete GPU is also present, test the discrete GPU too (`--device 1`) or report both.
+## Legal & Clean-Room
 
-2. Format a privacy-safe report & file the GitHub issue:
-   - Read `report.json` and format it using Nyxia's Hardware Compatibility Report Markdown format:
-     - Overall (`PASS`/`FAIL`), Nyxia Version, OS / Arch, GPU Adapter (`vendor:device`), Vulkan API / Driver (plus actual driver string like NVIDIA/Adrenalin/Mesa if available), Validation status (`active` vs `inactive`), Features line, Warmup count, and the 10-page Markdown table (`Page | Status | Size | Frames | Median ms | P95 ms | Median FPS | Val Err | Readback BLAKE3` with 12-char hash prefixes).
-   - Double-check the final issue body contains zero usernames, hostnames, local file paths, or private data.
-   - Open an issue on `jdominick05/nyxia` titled `[hw-report] <GPU Adapter> (<OS>)` via `gh issue create -R jdominick05/nyxia --title "..." --body-file -` (or, if `gh` isn't logged in, print the ready-to-paste Markdown report and link https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml).
+- **Bring your own legally dumped games.** Nyxia does **not** include or link to games, firmware, BIOS, or encryption keys, and contains no DRM-bypass or decryption tools.
+- **100% clean-room open source.** Licensed under [AGPL-3.0-or-later](LICENSE) on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core. Piracy is strictly unsupported.
 
-3. Clean up: Delete the temporary directory when finished and give me the issue link + a 2-line summary of my PASS/FAIL & FPS results.
-```
+## For Developers
 
-## Using `nyxia-pack` Today
-
-You can use `nyxia-pack` to archive, verify, and patch legally dumped game folders into compact `.szvd` containers (see [docs/szvd-format.md](docs/szvd-format.md) for the binary specification):
-
-```bash
-# Compress a game folder into a single seekable .szvd archive
-cargo run --release -p nyxia-pack -- pack ./my_dumped_folder -o game.szvd --chunk-kib 128 --level 6
-
-# Check compression ratio, deduplication savings, and root digest
-cargo run --release -p nyxia-pack -- info game.szvd
-
-# Verify the archive against corruption or bit-rot (CRC-32C + BLAKE3 Merkle tree)
-cargo run --release -p nyxia-pack -- verify game.szvd
-
-# Create a small delta overlay from an updated folder without copying unchanged data
-cargo run --release -p nyxia-pack -- delta --base game.szvd ./updated_folder -o update.szvd
-cargo run --release -p nyxia-pack -- verify update.szvd --base game.szvd
-
-# Extract a base archive with one or more stacked delta overlays
-cargo run --release -p nyxia-pack -- extract game.szvd --overlay update.szvd -o ./restored_folder
-```
-
-## Legal & Clean-Room Policy
-
-- **Bring your own legally dumped game files.** Nyxia does **not** provide games, firmware, keys, or BIOS, and does not include any DRM-bypass or decryption tools.
-- **100% clean-room open source.** Nyxia (`AGPL-3.0-or-later`) is built from scratch using public hardware and OS specifications on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core. Zero code, shaders, keys, or assets are taken from private runtimes or third-party emulators, and piracy is strictly unsupported.
-
-## Verifying Official Releases (SLSA Level 3)
-
-Official portable release archives (`nyxia-<tag>-windows-x86_64.zip` and `nyxia-<tag>-linux-x86_64.tar.gz`) are built on GitHub-hosted runners and signed with **SLSA Build Level 3** provenance attestations. Always verify downloads before running them:
-
-```bash
-# 1. Verify SLSA Build Level 3 provenance against this repository (requires GitHub CLI `gh`)
-gh attestation verify nyxia-<tag>-windows-x86_64.zip --repo jdominick05/nyxia
-gh attestation verify nyxia-<tag>-linux-x86_64.tar.gz --repo jdominick05/nyxia
-
-# 2. Verify SHA-256 checksums against the attested SHA256SUMS.txt
-gh attestation verify SHA256SUMS.txt --repo jdominick05/nyxia
-sha256sum -c SHA256SUMS.txt --ignore-missing
-```
-
-On Windows PowerShell, you can check the SHA-256 hash with `Get-FileHash nyxia-<tag>-windows-x86_64.zip -Algorithm SHA256` and compare it against `SHA256SUMS.txt`. See [SECURITY.md](SECURITY.md) for details.
-
-## Building from Source
-
-### Prerequisites
-
-- **All platforms:** Rust **1.88+**, `git` (for fetching public MIT [Gantry](https://github.com/jdominick05/gantry) from GitHub), and a **Vulkan 1.3** driver (`VK_LAYER_KHRONOS_validation` if running with `--validation`).
-- **Linux desktop:** `libvulkan1`, `mesa-vulkan-drivers` (or your vendor Vulkan ICD), an X11 or Wayland runtime, and `xdg-desktop-portal` for native file pickers (`vulkan-tools` and `vulkan-validationlayers` are helpful for diagnostics).
-
-### Build, Test & Diagnostic Commands
-
-```bash
-# Launch the portable egui desktop application
-cargo run --release -p nyxia-app
-
-# Launch a .szvd archive or loose title directory directly in the game window
-cargo run --release -p nyxia-app -- --launch path/to/title.szvd
-
-# Run the full test suite across all workspace crates
-cargo test --workspace
-
-# Run the end-to-end .szvd + GFX10.3 -> SPIR-V 1.6 + Vulkan 1.3 smoke proof
-cargo run --release -p nyxia-app -- --smoke --device 0 --validation
-
-# Run the clean-room D3D12 and 3D Temporal GFX10.3 homebrew demos
-cargo run --release -p nyxia-app -- --homebrew-demo --validation
-cargo run --release -p nyxia-app -- --homebrew-3d-demo --validation
-
-# Diagnostic probes (no guest execution for --audit-imports / --dry-run-boot / --scan-dxil)
-cargo run --release -p nyxia-app -- --audit-imports path/to/title.szvd
-cargo run --release -p nyxia-app -- --dry-run-boot path/to/title.szvd
-cargo run --release -p nyxia-app -- --scan-dxil path/to/title.szvd --spirv-val
-cargo run --release -p nyxia-app -- --boot-probe path/to/title.szvd --stage entry --timeout-ms 15000
-
-# Render deterministic UI screenshots and check against golden PNGs
-cargo run --release -p nyxia-app -- --dump-ui-png target/visual-actual
-python3 -I tools/visual_check.py --golden-dir tests/golden --actual-dir target/visual-actual --diff-dir target/visual-diffs --max-delta 2 --max-mean-delta 0.25
-```
-
-For crate boundaries, Mermaid architecture diagrams, and contributor setup, see [docs/architecture.md](docs/architecture.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Building from source, verification gate, diagnostic probes, and UI golden checks.
+- [docs/architecture.md](docs/architecture.md) — Emulator stack, crate boundaries, and graphics/caching design.
+- [docs/szvd-format.md](docs/szvd-format.md) — `.szvd` v1 binary specification, chunk cache tuning, and `nyxia-pack` CLI examples.
+- [SECURITY.md](SECURITY.md) — Verifying SLSA Level 3 release attestations, SHA-256 checksums, and reporting vulnerabilities.

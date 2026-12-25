@@ -52,9 +52,10 @@ Nyxia targets **Windows x86-64** as the initial shipping host while enforcing st
 
 ## Related Docs
 
-- [README.md](../README.md) — Project overview, SLSA verification, and `nyxia-pack` quickstart
+- [README.md](../README.md) — Player overview, Quick Start, and controls
 - [docs/compatibility.md](compatibility.md) — Current compatibility tiers, subsystem gaps, and GPU matrix
 - [docs/architecture.md](architecture.md) — Hybrid Path C stack and modular workspace crate layout
 - [docs/upscaling.md](upscaling.md) — Temporal upscaling and FidelityFX 2.x integration status
-- [docs/szvd-format.md](szvd-format.md) — `.szvd` v1 container specification and chunk cache tuning
+- [docs/szvd-format.md](szvd-format.md) — `.szvd` v1 container specification, `nyxia-pack` examples, and chunk cache tuning
 - [docs/faq.md](faq.md) — Player FAQ and legal/clean-room policy
+- [SECURITY.md](../SECURITY.md) — SLSA Level 3 release verification and security policy
