@@ -4203,3 +4203,457 @@ fn xbox_mem_physical_exact_sparse_intervals_preserve_zero_copy_neighbors() {
     assert!(kernel.virtual_free(backing_va, 0, MEM_RELEASE));
     assert_eq!(unsafe { free_phys(PAGES, pfns.as_ptr()) }, 1);
 }
+
+#[test]
+fn tracked_presenter_host_forwards_timestamp_query_methods() {
+    use gantry_host_api::command::CommandListKind;
+    use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::query::{QueryHeapDesc, QueryKind, QueryRange};
+    use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
+    use gantry_host_api::{GpuResult, QueryHeapId};
+
+    struct TimestampSpyHost {
+        mock: MockHost,
+        features: Features,
+        created: AtomicU32,
+        destroyed: AtomicU32,
+        reset: AtomicU32,
+        wrote: AtomicU32,
+        resolved: AtomicU32,
+    }
+
+    impl TimestampSpyHost {
+        fn new() -> Arc<Self> {
+            let mut features = Features::default();
+            features.timestamps = true;
+            features.timestamp_frequency = 1_000_000_000;
+            Arc::new(Self {
+                mock: MockHost::new(),
+                features,
+                created: AtomicU32::new(0),
+                destroyed: AtomicU32::new(0),
+                reset: AtomicU32::new(0),
+                wrote: AtomicU32::new(0),
+                resolved: AtomicU32::new(0),
+            })
+        }
+    }
+
+    impl HostGpu for TimestampSpyHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.mock.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.mock.device_info()
+        }
+        fn features(&self) -> &Features {
+            &self.features
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<gantry_host_api::BufferId> {
+            self.mock.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: gantry_host_api::BufferId) {
+            self.mock.destroy_buffer(buffer);
+        }
+        fn buffer_desc(&self, buffer: gantry_host_api::BufferId) -> GpuResult<BufferDesc> {
+            self.mock.buffer_desc(buffer)
+        }
+        fn buffer_address(&self, buffer: gantry_host_api::BufferId) -> GpuResult<u64> {
+            self.mock.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: gantry_host_api::BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+            self.mock.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+            self.mock.unmap_buffer(range);
+        }
+        fn create_texture(
+            &self,
+            desc: &gantry_host_api::resource::TextureDesc,
+        ) -> GpuResult<gantry_host_api::TextureId> {
+            self.mock.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: gantry_host_api::TextureId) {
+            self.mock.destroy_texture(texture);
+        }
+        fn texture_desc(
+            &self,
+            texture: gantry_host_api::TextureId,
+        ) -> GpuResult<gantry_host_api::resource::TextureDesc> {
+            self.mock.texture_desc(texture)
+        }
+        fn create_texture_view(
+            &self,
+            desc: &gantry_host_api::resource::TextureViewDesc,
+        ) -> GpuResult<gantry_host_api::TextureViewId> {
+            self.mock.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: gantry_host_api::TextureViewId) {
+            self.mock.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(
+            &self,
+            desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+        ) -> GpuResult<gantry_host_api::DescriptorHeapId> {
+            self.mock.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: gantry_host_api::DescriptorHeapId) {
+            self.mock.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: gantry_host_api::DescriptorHeapId,
+            first: u32,
+            descriptors: &[gantry_host_api::descriptor::Descriptor],
+        ) -> GpuResult<()> {
+            self.mock.write_descriptors(heap, first, descriptors)
+        }
+        fn copy_descriptors(
+            &self,
+            copies: &[gantry_host_api::descriptor::DescriptorCopy],
+        ) -> GpuResult<()> {
+            self.mock.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: gantry_host_api::descriptor::DescriptorRange) {
+            self.mock.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+        ) -> GpuResult<gantry_host_api::RootSignatureId> {
+            self.mock.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, signature: gantry_host_api::RootSignatureId) {
+            self.mock.destroy_root_signature(signature);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<gantry_host_api::GraphicsPipelineId> {
+            self.mock.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: gantry_host_api::GraphicsPipelineId) {
+            self.mock.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+        ) -> GpuResult<gantry_host_api::ComputePipelineId> {
+            self.mock.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: gantry_host_api::ComputePipelineId) {
+            self.mock.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(
+            &self,
+            kind: CommandListKind,
+        ) -> GpuResult<gantry_host_api::CommandListId> {
+            self.mock.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: gantry_host_api::CommandListId) {
+            self.mock.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: gantry_host_api::CommandListId) -> GpuResult<()> {
+            self.mock.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: gantry_host_api::CommandListId) -> GpuResult<()> {
+            self.mock.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: gantry_host_api::CommandListId) -> GpuResult<()> {
+            self.mock.reset_command_list(list)
+        }
+        fn barriers(
+            &self,
+            list: gantry_host_api::CommandListId,
+            barriers: &[gantry_host_api::command::Barrier],
+        ) -> GpuResult<()> {
+            self.mock.barriers(list, barriers)
+        }
+        fn copy_buffer(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::BufferCopy,
+        ) -> GpuResult<()> {
+            self.mock.copy_buffer(list, copy)
+        }
+        fn copy_texture(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::TextureCopy,
+        ) -> GpuResult<()> {
+            self.mock.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.mock.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.mock.copy_texture_to_buffer(list, copy)
+        }
+        fn clear_render_target(
+            &self,
+            list: gantry_host_api::CommandListId,
+            view: gantry_host_api::TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.mock.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: gantry_host_api::CommandListId,
+            view: gantry_host_api::TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.mock.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            list: gantry_host_api::CommandListId,
+            desc: &gantry_host_api::command::RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.mock.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: gantry_host_api::CommandListId) -> GpuResult<()> {
+            self.mock.end_render_pass(list)
+        }
+        fn set_viewports(
+            &self,
+            list: gantry_host_api::CommandListId,
+            viewports: &[gantry_host_api::command::Viewport],
+        ) -> GpuResult<()> {
+            self.mock.set_viewports(list, viewports)
+        }
+        fn set_scissors(
+            &self,
+            list: gantry_host_api::CommandListId,
+            scissors: &[gantry_host_api::command::ScissorRect],
+        ) -> GpuResult<()> {
+            self.mock.set_scissors(list, scissors)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: gantry_host_api::CommandListId,
+            pipeline: gantry_host_api::GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.mock.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: gantry_host_api::CommandListId,
+            pipeline: gantry_host_api::ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.mock.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(
+            &self,
+            list: gantry_host_api::CommandListId,
+            constants: gantry_host_api::command::RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.mock.set_root_constants(list, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            list: gantry_host_api::CommandListId,
+            descriptor: gantry_host_api::command::RootDescriptor,
+        ) -> GpuResult<()> {
+            self.mock.set_root_descriptor(list, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: gantry_host_api::CommandListId,
+            table: gantry_host_api::command::DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.mock.set_descriptor_table(list, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: gantry_host_api::CommandListId,
+            first_slot: u32,
+            views: &[gantry_host_api::command::VertexBufferView],
+        ) -> GpuResult<()> {
+            self.mock.set_vertex_buffers(list, first_slot, views)
+        }
+        fn set_index_buffer(
+            &self,
+            list: gantry_host_api::CommandListId,
+            view: gantry_host_api::command::IndexBufferView,
+        ) -> GpuResult<()> {
+            self.mock.set_index_buffer(list, view)
+        }
+        fn draw(
+            &self,
+            list: gantry_host_api::CommandListId,
+            args: gantry_host_api::command::DrawArgs,
+        ) -> GpuResult<()> {
+            self.mock.draw(list, args)
+        }
+        fn draw_indexed(
+            &self,
+            list: gantry_host_api::CommandListId,
+            args: gantry_host_api::command::DrawIndexedArgs,
+        ) -> GpuResult<()> {
+            self.mock.draw_indexed(list, args)
+        }
+        fn dispatch(
+            &self,
+            list: gantry_host_api::CommandListId,
+            args: gantry_host_api::command::DispatchArgs,
+        ) -> GpuResult<()> {
+            self.mock.dispatch(list, args)
+        }
+        fn create_fence(&self, initial_value: u64) -> GpuResult<gantry_host_api::FenceId> {
+            self.mock.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: gantry_host_api::FenceId) {
+            self.mock.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: gantry_host_api::FenceId) -> GpuResult<u64> {
+            self.mock.fence_value(fence)
+        }
+        fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
+            self.mock.submit(desc)
+        }
+        fn wait_fence(
+            &self,
+            fence: gantry_host_api::FenceId,
+            value: u64,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<()> {
+            self.mock.wait_fence(fence, value, timeout_ns)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.mock.wait_idle()
+        }
+        fn create_swapchain(
+            &self,
+            desc: &gantry_host_api::swapchain::SwapchainDesc,
+        ) -> GpuResult<gantry_host_api::SwapchainId> {
+            self.mock.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+            self.mock.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+        ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+            self.mock.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+            self.mock.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            image: gantry_host_api::swapchain::AcquiredImage,
+        ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+            self.mock.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+            self.mock.resize_swapchain(swapchain, width, height)
+        }
+        fn create_query_heap(&self, _desc: &QueryHeapDesc) -> GpuResult<QueryHeapId> {
+            self.created.fetch_add(1, Ordering::AcqRel);
+            Ok(QueryHeapId::new(1, 0))
+        }
+        fn destroy_query_heap(&self, _heap: QueryHeapId) {
+            self.destroyed.fetch_add(1, Ordering::AcqRel);
+        }
+        fn reset_queries(
+            &self,
+            _list: gantry_host_api::CommandListId,
+            _range: QueryRange,
+        ) -> GpuResult<()> {
+            self.reset.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn write_timestamp(
+            &self,
+            _list: gantry_host_api::CommandListId,
+            _heap: QueryHeapId,
+            _index: u32,
+        ) -> GpuResult<()> {
+            self.wrote.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn resolve_queries(
+            &self,
+            _list: gantry_host_api::CommandListId,
+            _range: QueryRange,
+            _destination: u64,
+        ) -> GpuResult<()> {
+            self.resolved.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    let spy = TimestampSpyHost::new();
+    let session_host = Arc::new(SessionHostGpu::new(Arc::clone(&spy) as Arc<dyn HostGpu>));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let tracked = TrackedPresenterHost {
+        inner: session_host,
+        dropped: Arc::clone(&dropped),
+    };
+
+    let heap = tracked
+        .create_query_heap(&QueryHeapDesc::new(QueryKind::Timestamp, 2))
+        .expect("create_query_heap forwarded");
+    let cmd = tracked
+        .create_command_list(CommandListKind::Graphics)
+        .expect("cmd list");
+    let buf = tracked
+        .create_buffer(
+            &BufferDesc::new(
+                16,
+                BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Readback),
+        )
+        .expect("readback buf");
+    let addr = tracked.buffer_address(buf).expect("addr");
+    tracked
+        .reset_queries(cmd, QueryRange::new(heap, 0, 2))
+        .expect("reset");
+    tracked.write_timestamp(cmd, heap, 0).expect("ts 0");
+    tracked.write_timestamp(cmd, heap, 1).expect("ts 1");
+    tracked
+        .resolve_queries(cmd, QueryRange::new(heap, 0, 2), addr)
+        .expect("resolve");
+    tracked.destroy_query_heap(heap);
+    tracked.destroy_buffer(buf);
+    tracked.destroy_command_list(cmd);
+    drop(tracked);
+
+    assert!(dropped.load(Ordering::Acquire));
+    assert_eq!(spy.created.load(Ordering::Acquire), 1);
+    assert_eq!(spy.reset.load(Ordering::Acquire), 1);
+    assert_eq!(spy.wrote.load(Ordering::Acquire), 2);
+    assert_eq!(spy.resolved.load(Ordering::Acquire), 1);
+    assert_eq!(spy.destroyed.load(Ordering::Acquire), 1);
+}

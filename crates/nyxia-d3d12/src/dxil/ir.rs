@@ -559,6 +559,8 @@ pub struct DxilModule {
     pub header: DxilProgramHeader,
     /// Threadgroup size `[x, y, z]` for compute shaders.
     pub thread_group: [u32; 3],
+    /// Optional required wave (subgroup) size from `dx.entryPoints` (`WaveSize` metadata).
+    pub wave_size: Option<u32>,
     /// Decoded resource bindings (`dx.resources`).
     pub resources: Vec<DxilResourceBinding>,
     pub(crate) types: Vec<LlvmType>,
