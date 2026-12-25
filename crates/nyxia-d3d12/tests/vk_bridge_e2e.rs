@@ -10004,3 +10004,355 @@ fn vk_bridge_integer_rt_fragment_output_adapt_e2e_zero_validation_errors() {
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn vk_bridge_null_uav_global_barrier_e2e_zero_validation_errors() {
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    const LANES: usize = 64;
+    const BYTES: u64 = (LANES as u64) * 4;
+    const C0_A: u32 = 0x1000;
+    const C1_A: u32 = 7;
+    const C0_B: u32 = 0x200;
+    const C1_B: u32 = 19;
+
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr
+            ),
+            S_OK
+        );
+
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr
+            ),
+            S_OK
+        );
+
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr
+            ),
+            S_OK
+        );
+
+        let mut upload_ptr: *mut c_void = std::ptr::null_mut();
+        let mut src_ptr: *mut c_void = std::ptr::null_mut();
+        let mut mid_ptr: *mut c_void = std::ptr::null_mut();
+        let mut out_ptr: *mut c_void = std::ptr::null_mut();
+        let mut readback_ptr: *mut c_void = std::ptr::null_mut();
+
+        let upload_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &upload_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BYTES, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut upload_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BYTES, 0),
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut src_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut mid_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut out_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &readback_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BYTES, 0),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut readback_ptr
+            ),
+            S_OK
+        );
+
+        let input_words: [u32; LANES] = std::array::from_fn(|i| (i as u32 * 17) + 5);
+        let upload_vt = &*(*(upload_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut up_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (upload_vt.map)(upload_ptr, 0, std::ptr::null(), &mut up_map),
+            S_OK
+        );
+        std::ptr::copy_nonoverlapping(
+            input_words.as_ptr() as *const u8,
+            up_map as *mut u8,
+            BYTES as usize,
+        );
+        (upload_vt.unmap)(upload_ptr, 0, std::ptr::null());
+
+        let nyrs = NyrsRootSignature {
+            parameters: vec![
+                RootParamMeta::Constants {
+                    shader_register: 0,
+                    register_space: 0,
+                    dword_count: 2,
+                },
+                RootParamMeta::Srv {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+                RootParamMeta::Uav {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            ],
+            static_samplers: Vec::new(),
+        }
+        .encode();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                nyrs.as_ptr() as *const c_void,
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr
+            ),
+            S_OK
+        );
+
+        let nyxs = build_e2e_compute_nyxs();
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: nyxs.as_ptr() as *const c_void,
+                byte_length: nyxs.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr
+            ),
+            S_OK
+        );
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        let b_init = [
+            D3D12_RESOURCE_BARRIER::transition(
+                src_ptr,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                mid_ptr,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                out_ptr,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+        ];
+        (cl_vt.resource_barrier)(cl_ptr, b_init.len() as u32, b_init.as_ptr());
+        (cl_vt.copy_buffer_region)(cl_ptr, src_ptr, 0, upload_ptr, 0, BYTES);
+
+        let b_src = [D3D12_RESOURCE_BARRIER::transition(
+            src_ptr,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )];
+        (cl_vt.resource_barrier)(cl_ptr, 1, b_src.as_ptr());
+
+        let src_vt = &*(*(src_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mid_vt = &*(*(mid_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let out_vt = &*(*(out_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let src_va = (src_vt.get_gpu_virtual_address)(src_ptr);
+        let mid_va = (mid_vt.get_gpu_virtual_address)(mid_ptr);
+        let out_va = (out_vt.get_gpu_virtual_address)(out_ptr);
+
+        // Dispatch 1: src -> mid.
+        (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
+        (cl_vt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        let consts_a = [C0_A, C1_A];
+        (cl_vt.set_compute_root_32bit_constants)(
+            cl_ptr,
+            0,
+            2,
+            consts_a.as_ptr() as *const c_void,
+            0,
+        );
+        (cl_vt.set_compute_root_shader_resource_view)(cl_ptr, 1, src_va);
+        (cl_vt.set_compute_root_unordered_access_view)(cl_ptr, 2, mid_va);
+        (cl_vt.dispatch)(cl_ptr, 1, 1, 1);
+
+        // Device-wide NULL-resource UAV barrier (lowered to HostGpu::global_barriers).
+        let b_null_uav = [D3D12_RESOURCE_BARRIER::uav(std::ptr::null_mut())];
+        (cl_vt.resource_barrier)(cl_ptr, 1, b_null_uav.as_ptr());
+
+        // Dispatch 2: mid -> out (reads back the UAV output of Dispatch 1).
+        let consts_b = [C0_B, C1_B];
+        (cl_vt.set_compute_root_32bit_constants)(
+            cl_ptr,
+            0,
+            2,
+            consts_b.as_ptr() as *const c_void,
+            0,
+        );
+        (cl_vt.set_compute_root_shader_resource_view)(cl_ptr, 1, mid_va);
+        (cl_vt.set_compute_root_unordered_access_view)(cl_ptr, 2, out_va);
+        (cl_vt.dispatch)(cl_ptr, 1, 1, 1);
+
+        let b_readback = [D3D12_RESOURCE_BARRIER::transition(
+            out_ptr,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        (cl_vt.resource_barrier)(cl_ptr, 1, b_readback.as_ptr());
+        (cl_vt.copy_buffer_region)(cl_ptr, readback_ptr, 0, out_ptr, 0, BYTES);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        let rb_vt = &*(*(readback_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut rb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (rb_vt.map)(readback_ptr, 0, std::ptr::null(), &mut rb_map),
+            S_OK
+        );
+        let mut got = [0u32; LANES];
+        std::ptr::copy_nonoverlapping(
+            rb_map as *const u8,
+            got.as_mut_ptr() as *mut u8,
+            BYTES as usize,
+        );
+        (rb_vt.unmap)(readback_ptr, 0, std::ptr::null());
+
+        let want: [u32; LANES] = std::array::from_fn(|i| {
+            let after_first = input_words[i]
+                .wrapping_add(C0_A)
+                .wrapping_add(C1_A)
+                .wrapping_add(i as u32);
+            after_first
+                .wrapping_add(C0_B)
+                .wrapping_add(C1_B)
+                .wrapping_add(i as u32)
+        });
+        assert_eq!(got, want, "chained NULL-UAV compute readback mismatch");
+
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+        com_release(readback_ptr);
+        com_release(out_ptr);
+        com_release(mid_ptr);
+        com_release(src_ptr);
+        com_release(upload_ptr);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "vk_bridge_null_uav_global_barrier_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}

@@ -100,3 +100,40 @@ fn unpack_b4g4r4a4_to_b8g8r8a8_bit_exact() {
     pack_b8g8r8a8_to_b4g4r4a4(&[8, 9, 128, 247], &mut q);
     assert_eq!(u16::from_le_bytes(q), 0xF810);
 }
+
+#[test]
+fn raytracing_state_and_aliasing_barrier_abi_and_mapping() {
+    use gantry_host_api::resource::ResourceState;
+    use std::ffi::c_void;
+    use std::mem::{align_of, size_of};
+
+    assert_eq!(
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        0x0040_0000
+    );
+    assert_eq!(
+        d3d12_state_to_gantry(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE),
+        ResourceState::UnorderedAccess
+    );
+    assert_eq!(
+        d3d12_state_to_gantry(
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        ),
+        ResourceState::UnorderedAccess
+    );
+
+    assert_eq!(size_of::<D3D12_RESOURCE_ALIASING_BARRIER>(), 16);
+    assert_eq!(align_of::<D3D12_RESOURCE_ALIASING_BARRIER>(), 8);
+    assert_eq!(size_of::<D3D12_RESOURCE_BARRIER>(), 32);
+    assert_eq!(align_of::<D3D12_RESOURCE_BARRIER>(), 8);
+
+    let before = 0x1000usize as *mut c_void;
+    let after = 0x2000usize as *mut c_void;
+    let b = D3D12_RESOURCE_BARRIER::aliasing(before, after);
+    assert_eq!(b.ty, D3D12_RESOURCE_BARRIER_TYPE_ALIASING);
+    assert_eq!(b.flags, D3D12_RESOURCE_BARRIER_FLAG_NONE);
+    let payload = unsafe { b.u.aliasing };
+    assert_eq!(payload.resource_before, before);
+    assert_eq!(payload.resource_after, after);
+}

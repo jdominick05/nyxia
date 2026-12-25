@@ -7,9 +7,11 @@ use crate::trace::{
 };
 use crate::types::{
     D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV, d3d12_state_to_gantry,
+    D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, d3d12_state_to_gantry,
 };
 use gantry_host_api::command::Barrier;
+use gantry_host_api::execution::GlobalBarrier;
 use gantry_host_api::resource::{ResourceState, SubresourceRange};
 use std::ffi::c_void;
 use std::sync::{Arc, Weak};
@@ -17,7 +19,10 @@ use std::sync::{Arc, Weak};
 use super::super::ID3D12GraphicsCommandList;
 use super::super::roots::ffi_array;
 use super::dual_plane::{apply_dual_transition, sync_dual_plane_depth_to_storage};
-use super::{decode_d3d12_subresource, emit_barriers_op, emit_barriers_with_tex_transitions};
+use super::{
+    PendingBarrierQueue, decode_d3d12_subresource, emit_barriers_op,
+    emit_barriers_with_tex_transitions, emit_global_barriers_op,
+};
 
 nyxia_guest_fn! {
 pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
@@ -36,14 +41,6 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
     let Some(slice) = (unsafe { ffi_array(barriers, num_barriers, u32::MAX) }) else {
         return;
     };
-    // Grow only as barriers translate; never pre-size from an unvalidated guest count.
-    let mut translated = Vec::new();
-    let mut pending_tex_transitions: Vec<(
-        Arc<XboxTextureGuestBacking>,
-        Option<u32>,
-        ResourceState,
-    )> = Vec::new();
-    let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
     let has_dual = slice.iter().any(|b| match b.ty {
         D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
             // SAFETY: `b.ty == TRANSITION`.
@@ -61,6 +58,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
     });
 
     if !has_dual {
+        let mut queue = PendingBarrierQueue::default();
         for b in slice {
             match b.ty {
                 D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
@@ -95,7 +93,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                     }
                     match res.state.inner.handle {
                         ResourceHandle::Buffer(buf_id) => {
-                            translated.push(Barrier::buffer(buf_id, before, after));
+                            queue.push_resource(Barrier::buffer(buf_id, before, after));
                         }
                         ResourceHandle::Texture { id: tex_id, format } => {
                             let mip_levels = u32::from(res.state.inner.desc.mip_levels).max(1);
@@ -121,26 +119,27 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                                 let sub_opt = (t.subresource
                                     != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
                                     .then_some(t.subresource);
-                                pending_tex_transitions.push((
-                                    Arc::clone(backing),
-                                    sub_opt,
-                                    after,
-                                ));
+                                queue.push_tex_transition(Arc::clone(backing), sub_opt, after);
                             }
                             if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
                                 || t.subresource == 0
                             {
-                                pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
+                                queue.push_state_transition(
+                                    Arc::downgrade(&res.state.inner),
+                                    after,
+                                );
                             }
                             trace_cmdlist_barrier_tex("ResourceBarrier", tex_id, before, after);
-                            translated.push(Barrier::texture(tex_id, range, before, after));
+                            queue.push_resource(Barrier::texture(tex_id, range, before, after));
                         }
                     }
                 }
                 D3D12_RESOURCE_BARRIER_TYPE_UAV => {
                     // SAFETY: `b.ty == UAV`.
                     let u = unsafe { b.u.uav };
-                    if let Some(res) = unsafe { ID3D12Resource::from_raw(u.resource) } {
+                    if u.resource.is_null() {
+                        queue.push_global(GlobalBarrier::FULL);
+                    } else if let Some(res) = unsafe { ID3D12Resource::from_raw(u.resource) } {
                         if is_depth_uav_sync_target(
                             res.state.inner.desc.format,
                             res.state.inner.desc.flags,
@@ -159,7 +158,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                         }
                         match res.state.inner.handle {
                             ResourceHandle::Buffer(buf_id) => {
-                                translated.push(Barrier::buffer(
+                                queue.push_resource(Barrier::buffer(
                                     buf_id,
                                     ResourceState::UnorderedAccess,
                                     ResourceState::UnorderedAccess,
@@ -171,7 +170,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                                     u32::from(res.state.inner.desc.mip_levels).max(1),
                                     u32::from(res.state.inner.desc.depth_or_array_size).max(1),
                                 );
-                                translated.push(Barrier::texture(
+                                queue.push_resource(Barrier::texture(
                                     tex_id,
                                     range,
                                     ResourceState::UnorderedAccess,
@@ -181,11 +180,17 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                         }
                     }
                 }
+                D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
+                    // SAFETY: `b.ty == ALIASING`. Resource pointers are never dereferenced;
+                    // aliasing barriers lower conservatively to a device-wide global barrier.
+                    let _a = unsafe { b.u.aliasing };
+                    queue.push_global(GlobalBarrier::FULL);
+                }
                 _ => {}
             }
         }
 
-        if translated.is_empty() {
+        if queue.is_empty() {
             return;
         }
 
@@ -196,17 +201,19 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
             .unwrap_or_else(|p| p.into_inner());
         rec.end_pass_if_active(&*obj.state.host);
         if let Some(cmd) = rec.active_segment_id_pinned() {
-            emit_barriers_with_tex_transitions(
-                &*obj.state.host,
-                &mut rec,
-                cmd,
-                translated,
-                pending_tex_transitions,
-                pending_state_transitions,
-            );
+            queue.emit_all(&*obj.state.host, &mut rec, cmd);
         }
         return;
     }
+
+    // Grow only as barriers translate; never pre-size from an unvalidated guest count.
+    let mut translated = Vec::new();
+    let mut pending_tex_transitions: Vec<(
+        Arc<XboxTextureGuestBacking>,
+        Option<u32>,
+        ResourceState,
+    )> = Vec::new();
+    let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
 
     let mut rec = obj
         .state
@@ -217,6 +224,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
     let Some(cmd) = rec.active_segment_id_pinned() else {
         return;
     };
+    let mut pending_globals: Vec<GlobalBarrier> = Vec::new();
 
     for b in slice {
         match b.ty {
@@ -241,6 +249,8 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                         pending_tx,
                         pending_st,
                     );
+                    let globals = std::mem::take(&mut pending_globals);
+                    emit_global_barriers_op(&*obj.state.host, &mut rec, cmd, globals);
                     apply_dual_transition(
                         &*obj.state.host,
                         &mut rec,
@@ -289,6 +299,8 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                 if before == after {
                     continue;
                 }
+                let globals = std::mem::take(&mut pending_globals);
+                emit_global_barriers_op(&*obj.state.host, &mut rec, cmd, globals);
                 match res.state.inner.handle {
                     ResourceHandle::Buffer(buf_id) => {
                         translated.push(Barrier::buffer(buf_id, before, after));
@@ -333,7 +345,20 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
             D3D12_RESOURCE_BARRIER_TYPE_UAV => {
                 // SAFETY: `b.ty == UAV`.
                 let u = unsafe { b.u.uav };
-                if let Some(res) = unsafe { ID3D12Resource::from_raw(u.resource) } {
+                if u.resource.is_null() {
+                    let pending = std::mem::take(&mut translated);
+                    let pending_tx = std::mem::take(&mut pending_tex_transitions);
+                    let pending_st = std::mem::take(&mut pending_state_transitions);
+                    emit_barriers_with_tex_transitions(
+                        &*obj.state.host,
+                        &mut rec,
+                        cmd,
+                        pending,
+                        pending_tx,
+                        pending_st,
+                    );
+                    pending_globals.push(GlobalBarrier::FULL);
+                } else if let Some(res) = unsafe { ID3D12Resource::from_raw(u.resource) } {
                     if let Some(dual) = res.state.inner.dual_depth_uav.as_ref() {
                         let pending = std::mem::take(&mut translated);
                         let pending_tx = std::mem::take(&mut pending_tex_transitions);
@@ -346,6 +371,8 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                             pending_tx,
                             pending_st,
                         );
+                        let globals = std::mem::take(&mut pending_globals);
+                        emit_global_barriers_op(&*obj.state.host, &mut rec, cmd, globals);
                         let companions = dual.storage_companions();
                         let mut any_companion = false;
                         for (aspect, storage_id, storage_fmt) in companions.into_iter().flatten() {
@@ -399,6 +426,8 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                         }
                         continue;
                     }
+                    let globals = std::mem::take(&mut pending_globals);
+                    emit_global_barriers_op(&*obj.state.host, &mut rec, cmd, globals);
                     if is_depth_uav_sync_target(
                         res.state.inner.desc.format,
                         res.state.inner.desc.flags,
@@ -439,6 +468,23 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                     }
                 }
             }
+            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
+                // SAFETY: `b.ty == ALIASING`. Resource pointers are never dereferenced;
+                // aliasing barriers lower conservatively to a device-wide global barrier.
+                let _a = unsafe { b.u.aliasing };
+                let pending = std::mem::take(&mut translated);
+                let pending_tx = std::mem::take(&mut pending_tex_transitions);
+                let pending_st = std::mem::take(&mut pending_state_transitions);
+                emit_barriers_with_tex_transitions(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    pending,
+                    pending_tx,
+                    pending_st,
+                );
+                pending_globals.push(GlobalBarrier::FULL);
+            }
             _ => {}
         }
     }
@@ -451,5 +497,6 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
         pending_tex_transitions,
         pending_state_transitions,
     );
+    emit_global_barriers_op(&*obj.state.host, &mut rec, cmd, pending_globals);
 }
 }
