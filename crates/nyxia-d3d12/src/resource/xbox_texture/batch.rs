@@ -6,7 +6,7 @@ use gantry_host_api::command::CommandListKind;
 use gantry_host_api::resource::ResourceState as GpuResourceState;
 use gantry_host_api::{GpuResult, HostGpu};
 
-use super::guest_backing::XboxTextureGuestBacking;
+use super::guest_backing::{PreparedSubresourceSnapshot, XboxTextureGuestBacking};
 
 pub(super) struct SubresourceStagingPlan {
     pub(super) sub_idx: usize,
@@ -23,7 +23,7 @@ pub(crate) struct PreparedTextureUpload {
     pub(super) host: Arc<dyn HostGpu>,
     pub(super) valid_subs: Vec<usize>,
     pub(super) plans: Vec<SubresourceStagingPlan>,
-    pub(super) snapshots: Vec<(usize, Vec<u8>)>,
+    pub(super) snapshots: Vec<PreparedSubresourceSnapshot>,
     pub(super) staging_total: u64,
     pub(super) dst_offset_align: u64,
     pub(super) unpack_b4g4r4a4: bool,
@@ -122,7 +122,7 @@ impl TextureUploadBatch {
                 'outer: for (entry, base_offset) in &live_entries {
                     let is_tiled = entry.backing.layout.is_tiled();
                     for (plan_idx, plan) in entry.plans.iter().enumerate() {
-                        let snap = entry.snapshots[plan_idx].1.as_slice();
+                        let snap = entry.snapshots[plan_idx].detiled.as_slice();
                         if let Err(e) = entry.backing.write_snapshot_to_mapped(
                             &mut mapped,
                             *base_offset,
