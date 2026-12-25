@@ -55,11 +55,58 @@ impl BufferAddressRegistryInner {
     }
 }
 
+#[derive(Default)]
+struct PlacedBufferExtentInner {
+    /// Small/normal placed-buffer logical ranges (`size <= BUFFER_ADDR_LARGE_THRESHOLD`) keyed by
+    /// base guest GPU VA. Each bucket stores `(token, logical_size)` in ascending insertion order.
+    by_base: BTreeMap<u64, Vec<(u64, u64)>>,
+    /// Global maximum logical size of any entry currently in `by_base` (bounded by
+    /// `BUFFER_ADDR_LARGE_THRESHOLD` unless empty).
+    small_max_size: u64,
+    /// Large placed-buffer logical ranges (`size > BUFFER_ADDR_LARGE_THRESHOLD`):
+    /// `(token, base, logical_size)`.
+    large: Vec<(u64, u64, u64)>,
+    /// Reverse index from unique registration token to `(base, is_large)` for O(log N) removal.
+    by_token: HashMap<u64, (u64, bool)>,
+    /// Monotonic token counter preserving LIFO newest-covering-entry resolution.
+    next_token: u64,
+}
+
+impl PlacedBufferExtentInner {
+    fn resolve_remaining(&self, address: u64) -> Option<u64> {
+        if address == 0 {
+            return None;
+        }
+        let mut best: Option<(u64, u64)> = None;
+        if self.small_max_size > 0 {
+            let min_base = address.saturating_sub(self.small_max_size.saturating_sub(1));
+            for (&base, bucket) in self.by_base.range(min_base..=address).rev() {
+                let offset = address - base;
+                for &(token, size) in bucket.iter().rev() {
+                    if offset < size && best.is_none_or(|(best_tok, _)| token > best_tok) {
+                        best = Some((token, size.saturating_sub(offset)));
+                    }
+                }
+            }
+        }
+        for &(token, base, size) in self.large.iter().rev() {
+            if address >= base {
+                let offset = address - base;
+                if offset < size && best.is_none_or(|(best_tok, _)| token > best_tok) {
+                    best = Some((token, size.saturating_sub(offset)));
+                }
+            }
+        }
+        best.map(|(_, rem)| rem)
+    }
+}
+
 /// Registry of live buffer GPU virtual address ranges for `IASetVertexBuffers`,
 /// `IASetIndexBuffer`, and `Set*Root*View` resolution.
 #[derive(Default)]
 pub struct BufferAddressRegistry {
     entries: RwLock<BufferAddressRegistryInner>,
+    placed_extents: RwLock<PlacedBufferExtentInner>,
     backing_alias_resolver: Option<BackingAliasResolver>,
 }
 
@@ -71,6 +118,7 @@ impl BufferAddressRegistry {
     ) -> Self {
         Self {
             entries: RwLock::new(BufferAddressRegistryInner::default()),
+            placed_extents: RwLock::new(PlacedBufferExtentInner::default()),
             backing_alias_resolver,
         }
     }
@@ -262,6 +310,101 @@ impl BufferAddressRegistry {
     ) -> Option<(u64, u64)> {
         let effective = self.translate_lookup_va(gpu_va, min_span);
         self.resolve_host_address_covering_raw(host, effective, min_span)
+    }
+
+    /// Register a live placed buffer's logical `(base_va, logical_size)` span and return a unique
+    /// token for exact removal on `ID3D12Resource::Release`.
+    ///
+    /// Returns `None` without inserting when `base == 0` or `logical_size == 0`.
+    pub fn insert_placed_extent(&self, base: u64, logical_size: u64) -> Option<u64> {
+        if base == 0 || logical_size == 0 {
+            return None;
+        }
+        let mut inner = self
+            .placed_extents
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        inner.next_token = inner.next_token.wrapping_add(1);
+        if inner.next_token == 0 {
+            inner.next_token = 1;
+        }
+        let token = inner.next_token;
+        let is_large = logical_size > BUFFER_ADDR_LARGE_THRESHOLD;
+        if is_large {
+            inner.large.push((token, base, logical_size));
+        } else {
+            if logical_size > inner.small_max_size {
+                inner.small_max_size = logical_size;
+            }
+            inner
+                .by_base
+                .entry(base)
+                .or_default()
+                .push((token, logical_size));
+        }
+        inner.by_token.insert(token, (base, is_large));
+        Some(token)
+    }
+
+    /// Remove a previously registered placed-buffer logical extent by its registration `token`.
+    pub fn remove_placed_extent(&self, token: u64) {
+        let mut inner = self
+            .placed_extents
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some((base, is_large)) = inner.by_token.remove(&token) else {
+            return;
+        };
+        if is_large {
+            inner.large.retain(|&(entry_tok, _, _)| entry_tok != token);
+        } else if let Some(bucket) = inner.by_base.get_mut(&base) {
+            bucket.retain(|&(entry_tok, _)| entry_tok != token);
+            if bucket.is_empty() {
+                inner.by_base.remove(&base);
+            }
+            if inner.by_base.is_empty() {
+                inner.small_max_size = 0;
+            }
+        }
+    }
+
+    /// Return the remaining logical byte span (`logical_size - offset`) of the newest live placed
+    /// buffer covering `gpu_va`, if any.
+    ///
+    /// Checks `gpu_va` directly first so sparse destination VAs match their own placed-buffer
+    /// registration without aliasing; if no direct match exists and `backing_alias_resolver`
+    /// translates `gpu_va` to a distinct backing VA, checks the translated VA as well.
+    pub fn resolve_placed_remaining(&self, gpu_va: u64) -> Option<u64> {
+        if gpu_va == 0 {
+            return None;
+        }
+        if let Some(rem) = self
+            .placed_extents
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .resolve_remaining(gpu_va)
+        {
+            return Some(rem);
+        }
+        let effective = self.translate_lookup_va(gpu_va, 1);
+        if effective != gpu_va {
+            self.placed_extents
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .resolve_remaining(effective)
+        } else {
+            None
+        }
+    }
+
+    /// Number of live placed-buffer logical extents currently tracked.
+    #[cfg(test)]
+    pub(crate) fn live_placed_extent_count(&self) -> usize {
+        self.placed_extents
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .by_token
+            .len()
     }
 }
 
