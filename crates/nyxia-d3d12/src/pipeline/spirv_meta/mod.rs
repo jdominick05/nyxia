@@ -1,0 +1,18 @@
+//! SPIR-V metadata scanning for workgroup size and BDA/PSB provenance guard flags.
+
+mod bounds_guard;
+mod entry;
+mod parse;
+mod provenance;
+mod psb_analysis;
+
+pub use entry::{
+    ComputeSpirvMeta, GraphicsSpirvMeta, parse_compute_spirv_meta,
+    parse_compute_spirv_meta_with_roots, parse_spirv_unbounded_psb_bitcast,
+    parse_spirv_unrooted_bda,
+};
+pub(crate) use entry::{parse_graphics_spirv_meta_with_roots, sanitize_workgroup_size};
+#[allow(unused_imports)]
+pub(super) use provenance::{AddrOrigin, ClauseSet, ParamClause};
+#[allow(unused_imports)]
+pub(super) use psb_analysis::SpirvPsbFlags;
