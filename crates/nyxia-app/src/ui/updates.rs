@@ -68,7 +68,7 @@ impl NyxiaApp {
                                         if installing.is_some() {
                                             "Updating..."
                                         } else {
-                                            "Update & Relaunch"
+                                            "Update & relaunch"
                                         },
                                         palette,
                                     ),
@@ -79,7 +79,7 @@ impl NyxiaApp {
                             self.jobs.install_update_async(info.clone());
                         }
                         if ui
-                            .add(theme::animated_button("View Release & Changelog", palette))
+                            .add(theme::animated_button("View release & changelog", palette))
                             .clicked()
                         {
                             self.update_action_err = open_external_https_url(&info.html_url).err();
@@ -116,7 +116,7 @@ impl NyxiaApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Version & Updates")
+                        RichText::new("Version & updates")
                             .size(15.0)
                             .strong()
                             .color(palette.text_primary),
@@ -190,9 +190,9 @@ impl NyxiaApp {
                         !self.update_checking && installing.is_none(),
                         accent_button(
                             if self.update_checking {
-                                "Checking for Updates..."
+                                "Checking for updates..."
                             } else {
-                                "Check for Updates Now"
+                                "Check for updates"
                             },
                             palette,
                         ),
@@ -208,7 +208,7 @@ impl NyxiaApp {
                     }
 
                     if ui
-                        .add(theme::animated_button("Open Releases Page", palette))
+                        .add(theme::animated_button("Open Releases page", palette))
                         .clicked()
                         && !self.deterministic
                     {
@@ -219,7 +219,7 @@ impl NyxiaApp {
                     if let Some(info) = &available_info {
                         if ui
                             .add(theme::animated_button(
-                                "View Release & Changelog",
+                                "View release & changelog",
                                 palette,
                             ))
                             .clicked()
@@ -237,7 +237,7 @@ impl NyxiaApp {
                                         if installing.is_some() {
                                             "Updating..."
                                         } else {
-                                            "Update & Relaunch"
+                                            "Update & relaunch"
                                         },
                                         palette,
                                     ),
@@ -321,7 +321,7 @@ impl NyxiaApp {
                                 .color(palette.text_muted),
                         );
                         if ui
-                            .add(theme::animated_button("Show Reminder Again", palette))
+                            .add(theme::animated_button("Show reminder again", palette))
                             .clicked()
                             && !self.deterministic
                         {

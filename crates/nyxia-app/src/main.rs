@@ -44,14 +44,14 @@ use egui::{Vec2, ViewportBuilder};
 #[command(
     name = "nyxia-app",
     version = version::CLI_VERSION,
-    about = "Nyxia — Xbox Series X|S Emulator (Pre-Alpha) portable GUI and headless smoke runner"
+    about = "Nyxia — Xbox Series X|S emulator (pre-alpha) portable launcher and headless CLI"
 )]
 struct Cli {
-    /// Run the Slice 1 end-to-end VFS + gfx10-spv + VkHost compute smoke proof.
+    /// Run the end-to-end VFS, gfx10-spv, and VkHost Vulkan compute smoke test.
     #[arg(long)]
     smoke: bool,
 
-    /// Run the built-in clean-room D3D12 + GFX10.3 homebrew demo headlessly.
+    /// Run the built-in clean-room D3D12 and GFX10.3 homebrew demo headlessly.
     #[arg(long = "homebrew-demo")]
     homebrew_demo: bool,
 
@@ -59,27 +59,27 @@ struct Cli {
     #[arg(long = "homebrew-3d-demo")]
     homebrew_3d_demo: bool,
 
-    /// Run the bundled `nyxia-bench.szvd` GPU capability benchmark headlessly.
+    /// Run the bundled nyxia-bench.szvd GPU capability benchmark headlessly.
     #[arg(long)]
     bench: bool,
 
-    /// Benchmark page slug for `--bench` (or `all`).
+    /// Benchmark page slug for --bench (or "all").
     #[arg(long, default_value = "all", value_name = "PAGE")]
     page: String,
 
-    /// Measured frames to render per page for `--bench`.
+    /// Measured frames to render per page for --bench.
     #[arg(long, default_value_t = 100, value_name = "N")]
     frames: u64,
 
-    /// Untimed warmup frames per page for `--bench` (defaults to 10 when `--frames > 1`, or 0 when `--frames 1`).
+    /// Untimed warmup frames per page for --bench (defaults to 10 when --frames > 1, or 0 when --frames 1).
     #[arg(long, value_name = "N")]
     warmup: Option<u64>,
 
-    /// Export a clean `nyxia-bench.szvd` archive to PATH and exit.
+    /// Export a clean nyxia-bench.szvd archive to PATH and exit.
     #[arg(long = "export-bench", value_name = "PATH")]
     export_bench: Option<PathBuf>,
 
-    /// Launch a .szvd virtual disk or loose title directory directly into the pop-out game window.
+    /// Launch a .szvd archive or loose title folder directly into the pop-out game window.
     #[arg(long = "launch", value_name = "PATH")]
     launch: Option<PathBuf>,
 
@@ -99,11 +99,11 @@ struct Cli {
     #[arg(long = "dump-png", value_name = "PATH")]
     dump_png: Option<PathBuf>,
 
-    /// Save per-page 256x256 RGBA8 PNGs from `--bench` into DIR.
+    /// Save per-page 256x256 RGBA8 PNGs from --bench into DIR.
     #[arg(long = "dump-dir", value_name = "DIR")]
     dump_dir: Option<PathBuf>,
 
-    /// Write structured privacy-safe JSON report from `--bench` to PATH.
+    /// Write a structured, privacy-safe JSON report from --bench or --scan-dxil to PATH.
     #[arg(long = "json-report", value_name = "PATH")]
     json_report: Option<PathBuf>,
 
@@ -111,19 +111,19 @@ struct Cli {
     #[arg(long = "dump-ui-png", value_name = "DIR")]
     dump_ui_png: Option<PathBuf>,
 
-    /// Audit PE32+ imports for a raw .exe/.dll file or a .szvd virtual disk and exit.
+    /// Audit PE32+ imports for a raw .exe/.dll file or a .szvd archive and exit.
     #[arg(long = "audit-imports", value_name = "PATH")]
     audit_imports: Option<PathBuf>,
 
-    /// Validate multi-module PE32+ loader readiness (LaunchPlan) for a .szvd virtual disk without executing guest code.
+    /// Validate multi-module PE32+ loader readiness (LaunchPlan) for a .szvd archive without executing guest code.
     #[arg(long = "dry-run-boot", value_name = "PATH")]
     dry_run_boot: Option<PathBuf>,
 
-    /// Override entry executable VFS path for --dry-run-boot, --boot-probe, or --launch.
+    /// Override the entry executable VFS path for --dry-run-boot, --boot-probe, or --launch.
     #[arg(long, value_name = "VFS_PATH")]
     entry: Option<String>,
 
-    /// Run a staged live multi-module boot probe on a .szvd virtual disk and exit.
+    /// Run a staged live multi-module boot probe on a .szvd archive and exit.
     #[arg(long = "boot-probe", value_name = "PATH")]
     boot_probe: Option<PathBuf>,
 
@@ -143,15 +143,15 @@ struct Cli {
     #[arg(long = "trace-d3d12")]
     trace_d3d12: bool,
 
-    /// Append a `[nyxia-boot] diagnostic ...` footer line to the full --boot-probe report.
+    /// Append a "[nyxia-boot] diagnostic ..." footer line to the full --boot-probe report.
     #[arg(short = 'v', long = "verbose")]
     verbose: bool,
 
-    /// Print only one `[nyxia-boot] stage=... status=...` summary line for --boot-probe.
+    /// Print only one "[nyxia-boot] stage=... status=..." summary line for --boot-probe.
     #[arg(short = 'q', long = "quiet")]
     quiet: bool,
 
-    /// Write a deterministic privacy-safe boot-probe summary JSON to PATH.
+    /// Write a deterministic, privacy-safe boot-probe summary JSON to PATH.
     #[arg(long = "probe-summary-json", value_name = "PATH")]
     probe_summary_json: Option<PathBuf>,
 
@@ -159,38 +159,38 @@ struct Cli {
     #[arg(long = "dump-first-frame", value_name = "PATH")]
     dump_first_frame: Option<PathBuf>,
 
-    /// Save the first presented non-black RGBA8 frame from --boot-probe as a PNG (persisted immediately on present).
+    /// Save the first presented non-black RGBA8 frame from --boot-probe or --launch as a PNG (persisted immediately on present).
     #[arg(long = "dump-first-nonblack-frame", value_name = "PATH")]
     dump_first_nonblack_frame: Option<PathBuf>,
 
-    /// Save the final presented RGBA8 frame from --boot-probe as a PNG (persisted once at shutdown).
+    /// Save the final presented RGBA8 frame from --boot-probe or --launch as a PNG (persisted once at shutdown).
     #[arg(long = "dump-last-frame", value_name = "PATH")]
     dump_last_frame: Option<PathBuf>,
 
-    /// Save the first published RGBA8 frame with frame_index >= FRAME from --boot-probe as a PNG
-    /// (repeatable; format `<FRAME=PATH>`).
+    /// Save the first published RGBA8 frame with frame_index >= FRAME from --boot-probe or --launch as a PNG
+    /// (repeatable; format FRAME=PATH).
     #[arg(long = "dump-frame-at", value_name = "FRAME=PATH")]
     dump_frame_at: Vec<String>,
 
-    /// Persist Vulkan VkPipelineCache bytes to PATH across --boot-probe or GUI sessions.
+    /// Persist the Vulkan pipeline cache (VkPipelineCache) to PATH across --boot-probe, --launch, or GUI sessions.
     #[arg(long = "pipeline-cache", value_name = "PATH")]
     pipeline_cache: Option<PathBuf>,
 
-    /// Persist compiled SPIR-V ShaderCache entries to PATH across --boot-probe or GUI sessions
-    /// (defaults to `<pipeline-cache>.spvcache` when `--pipeline-cache` is supplied).
+    /// Persist the compiled SPIR-V shader cache to PATH across --boot-probe, --launch, or GUI sessions
+    /// (defaults to PIPELINE_CACHE.spvcache when --pipeline-cache is supplied).
     #[arg(long = "shader-cache", value_name = "PATH")]
     shader_cache: Option<PathBuf>,
 
-    /// Persist writable console drives (`settings:`, `p:`/`pls:`, `t:`) and `XGameSave`
-    /// containers under DIR across --boot-probe, --launch, or GUI sessions.
+    /// Persist game saves (XGameSave containers and writable console drives settings:, p:/pls:, t:)
+    /// under DIR across --boot-probe, --launch, or GUI sessions.
     #[arg(long = "save-dir", value_name = "DIR")]
     save_dir: Option<PathBuf>,
 
-    /// Offline DXIL compatibility scanner for a file, directory, or .szvd virtual disk.
+    /// Run the offline DXIL compatibility scanner on a file, folder, or .szvd archive.
     #[arg(long = "scan-dxil", value_name = "PATH")]
     scan_dxil: Option<PathBuf>,
 
-    /// Validate emitted SPIR-V 1.6 modules via `spirv-val --target-env vulkan1.3` during --scan-dxil.
+    /// Validate emitted SPIR-V 1.6 modules via "spirv-val --target-env vulkan1.3" during --scan-dxil.
     #[arg(long = "spirv-val")]
     spirv_val: bool,
 
@@ -202,7 +202,7 @@ struct Cli {
     #[arg(long = "baseline-json", value_name = "PATH")]
     baseline_json: Option<PathBuf>,
 
-    /// Fail --scan-dxil with a non-zero exit code on regression vs --baseline-json (assumes the same input corpus).
+    /// Fail --scan-dxil with a non-zero exit code on regressions vs. --baseline-json (assumes the same input corpus).
     #[arg(long = "fail-on-regression")]
     fail_on_regression: bool,
 }
@@ -224,7 +224,14 @@ fn install_bcpack_tables_from_env() {
         Ok(tables) => {
             let loaded = tables.loaded_count();
             nyxia_hle::dstorage::set_bcpack_tables(Some(std::sync::Arc::new(tables)));
-            eprintln!("nyxia: loaded {loaded} BCPack runtime table(s)");
+            eprintln!(
+                "nyxia: loaded {}",
+                library::format_count(
+                    loaded as u64,
+                    "BCPack runtime table",
+                    "BCPack runtime tables"
+                )
+            );
         }
         Err(err) => {
             nyxia_hle::dstorage::set_bcpack_tables(None);

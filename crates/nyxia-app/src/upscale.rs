@@ -55,7 +55,7 @@ impl UpscalerBackend {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
-            Self::BuiltInTemporal => "Built-in Temporal",
+            Self::BuiltInTemporal => "Built-in temporal",
             Self::Fsr315 => "FSR 3.1.5",
             Self::Fsr4 => "FSR 4 (INT8/FP8)",
         }
@@ -193,18 +193,18 @@ impl Fsr4Tier {
     pub fn classify_with_pci(adapter_name: &str, vendor_id: u32, device_id: u32) -> (Self, String) {
         if vendor_id == 0x1002 {
             if (0x7550..=0x755F).contains(&device_id) {
-                return (Self::Fp8Rdna4, "RDNA 4 · FSR 4 FP8 Tier".to_string());
+                return (Self::Fp8Rdna4, "RDNA 4 · FSR 4 FP8 tier".to_string());
             }
             if (0x7440..=0x748F).contains(&device_id) {
                 return (
                     Self::Int8Compute,
-                    "RDNA 3 · FSR 4 INT8 Compute Tier".to_string(),
+                    "RDNA 3 · FSR 4 INT8 compute tier".to_string(),
                 );
             }
             if (0x73A0..=0x73FF).contains(&device_id) {
                 return (
                     Self::Int8Compute,
-                    "RDNA 2 · FSR 4 INT8 Compute Tier".to_string(),
+                    "RDNA 2 · FSR 4 INT8 compute tier".to_string(),
                 );
             }
         }
@@ -223,7 +223,7 @@ impl Fsr4Tier {
             || lower.contains("navi 4")
             || lower.contains("gfx12")
         {
-            return (Self::Fp8Rdna4, "RDNA 4 · FSR 4 FP8 Tier".to_string());
+            return (Self::Fp8Rdna4, "RDNA 4 · FSR 4 FP8 tier".to_string());
         }
         if lower.contains("rx 7")
             || lower.contains("7900")
@@ -235,7 +235,7 @@ impl Fsr4Tier {
         {
             return (
                 Self::Int8Compute,
-                "RDNA 3 · FSR 4 INT8 Compute Tier".to_string(),
+                "RDNA 3 · FSR 4 INT8 compute tier".to_string(),
             );
         }
         if lower.contains("rx 6")
@@ -248,12 +248,12 @@ impl Fsr4Tier {
         {
             return (
                 Self::Int8Compute,
-                "RDNA 2 · FSR 4 INT8 Compute Tier".to_string(),
+                "RDNA 2 · FSR 4 INT8 compute tier".to_string(),
             );
         }
         (
             Self::Int8Compute,
-            "Vulkan 1.3 · FSR 4 INT8 Compute Tier".to_string(),
+            "Vulkan 1.3 · FSR 4 INT8 compute tier".to_string(),
         )
     }
 }
@@ -325,10 +325,10 @@ impl FidelityFxProbeStatus {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("fidelityfx");
-                format!("FidelityFX SDK 2.x Ready ({name})")
+                format!("FidelityFX SDK 2.x ready ({name})")
             }
             Self::MissingSdk { .. } => {
-                "Drop-in FidelityFX SDK 2.x missing — using Built-in Temporal fallback".to_string()
+                "FidelityFX SDK 2.x not found — using built-in temporal fallback".to_string()
             }
         }
     }

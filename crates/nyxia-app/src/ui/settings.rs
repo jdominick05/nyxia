@@ -12,7 +12,7 @@ use crate::input_mapping::{
     BindableKey, ControlSlot, InputMapping, InputPreset, contextual_hotkey_note,
     reserved_hotkey_reason,
 };
-use crate::library;
+use crate::library::{self, format_count};
 use crate::perf_hud::PerfOverlayLevel;
 use crate::theme::{self, ThemeId, ThemePalette};
 use crate::upscale::{FrameCapMode, Fsr4Tier, UpscalerBackend, UpscalerQuality};
@@ -22,14 +22,14 @@ impl NyxiaApp {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(
-                RichText::new("System & Settings")
+                RichText::new("System & settings")
                     .size(22.0)
                     .strong()
                     .color(palette.text_primary),
             );
             ui.label(
                 RichText::new(
-                    "Appearance themes, cover artwork, portable zero-installer config, and Gantry Vulkan 1.3 GPU hardware",
+                    "Appearance themes, cover art, portable configuration, and Gantry Vulkan 1.3 GPU settings",
                 )
                 .size(12.0)
                 .color(palette.text_muted),
@@ -46,7 +46,7 @@ impl NyxiaApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Appearance & Color Theme")
+                        RichText::new("Appearance & color theme")
                             .size(15.0)
                             .strong()
                             .color(palette.text_primary),
@@ -96,7 +96,7 @@ impl NyxiaApp {
                 // Cover Art configuration inside same compact card
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Cover Art:")
+                        RichText::new("Cover art:")
                             .size(13.0)
                             .strong()
                             .color(palette.text_primary),
@@ -111,7 +111,7 @@ impl NyxiaApp {
                     }
                     ui.add_space(10.0);
                     ui.label(
-                        RichText::new("SteamGridDB API Key:")
+                        RichText::new("SteamGridDB API key:")
                             .size(12.0)
                             .color(palette.text_secondary),
                     );
@@ -136,17 +136,21 @@ impl NyxiaApp {
                         self.show_sgdb_key = !self.show_sgdb_key;
                     }
                     if ui
-                        .add(theme::animated_button("Clear Cache", palette))
+                        .add(theme::animated_button("Clear cache", palette))
                         .clicked()
                         && !self.deterministic
                     {
                         match artwork::clear_art_cache(&self.art_cache_dir) {
                             Ok(n) => {
                                 self.art_textures.clear();
-                                self.art_feedback = Some(format!("Cleared {n} cached cover(s)."));
+                                self.art_feedback = Some(format!(
+                                    "Cleared {}.",
+                                    format_count(n as u64, "cached cover", "cached covers")
+                                ));
                             }
                             Err(err) => {
-                                self.art_feedback = Some(format!("Clear failed: {err}"));
+                                self.art_feedback =
+                                    Some(format!("Failed to clear cover art cache: {err}"));
                             }
                         }
                     }
@@ -162,7 +166,7 @@ impl NyxiaApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Portable Configuration")
+                        RichText::new("Portable configuration")
                             .size(15.0)
                             .strong()
                             .color(palette.text_primary),
@@ -191,7 +195,7 @@ impl NyxiaApp {
                         },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(accent_button("Save Config", palette)).clicked() {
+                        if ui.add(accent_button("Save config", palette)).clicked() {
                             self.config.default_chunk_kib = self.packer_chunk_kib;
                             self.config.default_zstd_level = self.packer_zstd_level;
                             self.config.default_threads = self.packer_threads;
@@ -199,7 +203,7 @@ impl NyxiaApp {
                             self.persist_config();
                         }
                         if ui
-                            .add(theme::animated_button("Reset Defaults", palette))
+                            .add(theme::animated_button("Reset defaults", palette))
                             .clicked()
                         {
                             self.config = NyxiaConfig::default();
@@ -240,7 +244,7 @@ impl NyxiaApp {
 
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Library Folders & Standalone .szvd Files")
+                    RichText::new("Library folders & standalone .szvd archives")
                         .size(12.5)
                         .strong()
                         .color(palette.text_primary),
@@ -304,7 +308,7 @@ impl NyxiaApp {
                         false,
                     );
                     if ui
-                        .add(theme::animated_button("+ Add Path", palette))
+                        .add(theme::animated_button("+ Add path", palette))
                         .clicked()
                     {
                         let trimmed = self.new_dir_input.trim();
@@ -328,13 +332,13 @@ impl NyxiaApp {
                         }
                     }
                     if ui
-                        .add(theme::animated_button("Browse Folder...", palette))
+                        .add(theme::animated_button("Browse folder...", palette))
                         .clicked()
                     {
                         self.pick_and_add_library_folder();
                     }
                     if ui
-                        .add(theme::animated_button("Add .szvd File...", palette))
+                        .add(theme::animated_button("Add .szvd archive...", palette))
                         .clicked()
                     {
                         self.pick_and_add_szvd_file();
@@ -357,7 +361,7 @@ impl NyxiaApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Gantry Vulkan 1.3 GPU & Validation Self-Test")
+                        RichText::new("Gantry Vulkan 1.3 GPU & validation self-test")
                             .size(15.0)
                             .strong()
                             .color(palette.text_primary),
@@ -368,9 +372,9 @@ impl NyxiaApp {
                                 !self.smoke_running,
                                 accent_button(
                                     if self.smoke_running {
-                                        "Running Smoke Test..."
+                                        "Running smoke test..."
                                     } else {
-                                        "Run Vulkan Validation Smoke Test"
+                                        "Run Vulkan validation smoke test"
                                     },
                                     palette,
                                 ),
@@ -488,7 +492,7 @@ impl NyxiaApp {
                                 };
                                 ui.label(
                                     RichText::new(format!(
-                                        "Vulkan {}.{} · PCI {:04x}:{:04x} · {} · Timeline Fences: {} · Dynamic Rendering: {}",
+                                        "Vulkan {}.{} · PCI {:04x}:{:04x} · {} · Timeline fences: {} · Dynamic rendering: {}",
                                         dev.api_version.0,
                                         dev.api_version.1,
                                         dev.vendor_id,
@@ -531,11 +535,23 @@ impl NyxiaApp {
                                         );
                                         ui.label(
                                             RichText::new(format!(
-                                                "{} · {} compute lanes · {} SPIR-V words · {} validation errors · {:.2} ms",
+                                                "{} · {} · {} · {} · {:.2} ms",
                                                 report.adapter_name,
-                                                report.lanes,
-                                                report.spirv_words,
-                                                report.validation_errors,
+                                                format_count(
+                                                    report.lanes as u64,
+                                                    "compute lane",
+                                                    "compute lanes"
+                                                ),
+                                                format_count(
+                                                    report.spirv_words as u64,
+                                                    "SPIR-V word",
+                                                    "SPIR-V words"
+                                                ),
+                                                format_count(
+                                                    report.validation_errors as u64,
+                                                    "validation error",
+                                                    "validation errors"
+                                                ),
                                                 report.elapsed_ms
                                             ))
                                             .size(12.0)
@@ -553,7 +569,7 @@ impl NyxiaApp {
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.label(
-                                        RichText::new(format!("Vulkan Smoke Failed: {err}"))
+                                        RichText::new(format!("Vulkan smoke test failed: {err}"))
                                             .size(12.0)
                                             .color(palette.danger),
                                     );
@@ -576,7 +592,7 @@ impl NyxiaApp {
                     .or_else(|| self.devices.first());
                 let active_adapter = selected_dev
                     .map(|d| d.name.as_str())
-                    .unwrap_or("Vulkan 1.3 Adapter");
+                    .unwrap_or("Vulkan 1.3 adapter");
                 let (_, fsr4_badge) = if self.deterministic {
                     Fsr4Tier::classify(active_adapter)
                 } else if let Some(dev) = selected_dev {
@@ -587,7 +603,7 @@ impl NyxiaApp {
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Upscaling & Frame Generation (FidelityFX)")
+                        RichText::new("Upscaling & frame generation (FidelityFX)")
                             .size(15.0)
                             .strong()
                             .color(palette.text_primary),
@@ -707,7 +723,7 @@ impl NyxiaApp {
                     if ui
                         .checkbox(
                             &mut self.config.frame_gen_enabled,
-                            "FSR 3.1.5 Optical Flow / Frame Gen",
+                            "FSR 3.1.5 optical flow frame generation",
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .changed()
@@ -721,7 +737,7 @@ impl NyxiaApp {
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Frame Pacing:")
+                        RichText::new("Frame pacing:")
                             .size(12.5)
                             .strong()
                             .color(palette.text_secondary),
@@ -788,7 +804,7 @@ impl NyxiaApp {
                 match BindableKey::from_egui_key(egui_key) {
                     None => {
                         self.controls_feedback = Some(Err(format!(
-                            "Key `{}` is not supported for controller binding.",
+                            "Key \"{}\" is not supported for controller bindings.",
                             egui_key.name()
                         )));
                     }
@@ -824,7 +840,7 @@ impl NyxiaApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Controls & Input Mapping")
+                        RichText::new("Controller bindings")
                             .size(15.0)
                             .strong()
                             .color(palette.text_primary),
@@ -852,7 +868,7 @@ impl NyxiaApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add(theme::animated_button("Reset to Defaults", palette))
+                            .add(theme::animated_button("Reset to defaults", palette))
                             .clicked()
                         {
                             self.config.game_window.input_mapping = InputMapping::default();
@@ -905,7 +921,7 @@ impl NyxiaApp {
                 ui.add_space(6.0);
                 const GROUPS: &[(&str, &[ControlSlot])] = &[
                     (
-                        "Face & Menu",
+                        "Face & menu",
                         &[
                             ControlSlot::A,
                             ControlSlot::AAlt,
@@ -917,7 +933,7 @@ impl NyxiaApp {
                         ],
                     ),
                     (
-                        "Shoulders, Triggers & Clicks",
+                        "Shoulders, triggers & stick clicks",
                         &[
                             ControlSlot::LeftBumper,
                             ControlSlot::RightBumper,
@@ -937,7 +953,7 @@ impl NyxiaApp {
                         ],
                     ),
                     (
-                        "Left Stick",
+                        "Left stick",
                         &[
                             ControlSlot::LeftStickUp,
                             ControlSlot::LeftStickDown,
@@ -946,7 +962,7 @@ impl NyxiaApp {
                         ],
                     ),
                     (
-                        "Right Stick",
+                        "Right stick",
                         &[
                             ControlSlot::RightStickUp,
                             ControlSlot::RightStickDown,
@@ -1055,7 +1071,7 @@ impl NyxiaApp {
 
                 ui.label(
                     RichText::new(format!(
-                        "Reserved hotkeys: F3 (Perf HUD) · F11 (Fullscreen) · F12 (Screenshot) · {}. Shift+Tab, Alt+Enter, and Esc (when overlay is open) stay guarded automatically. Mouse-look is deferred to a follow-up update.",
+                        "Reserved hotkeys: F3 (Performance HUD) · F11 (Fullscreen) · F12 (Screenshot) · {} (Mouse release). Shift+Tab, Alt+Enter, and Esc (when the overlay is open) stay guarded automatically. Mouse look is planned for a follow-up update.",
                         release_shortcut.label()
                     ))
                     .size(11.0)
@@ -1075,7 +1091,7 @@ impl NyxiaApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("User Profile")
+                        RichText::new("User profile")
                             .size(15.0)
                             .strong()
                             .color(palette.text_primary),
@@ -1147,7 +1163,7 @@ impl NyxiaApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new("Game Window & Overlay")
+                    RichText::new("Game window & overlay")
                         .size(15.0)
                         .strong()
                         .color(palette.text_primary),
@@ -1183,7 +1199,7 @@ impl NyxiaApp {
                             "Show shader compilation indicator",
                         )
                         .on_hover_text(
-                            "Live in-game pill while new shaders compile. The startup progress screen is always shown.",
+                            "Shows an in-game indicator while new shaders compile. The startup progress screen is always shown.",
                         )
                         .changed()
                     {
@@ -1276,8 +1292,13 @@ impl NyxiaApp {
                                     .map(|s| s.label())
                                     .collect::<Vec<_>>()
                                     .join(", ");
+                                let binding_word = if cleared.len() == 1 {
+                                    "binding"
+                                } else {
+                                    "bindings"
+                                };
                                 self.controls_feedback = Some(Err(format!(
-                                    "Cleared conflicting binding(s) for {}: {names}.",
+                                    "Cleared conflicting {binding_word} for {}: {names}.",
                                     sc.label()
                                 )));
                             }
@@ -1313,7 +1334,7 @@ impl NyxiaApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Shader & Pipeline Cache")
+                        RichText::new("Shader & pipeline cache")
                             .size(15.0)
                             .strong()
                             .color(palette.text_primary),
@@ -1345,11 +1366,11 @@ impl NyxiaApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let clear_btn = ui.add_enabled(
                             !session_active,
-                            theme::animated_button("Clear Shader Cache", palette),
+                            theme::animated_button("Clear shader & pipeline cache", palette),
                         );
                         let clear_btn = if session_active {
                             clear_btn.on_disabled_hover_text(
-                                "Stop active guest sessions before clearing shader cache.",
+                                "Stop active game sessions before clearing the shader and pipeline caches.",
                             )
                         } else {
                             clear_btn
@@ -1366,13 +1387,14 @@ impl NyxiaApp {
                             ) {
                                 Ok((files, bytes)) => {
                                     self.shader_cache_feedback = Some(format!(
-                                        "Cleared shader cache ({files} file(s), {}).",
+                                        "Cleared shader and pipeline caches ({}, {}).",
+                                        format_count(files as u64, "file", "files"),
                                         crate::pipeline_cache::format_bytes_human(bytes)
                                     ));
                                 }
                                 Err(err) => {
                                     self.shader_cache_feedback =
-                                        Some(format!("Clear failed: {err}"));
+                                        Some(format!("Failed to clear caches: {err}"));
                                 }
                             }
                             self.refresh_shader_cache_snapshot();
@@ -1385,7 +1407,7 @@ impl NyxiaApp {
                 if ui
                     .checkbox(
                         &mut enabled,
-                        RichText::new("Persist compiled SPIR-V shaders & Vulkan pipeline cache")
+                        RichText::new("Persist SPIR-V shader cache & Vulkan pipeline cache")
                             .size(12.5)
                             .color(palette.text_secondary),
                     )
@@ -1402,7 +1424,7 @@ impl NyxiaApp {
                 if let Some(pc_path) = &snap.pipeline_path {
                     ui.label(
                         RichText::new(format!(
-                            "Vulkan Pipeline Cache: {} ({})",
+                            "Vulkan pipeline cache: {} ({})",
                             pc_path.display(),
                             crate::pipeline_cache::format_bytes_human(snap.pipeline_bytes)
                         ))
@@ -1411,22 +1433,27 @@ impl NyxiaApp {
                     );
                 } else {
                     ui.label(
-                        RichText::new("Vulkan Pipeline Cache: inactive")
+                        RichText::new("Vulkan pipeline cache: inactive")
                             .size(11.5)
                             .color(palette.text_muted),
                     );
                 }
                 if let Some(sc_path) = &snap.shader_path {
                     let entries_note = match (snap.shader_entries, snap.shader_matches_build) {
-                        (Some(count), Some(true)) => format!(", {count} entries"),
+                        (Some(count), Some(true)) => {
+                            format!(", {}", format_count(count as u64, "entry", "entries"))
+                        }
                         (Some(count), Some(false)) => {
-                            format!(", {count} entries (stale build fingerprint)")
+                            format!(
+                                ", {} (stale build fingerprint)",
+                                format_count(count as u64, "entry", "entries")
+                            )
                         }
                         _ => String::new(),
                     };
                     ui.label(
                         RichText::new(format!(
-                            "SPIR-V Shader Cache: {} ({}{entries_note})",
+                            "SPIR-V shader cache: {} ({}{entries_note})",
                             sc_path.display(),
                             crate::pipeline_cache::format_bytes_human(snap.shader_bytes)
                         ))
@@ -1435,7 +1462,7 @@ impl NyxiaApp {
                     );
                 } else {
                     ui.label(
-                        RichText::new("SPIR-V Shader Cache: inactive")
+                        RichText::new("SPIR-V shader cache: inactive")
                             .size(11.5)
                             .color(palette.text_muted),
                     );
