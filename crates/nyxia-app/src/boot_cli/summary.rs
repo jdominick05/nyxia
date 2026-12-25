@@ -7,9 +7,9 @@ use crate::boot_summary::{
     BootFaultSummary, BootGpuMilestonesSummary, BootProbeStatus, DStorageSummary,
     ExecuteIndirectSummary, FssmShaderCompilationSummary, GpuRuntimeKind, HostResourcesSummary,
     PhaseTimersSummary, PipelineCacheSummary, ResourceCounterSummary, ResourceMemoryProfileSummary,
-    ShaderCacheSummary, TimeToFirst3dSummary, TimeToFirst3dTracker, UploadFlushSummary,
-    VkPipelineFeedbackSummary, Wave67StderrTelemetry, XboxExtSlotSummary, dstorage_telemetry_delta,
-    xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
+    RtTimestampsSummary, ShaderCacheSummary, TimeToFirst3dSummary, TimeToFirst3dTracker,
+    UploadFlushSummary, VkPipelineFeedbackSummary, Wave67StderrTelemetry, XboxExtSlotSummary,
+    dstorage_telemetry_delta, xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
 };
 use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver, UsageJournalSaver};
 use nyxia_d3d12::SessionHostGpu;
@@ -194,6 +194,7 @@ pub(crate) struct BootProbeFacts {
     pub(super) vk_pipeline_feedback: Option<VkPipelineFeedbackSummary>,
     pub(super) time_to_first_3d: Option<TimeToFirst3dSummary>,
     pub(super) phase_timers: Option<PhaseTimersSummary>,
+    pub(super) rt_timestamps: Option<RtTimestampsSummary>,
 }
 
 /// Aggregated Wave 67 telemetry outcomes populated by RAII delta guards during a boot probe.
@@ -367,6 +368,7 @@ pub(crate) fn milestones_summary_from_snapshot(
         inline_va_draws_skipped: snapshot.inline_va_draws_skipped,
         unbounded_psb_bitcast_dispatches_skipped: snapshot.unbounded_psb_bitcast_dispatches_skipped,
         unbounded_psb_bitcast_draws_skipped: snapshot.unbounded_psb_bitcast_draws_skipped,
+        rt_stage_gated_dispatches_skipped: snapshot.rt_stage_gated_dispatches_skipped,
         pso_stream_rejects: snapshot.pso_stream_rejects,
         pso_stream_rejects_mesh_stage: snapshot.pso_stream_rejects_mesh_stage,
         pso_stream_rejects_mesh_only: snapshot.pso_stream_rejects_mesh_only,
@@ -663,6 +665,33 @@ impl PhaseTimersDeltaGuard<'_> {
 }
 
 impl Drop for PhaseTimersDeltaGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(super) struct RtTimestampsGuard<'a> {
+    pub(super) enabled: bool,
+    pub(super) out: &'a mut Option<RtTimestampsSummary>,
+    pub(super) finalized: bool,
+}
+
+impl RtTimestampsGuard<'_> {
+    pub(super) fn finalize(&mut self) -> Option<RtTimestampsSummary> {
+        if !self.finalized {
+            self.finalized = true;
+            if self.enabled {
+                let snap = nyxia_d3d12::snapshot_global_rt_timestamps();
+                if !snap.is_empty() || nyxia_d3d12::rt_timestamps_env_enabled() {
+                    *self.out = Some(RtTimestampsSummary::from_snapshot(&snap));
+                }
+            }
+        }
+        self.out.clone()
+    }
+}
+
+impl Drop for RtTimestampsGuard<'_> {
     fn drop(&mut self) {
         let _ = self.finalize();
     }

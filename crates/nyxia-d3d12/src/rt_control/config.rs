@@ -1,0 +1,411 @@
+//! Fail-closed RT stage gate (`NYXIA_RT_STAGE`), PSO hex-prefix allow/deny filters
+//! (`NYXIA_RT_ALLOW_PSO` / `NYXIA_RT_DENY_PSO`), and opt-in timestamp toggle
+//! (`NYXIA_RT_TIMESTAMPS`).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// Environment variable selecting the incremental RT bringup stage (`0`/`off`, `1`/`builders`,
+/// `all`/`4`, or unset). Unrecognized non-empty values fail closed to [`RtStage::Off`].
+pub const RT_STAGE_ENV: &str = "NYXIA_RT_STAGE";
+
+/// Environment variable specifying comma-separated lowercase hex PSO shader-digest prefixes
+/// allowed to run when a compute PSO uses VA-translated BDA.
+pub const RT_ALLOW_PSO_ENV: &str = "NYXIA_RT_ALLOW_PSO";
+
+/// Environment variable specifying comma-separated lowercase hex PSO shader-digest prefixes
+/// denied (skipped) when a compute PSO uses VA-translated BDA. Deny always dominates allow.
+pub const RT_DENY_PSO_ENV: &str = "NYXIA_RT_DENY_PSO";
+
+/// Environment variable enabling internal per-pass RT GPU timestamp queries (`1`/`true`/`on`).
+pub const RT_TIMESTAMPS_ENV: &str = "NYXIA_RT_TIMESTAMPS";
+
+/// Incremental RT bringup stage gate (`#937`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RtStage {
+    /// `0` / `off`: skip ALL `uses_va_translated_bda` compute dispatches (controlled A/B baseline).
+    Off,
+    /// `1` / `builders`: admit VA builders/refits (`uses_va_translated_bda && !uses_bvh_software_traversal`),
+    /// skip software BVH traversal (`uses_bvh_software_traversal`).
+    BuildersOnly,
+    /// Unset / `all` / `4`: admit both VA builders and software BVH traversal (default).
+    #[default]
+    All,
+}
+
+impl RtStage {
+    /// Privacy-safe static label for diagnostics and logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::BuildersOnly => "builders",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Structural classification of a VA-translated compute PSO (`#937`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RtPassKind {
+    /// `uses_va_translated_bda && !uses_bvh_software_traversal`.
+    VaBuilder,
+    /// `uses_va_translated_bda && uses_bvh_software_traversal`.
+    BvhTraversal,
+}
+
+impl RtPassKind {
+    /// Classify from the structurally verified `uses_bvh_software_traversal` flag.
+    #[inline]
+    #[must_use]
+    pub const fn from_bvh_flag(uses_bvh_software_traversal: bool) -> Self {
+        if uses_bvh_software_traversal {
+            Self::BvhTraversal
+        } else {
+            Self::VaBuilder
+        }
+    }
+
+    /// Stable static token emitted in `frame_inspect`, traces, and `--probe-summary-json`.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::VaBuilder => "rt_va_builder",
+            Self::BvhTraversal => "rt_bvh_traversal",
+        }
+    }
+}
+
+/// Reason a VA-translated compute dispatch was skipped by the RT stage/PSO gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtGateSkipReason {
+    /// `NYXIA_RT_STAGE=0|off` (or unrecognized fail-closed value).
+    StageOff,
+    /// `NYXIA_RT_STAGE=1|builders` skipped a software BVH traversal dispatch.
+    BuildersOnly,
+    /// PSO hash matched a prefix in `NYXIA_RT_DENY_PSO`.
+    PsoDenied,
+    /// `NYXIA_RT_ALLOW_PSO` was active and the PSO hash matched none of its prefixes.
+    PsoNotAllowed,
+}
+
+impl RtGateSkipReason {
+    /// Stable static token emitted in `frame_inspect` skip events and D3D12 trace lines.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StageOff => "rt_stage_off",
+            Self::BuildersOnly => "rt_stage_builders_only",
+            Self::PsoDenied => "rt_pso_denied",
+            Self::PsoNotAllowed => "rt_pso_not_allowed",
+        }
+    }
+}
+
+/// Decision returned by the RT dispatch gate for a `uses_va_translated_bda` compute dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RtGateDecision {
+    /// Admit the dispatch for execution.
+    Admit,
+    /// Skip the dispatch before root flush / VA-table sync.
+    Skip {
+        kind: RtPassKind,
+        reason: RtGateSkipReason,
+        pso_hash: String,
+    },
+}
+
+/// Format the leading 8 bytes (16 lowercase hex chars) of a 32-byte BLAKE3 shader digest.
+#[must_use]
+pub fn format_pso_hash_prefix(digest: [u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(16);
+    for &b in &digest[..8] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Zero-allocation nibble prefix match of a lowercase ASCII hex string (`1..=64` chars)
+/// against a 32-byte BLAKE3 digest. Returns `false` for empty, oversized, or non-hex prefixes.
+#[must_use]
+pub fn digest_matches_hex_prefix(digest: &[u8; 32], prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    for (i, &ch) in bytes.iter().enumerate() {
+        let nibble = match ch {
+            b'0'..=b'9' => ch - b'0',
+            b'a'..=b'f' => ch - b'a' + 10,
+            b'A'..=b'F' => ch - b'A' + 10,
+            _ => return false,
+        };
+        let byte = digest[i / 2];
+        let expected = if i % 2 == 0 { byte >> 4 } else { byte & 0x0F };
+        if nibble != expected {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parse `NYXIA_RT_STAGE`. Unset/empty defaults to [`RtStage::All`]; unrecognized non-empty
+/// values fail closed to [`RtStage::Off`].
+#[must_use]
+pub fn parse_rt_stage(raw: Option<&str>) -> RtStage {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return RtStage::All;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "0" | "off" | "none" | "false" => RtStage::Off,
+        "1" | "builders" | "builder" => RtStage::BuildersOnly,
+        "all" | "4" | "full" | "on" | "true" => RtStage::All,
+        // Fail closed on unrecognized stage strings so a typo never admits traversal unexpectedly.
+        _ => RtStage::Off,
+    }
+}
+
+/// Normalize one comma-separated hex prefix token (lowercase, optional `0x` stripped).
+fn normalize_hex_prefix(token: &str) -> Option<String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if stripped.is_empty()
+        || stripped.len() > 64
+        || !stripped.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(stripped.to_ascii_lowercase())
+}
+
+/// Parse a comma-separated PSO hex-prefix filter env var.
+///
+/// - `None` / empty / whitespace-only returns `None` (filter inactive).
+/// - Non-empty input returns `Some(valid_lowercase_prefixes)`. If every token in a non-empty
+///   allowlist is malformed, returns `Some(Vec::new())` so allowlists fail closed (admit nothing).
+#[must_use]
+pub fn parse_pso_hex_prefix_list(raw: Option<&str>) -> Option<Vec<String>> {
+    let s = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut out = Vec::new();
+    for tok in s.split(',') {
+        if let Some(norm) = normalize_hex_prefix(tok)
+            && !out.contains(&norm)
+        {
+            out.push(norm);
+        }
+    }
+    Some(out)
+}
+
+/// Parse `NYXIA_RT_TIMESTAMPS` (`1`/`true`/`yes`/`on` enables; default `false`).
+#[must_use]
+pub fn parse_rt_timestamps_enabled(raw: Option<&str>) -> bool {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+/// Immutable diagnostic control configuration for incremental RT bringup (`#937`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RtControlConfig {
+    /// Active stage gate (`All` by default).
+    pub stage: RtStage,
+    /// Optional PSO hex-prefix allowlist (`Some(vec)` restricts VA-translated dispatches to
+    /// matching PSOs; `Some(vec![])` fails closed by rejecting all).
+    pub allow_pso: Option<Vec<String>>,
+    /// PSO hex-prefix denylist (takes precedence over `allow_pso`).
+    pub deny_pso: Vec<String>,
+    /// Whether opt-in internal per-pass RT GPU timestamp queries are enabled.
+    pub timestamps_enabled: bool,
+}
+
+impl RtControlConfig {
+    /// Parse an [`RtControlConfig`] from an arbitrary env-var lookup function (for unit tests).
+    #[must_use]
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let stage = parse_rt_stage(lookup(RT_STAGE_ENV).as_deref());
+        let allow_pso = parse_pso_hex_prefix_list(lookup(RT_ALLOW_PSO_ENV).as_deref());
+        let deny_pso =
+            parse_pso_hex_prefix_list(lookup(RT_DENY_PSO_ENV).as_deref()).unwrap_or_default();
+        let timestamps_enabled = parse_rt_timestamps_enabled(lookup(RT_TIMESTAMPS_ENV).as_deref());
+        Self {
+            stage,
+            allow_pso,
+            deny_pso,
+            timestamps_enabled,
+        }
+    }
+
+    /// Return `true` when any stage or PSO filter could reject a VA-translated dispatch.
+    #[inline]
+    #[must_use]
+    pub fn is_gate_active(&self) -> bool {
+        self.stage != RtStage::All || self.allow_pso.is_some() || !self.deny_pso.is_empty()
+    }
+
+    /// Evaluate the RT gate for a compute PSO that has `uses_va_translated_bda == true`.
+    #[must_use]
+    pub fn evaluate_va_compute(
+        &self,
+        uses_bvh_software_traversal: bool,
+        shader_digest: Option<[u8; 32]>,
+    ) -> RtGateDecision {
+        let kind = RtPassKind::from_bvh_flag(uses_bvh_software_traversal);
+        let pso_hash = || {
+            shader_digest
+                .map(format_pso_hash_prefix)
+                .unwrap_or_else(|| "0000000000000000".to_string())
+        };
+
+        match self.stage {
+            RtStage::Off => {
+                return RtGateDecision::Skip {
+                    kind,
+                    reason: RtGateSkipReason::StageOff,
+                    pso_hash: pso_hash(),
+                };
+            }
+            RtStage::BuildersOnly if uses_bvh_software_traversal => {
+                return RtGateDecision::Skip {
+                    kind,
+                    reason: RtGateSkipReason::BuildersOnly,
+                    pso_hash: pso_hash(),
+                };
+            }
+            RtStage::BuildersOnly | RtStage::All => {}
+        }
+
+        if !self.deny_pso.is_empty()
+            && let Some(ref digest) = shader_digest
+            && self
+                .deny_pso
+                .iter()
+                .any(|p| digest_matches_hex_prefix(digest, p))
+        {
+            return RtGateDecision::Skip {
+                kind,
+                reason: RtGateSkipReason::PsoDenied,
+                pso_hash: pso_hash(),
+            };
+        }
+
+        if let Some(ref allow) = self.allow_pso {
+            let allowed = shader_digest
+                .as_ref()
+                .is_some_and(|digest| allow.iter().any(|p| digest_matches_hex_prefix(digest, p)));
+            if !allowed {
+                return RtGateDecision::Skip {
+                    kind,
+                    reason: RtGateSkipReason::PsoNotAllowed,
+                    pso_hash: pso_hash(),
+                };
+            }
+        }
+
+        RtGateDecision::Admit
+    }
+}
+
+static ENV_RT_CONTROL: OnceLock<Arc<RtControlConfig>> = OnceLock::new();
+
+/// Process-cached [`RtControlConfig`] parsed once from environment variables.
+#[must_use]
+pub fn env_rt_control_config() -> &'static Arc<RtControlConfig> {
+    ENV_RT_CONTROL.get_or_init(|| Arc::new(RtControlConfig::from_lookup(|k| std::env::var(k).ok())))
+}
+
+/// Whether `NYXIA_RT_TIMESTAMPS` is enabled in the process environment.
+#[inline]
+#[must_use]
+pub fn rt_timestamps_env_enabled() -> bool {
+    env_rt_control_config().timestamps_enabled
+}
+
+/// Device-scoped RT diagnostic control holder supporting lock-free hot-path checks and
+/// race-free per-device test overrides (`DeviceState::set_rt_control`).
+pub struct RtControlState {
+    fast_gate_active: AtomicBool,
+    timestamps_enabled: AtomicBool,
+    config: RwLock<Arc<RtControlConfig>>,
+}
+
+impl RtControlState {
+    /// Construct from the process-cached environment configuration.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let cfg = Arc::clone(env_rt_control_config());
+        Self::from_arc(cfg)
+    }
+
+    /// Construct with an explicit [`RtControlConfig`] (for tests and programmatic overrides).
+    #[must_use]
+    pub fn with_config(cfg: RtControlConfig) -> Self {
+        Self::from_arc(Arc::new(cfg))
+    }
+
+    fn from_arc(cfg: Arc<RtControlConfig>) -> Self {
+        Self {
+            fast_gate_active: AtomicBool::new(cfg.is_gate_active()),
+            timestamps_enabled: AtomicBool::new(cfg.timestamps_enabled),
+            config: RwLock::new(cfg),
+        }
+    }
+
+    /// Replace the active configuration on this device/command-list state without mutating
+    /// process environment variables.
+    pub fn set_config(&self, cfg: RtControlConfig) {
+        let gate_active = cfg.is_gate_active();
+        let ts_enabled = cfg.timestamps_enabled;
+        *self.config.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(cfg);
+        self.fast_gate_active.store(gate_active, Ordering::Release);
+        self.timestamps_enabled.store(ts_enabled, Ordering::Release);
+    }
+
+    /// Snapshot the current [`RtControlConfig`].
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<RtControlConfig> {
+        Arc::clone(&self.config.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Single relaxed-atomic fast check: `false` when stage is `All` with no allow/deny filters.
+    #[inline]
+    #[must_use]
+    pub fn is_gate_active(&self) -> bool {
+        self.fast_gate_active.load(Ordering::Acquire)
+    }
+
+    /// Single relaxed-atomic fast check: `false` when RT GPU timestamps are disabled.
+    #[inline]
+    #[must_use]
+    pub fn timestamps_enabled(&self) -> bool {
+        self.timestamps_enabled.load(Ordering::Acquire)
+    }
+
+    /// Evaluate the RT dispatch gate for a `uses_va_translated_bda` compute dispatch.
+    ///
+    /// Takes zero locks on the default hot path (`stage == All`, no allow/deny filters).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_va_compute(
+        &self,
+        uses_bvh_software_traversal: bool,
+        shader_digest: Option<[u8; 32]>,
+    ) -> RtGateDecision {
+        if !self.is_gate_active() {
+            return RtGateDecision::Admit;
+        }
+        let cfg = self.config.read().unwrap_or_else(|p| p.into_inner());
+        cfg.evaluate_va_compute(uses_bvh_software_traversal, shader_digest)
+    }
+}

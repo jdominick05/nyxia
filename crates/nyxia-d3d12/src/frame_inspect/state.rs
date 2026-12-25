@@ -203,6 +203,7 @@ pub(crate) const fn compute_skip_counter_deltas(
         inline_va_dispatches: diff.inline_va_dispatches_skipped,
         unbounded_psb_bitcast_draws: diff.unbounded_psb_bitcast_draws_skipped,
         unbounded_psb_bitcast_dispatches: diff.unbounded_psb_bitcast_dispatches_skipped,
+        rt_stage_gated_dispatches: diff.rt_stage_gated_dispatches_skipped,
     }
 }
 
@@ -265,6 +266,7 @@ fn on_frame_presented(
             let baseline = crate::trace::snapshot_gpu_execution_milestones();
             let mut active = ActiveCapture::new(frame_index.saturating_add(1), baseline);
             active.set_watches(config);
+            active.begin_rt_timestamps_capture();
             *ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner()) = Some(active);
             PHASE.store(PHASE_CAPTURING, Ordering::Release);
             drop(op_guard);

@@ -132,6 +132,32 @@ pub fn trace_inline_va_dispatch_skipped(
     );
 }
 
+/// Process-wide cap for `rt_stage_gated_dispatch_skipped` trace lines.
+pub const RT_STAGE_GATED_DISPATCH_SKIPPED_TRACE_CAP: u32 = 32;
+
+/// Emit one capped, address-free `rt_stage_gated_dispatch_skipped` trace line when
+/// `NYXIA_TRACE_D3D12` is enabled.
+pub fn trace_rt_stage_gated_dispatch_skipped(
+    op: &'static str,
+    rt_kind: &'static str,
+    reason: &'static str,
+    pso_hash: &str,
+    groups_x: u32,
+    groups_y: u32,
+    groups_z: u32,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, RT_STAGE_GATED_DISPATCH_SKIPPED_TRACE_CAP) {
+        return;
+    }
+    eprintln!(
+        "[nyxia-d3d12] rt_stage_gated_dispatch_skipped op={op} rt_kind={rt_kind} reason={reason} pso_hash={pso_hash} groups={groups_x}x{groups_y}x{groups_z}"
+    );
+}
+
 /// Process-wide cap for `inline_va_draw_skipped` trace lines.
 pub const INLINE_VA_DRAW_SKIPPED_TRACE_CAP: u32 = 32;
 

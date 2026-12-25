@@ -570,6 +570,10 @@ fn mixed_rooted_and_exec_predicated_unrooted_clones_shared_helpers_and_handles_s
     assert!(!meta.uses_unrooted_bda);
     assert!(!meta.uses_unguarded_psb_bitcast);
     assert!(meta.uses_va_translated_bda);
+    assert!(
+        !meta.uses_bvh_software_traversal,
+        "non-BVH VA shader must classify as VA builder (uses_bvh_software_traversal == false)"
+    );
     assert_eq!(meta.va_table_root_param, Some(1));
 }
 
@@ -627,7 +631,30 @@ fn bvh64_fssm_defaults_to_software_guest_va_hook_and_allows_stub_override() {
         sw_meta.uses_va_translated_bda,
         "rewritten BVH must require VA table"
     );
+    assert!(
+        sw_meta.uses_bvh_software_traversal,
+        "rewritten BVH software traversal MUST set uses_bvh_software_traversal == true"
+    );
     assert_eq!(sw_meta.va_table_root_param, Some(1));
+
+    // Strip ALL `OpName` (opcode 5) and `OpMemberName` (opcode 6) debug instructions to prove
+    // `uses_bvh_software_traversal` is 100% structural and NEVER inspects debug names!
+    let mut stripped_words: Vec<u32> = sw_compiled.words[..5].to_vec();
+    let mut cursor = 5usize;
+    while cursor < sw_compiled.words.len() {
+        let wc = (sw_compiled.words[cursor] >> 16) as usize;
+        let op = sw_compiled.words[cursor] & 0xFFFF;
+        if op != 5 && op != 6 {
+            stripped_words.extend_from_slice(&sw_compiled.words[cursor..cursor + wc]);
+        }
+        cursor += wc;
+    }
+    let stripped_meta = parse_compute_spirv_meta_with_roots(&stripped_words, Some(&rs.parameters));
+    assert!(stripped_meta.uses_va_translated_bda);
+    assert!(
+        stripped_meta.uses_bvh_software_traversal,
+        "uses_bvh_software_traversal must remain true with all OpName/OpMemberName stripped"
+    );
 
     // Explicit `force_bvh_stub: true` override keeps `BvhMode::StubMiss` (rooted, no VA pass).
     let stub_opts = ShaderCompileOptions {
@@ -646,6 +673,7 @@ fn bvh64_fssm_defaults_to_software_guest_va_hook_and_allows_stub_override() {
     let stub_meta = parse_compute_spirv_meta_with_roots(&stub_compiled.words, Some(&rs.parameters));
     assert!(!stub_meta.uses_unrooted_bda);
     assert!(!stub_meta.uses_va_translated_bda);
+    assert!(!stub_meta.uses_bvh_software_traversal);
     assert_ne!(
         sw_compiled.words, stub_compiled.words,
         "Software BVH and StubMiss must emit distinct SPIR-V modules"
@@ -920,6 +948,10 @@ fn synthetic_bitcast_access_chain_trailing_sampler_and_escape_fail_closed() {
     assert!(!meta.uses_unrooted_bda);
     assert!(!meta.uses_unguarded_psb_bitcast);
     assert!(meta.uses_va_translated_bda);
+    assert!(
+        !meta.uses_bvh_software_traversal,
+        "synthetic VA-translated non-BVH shader must not be classified as BVH traversal"
+    );
     assert_eq!(meta.va_table_root_param, Some(1));
 
     // 2. Escaping pointer (`OpConvertPtrToU`) MUST fail closed (`LeftUnrewritten`)!

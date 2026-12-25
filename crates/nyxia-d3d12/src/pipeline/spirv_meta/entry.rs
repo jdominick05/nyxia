@@ -44,9 +44,17 @@ pub struct ComputeSpirvMeta {
     pub uses_unrooted_bda: bool,
     /// `true` when `!uses_unrooted_bda && !uses_unguarded_psb_bitcast` and every non-rooted
     /// `PhysicalStorageBuffer` conversion reachable from `"main"` is structurally proven guarded
-    /// by a verified `#934` DXIL VA->BDA translation helper anchored to the appended private
+    /// by a verified `#934`/`#935` VA->BDA translation helper anchored to the appended private
     /// VA-table root constants.
     pub uses_va_translated_bda: bool,
+    /// `true` ONLY when `uses_va_translated_bda` is `true` AND `#935`'s structural verifier
+    /// (`va_table_guard`) verified at least one guarded BVH VA-translation hook
+    /// (`(u64, u32) -> u64` delegating to a verified VA-table helper and guarding read-only
+    /// `OpConvertUToPtr` loads via `translated_addr != 0`, never by debug name).
+    ///
+    /// Cleanly separates VA builders/refits (`uses_va_translated_bda && !uses_bvh_software_traversal`)
+    /// from software BVH traversal passes (`uses_va_translated_bda && uses_bvh_software_traversal`).
+    pub uses_bvh_software_traversal: bool,
     /// Appended private root-parameter index carrying the 8-dword `VaTableHeader` push-constant
     /// payload (`Some(guest_root_params.len() as u32)`) whenever `uses_va_translated_bda` is
     /// `true`; `None` otherwise.
@@ -71,6 +79,7 @@ impl Default for ComputeSpirvMeta {
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: false,
             uses_va_translated_bda: false,
+            uses_bvh_software_traversal: false,
             va_table_root_param: None,
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
@@ -198,11 +207,14 @@ pub fn parse_compute_spirv_meta_with_roots(
         .then(|| root_params.and_then(|p| u32::try_from(p.len()).ok()))
         .flatten();
     let uses_va_translated_bda = va_table_root_param.is_some();
+    let uses_bvh_software_traversal =
+        uses_va_translated_bda && psb_flags.uses_bvh_software_traversal;
 
     ComputeSpirvMeta {
         workgroup_size,
         uses_unrooted_bda: psb_flags.uses_unrooted_bda,
         uses_va_translated_bda,
+        uses_bvh_software_traversal,
         va_table_root_param,
         uses_unguarded_psb_bitcast: psb_flags.uses_unguarded_psb_bitcast,
         uses_guarded_mutating_psb_bitcast: psb_flags.uses_guarded_mutating_psb_bitcast,

@@ -735,6 +735,8 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                     decoded: &decoded,
                     covered_sgprs: &covered_sgprs,
                     root_sig,
+                    use_bvh_software_guest_va,
+                    bvh_float_mode: options.bvh_float_mode,
                 };
                 maybe_emit_fssm_spv_err_diag(
                     expected_stage,

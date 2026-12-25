@@ -493,6 +493,10 @@ pub struct DeviceState {
     /// Lazily-allocated GPU-readable Guest-VA -> Host-BDA translation table owner and dedicated
     /// read-only zero / writable scratch-sink OOB sentinel buffers (`#933`).
     pub va_table: Arc<GpuVaTableOwner>,
+    /// Device-scoped RT bringup stage gate, PSO allow/deny filter, and timestamp enable flag (`#937`).
+    pub rt_control: Arc<crate::rt_control::RtControlState>,
+    /// Lazily-allocated bounded internal RT GPU timestamp query ring (`#937`).
+    pub rt_timestamps: Arc<crate::rt_control::RtTimestampCollector>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -533,6 +537,7 @@ impl Drop for DeviceState {
             .unwrap_or_else(|p| p.into_inner());
         let drain_uma_here =
             Arc::strong_count(&self.uma_importer) == 1 && self.uma_importer.has_pending_imports();
+        let drain_rt_timestamps = self.rt_timestamps.has_allocated_host_resources();
         if !deferred_views.is_empty()
             || !deferred_textures.is_empty()
             || !deferred_buffers.is_empty()
@@ -540,8 +545,12 @@ impl Drop for DeviceState {
             || !inline_views.is_empty()
             || !inline_textures.is_empty()
             || drain_uma_here
+            || drain_rt_timestamps
         {
             if self.host.wait_idle().is_ok() {
+                if drain_rt_timestamps {
+                    self.rt_timestamps.destroy_after_quiesce();
+                }
                 for view in deferred_views {
                     self.host.destroy_texture_view(view);
                 }
@@ -587,6 +596,9 @@ impl Drop for DeviceState {
                 inline_views.clear();
                 if drain_uma_here {
                     self.uma_importer.fail_closed_on_quiesce_failure();
+                }
+                if drain_rt_timestamps {
+                    self.rt_timestamps.fail_closed_on_quiesce_failure();
                 }
             }
         } else {
@@ -664,6 +676,18 @@ impl DeviceState {
     /// return its active [`VaTableBinding`].
     pub fn sync_va_table(&self) -> gantry_host_api::GpuResult<VaTableBinding> {
         self.va_table.sync_snapshot()
+    }
+
+    /// Override the device's incremental RT stage gate, PSO allow/deny filter, and timestamp
+    /// collection toggle without mutating process environment variables (for tests and tooling).
+    pub fn set_rt_control(&self, cfg: crate::rt_control::RtControlConfig) {
+        self.rt_control.set_config(cfg);
+    }
+
+    /// Non-blockingly harvest completed RT timestamp slots and return this device's snapshot.
+    #[must_use]
+    pub fn rt_timestamps_snapshot(&self) -> crate::rt_control::RtTimestampsSnapshot {
+        self.rt_timestamps.snapshot()
     }
 
     /// Attach the persistent usage journal. Only the first attach wins, and nothing is attached
@@ -849,6 +873,8 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         Arc::clone(&buffer_addrs),
         Arc::clone(&deferred_buffer_reaper),
     ));
+    let rt_control = Arc::new(crate::rt_control::RtControlState::from_env());
+    let rt_timestamps = crate::rt_control::RtTimestampCollector::new(Arc::clone(&host));
     let dev = ComObject::new(
         vtbl,
         DeviceState {
@@ -896,6 +922,8 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             eager_translation: AtomicBool::new(pipelines::eager_translation_from_env()),
             usage_journal: std::sync::OnceLock::new(),
             va_table,
+            rt_control,
+            rt_timestamps,
             com_this: AtomicUsize::new(0),
         },
     );

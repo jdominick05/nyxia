@@ -565,11 +565,14 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             inline_va_dispatches: 4,
             unbounded_psb_bitcast_draws: 5,
             unbounded_psb_bitcast_dispatches: 6,
+            rt_stage_gated_dispatches: 0,
         },
         skip_events: vec![CapturedSkipEvent {
             class: "inline_va_draws",
             pso_ordinal: Some(7),
             reason: "unrooted_bda",
+            pso_hash: None,
+            rt_kind: None,
             enclosing_pass_ordinal: Some(0),
             submission_index: 3,
             preceding_pass_ordinal: Some(0),
@@ -610,6 +613,7 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
         pass_boundary_samples: Vec::new(),
         descriptor_slot_samples: Vec::new(),
         buffer_samples: Vec::new(),
+        rt_timestamps: None,
     };
     let json = serialize_report_json(&report);
     assert!(json.contains("\"pso_draws\":[]"));
@@ -1609,6 +1613,8 @@ fn harvest_attributes_pass_ordinal_and_local_skips() {
         class: "unavailable_pso_draws",
         pso_ordinal: Some(12),
         reason: "unsupported_shader",
+        pso_hash: None,
+        rt_kind: None,
         local_pass_index: Some(0),
         replay_op_index: 3,
         bound_uav_views: Vec::new(),
@@ -2006,6 +2012,8 @@ fn skip_events_record_submission_preceding_pass_and_bound_uavs() {
         class: "unavailable_pso_dispatches",
         pso_ordinal: Some(5),
         reason: "unsupported_shader",
+        pso_hash: None,
+        rt_kind: None,
         local_pass_index: None,
         replay_op_index: idx,
         bound_uav_views: views,
@@ -2851,6 +2859,7 @@ fn report_with(
         pass_boundary_samples: samples,
         descriptor_slot_samples: Vec::new(),
         buffer_samples: Vec::new(),
+        rt_timestamps: None,
     }
 }
 

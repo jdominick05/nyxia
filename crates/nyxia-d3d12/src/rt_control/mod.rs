@@ -1,0 +1,24 @@
+//! Incremental RT bringup stage gating, PSO allow/deny filtering, and opt-in internal per-pass
+//! GPU timestamp ring (`#937`).
+
+mod config;
+mod timestamps;
+
+#[cfg(test)]
+mod tests;
+
+pub use config::{
+    RT_ALLOW_PSO_ENV, RT_DENY_PSO_ENV, RT_STAGE_ENV, RT_TIMESTAMPS_ENV, RtControlConfig,
+    RtControlState, RtGateDecision, RtGateSkipReason, RtPassKind, RtStage,
+    digest_matches_hex_prefix, env_rt_control_config, format_pso_hash_prefix,
+    parse_pso_hex_prefix_list, parse_rt_stage, parse_rt_timestamps_enabled,
+    rt_timestamps_env_enabled,
+};
+pub(crate) use timestamps::{
+    AcquiredRtTimestampSlot, RecordedRtTimestamp, RtTimestampCaptureGuard,
+};
+pub use timestamps::{
+    DEFAULT_RT_TIMESTAMP_RING_SLOTS, RT_TIMESTAMP_TOP_PSOS_LIMIT, RtTimestampCollector,
+    RtTimestampDispatchTag, RtTimestampPsoStats, RtTimestampsSnapshot, begin_rt_timestamps_session,
+    snapshot_global_rt_timestamps, timestamp_delta_to_ms_f64,
+};

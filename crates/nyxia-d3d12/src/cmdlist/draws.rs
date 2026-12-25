@@ -781,6 +781,40 @@ pub(super) unsafe fn cmd_dispatch_inner(
         }
         return;
     }
+    if rec.compute_pso_uses_va_translated_bda
+        && let crate::rt_control::RtGateDecision::Skip {
+            kind,
+            reason,
+            pso_hash,
+        } = obj.state.rt_control.evaluate_va_compute(
+            rec.compute_pso_uses_bvh_software_traversal,
+            rec.compute_pso_shader_digest,
+        )
+    {
+        crate::trace::record_rt_stage_gated_dispatch_skipped();
+        crate::trace::trace_rt_stage_gated_dispatch_skipped(
+            "dispatch",
+            kind.as_str(),
+            reason.as_str(),
+            &pso_hash,
+            gx,
+            gy,
+            gz,
+        );
+        if crate::frame_inspect::is_capturing() {
+            let ord = rec.compute_pso.as_ref().and_then(|p| {
+                crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
+            });
+            rec.record_frame_inspect_rt_skip(
+                "rt_stage_gated_dispatches",
+                ord,
+                reason.as_str(),
+                pso_hash,
+                kind.as_str(),
+            );
+        }
+        return;
+    }
     rec.end_pass_if_active(&*obj.state.host);
     let Some(cmd) = rec.ensure_compute_segment_for_dispatch(&*obj.state.host) else {
         crate::trace::record_compute_dispatch_rejected();
@@ -802,8 +836,24 @@ pub(super) unsafe fn cmd_dispatch_inner(
         crate::trace::trace_cmdlist_dispatch_rejected(reason);
         return;
     }
+    let ts_slot = rec.begin_rt_dispatch_timestamp(
+        &obj.state.rt_control,
+        obj.state.rt_timestamps.as_ref(),
+        &*obj.state.host,
+        cmd,
+    );
     let args = DispatchArgs::new(gx, gy, gz);
     let r = obj.state.host.dispatch(cmd, args);
+    if let Some(slot) = ts_slot {
+        rec.end_rt_dispatch_timestamp(
+            slot,
+            obj.state.rt_timestamps.as_ref(),
+            &*obj.state.host,
+            cmd,
+            r.is_ok(),
+            Some([gx, gy, gz]),
+        );
+    }
     match &r {
         Ok(()) => {
             rec.push_replay_op(ReplayOp::Dispatch(args));
@@ -1134,6 +1184,8 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_workgroup_size = meta.workgroup_size;
             rec.compute_pso_uses_unrooted_bda = meta.uses_unrooted_bda;
             rec.compute_pso_uses_va_translated_bda = meta.uses_va_translated_bda;
+            rec.compute_pso_uses_bvh_software_traversal = meta.uses_bvh_software_traversal;
+            rec.compute_pso_shader_digest = pso.state.compute_shader_digest();
             rec.compute_pso_va_table_root_param = meta.va_table_root_param;
             rec.compute_pso_uses_unguarded_psb_bitcast = meta.uses_unguarded_psb_bitcast;
             rec.compute_pso_uses_guarded_mutating_psb_bitcast =

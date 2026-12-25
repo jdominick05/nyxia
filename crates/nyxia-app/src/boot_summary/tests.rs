@@ -60,6 +60,7 @@ fn sample_summary(
         vk_pipeline_feedback: None,
         time_to_first_3d: None,
         phase_timers: None,
+        rt_timestamps: None,
     }
 }
 
@@ -350,6 +351,7 @@ fn summary_json_schema_statuses_and_key_order() {
                 "pso_unique_canonical_graphics",
                 "pso_unique_canonical_mesh",
                 "render_target_clears",
+                "rt_stage_gated_dispatches_skipped",
                 "shader_translate_us_compute",
                 "shader_translate_us_graphics",
                 "shader_translate_us_mesh",
@@ -563,6 +565,7 @@ fn summary_json_schema_statuses_and_key_order() {
         inline_va_draws_skipped: 20,
         unbounded_psb_bitcast_dispatches_skipped: 21,
         unbounded_psb_bitcast_draws_skipped: 22,
+        rt_stage_gated_dispatches_skipped: 35,
         pso_stream_rejects: 23,
         pso_stream_rejects_mesh_stage: 24,
         pso_stream_rejects_mesh_only: 27,
@@ -1601,4 +1604,88 @@ fn time_to_first_3d_and_phase_timers_json_roundtrip_and_backward_compatibility()
         serde_json::from_str(&json).expect("round-trip time_to_first_3d + phase_timers");
     assert_eq!(decoded.time_to_first_3d, with_both.time_to_first_3d);
     assert_eq!(decoded.phase_timers, with_both.phase_timers);
+}
+
+#[test]
+fn rt_stage_gate_and_timestamps_summary_serde_defaults_and_roundtrip() {
+    // 1. Default summary omits `rt_timestamps` and defaults `rt_stage_gated_dispatches_skipped` to 0.
+    let base = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(0),
+        Some("app.exe"),
+    );
+    let base_json = render_boot_summary_json(&base).expect("serialize base");
+    let base_val: serde_json::Value = serde_json::from_str(&base_json).expect("parse base");
+    assert!(base_val.get("rt_timestamps").is_none());
+    assert_eq!(
+        base_val["gpu_milestones"]["rt_stage_gated_dispatches_skipped"],
+        0
+    );
+
+    // 2. Legacy JSON missing both new fields deserializes cleanly via `#[serde(default)]`.
+    let mut legacy_val = base_val.clone();
+    legacy_val["gpu_milestones"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rt_stage_gated_dispatches_skipped");
+    let legacy_decoded: BootProbeSummary =
+        serde_json::from_value(legacy_val).expect("legacy JSON without RT fields must deserialize");
+    assert_eq!(
+        legacy_decoded
+            .gpu_milestones
+            .rt_stage_gated_dispatches_skipped,
+        0
+    );
+    assert!(legacy_decoded.rt_timestamps.is_none());
+
+    // 3. Populated RT stage-gate milestone + RT timestamps summary round-trips losslessly.
+    let mut populated = base;
+    populated.gpu_milestones.rt_stage_gated_dispatches_skipped = 7;
+    populated.rt_timestamps = Some(RtTimestampsSummary {
+        builder_dispatches: 3,
+        builder_gpu_ms_total: 1.75,
+        builder_gpu_ms_max: 0.9,
+        traversal_dispatches: 5,
+        traversal_gpu_ms_total: 6.25,
+        traversal_gpu_ms_max: 2.1,
+        dropped_samples: 1,
+        top_psos: vec![
+            RtTimestampPsoSummary {
+                pso_hash: "bbbb444455556666".to_string(),
+                kind: "rt_bvh_traversal".to_string(),
+                dispatches: 5,
+                gpu_ms_total: 6.25,
+                gpu_ms_max: 2.1,
+            },
+            RtTimestampPsoSummary {
+                pso_hash: "aaaa111122223333".to_string(),
+                kind: "rt_va_builder".to_string(),
+                dispatches: 3,
+                gpu_ms_total: 1.75,
+                gpu_ms_max: 0.9,
+            },
+        ],
+    });
+    let pop_json = render_boot_summary_json(&populated).expect("serialize populated");
+    let pop_val: serde_json::Value = serde_json::from_str(&pop_json).expect("parse populated");
+    assert_eq!(
+        pop_val["gpu_milestones"]["rt_stage_gated_dispatches_skipped"],
+        7
+    );
+    assert_eq!(pop_val["rt_timestamps"]["builder_dispatches"], 3);
+    assert_eq!(pop_val["rt_timestamps"]["traversal_dispatches"], 5);
+    assert_eq!(pop_val["rt_timestamps"]["dropped_samples"], 1);
+    assert_eq!(
+        pop_val["rt_timestamps"]["top_psos"][0]["kind"],
+        "rt_bvh_traversal"
+    );
+    assert_eq!(
+        pop_val["rt_timestamps"]["top_psos"][1]["kind"],
+        "rt_va_builder"
+    );
+
+    let roundtrip: BootProbeSummary =
+        serde_json::from_str(&pop_json).expect("round-trip populated RT summary");
+    assert_eq!(roundtrip, populated);
 }

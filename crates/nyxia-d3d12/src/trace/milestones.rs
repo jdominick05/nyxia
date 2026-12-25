@@ -46,6 +46,7 @@ pub struct GpuExecutionMilestones {
     pub inline_va_draws_skipped: AtomicU64,
     pub unbounded_psb_bitcast_dispatches_skipped: AtomicU64,
     pub unbounded_psb_bitcast_draws_skipped: AtomicU64,
+    pub rt_stage_gated_dispatches_skipped: AtomicU64,
     pub pso_stream_rejects: AtomicU64,
     pub pso_stream_rejects_mesh_stage: AtomicU64,
     pub pso_stream_rejects_mesh_only: AtomicU64,
@@ -97,6 +98,7 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub inline_va_draws_skipped: u64,
     pub unbounded_psb_bitcast_dispatches_skipped: u64,
     pub unbounded_psb_bitcast_draws_skipped: u64,
+    pub rt_stage_gated_dispatches_skipped: u64,
     pub pso_stream_rejects: u64,
     pub pso_stream_rejects_mesh_stage: u64,
     pub pso_stream_rejects_mesh_only: u64,
@@ -193,6 +195,9 @@ impl GpuExecutionMilestonesSnapshot {
             unbounded_psb_bitcast_draws_skipped: self
                 .unbounded_psb_bitcast_draws_skipped
                 .saturating_sub(baseline.unbounded_psb_bitcast_draws_skipped),
+            rt_stage_gated_dispatches_skipped: self
+                .rt_stage_gated_dispatches_skipped
+                .saturating_sub(baseline.rt_stage_gated_dispatches_skipped),
             pso_stream_rejects: self
                 .pso_stream_rejects
                 .saturating_sub(baseline.pso_stream_rejects),
@@ -257,6 +262,7 @@ impl GpuExecutionMilestones {
             inline_va_draws_skipped: AtomicU64::new(0),
             unbounded_psb_bitcast_dispatches_skipped: AtomicU64::new(0),
             unbounded_psb_bitcast_draws_skipped: AtomicU64::new(0),
+            rt_stage_gated_dispatches_skipped: AtomicU64::new(0),
             pso_stream_rejects: AtomicU64::new(0),
             pso_stream_rejects_mesh_stage: AtomicU64::new(0),
             pso_stream_rejects_mesh_only: AtomicU64::new(0),
@@ -306,6 +312,9 @@ impl GpuExecutionMilestones {
                 .load(Ordering::Acquire),
             unbounded_psb_bitcast_draws_skipped: self
                 .unbounded_psb_bitcast_draws_skipped
+                .load(Ordering::Acquire),
+            rt_stage_gated_dispatches_skipped: self
+                .rt_stage_gated_dispatches_skipped
                 .load(Ordering::Acquire),
             pso_stream_rejects: self.pso_stream_rejects.load(Ordering::Acquire),
             pso_stream_rejects_mesh_stage: self
@@ -358,6 +367,8 @@ impl GpuExecutionMilestones {
         self.unbounded_psb_bitcast_dispatches_skipped
             .store(0, Ordering::Release);
         self.unbounded_psb_bitcast_draws_skipped
+            .store(0, Ordering::Release);
+        self.rt_stage_gated_dispatches_skipped
             .store(0, Ordering::Release);
         self.pso_stream_rejects.store(0, Ordering::Release);
         self.pso_stream_rejects_mesh_stage
@@ -667,6 +678,13 @@ pub fn record_unbounded_psb_bitcast_dispatch_skipped() {
 pub fn record_unbounded_psb_bitcast_draw_skipped() {
     GPU_MILESTONES
         .unbounded_psb_bitcast_draws_skipped
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `rt_stage_gated_dispatches_skipped`.
+pub fn record_rt_stage_gated_dispatch_skipped() {
+    GPU_MILESTONES
+        .rt_stage_gated_dispatches_skipped
         .fetch_add(1, Ordering::Relaxed);
 }
 

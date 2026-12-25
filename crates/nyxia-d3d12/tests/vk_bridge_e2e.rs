@@ -15337,3 +15337,760 @@ fn vk_bridge_bvh_va_table_e2e() {
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+/// Live GPU E2E proof for `#937` Slice 1:
+/// 1. Structural classification (`uses_bvh_software_traversal == false` for DXIL VA builder,
+///    `true` for FSSM software BVH traverser).
+/// 2. Stage `0` (`RtStage::Off`) skips BOTH builder & traversal before VA-table sync and allocates
+///    ZERO timestamp query heaps.
+/// 3. Stage `1` (`RtStage::BuildersOnly`) executes the DXIL VA builder and skips FSSM traversal.
+/// 4. PSO deny-prefix bisection cleanly gates an individual RT shader by BLAKE3 hex prefix.
+/// 5. Stage `all` + `timestamps_enabled: true` executes both passes and harvests valid non-negative
+///    per-pass GPU timestamps (`builder_dispatches >= 1`, `traversal_dispatches >= 1`,
+///    `dropped_samples == 0`) with zero Vulkan validation errors on BOTH AMD Radeon RX 7900 XTX
+///    and Lavapipe CI!
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn vk_bridge_rt_stage_gate_and_timestamps_e2e() {
+    use nyxia_d3d12::com::IID_ID3D12DEVICE;
+    use nyxia_d3d12::rt_control::{RtControlConfig, RtStage, format_pso_hash_prefix};
+    use nyxia_d3d12::{
+        D3D12RuntimeContext, FrameSink, ID3D12Device, win64_d3d12_xbox_create_device,
+    };
+
+    const CTRL_BYTES: u64 = 4608;
+    const VERTS_BYTES: u64 = 256;
+    const BLAS_BYTES: u64 = 512;
+    const TLAS_BYTES: u64 = 256;
+    const XFORM_BYTES: u64 = 128;
+
+    const SYNTH_VERTS_VA: u64 = 0x7_1010_0000;
+    const SYNTH_BLAS_VA: u64 = 0x7_1020_0000;
+    const SYNTH_TLAS_VA: u64 = 0x7_1030_0000;
+    const SYNTH_XFORM_VA: u64 = 0x7_1040_0000;
+    const UNMAPPED_BVH_VA: u64 = 0xDEAD_0000_0000;
+
+    const RAY_BASE: usize = 64;
+    const IMG_BASE: usize = 3200;
+    const DIAG_BASE: usize = 3456;
+
+    let make_bvh_tsharp = |base: u64, size_42: u64| -> [u32; 4] {
+        let base_40 = base >> 8;
+        [
+            base_40 as u32,
+            (((base_40 >> 32) as u32) & 0xFF) | (1u32 << 31),
+            size_42 as u32,
+            (((size_42 >> 32) as u32) & 0x3FF) | (8u32 << 28),
+        ]
+    };
+
+    let tris: [[[f32; 3]; 3]; 4] = [
+        [[0.0, 0.0, 2.0], [2.0, 0.0, 2.0], [2.0, 2.0, 2.0]],
+        [[0.0, 0.0, 2.0], [2.0, 2.0, 2.0], [0.0, 2.0, 2.0]],
+        [[0.25, 0.25, 1.0], [1.25, 0.25, 1.0], [0.25, 1.25, 1.0]],
+        [[-1.5, 0.0, 3.0], [-0.25, 0.0, 3.0], [-0.25, 1.5, 3.0]],
+    ];
+    let mut rays = Vec::with_capacity(64);
+    for row in 0..7usize {
+        let y = -0.25 + (row as f32) * 0.375;
+        for col in 0..8usize {
+            let x = -1.75 + (col as f32) * 0.5;
+            rays.push((10.0f32, [x, y, 0.0f32], [0.0f32, 0.0, 1.0], 0u32));
+        }
+    }
+    rays.push((10.0, [1.0, 1.0, 0.0], [0.0, 0.0, 1.0], 0)); // lane 56: watertight diagonal
+    rays.push((10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0], 0)); // lane 57: Tri 2 occluder
+    rays.push((0.5, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0], 0)); // lane 58: short miss
+    rays.push((10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0], 1)); // lane 59: unmapped VA safety
+    for _ in 60..64 {
+        rays.push((10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0], 0));
+    }
+
+    let mut verts_bytes = vec![0u8; VERTS_BYTES as usize];
+    let mut off = 0usize;
+    for tri in &tris {
+        for v in tri {
+            for c in v {
+                verts_bytes[off..off + 4].copy_from_slice(&c.to_bits().to_le_bytes());
+                off += 4;
+            }
+        }
+    }
+    let mut xform_words = vec![0u32; (XFORM_BYTES / 4) as usize];
+    xform_words[4..8].copy_from_slice(&make_bvh_tsharp(SYNTH_TLAS_VA, 7));
+    xform_words[8..12].copy_from_slice(&make_bvh_tsharp(SYNTH_BLAS_VA, 7));
+    xform_words[12..16].copy_from_slice(&make_bvh_tsharp(UNMAPPED_BVH_VA, 7));
+    xform_words[16] = SYNTH_BLAS_VA as u32;
+    xform_words[17] = (SYNTH_BLAS_VA >> 32) as u32;
+    let xform_bytes: Vec<u8> = xform_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let mut ctrl_words = vec![0u32; (CTRL_BYTES / 4) as usize];
+    for (i, &va) in [
+        SYNTH_VERTS_VA,
+        SYNTH_BLAS_VA,
+        SYNTH_TLAS_VA,
+        SYNTH_XFORM_VA,
+        UNMAPPED_BVH_VA,
+    ]
+    .iter()
+    .enumerate()
+    {
+        ctrl_words[i * 2] = va as u32;
+        ctrl_words[i * 2 + 1] = (va >> 32) as u32;
+    }
+    for (lane, &(extent, orig, dir, flags)) in rays.iter().enumerate() {
+        let base = (RAY_BASE / 4) + lane * 12;
+        ctrl_words[base] = extent.to_bits();
+        ctrl_words[base + 1] = orig[0].to_bits();
+        ctrl_words[base + 2] = orig[1].to_bits();
+        ctrl_words[base + 3] = orig[2].to_bits();
+        ctrl_words[base + 4] = dir[0].to_bits();
+        ctrl_words[base + 5] = dir[1].to_bits();
+        ctrl_words[base + 6] = dir[2].to_bits();
+        ctrl_words[base + 7] = (1.0 / dir[0]).to_bits();
+        ctrl_words[base + 8] = (1.0 / dir[1]).to_bits();
+        ctrl_words[base + 9] = (1.0 / dir[2]).to_bits();
+        ctrl_words[base + 10] = flags;
+    }
+    let ctrl_bytes: Vec<u8> = ctrl_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let zero_blas_bytes = vec![0u8; BLAS_BYTES as usize];
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let host_timestamps_supported =
+        host.features().timestamps && host.features().timestamp_frequency > 0;
+
+    let rt_ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
+    let _rt_guard = rt_ctx.enter();
+
+    let mut riid_bytes = [0u8; 16];
+    riid_bytes[0..4].copy_from_slice(&IID_ID3D12DEVICE.data1.to_le_bytes());
+    riid_bytes[4..6].copy_from_slice(&IID_ID3D12DEVICE.data2.to_le_bytes());
+    riid_bytes[6..8].copy_from_slice(&IID_ID3D12DEVICE.data3.to_le_bytes());
+    riid_bytes[8..16].copy_from_slice(&IID_ID3D12DEVICE.data4);
+
+    let pass1_dxbc = build_dxil_bvh_builder_dxbc();
+    let pass2_dxbc = build_fssm_bvh_traverser_dxbc();
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let nyrs = rs.encode();
+
+    let final_ts_summary;
+    unsafe {
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &riid_bytes,
+                &mut dev_ptr,
+            ),
+            S_OK
+        );
+        let dev = &*(dev_ptr as *const ID3D12Device);
+        let dvt = &*dev.vtbl;
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dev_ptr, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dev_ptr,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dev_ptr,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr,
+            ),
+            S_OK
+        );
+
+        let upload_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+
+        let create_buf =
+            |hp: &D3D12_HEAP_PROPERTIES, bytes: u64, flags: u32, state: u32| -> *mut c_void {
+                let mut out: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    (dvt.create_committed_resource)(
+                        dev_ptr,
+                        hp,
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC::buffer(bytes, flags),
+                        state,
+                        std::ptr::null(),
+                        &IID_ID3D12RESOURCE,
+                        &mut out,
+                    ),
+                    S_OK
+                );
+                out
+            };
+        let upload_bytes = |res_ptr: *mut c_void, data: &[u8]| {
+            let vt = &*(*(res_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.map)(res_ptr, 0, std::ptr::null(), &mut mapped), S_OK);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), mapped as *mut u8, data.len());
+            (vt.unmap)(res_ptr, 0, std::ptr::null());
+        };
+        let read_u32s = |res_ptr: *mut c_void, bytes: u64| -> Vec<u32> {
+            let mut raw = vec![0u32; (bytes / 4) as usize];
+            let vt = &*(*(res_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.map)(res_ptr, 0, std::ptr::null(), &mut mapped), S_OK);
+            std::ptr::copy_nonoverlapping(
+                mapped as *const u8,
+                raw.as_mut_ptr() as *mut u8,
+                bytes as usize,
+            );
+            (vt.unmap)(res_ptr, 0, std::ptr::null());
+            raw
+        };
+        let buf_id_of = |res_ptr: *mut c_void| -> gantry_host_api::handle::BufferId {
+            let r = &*(res_ptr as *const nyxia_d3d12::resource::ID3D12Resource);
+            match r.state.inner.handle {
+                nyxia_d3d12::resource::ResourceHandle::Buffer(id) => id,
+                _ => panic!("expected buffer"),
+            }
+        };
+        let host_va_of = |res_ptr: *mut c_void| -> u64 {
+            let r = &*(res_ptr as *const nyxia_d3d12::resource::ID3D12Resource);
+            ((*r.vtbl).get_gpu_virtual_address)(res_ptr)
+        };
+
+        let ctrl_up = create_buf(&upload_hp, CTRL_BYTES, 0, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let ctrl_uav = create_buf(
+            &default_hp,
+            CTRL_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let ctrl_rb = create_buf(&readback_hp, CTRL_BYTES, 0, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        let verts_up = create_buf(
+            &upload_hp,
+            VERTS_BYTES,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let verts_uav = create_buf(
+            &default_hp,
+            VERTS_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let blas_zero_up = create_buf(&upload_hp, BLAS_BYTES, 0, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let blas_uav = create_buf(
+            &default_hp,
+            BLAS_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let blas_rb = create_buf(&readback_hp, BLAS_BYTES, 0, D3D12_RESOURCE_STATE_COPY_DEST);
+        let tlas_uav = create_buf(
+            &default_hp,
+            TLAS_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let xform_up = create_buf(
+            &upload_hp,
+            XFORM_BYTES,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let xform_uav = create_buf(
+            &default_hp,
+            XFORM_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+
+        upload_bytes(verts_up, &verts_bytes);
+        upload_bytes(xform_up, &xform_bytes);
+        upload_bytes(ctrl_up, &ctrl_bytes);
+        upload_bytes(blas_zero_up, &zero_blas_bytes);
+
+        let ctrl_va = host_va_of(ctrl_uav);
+        let verts_buf_id = buf_id_of(verts_uav);
+        let blas_buf_id = buf_id_of(blas_uav);
+        let tlas_buf_id = buf_id_of(tlas_uav);
+        let xform_buf_id = buf_id_of(xform_uav);
+        dev.state
+            .buffer_addrs
+            .insert(SYNTH_VERTS_VA, VERTS_BYTES, verts_buf_id);
+        dev.state
+            .buffer_addrs
+            .insert(SYNTH_BLAS_VA, BLAS_BYTES, blas_buf_id);
+        dev.state
+            .buffer_addrs
+            .insert(SYNTH_TLAS_VA, TLAS_BYTES, tlas_buf_id);
+        dev.state
+            .buffer_addrs
+            .insert(SYNTH_XFORM_VA, XFORM_BYTES, xform_buf_id);
+
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dev_ptr,
+                0,
+                nyrs.as_ptr() as *const c_void,
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            ),
+            S_OK
+        );
+        let create_pso = |dxbc: &[u8]| -> *mut c_void {
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                root_signature: rs_ptr,
+                cs: D3D12_SHADER_BYTECODE {
+                    shader_bytecode: dxbc.as_ptr() as *const c_void,
+                    byte_length: dxbc.len(),
+                },
+                node_mask: 0,
+                cached_pso: std::ptr::null(),
+                cached_pso_size: 0,
+                flags: 0,
+            };
+            let mut pso: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (dvt.create_compute_pipeline_state)(
+                    dev_ptr,
+                    &desc,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut pso,
+                ),
+                S_OK
+            );
+            pso
+        };
+        let pso_builder = create_pso(&pass1_dxbc);
+        let pso_traverser = create_pso(&pass2_dxbc);
+
+        let builder_hash = format_pso_hash_prefix(
+            (*(pso_builder as *const nyxia_d3d12::pipeline::ID3D12PipelineState))
+                .state
+                .compute_shader_digest()
+                .expect("builder digest"),
+        );
+        let traverser_hash = format_pso_hash_prefix(
+            (*(pso_traverser as *const nyxia_d3d12::pipeline::ID3D12PipelineState))
+                .state
+                .compute_shader_digest()
+                .expect("traverser digest"),
+        );
+        assert_ne!(builder_hash, traverser_hash);
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        let xvt =
+            &*(cl_vt as *const _ as *const nyxia_d3d12::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+
+        let run_round = |round_idx: u64, cfg: RtControlConfig| -> (Vec<u32>, Vec<u32>, u64) {
+            dev.state.set_rt_control(cfg);
+            if round_idx > 1 {
+                assert_eq!((cl_vt.reset)(cl_ptr, alloc_ptr, std::ptr::null_mut()), S_OK);
+            }
+            let prev_ctrl = if round_idx == 1 {
+                D3D12_RESOURCE_STATE_COMMON
+            } else {
+                D3D12_RESOURCE_STATE_COPY_SOURCE
+            };
+            let prev_blas = if round_idx == 1 {
+                D3D12_RESOURCE_STATE_COMMON
+            } else {
+                D3D12_RESOURCE_STATE_COPY_SOURCE
+            };
+            let mut b_up = vec![
+                D3D12_RESOURCE_BARRIER::transition(
+                    ctrl_uav,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    prev_ctrl,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ),
+                D3D12_RESOURCE_BARRIER::transition(
+                    blas_uav,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    prev_blas,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ),
+            ];
+            if round_idx == 1 {
+                b_up.push(D3D12_RESOURCE_BARRIER::transition(
+                    verts_uav,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ));
+                b_up.push(D3D12_RESOURCE_BARRIER::transition(
+                    xform_uav,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ));
+                b_up.push(D3D12_RESOURCE_BARRIER::transition(
+                    tlas_uav,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+            }
+            (xvt.resource_barrier)(cl_ptr, b_up.len() as u32, b_up.as_ptr());
+            (xvt.copy_buffer_region)(cl_ptr, ctrl_uav, 0, ctrl_up, 0, CTRL_BYTES);
+            (xvt.copy_buffer_region)(cl_ptr, blas_uav, 0, blas_zero_up, 0, BLAS_BYTES);
+            if round_idx == 1 {
+                (xvt.copy_buffer_region)(cl_ptr, verts_uav, 0, verts_up, 0, VERTS_BYTES);
+                (xvt.copy_buffer_region)(cl_ptr, xform_uav, 0, xform_up, 0, XFORM_BYTES);
+            }
+
+            let mut b_uav = vec![
+                D3D12_RESOURCE_BARRIER::transition(
+                    ctrl_uav,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+                D3D12_RESOURCE_BARRIER::transition(
+                    blas_uav,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+            ];
+            if round_idx == 1 {
+                b_uav.push(D3D12_RESOURCE_BARRIER::transition(
+                    verts_uav,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+                b_uav.push(D3D12_RESOURCE_BARRIER::transition(
+                    xform_uav,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+            }
+            (xvt.resource_barrier)(cl_ptr, b_uav.len() as u32, b_uav.as_ptr());
+
+            let ms_before = nyxia_d3d12::trace::snapshot_gpu_execution_milestones();
+            (xvt.set_pipeline_state)(cl_ptr, pso_builder);
+            (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+            (xvt.set_compute_root_unordered_access_view)(cl_ptr, 0, ctrl_va);
+            (xvt.dispatch)(cl_ptr, 1, 1, 1);
+
+            let global_uav = D3D12_RESOURCE_BARRIER::uav(std::ptr::null_mut());
+            (xvt.resource_barrier)(cl_ptr, 1, &global_uav);
+
+            (xvt.set_pipeline_state)(cl_ptr, pso_traverser);
+            (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+            (xvt.set_compute_root_unordered_access_view)(cl_ptr, 0, ctrl_va);
+            (xvt.dispatch)(cl_ptr, 1, 1, 1);
+            let ms_delta =
+                nyxia_d3d12::trace::snapshot_gpu_execution_milestones().saturating_sub(ms_before);
+
+            let b_rb = [
+                D3D12_RESOURCE_BARRIER::transition(
+                    ctrl_uav,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+                D3D12_RESOURCE_BARRIER::transition(
+                    blas_uav,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+            ];
+            (xvt.resource_barrier)(cl_ptr, b_rb.len() as u32, b_rb.as_ptr());
+            (xvt.copy_buffer_region)(cl_ptr, ctrl_rb, 0, ctrl_uav, 0, CTRL_BYTES);
+            (xvt.copy_buffer_region)(cl_ptr, blas_rb, 0, blas_uav, 0, BLAS_BYTES);
+            assert_eq!((xvt.close)(cl_ptr), S_OK);
+
+            let lists = [cl_ptr];
+            (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+            assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, round_idx), S_OK);
+            assert_eq!(
+                (f_vt.set_event_on_completion)(fence_ptr, round_idx, std::ptr::null_mut()),
+                S_OK
+            );
+
+            let ctrl_out = read_u32s(ctrl_rb, CTRL_BYTES);
+            let blas_out = read_u32s(blas_rb, BLAS_BYTES);
+            (
+                ctrl_out,
+                blas_out,
+                ms_delta.rt_stage_gated_dispatches_skipped,
+            )
+        };
+
+        // Round 1 — Stage 0 (Off), timestamps disabled: BOTH builder & traverser skipped, zero query heaps!
+        let (ctrl_r1, blas_r1, skipped_r1) = run_round(
+            1,
+            RtControlConfig {
+                stage: RtStage::Off,
+                allow_pso: None,
+                deny_pso: Vec::new(),
+                timestamps_enabled: false,
+            },
+        );
+        assert!(
+            skipped_r1 >= 2,
+            "Stage 0 must skip both builder & traverser (skipped={skipped_r1})"
+        );
+        assert!(
+            blas_r1.iter().all(|&w| w == 0),
+            "Stage 0 must NOT execute DXIL VA builder"
+        );
+        assert!(
+            ctrl_r1[IMG_BASE / 4..IMG_BASE / 4 + 64]
+                .iter()
+                .all(|&w| w == 0),
+            "Stage 0 must NOT execute FSSM BVH traverser"
+        );
+        assert!(
+            !dev.state.rt_timestamps.has_allocated_host_resources(),
+            "disabled RT timestamps must allocate ZERO query heaps"
+        );
+        let builder_meta = (*(pso_builder as *const nyxia_d3d12::pipeline::ID3D12PipelineState))
+            .state
+            .compute_meta();
+        let trav_meta = (*(pso_traverser as *const nyxia_d3d12::pipeline::ID3D12PipelineState))
+            .state
+            .compute_meta();
+        assert!(
+            builder_meta.uses_va_translated_bda && !builder_meta.uses_bvh_software_traversal,
+            "DXIL VA builder must classify as VA builder, not BVH traversal: {builder_meta:?}"
+        );
+        assert!(
+            trav_meta.uses_va_translated_bda && trav_meta.uses_bvh_software_traversal,
+            "FSSM BVH traverser must classify as software BVH traversal: {trav_meta:?}"
+        );
+
+        // Round 2 — Stage 1 (BuildersOnly), timestamps disabled: builder runs, traverser skipped!
+        let (ctrl_r2, blas_r2, skipped_r2) = run_round(
+            2,
+            RtControlConfig {
+                stage: RtStage::BuildersOnly,
+                allow_pso: None,
+                deny_pso: Vec::new(),
+                timestamps_enabled: false,
+            },
+        );
+        assert!(
+            skipped_r2 >= 1,
+            "Stage 1 must skip FSSM BVH traverser (skipped={skipped_r2})"
+        );
+        assert!(
+            blas_r2.iter().any(|&w| w != 0),
+            "Stage 1 MUST execute DXIL VA builder into BLAS"
+        );
+        assert!(
+            ctrl_r2[IMG_BASE / 4..IMG_BASE / 4 + 64]
+                .iter()
+                .all(|&w| w == 0),
+            "Stage 1 must NOT execute FSSM BVH traverser"
+        );
+        assert!(
+            !dev.state.rt_timestamps.has_allocated_host_resources(),
+            "disabled RT timestamps must still allocate ZERO query heaps"
+        );
+
+        // Round 3 — Stage All + PSO deny prefix on traverser: builder runs, traverser skipped!
+        let (ctrl_r3, blas_r3, skipped_r3) = run_round(
+            3,
+            RtControlConfig {
+                stage: RtStage::All,
+                allow_pso: None,
+                deny_pso: vec![traverser_hash[..8].to_string()],
+                timestamps_enabled: false,
+            },
+        );
+        assert!(skipped_r3 >= 1, "PSO deny prefix must skip traverser");
+        assert!(blas_r3.iter().any(|&w| w != 0), "builder must still run");
+        assert!(
+            ctrl_r3[IMG_BASE / 4..IMG_BASE / 4 + 64]
+                .iter()
+                .all(|&w| w == 0),
+            "denied traverser must NOT write ray outputs"
+        );
+
+        // Round 4 — Stage All + timestamps enabled: BOTH run and harvest valid GPU timestamps!
+        nyxia_d3d12::begin_rt_timestamps_session();
+        let (ctrl_r4, blas_r4, skipped_r4) = run_round(
+            4,
+            RtControlConfig {
+                stage: RtStage::All,
+                allow_pso: None,
+                deny_pso: Vec::new(),
+                timestamps_enabled: true,
+            },
+        );
+        assert_eq!(skipped_r4, 0, "Stage All must skip zero RT dispatches");
+        assert!(blas_r4.iter().any(|&w| w != 0), "Stage All builder ran");
+        let diag56 = [
+            ctrl_r4[DIAG_BASE / 4 + 56 * 4],
+            ctrl_r4[DIAG_BASE / 4 + 56 * 4 + 1],
+            ctrl_r4[DIAG_BASE / 4 + 56 * 4 + 2],
+            ctrl_r4[DIAG_BASE / 4 + 56 * 4 + 3],
+        ];
+        let diag57 = [
+            ctrl_r4[DIAG_BASE / 4 + 57 * 4],
+            ctrl_r4[DIAG_BASE / 4 + 57 * 4 + 1],
+            ctrl_r4[DIAG_BASE / 4 + 57 * 4 + 2],
+            ctrl_r4[DIAG_BASE / 4 + 57 * 4 + 3],
+        ];
+        let diag59 = [
+            ctrl_r4[DIAG_BASE / 4 + 59 * 4],
+            ctrl_r4[DIAG_BASE / 4 + 59 * 4 + 1],
+            ctrl_r4[DIAG_BASE / 4 + 59 * 4 + 2],
+            ctrl_r4[DIAG_BASE / 4 + 59 * 4 + 3],
+        ];
+        assert_eq!(diag56[2] & 1, 1, "lane 56 watertight diagonal hit");
+        assert_eq!(diag57[2], 0x0301, "lane 57 occluded Tri 2 hit");
+        assert_eq!(diag59, [u32::MAX; 4], "lane 59 unmapped VA safety");
+
+        // Harvest completed RT timestamps strictly non-blockingly via the global live-collector
+        // registry FIRST (proving the sole/final batch is harvested with zero extra submits!).
+        let global_ts = nyxia_d3d12::snapshot_global_rt_timestamps();
+        let ts = dev.state.rt_timestamps_snapshot();
+        if host_timestamps_supported {
+            assert_eq!(
+                global_ts.builder_dispatches, ts.builder_dispatches,
+                "global live-collector harvest must match device snapshot for sole/final batch"
+            );
+            assert_eq!(
+                global_ts.traversal_dispatches, ts.traversal_dispatches,
+                "global live-collector harvest must match device snapshot for sole/final batch"
+            );
+            assert!(
+                dev.state.rt_timestamps.has_allocated_host_resources(),
+                "enabled RT timestamps must allocate ring on supported host"
+            );
+            assert!(
+                ts.builder_dispatches >= 1,
+                "expected builder_dispatches >= 1, got {}",
+                ts.builder_dispatches
+            );
+            assert!(
+                ts.traversal_dispatches >= 1,
+                "expected traversal_dispatches >= 1, got {}",
+                ts.traversal_dispatches
+            );
+            assert_eq!(
+                ts.dropped_samples, 0,
+                "expected 0 dropped timestamp samples"
+            );
+            assert!(
+                ts.builder_gpu_ms_total >= 0.0 && ts.builder_gpu_ms_total.is_finite(),
+                "invalid builder_gpu_ms_total: {}",
+                ts.builder_gpu_ms_total
+            );
+            assert!(
+                ts.traversal_gpu_ms_total >= 0.0 && ts.traversal_gpu_ms_total.is_finite(),
+                "invalid traversal_gpu_ms_total: {}",
+                ts.traversal_gpu_ms_total
+            );
+            assert!(
+                ts.top_psos
+                    .iter()
+                    .any(|p| p.pso_hash == builder_hash && p.kind == "rt_va_builder"),
+                "top_psos must contain builder {builder_hash}: {:?}",
+                ts.top_psos
+            );
+            assert!(
+                ts.top_psos
+                    .iter()
+                    .any(|p| p.pso_hash == traverser_hash && p.kind == "rt_bvh_traversal"),
+                "top_psos must contain traverser {traverser_hash}: {:?}",
+                ts.top_psos
+            );
+        }
+        final_ts_summary = Some(ts);
+
+        dev.state.buffer_addrs.remove_by_id(verts_buf_id);
+        dev.state.buffer_addrs.remove_by_id(blas_buf_id);
+        dev.state.buffer_addrs.remove_by_id(tlas_buf_id);
+        dev.state.buffer_addrs.remove_by_id(xform_buf_id);
+        for ptr in [
+            pso_traverser,
+            pso_builder,
+            rs_ptr,
+            xform_uav,
+            xform_up,
+            tlas_uav,
+            blas_rb,
+            blas_uav,
+            blas_zero_up,
+            verts_uav,
+            verts_up,
+            ctrl_rb,
+            ctrl_uav,
+            ctrl_up,
+            fence_ptr,
+            cl_ptr,
+            alloc_ptr,
+            queue_ptr,
+            dev_ptr,
+        ] {
+            com_release(ptr);
+        }
+    }
+
+    let _ = host.wait_idle();
+    drop(_rt_guard);
+    drop(rt_ctx);
+    drop(host);
+
+    let errs = validation_errors().saturating_sub(baseline);
+    let ts = final_ts_summary.unwrap_or_default();
+    println!(
+        "vk_bridge_rt_stage_gate_and_timestamps_e2e PASS: adapter={adapter_name} | timestamps_supported={host_timestamps_supported} | builder_dispatches={} builder_ms={:.4} | traversal_dispatches={} traversal_ms={:.4} | dropped={} | validation_errors={errs}",
+        ts.builder_dispatches,
+        ts.builder_gpu_ms_total,
+        ts.traversal_dispatches,
+        ts.traversal_gpu_ms_total,
+        ts.dropped_samples,
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}

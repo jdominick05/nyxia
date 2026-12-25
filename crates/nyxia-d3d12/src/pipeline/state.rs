@@ -48,9 +48,16 @@ pub struct PipelineState {
     /// Whether the pipeline (compute, vertex, or fragment stage) converts unrooted addresses to
     /// `PhysicalStorageBuffer` (`5349`).
     pub(crate) uses_unrooted_bda: bool,
-    /// Whether this compute pipeline is structurally proven guarded by the `#934` DXIL VA->BDA
+    /// Whether this compute pipeline is structurally proven guarded by the `#934`/`#935` VA->BDA
     /// translation helper and requires host VA-table synchronization and root-constant binding.
     pub(crate) uses_va_translated_bda: bool,
+    /// Whether this compute pipeline is structurally proven to use `#935`'s guarded software BVH
+    /// VA-translation hook (always implies `uses_va_translated_bda`).
+    pub(crate) uses_bvh_software_traversal: bool,
+    /// Optional caller-supplied compute shader digest override for synthetic/test pipelines
+    /// constructed from pre-materialized handles; production PSOs derive their digest from
+    /// [`ComputePipelineTemplate::shader_digest`].
+    pub(crate) compute_shader_digest_override: Option<[u8; 32]>,
     /// Private appended root-parameter index carrying the 8-dword `VaTableHeader` push constants
     /// when `uses_va_translated_bda` is `true`.
     pub(crate) va_table_root_param: Option<u32>,
@@ -88,7 +95,7 @@ impl PipelineState {
     /// pre-created host pipeline, and non-compute kinds, fall back to the metadata stored on this
     /// COM object.
     #[must_use]
-    pub(crate) fn compute_meta(&self) -> ComputeSpirvMeta {
+    pub fn compute_meta(&self) -> ComputeSpirvMeta {
         if let PipelineKind::Compute(template) = &self.kind
             && let Some(meta) = template.resolved_meta()
         {
@@ -98,10 +105,24 @@ impl PipelineState {
             workgroup_size: self.workgroup_size,
             uses_unrooted_bda: self.uses_unrooted_bda,
             uses_va_translated_bda: self.uses_va_translated_bda,
+            uses_bvh_software_traversal: self.uses_bvh_software_traversal,
             va_table_root_param: self.va_table_root_param,
             uses_unguarded_psb_bitcast: self.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: self.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: self.uses_unbounded_psb_bitcast,
+        }
+    }
+
+    /// Deterministic 32-byte BLAKE3 shader digest of a compute PSO, used for RT PSO allow/deny
+    /// prefix matching, `frame_inspect` skip attribution, and per-PSO GPU timestamp reports.
+    #[must_use]
+    pub fn compute_shader_digest(&self) -> Option<[u8; 32]> {
+        if let Some(digest) = self.compute_shader_digest_override {
+            return Some(digest);
+        }
+        match &self.kind {
+            PipelineKind::Compute(template) => Some(template.shader_digest()),
+            _ => None,
         }
     }
 
@@ -213,6 +234,9 @@ pub fn new_compute_pipeline_with_meta(
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
             uses_unrooted_bda: meta.uses_unrooted_bda,
             uses_va_translated_bda: meta.uses_va_translated_bda,
+            uses_bvh_software_traversal: meta.uses_va_translated_bda
+                && meta.uses_bvh_software_traversal,
+            compute_shader_digest_override: None,
             va_table_root_param: meta.va_table_root_param,
             uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast,
@@ -311,6 +335,9 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
             uses_unrooted_bda: meta.uses_unrooted_bda,
             uses_va_translated_bda: meta.uses_va_translated_bda,
+            uses_bvh_software_traversal: meta.uses_va_translated_bda
+                && meta.uses_bvh_software_traversal,
+            compute_shader_digest_override: None,
             va_table_root_param: meta.va_table_root_param,
             uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast,
@@ -346,6 +373,8 @@ pub fn new_graphics_pipeline(
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
             uses_va_translated_bda: false,
+            uses_bvh_software_traversal: false,
+            compute_shader_digest_override: None,
             va_table_root_param: None,
             uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
@@ -399,6 +428,8 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
             uses_va_translated_bda: false,
+            uses_bvh_software_traversal: false,
+            compute_shader_digest_override: None,
             va_table_root_param: None,
             uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
@@ -480,6 +511,8 @@ fn new_mesh_pipeline_with_flags(
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
             uses_va_translated_bda: false,
+            uses_bvh_software_traversal: false,
+            compute_shader_digest_override: None,
             va_table_root_param: None,
             uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast,
@@ -504,6 +537,8 @@ pub fn new_unavailable_pipeline(
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: false,
             uses_va_translated_bda: false,
+            uses_bvh_software_traversal: false,
+            compute_shader_digest_override: None,
             va_table_root_param: None,
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,

@@ -38,6 +38,8 @@ pub(crate) struct LocalSkipEvent {
     pub(crate) class: &'static str,
     pub(crate) pso_ordinal: Option<u64>,
     pub(crate) reason: &'static str,
+    pub(crate) pso_hash: Option<String>,
+    pub(crate) rt_kind: Option<&'static str>,
     /// 0-based `BeginRenderPass` index within the command list at the time of skip, if in a pass.
     pub(crate) local_pass_index: Option<u32>,
     /// Number of replay ops already recorded on the command list when the skip occurred, i.e.
@@ -89,6 +91,9 @@ pub(super) struct ActiveCapture {
     pub(super) indirect_captures_total: usize,
     /// Pending GPU-backed indirect draw captures awaiting readback at finalize.
     pub(super) pending_indirect_captures: Vec<PendingIndirectCapture>,
+    /// Optional RAII guard for the per-capture RT GPU timestamp delta window (`#937`),
+    /// armed by [`ActiveCapture::begin_rt_timestamps_capture`] in `MachineAction::Start`.
+    pub(super) rt_timestamps_guard: Option<crate::rt_control::RtTimestampCaptureGuard>,
 }
 
 impl ActiveCapture {
@@ -113,7 +118,14 @@ impl ActiveCapture {
             watched_buffer_views: Vec::new(),
             indirect_captures_total: 0,
             pending_indirect_captures: Vec::new(),
+            rt_timestamps_guard: None,
         }
+    }
+
+    /// Arm the process-global per-capture RT GPU timestamp window (`#937`) for a live
+    /// `frame_inspect` capture started at `MachineAction::Start`.
+    pub(super) fn begin_rt_timestamps_capture(&mut self) {
+        self.rt_timestamps_guard = Some(crate::rt_control::RtTimestampCaptureGuard::begin());
     }
 
     pub(super) fn set_watches(&mut self, config: &FrameInspectConfig) {
@@ -1228,6 +1240,8 @@ pub(super) fn harvest_into_capture_impl(
             class: skip.class,
             pso_ordinal: skip.pso_ordinal,
             reason: skip.reason,
+            pso_hash: skip.pso_hash.clone(),
+            rt_kind: skip.rt_kind,
             enclosing_pass_ordinal,
             submission_index,
             preceding_pass_ordinal,

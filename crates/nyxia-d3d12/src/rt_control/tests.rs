@@ -1,0 +1,1188 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use gantry_host_api::command::{
+    Barrier, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, CommandListKind,
+    DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, IndirectArgs,
+    RenderPassDesc, RootConstants, RootDescriptor, ScissorRect, SubmitDesc, TextureCopy,
+    TextureResolve, VertexBufferView, Viewport,
+};
+use gantry_host_api::descriptor::{
+    Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+};
+use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+use gantry_host_api::execution::GlobalBarrier;
+use gantry_host_api::mock::MockHost;
+use gantry_host_api::pipeline::{
+    ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc, ShaderCode, ShaderDesc,
+    ShaderStage,
+};
+use gantry_host_api::query::{QueryHeapDesc, QueryRange};
+use gantry_host_api::resource::{
+    BufferDesc, MemoryClass, SubresourceRange, TextureDesc, TextureViewDesc,
+};
+use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+use gantry_host_api::{
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuAddress, GpuError,
+    GpuResult, GraphicsPipelineId, HostGpu, MappedRange, QueryHeapId, RootSignatureId, SwapchainId,
+    TextureId, TextureViewId,
+};
+
+use super::*;
+use crate::cmdlist::BufferAddressRegistry;
+use crate::cmdlist::new_command_list;
+use crate::com::S_OK;
+use crate::heap::DescriptorRegistry;
+use crate::pipeline::{ComputeSpirvMeta, new_compute_pipeline_with_meta};
+use crate::queue::ScratchBufferReaper;
+use crate::types::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+
+fn digest_from_hex_prefix(hex_prefix: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let bytes = hex_prefix.as_bytes();
+    for i in 0..(bytes.len() / 2).min(32) {
+        let hi = (bytes[2 * i] as char).to_digit(16).unwrap() as u8;
+        let lo = (bytes[2 * i + 1] as char).to_digit(16).unwrap() as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    out
+}
+
+#[test]
+fn parse_rt_stage_variants_and_fail_closed_unknown() {
+    assert_eq!(parse_rt_stage(None), RtStage::All);
+    assert_eq!(parse_rt_stage(Some("")), RtStage::All);
+    assert_eq!(parse_rt_stage(Some("  ")), RtStage::All);
+    assert_eq!(parse_rt_stage(Some("all")), RtStage::All);
+    assert_eq!(parse_rt_stage(Some("ALL")), RtStage::All);
+    assert_eq!(parse_rt_stage(Some("4")), RtStage::All);
+
+    assert_eq!(parse_rt_stage(Some("0")), RtStage::Off);
+    assert_eq!(parse_rt_stage(Some("off")), RtStage::Off);
+    assert_eq!(parse_rt_stage(Some("OFF")), RtStage::Off);
+
+    assert_eq!(parse_rt_stage(Some("1")), RtStage::BuildersOnly);
+    assert_eq!(parse_rt_stage(Some("builders")), RtStage::BuildersOnly);
+    assert_eq!(parse_rt_stage(Some("BUILDERS")), RtStage::BuildersOnly);
+
+    // Unrecognized values fail closed to Off.
+    assert_eq!(parse_rt_stage(Some("invalid_stage")), RtStage::Off);
+    assert_eq!(parse_rt_stage(Some("2")), RtStage::Off);
+}
+
+#[test]
+fn parse_pso_hex_prefix_list_and_nibble_matching() {
+    assert_eq!(parse_pso_hex_prefix_list(None), None);
+    assert_eq!(parse_pso_hex_prefix_list(Some("   ")), None);
+    assert_eq!(
+        parse_pso_hex_prefix_list(Some(" 0xDEAD, beef , dead , 0X1234a ")),
+        Some(vec![
+            "dead".to_string(),
+            "beef".to_string(),
+            "1234a".to_string()
+        ])
+    );
+    // Malformed non-empty allowlist parses to `Some([])` (fail closed: admits nothing).
+    assert_eq!(parse_pso_hex_prefix_list(Some("not_hex,zzz")), Some(vec![]));
+
+    let d = digest_from_hex_prefix("deadbeef01234567");
+    assert_eq!(format_pso_hash_prefix(d), "deadbeef01234567");
+    assert!(digest_matches_hex_prefix(&d, "d"));
+    assert!(digest_matches_hex_prefix(&d, "dead"));
+    assert!(digest_matches_hex_prefix(&d, "deadb"));
+    assert!(digest_matches_hex_prefix(&d, "DEADBEEF01234567"));
+    assert!(!digest_matches_hex_prefix(&d, "deadc"));
+    assert!(!digest_matches_hex_prefix(&d, ""));
+    assert!(!digest_matches_hex_prefix(&d, "zzzz"));
+}
+
+#[test]
+fn rt_stage_gate_and_allow_deny_precedence() {
+    let builder_digest = digest_from_hex_prefix("aaaa111122223333");
+    let trav_digest = digest_from_hex_prefix("bbbb444455556666");
+
+    // Stage All: admits both.
+    let cfg_all = RtControlConfig::default();
+    assert!(!cfg_all.is_gate_active());
+    assert_eq!(
+        cfg_all.evaluate_va_compute(false, Some(builder_digest)),
+        RtGateDecision::Admit
+    );
+    assert_eq!(
+        cfg_all.evaluate_va_compute(true, Some(trav_digest)),
+        RtGateDecision::Admit
+    );
+
+    // Stage Off: skips both with accurate rt_kind and pso_hash.
+    let cfg_off = RtControlConfig {
+        stage: RtStage::Off,
+        ..Default::default()
+    };
+    assert!(cfg_off.is_gate_active());
+    assert_eq!(
+        cfg_off.evaluate_va_compute(false, Some(builder_digest)),
+        RtGateDecision::Skip {
+            kind: RtPassKind::VaBuilder,
+            reason: RtGateSkipReason::StageOff,
+            pso_hash: "aaaa111122223333".to_string(),
+        }
+    );
+    assert_eq!(
+        cfg_off.evaluate_va_compute(true, Some(trav_digest)),
+        RtGateDecision::Skip {
+            kind: RtPassKind::BvhTraversal,
+            reason: RtGateSkipReason::StageOff,
+            pso_hash: "bbbb444455556666".to_string(),
+        }
+    );
+
+    // Stage BuildersOnly: admits builder, skips traversal.
+    let cfg_builders = RtControlConfig {
+        stage: RtStage::BuildersOnly,
+        ..Default::default()
+    };
+    assert_eq!(
+        cfg_builders.evaluate_va_compute(false, Some(builder_digest)),
+        RtGateDecision::Admit
+    );
+    assert_eq!(
+        cfg_builders.evaluate_va_compute(true, Some(trav_digest)),
+        RtGateDecision::Skip {
+            kind: RtPassKind::BvhTraversal,
+            reason: RtGateSkipReason::BuildersOnly,
+            pso_hash: "bbbb444455556666".to_string(),
+        }
+    );
+
+    // Allow + Deny: deny always wins over allow.
+    let cfg_filter = RtControlConfig {
+        stage: RtStage::All,
+        allow_pso: Some(vec!["aaaa".to_string(), "bbbb".to_string()]),
+        deny_pso: vec!["bbbb44".to_string()],
+        timestamps_enabled: false,
+    };
+    assert_eq!(
+        cfg_filter.evaluate_va_compute(false, Some(builder_digest)),
+        RtGateDecision::Admit
+    );
+    assert_eq!(
+        cfg_filter.evaluate_va_compute(true, Some(trav_digest)),
+        RtGateDecision::Skip {
+            kind: RtPassKind::BvhTraversal,
+            reason: RtGateSkipReason::PsoDenied,
+            pso_hash: "bbbb444455556666".to_string(),
+        }
+    );
+    let other = digest_from_hex_prefix("cccc777788889999");
+    assert_eq!(
+        cfg_filter.evaluate_va_compute(false, Some(other)),
+        RtGateDecision::Skip {
+            kind: RtPassKind::VaBuilder,
+            reason: RtGateSkipReason::PsoNotAllowed,
+            pso_hash: "cccc777788889999".to_string(),
+        }
+    );
+
+    // Malformed allowlist (empty vec) fails closed for every VA PSO.
+    let cfg_malformed = RtControlConfig::from_lookup(|k| match k {
+        RT_ALLOW_PSO_ENV => Some("not_valid_hex".to_string()),
+        _ => None,
+    });
+    assert!(matches!(
+        cfg_malformed.evaluate_va_compute(false, Some(builder_digest)),
+        RtGateDecision::Skip {
+            reason: RtGateSkipReason::PsoNotAllowed,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn rt_control_state_override_updates_fast_atomics() {
+    let state = RtControlState::with_config(RtControlConfig::default());
+    assert!(!state.is_gate_active());
+    assert!(!state.timestamps_enabled());
+
+    state.set_config(RtControlConfig {
+        stage: RtStage::BuildersOnly,
+        allow_pso: None,
+        deny_pso: Vec::new(),
+        timestamps_enabled: true,
+    });
+    assert!(state.is_gate_active());
+    assert!(state.timestamps_enabled());
+}
+
+/// Custom `HostGpu` wrapper around `MockHost` enabling timestamp queries with deterministic
+/// synthetic `(start_ticks, end_ticks)` injection and manual fence control.
+struct TimestampTestHost {
+    inner: MockHost,
+    features: Features,
+    query_heaps_created: AtomicUsize,
+    query_heaps_destroyed: AtomicUsize,
+    write_timestamp_calls: AtomicUsize,
+    resolve_queries_calls: AtomicUsize,
+    dispatches_recorded: AtomicUsize,
+    fence_values: Mutex<HashMap<FenceId, u64>>,
+    readback_addrs: Mutex<HashMap<u64, (BufferId, u64)>>,
+    next_delta_ticks: AtomicU64,
+    fail_fence_poll: AtomicBool,
+    fail_wait_idle: AtomicBool,
+}
+
+impl TimestampTestHost {
+    fn new(timestamps: bool, frequency: u64) -> Self {
+        let inner = MockHost::new();
+        let mut features = *inner.features();
+        features.timestamps = timestamps;
+        features.timestamp_frequency = frequency;
+        Self {
+            inner,
+            features,
+            query_heaps_created: AtomicUsize::new(0),
+            query_heaps_destroyed: AtomicUsize::new(0),
+            write_timestamp_calls: AtomicUsize::new(0),
+            resolve_queries_calls: AtomicUsize::new(0),
+            dispatches_recorded: AtomicUsize::new(0),
+            fence_values: Mutex::new(HashMap::new()),
+            readback_addrs: Mutex::new(HashMap::new()),
+            next_delta_ticks: AtomicU64::new(1_000_000), // 1.0 ms at 1 GHz
+            fail_fence_poll: AtomicBool::new(false),
+            fail_wait_idle: AtomicBool::new(false),
+        }
+    }
+
+    fn set_fence_value(&self, fence: FenceId, val: u64) {
+        self.fence_values.lock().unwrap().insert(fence, val);
+    }
+
+    fn set_next_delta_ticks(&self, ticks: u64) {
+        self.next_delta_ticks.store(ticks, Ordering::Release);
+    }
+}
+
+impl HostGpu for TimestampTestHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &Features {
+        &self.features
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        let id = self.inner.create_buffer(desc)?;
+        if desc.memory == MemoryClass::Readback
+            && let Ok(addr) = self.inner.buffer_address(id)
+        {
+            self.readback_addrs
+                .lock()
+                .unwrap()
+                .insert(addr, (id, desc.size));
+        }
+        Ok(id)
+    }
+    fn destroy_buffer(&self, id: BufferId) {
+        self.inner.destroy_buffer(id);
+    }
+    fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(id)
+    }
+    fn buffer_address(&self, id: BufferId) -> GpuResult<GpuAddress> {
+        self.inner.buffer_address(id)
+    }
+    fn map_buffer(&self, id: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        self.inner.map_buffer(id, offset, size)
+    }
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, id: TextureId) {
+        self.inner.destroy_texture(id);
+    }
+    fn texture_desc(&self, id: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(id)
+    }
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, id: TextureViewId) {
+        self.inner.destroy_texture_view(id);
+    }
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, id: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(id);
+    }
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first_slot: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first_slot, descriptors)
+    }
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, id: RootSignatureId) {
+        self.inner.destroy_root_signature(id);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(id);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(id);
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, id: CommandListId) {
+        self.inner.destroy_command_list(id);
+    }
+    fn reset_command_list(&self, id: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(id)
+    }
+    fn begin_command_list(&self, id: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(id)
+    }
+    fn end_command_list(&self, id: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(id)
+    }
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn global_barriers(&self, list: CommandListId, barriers: &[GlobalBarrier]) -> GpuResult<()> {
+        self.inner.global_barriers(list, barriers)
+    }
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn fill_buffer(&self, list: CommandListId, fill: &BufferFill) -> GpuResult<()> {
+        self.inner.fill_buffer(list, fill)
+    }
+    fn clear_color_texture(
+        &self,
+        list: CommandListId,
+        texture: TextureId,
+        subresource: SubresourceRange,
+        color: ClearColor,
+    ) -> GpuResult<()> {
+        self.inner
+            .clear_color_texture(list, texture, subresource, color)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn resolve_texture(&self, list: CommandListId, resolve: &TextureResolve) -> GpuResult<()> {
+        self.inner.resolve_texture(list, resolve)
+    }
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_descriptor_heaps(
+        &self,
+        list: CommandListId,
+        heaps: &[DescriptorHeapId],
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_heaps(list, heaps)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+    fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        self.dispatches_recorded.fetch_add(1, Ordering::Relaxed);
+        self.inner.dispatch(list, args)
+    }
+    fn draw_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.inner.draw_indirect(list, args)
+    }
+    fn draw_indexed_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.inner.draw_indexed_indirect(list, args)
+    }
+    fn dispatch_indirect(&self, list: CommandListId, address: GpuAddress) -> GpuResult<()> {
+        self.dispatches_recorded.fetch_add(1, Ordering::Relaxed);
+        self.inner.dispatch_indirect(list, address)
+    }
+    fn create_query_heap(&self, _desc: &QueryHeapDesc) -> GpuResult<QueryHeapId> {
+        if !self.features.timestamps {
+            return Err(GpuError::Unsupported("timestamps"));
+        }
+        let idx = self.query_heaps_created.fetch_add(1, Ordering::Relaxed) as u32 + 1;
+        Ok(QueryHeapId::new(idx, 1))
+    }
+    fn destroy_query_heap(&self, _heap: QueryHeapId) {
+        self.query_heaps_destroyed.fetch_add(1, Ordering::Relaxed);
+    }
+    fn reset_queries(&self, _list: CommandListId, _range: QueryRange) -> GpuResult<()> {
+        Ok(())
+    }
+    fn write_timestamp(
+        &self,
+        _list: CommandListId,
+        _heap: QueryHeapId,
+        _index: u32,
+    ) -> GpuResult<()> {
+        self.write_timestamp_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn resolve_queries(
+        &self,
+        _list: CommandListId,
+        _range: QueryRange,
+        destination: GpuAddress,
+    ) -> GpuResult<()> {
+        self.resolve_queries_calls.fetch_add(1, Ordering::Relaxed);
+        let target = {
+            let map = self.readback_addrs.lock().unwrap();
+            map.iter().find_map(|(&base, &(buf_id, size))| {
+                if destination >= base && destination + 16 <= base + size {
+                    Some((buf_id, destination - base))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((buf_id, offset)) = target {
+            let start: u64 = 10_000_000;
+            let end = start + self.next_delta_ticks.load(Ordering::Acquire);
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&start.to_le_bytes());
+            raw[8..16].copy_from_slice(&end.to_le_bytes());
+            let mut mapped = self.inner.map_buffer(buf_id, offset, 16)?;
+            mapped.write(0, &raw)?;
+            self.inner.unmap_buffer(mapped);
+        }
+        Ok(())
+    }
+    fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+        let f = self.inner.create_fence(initial)?;
+        self.fence_values.lock().unwrap().insert(f, initial);
+        Ok(f)
+    }
+    fn destroy_fence(&self, id: FenceId) {
+        self.fence_values.lock().unwrap().remove(&id);
+        self.inner.destroy_fence(id);
+    }
+    fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+        if self.fail_fence_poll.load(Ordering::Acquire) {
+            return Err(GpuError::DeviceLost);
+        }
+        Ok(self
+            .fence_values
+            .lock()
+            .unwrap()
+            .get(&id)
+            .copied()
+            .unwrap_or(0))
+    }
+    fn wait_fence(&self, id: FenceId, value: u64, _timeout_ns: Option<u64>) -> GpuResult<()> {
+        if self.fence_value(id)? >= value {
+            Ok(())
+        } else {
+            Err(GpuError::Timeout)
+        }
+    }
+    fn submit(&self, submit: &SubmitDesc<'_>) -> GpuResult<()> {
+        self.inner.submit(submit)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        if self.fail_wait_idle.load(Ordering::Acquire) {
+            return Err(GpuError::DeviceLost);
+        }
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, id: SwapchainId) {
+        self.inner.destroy_swapchain(id);
+    }
+    fn swapchain_info(&self, id: SwapchainId) -> GpuResult<SwapchainInfo> {
+        self.inner.swapchain_info(id)
+    }
+    fn resize_swapchain(
+        &self,
+        id: SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<SwapchainInfo> {
+        self.inner.resize_swapchain(id, width, height)
+    }
+    fn acquire_next_image(
+        &self,
+        id: SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<AcquiredImage> {
+        self.inner.acquire_next_image(id, timeout_ns)
+    }
+    fn present(&self, id: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        self.inner.present(id, image)
+    }
+}
+
+#[test]
+fn timestamp_ring_zero_cost_when_disabled_or_unsupported() {
+    // 1. Unsupported host (`timestamps == false`): zero heap allocations, zero drops.
+    let unsupported = Arc::new(TimestampTestHost::new(false, 0));
+    let collector =
+        RtTimestampCollector::with_capacity(Arc::clone(&unsupported) as Arc<dyn HostGpu>, 4, false);
+    assert!(collector.try_acquire_slot().is_none());
+    assert!(!collector.has_allocated_host_resources());
+    assert_eq!(unsupported.query_heaps_created.load(Ordering::Relaxed), 0);
+    assert!(collector.snapshot().is_empty());
+
+    // 2. Supported host, but `timestamps_enabled == false` on `RtControlState`: zero queries.
+    let supported = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host_arc: Arc<dyn HostGpu> = Arc::clone(&supported) as Arc<dyn HostGpu>;
+    let rs = host_arc
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .unwrap();
+    let pipe = host_arc
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .unwrap();
+    let mut meta = ComputeSpirvMeta::default();
+    meta.uses_va_translated_bda = true;
+    meta.va_table_root_param = Some(0);
+    let pso = new_compute_pipeline_with_meta(Arc::clone(&host_arc), pipe, meta);
+    let cl = new_command_list(
+        Arc::clone(&host_arc),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        pso.as_void_ptr(),
+    )
+    .unwrap();
+    cl.state.rt_control.set_config(RtControlConfig {
+        timestamps_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(supported.query_heaps_created.load(Ordering::Relaxed), 0);
+    assert_eq!(supported.write_timestamp_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn timestamp_ring_rollover_fence_gated_harvest_and_drop_without_stall() {
+    let raw = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let fence = host.create_fence(0).unwrap();
+    let reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&host), fence));
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+
+    // Small 2-slot ring to test exhaustion -> graceful drop -> fence retirement -> rollover.
+    let collector = RtTimestampCollector::with_capacity(Arc::clone(&host), 2, false);
+
+    // Acquire 2 slots (fills the ring completely).
+    raw.set_next_delta_ticks(2_500_000); // 2.5 ms
+    let s0 = collector.try_acquire_slot().expect("slot 0");
+    host.resolve_queries(
+        cmd,
+        QueryRange::new(s0.heap, s0.begin_query, 2),
+        s0.resolve_dst_addr,
+    )
+    .unwrap();
+
+    raw.set_next_delta_ticks(7_500_000); // 7.5 ms
+    let s1 = collector.try_acquire_slot().expect("slot 1");
+    host.resolve_queries(
+        cmd,
+        QueryRange::new(s1.heap, s1.begin_query, 2),
+        s1.resolve_dst_addr,
+    )
+    .unwrap();
+
+    // 3rd and 4th acquires MUST drop gracefully without stalling!
+    assert!(collector.try_acquire_slot().is_none());
+    assert!(collector.try_acquire_slot().is_none());
+
+    // Commit slots 0 & 1 against timeline ticket 1 (still in-flight since fence == 0).
+    collector.commit_submitted_slots(
+        vec![
+            RecordedRtTimestamp {
+                slot_index: s0.slot_index,
+                tag: Some(RtTimestampDispatchTag {
+                    pso_hash: "1111111111111111".to_string(),
+                    kind: RtPassKind::VaBuilder,
+                    dispatch_dims: Some([4, 1, 1]),
+                }),
+            },
+            RecordedRtTimestamp {
+                slot_index: s1.slot_index,
+                tag: Some(RtTimestampDispatchTag {
+                    pso_hash: "2222222222222222".to_string(),
+                    kind: RtPassKind::BvhTraversal,
+                    dispatch_dims: None,
+                }),
+            },
+        ],
+        &reaper,
+        1,
+    );
+
+    // Before fence retires: ZERO samples harvested, 2 drops recorded, ring still full.
+    let before = collector.snapshot();
+    assert_eq!(before.builder_dispatches, 0);
+    assert_eq!(before.traversal_dispatches, 0);
+    assert_eq!(before.dropped_samples, 2);
+    assert!(collector.try_acquire_slot().is_none());
+    assert_eq!(collector.snapshot().dropped_samples, 3);
+
+    // Advance fence to 1: both slots harvest cleanly and recycle!
+    raw.set_fence_value(fence, 1);
+    let after = collector.snapshot();
+    assert_eq!(after.builder_dispatches, 1);
+    assert!((after.builder_gpu_ms_total - 2.5).abs() < 1e-6);
+    assert!((after.builder_gpu_ms_max - 2.5).abs() < 1e-6);
+    assert_eq!(after.traversal_dispatches, 1);
+    assert!((after.traversal_gpu_ms_total - 7.5).abs() < 1e-6);
+    assert!((after.traversal_gpu_ms_max - 7.5).abs() < 1e-6);
+    assert_eq!(after.dropped_samples, 3);
+    assert_eq!(after.top_psos.len(), 2);
+    assert_eq!(after.top_psos[0].pso_hash, "2222222222222222");
+    assert_eq!(after.top_psos[0].kind, "rt_bvh_traversal");
+    assert_eq!(after.top_psos[1].pso_hash, "1111111111111111");
+    assert_eq!(after.top_psos[1].kind, "rt_va_builder");
+
+    // Rollover reuse: both slots are now Free again!
+    raw.set_next_delta_ticks(5_000_000); // 5.0 ms
+    let s2 = collector.try_acquire_slot().expect("reused slot A");
+    host.resolve_queries(
+        cmd,
+        QueryRange::new(s2.heap, s2.begin_query, 2),
+        s2.resolve_dst_addr,
+    )
+    .unwrap();
+    let s3 = collector.try_acquire_slot().expect("reused slot B");
+    // Unsubmitted slot s3 released cleanly back to Free.
+    collector.release_unsubmitted_slot(s3.slot_index);
+    let s3_again = collector.try_acquire_slot().expect("released slot reused");
+    collector.release_unsubmitted_slot(s3_again.slot_index);
+
+    collector.commit_submitted_slots(
+        vec![RecordedRtTimestamp {
+            slot_index: s2.slot_index,
+            tag: Some(RtTimestampDispatchTag {
+                pso_hash: "1111111111111111".to_string(),
+                kind: RtPassKind::VaBuilder,
+                dispatch_dims: Some([8, 1, 1]),
+            }),
+        }],
+        &reaper,
+        2,
+    );
+    raw.set_fence_value(fence, 2);
+    let rolled = collector.snapshot();
+    assert_eq!(rolled.builder_dispatches, 2);
+    assert!((rolled.builder_gpu_ms_total - 7.5).abs() < 1e-6);
+    assert!((rolled.builder_gpu_ms_max - 5.0).abs() < 1e-6);
+
+    // Clean teardown destroys exactly 1 query heap.
+    collector.destroy_after_quiesce();
+    assert!(!collector.has_allocated_host_resources());
+    assert_eq!(raw.query_heaps_created.load(Ordering::Relaxed), 1);
+    assert_eq!(raw.query_heaps_destroyed.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn timestamp_top_psos_truncates_to_limit_sorted_by_total_ms() {
+    let raw = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let fence = host.create_fence(100).unwrap();
+    let reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&host), fence));
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+
+    let collector = RtTimestampCollector::with_capacity(Arc::clone(&host), 64, false);
+    for i in 0..40u64 {
+        raw.set_next_delta_ticks((i + 1) * 100_000); // 0.1 ms .. 4.0 ms
+        let slot = collector.try_acquire_slot().expect("slot");
+        host.resolve_queries(
+            cmd,
+            QueryRange::new(slot.heap, slot.begin_query, 2),
+            slot.resolve_dst_addr,
+        )
+        .unwrap();
+        collector.commit_submitted_slots(
+            vec![RecordedRtTimestamp {
+                slot_index: slot.slot_index,
+                tag: Some(RtTimestampDispatchTag {
+                    pso_hash: format!("{i:016x}"),
+                    kind: if i % 2 == 0 {
+                        RtPassKind::VaBuilder
+                    } else {
+                        RtPassKind::BvhTraversal
+                    },
+                    dispatch_dims: Some([1, 1, 1]),
+                }),
+            }],
+            &reaper,
+            1,
+        );
+    }
+    let snap = collector.snapshot();
+    assert_eq!(snap.top_psos.len(), RT_TIMESTAMP_TOP_PSOS_LIMIT);
+    assert_eq!(snap.top_psos[0].pso_hash, format!("{:016x}", 39u64));
+    assert_eq!(
+        snap.top_psos[RT_TIMESTAMP_TOP_PSOS_LIMIT - 1].pso_hash,
+        format!("{:016x}", 8u64)
+    );
+    for pair in snap.top_psos.windows(2) {
+        assert!(pair[0].gpu_ms_total >= pair[1].gpu_ms_total);
+    }
+    collector.destroy_after_quiesce();
+}
+
+#[test]
+fn cmdlist_rt_stage_gate_skips_before_flush_and_records_frame_inspect_event() {
+    let raw = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let rs = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .unwrap();
+    let make_va_pso = |is_bvh: bool, hex_id: &str| {
+        let pipe = host
+            .create_compute_pipeline(&ComputePipelineDesc::new(
+                rs,
+                ShaderDesc::new(
+                    ShaderStage::Compute,
+                    ShaderCode::Spirv(&[0x0723_0203]),
+                    "main",
+                ),
+            ))
+            .unwrap();
+        let meta = ComputeSpirvMeta {
+            workgroup_size: [64, 1, 1],
+            uses_va_translated_bda: true,
+            uses_bvh_software_traversal: is_bvh,
+            va_table_root_param: Some(0),
+            ..Default::default()
+        };
+        let pso = new_compute_pipeline_with_meta(Arc::clone(&host), pipe, meta);
+        // SAFETY: Test-only unique ComPtr before sharing.
+        let digest = digest_from_hex_prefix(hex_id);
+        unsafe {
+            let pso_mut = &mut *(pso.as_void_ptr() as *mut crate::pipeline::ID3D12PipelineState);
+            pso_mut.state.compute_shader_digest_override = Some(digest);
+        }
+        pso
+    };
+
+    let pso_builder = make_va_pso(false, "aaaa000011112222");
+    let pso_trav = make_va_pso(true, "bbbb000033334444");
+
+    let cl = new_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    let vt = unsafe { &*cl.vtbl };
+
+    // Stage 0 skips BOTH builder and traversal without needing va_table or root flush!
+    cl.state.rt_control.set_config(RtControlConfig {
+        stage: RtStage::Off,
+        ..Default::default()
+    });
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    crate::frame_inspect::with_capturing_phase_for_test(|| unsafe {
+        (vt.set_pipeline_state)(cl.as_void_ptr(), pso_builder.as_void_ptr());
+        (vt.dispatch)(cl.as_void_ptr(), 1, 1, 1);
+        (vt.set_pipeline_state)(cl.as_void_ptr(), pso_trav.as_void_ptr());
+        (vt.dispatch)(cl.as_void_ptr(), 2, 1, 1);
+    });
+    let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(delta.rt_stage_gated_dispatches_skipped >= 2);
+    assert_eq!(raw.dispatches_recorded.load(Ordering::Relaxed), 0);
+
+    let (_, skips, _) = cl.state.snapshot_for_frame_inspect();
+    assert_eq!(skips.len(), 2);
+    assert_eq!(skips[0].class, "rt_stage_gated_dispatches");
+    assert_eq!(skips[0].reason, "rt_stage_off");
+    assert_eq!(skips[0].pso_hash.as_deref(), Some("aaaa000011112222"));
+    assert_eq!(skips[0].rt_kind, Some("rt_va_builder"));
+    assert_eq!(skips[1].class, "rt_stage_gated_dispatches");
+    assert_eq!(skips[1].reason, "rt_stage_off");
+    assert_eq!(skips[1].pso_hash.as_deref(), Some("bbbb000033334444"));
+    assert_eq!(skips[1].rt_kind, Some("rt_bvh_traversal"));
+
+    // Close stays S_OK (gated skips never latch recording errors).
+    assert_eq!(unsafe { (vt.close)(cl.as_void_ptr()) }, S_OK);
+}
+
+#[test]
+fn global_rt_timestamps_harvests_sole_batch_isolates_sessions_and_frame_inspect_delta() {
+    let _global_guard = super::timestamps::GLOBAL_RT_TIMESTAMPS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    begin_rt_timestamps_session();
+
+    let raw = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let fence = host.create_fence(0).unwrap();
+    let reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&host), fence));
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+
+    // Global-forwarding collector auto-registers in the live collector registry.
+    let collector = RtTimestampCollector::with_capacity(Arc::clone(&host), 4, true);
+
+    // 1. Sole-batch shape: submit ONE RT dispatch, retire its fence, perform NO further submit
+    //    or device-local `collector.snapshot()`, and assert `snapshot_global_rt_timestamps()`
+    //    actively harvests and includes that exact batch!
+    raw.set_next_delta_ticks(3_250_000); // 3.25 ms
+    let s0 = collector.try_acquire_slot().expect("slot 0");
+    host.resolve_queries(
+        cmd,
+        QueryRange::new(s0.heap, s0.begin_query, 2),
+        s0.resolve_dst_addr,
+    )
+    .unwrap();
+    collector.commit_submitted_slots(
+        vec![RecordedRtTimestamp {
+            slot_index: s0.slot_index,
+            tag: Some(RtTimestampDispatchTag {
+                pso_hash: "aaaa111122223333".to_string(),
+                kind: RtPassKind::VaBuilder,
+                dispatch_dims: Some([4, 1, 1]),
+            }),
+        }],
+        &reaper,
+        1,
+    );
+    assert!(snapshot_global_rt_timestamps().is_empty());
+
+    raw.set_fence_value(fence, 1);
+    let sole_snap = snapshot_global_rt_timestamps();
+    assert_eq!(sole_snap.builder_dispatches, 1);
+    assert!((sole_snap.builder_gpu_ms_total - 3.25).abs() < 1e-6);
+    assert!((sole_snap.builder_gpu_ms_max - 3.25).abs() < 1e-6);
+    assert_eq!(sole_snap.traversal_dispatches, 0);
+    assert_eq!(sole_snap.top_psos.len(), 1);
+    assert_eq!(sole_snap.top_psos[0].pso_hash, "aaaa111122223333");
+
+    // 2. Session-reset isolation: submit an in-flight batch in session 1, start session 2,
+    //    then retire the session-1 fence. The late harvest MUST NOT leak into session 2!
+    raw.set_next_delta_ticks(9_000_000); // 9.0 ms (old session)
+    let s1 = collector.try_acquire_slot().expect("slot 1");
+    host.resolve_queries(
+        cmd,
+        QueryRange::new(s1.heap, s1.begin_query, 2),
+        s1.resolve_dst_addr,
+    )
+    .unwrap();
+    collector.commit_submitted_slots(
+        vec![RecordedRtTimestamp {
+            slot_index: s1.slot_index,
+            tag: Some(RtTimestampDispatchTag {
+                pso_hash: "deadbeef00001111".to_string(),
+                kind: RtPassKind::BvhTraversal,
+                dispatch_dims: Some([2, 1, 1]),
+            }),
+        }],
+        &reaper,
+        2,
+    );
+
+    begin_rt_timestamps_session();
+    raw.set_fence_value(fence, 2);
+    let after_reset = snapshot_global_rt_timestamps();
+    assert!(
+        after_reset.is_empty(),
+        "prior-session late harvest must never leak across begin_rt_timestamps_session: {after_reset:?}"
+    );
+
+    // 3. Session 2 baseline + `frame_inspect` per-capture delta (sole-batch shape).
+    raw.set_next_delta_ticks(1_500_000); // 1.5 ms pre-capture builder
+    let s2 = collector.try_acquire_slot().expect("slot 2");
+    host.resolve_queries(
+        cmd,
+        QueryRange::new(s2.heap, s2.begin_query, 2),
+        s2.resolve_dst_addr,
+    )
+    .unwrap();
+    collector.commit_submitted_slots(
+        vec![RecordedRtTimestamp {
+            slot_index: s2.slot_index,
+            tag: Some(RtTimestampDispatchTag {
+                pso_hash: "1111aaaa00000001".to_string(),
+                kind: RtPassKind::VaBuilder,
+                dispatch_dims: Some([1, 1, 1]),
+            }),
+        }],
+        &reaper,
+        3,
+    );
+    raw.set_fence_value(fence, 3);
+
+    // Opening capture window harvests the pre-capture batch (ticket 3) first so it stays
+    // excluded from the capture delta.
+    let capture_guard = RtTimestampCaptureGuard::begin();
+    raw.set_next_delta_ticks(4_750_000); // 4.75 ms inside capture window
+    let s3 = collector.try_acquire_slot().expect("slot 3");
+    host.resolve_queries(
+        cmd,
+        QueryRange::new(s3.heap, s3.begin_query, 2),
+        s3.resolve_dst_addr,
+    )
+    .unwrap();
+    collector.commit_submitted_slots(
+        vec![RecordedRtTimestamp {
+            slot_index: s3.slot_index,
+            tag: Some(RtTimestampDispatchTag {
+                pso_hash: "2222bbbb00000002".to_string(),
+                kind: RtPassKind::BvhTraversal,
+                dispatch_dims: None,
+            }),
+        }],
+        &reaper,
+        4,
+    );
+    // Retire ticket 4 with NO further submit, then finish capture window.
+    raw.set_fence_value(fence, 4);
+    let capture_delta = capture_guard.finish();
+    assert_eq!(capture_delta.builder_dispatches, 0);
+    assert_eq!(capture_delta.traversal_dispatches, 1);
+    assert!((capture_delta.traversal_gpu_ms_total - 4.75).abs() < 1e-6);
+    assert!((capture_delta.traversal_gpu_ms_max - 4.75).abs() < 1e-6);
+    assert_eq!(capture_delta.top_psos.len(), 1);
+    assert_eq!(capture_delta.top_psos[0].pso_hash, "2222bbbb00000002");
+
+    // Global session snapshot contains both ticket 3 (builder) and ticket 4 (traversal).
+    let session_snap = snapshot_global_rt_timestamps();
+    assert_eq!(session_snap.builder_dispatches, 1);
+    assert_eq!(session_snap.traversal_dispatches, 1);
+    assert!((session_snap.builder_gpu_ms_total - 1.5).abs() < 1e-6);
+    assert!((session_snap.traversal_gpu_ms_total - 4.75).abs() < 1e-6);
+
+    collector.destroy_after_quiesce();
+    begin_rt_timestamps_session();
+}
+
+#[test]
+fn cmdlist_reset_and_drop_never_leak_rt_timestamp_slots_on_wait_idle_failure() {
+    use crate::cmdlist::new_command_list_with_reaper_and_timeline;
+    use crate::com::E_FAIL;
+    use crate::host_handle::DeferredHostHandleReaper;
+
+    let raw = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    // 1-slot ring so ANY leaked `Recording` slot immediately exhausts the ring!
+    let collector = RtTimestampCollector::with_capacity(Arc::clone(&host), 1, false);
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig {
+        timestamps_enabled: true,
+        ..Default::default()
+    }));
+
+    let cl = new_command_list_with_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(DeferredHostHandleReaper::new()),
+        None,
+        None,
+        Arc::clone(&rt_control),
+        Some(Arc::clone(&collector)),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    let vt = unsafe { &*cl.vtbl };
+
+    // 1. Simulate a recorded RT timestamp slot on a command list submitted directly without queue
+    //    tickets (`submitted_since_reset = true`, `scratch_retire_tickets` empty).
+    let slot0 = collector.try_acquire_slot().expect("initial slot 0");
+    assert!(collector.try_acquire_slot().is_none());
+    cl.state
+        .inject_rt_timestamp_submitted_without_tickets_for_test(slot0.slot_index);
+
+    // Failing `wait_idle()` during `Reset` MUST fail closed (`E_FAIL`) WITHOUT silently dropping
+    // `recorded_rt_timestamps`!
+    raw.fail_wait_idle.store(true, Ordering::Release);
+    assert_eq!(
+        unsafe { (vt.reset)(cl.as_void_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) },
+        E_FAIL
+    );
+    assert_eq!(cl.state.recorded_rt_timestamps_len_for_test(), 1);
+
+    // Once the host recovers, retrying `Reset` succeeds AND releases slot 0 back into the ring!
+    raw.fail_wait_idle.store(false, Ordering::Release);
+    assert_eq!(
+        unsafe { (vt.reset)(cl.as_void_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    let slot_reused = collector
+        .try_acquire_slot()
+        .expect("slot 0 must be released after Reset recovery");
+    assert_eq!(slot_reused.slot_index, slot0.slot_index);
+
+    // 2. Attach slot 0 again with `submitted_since_reset = true` and drop the command list while
+    //    `wait_idle()` errors: `Drop` must fail closed by poisoning the slot (never reusing
+    //    potentially still-executing query indices, and never stranding it in `Recording`)!
+    cl.state
+        .inject_rt_timestamp_submitted_without_tickets_for_test(slot_reused.slot_index);
+    raw.fail_wait_idle.store(true, Ordering::Release);
+    drop(cl);
+
+    raw.fail_wait_idle.store(false, Ordering::Release);
+    assert!(
+        collector.try_acquire_slot().is_none(),
+        "poisoned slot 0 must not be reused after wait_idle() failed on Drop"
+    );
+    assert!(
+        collector.snapshot().dropped_samples >= 1,
+        "exhausted poisoned ring must gracefully drop without stalling"
+    );
+
+    // 3. Dropping an UNSUBMITTED command list releases its slot cleanly back to `Free` even
+    //    without calling `wait_idle()`.
+    let collector2 = RtTimestampCollector::with_capacity(Arc::clone(&host), 1, false);
+    let cl2 = new_command_list_with_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(DeferredHostHandleReaper::new()),
+        None,
+        None,
+        Arc::clone(&rt_control),
+        Some(Arc::clone(&collector2)),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    let slot_unsub = collector2.try_acquire_slot().expect("collector2 slot 0");
+    collector2.release_unsubmitted_slot(slot_unsub.slot_index);
+    let slot_unsub = collector2.try_acquire_slot().expect("collector2 slot 0");
+    cl2.state
+        .inject_rt_timestamp_submitted_without_tickets_for_test(slot_unsub.slot_index);
+    drop(cl2);
+    let reused_after_ok_drop = collector2
+        .try_acquire_slot()
+        .expect("slot 0 must release cleanly when wait_idle() succeeds on Drop");
+    collector2.release_unsubmitted_slot(reused_after_ok_drop.slot_index);
+
+    collector.destroy_after_quiesce();
+    collector2.destroy_after_quiesce();
+}

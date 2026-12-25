@@ -468,6 +468,8 @@ pub struct CommandQueueState {
     chunk_chain_fence: Mutex<Option<ChunkChainFence>>,
     /// Optional shared console frame pacer updated on `PresentX`.
     frame_pacer: Mutex<Option<Arc<crate::frame_pacer::FramePacer>>>,
+    /// Optional device-owned RT GPU timestamp collector harvested non-blockingly on submit/drop.
+    rt_timestamps: Mutex<Option<Arc<crate::rt_control::RtTimestampCollector>>>,
     /// Registered COM object pointer cleared from `ACTIVE_QUEUES` on drop.
     com_this: AtomicUsize,
 }
@@ -524,6 +526,7 @@ impl Drop for CommandQueueState {
                 crate::cmdlist::drop_b4g4r4a4_readbacks_for_fence(&self.host, tl.reaper.fence());
             } else {
                 tl.reaper.drain_clean_and_destroy_fence(last_ticket);
+                self.harvest_rt_timestamps();
             }
         }
         let chunk_chain = self
@@ -709,6 +712,26 @@ impl CommandQueueState {
     /// Attach or clear the shared device [`crate::frame_pacer::FramePacer`].
     pub(crate) fn set_frame_pacer(&self, pacer: Option<Arc<crate::frame_pacer::FramePacer>>) {
         *self.frame_pacer.lock().unwrap_or_else(|p| p.into_inner()) = pacer;
+    }
+
+    /// Attach or clear the device-scoped [`crate::rt_control::RtTimestampCollector`].
+    pub(crate) fn set_rt_timestamps(
+        &self,
+        collector: Option<Arc<crate::rt_control::RtTimestampCollector>>,
+    ) {
+        *self.rt_timestamps.lock().unwrap_or_else(|p| p.into_inner()) = collector;
+    }
+
+    /// Non-blockingly harvest any completed RT GPU timestamp slots.
+    pub(super) fn harvest_rt_timestamps(&self) {
+        let collector = self
+            .rt_timestamps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(collector) = collector {
+            collector.harvest_completed();
+        }
     }
 
     pub(super) fn notify_present_x_completed(&self, token: u64) {
@@ -1227,6 +1250,7 @@ pub(crate) fn new_command_queue_for_device(
             has_timeline: AtomicBool::new(false),
             chunk_chain_fence: Mutex::new(None),
             frame_pacer: Mutex::new(None),
+            rt_timestamps: Mutex::new(None),
             com_this: AtomicUsize::new(0),
         },
     );

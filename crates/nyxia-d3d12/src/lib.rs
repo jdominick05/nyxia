@@ -55,6 +55,7 @@ pub mod queue;
 mod renderdoc;
 pub mod resource;
 pub mod root_sig;
+pub mod rt_control;
 pub mod session_host;
 pub mod shader;
 pub mod shader_cache;
@@ -108,6 +109,13 @@ pub use pipeline_usage::{
 pub use renderdoc::{
     RenderDocVulkanTargetGuard, clear_renderdoc_vulkan_target, init_renderdoc_capture_hook,
     register_renderdoc_vulkan_target,
+};
+pub use rt_control::{
+    DEFAULT_RT_TIMESTAMP_RING_SLOTS, RT_ALLOW_PSO_ENV, RT_DENY_PSO_ENV, RT_STAGE_ENV,
+    RT_TIMESTAMP_TOP_PSOS_LIMIT, RT_TIMESTAMPS_ENV, RtControlConfig, RtControlState,
+    RtGateDecision, RtGateSkipReason, RtPassKind, RtStage, RtTimestampCollector,
+    RtTimestampDispatchTag, RtTimestampPsoStats, RtTimestampsSnapshot, begin_rt_timestamps_session,
+    rt_timestamps_env_enabled, snapshot_global_rt_timestamps,
 };
 pub use session_host::{ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats};
 pub use shader::{
