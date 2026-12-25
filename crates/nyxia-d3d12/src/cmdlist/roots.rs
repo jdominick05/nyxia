@@ -113,6 +113,7 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
     for heap in &owned_heaps {
         rec.retain_descriptor_heap(heap);
     }
+    rec.ensure_recording_epoch();
     if let Some(cmd) = rec.active_segment_id_pinned() {
         if obj.state.host.set_descriptor_heaps(cmd, &ids).is_ok() {
             rec.push_replay_op(ReplayOp::SetDescriptorHeaps(ids));
@@ -288,6 +289,7 @@ pub(super) fn record_root_table(
         },
     );
     phase.dirty = true;
+    rec.ensure_recording_epoch();
     if let Some(sync_ranges) = xbox_ranges {
         for range in &sync_ranges {
             if !rec
@@ -706,6 +708,7 @@ fn record_root_descriptor(
                 return;
             }
             phase.set_descriptor(param_index, host_addr, bounded, is_unclamped_uma);
+            rec.ensure_recording_epoch();
             return;
         } else {
             let (host_addr, rem, is_uma_slab) = obj
@@ -717,6 +720,7 @@ fn record_root_descriptor(
             (host_addr, bounded, is_uma_slab && placed_rem.is_none())
         };
     phase.set_descriptor(param_index, addr, size, is_unclamped_uma);
+    rec.ensure_recording_epoch();
 }
 
 nyxia_guest_fn! {

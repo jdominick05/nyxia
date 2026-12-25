@@ -196,12 +196,12 @@ pub struct ResourceInner {
     /// Device-scoped deferred destruction queue for host textures (or a detached reaper for
     /// standalone resources constructed without a parent device).
     deferred_texture_reaper: Arc<DeferredTextureReaper>,
-    /// Device-scoped timeline-deferred destruction queue for imported host buffers (or a detached
+    /// Device-scoped timeline-deferred destruction queue for owned host buffers (or a detached
     /// reaper for standalone resources constructed without a parent device).
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
     /// Set when resource creation fails COM `QueryInterface` before returning the object to the
-    /// caller, allowing unexposed textures to destroy immediately without entering the reaper.
-    skip_deferred_texture_reap: AtomicBool,
+    /// caller, allowing unexposed resources to destroy immediately without entering the reaper.
+    skip_deferred_reap: AtomicBool,
 }
 
 pub(super) fn estimate_d3d12_texture_bytes(desc: &D3D12_RESOURCE_DESC, format: Format) -> u64 {
@@ -271,11 +271,10 @@ impl ResourceInner {
     }
 
     /// Mark an unexposed resource whose creation failed before returning to the caller so drop
-    /// destroys its host texture immediately instead of retaining it in `DeferredTextureReaper`.
+    /// destroys its host resource immediately instead of retaining it in a deferred reaper.
     #[inline]
     pub(crate) fn mark_unexposed_for_immediate_drop(&self) {
-        self.skip_deferred_texture_reap
-            .store(true, Ordering::Release);
+        self.skip_deferred_reap.store(true, Ordering::Release);
     }
 
     fn is_imported(&self) -> bool {
@@ -1069,8 +1068,12 @@ impl Drop for ResourceInner {
                             tickets: Vec::new(),
                             retire_epoch: 0,
                         };
-                        self.deferred_buffer_reaper
-                            .retire_or_drain_on_resource_drop(self.host.as_ref(), retired);
+                        if self.skip_deferred_reap.load(Ordering::Acquire) {
+                            destroy_retired_buffer(self.host.as_ref(), retired);
+                        } else {
+                            self.deferred_buffer_reaper
+                                .retire_or_drain_on_resource_drop(self.host.as_ref(), retired);
+                        }
                     }
                 } else if self.is_imported() {
                     // Retire the imported buffer, its pin, its active-import range guard, and any
@@ -1085,12 +1088,31 @@ impl Drop for ResourceInner {
                         tickets: Vec::new(),
                         retire_epoch: 0,
                     };
-                    self.deferred_buffer_reaper
-                        .retire_or_drain_on_resource_drop(self.host.as_ref(), retired);
+                    if self.skip_deferred_reap.load(Ordering::Acquire) {
+                        destroy_retired_buffer(self.host.as_ref(), retired);
+                    } else {
+                        self.deferred_buffer_reaper
+                            .retire_or_drain_on_resource_drop(self.host.as_ref(), retired);
+                    }
                 } else {
-                    self.host.destroy_buffer(id);
-                    if let Some(allocation) = self.guest_allocation.take() {
-                        allocation.free();
+                    // Route all owned non-imported buffers (committed `DEFAULT`, placed,
+                    // shadow/`GuestVaSync` upload, etc.) through `DeferredBufferReaper` so host
+                    // handles and guest allocations outlive active recording epochs and in-flight
+                    // queue submissions.
+                    let retired = RetiredBuffer {
+                        buf_id: id,
+                        estimated_bytes: self.tracked_live_bytes,
+                        pin: None,
+                        range_guard: None,
+                        guest_allocation: self.guest_allocation.take(),
+                        tickets: Vec::new(),
+                        retire_epoch: 0,
+                    };
+                    if self.skip_deferred_reap.load(Ordering::Acquire) {
+                        destroy_retired_buffer(self.host.as_ref(), retired);
+                    } else {
+                        self.deferred_buffer_reaper
+                            .retire_or_drain_on_resource_drop(self.host.as_ref(), retired);
                     }
                 }
             }
@@ -1136,7 +1158,7 @@ impl Drop for ResourceInner {
                     tickets: Vec::new(),
                     retire_epoch: 0,
                 };
-                if self.skip_deferred_texture_reap.load(Ordering::Acquire) {
+                if self.skip_deferred_reap.load(Ordering::Acquire) {
                     destroy_retired_texture(self.host.as_ref(), retired);
                 } else {
                     self.deferred_texture_reaper

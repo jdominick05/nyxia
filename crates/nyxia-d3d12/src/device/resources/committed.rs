@@ -8,9 +8,9 @@ use crate::exports::{
     VirtualAllocationQueryCallback,
 };
 use crate::resource::{
-    DeferredTextureReaper, GuestAllocation, ResourceHandle, XboxTextureGuestBacking,
-    XboxTextureLayout, XboxTextureStagingReaper, compute_xbox_texture_layout,
-    new_resource_with_guest_allocation_and_xbox_texture_backing,
+    DeferredBufferReaper, DeferredTextureReaper, GuestAllocation, ResourceHandle,
+    XboxTextureGuestBacking, XboxTextureLayout, XboxTextureStagingReaper,
+    compute_xbox_texture_layout, new_resource_with_guest_allocation_and_xbox_texture_backing,
 };
 use crate::trace::{
     CreateResourceFailureDiag, ResourceHeapDiag, ResourceInitialSpecDiag, trace_device_slot,
@@ -72,11 +72,22 @@ fn committed_buffer_import_eligible(
     address_u64 % alignment == 0 && footprint % alignment == 0
 }
 
+fn drain_reapers_for_oom(
+    host: &dyn HostGpu,
+    deferred_texture_reaper: &DeferredTextureReaper,
+    deferred_buffer_reaper: &DeferredBufferReaper,
+) -> bool {
+    let drained_buffers = deferred_buffer_reaper.drain_live_for_oom(host);
+    let drained_textures = deferred_texture_reaper.drain_live_for_oom(host);
+    drained_buffers || drained_textures
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::device) fn create_committed_buffer_with_guest(
     host: &Arc<dyn HostGpu>,
     allocator: Option<&Arc<dyn GuestResourceAllocator>>,
     deferred_texture_reaper: &DeferredTextureReaper,
+    deferred_buffer_reaper: &DeferredBufferReaper,
     active_host_imports: &crate::resource::ActiveHostImportRegistry,
     virtual_allocation_query: Option<&VirtualAllocationQueryCallback>,
     buf_desc: &BufferDesc,
@@ -85,7 +96,13 @@ pub(in crate::device) fn create_committed_buffer_with_guest(
 ) -> Result<(BufferId, Option<GuestAllocation>), CommittedBackingError> {
     let create_host_buf = || match host.create_buffer(buf_desc) {
         Ok(id) => Ok(id),
-        Err(GpuError::OutOfMemory) if deferred_texture_reaper.drain_live_for_oom(host.as_ref()) => {
+        Err(GpuError::OutOfMemory)
+            if drain_reapers_for_oom(
+                host.as_ref(),
+                deferred_texture_reaper,
+                deferred_buffer_reaper,
+            ) =>
+        {
             host.create_buffer(buf_desc)
         }
         Err(err) => Err(err),
@@ -98,7 +115,11 @@ pub(in crate::device) fn create_committed_buffer_with_guest(
     let size = usize::try_from(footprint).map_err(|_| CommittedBackingError::OutOfMemory)?;
     let outcome = match allocator.allocate(size, attributes) {
         GuestAllocationOutcome::Failed
-            if deferred_texture_reaper.drain_live_for_oom(host.as_ref()) =>
+            if drain_reapers_for_oom(
+                host.as_ref(),
+                deferred_texture_reaper,
+                deferred_buffer_reaper,
+            ) =>
         {
             allocator.allocate(size, attributes)
         }
@@ -293,17 +314,25 @@ pub(in crate::device) fn register_committed_xbox_texture_va(
     (guest_va, Some(on_drop))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::device) fn create_committed_texture_with_guest(
     host: &Arc<dyn HostGpu>,
     allocator: Option<&Arc<dyn GuestResourceAllocator>>,
     deferred_texture_reaper: &DeferredTextureReaper,
+    deferred_buffer_reaper: &DeferredBufferReaper,
     tex_desc: &TextureDesc,
     footprint: u64,
     attributes: u64,
 ) -> Result<(TextureId, Option<GuestAllocation>), CommittedBackingError> {
     let tex_id = match host.create_texture(tex_desc) {
         Ok(id) => id,
-        Err(GpuError::OutOfMemory) if deferred_texture_reaper.drain_live_for_oom(host.as_ref()) => {
+        Err(GpuError::OutOfMemory)
+            if drain_reapers_for_oom(
+                host.as_ref(),
+                deferred_texture_reaper,
+                deferred_buffer_reaper,
+            ) =>
+        {
             host.create_texture(tex_desc)
                 .map_err(CommittedBackingError::Host)?
         }
@@ -318,7 +347,11 @@ pub(in crate::device) fn create_committed_texture_with_guest(
     };
     let outcome = match allocator.allocate(size, attributes) {
         GuestAllocationOutcome::Failed
-            if deferred_texture_reaper.drain_live_for_oom(host.as_ref()) =>
+            if drain_reapers_for_oom(
+                host.as_ref(),
+                deferred_texture_reaper,
+                deferred_buffer_reaper,
+            ) =>
         {
             allocator.allocate(size, attributes)
         }
@@ -415,6 +448,7 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_committed_resource(
                 &dev.state.host,
                 allocator,
                 &dev.state.deferred_texture_reaper,
+                &dev.state.deferred_buffer_reaper,
                 &dev.state.active_host_imports,
                 dev.state.virtual_allocation_query.as_ref(),
                 &buf_desc,
@@ -460,6 +494,7 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_committed_resource(
                 &dev.state.host,
                 allocator,
                 &dev.state.deferred_texture_reaper,
+                &dev.state.deferred_buffer_reaper,
                 &tex_desc,
                 footprint,
                 attributes,
@@ -736,6 +771,7 @@ unsafe fn create_committed_resource_public_inner(
             &dev.state.host,
             allocator,
             &dev.state.deferred_texture_reaper,
+            &dev.state.deferred_buffer_reaper,
             &dev.state.active_host_imports,
             dev.state.virtual_allocation_query.as_ref(),
             &buf_desc,
@@ -780,6 +816,7 @@ unsafe fn create_committed_resource_public_inner(
                 &dev.state.host,
                 allocator,
                 &dev.state.deferred_texture_reaper,
+                &dev.state.deferred_buffer_reaper,
                 &tex_desc,
                 footprint,
                 attributes,
