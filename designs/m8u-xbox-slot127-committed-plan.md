@@ -1208,3 +1208,53 @@ orchestrator/coordinator after merge. No #158 boundary advancement is claimed.
   per owner decision), protected resource sessions, relaxed format casting, enhanced
   barrier command-list APIs/support reporting expansion, sampler feedback maps,
   host heap-flag feature expansion, and post-merge live scratch probe.
+
+## 14. Issue #176 confirmation addendum (full 64-byte `D3D12_RESOURCE_DESC1` contract)
+
+This addendum supersedes the temporary 52-byte prefix-only guard recorded in §3.6, §12,
+and §13.2 above.
+
+### 14.1 Caller-shape confirmation (privacy-safe)
+
+Bounded live Xbox-origin verification confirmed that observed slot-127
+`CreateCommittedResource3` callers supply the full 64-byte public
+`ID3D12Device10::CreateCommittedResource3` `D3D12_RESOURCE_DESC1` shape across both
+displayable 2D render targets and committed upload/readback buffers:
+
+- Every observed slot-127 call passed the bounded 64-byte readability probe covering
+  offsets `0..64` (including the 12-byte `SamplerFeedbackMipRegion` tail at `52..64`)
+  and all-zero tail validation, returning `S_OK` with zero faults and zero refusals
+  (`0` `E_INVALIDARG`, `0` `E_NOTIMPL`).
+- Because the 64-byte `D3D12_RESOURCE_DESC1` caller shape is confirmed directly by
+  bounded live verification rather than inferred from memory probing, readability of
+  bytes `52..64` is never used as a heuristic discriminator between 56-byte and 64-byte
+  callers.
+
+### 14.2 Superseding validation order and error split
+
+With the 64-byte `D3D12_RESOURCE_DESC1` contract confirmed for Xbox slot 127:
+
+1. **Output zeroing, active-device/origin check, and null-pointer gate** remain unchanged
+   (steps 1–3 of §3.4).
+2. **Bounded 64-byte descriptor read (`placement::read_guest_bytes::<64>`):** copy all 64
+   bytes of `pDesc` without a raw unguarded dereference (`VirtualQuery` +
+   `ReadProcessMemory` on Windows x86-64; close-on-exec kernel `pipe` copy on Unix;
+   fail-closed elsewhere). If any byte in `[pDesc, pDesc + 64)` is unreadable, return
+   `E_INVALIDARG` (privacy-safe failure stage `"unreadable_desc1"`) before any host
+   creation or registry mutation.
+3. **Prefix, heap, layout, and buffer clear-value validation** proceed in the existing
+   §3.4 order (`validate_committed_heap_properties`, `classify_committed_heap_flags`,
+   `validate_committed_resource_shape`, `validate_resource_barrier_layout`, and buffer
+   clear-value null check) so malformed prefix fields continue to return `E_INVALIDARG`.
+4. **Sampler-feedback tail refusal (`classify_desc1_sampler_feedback_tail`):** before
+   protected-session, castable-format, capability-probe (`ppvResource == NULL`), host
+   creation, and buffer-address registry mutation checks, refuse any nonzero
+   `SamplerFeedbackMipRegion` field (`width != 0 || height != 0 || depth != 0`) with
+   `E_NOTIMPL` (privacy-safe failure stage `"unsupported_sampler_feedback_tail"`, matching
+   `sampler_feedback_tier: 0`). A capability probe with a nonzero tail therefore returns
+   `E_NOTIMPL` rather than `S_FALSE`; an all-zero tail proceeds identically to §3.4/§3.5.
+5. **Privacy and tracing:** raw tail bytes and guest pointer addresses are never printed
+   in trace output or failure diagnostics; `format_xbox_create_committed_resource3_trace`
+   retains its existing prefix-only public format.
+6. **Cleanup:** the superseded prefix-only helper `read_resource_desc_prefix` is removed,
+   and synthetic slot-127 tests pass full 64-byte `D3D12_RESOURCE_DESC1` descriptors.

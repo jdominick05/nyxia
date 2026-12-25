@@ -378,8 +378,16 @@ mod platform {
 mod platform {
     use super::*;
 
-    /// Copy `N` bytes from `[addr, addr + N)` through a fault-safe kernel `pipe` (`write` +
-    /// `read`) without a raw dereference; unmapped or `PROT_NONE` pages return `None` (`EFAULT`).
+    /// Copy `N` bytes from `[addr, addr + N)` through a fault-safe close-on-exec kernel `pipe`
+    /// (`write` + `read`) without a raw dereference; unmapped or `PROT_NONE` pages return `None`
+    /// (`EFAULT`).
+    ///
+    /// Uses `pipe2(..., O_CLOEXEC)` on Linux and `pipe` + `fcntl(..., F_SETFD, FD_CLOEXEC)` on
+    /// other Unix targets so transient probe descriptors never leak across a concurrent
+    /// `fork` + `exec`. Any `pipe`/`pipe2`/`fcntl` failure intentionally fails closed (`None`)
+    /// rather than falling back to an unguarded raw dereference; `read_guest_bytes` is only
+    /// invoked on bounded control-plane descriptor creation (never on hot per-draw paths), and
+    /// the primary Windows x86-64 target uses zero-fd `VirtualQuery` + `ReadProcessMemory`.
     #[cfg(unix)]
     pub(crate) fn read_guest_bytes<const N: usize>(addr: usize) -> Option<[u8; N]> {
         use std::ffi::{c_int, c_void};
@@ -389,7 +397,39 @@ mod platform {
         }
 
         unsafe extern "C" {
+            #[cfg(all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "x86",
+                    target_arch = "arm",
+                    target_arch = "riscv64",
+                )
+            ))]
+            fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+            #[cfg(not(all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "x86",
+                    target_arch = "arm",
+                    target_arch = "riscv64",
+                )
+            )))]
             fn pipe(fds: *mut c_int) -> c_int;
+            #[cfg(not(all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "x86",
+                    target_arch = "arm",
+                    target_arch = "riscv64",
+                )
+            )))]
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
             fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
             fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
             fn close(fd: c_int) -> c_int;
@@ -398,7 +438,7 @@ mod platform {
         struct PipeGuard([c_int; 2]);
         impl Drop for PipeGuard {
             fn drop(&mut self) {
-                // SAFETY: Both descriptors were created by a successful `pipe` call.
+                // SAFETY: Both descriptors were created by a successful `pipe`/`pipe2` call.
                 unsafe {
                     let _ = close(self.0[0]);
                     let _ = close(self.0[1]);
@@ -407,11 +447,52 @@ mod platform {
         }
 
         let mut fds = [-1 as c_int; 2];
-        // SAFETY: `fds` is a valid 2-element `c_int` array.
-        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        let guard = PipeGuard(fds);
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64",
+            )
+        ))]
+        let guard = {
+            // Linux `asm-generic/fcntl.h`: `O_CLOEXEC == 02000000 == 0x80000`.
+            const O_CLOEXEC: c_int = 0x80000;
+            // SAFETY: `fds` is a valid 2-element `c_int` array.
+            if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+                return None;
+            }
+            PipeGuard(fds)
+        };
+        #[cfg(not(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64",
+            )
+        )))]
+        let guard = {
+            const F_SETFD: c_int = 2;
+            const FD_CLOEXEC: c_int = 1;
+            // SAFETY: `fds` is a valid 2-element `c_int` array.
+            if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            let guard = PipeGuard(fds);
+            // SAFETY: Both descriptors are valid open pipe ends; setting `FD_CLOEXEC`
+            // prevents leaking them across a concurrent `fork` + `exec`.
+            if unsafe { fcntl(guard.0[0], F_SETFD, FD_CLOEXEC) } != 0
+                || unsafe { fcntl(guard.0[1], F_SETFD, FD_CLOEXEC) } != 0
+            {
+                return None;
+            }
+            guard
+        };
 
         let mut written = 0usize;
         while written < N {

@@ -1029,10 +1029,13 @@ nyxia_guest_fn! {
 /// `[rsp+0x28] = InitialLayout`, `[rsp+0x30] = pOptimizedClearValue`,
 /// `[rsp+0x38] = pProtectedSession`, `[rsp+0x40] = NumCastableFormats`,
 /// `[rsp+0x48] = pCastableFormats`, `[rsp+0x50] = riidResource`,
-/// `[rsp+0x58] = ppvResource`. The full 64-byte `D3D12_RESOURCE_DESC1` (including the
-/// 12-byte `SamplerFeedbackMipRegion` tail at offsets `52..64`) is read through a bounded
-/// readability probe: unreadable ranges return `E_INVALIDARG` and nonzero sampler-feedback
-/// tails return `E_NOTIMPL` (matching `sampler_feedback_tier: 0`) before host mutation.
+/// `[rsp+0x58] = ppvResource`. The full 64-byte `D3D12_RESOURCE_DESC1` caller shape
+/// (including the 12-byte `SamplerFeedbackMipRegion` tail at offsets `52..64`) is confirmed
+/// by bounded live Xbox-origin verification recorded in
+/// `designs/m8u-xbox-slot127-committed-plan.md` §14 (issue `#176`), superseding the earlier
+/// 52-byte prefix-only guard. The descriptor is read through a bounded readability probe:
+/// unreadable ranges return `E_INVALIDARG` and nonzero sampler-feedback tails return
+/// `E_NOTIMPL` (matching `sampler_feedback_tier: 0`) before host mutation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "win64" fn dev_xbox_create_committed_resource3(
     this: *mut c_void,
