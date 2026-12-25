@@ -1,0 +1,505 @@
+//! `ID3D12PipelineState` COM object state, vtable wiring, and constructors.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use gantry_host_api::{ComputePipelineId, HostGpu};
+
+use crate::com::{
+    ComImpl, ComObject, ComPtr, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT,
+    IID_ID3D12PAGEABLE, IID_ID3D12PIPELINE_STATE, S_OK, unknown_vtbl,
+};
+use crate::host_handle::{DeferredHostHandleReaper, OwnedComputePipeline, OwnedRootSignature};
+use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
+use crate::root_sig::RootParamMeta;
+
+use super::{
+    ComputeSpirvMeta, GraphicsPipelineTemplate, GraphicsSpirvMeta, ID3D12PipelineStateVtbl,
+    PipelineKind, UnavailablePsoInfo, parse_graphics_spirv_meta_with_roots,
+    sanitize_workgroup_size,
+};
+
+/// Inner state of `ID3D12PipelineState`.
+///
+/// Field declaration order ensures pipeline handles (`kind`) drop before
+/// `owned_root_signature`.
+#[repr(C, align(16))]
+pub struct PipelineState {
+    /// 16-byte-aligned zeroed 32-byte inline header pad mapped to COM object offsets
+    /// `+0x10..+0x30` so Xbox inline `SetPipelineState` fast paths
+    /// (`vmovaps xmm0, [rdx + 0x10]` / `[rdx + 0x20]`) always read valid, aligned
+    /// zeroed memory.
+    pub(super) inline_header_pad: [AtomicU64; 4],
+    /// Host GPU handle.
+    pub host: Arc<dyn HostGpu>,
+    /// Pipeline handle/template.
+    pub kind: PipelineKind,
+    /// Shared RAII owner for the effective root signature (`base` or augmented with
+    /// inline static samplers) kept alive for the lifetime of this PSO.
+    pub(crate) owned_root_signature: Option<Arc<OwnedRootSignature>>,
+    /// Root-signature parameter metadata the PSO was created with, when known.
+    ///
+    /// Retained so deferred descriptor-table flushes stay aligned with the bound pipeline's
+    /// declared table layout and can report scalar mismatch diagnostics.
+    pub(crate) root_params: Option<Arc<Vec<RootParamMeta>>>,
+    /// Compute workgroup size (`LocalSize` / resolved `LocalSizeId`), defaulting to `[1, 1, 1]`.
+    pub(crate) workgroup_size: [u32; 3],
+    /// Whether the pipeline (compute, vertex, or fragment stage) converts unrooted addresses to
+    /// `PhysicalStorageBuffer` (`5349`).
+    pub(crate) uses_unrooted_bda: bool,
+    /// Whether the pipeline (compute, vertex, or fragment stage) executes `OpBitcast` from a
+    /// non-`PhysicalStorageBuffer` value directly to a `PhysicalStorageBuffer` (`5349`) pointer.
+    pub(crate) uses_unbounded_psb_bitcast: bool,
+}
+
+impl PipelineState {
+    /// SPIR-V-derived compute metadata (workgroup size and BDA/PSB guard flags) to apply when
+    /// this PSO is bound.
+    ///
+    /// A compute template that translated its own shader (eagerly, or lazily on Xbox-origin
+    /// devices, #783) is the source of truth: its resolved metadata is returned, so a deferred
+    /// PSO can never bind with the construction-time placeholder defaults. Templates wrapping a
+    /// pre-created host pipeline, and non-compute kinds, fall back to the metadata stored on this
+    /// COM object.
+    #[must_use]
+    pub(crate) fn compute_meta(&self) -> ComputeSpirvMeta {
+        if let PipelineKind::Compute(template) = &self.kind
+            && let Some(meta) = template.resolved_meta()
+        {
+            return meta;
+        }
+        ComputeSpirvMeta {
+            workgroup_size: self.workgroup_size,
+            uses_unrooted_bda: self.uses_unrooted_bda,
+            uses_unbounded_psb_bitcast: self.uses_unbounded_psb_bitcast,
+        }
+    }
+
+    /// BDA/PSB guard flags `(uses_unrooted_bda, uses_unbounded_psb_bitcast)` to apply when this
+    /// graphics-family PSO is bound.
+    ///
+    /// A graphics or mesh template that translated its own shaders (eagerly, or lazily on
+    /// Xbox-origin devices, #783) is the source of truth, so a deferred PSO can never bind with
+    /// the construction-time `false` placeholders. Other kinds, and templates wrapping caller
+    /// supplied words, use the flags scanned into this COM object.
+    #[must_use]
+    pub(crate) fn graphics_guard_flags(&self) -> (bool, bool) {
+        match &self.kind {
+            PipelineKind::Graphics(template) => {
+                if let Some(meta) = template.resolved_meta() {
+                    return (meta.uses_unrooted_bda, meta.uses_unbounded_psb_bitcast);
+                }
+            }
+            PipelineKind::Mesh(template) => {
+                if let Some(meta) = template.resolved_meta() {
+                    return (meta.uses_unrooted_bda, meta.uses_unbounded_psb_bitcast);
+                }
+            }
+            _ => {}
+        }
+        (self.uses_unrooted_bda, self.uses_unbounded_psb_bitcast)
+    }
+}
+
+impl Drop for PipelineState {
+    fn drop(&mut self) {
+        // Compute pipelines, graphics template variants, and effective root
+        // signatures are owned via `Arc<Owned*>` wrappers and retire into the
+        // device-scoped `DeferredHostHandleReaper` when the last reference
+        // across this PSO and every command list drops. Never drain
+        // `template.variants` here while a command list may still hold the
+        // `Arc<GraphicsPipelineTemplate>`.
+    }
+}
+
+impl ComImpl for PipelineState {
+    const IIDS: &'static [GUID] = &[
+        IID_ID3D12OBJECT,
+        IID_ID3D12DEVICE_CHILD,
+        IID_ID3D12PAGEABLE,
+        IID_ID3D12PIPELINE_STATE,
+    ];
+}
+
+/// `ID3D12PipelineState` COM object type.
+pub type ID3D12PipelineState = ComObject<ID3D12PipelineStateVtbl, PipelineState>;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::offset_of!(ID3D12PipelineState, state) == 0x10);
+    assert!(std::mem::offset_of!(PipelineState, inline_header_pad) == 0);
+    assert!(std::mem::size_of::<[AtomicU64; 4]>() == 32);
+    assert!(std::mem::align_of::<PipelineState>() >= 16);
+    assert!(std::mem::align_of::<ID3D12PipelineState>() >= 16);
+};
+
+static PSO_VTBL: ID3D12PipelineStateVtbl = ID3D12PipelineStateVtbl {
+    unknown: unknown_vtbl::<ID3D12PipelineStateVtbl, PipelineState>(),
+    get_private_data: stub_get_private_data,
+    set_private_data: stub_set_private_data,
+    set_private_data_interface: stub_set_private_data_interface,
+    set_name: stub_set_name,
+    get_device: stub_get_device,
+    get_cached_blob: stub_get_cached_blob,
+};
+
+/// Wrap a [`ComputePipelineId`] in an `ID3D12PipelineState` COM object.
+pub fn new_compute_pipeline(
+    host: Arc<dyn HostGpu>,
+    id: ComputePipelineId,
+) -> ComPtr<ID3D12PipelineState> {
+    new_compute_pipeline_with_meta(host, id, ComputeSpirvMeta::default())
+}
+
+/// Wrap a [`ComputePipelineId`] together with parsed SPIR-V compute metadata in an
+/// `ID3D12PipelineState` COM object.
+pub fn new_compute_pipeline_with_meta(
+    host: Arc<dyn HostGpu>,
+    id: ComputePipelineId,
+    meta: ComputeSpirvMeta,
+) -> ComPtr<ID3D12PipelineState> {
+    let owned_compute = Arc::new(OwnedComputePipeline::new_detached(Arc::clone(&host), id));
+    ComObject::new(
+        &PSO_VTBL,
+        PipelineState {
+            inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            host,
+            kind: PipelineKind::Compute(Arc::new(ComputePipelineTemplate::from_materialized(
+                owned_compute,
+                None,
+            ))),
+            owned_root_signature: None,
+            root_params: None,
+            workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
+            uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
+        },
+    )
+}
+
+/// Wrap a [`ComputePipelineId`] together with its root-signature parameter metadata in an
+/// `ID3D12PipelineState` COM object.
+pub fn new_compute_pipeline_with_root_params(
+    host: Arc<dyn HostGpu>,
+    id: ComputePipelineId,
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
+    new_compute_pipeline_with_root_params_and_meta(
+        host,
+        id,
+        root_params,
+        ComputeSpirvMeta::default(),
+    )
+}
+
+/// Wrap a [`ComputePipelineId`] together with its root-signature parameter metadata and parsed
+/// SPIR-V compute metadata in an `ID3D12PipelineState` COM object.
+pub fn new_compute_pipeline_with_root_params_and_meta(
+    host: Arc<dyn HostGpu>,
+    id: ComputePipelineId,
+    root_params: Vec<RootParamMeta>,
+    meta: ComputeSpirvMeta,
+) -> ComPtr<ID3D12PipelineState> {
+    let owned_compute = Arc::new(OwnedComputePipeline::new_detached(Arc::clone(&host), id));
+    new_compute_pipeline_with_owner(host, owned_compute, None, root_params, meta)
+}
+
+/// Wrap a [`ComputePipelineId`] backed by a caller-supplied [`DeferredHostHandleReaper`]
+/// (for example a device's reaper in integration tests).
+pub fn new_compute_pipeline_with_reaper(
+    host: Arc<dyn HostGpu>,
+    id: ComputePipelineId,
+    reaper: Arc<DeferredHostHandleReaper>,
+) -> ComPtr<ID3D12PipelineState> {
+    let owned_compute = Arc::new(OwnedComputePipeline::new(Arc::clone(&host), id, reaper));
+    new_compute_pipeline_with_owner(
+        host,
+        owned_compute,
+        None,
+        Vec::new(),
+        ComputeSpirvMeta::default(),
+    )
+}
+
+/// Wrap an owning [`OwnedComputePipeline`] and optional effective [`OwnedRootSignature`]
+/// together with root metadata and parsed SPIR-V compute metadata in an `ID3D12PipelineState`.
+pub(crate) fn new_compute_pipeline_with_owner(
+    host: Arc<dyn HostGpu>,
+    owned_compute: Arc<OwnedComputePipeline>,
+    owned_root_signature: Option<Arc<OwnedRootSignature>>,
+    root_params: Vec<RootParamMeta>,
+    meta: ComputeSpirvMeta,
+) -> ComPtr<ID3D12PipelineState> {
+    let template = Arc::new(ComputePipelineTemplate::from_materialized(
+        owned_compute,
+        owned_root_signature,
+    ));
+    new_compute_pipeline_with_shared_template(host, template, root_params, meta)
+}
+
+/// Wrap a (possibly canonically shared) [`ComputePipelineTemplate`] together with its
+/// root-signature parameter metadata and parsed SPIR-V compute metadata in a **distinct**
+/// `ID3D12PipelineState` COM object.
+///
+/// Several COM objects may share one template, so guest `Release` only drops this object's
+/// strong reference; the template (and its host pipeline) lives until the last owner drops.
+pub(crate) fn new_compute_pipeline_with_shared_template(
+    host: Arc<dyn HostGpu>,
+    template: Arc<ComputePipelineTemplate>,
+    root_params: Vec<RootParamMeta>,
+    meta: ComputeSpirvMeta,
+) -> ComPtr<ID3D12PipelineState> {
+    let owned_root_signature = template.owned_root_signature.clone();
+    ComObject::new(
+        &PSO_VTBL,
+        PipelineState {
+            inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            host,
+            kind: PipelineKind::Compute(template),
+            owned_root_signature,
+            root_params: Some(Arc::new(root_params)),
+            workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
+            uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
+        },
+    )
+}
+
+/// Wrap a [`GraphicsPipelineTemplate`] in an `ID3D12PipelineState` COM object.
+pub fn new_graphics_pipeline(
+    host: Arc<dyn HostGpu>,
+    template: GraphicsPipelineTemplate,
+) -> ComPtr<ID3D12PipelineState> {
+    let meta = match template.resolved() {
+        Some(resolved) => match resolved.meta {
+            Some(meta) => meta,
+            None => parse_graphics_spirv_meta_with_roots(
+                &[&resolved.vs_words, &resolved.ps_words],
+                None,
+            ),
+        },
+        None => GraphicsSpirvMeta::default(),
+    };
+    let owned_root_signature = template.owned_root_signature.clone();
+    ComObject::new(
+        &PSO_VTBL,
+        PipelineState {
+            inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            host,
+            kind: PipelineKind::Graphics(Arc::new(template)),
+            owned_root_signature,
+            root_params: None,
+            workgroup_size: [1, 1, 1],
+            uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
+        },
+    )
+}
+
+/// Wrap a [`GraphicsPipelineTemplate`] together with its root-signature parameter metadata in an
+/// `ID3D12PipelineState` COM object.
+pub fn new_graphics_pipeline_with_root_params(
+    host: Arc<dyn HostGpu>,
+    template: GraphicsPipelineTemplate,
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
+    new_graphics_pipeline_with_shared_template(host, Arc::new(template), root_params)
+}
+
+/// Wrap a (possibly canonically shared) [`GraphicsPipelineTemplate`] together with its
+/// root-signature parameter metadata in a **distinct** `ID3D12PipelineState` COM object.
+///
+/// Several COM objects may share one template, so guest `Release` only drops this object's
+/// strong reference; the template (and its host pipelines) lives until the last owner drops.
+pub(crate) fn new_graphics_pipeline_with_shared_template(
+    host: Arc<dyn HostGpu>,
+    template: Arc<GraphicsPipelineTemplate>,
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
+    // A template that translated its own shaders already carries its scanned flags; a deferred
+    // (pending) template keeps `false` placeholders here because `SetPipelineState` reads the
+    // resolved flags back from the template (`PipelineState::graphics_guard_flags`).
+    let meta = match template.resolved() {
+        Some(resolved) => match resolved.meta {
+            Some(meta) => meta,
+            None => parse_graphics_spirv_meta_with_roots(
+                &[&resolved.vs_words, &resolved.ps_words],
+                Some(&root_params),
+            ),
+        },
+        None => GraphicsSpirvMeta::default(),
+    };
+    let owned_root_signature = template.owned_root_signature.clone();
+    ComObject::new(
+        &PSO_VTBL,
+        PipelineState {
+            inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            host,
+            kind: PipelineKind::Graphics(template),
+            owned_root_signature,
+            root_params: Some(Arc::new(root_params)),
+            workgroup_size: [1, 1, 1],
+            uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
+        },
+    )
+}
+
+/// Wrap a [`MeshPipelineTemplate`] together with its root-signature parameter metadata and
+/// SPIR-V bytecode slices (for PSB/BDA provenance scanning) in an `ID3D12PipelineState`.
+pub fn new_mesh_pipeline_with_root_params(
+    host: Arc<dyn HostGpu>,
+    mesh: MeshPipelineTemplate,
+    ms_words: &[u32],
+    ps_words: &[u32],
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
+    new_mesh_pipeline_from_shared_template(host, Arc::new(mesh), ms_words, ps_words, root_params)
+}
+
+/// Wrap a (possibly canonically shared) [`MeshPipelineTemplate`] in a **distinct**
+/// `ID3D12PipelineState` COM object, scanning the template's own SPIR-V words.
+///
+/// Several COM objects may share one template, so guest `Release` only drops this object's
+/// strong reference; the template (and its host pipeline) lives until the last owner drops.
+pub(crate) fn new_mesh_pipeline_with_shared_template(
+    host: Arc<dyn HostGpu>,
+    template: Arc<MeshPipelineTemplate>,
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
+    // A template that already translated carries its own scanned flags; a deferred (pending)
+    // template has none yet and keeps `false` placeholders here, because `SetPipelineState`
+    // reads the resolved flags back from the template (`PipelineState::graphics_guard_flags`).
+    let meta = match template.resolved() {
+        Some(resolved) => match resolved.meta {
+            Some(meta) => meta,
+            None => parse_graphics_spirv_meta_with_roots(
+                &[&resolved.ms_words, &resolved.ps_words],
+                Some(&root_params),
+            ),
+        },
+        None => GraphicsSpirvMeta::default(),
+    };
+    new_mesh_pipeline_with_flags(host, template, meta, root_params)
+}
+
+fn new_mesh_pipeline_from_shared_template(
+    host: Arc<dyn HostGpu>,
+    mesh: Arc<MeshPipelineTemplate>,
+    ms_words: &[u32],
+    ps_words: &[u32],
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
+    let meta = parse_graphics_spirv_meta_with_roots(&[ms_words, ps_words], Some(&root_params));
+    new_mesh_pipeline_with_flags(host, mesh, meta, root_params)
+}
+
+fn new_mesh_pipeline_with_flags(
+    host: Arc<dyn HostGpu>,
+    mesh: Arc<MeshPipelineTemplate>,
+    meta: GraphicsSpirvMeta,
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
+    let uses_unrooted_bda = meta.uses_unrooted_bda;
+    let uses_unbounded_psb_bitcast = meta.uses_unbounded_psb_bitcast;
+    let owned_root_signature = mesh.owned_root_signature.clone();
+    ComObject::new(
+        &PSO_VTBL,
+        PipelineState {
+            inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            host,
+            kind: PipelineKind::Mesh(mesh),
+            owned_root_signature,
+            root_params: Some(Arc::new(root_params)),
+            workgroup_size: [1, 1, 1],
+            uses_unrooted_bda,
+            uses_unbounded_psb_bitcast,
+        },
+    )
+}
+
+/// Wrap an [`UnavailablePsoInfo`] Xbox fallback in an `ID3D12PipelineState` COM object.
+pub fn new_unavailable_pipeline(
+    host: Arc<dyn HostGpu>,
+    info: UnavailablePsoInfo,
+) -> ComPtr<ID3D12PipelineState> {
+    ComObject::new(
+        &PSO_VTBL,
+        PipelineState {
+            inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            host,
+            kind: PipelineKind::Unavailable(info),
+            owned_root_signature: None,
+            root_params: None,
+            workgroup_size: [1, 1, 1],
+            uses_unrooted_bda: false,
+            uses_unbounded_psb_bitcast: false,
+        },
+    )
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn stub_get_private_data(
+    _this: *mut c_void,
+    _guid: *const GUID,
+    _data_size: *mut u32,
+    _data: *mut c_void,
+) -> HRESULT {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn stub_set_private_data(
+    _this: *mut c_void,
+    _guid: *const GUID,
+    _data_size: u32,
+    _data: *const c_void,
+) -> HRESULT {
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn stub_set_private_data_interface(
+    _this: *mut c_void,
+    _guid: *const GUID,
+    _data: *const c_void,
+) -> HRESULT {
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn stub_get_device(
+    _this: *mut c_void,
+    _riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if !ppv.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *ppv = std::ptr::null_mut() };
+    }
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn stub_get_cached_blob(
+    _this: *mut c_void,
+    pp_blob: *mut *mut c_void,
+) -> HRESULT {
+    if !pp_blob.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *pp_blob = std::ptr::null_mut() };
+    }
+    E_NOTIMPL
+}
+}

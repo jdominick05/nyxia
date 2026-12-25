@@ -4250,6 +4250,12 @@ fn tracked_presenter_host_forwards_timestamp_query_methods() {
         fn features(&self) -> &Features {
             &self.features
         }
+        fn memory_budget_usage(&self) -> Option<gantry_host_api::device::MemoryBudgetUsage> {
+            Some(gantry_host_api::device::MemoryBudgetUsage {
+                device_local_usage: 64 * 1024 * 1024,
+                device_local_budget: 4 * 1024 * 1024 * 1024,
+            })
+        }
         fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<gantry_host_api::BufferId> {
             self.mock.create_buffer(desc)
         }
@@ -4617,6 +4623,13 @@ fn tracked_presenter_host_forwards_timestamp_query_methods() {
         inner: session_host,
         dropped: Arc::clone(&dropped),
     };
+    assert_eq!(
+        tracked.memory_budget_usage(),
+        Some(gantry_host_api::device::MemoryBudgetUsage {
+            device_local_usage: 64 * 1024 * 1024,
+            device_local_budget: 4 * 1024 * 1024 * 1024,
+        })
+    );
 
     let heap = tracked
         .create_query_heap(&QueryHeapDesc::new(QueryKind::Timestamp, 2))
@@ -4648,6 +4661,8 @@ fn tracked_presenter_host_forwards_timestamp_query_methods() {
     tracked.destroy_query_heap(heap);
     tracked.destroy_buffer(buf);
     tracked.destroy_command_list(cmd);
+    assert!(tracked.inner.shutdown());
+    assert_eq!(tracked.memory_budget_usage(), None);
     drop(tracked);
 
     assert!(dropped.load(Ordering::Acquire));
