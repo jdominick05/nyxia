@@ -6797,3 +6797,185 @@ fn gantry_b13e15e_spilled_table_ptr32_const_hi_pair_emits_and_validates() {
     assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
     validate_spirv_if_available(&module.words);
 }
+
+#[test]
+fn gantry_25046a9_s_not_b32_mask_read_emits_and_validates() {
+    let sop1 = |op: u32, sdst: u32, src0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | src0;
+    let sop2 = |op: u32, sdst: u32, src0: u32, src1: u32| {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (src1 << 8) | src0
+    };
+    let vop3 = |op: u32, vdst: u32, src0: u32, src1: u32| -> [u32; 2] {
+        [0xD400_0000 | (op << 16) | vdst, (src1 << 9) | src0]
+    };
+    let v_mov_b32 = |vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (0x01 << 9) | src0;
+    let global_store_dword = |vaddr: u32, vdata: u32, saddr: u32, off: u32| -> [u32; 2] {
+        [
+            0xDC70_8000 | (off & 0x0FFF),
+            (saddr << 16) | (vdata << 8) | vaddr,
+        ]
+    };
+    const VCC_LO: u32 = 106;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    // Synthetic wave32 compute shader: v_cmp_eq_u32 writes vcc_lo, s_not_b32
+    // complements it as a Ty::U32 value, and s_and_b32 consumes the result as u32.
+    // Fails on gantry b13e15e ("raw mask read") and passes on 25046a9 (gfx10-spv #87 / #89).
+    let mut words = Vec::new();
+    words.extend(vop3(0xC2, VCC_LO, 256, 0)); // v_cmp_eq_u32 vcc, v0, s0
+    words.push(sop1(0x07, 4, VCC_LO)); // s_not_b32 s4, vcc_lo (Ty::U32)
+    words.push(sop2(0x0E, 5, 4, 1)); // s_and_b32 s5, s4, s1
+    words.push(v_mov_b32(0, 128)); // v0 = 0
+    words.push(v_mov_b32(1, 4)); // v1 = s4
+    words.extend(global_store_dword(0, 1, 2, 0));
+    words.push(v_mov_b32(1, 5)); // v1 = s5
+    words.extend(global_store_dword(0, 1, 2, 4));
+    words.push(S_ENDPGM);
+
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = ir::build(&code, false, 1).expect("build synthetic IR");
+    let has_inst = |name: &str| {
+        program
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|inst| inst.name() == name)
+    };
+    assert!(has_inst("v_cmp_eq_u32"), "expected v_cmp_eq_u32 in IR");
+    assert!(has_inst("s_not_b32"), "expected s_not_b32 in IR");
+    assert!(has_inst("s_and_b32"), "expected s_and_b32 in IR");
+
+    let root_block = RootBlock::layout(&[RootShape::Constants(4)], false).expect("root layout");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+    ];
+    let mut inputs = Vec::new();
+    if let Some(&(_, tid)) = program.inputs.iter().find(|(reg, _)| *reg == Reg::V(0)) {
+        inputs.push((tid, Input::ThreadIdInGroup(0)));
+    }
+    let io = Io {
+        inputs,
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let module = emit_compute_root_with(
+        &program,
+        &io,
+        &root_block,
+        &bindings,
+        [32, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("expected s_not_b32 reading wave-mask vcc_lo as u32 to emit");
+    assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+    validate_spirv_if_available(&module.words);
+}
+
+#[test]
+fn gantry_25046a9_outer_selection_x_with_in_loop_unreachable_multi_exit_emits_and_validates() {
+    let s_mov_imm = |sdst: u32, imm: u32| 0xBE80_0300 | (sdst << 16) | (128 + imm);
+    let s_add_u32 =
+        |sdst: u32, ssrc0: u32, ssrc1: u32| 0x8000_0000 | (sdst << 16) | (ssrc1 << 8) | ssrc0;
+    let s_add_u32_imm =
+        |sdst: u32, ssrc0: u32, imm: u32| 0x8000_0000 | (sdst << 16) | ((128 + imm) << 8) | ssrc0;
+    let s_cmp_eq_imm = |ssrc0: u32, imm: u32| 0xBF00_0000 | ((128 + imm) << 8) | ssrc0;
+    let s_branch = |simm16: i16| 0xBF82_0000 | (simm16 as u16 as u32);
+    let s_cbranch_scc1 = |simm16: i16| 0xBF85_0000 | (simm16 as u16 as u32);
+    let v_mov_b32 = |vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (0x01 << 9) | src0;
+    let global_store_dword = |vaddr: u32, vdata: u32, saddr: u32| -> [u32; 2] {
+        [0xDC70_8000, (saddr << 16) | (vdata << 8) | vaddr]
+    };
+    const OP_UNREACHABLE: u32 = 255;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    // Synthetic wave32 compute shader with an outer early-return guard chain
+    // (b0 -> exit, b1; b1 -> exit, b2; b2 -> exit, b3) requiring a synthetic
+    // selection_x around a synthetic multi-exit outer loop containing an
+    // in-loop all-exit multi-exit inner loop (to_unreachable dispatch_x).
+    // Fails on gantry b13e15e ("selection merge does not nest") and passes on
+    // 25046a9 (gfx10-spv #88 / #90).
+    let mut words = vec![
+        s_mov_imm(5, 0),         //  0: b0: s5 = 0
+        s_cmp_eq_imm(0, 1),      //  1: if s0 == 1 goto exit (42)
+        s_cbranch_scc1(39),      //  2: -> exit (42)
+        s_mov_imm(5, 2),         //  3: b1: s5 = 2
+        s_cmp_eq_imm(0, 2),      //  4: if s0 == 2 goto exit (42)
+        s_cbranch_scc1(36),      //  5: -> exit (42)
+        s_mov_imm(5, 5),         //  6: b2: s5 = 5
+        s_cmp_eq_imm(0, 3),      //  7: if s0 == 3 goto exit (42)
+        s_cbranch_scc1(33),      //  8: -> exit (42)
+        s_mov_imm(4, 0),         //  9: b3: s4 = 0 (outer counter)
+        s_mov_imm(7, 7),         // 10: s7 = 7 (live value updated in inner body)
+        s_add_u32_imm(4, 4, 1),  // 11: OH: s4 += 1
+        s_cmp_eq_imm(4, 4),      // 12: if s4 == 4 goto E0 (32)
+        s_cbranch_scc1(18),      // 13: -> E0 (32)
+        s_mov_imm(6, 0),         // 14: s6 = 0 (inner counter)
+        s_add_u32_imm(6, 6, 1),  // 15: IH: s6 += 1
+        s_cmp_eq_imm(6, 3),      // 16: if s6 == 3 goto ArmB (22)
+        s_cbranch_scc1(4),       // 17: -> ArmB (22)
+        s_add_u32(7, 7, 4),      // 18: IL: s7 += s4
+        s_cmp_eq_imm(0, 0),      // 19: if s0 == 0 goto ArmA (27)
+        s_cbranch_scc1(6),       // 20: -> ArmA (27)
+        s_branch(-7),            // 21: -> IH (15)
+        s_add_u32(5, 5, 7),      // 22: ArmB: s5 += s7
+        s_add_u32_imm(5, 5, 11), // 23: s5 += 11
+        s_cmp_eq_imm(1, 0),      // 24: if s1 == 0 goto E2 (37)
+        s_cbranch_scc1(11),      // 25: -> E2 (37)
+        s_branch(-16),           // 26: -> OH (11)
+        s_add_u32(5, 5, 7),      // 27: ArmA: s5 += s7
+        s_add_u32_imm(5, 5, 23), // 28: s5 += 23
+        s_cmp_eq_imm(1, 1),      // 29: if s1 == 1 goto E1 (34)
+        s_cbranch_scc1(3),       // 30: -> E1 (34)
+        s_branch(-21),           // 31: -> OH (11)
+        s_add_u32_imm(5, 5, 41), // 32: E0: s5 += 41
+        s_branch(6),             // 33: -> J (40)
+        s_add_u32(5, 5, 7),      // 34: E1: s5 += s7
+        s_add_u32_imm(5, 5, 53), // 35: s5 += 53
+        s_branch(3),             // 36: -> J (40)
+        s_add_u32(5, 5, 7),      // 37: E2: s5 += s7
+        s_add_u32_imm(5, 5, 61), // 38: s5 += 61
+        s_branch(0),             // 39: -> J (40)
+        s_add_u32_imm(5, 5, 9),  // 40: J: s5 += 9
+        s_branch(0),             // 41: -> exit (42)
+        v_mov_b32(0, 128),       // 42: exit: v0 = 0
+        v_mov_b32(1, 5),         // 43: v1 = s5
+    ];
+    words.extend(global_store_dword(0, 1, 2)); // 44..46: store to s[2:3]
+    words.push(S_ENDPGM); // 46
+
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = ir::build(&code, false, 0).expect("build synthetic IR");
+    let root_block = RootBlock::layout(&[RootShape::Constants(4)], false).expect("root layout");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+    ];
+    let io = Io {
+        inputs: Vec::new(),
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let module = emit_compute_root_with(
+        &program,
+        &io,
+        &root_block,
+        &bindings,
+        [1, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("expected outer selection_x with in-loop unreachable multi-exit loop to emit");
+    assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+    assert!(
+        spirv_has_opcode(&module.words, OP_UNREACHABLE),
+        "expected OpUnreachable for synthetic in-loop multi-exit dispatch merge"
+    );
+    validate_spirv_if_available(&module.words);
+}
