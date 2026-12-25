@@ -26,11 +26,33 @@ fn dummy_mem_req(
         src_page_offset: 0,
         enqueue_error: None,
         bcpack_tables: None,
+        pages_refreshed: false,
+        _file_ref: None,
     }
+}
+
+fn wait_status_complete(status: *mut c_void, index: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // SAFETY: `status` is a live `DStorageStatusArrayObject`.
+    while !unsafe { status_is_complete(status, index) } {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for DirectStorage status slot {index}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn wait_queue_idle(queue: *mut c_void) {
+    assert!(!queue.is_null());
+    // SAFETY: `queue` is a live `DStorageQueueObject`.
+    let obj = unsafe { &*(queue as *const DStorageQueueObject) };
+    obj.wait_idle();
 }
 
 #[test]
 fn execute_request_xbox_classifies_failures_and_preserves_hresults() {
+    let _tlock = lock_and_reset_telemetry_for_test();
     let src = [0x11u8; 64];
     let mut dst = [0u8; 64];
     let mut scratch = DStorageScratch::default();
@@ -220,6 +242,8 @@ fn execute_request_xbox_classifies_failures_and_preserves_hresults() {
         src_page_offset: 0,
         enqueue_error: None,
         bcpack_tables: None,
+        pages_refreshed: false,
+        _file_ref: None,
     };
     assert_eq!(
         execute_request_xbox(&mut bad_dst_pfn, &mut scratch),
@@ -276,6 +300,8 @@ fn execute_request_xbox_classifies_failures_and_preserves_hresults() {
         src_page_offset: 0,
         enqueue_error: None,
         bcpack_tables: None,
+        pages_refreshed: false,
+        _file_ref: None,
     };
     assert_eq!(
         execute_request_xbox(&mut closed_req, &mut scratch),
@@ -315,20 +341,10 @@ fn status_get_hresult_traces_failures_only_and_respects_cap() {
     let _restore = TraceRestore(crate::trace::hle_trace_stderr_enabled());
     crate::trace::clear_hle_trace();
 
-    let arr = Box::new(DStorageStatusArrayObject {
-        lp_vtbl: dstorage_status_array_vtbl(),
-        refcount: AtomicU32::new(1),
-        entries: Mutex::new(vec![
-            StatusEntry {
-                complete: true,
-                hresult: S_OK,
-            },
-            StatusEntry {
-                complete: true,
-                hresult: E_NOTIMPL,
-            },
-        ]),
-    });
+    let arr = Box::new(DStorageStatusArrayObject::from_entries(&[
+        (true, S_OK),
+        (true, E_NOTIMPL),
+    ]));
     let raw = Box::into_raw(arr) as *mut c_void;
     let expected_this = format!("this={:#x}", raw as usize);
     let matching_entries = || -> Vec<String> {
@@ -390,7 +406,7 @@ fn status_get_hresult_traces_failures_only_and_respects_cap() {
     assert_eq!(unsafe { status_release(raw) }, 0);
 }
 
-fn lock_and_reset_telemetry_for_test() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn lock_and_reset_telemetry_for_test() -> std::sync::MutexGuard<'static, ()> {
     // Hold the shared trace test lock so queue HLE traces emitted by these tests never
     // interleave with tests asserting exact global HLE trace ring contents, and so global
     // DirectStorage telemetry deltas are serialized cleanly across parallel tests.
@@ -583,18 +599,7 @@ fn make_test_queue(flavor: QueueFlavor) -> *mut c_void {
 }
 
 fn make_test_status_array(capacity: usize) -> *mut c_void {
-    let arr = Box::new(DStorageStatusArrayObject {
-        lp_vtbl: dstorage_status_array_vtbl(),
-        refcount: AtomicU32::new(1),
-        entries: Mutex::new(vec![
-            StatusEntry {
-                complete: false,
-                hresult: S_OK,
-            };
-            capacity
-        ]),
-    });
-    Box::into_raw(arr) as *mut c_void
+    Box::into_raw(Box::new(DStorageStatusArrayObject::new(capacity))) as *mut c_void
 }
 
 fn make_test_kernel_and_file(
@@ -790,6 +795,8 @@ fn enqueue_signal_executes_in_order_on_windows_and_xbox_queues() {
                 QueueFlavor::Xbox | QueueFlavor::Xbox1 => {
                     let vtbl = &*(*(queue_ptr as *const *const IDStorageQueueX2Vtbl));
                     (vtbl.submit)(queue_ptr);
+                    wait_status_complete(status_ptr, 1);
+                    wait_queue_idle(queue_ptr);
                 }
             }
 
@@ -881,6 +888,7 @@ fn enqueue_signal_balances_refs_across_close_drop_early_release_and_cancel() {
             assert!(!log.dropped.load(Ordering::Acquire));
 
             queue_submit(queue_ptr);
+            wait_queue_idle(queue_ptr);
             assert_eq!(log.signals(), vec![42]);
             assert_eq!(log.release_calls.load(Ordering::Acquire), 2);
             assert!(log.dropped.load(Ordering::Acquire));
@@ -915,6 +923,7 @@ fn enqueue_signal_balances_refs_across_close_drop_early_release_and_cancel() {
             queue_enqueue_signal(queue_ptr, fence_ptr, 77);
             queue_cancel_requests_with_tag(queue_ptr, 0xFFFF, 0xABCD);
             queue_submit(queue_ptr);
+            wait_queue_idle(queue_ptr);
 
             assert_eq!(dst, [0u8; 8], "cancelled request must not execute");
             assert_eq!(
@@ -962,6 +971,7 @@ fn enqueue_signal_guards_null_closed_and_failure_paths() {
         queue_enqueue_signal(queue_ptr, null_slot_fence, 20);
         queue_enqueue_signal(queue_ptr, fail_hr_fence, 30);
         queue_submit(queue_ptr);
+        wait_queue_idle(queue_ptr);
     }
 
     assert_eq!(null_slot_log.add_ref_calls.load(Ordering::Acquire), 1);
@@ -1003,6 +1013,7 @@ fn telemetry_snapshot_tracks_status_event_signal_and_bcpack_modes() {
     unsafe {
         queue_enqueue_set_event(queue_ptr, 0x1000usize as *mut c_void);
         queue_submit(queue_ptr);
+        wait_queue_idle(queue_ptr);
     }
     let snap1 = dstorage_telemetry_snapshot();
     assert_eq!(snap1.event_enqueued, 1);
@@ -1391,30 +1402,19 @@ fn queue_xbox_bcpack_decompresses_all_modes_virtual_and_physical() {
     );
     let dst_pfn_usize = [dst_pfn[0] as usize];
 
-    let queue = Box::into_raw(Box::new(DStorageQueueObject {
-        lp_vtbl: dstorage_queue_x2_vtbl() as *const IDStorageQueueX2Vtbl as *const c_void,
-        refcount: AtomicU32::new(1),
-        flavor: QueueFlavor::Xbox,
-        desc: DStorageQueueDesc {
-            source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
-            ..DStorageQueueDesc::default()
-        },
-        options: 0,
-        pending: Mutex::new(Vec::new()),
-        error_state: Mutex::new(QueueErrorState::default()),
-        closed: AtomicBool::new(false),
-    })) as *mut c_void;
-    let status = Box::into_raw(Box::new(DStorageStatusArrayObject {
-        lp_vtbl: dstorage_status_array_vtbl(),
-        refcount: AtomicU32::new(1),
-        entries: Mutex::new(vec![
-            StatusEntry {
-                complete: false,
-                hresult: S_OK,
-            };
-            16
-        ]),
-    })) as *mut c_void;
+    let mut queue: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        create_queue_impl(
+            QueueFlavor::Xbox,
+            DStorageQueueDesc {
+                source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
+                ..DStorageQueueDesc::default()
+            },
+            0,
+            &mut queue,
+        );
+    }
+    let status = make_test_status_array(16);
 
     let mut slot = 0u32;
     for BcPackFixtureCase {
@@ -1482,6 +1482,7 @@ fn queue_xbox_bcpack_decompresses_all_modes_virtual_and_physical() {
             queue_enqueue_status(queue, status, slot);
             slot += 1;
             queue_submit(queue);
+            wait_status_complete(status, slot - 1);
             assert_eq!(status_get_hresult(status, slot - 2), S_OK, "{mode:?} virt");
             assert_eq!(status_get_hresult(status, slot - 1), S_OK, "{mode:?} phys");
         }
@@ -1526,6 +1527,7 @@ fn queue_xbox_bcpack_decompresses_all_modes_virtual_and_physical() {
         queue_enqueue_status(queue, status, slot);
         set_bcpack_tables(None);
         queue_submit(queue);
+        wait_status_complete(status, slot);
         assert_eq!(status_get_hresult(status, slot), S_OK);
     }
     assert_eq!(&dst_inflight, bc1_exp);
@@ -1577,30 +1579,19 @@ fn queue_xbox_bcpack_fail_closed_cases_leave_destination_untouched() {
     let mut corrupt_src = bc1_src.clone();
     corrupt_src[0] ^= 0xFF;
 
-    let queue = Box::into_raw(Box::new(DStorageQueueObject {
-        lp_vtbl: dstorage_queue_x2_vtbl() as *const IDStorageQueueX2Vtbl as *const c_void,
-        refcount: AtomicU32::new(1),
-        flavor: QueueFlavor::Xbox,
-        desc: DStorageQueueDesc {
-            source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
-            ..DStorageQueueDesc::default()
-        },
-        options: 0,
-        pending: Mutex::new(Vec::new()),
-        error_state: Mutex::new(QueueErrorState::default()),
-        closed: AtomicBool::new(false),
-    })) as *mut c_void;
-    let status = Box::into_raw(Box::new(DStorageStatusArrayObject {
-        lp_vtbl: dstorage_status_array_vtbl(),
-        refcount: AtomicU32::new(1),
-        entries: Mutex::new(vec![
-            StatusEntry {
-                complete: false,
-                hresult: S_OK,
-            };
-            12
-        ]),
-    })) as *mut c_void;
+    let mut queue: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        create_queue_impl(
+            QueueFlavor::Xbox,
+            DStorageQueueDesc {
+                source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
+                ..DStorageQueueDesc::default()
+            },
+            0,
+            &mut queue,
+        );
+    }
+    let status = make_test_status_array(12);
 
     // First submit with no tables installed: BC1 missing tables.
     let mut dst_missing = vec![0xCCu8; bc1_exp.len()];
@@ -1623,6 +1614,7 @@ fn queue_xbox_bcpack_fail_closed_cases_leave_destination_untouched() {
         queue_enqueue_request_xbox(queue, &req_missing);
         queue_enqueue_status(queue, status, 0);
         queue_submit(queue);
+        wait_status_complete(status, 0);
         assert_eq!(status_get_hresult(status, 0), E_NOTIMPL);
     }
     assert!(dst_missing.iter().all(|&b| b == 0xCC));
@@ -1710,6 +1702,7 @@ fn queue_xbox_bcpack_fail_closed_cases_leave_destination_untouched() {
             queue_enqueue_request_xbox(queue, &req);
             queue_enqueue_status(queue, status, slot);
             queue_submit(queue);
+            wait_status_complete(status, slot);
             assert_eq!(status_get_hresult(status, slot), *expected_hr, "{label}");
         }
         assert!(
@@ -1818,27 +1811,8 @@ fn queue_submit_parallel_segments_preserve_outputs_barriers_and_first_failure() 
     let pfn0_arr = [pfns[0] as usize];
     let pfn1_arr = [pfns[1] as usize];
 
-    let queue_ptr = Box::into_raw(Box::new(DStorageQueueObject {
-        lp_vtbl: dstorage_queue_x2_vtbl() as *const IDStorageQueueX2Vtbl as *const c_void,
-        refcount: AtomicU32::new(1),
-        flavor: QueueFlavor::Xbox1,
-        desc: DStorageQueueDesc::default(),
-        options: 0,
-        closed: AtomicBool::new(false),
-        pending: Mutex::new(Vec::new()),
-        error_state: Mutex::new(QueueErrorState::default()),
-    })) as *mut c_void;
-    let status_ptr = Box::into_raw(Box::new(DStorageStatusArrayObject {
-        lp_vtbl: dstorage_status_array_vtbl(),
-        refcount: AtomicU32::new(1),
-        entries: Mutex::new(vec![
-            StatusEntry {
-                complete: false,
-                hresult: S_OK,
-            };
-            4
-        ]),
-    })) as *mut c_void;
+    let queue_ptr = make_test_queue(QueueFlavor::Xbox1);
+    let status_ptr = make_test_status_array(4);
 
     let ev0 = ctx.create_event(true, false);
     let ev1 = ctx.create_event(true, false);
@@ -2145,6 +2119,8 @@ fn queue_submit_parallel_segments_preserve_outputs_barriers_and_first_failure() 
         queue_enqueue_status(queue_ptr, status_ptr, 2);
 
         queue_submit(queue_ptr);
+        wait_status_complete(status_ptr, 2);
+        wait_queue_idle(queue_ptr);
 
         assert!(status_is_complete(status_ptr, 0));
         assert_eq!(status_get_hresult(status_ptr, 0), S_OK);
@@ -2457,6 +2433,8 @@ fn partition_into_waves_orders_overlaps_and_physical_while_keeping_disjoint_para
         src_page_offset: 0,
         enqueue_error: None,
         bcpack_tables: None,
+        pages_refreshed: false,
+        _file_ref: None,
     });
     let with_phys = vec![
         make_xbox_mem(0, 16, src.as_ptr(), 16),
@@ -2472,6 +2450,7 @@ fn partition_into_waves_orders_overlaps_and_physical_while_keeping_disjoint_para
 
 #[test]
 fn queue_submit_overlapping_destinations_deterministic_and_disjoint_run_parallel() {
+    let _tlock = lock_and_reset_telemetry_for_test();
     use std::time::Duration;
 
     struct ConcurrencyProbeVfs {
@@ -2692,6 +2671,7 @@ fn queue_submit_overlapping_destinations_deterministic_and_disjoint_run_parallel
                     }
                 }
                 queue_submit(queue);
+                wait_queue_idle(queue);
             }
             assert_eq!(shared, expected);
             assert_eq!(&raw_copy[0..4], &[0x44u8; 4]);
@@ -2985,6 +2965,8 @@ fn guest_virtual_pinning_fails_cleanly_for_unmapped_readonly_and_bad_source() {
         queue_enqueue_status(xbox_q, xbox_st, 8);
 
         queue_submit(xbox_q);
+        wait_status_complete(xbox_st, 8);
+        wait_queue_idle(xbox_q);
 
         assert_eq!(status_get_hresult(xbox_st, 0), S_OK);
         assert_eq!(status_get_hresult(xbox_st, 1), S_OK);
@@ -3082,6 +3064,7 @@ fn worker_pool_reuses_threads_across_multi_segment_submits_and_handles_reentranc
             queue_enqueue_status(queue, status, 1);
             queue_enqueue_signal(queue, fence, round * 2 + 2);
             queue_submit(queue);
+            wait_queue_idle(queue);
 
             assert!(status_is_complete(status, 0));
             assert_eq!(status_get_hresult(status, 0), S_OK);
@@ -3279,17 +3262,7 @@ fn dstorage_queue_submit_records_global_phase_timers() {
     unsafe {
         create_queue_impl(QueueFlavor::Xbox, q_desc, 0, &mut queue);
     }
-    let status = Box::into_raw(Box::new(DStorageStatusArrayObject {
-        lp_vtbl: dstorage_status_array_vtbl(),
-        refcount: AtomicU32::new(1),
-        entries: Mutex::new(vec![
-            StatusEntry {
-                complete: false,
-                hresult: S_OK,
-            };
-            2
-        ]),
-    })) as *mut c_void;
+    let status = make_test_status_array(2);
 
     let req_a = DStorageRequestXbox {
         options: DStorageRequestOptionsXbox::new(1, true, 0, 0, false, false),
@@ -3325,6 +3298,8 @@ fn dstorage_queue_submit_records_global_phase_timers() {
         // Barrier-only Submit (zero requests) must NOT record a submit_to_completion sample.
         queue_enqueue_status(queue, status, 1);
         queue_submit(queue);
+        wait_status_complete(status, 1);
+        wait_queue_idle(queue);
     }
     assert!(unsafe { status_is_complete(status, 1) });
     let empty_delta = dstorage_phase_timers_snapshot().saturating_sub(before_empty);
@@ -3341,6 +3316,7 @@ fn dstorage_queue_submit_records_global_phase_timers() {
         queue_enqueue_status(queue, status, 0);
         queue_enqueue_signal(queue, fence, 7);
         queue_submit(queue);
+        wait_queue_idle(queue);
     }
 
     assert_eq!(dst_a, payload);
@@ -3360,4 +3336,870 @@ fn dstorage_queue_submit_records_global_phase_timers() {
         assert_eq!(status_release(status), 0);
         assert_eq!(mock_fence_release(fence), 0);
     }
+}
+
+/// Gated synthetic VFS that blocks `read_at` on a condition variable so tests can
+/// deterministically observe in-flight asynchronous `IDStorageQueueX::Submit()` execution.
+struct GatedVfs {
+    inner: Arc<dyn TitleVfs>,
+    temp_dir: std::path::PathBuf,
+    file_size: u64,
+    state: Mutex<(bool, usize)>, // (released, active_readers)
+    cv: Condvar,
+}
+
+impl Drop for GatedVfs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+impl GatedVfs {
+    fn new(data: Vec<u8>) -> Arc<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "nyxia-hle-dstorage-gated-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::write(temp_dir.join("gated.bin"), &data).unwrap();
+        let inner: Arc<dyn TitleVfs> = Arc::new(nyxia_vfs::LooseDirVfs::open(&temp_dir).unwrap());
+        Arc::new(Self {
+            inner,
+            temp_dir,
+            file_size: data.len() as u64,
+            state: Mutex::new((false, 0)),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn wait_until_reading(&self, min_readers: usize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while st.1 < min_readers {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for async VFS reader");
+            let (guard, _) = self
+                .cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+    }
+
+    fn release_gate(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.0 = true;
+        self.cv.notify_all();
+    }
+}
+
+impl TitleVfs for GatedVfs {
+    fn open(&self, path: &str) -> nyxia_vfs::VfsResult<VfsFileHandle> {
+        self.inner.open(path)
+    }
+
+    fn read_at(
+        &self,
+        handle: &VfsFileHandle,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> nyxia_vfs::VfsResult<usize> {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.1 += 1;
+            self.cv.notify_all();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !st.0 {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (guard, _) = self
+                    .cv
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+            }
+            st.1 -= 1;
+            self.cv.notify_all();
+        }
+        self.inner.read_at(handle, offset, buf)
+    }
+
+    fn stat(&self, path: &str) -> nyxia_vfs::VfsResult<nyxia_vfs::VfsMetadata> {
+        self.inner.stat(path)
+    }
+
+    fn read_dir(&self, path: &str) -> nyxia_vfs::VfsResult<Vec<nyxia_vfs::VfsDirEntry>> {
+        self.inner.read_dir(path)
+    }
+
+    fn verify(&self) -> nyxia_vfs::VfsResult<nyxia_vfs::VerifyReport> {
+        self.inner.verify()
+    }
+}
+
+fn make_gated_file(vfs: &Arc<GatedVfs>) -> *mut c_void {
+    let handle = vfs.open("gated.bin").unwrap();
+    Box::into_raw(Box::new(DStorageFileObject {
+        lp_vtbl: dstorage_file_vtbl(),
+        refcount: AtomicU32::new(1),
+        vfs: Arc::clone(vfs) as Arc<dyn TitleVfs>,
+        handle,
+        file_size: vfs.file_size,
+        closed: AtomicBool::new(false),
+    })) as *mut c_void
+}
+
+fn make_test_kernel_for_vfs(vfs: Arc<dyn TitleVfs>) -> Arc<KernelContext> {
+    let mem: Arc<dyn nyxia_os::HostMemory> = Arc::from(nyxia_os::default_memory());
+    let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+    KernelContext::new(vfs, mem, clock)
+}
+
+#[test]
+fn xbox_async_submit_returns_promptly_and_signals_status_and_event_on_completion() {
+    let _tlock = lock_and_reset_telemetry_for_test();
+    let payload: Vec<u8> = (0..128).map(|i| (i as u8).wrapping_mul(7)).collect();
+    let gated = GatedVfs::new(payload.clone());
+    let ctx = make_test_kernel_for_vfs(Arc::clone(&gated) as Arc<dyn TitleVfs>);
+    let _kguard = KernelContext::enter(&ctx);
+
+    let file_ptr = make_gated_file(&gated);
+    let queue_ptr = make_test_queue(QueueFlavor::Xbox);
+    let status_ptr = make_test_status_array(2);
+    let ev = ctx.create_event(true, false);
+
+    let mut dst = vec![0u8; payload.len()];
+    let req = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: dst.len() as u32,
+        source: DStorageRequestSourceXbox {
+            file: DStorageRequestSourceFileXbox {
+                file: file_ptr,
+                file_offset: 0,
+            },
+        },
+        source_size: dst.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0xA1,
+        name: std::ptr::null(),
+    };
+
+    let submit_started = std::time::Instant::now();
+    // SAFETY: live test objects and buffers.
+    unsafe {
+        queue_enqueue_request_xbox(queue_ptr, &req);
+        queue_enqueue_status(queue_ptr, status_ptr, 0);
+        queue_enqueue_set_event(queue_ptr, ev as usize as *mut c_void);
+        queue_submit(queue_ptr);
+    }
+    // `Submit()` must return immediately without waiting for the blocked VFS read!
+    assert!(
+        submit_started.elapsed() < std::time::Duration::from_millis(500),
+        "async Submit() blocked instead of returning promptly"
+    );
+
+    // Confirm the background worker is actively executing inside the gated VFS read while
+    // neither the status slot nor the event has completed yet.
+    gated.wait_until_reading(1);
+    assert!(!unsafe { status_is_complete(status_ptr, 0) });
+    assert_eq!(
+        ctx.wait_for_single_object(ev, 0),
+        crate::kernel::WAIT_TIMEOUT
+    );
+
+    // `Query()` must account for in-flight submitted ops (256 - 3 = 253 empty slots).
+    let mut qinfo = DStorageQueueInfoXbox {
+        desc: DStorageQueueDescXbox::default(),
+        empty_slot_count: 0,
+        request_count_until_auto_submit: 0,
+    };
+    unsafe { queue_query_xbox(queue_ptr, &mut qinfo) };
+    assert_eq!(qinfo.empty_slot_count, 253);
+
+    // Release the VFS gate and wait on the Win32 event + status entry.
+    gated.release_gate();
+    assert_eq!(
+        ctx.wait_for_single_object(ev, 5000),
+        crate::kernel::WAIT_OBJECT_0
+    );
+    wait_status_complete(status_ptr, 0);
+    assert_eq!(unsafe { status_get_hresult(status_ptr, 0) }, S_OK);
+    assert_eq!(dst, payload);
+
+    wait_queue_idle(queue_ptr);
+    unsafe { queue_query_xbox(queue_ptr, &mut qinfo) };
+    assert_eq!(qinfo.empty_slot_count, 256);
+
+    let _ = ctx.close_handle(ev);
+    unsafe {
+        assert_eq!(queue_release(queue_ptr), 0);
+        assert_eq!(status_release(status_ptr), 0);
+        assert_eq!(file_release(file_ptr), 0);
+    }
+}
+
+#[test]
+fn xbox_async_multi_submit_preserves_strict_fifo_and_resets_reused_status_slots() {
+    let _tlock = lock_and_reset_telemetry_for_test();
+    let seed = [0x5Au8; 64];
+    let gated = GatedVfs::new(seed.to_vec());
+    let file_ptr = make_gated_file(&gated);
+    let queue_ptr = make_test_queue(QueueFlavor::Xbox);
+    let status_ptr = make_test_status_array(4);
+
+    let mut stage1 = [0u8; 64];
+    let mut stage2 = [0u8; 64];
+    let mut stage3 = [0u8; 64];
+    let mut stage4 = [0u8; 64];
+
+    // Batch 1: gated file -> stage1, status[0]
+    let req1 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: stage1.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: 64,
+        source: DStorageRequestSourceXbox {
+            file: DStorageRequestSourceFileXbox {
+                file: file_ptr,
+                file_offset: 0,
+            },
+        },
+        source_size: 64,
+        intermediate_size: 0,
+        cancellation_tag: 1,
+        name: std::ptr::null(),
+    };
+    // Batch 2: stage1 -> stage2, status[1] (must observe Batch 1's write!)
+    let req2 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: stage2.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: 64,
+        source: DStorageRequestSourceXbox {
+            source: stage1.as_ptr() as *const c_void,
+        },
+        source_size: 64,
+        intermediate_size: 0,
+        cancellation_tag: 2,
+        name: std::ptr::null(),
+    };
+    // Batch 3: stage2 -> stage3, status[2] (must observe Batch 2's write!)
+    let req3 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: stage3.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: 64,
+        source: DStorageRequestSourceXbox {
+            source: stage2.as_ptr() as *const c_void,
+        },
+        source_size: 64,
+        intermediate_size: 0,
+        cancellation_tag: 3,
+        name: std::ptr::null(),
+    };
+
+    unsafe {
+        queue_enqueue_request_xbox(queue_ptr, &req1);
+        queue_enqueue_status(queue_ptr, status_ptr, 0);
+        queue_submit(queue_ptr);
+
+        queue_enqueue_request_xbox(queue_ptr, &req2);
+        queue_enqueue_status(queue_ptr, status_ptr, 1);
+        queue_submit(queue_ptr);
+
+        queue_enqueue_request_xbox(queue_ptr, &req3);
+        queue_enqueue_status(queue_ptr, status_ptr, 2);
+        queue_submit(queue_ptr);
+    }
+
+    gated.wait_until_reading(1);
+    // None of the three batches can complete until Batch 1's VFS gate opens.
+    assert!(!unsafe { status_is_complete(status_ptr, 0) });
+    assert!(!unsafe { status_is_complete(status_ptr, 1) });
+    assert!(!unsafe { status_is_complete(status_ptr, 2) });
+
+    gated.release_gate();
+    wait_status_complete(status_ptr, 2);
+    assert!(unsafe { status_is_complete(status_ptr, 0) });
+    assert!(unsafe { status_is_complete(status_ptr, 1) });
+    assert_eq!(stage1, seed);
+    assert_eq!(stage2, seed);
+    assert_eq!(stage3, seed);
+
+    // Reusing status slot 0 on a subsequent enqueue must reset `IsComplete(0)` back to `false`
+    // before the new batch completes!
+    let gated2 = GatedVfs::new([0xC3u8; 64].to_vec());
+    let file2_ptr = make_gated_file(&gated2);
+    let req4 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: stage4.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: 64,
+        source: DStorageRequestSourceXbox {
+            file: DStorageRequestSourceFileXbox {
+                file: file2_ptr,
+                file_offset: 0,
+            },
+        },
+        source_size: 64,
+        intermediate_size: 0,
+        cancellation_tag: 4,
+        name: std::ptr::null(),
+    };
+    unsafe {
+        queue_enqueue_request_xbox(queue_ptr, &req4);
+        queue_enqueue_status(queue_ptr, status_ptr, 0);
+        assert!(
+            !status_is_complete(status_ptr, 0),
+            "EnqueueStatus must reset a reused status slot to incomplete"
+        );
+        queue_submit(queue_ptr);
+    }
+    gated2.wait_until_reading(1);
+    assert!(!unsafe { status_is_complete(status_ptr, 0) });
+    gated2.release_gate();
+    wait_status_complete(status_ptr, 0);
+    assert_eq!(stage4, [0xC3u8; 64]);
+
+    unsafe {
+        assert_eq!(queue_release(queue_ptr), 0);
+        assert_eq!(status_release(status_ptr), 0);
+        assert_eq!(file_release(file_ptr), 0);
+        assert_eq!(file_release(file2_ptr), 0);
+    }
+}
+
+#[test]
+fn xbox_async_close_and_release_drain_inflight_and_keep_com_refs_alive() {
+    let _tlock = lock_and_reset_telemetry_for_test();
+
+    // Case 1: Close() drains in-flight batch while caller already released file & status refs!
+    {
+        let payload = [0x7Eu8; 96];
+        let gated = GatedVfs::new(payload.to_vec());
+        let file_ptr = make_gated_file(&gated);
+        let queue_ptr = make_test_queue(QueueFlavor::Xbox);
+        let status_ptr = make_test_status_array(1);
+        let mut dst = [0u8; 96];
+        let req = DStorageRequestXbox {
+            options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, false),
+            destination: DStorageRequestDestinationXbox {
+                destination: dst.as_mut_ptr() as *mut c_void,
+            },
+            destination_size: 96,
+            source: DStorageRequestSourceXbox {
+                file: DStorageRequestSourceFileXbox {
+                    file: file_ptr,
+                    file_offset: 0,
+                },
+            },
+            source_size: 96,
+            intermediate_size: 0,
+            cancellation_tag: 0xC1,
+            name: std::ptr::null(),
+        };
+
+        unsafe {
+            queue_enqueue_request_xbox(queue_ptr, &req);
+            queue_enqueue_status(queue_ptr, status_ptr, 0);
+            queue_submit(queue_ptr);
+        }
+        gated.wait_until_reading(1);
+
+        // Caller drops its own COM references to BOTH file and status array while the async
+        // batch is still in flight; the queue's AddRefs must keep both objects alive (> 0)!
+        let file_rc_after = unsafe { file_release(file_ptr) };
+        let status_rc_after = unsafe { status_release(status_ptr) };
+        assert!(
+            file_rc_after >= 1,
+            "file must stay alive while in-flight (rc={file_rc_after})"
+        );
+        assert!(
+            status_rc_after >= 1,
+            "status array must stay alive while in-flight (rc={status_rc_after})"
+        );
+
+        let releaser = {
+            let gated_clone = Arc::clone(&gated);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                gated_clone.release_gate();
+            })
+        };
+
+        // Close() must block until the in-flight batch finishes and frees the last COM refs.
+        unsafe {
+            queue_close(queue_ptr);
+            assert_eq!(queue_release(queue_ptr), 0);
+        }
+        releaser.join().unwrap();
+        assert_eq!(dst, payload);
+    }
+
+    // Case 2: Direct Release() (without Close()) also drains all in-flight work before return.
+    {
+        let payload = [0x3Du8; 64];
+        let gated = GatedVfs::new(payload.to_vec());
+        let file_ptr = make_gated_file(&gated);
+        let queue_ptr = make_test_queue(QueueFlavor::Xbox1);
+        let mut dst = [0u8; 64];
+        let req = DStorageRequestXbox {
+            options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, false),
+            destination: DStorageRequestDestinationXbox {
+                destination: dst.as_mut_ptr() as *mut c_void,
+            },
+            destination_size: 64,
+            source: DStorageRequestSourceXbox {
+                file: DStorageRequestSourceFileXbox {
+                    file: file_ptr,
+                    file_offset: 0,
+                },
+            },
+            source_size: 64,
+            intermediate_size: 0,
+            cancellation_tag: 0xC2,
+            name: std::ptr::null(),
+        };
+
+        unsafe {
+            queue_enqueue_request_xbox(queue_ptr, &req);
+            queue_submit(queue_ptr);
+        }
+        gated.wait_until_reading(1);
+
+        let releaser = {
+            let gated_clone = Arc::clone(&gated);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                gated_clone.release_gate();
+            })
+        };
+
+        unsafe {
+            assert_eq!(queue_release(queue_ptr), 0);
+            assert_eq!(file_release(file_ptr), 0);
+        }
+        releaser.join().unwrap();
+        assert_eq!(dst, payload);
+    }
+}
+
+#[test]
+fn xbox_async_cancel_queued_batch_and_propagate_error_record_and_event() {
+    let _tlock = lock_and_reset_telemetry_for_test();
+    let payload = [0x22u8; 32];
+    let gated = GatedVfs::new(payload.to_vec());
+    let ctx = make_test_kernel_for_vfs(Arc::clone(&gated) as Arc<dyn TitleVfs>);
+    let _kguard = KernelContext::enter(&ctx);
+
+    let file_ptr = make_gated_file(&gated);
+    let queue_ptr = make_test_queue(QueueFlavor::Xbox);
+    let status_ptr = make_test_status_array(2);
+    let err_ev = unsafe { queue_get_error_event(queue_ptr) };
+    assert!(!err_ev.is_null());
+    assert_eq!(
+        ctx.wait_for_single_object(err_ev as u64, 0),
+        crate::kernel::WAIT_TIMEOUT
+    );
+
+    let mut dst_batch1 = [0u8; 32];
+    let mut dst_cancelled = [0xEEu8; 32];
+    let mut dst_kept = [0u8; 32];
+    let src_mem = [0x99u8; 32];
+
+    let req_gate = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_batch1.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: 32,
+        source: DStorageRequestSourceXbox {
+            file: DStorageRequestSourceFileXbox {
+                file: file_ptr,
+                file_offset: 0,
+            },
+        },
+        source_size: 32,
+        intermediate_size: 0,
+        cancellation_tag: 0x1000,
+        name: std::ptr::null(),
+    };
+    let req_cancel_queued = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_cancelled.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: 32,
+        source: DStorageRequestSourceXbox {
+            source: src_mem.as_ptr() as *const c_void,
+        },
+        source_size: 32,
+        intermediate_size: 0,
+        cancellation_tag: 0xDEAD_0042,
+        name: std::ptr::null(),
+    };
+    let req_keep = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_kept.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: 32,
+        source: DStorageRequestSourceXbox {
+            source: src_mem.as_ptr() as *const c_void,
+        },
+        source_size: 32,
+        intermediate_size: 0,
+        cancellation_tag: 0x2000,
+        name: std::ptr::null(),
+    };
+    let req_fail = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: std::ptr::null_mut(),
+        },
+        destination_size: 32,
+        source: DStorageRequestSourceXbox {
+            source: src_mem.as_ptr() as *const c_void,
+        },
+        source_size: 32,
+        intermediate_size: 0,
+        cancellation_tag: 0xBAD0_0077,
+        name: std::ptr::null(),
+    };
+
+    unsafe {
+        // Batch 1 blocks inside the gated VFS read.
+        queue_enqueue_request_xbox(queue_ptr, &req_gate);
+        queue_enqueue_status(queue_ptr, status_ptr, 0);
+        queue_submit(queue_ptr);
+    }
+    gated.wait_until_reading(1);
+
+    unsafe {
+        // Batch 2 queues behind Batch 1; cancel its 0xDEAD_* request before Batch 1 finishes!
+        queue_enqueue_request_xbox(queue_ptr, &req_cancel_queued);
+        queue_enqueue_request_xbox(queue_ptr, &req_keep);
+        queue_enqueue_request_xbox(queue_ptr, &req_fail);
+        queue_enqueue_status(queue_ptr, status_ptr, 1);
+        queue_submit(queue_ptr);
+
+        queue_cancel_requests_with_tag(queue_ptr, 0xFFFF_0000, 0xDEAD_0000);
+    }
+
+    gated.release_gate();
+    wait_status_complete(status_ptr, 1);
+    assert_eq!(unsafe { status_get_hresult(status_ptr, 0) }, S_OK);
+    assert_eq!(unsafe { status_get_hresult(status_ptr, 1) }, E_POINTER);
+    assert_eq!(dst_batch1, payload);
+    assert_eq!(
+        dst_cancelled, [0xEEu8; 32],
+        "cancelled queued request must not overwrite destination"
+    );
+    assert_eq!(dst_kept, src_mem);
+
+    // Error event must signal and error record must capture the async failure.
+    assert_eq!(
+        ctx.wait_for_single_object(err_ev as u64, 5000),
+        crate::kernel::WAIT_OBJECT_0
+    );
+    let mut rec = DStorageErrorRecord::default();
+    unsafe { queue_retrieve_error_record(queue_ptr, &mut rec) };
+    assert_eq!(rec.failure_count, 1);
+    assert_eq!(rec.first_failure_hresult, E_POINTER);
+    assert_eq!(rec.failed_request_tag, 0xBAD0_0077);
+
+    let _ = ctx.close_handle(err_ev as u64);
+    unsafe {
+        assert_eq!(queue_release(queue_ptr), 0);
+        assert_eq!(status_release(status_ptr), 0);
+        assert_eq!(file_release(file_ptr), 0);
+    }
+}
+
+#[test]
+fn dstorage_bcpack_phase_timer_records_count_and_duration() {
+    let _tlock = lock_and_reset_telemetry_for_test();
+    let _tables_guard = BcPackTablesGuard;
+    let (table_set, fixtures) = build_synthetic_bcpack_fixture();
+    set_bcpack_tables(Some(Arc::new(table_set)));
+
+    let queue = make_test_queue(QueueFlavor::Xbox);
+    let status = make_test_status_array(2);
+    let mut dst_bc1 = vec![0u8; fixtures[0].expected.len()];
+    let mut dst_bc3 = vec![0u8; fixtures[1].expected.len()];
+
+    let req_bc1 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(
+            1,
+            false,
+            u32::from(fixtures[0].mode.as_raw()),
+            0,
+            false,
+            false,
+        ),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_bc1.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: dst_bc1.len() as u32,
+        source: DStorageRequestSourceXbox {
+            source: fixtures[0].src.as_ptr() as *const c_void,
+        },
+        source_size: fixtures[0].src.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 1,
+        name: std::ptr::null(),
+    };
+    let req_bc3 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(
+            1,
+            false,
+            u32::from(fixtures[1].mode.as_raw()),
+            0,
+            false,
+            false,
+        ),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_bc3.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: dst_bc3.len() as u32,
+        source: DStorageRequestSourceXbox {
+            source: fixtures[1].src.as_ptr() as *const c_void,
+        },
+        source_size: fixtures[1].src.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 2,
+        name: std::ptr::null(),
+    };
+
+    let before = begin_dstorage_phase_timers_session();
+    unsafe {
+        queue_enqueue_request_xbox(queue, &req_bc1);
+        queue_enqueue_request_xbox(queue, &req_bc3);
+        queue_enqueue_status(queue, status, 0);
+        queue_submit(queue);
+        wait_status_complete(status, 0);
+        wait_queue_idle(queue);
+        assert_eq!(status_get_hresult(status, 0), S_OK);
+    }
+    assert_eq!(dst_bc1, fixtures[0].expected);
+    assert_eq!(dst_bc3, fixtures[1].expected);
+
+    let delta = dstorage_phase_timers_snapshot().saturating_sub(before);
+    assert_eq!(delta.decompress_bcpack.count, 2);
+    assert_eq!(delta.submit_segment.count, 1);
+    assert_eq!(delta.submit_to_completion.count, 1);
+
+    unsafe {
+        assert_eq!(queue_release(queue), 0);
+        assert_eq!(status_release(status), 0);
+    }
+}
+
+#[test]
+fn partition_into_waves_parallelizes_disjoint_physical_pages_and_serializes_conflicts() {
+    let mk_phys_file_req = |dst_pfns: Vec<u64>, dst_len: u32| {
+        SegmentRequest::Xbox(QueuedRequestXbox {
+            req: DStorageRequestXbox {
+                options: DStorageRequestOptionsXbox::new(0, false, 0, 0, true, false),
+                destination: DStorageRequestDestinationXbox {
+                    pages: DStorageRequestDestinationPagesXbox {
+                        destination_page_array: std::ptr::null(),
+                        destination_page_offset: 0,
+                    },
+                },
+                destination_size: dst_len,
+                source: DStorageRequestSourceXbox {
+                    file: DStorageRequestSourceFileXbox {
+                        file: std::ptr::null_mut(),
+                        file_offset: 0,
+                    },
+                },
+                source_size: dst_len,
+                intermediate_size: 0,
+                cancellation_tag: 0,
+                name: std::ptr::null(),
+            },
+            dst_pages: Some(dst_pfns),
+            dst_page_offset: 0,
+            src_pages: None,
+            src_page_offset: 0,
+            enqueue_error: None,
+            bcpack_tables: None,
+            pages_refreshed: true,
+            _file_ref: None,
+        })
+    };
+
+    // 1. Disjoint non-zero physical-page file reads pack into wave 0 for parallel execution.
+    let disjoint_phys = vec![
+        mk_phys_file_req(vec![0x1000, 0x1010], 80_000),
+        mk_phys_file_req(vec![0x2000, 0x2010], 80_000),
+        mk_phys_file_req(vec![0x3000], 4096),
+    ];
+    let waves = partition_into_waves(disjoint_phys);
+    assert_eq!(waves.len(), 1);
+    assert_eq!(
+        waves[0].iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+
+    // 2. Overlapping PFN (0x1010 shared between req 0 and req 1) serializes into wave 1 while
+    //    disjoint req 2 stays in wave 0.
+    let overlapping_phys = vec![
+        mk_phys_file_req(vec![0x1000, 0x1010], 80_000),
+        mk_phys_file_req(vec![0x1010, 0x2000], 80_000),
+        mk_phys_file_req(vec![0x3000], 4096),
+    ];
+    let waves = partition_into_waves(overlapping_phys);
+    assert_eq!(waves.len(), 2);
+    assert_eq!(
+        waves[0].iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        vec![0, 2]
+    );
+    assert_eq!(
+        waves[1].iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    // 3. Zero/unvalidated PFN falls back to Conservative and serializes with everything.
+    let with_zero_pfn = vec![
+        mk_phys_file_req(vec![0x1000], 4096),
+        mk_phys_file_req(vec![0], 4096),
+        mk_phys_file_req(vec![0x2000], 4096),
+    ];
+    let waves = partition_into_waves(with_zero_pfn);
+    assert_eq!(waves.len(), 3);
+}
+
+#[test]
+fn zlib_decompress_reusable_scratch_edge_cases_and_throughput_benchmark() {
+    let _tlock = lock_and_reset_telemetry_for_test();
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::{Read, Write};
+
+    let encode = |data: &[u8]| -> Vec<u8> {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let mut scratch = DStorageScratch::default();
+
+    // 1. Exact-fit output buffer across small, medium, and large payloads.
+    for size in [1usize, 16, 4096, 65_536] {
+        let payload: Vec<u8> = (0..size)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xFF) as u8)
+            .collect();
+        let comp = encode(&payload);
+        let mut out = vec![0u8; size];
+        let n = decompress_zlib_into(&comp, &mut out, &mut scratch.zlib).unwrap();
+        assert_eq!(n, size);
+        assert_eq!(out, payload);
+    }
+
+    // 2. Oversized output buffer returns exact decompressed byte count.
+    let payload: Vec<u8> = (0..1024).map(|i| (i % 199) as u8).collect();
+    let comp = encode(&payload);
+    let mut big_out = vec![0xAAu8; 4096];
+    let n = decompress_zlib_into(&comp, &mut big_out, &mut scratch.zlib).unwrap();
+    assert_eq!(n, 1024);
+    assert_eq!(&big_out[..1024], &payload[..]);
+
+    // 3. Undersized output buffer fails closed with E_FAIL.
+    let mut small_out = vec![0u8; 512];
+    assert_eq!(
+        decompress_zlib_into(&comp, &mut small_out, &mut scratch.zlib),
+        Err(E_FAIL)
+    );
+
+    // 4. Truncated stream (missing Adler-32 trailer and mid-stream) fails closed.
+    let mut out = vec![0u8; 1024];
+    assert_eq!(
+        decompress_zlib_into(&comp[..comp.len() - 1], &mut out, &mut scratch.zlib),
+        Err(E_FAIL)
+    );
+    assert_eq!(
+        decompress_zlib_into(&comp[..comp.len() / 2], &mut out, &mut scratch.zlib),
+        Err(E_FAIL)
+    );
+
+    // 5. Corrupt Adler-32 checksum fails closed.
+    let mut bad_adler = comp.clone();
+    *bad_adler.last_mut().unwrap() ^= 0x01;
+    assert_eq!(
+        decompress_zlib_into(&bad_adler, &mut out, &mut scratch.zlib),
+        Err(E_FAIL)
+    );
+
+    // 6. Trailing padding bytes after a valid zlib stream succeed cleanly.
+    let mut padded = comp.clone();
+    padded.extend_from_slice(&[0u8; 64]);
+    let n = decompress_zlib_into(&padded, &mut out, &mut scratch.zlib).unwrap();
+    assert_eq!(n, 1024);
+    assert_eq!(out, payload);
+
+    // 7. Empty input fails closed.
+    assert_eq!(
+        decompress_zlib_into(&[], &mut out, &mut scratch.zlib),
+        Err(E_FAIL)
+    );
+
+    // 8. Valid empty zlib stream succeeds with 0 bytes written.
+    let empty_comp = encode(&[]);
+    assert_eq!(
+        decompress_zlib_into(&empty_comp, &mut out, &mut scratch.zlib),
+        Ok(0)
+    );
+
+    // 9. Clean-room throughput comparison: fresh `ZlibDecoder::new` vs reused `DStorageScratch`.
+    let bench_payload: Vec<u8> = (0..16 * 1024).map(|i| ((i / 7) ^ (i % 29)) as u8).collect();
+    let bench_comp = encode(&bench_payload);
+    let mut bench_dst = vec![0u8; bench_payload.len()];
+    let iters = 2_000usize;
+
+    let t_old = std::time::Instant::now();
+    for _ in 0..iters {
+        let mut dec = flate2::read::ZlibDecoder::new(bench_comp.as_slice());
+        let mut written = 0usize;
+        while written < bench_dst.len() {
+            let k = dec.read(&mut bench_dst[written..]).unwrap();
+            if k == 0 {
+                break;
+            }
+            written += k;
+        }
+        let mut extra = [0u8; 1];
+        assert_eq!(dec.read(&mut extra).unwrap(), 0);
+        assert_eq!(written, bench_payload.len());
+    }
+    let old_dur = t_old.elapsed();
+
+    let t_new = std::time::Instant::now();
+    for _ in 0..iters {
+        let written = decompress_zlib_into(&bench_comp, &mut bench_dst, &mut scratch.zlib).unwrap();
+        assert_eq!(written, bench_payload.len());
+    }
+    let new_dur = t_new.elapsed();
+    let total_mib = (iters * bench_payload.len()) as f64 / (1024.0 * 1024.0);
+    eprintln!(
+        "dstorage zlib bench ({iters} x 16 KiB = {total_mib:.1} MiB): old(ZlibDecoder::new)={:.2} ms ({:.1} MiB/s), new(reused Decompress)={:.2} ms ({:.1} MiB/s), speedup={:.2}x",
+        old_dur.as_secs_f64() * 1000.0,
+        total_mib / old_dur.as_secs_f64().max(1e-9),
+        new_dur.as_secs_f64() * 1000.0,
+        total_mib / new_dur.as_secs_f64().max(1e-9),
+        old_dur.as_secs_f64() / new_dur.as_secs_f64().max(1e-9),
+    );
 }

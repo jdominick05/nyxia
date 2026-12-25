@@ -1,8 +1,9 @@
 //! DirectStorage COM factory, file, status-array, and queue implementations.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use nyxia_vfs::{TitleVfs, VfsFileHandle};
 
@@ -11,17 +12,19 @@ use crate::gdk::{E_INVALIDARG, E_POINTER, S_OK};
 use crate::kernel::{KernelContext, translate_guest_path};
 
 use super::abi::{
-    ByHandleFileInformation, DStorageErrorRecord, DStorageQueueDesc, DStorageQueueDesc1,
-    DStorageQueueDescXbox, DStorageQueueInfo, DStorageQueueInfo1, DStorageQueueInfoXbox,
-    DStorageRequest, DStorageRequestXbox, DStorageStats, E_FILE_NOT_FOUND, IDStorageFactoryVtbl,
-    IDStorageFactoryX2Vtbl, IDStorageFileVtbl, IDStorageQueueVtbl, IDStorageQueueX2Vtbl,
-    IDStorageStatusArrayVtbl, IID_IDSTORAGE_FACTORY, IID_IDSTORAGE_FACTORY_X,
+    ByHandleFileInformation, DSTORAGE_REQUEST_SOURCE_FILE, DStorageErrorRecord, DStorageQueueDesc,
+    DStorageQueueDesc1, DStorageQueueDescXbox, DStorageQueueInfo, DStorageQueueInfo1,
+    DStorageQueueInfoXbox, DStorageRequest, DStorageRequestXbox, DStorageStats, E_FILE_NOT_FOUND,
+    IDStorageFactoryVtbl, IDStorageFactoryX2Vtbl, IDStorageFileVtbl, IDStorageQueueVtbl,
+    IDStorageQueueX2Vtbl, IDStorageStatusArrayVtbl, IID_IDSTORAGE_FACTORY, IID_IDSTORAGE_FACTORY_X,
     IID_IDSTORAGE_FACTORY_X1, IID_IDSTORAGE_FACTORY_X2, IID_IDSTORAGE_FILE, IID_IDSTORAGE_QUEUE,
     IID_IDSTORAGE_QUEUE_X, IID_IDSTORAGE_QUEUE_X1, IID_IDSTORAGE_QUEUE_X2,
     IID_IDSTORAGE_STATUS_ARRAY, IID_IUNKNOWN, MAX_DSTORAGE_REQUEST_BYTES, format_riid,
     query_interface_checked,
 };
-use super::execute::{bcpack_tables, snapshot_page_array};
+use super::execute::{
+    bcpack_tables, refresh_request_physical_pages_at_submit, snapshot_page_array,
+};
 use super::telemetry::{
     TELEMETRY_EVENT_ENQUEUED, TELEMETRY_EVENT_FAILED, TELEMETRY_EVENT_SIGNALED,
     TELEMETRY_SIGNAL_ENQUEUED, TELEMETRY_SIGNAL_FAILED, TELEMETRY_SIGNAL_SIGNALED,
@@ -54,18 +57,168 @@ pub(super) struct DStorageFileObject {
     pub(super) closed: AtomicBool,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct StatusEntry {
-    pub(super) complete: bool,
-    pub(super) hresult: i32,
-}
+/// High bit in each atomic status-array slot indicating completion (`bit 32`).
+/// Low 32 bits store the completion `HRESULT` as `u32`.
+const STATUS_COMPLETE_BIT: u64 = 1u64 << 32;
 
 #[repr(C)]
 pub(super) struct DStorageStatusArrayObject {
     pub(super) lp_vtbl: *const IDStorageStatusArrayVtbl,
     pub(super) refcount: AtomicU32,
-    pub(super) entries: Mutex<Vec<StatusEntry>>,
+    entries: Box<[AtomicU64]>,
 }
+
+impl DStorageStatusArrayObject {
+    pub(super) fn new(capacity: usize) -> Self {
+        let mut entries = Vec::with_capacity(capacity);
+        entries.resize_with(capacity, || AtomicU64::new(0));
+        Self {
+            lp_vtbl: dstorage_status_array_vtbl(),
+            refcount: AtomicU32::new(1),
+            entries: entries.into_boxed_slice(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_entries(entries: &[(bool, i32)]) -> Self {
+        let packed: Vec<AtomicU64> = entries
+            .iter()
+            .map(|&(complete, hr)| {
+                let v = (if complete { STATUS_COMPLETE_BIT } else { 0 }) | u64::from(hr as u32);
+                AtomicU64::new(v)
+            })
+            .collect();
+        Self {
+            lp_vtbl: dstorage_status_array_vtbl(),
+            refcount: AtomicU32::new(1),
+            entries: packed.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn reset_entry(&self, index: u32) {
+        if let Some(slot) = self.entries.get(index as usize) {
+            slot.store(0, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_complete(&self, index: u32, hresult: i32) -> bool {
+        if let Some(slot) = self.entries.get(index as usize) {
+            let packed = STATUS_COMPLETE_BIT | u64::from(hresult as u32);
+            slot.store(packed, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_complete(&self, index: u32) -> bool {
+        self.entries
+            .get(index as usize)
+            .is_some_and(|slot| (slot.load(Ordering::Acquire) & STATUS_COMPLETE_BIT) != 0)
+    }
+
+    #[inline]
+    pub(super) fn get_hresult(&self, index: u32) -> i32 {
+        self.entries
+            .get(index as usize)
+            .map_or(E_INVALIDARG, |slot| {
+                (slot.load(Ordering::Acquire) as u32) as i32
+            })
+    }
+}
+
+/// RAII COM reference guard for a `DStorageFileObject` held by an enqueued/in-flight request.
+pub(super) struct FileRefGuard(usize);
+
+impl FileRefGuard {
+    /// Acquire a COM reference (`AddRef`) on a non-null `DStorageFileObject*`.
+    ///
+    /// # Safety
+    /// `ptr` must be null or point to a live `DStorageFileObject`.
+    pub(super) unsafe fn acquire(ptr: *mut c_void) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: caller guarantees `ptr` points to a live `DStorageFileObject`.
+        unsafe { file_add_ref(ptr) };
+        Some(Self(ptr as usize))
+    }
+}
+
+impl Drop for FileRefGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: balances `file_add_ref` acquired in `FileRefGuard::acquire`.
+            unsafe { file_release(self.0 as *mut c_void) };
+        }
+    }
+}
+
+// SAFETY: `DStorageFileObject` uses atomic refcounting and `Arc<dyn TitleVfs>`.
+unsafe impl Send for FileRefGuard {}
+
+/// RAII COM reference guard for a `DStorageStatusArrayObject` held by an enqueued/in-flight status op.
+pub(super) struct StatusArrayRefGuard(usize);
+
+impl StatusArrayRefGuard {
+    /// Acquire a COM reference (`AddRef`) on a non-null `DStorageStatusArrayObject*`.
+    ///
+    /// # Safety
+    /// `ptr` must be null or point to a live `DStorageStatusArrayObject`.
+    unsafe fn acquire(ptr: *mut c_void) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: caller guarantees `ptr` points to a live `DStorageStatusArrayObject`.
+        unsafe { status_add_ref(ptr) };
+        Some(Self(ptr as usize))
+    }
+}
+
+impl Drop for StatusArrayRefGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: balances `status_add_ref` acquired in `StatusArrayRefGuard::acquire`.
+            unsafe { status_release(self.0 as *mut c_void) };
+        }
+    }
+}
+
+// SAFETY: `DStorageStatusArrayObject` uses atomic refcounting and lock-free atomic slots.
+unsafe impl Send for StatusArrayRefGuard {}
+
+/// RAII COM reference guard for an `ID3D12Fence` held by an enqueued/in-flight signal op.
+pub(super) struct FenceRefGuard(usize);
+
+impl FenceRefGuard {
+    /// Attempt `IUnknown::AddRef` on a COM `ID3D12Fence*`, returning a guard only if `AddRef` ran.
+    ///
+    /// # Safety
+    /// `fence_addr` must point to a live COM object when non-zero.
+    unsafe fn acquire(fence_addr: usize) -> Option<Self> {
+        // SAFETY: caller guarantees `fence_addr` points to a live COM interface when non-zero.
+        if unsafe { invoke_com_add_ref(fence_addr) } {
+            Some(Self(fence_addr))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for FenceRefGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: balances `invoke_com_add_ref` acquired in `FenceRefGuard::acquire`.
+            unsafe { invoke_com_release(self.0) };
+        }
+    }
+}
+
+// SAFETY: COM `IUnknown::Release` is thread-safe by contract.
+unsafe impl Send for FenceRefGuard {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DStorageRequestResult {
@@ -94,6 +247,8 @@ pub(super) struct QueuedRequestXbox {
     pub(super) src_page_offset: usize,
     pub(super) enqueue_error: Option<DStorageRequestResult>,
     pub(super) bcpack_tables: Option<Arc<BcPackTableSet>>,
+    pub(super) pages_refreshed: bool,
+    pub(super) _file_ref: Option<FileRefGuard>,
 }
 
 /// Public Win64 COM vtable slot index for `IUnknown::AddRef` (`+0x08`).
@@ -180,34 +335,53 @@ unsafe fn invoke_fence_signal(fence_addr: usize, value: u64) -> Option<i32> {
     Some(unsafe { f(fence_addr as *mut c_void, value) })
 }
 
-fn release_queued_ops(ops: Vec<QueuedOp>) {
-    for op in ops {
-        if let QueuedOp::Signal {
-            fence,
-            ref_held: true,
-            ..
-        } = op
-        {
-            // SAFETY: `fence` had `IUnknown::AddRef` invoked on enqueue and has not been released.
-            unsafe { invoke_com_release(fence) };
-        }
-    }
-}
-
 pub(super) enum QueuedOp {
-    Request(DStorageRequest),
+    Request {
+        req: DStorageRequest,
+        file_ref: Option<FileRefGuard>,
+    },
     RequestXbox(QueuedRequestXbox),
     Status {
         array: usize,
         index: u32,
+        _ref_guard: Option<StatusArrayRefGuard>,
     },
     Signal {
         fence: usize,
         value: u64,
-        ref_held: bool,
+        _ref_guard: Option<FenceRefGuard>,
     },
     SetEvent(usize),
 }
+
+// SAFETY: Every COM object referenced by `QueuedOp` (`IDStorageFile`, `IDStorageStatusArray`,
+// `ID3D12Fence`) holds an RAII COM reference guard for the lifetime of the op, and guest
+// buffers are pinned via `KernelContext` on workers or outlive completion under the DirectStorage
+// API contract (with `Close` / `Release` draining all in-flight batches before destruction).
+unsafe impl Send for QueuedOp {}
+
+struct SubmittedBatch {
+    this_addr: usize,
+    ops: Vec<QueuedOp>,
+    op_count: usize,
+    parent_ctx: Option<Arc<KernelContext>>,
+    submit_started: std::time::Instant,
+}
+
+struct QueueExecutorState {
+    batches: VecDeque<SubmittedBatch>,
+    executing: bool,
+    shutting_down: bool,
+}
+
+struct QueueExecutorShared {
+    state: Mutex<QueueExecutorState>,
+    cv: Condvar,
+    inflight_ops: AtomicUsize,
+    error_state: Arc<Mutex<QueueErrorState>>,
+}
+
+static NEXT_QUEUE_WORKER_ID: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum QueueFlavor {
@@ -231,16 +405,191 @@ pub(super) struct DStorageQueueObject {
     pub(super) options: u64,
     pub(super) closed: AtomicBool,
     pub(super) pending: Mutex<Vec<QueuedOp>>,
-    pub(super) error_state: Mutex<QueueErrorState>,
+    pub(super) error_state: Arc<Mutex<QueueErrorState>>,
+    submit_lock: Mutex<()>,
+    executor: Arc<QueueExecutorShared>,
+    worker_started: AtomicBool,
+    worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl DStorageQueueObject {
+    fn queue_drain_worker_loop(shared: Arc<QueueExecutorShared>) {
+        struct BatchRunningGuard<'a> {
+            shared: &'a QueueExecutorShared,
+            op_count: usize,
+            active: bool,
+        }
+        impl Drop for BatchRunningGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.shared
+                        .inflight_ops
+                        .fetch_sub(self.op_count, Ordering::AcqRel);
+                    let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.executing = false;
+                    self.shared.cv.notify_all();
+                }
+            }
+        }
+
+        loop {
+            let batch = {
+                let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(next) = guard.batches.pop_front() {
+                        guard.executing = true;
+                        break Some(next);
+                    }
+                    if guard.shutting_down {
+                        break None;
+                    }
+                    guard = shared.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let Some(batch) = batch else {
+                break;
+            };
+            let op_count = batch.op_count;
+            let mut running_guard = BatchRunningGuard {
+                shared: &shared,
+                op_count,
+                active: true,
+            };
+            execute_submitted_batch(batch, &shared.error_state);
+            // Explicitly complete before releasing `running_guard` (which also handles unwinds).
+            running_guard.active = false;
+            shared.inflight_ops.fetch_sub(op_count, Ordering::AcqRel);
+            {
+                let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.executing = false;
+                if guard.batches.is_empty() {
+                    shared.cv.notify_all();
+                }
+            }
+        }
+    }
+
+    fn ensure_async_worker_started(&self) -> bool {
+        if self.worker_started.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut handle_guard = self.worker_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if self.worker_started.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        {
+            let state = self
+                .executor
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.shutting_down {
+                return false;
+            }
+        }
+        let worker_id = NEXT_QUEUE_WORKER_ID.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::clone(&self.executor);
+        match std::thread::Builder::new()
+            .name(format!("nyxia-dstorage-q-{worker_id}"))
+            .spawn(move || Self::queue_drain_worker_loop(shared))
+        {
+            Ok(handle) => {
+                *handle_guard = Some(handle);
+                self.worker_started.store(true, Ordering::Release);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn submit_batch_async(&self, batch: SubmittedBatch) {
+        if !self.ensure_async_worker_started() {
+            if self.closed.load(Ordering::Acquire) {
+                drop(batch);
+            } else {
+                // Thread spawn failed (OS resource exhaustion): execute inline as fallback.
+                execute_submitted_batch(batch, &self.error_state);
+            }
+            return;
+        }
+        let rejected = {
+            let mut state = self
+                .executor
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.shutting_down {
+                Some(batch)
+            } else {
+                let op_count = batch.op_count;
+                self.executor
+                    .inflight_ops
+                    .fetch_add(op_count, Ordering::AcqRel);
+                state.batches.push_back(batch);
+                self.executor.cv.notify_one();
+                None
+            }
+        };
+        drop(rejected);
+    }
+
+    fn drain_and_stop(&self) {
+        let mut handle_guard = self.worker_handle.lock().unwrap_or_else(|e| e.into_inner());
+        let is_self_thread = handle_guard
+            .as_ref()
+            .is_some_and(|h| h.thread().id() == std::thread::current().id());
+        {
+            let mut state = self
+                .executor
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.shutting_down = true;
+            self.executor.cv.notify_all();
+            if !is_self_thread {
+                while !state.batches.is_empty() || state.executing {
+                    state = self
+                        .executor
+                        .cv
+                        .wait(state)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        if !is_self_thread && let Some(handle) = handle_guard.take() {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_idle(&self) {
+        let mut state = self
+            .executor
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while !state.batches.is_empty() || state.executing {
+            state = self
+                .executor
+                .cv
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 impl Drop for DStorageQueueObject {
     fn drop(&mut self) {
         let drained = {
             let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            self.closed.store(true, Ordering::Release);
             std::mem::take(&mut *guard)
         };
-        release_queued_ops(drained);
+        drop(drained);
+        self.drain_and_stop();
     }
 }
 
@@ -366,6 +715,17 @@ pub(super) unsafe fn create_queue_impl(
             dstorage_queue_x2_vtbl() as *const IDStorageQueueX2Vtbl as *const c_void
         }
     };
+    let error_state = Arc::new(Mutex::new(QueueErrorState::default()));
+    let executor = Arc::new(QueueExecutorShared {
+        state: Mutex::new(QueueExecutorState {
+            batches: VecDeque::new(),
+            executing: false,
+            shutting_down: false,
+        }),
+        cv: Condvar::new(),
+        inflight_ops: AtomicUsize::new(0),
+        error_state: Arc::clone(&error_state),
+    });
     let queue = Box::new(DStorageQueueObject {
         lp_vtbl,
         refcount: AtomicU32::new(1),
@@ -374,7 +734,11 @@ pub(super) unsafe fn create_queue_impl(
         options,
         closed: AtomicBool::new(false),
         pending: Mutex::new(Vec::new()),
-        error_state: Mutex::new(QueueErrorState::default()),
+        error_state,
+        submit_lock: Mutex::new(()),
+        executor,
+        worker_started: AtomicBool::new(false),
+        worker_handle: Mutex::new(None),
     });
     let ptr = Box::into_raw(queue) as *mut c_void;
     // SAFETY: `ppv` is non-null and writable.
@@ -544,17 +908,7 @@ pub(super) unsafe extern "win64" fn factory_create_status_array(
         }
         return E_INVALIDARG;
     }
-    let arr = Box::new(DStorageStatusArrayObject {
-        lp_vtbl: dstorage_status_array_vtbl(),
-        refcount: AtomicU32::new(1),
-        entries: Mutex::new(vec![
-            StatusEntry {
-                complete: false,
-                hresult: S_OK,
-            };
-            capacity as usize
-        ]),
-    });
+    let arr = Box::new(DStorageStatusArrayObject::new(capacity as usize));
     let ptr = Box::into_raw(arr) as *mut c_void;
     // SAFETY: `ppv` is non-null and writable.
     unsafe {
@@ -883,8 +1237,7 @@ pub(super) unsafe extern "win64" fn status_is_complete(this: *mut c_void, index:
         return false;
     }
     let obj = unsafe { &*(this as *const DStorageStatusArrayObject) };
-    let guard = obj.entries.lock().unwrap_or_else(|e| e.into_inner());
-    guard.get(index as usize).is_some_and(|e| e.complete)
+    obj.is_complete(index)
 }
 }
 
@@ -894,12 +1247,7 @@ pub(super) unsafe extern "win64" fn status_get_hresult(this: *mut c_void, index:
         return E_POINTER;
     }
     let obj = unsafe { &*(this as *const DStorageStatusArrayObject) };
-    let hr = {
-        let guard = obj.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(index as usize)
-            .map_or(E_INVALIDARG, |e| e.hresult)
-    };
+    let hr = obj.get_hresult(index);
     if hr < 0
         && crate::trace::hle_trace_stderr_enabled()
         && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::DStorageStatusError)
@@ -981,9 +1329,11 @@ pub(super) unsafe extern "win64" fn queue_release(this: *mut c_void) -> u32 {
     if prev == 1 {
         let drained = {
             let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
+            obj.closed.store(true, Ordering::Release);
             std::mem::take(&mut *guard)
         };
-        release_queued_ops(drained);
+        drop(drained);
+        obj.drain_and_stop();
         unsafe {
             drop(Box::from_raw(this as *mut DStorageQueueObject));
         }
@@ -1015,12 +1365,30 @@ pub(super) unsafe extern "win64" fn queue_enqueue_request(this: *mut c_void, req
             req.cancellation_tag
         ));
     }
+    let mut file_ref = if req.options.source_type() == DSTORAGE_REQUEST_SOURCE_FILE {
+        // SAFETY: `source.file` is active when `source_type == 0`; `source.file.source` is
+        // either null or a live `DStorageFileObject*`.
+        let file_ptr = unsafe { req.source.file.source };
+        unsafe { FileRefGuard::acquire(file_ptr) }
+    } else {
+        None
+    };
     let depth = {
         let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
-        guard.push(QueuedOp::Request(req));
-        guard.len() as u64
+        if obj.closed.load(Ordering::Acquire) {
+            None
+        } else {
+            guard.push(QueuedOp::Request {
+                req,
+                file_ref: file_ref.take(),
+            });
+            Some(guard.len() as u64)
+        }
     };
-    record_queue_depth(depth);
+    drop(file_ref);
+    if let Some(depth) = depth {
+        record_queue_depth(depth);
+    }
 }
 }
 
@@ -1123,6 +1491,14 @@ pub(super) unsafe extern "win64" fn queue_enqueue_request_xbox(
     } else {
         None
     };
+    let mut file_ref = if !opts.source_is_physical_pages() && opts.source_type() == 0 {
+        // SAFETY: `source.file` is active when `source_type == 0 && !source_is_physical_pages()`.
+        let file_ptr = unsafe { req.source.file.file };
+        // SAFETY: `file_ptr` is null or a live `DStorageFileObject*`.
+        unsafe { FileRefGuard::acquire(file_ptr) }
+    } else {
+        None
+    };
     let depth = {
         let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
         if obj.closed.load(Ordering::Acquire) {
@@ -1136,10 +1512,13 @@ pub(super) unsafe extern "win64" fn queue_enqueue_request_xbox(
                 src_page_offset,
                 enqueue_error,
                 bcpack_tables: queued_bcpack_tables,
+                pages_refreshed: false,
+                _file_ref: file_ref.take(),
             }));
             Some(guard.len() as u64)
         }
     };
+    drop(file_ref);
     if let Some(depth) = depth {
         record_queue_depth(depth);
         if opts.bcpack_mode() != 0 {
@@ -1168,18 +1547,28 @@ pub(super) unsafe extern "win64" fn queue_enqueue_status(
             this as usize, status_array as usize
         ));
     }
+    let status_addr = status_array as usize;
+    // SAFETY: `status_array` is a non-null `DStorageStatusArrayObject*`.
+    let mut ref_guard = unsafe { StatusArrayRefGuard::acquire(status_array) };
     let depth = {
         let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
         if obj.closed.load(Ordering::Acquire) {
             None
         } else {
+            // Reset the entry to incomplete on enqueue so reused status array slots never
+            // falsely observe completion from an earlier submission.
+            // SAFETY: `status_addr` is live and held by `ref_guard`.
+            let arr = unsafe { &*(status_addr as *const DStorageStatusArrayObject) };
+            arr.reset_entry(index);
             guard.push(QueuedOp::Status {
-                array: status_array as usize,
+                array: status_addr,
                 index,
+                _ref_guard: ref_guard.take(),
             });
             Some(guard.len() as u64)
         }
     };
+    drop(ref_guard);
     if let Some(depth) = depth {
         record_queue_depth(depth);
         TELEMETRY_STATUS_ENQUEUED.fetch_add(1, Ordering::Relaxed);
@@ -1204,7 +1593,7 @@ pub(super) unsafe extern "win64" fn queue_enqueue_signal(this: *mut c_void, fenc
     }
     let fence_addr = fence as usize;
     // SAFETY: `fence` is a non-null COM `ID3D12Fence*` supplied by the caller.
-    let ref_held = unsafe { invoke_com_add_ref(fence_addr) };
+    let mut ref_guard = unsafe { FenceRefGuard::acquire(fence_addr) };
     let depth = {
         let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
         if obj.closed.load(Ordering::Acquire) {
@@ -1213,18 +1602,15 @@ pub(super) unsafe extern "win64" fn queue_enqueue_signal(this: *mut c_void, fenc
             guard.push(QueuedOp::Signal {
                 fence: fence_addr,
                 value,
-                ref_held,
+                _ref_guard: ref_guard.take(),
             });
             Some(guard.len() as u64)
         }
     };
+    drop(ref_guard);
     if let Some(depth) = depth {
         record_queue_depth(depth);
         TELEMETRY_SIGNAL_ENQUEUED.fetch_add(1, Ordering::Relaxed);
-    } else if ref_held {
-        // Queue closed concurrently between the pre-check and acquiring `pending`.
-        // SAFETY: balances the `IUnknown::AddRef` invoked above.
-        unsafe { invoke_com_release(fence_addr) };
     }
 }
 }
@@ -1260,8 +1646,12 @@ pub(super) unsafe extern "win64" fn queue_enqueue_set_event(this: *mut c_void, h
 }
 }
 
-pub(super) fn record_request_failure(obj: &DStorageQueueObject, hr: i32, cancellation_tag: u64) {
-    let mut state = obj.error_state.lock().unwrap_or_else(|e| e.into_inner());
+pub(super) fn record_request_failure(
+    error_state: &Mutex<QueueErrorState>,
+    hr: i32,
+    cancellation_tag: u64,
+) {
+    let mut state = error_state.lock().unwrap_or_else(|e| e.into_inner());
     if state.record.failure_count == 0 {
         state.record.first_failure_hresult = hr;
         state.record.first_failure_command_type = 0;
@@ -1273,23 +1663,15 @@ pub(super) fn record_request_failure(obj: &DStorageQueueObject, hr: i32, cancell
     }
 }
 
-nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
-    if this.is_null() {
-        return;
-    }
-    let obj = unsafe { &*(this as *const DStorageQueueObject) };
-    if obj.closed.load(Ordering::Acquire) {
-        return;
-    }
-    let ops = {
-        let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *guard)
-    };
-    let submit_started = std::time::Instant::now();
-    let op_count = ops.len();
-    let this_addr = this as usize;
-    let parent_ctx = KernelContext::current();
+fn execute_submitted_batch(batch: SubmittedBatch, error_state: &Mutex<QueueErrorState>) {
+    let SubmittedBatch {
+        this_addr,
+        ops,
+        op_count,
+        parent_ctx,
+        submit_started,
+    } = batch;
+    let _kernel_guard = parent_ctx.as_ref().map(KernelContext::enter);
     let mut ok_count = 0usize;
     let mut fail_count = 0usize;
     let mut first_hr = S_OK;
@@ -1299,9 +1681,12 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
 
     for op in ops {
         match op {
-            QueuedOp::Request(req) => {
+            QueuedOp::Request { req, file_ref } => {
                 had_requests = true;
-                segment.push(SegmentRequest::Windows(req));
+                segment.push(SegmentRequest::Windows {
+                    req,
+                    _file_ref: file_ref,
+                });
             }
             QueuedOp::RequestXbox(req) => {
                 had_requests = true;
@@ -1312,7 +1697,7 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                     let pending_seg = std::mem::take(&mut segment);
                     for outcome in execute_request_segment(pending_seg, parent_ctx.as_ref()) {
                         apply_segment_outcome(
-                            obj,
+                            error_state,
                             this_addr,
                             &mut ok_count,
                             &mut fail_count,
@@ -1323,14 +1708,16 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                     }
                 }
                 match barrier {
-                    QueuedOp::Status { array, index } => {
+                    QueuedOp::Status {
+                        array,
+                        index,
+                        _ref_guard,
+                    } => {
                         if array != 0 {
-                            // SAFETY: `array` is a live `DStorageStatusArrayObject`.
+                            // SAFETY: `array` is a live `DStorageStatusArrayObject` kept alive by
+                            // `_ref_guard` until after `mark_complete` publishes completion.
                             let arr = unsafe { &*(array as *const DStorageStatusArrayObject) };
-                            let mut guard = arr.entries.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(slot) = guard.get_mut(index as usize) {
-                                slot.complete = true;
-                                slot.hresult = batch_hr;
+                            if arr.mark_complete(index, batch_hr) {
                                 if batch_hr >= 0 {
                                     TELEMETRY_STATUS_COMPLETED_OK.fetch_add(1, Ordering::Relaxed);
                                 } else {
@@ -1342,14 +1729,15 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                         } else {
                             TELEMETRY_STATUS_COMPLETED_ERR.fetch_add(1, Ordering::Relaxed);
                         }
+                        drop(_ref_guard);
                         batch_hr = S_OK;
                     }
                     QueuedOp::Signal {
                         fence,
                         value,
-                        ref_held,
+                        _ref_guard,
                     } => {
-                        // SAFETY: `fence` is held alive by the `AddRef` acquired on enqueue (when valid).
+                        // SAFETY: `fence` is held alive by `_ref_guard` (when `AddRef` succeeded).
                         match unsafe { invoke_fence_signal(fence, value) } {
                             Some(hr) if hr >= 0 => {
                                 TELEMETRY_SIGNAL_SIGNALED.fetch_add(1, Ordering::Relaxed);
@@ -1358,10 +1746,7 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                                 TELEMETRY_SIGNAL_FAILED.fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                        if ref_held {
-                            // SAFETY: balances the `IUnknown::AddRef` invoked in `queue_enqueue_signal`.
-                            unsafe { invoke_com_release(fence) };
-                        }
+                        drop(_ref_guard);
                     }
                     QueuedOp::SetEvent(handle) => {
                         let ok = parent_ctx
@@ -1373,7 +1758,7 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                             TELEMETRY_EVENT_FAILED.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    QueuedOp::Request(_) | QueuedOp::RequestXbox(_) => unreachable!(),
+                    QueuedOp::Request { .. } | QueuedOp::RequestXbox(_) => unreachable!(),
                 }
             }
         }
@@ -1381,7 +1766,7 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
     if !segment.is_empty() {
         for outcome in execute_request_segment(segment, parent_ctx.as_ref()) {
             apply_segment_outcome(
-                obj,
+                error_state,
                 this_addr,
                 &mut ok_count,
                 &mut fail_count,
@@ -1401,7 +1786,92 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
             "IDStorageQueue::Submit(this={this_addr:#x}, ops={op_count}, ok={ok_count}, fail={fail_count}, first_hr={first_hr:#x})"
         ));
     }
+    // Drop `_kernel_guard` before `parent_ctx` so the idle queue worker never retains a context.
+    drop(_kernel_guard);
+    drop(parent_ctx);
 }
+
+nyxia_guest_fn! {
+pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
+    if this.is_null() {
+        return;
+    }
+    let obj = unsafe { &*(this as *const DStorageQueueObject) };
+    if obj.closed.load(Ordering::Acquire) {
+        return;
+    }
+    let _submit_guard = obj.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ops = {
+        let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if obj.closed.load(Ordering::Acquire) {
+            return;
+        }
+        std::mem::take(&mut *guard)
+    };
+    let this_addr = this as usize;
+    if ops.is_empty() {
+        if crate::trace::hle_trace_stderr_enabled() {
+            crate::trace::record_hle_call(format!(
+                "IDStorageQueue::Submit(this={this_addr:#x}, ops=0, ok=0, fail=0, first_hr=0x0)"
+            ));
+        }
+        return;
+    }
+    // Refresh deferred physical-page arrays on the calling thread before returning from async
+    // `Submit()` so background workers never dereference potentially short-lived caller pointers.
+    for op in &mut ops {
+        if let QueuedOp::RequestXbox(req) = op {
+            refresh_request_physical_pages_at_submit(req);
+        }
+    }
+    let op_count = ops.len();
+    let batch = SubmittedBatch {
+        this_addr,
+        ops,
+        op_count,
+        parent_ctx: KernelContext::current(),
+        submit_started: std::time::Instant::now(),
+    };
+    match obj.flavor {
+        // Xbox `IDStorageQueueX` / `X1` / `X2` executes submitted batches asynchronously in
+        // strict FIFO order on a per-queue background drain worker (fanning each contiguous
+        // request segment across the shared parallel worker pool) so `Submit()` returns
+        // immediately to the calling guest streaming thread.
+        QueueFlavor::Xbox | QueueFlavor::Xbox1 => {
+            obj.submit_batch_async(batch);
+        }
+        // Windows `IDStorageQueue` stays synchronous for existing diagnostic/bench callers that
+        // check `IsComplete` immediately after `Submit()` without polling.
+        QueueFlavor::Windows => {
+            execute_submitted_batch(batch, &obj.error_state);
+        }
+    }
+}
+}
+
+fn extract_cancelled_ops(
+    ops: &mut Vec<QueuedOp>,
+    mask: u64,
+    value: u64,
+    cancelled: &mut Vec<QueuedOp>,
+) -> usize {
+    let mut removed = 0usize;
+    let mut kept = Vec::with_capacity(ops.len());
+    for op in ops.drain(..) {
+        let matches = match &op {
+            QueuedOp::Request { req, .. } => (req.cancellation_tag & mask) == value,
+            QueuedOp::RequestXbox(req) => (req.req.cancellation_tag & mask) == value,
+            QueuedOp::Status { .. } | QueuedOp::Signal { .. } | QueuedOp::SetEvent(_) => false,
+        };
+        if matches {
+            cancelled.push(op);
+            removed += 1;
+        } else {
+            kept.push(op);
+        }
+    }
+    *ops = kept;
+    removed
 }
 
 nyxia_guest_fn! {
@@ -1410,12 +1880,27 @@ pub(super) unsafe extern "win64" fn queue_cancel_requests_with_tag(this: *mut c_
         return;
     }
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
-    let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|op| match op {
-        QueuedOp::Request(req) => (req.cancellation_tag & mask) != value,
-        QueuedOp::RequestXbox(req) => (req.req.cancellation_tag & mask) != value,
-        QueuedOp::Status { .. } | QueuedOp::Signal { .. } | QueuedOp::SetEvent(_) => true,
-    });
+    let mut cancelled = Vec::new();
+    {
+        let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = extract_cancelled_ops(&mut guard, mask, value, &mut cancelled);
+    }
+    {
+        let mut state = obj.executor.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed_inflight = 0usize;
+        for batch in &mut state.batches {
+            let removed = extract_cancelled_ops(&mut batch.ops, mask, value, &mut cancelled);
+            batch.op_count = batch.op_count.saturating_sub(removed);
+            removed_inflight = removed_inflight.saturating_add(removed);
+        }
+        if removed_inflight > 0 {
+            obj.executor
+                .inflight_ops
+                .fetch_sub(removed_inflight, Ordering::AcqRel);
+        }
+    }
+    // Release any COM refs held by cancelled requests outside all queue locks.
+    drop(cancelled);
 }
 }
 
@@ -1433,7 +1918,8 @@ pub(super) unsafe extern "win64" fn queue_close(this: *mut c_void) {
         obj.closed.store(true, Ordering::Release);
         std::mem::take(&mut *guard)
     };
-    release_queued_ops(drained);
+    drop(drained);
+    obj.drain_and_stop();
 }
 }
 
@@ -1489,14 +1975,22 @@ pub(super) unsafe extern "win64" fn queue_get_error_event(this: *mut c_void) -> 
 }
 }
 
+fn queue_empty_slot_count(obj: &DStorageQueueObject) -> u16 {
+    let pending_len = obj.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let inflight_len = obj.executor.inflight_ops.load(Ordering::Acquire);
+    let occupied = pending_len
+        .saturating_add(inflight_len)
+        .min(usize::from(u16::MAX)) as u16;
+    obj.desc.capacity.saturating_sub(occupied)
+}
+
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn queue_query(this: *mut c_void, info: *mut DStorageQueueInfo) {
     if this.is_null() || info.is_null() {
         return;
     }
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
-    let pending_len = obj.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
-    let empty = obj.desc.capacity.saturating_sub(pending_len as u16);
+    let empty = queue_empty_slot_count(obj);
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call(format!(
             "IDStorageQueue::Query(this={:#x}, empty_slots={empty})",
@@ -1521,8 +2015,7 @@ pub(super) unsafe extern "win64" fn queue_query_xbox(this: *mut c_void, info: *m
         return;
     }
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
-    let pending_len = obj.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
-    let empty = obj.desc.capacity.saturating_sub(pending_len as u16);
+    let empty = queue_empty_slot_count(obj);
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call(format!(
             "IDStorageQueueX::Query(this={:#x}, empty_slots={empty})",
@@ -1552,8 +2045,7 @@ pub(super) unsafe extern "win64" fn queue_query1(this: *mut c_void, info: *mut D
         return;
     }
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
-    let pending_len = obj.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
-    let empty = obj.desc.capacity.saturating_sub(pending_len as u16);
+    let empty = queue_empty_slot_count(obj);
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call(format!(
             "IDStorageQueueX2::Query1(this={:#x}, empty_slots={empty}, options={:#x})",

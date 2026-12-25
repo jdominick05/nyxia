@@ -11,6 +11,8 @@ mod worker;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use self::tests::lock_and_reset_telemetry_for_test;
 
 pub use self::abi::{
     ByHandleFileInformation, DSTORAGE_REQUEST_DESTINATION_MEMORY, DSTORAGE_REQUEST_SOURCE_FILE,
@@ -64,17 +66,18 @@ use crate::kernel::KernelContext;
 use self::abi::MAX_DSTORAGE_REQUEST_BYTES;
 #[cfg(test)]
 use self::execute::{
-    DStorageScratch, execute_request_xbox, map_physical_io_error, snapshot_page_array,
+    DStorageScratch, decompress_zlib_into, execute_request_xbox, map_physical_io_error,
+    snapshot_page_array,
 };
 #[cfg(test)]
 use self::queue::{
     DStorageFileObject, DStorageQueueObject, DStorageRequestResult, DStorageStatusArrayObject,
-    QueueErrorState, QueueFlavor, QueuedRequestXbox, StatusEntry, create_queue_impl,
-    dstorage_file_vtbl, dstorage_queue_x2_vtbl, dstorage_status_array_vtbl, file_query_interface,
+    QueueFlavor, QueuedRequestXbox, create_queue_impl, dstorage_file_vtbl, file_query_interface,
     file_release, queue_cancel_requests_with_tag, queue_close, queue_enqueue_request,
     queue_enqueue_request_xbox, queue_enqueue_set_event, queue_enqueue_signal,
-    queue_enqueue_status, queue_query_interface, queue_release, queue_retrieve_error_record,
-    queue_submit, status_get_hresult, status_is_complete, status_query_interface, status_release,
+    queue_enqueue_status, queue_get_error_event, queue_query_interface, queue_query_xbox,
+    queue_release, queue_retrieve_error_record, queue_submit, status_get_hresult,
+    status_is_complete, status_query_interface, status_release,
 };
 #[cfg(test)]
 use self::telemetry::{

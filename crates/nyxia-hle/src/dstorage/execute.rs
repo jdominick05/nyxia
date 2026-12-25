@@ -183,9 +183,11 @@ pub(super) fn execute_request(req: &DStorageRequest) -> i32 {
     }
 }
 
-fn decompress_zlib_into(compressed: &[u8], dst: &mut [u8]) -> Result<usize, i32> {
-    use std::io::Read;
-
+pub(super) fn decompress_zlib_into(
+    compressed: &[u8],
+    dst: &mut [u8],
+    scratch_zlib: &mut Option<flate2::Decompress>,
+) -> Result<usize, i32> {
     struct ZlibTimerGuard(std::time::Instant);
     impl Drop for ZlibTimerGuard {
         fn drop(&mut self) {
@@ -194,21 +196,70 @@ fn decompress_zlib_into(compressed: &[u8], dst: &mut [u8]) -> Result<usize, i32>
     }
     let _timer = ZlibTimerGuard(std::time::Instant::now());
 
-    let mut decoder = flate2::read::ZlibDecoder::new(compressed);
-    let mut written = 0usize;
-    while written < dst.len() {
-        match decoder.read(&mut dst[written..]) {
-            Ok(0) => return Ok(written),
-            Ok(n) => written += n,
-            Err(_) => return Err(E_FAIL),
-        }
+    if compressed.is_empty() {
+        return Err(E_FAIL);
     }
-    // Probe one extra byte so `ZlibDecoder` completes EOF + Adler-32 validation
-    // and rejects streams whose decompressed length exceeds `dst.len()`.
-    let mut extra = [0u8; 1];
-    match decoder.read(&mut extra) {
-        Ok(0) => Ok(written),
-        Ok(_) | Err(_) => Err(E_FAIL),
+
+    let decomp = match scratch_zlib {
+        Some(d) => {
+            d.reset(true);
+            d
+        }
+        None => scratch_zlib.insert(flate2::Decompress::new(true)),
+    };
+
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    loop {
+        let before_in = decomp.total_in();
+        let before_out = decomp.total_out();
+        let status = decomp
+            .decompress(
+                &compressed[in_pos..],
+                &mut dst[out_pos..],
+                flate2::FlushDecompress::Finish,
+            )
+            .map_err(|_| E_FAIL)?;
+        let consumed = (decomp.total_in() - before_in) as usize;
+        let produced = (decomp.total_out() - before_out) as usize;
+        in_pos += consumed;
+        out_pos += produced;
+
+        match status {
+            flate2::Status::StreamEnd => return Ok(out_pos),
+            flate2::Status::Ok | flate2::Status::BufError => {
+                if out_pos == dst.len() {
+                    // Output buffer is full, but `StreamEnd` was not yet reported.
+                    // Probe with a 1-byte scratch buffer so zlib finishes validating the
+                    // 4-byte Adler-32 trailer (if the stream actually ends at `dst.len()`)
+                    // and rejects streams whose decompressed length exceeds `dst.len()`.
+                    let mut extra = [0u8; 1];
+                    let probe_in = decomp.total_in();
+                    let probe_out = decomp.total_out();
+                    let probe_status = decomp
+                        .decompress(
+                            &compressed[in_pos..],
+                            &mut extra,
+                            flate2::FlushDecompress::Finish,
+                        )
+                        .map_err(|_| E_FAIL)?;
+                    let probe_consumed = (decomp.total_in() - probe_in) as usize;
+                    let probe_produced = (decomp.total_out() - probe_out) as usize;
+                    if probe_produced > 0 {
+                        return Err(E_FAIL);
+                    }
+                    in_pos += probe_consumed;
+                    match probe_status {
+                        flate2::Status::StreamEnd => return Ok(out_pos),
+                        flate2::Status::Ok if probe_consumed > 0 => continue,
+                        flate2::Status::Ok | flate2::Status::BufError => return Err(E_FAIL),
+                    }
+                }
+                if status == flate2::Status::BufError || (consumed == 0 && produced == 0) {
+                    return Err(E_FAIL);
+                }
+            }
+        }
     }
 }
 
@@ -428,6 +479,56 @@ fn refresh_physical_pages_at_submit(
     }
 }
 
+/// Refresh deferred physical-page arrays for a single Xbox request on the calling thread at
+/// `Submit()` time so asynchronous background workers never dereference potentially short-lived
+/// caller page-array pointers after `Submit()` returns.
+pub(super) fn refresh_request_physical_pages_at_submit(queued: &mut QueuedRequestXbox) {
+    if queued.pages_refreshed || queued.enqueue_error.is_some() {
+        queued.pages_refreshed = true;
+        return;
+    }
+    let opts = queued.req.options;
+    if opts.swizzle_mode() != 0 {
+        queued.pages_refreshed = true;
+        return;
+    }
+    let dst_len = queued.req.destination_size as usize;
+    let src_len = queued.req.source_size as usize;
+    if dst_len > MAX_DSTORAGE_REQUEST_BYTES || src_len > MAX_DSTORAGE_REQUEST_BYTES || dst_len == 0
+    {
+        queued.pages_refreshed = true;
+        return;
+    }
+    let dst_io_len = if opts.zlib_decompress() || opts.bcpack_mode() != 0 {
+        dst_len
+    } else {
+        src_len
+    };
+    if opts.destination_is_physical_pages() {
+        // SAFETY: `destination.pages` is active when `destination_is_physical_pages()` is true.
+        let dst_array = unsafe { queued.req.destination.pages.destination_page_array };
+        refresh_physical_pages_at_submit(
+            dst_array,
+            queued.dst_page_offset,
+            dst_len,
+            dst_io_len,
+            &mut queued.dst_pages,
+        );
+    }
+    if opts.source_is_physical_pages() {
+        // SAFETY: `source.pages` is active when `source_is_physical_pages()` is true.
+        let src_array = unsafe { queued.req.source.pages.source_page_array };
+        refresh_physical_pages_at_submit(
+            src_array,
+            queued.src_page_offset,
+            src_len,
+            src_len,
+            &mut queued.src_pages,
+        );
+    }
+    queued.pages_refreshed = true;
+}
+
 /// Maximum per-buffer capacity retained in thread-local DirectStorage scratch
 /// after a request finishes (prevents one-off giant requests from pinning RAM).
 const MAX_RETAINED_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
@@ -436,6 +537,7 @@ const MAX_RETAINED_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
 pub(super) struct DStorageScratch {
     src: Vec<u8>,
     dst: Vec<u8>,
+    pub(super) zlib: Option<flate2::Decompress>,
 }
 
 impl DStorageScratch {
@@ -719,32 +821,35 @@ pub(super) fn execute_request_xbox(
 
     let dst_is_phys = opts.destination_is_physical_pages();
     let src_is_phys = opts.source_is_physical_pages();
-    let dst_io_len = if opts.zlib_decompress() || bcpack_mode.is_some() {
-        dst_len
-    } else {
-        src_len
-    };
-    if dst_is_phys {
-        // SAFETY: `destination.pages` is active when `dst_is_phys` is true.
-        let dst_array = unsafe { queued.req.destination.pages.destination_page_array };
-        refresh_physical_pages_at_submit(
-            dst_array,
-            queued.dst_page_offset,
-            dst_len,
-            dst_io_len,
-            &mut queued.dst_pages,
-        );
-    }
-    if src_is_phys {
-        // SAFETY: `source.pages` is active when `src_is_phys` is true.
-        let src_array = unsafe { queued.req.source.pages.source_page_array };
-        refresh_physical_pages_at_submit(
-            src_array,
-            queued.src_page_offset,
-            src_len,
-            src_len,
-            &mut queued.src_pages,
-        );
+    if !queued.pages_refreshed {
+        let dst_io_len = if opts.zlib_decompress() || bcpack_mode.is_some() {
+            dst_len
+        } else {
+            src_len
+        };
+        if dst_is_phys {
+            // SAFETY: `destination.pages` is active when `dst_is_phys` is true.
+            let dst_array = unsafe { queued.req.destination.pages.destination_page_array };
+            refresh_physical_pages_at_submit(
+                dst_array,
+                queued.dst_page_offset,
+                dst_len,
+                dst_io_len,
+                &mut queued.dst_pages,
+            );
+        }
+        if src_is_phys {
+            // SAFETY: `source.pages` is active when `src_is_phys` is true.
+            let src_array = unsafe { queued.req.source.pages.source_page_array };
+            refresh_physical_pages_at_submit(
+                src_array,
+                queued.src_page_offset,
+                src_len,
+                src_len,
+                &mut queued.src_pages,
+            );
+        }
+        queued.pages_refreshed = true;
     }
 
     if let Some(mode) = bcpack_mode {
@@ -857,7 +962,7 @@ pub(super) fn execute_request_xbox(
             if let Err(err) = read_physical_pages(src_pfns, queued.src_page_offset, compressed) {
                 return map_physical_io_error(err, false);
             }
-            return match decompress_zlib_into(compressed, dst_slice) {
+            return match decompress_zlib_into(compressed, dst_slice, &mut scratch.zlib) {
                 Ok(_) => DStorageRequestResult::OK,
                 Err(hr) => DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64),
             };
@@ -877,7 +982,7 @@ pub(super) fn execute_request_xbox(
                 // writable, and pinned for this decompression.
                 let dst_slice =
                     unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
-                match decompress_zlib_into(compressed, dst_slice) {
+                match decompress_zlib_into(compressed, dst_slice, &mut scratch.zlib) {
                     Ok(_) => DStorageRequestResult::OK,
                     Err(hr) => {
                         DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64)
@@ -929,7 +1034,7 @@ pub(super) fn execute_request_xbox(
                 // writable, pinned, and disjoint from `src_slice`.
                 let dst_slice =
                     unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
-                match decompress_zlib_into(src_slice, dst_slice) {
+                match decompress_zlib_into(src_slice, dst_slice, &mut scratch.zlib) {
                     Ok(_) => DStorageRequestResult::OK,
                     Err(hr) => {
                         DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64)
@@ -962,7 +1067,7 @@ pub(super) fn execute_request_xbox(
     }
 
     let decompressed = ensure_scratch_len(&mut scratch.dst, dst_len);
-    let written = match decompress_zlib_into(src_pinned.bytes, decompressed) {
+    let written = match decompress_zlib_into(src_pinned.bytes, decompressed, &mut scratch.zlib) {
         Ok(n) => n,
         Err(hr) => return DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64),
     };
