@@ -4007,7 +4007,9 @@ fn xbox_queue_slot31_abi_validation_coalescing_and_origin_gating() {
         calls: Mutex::new(Vec::new()),
         return_ok: false,
     });
-    xbox_q.set_xbox_vm_mapper(Some(fail_mapper));
+    xbox_q.set_xbox_vm_mapper(Some(
+        Arc::clone(&fail_mapper) as Arc<dyn XboxVirtualMemoryMapper>
+    ));
     assert_eq!(
         unsafe {
             slot31(
@@ -4021,6 +4023,113 @@ fn xbox_queue_slot31_abi_validation_coalescing_and_origin_gating() {
         },
         E_FAIL
     );
+    assert_eq!(
+        fail_mapper.calls.lock().unwrap().len(),
+        1,
+        "non-pin Failed outcome must fail closed on attempt 0 without retrying"
+    );
+}
+
+#[test]
+fn xbox_queue_slot31_overlapping_pin_retries_transient_and_fails_closed_on_permanent() {
+    use super::{
+        D3D12XboxPageMappingRange, D3D12XboxPageMappingRegion, XBOX_PAGE_MAPPING_OP_UNMAP,
+        XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX, new_command_queue_for_origin,
+    };
+    use crate::com::{E_FAIL, S_OK};
+    use crate::device::DeviceOrigin;
+    use crate::exports::{XboxPageMappingOp, XboxPageMappingOutcome, XboxVirtualMemoryMapper};
+    use crate::resource::UploadTracker;
+    use gantry_host_api::mock::MockHost;
+    use std::sync::{Arc, Mutex};
+
+    struct PinSequenceMapper {
+        pin_rejections_before_ok: Option<usize>,
+        attempts: Mutex<Vec<bool>>,
+    }
+
+    impl XboxVirtualMemoryMapper for PinSequenceMapper {
+        fn apply_page_mappings(&self, _ops: &[XboxPageMappingOp]) -> bool {
+            false
+        }
+
+        fn apply_page_mappings_attempt(
+            &self,
+            _ops: &[XboxPageMappingOp],
+            is_final_attempt: bool,
+        ) -> XboxPageMappingOutcome {
+            let mut attempts = self.attempts.lock().unwrap();
+            let idx = attempts.len();
+            attempts.push(is_final_attempt);
+            match self.pin_rejections_before_ok {
+                Some(n) if idx >= n => XboxPageMappingOutcome::Applied,
+                _ => XboxPageMappingOutcome::OverlappingPin,
+            }
+        }
+    }
+
+    let host: Arc<dyn gantry_host_api::HostGpu> = Arc::new(MockHost::new());
+    let tracker = Arc::new(UploadTracker::default());
+    let xbox_q = new_command_queue_for_origin(
+        host,
+        tracker,
+        D3D12_COMMAND_QUEUE_DESC::default(),
+        DeviceOrigin::Xbox,
+    );
+    let slot31 = unsafe {
+        (*xbox_q.vtbl).xbox_discovery.slots[XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX]
+            .update_page_mappings_x
+    };
+    let unmap_ranges = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_UNMAP,
+        phys_page_index: 0,
+        num_pages: 1,
+    }];
+    let unmap_region = [D3D12XboxPageMappingRegion {
+        va: 0x2000_0000,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: unmap_ranges.as_ptr(),
+    }];
+
+    // 1. Transient overlapping_pin clears after 3 rejections -> retries and succeeds with S_OK.
+    let transient = Arc::new(PinSequenceMapper {
+        pin_rejections_before_ok: Some(3),
+        attempts: Mutex::new(Vec::new()),
+    });
+    xbox_q.set_xbox_vm_mapper(Some(
+        Arc::clone(&transient) as Arc<dyn XboxVirtualMemoryMapper>
+    ));
+    assert_eq!(
+        unsafe { slot31(xbox_q.as_void_ptr(), 1, unmap_region.as_ptr(), 0, 0, 0) },
+        S_OK
+    );
+    assert_eq!(
+        transient.attempts.lock().unwrap().as_slice(),
+        &[false, false, false, false]
+    );
+
+    // 2. Permanent overlapping_pin exhausts bounded retries, marks only the final attempt, and
+    //    fails closed with E_FAIL.
+    let permanent = Arc::new(PinSequenceMapper {
+        pin_rejections_before_ok: None,
+        attempts: Mutex::new(Vec::new()),
+    });
+    xbox_q.set_xbox_vm_mapper(Some(
+        Arc::clone(&permanent) as Arc<dyn XboxVirtualMemoryMapper>
+    ));
+    assert_eq!(
+        unsafe { slot31(xbox_q.as_void_ptr(), 1, unmap_region.as_ptr(), 0, 0, 0) },
+        E_FAIL
+    );
+    let attempts = permanent.attempts.lock().unwrap();
+    assert!(
+        attempts.len() > 1 && attempts.len() <= 100,
+        "expected bounded retries, got {}",
+        attempts.len()
+    );
+    assert_eq!(attempts.last().copied(), Some(true));
+    assert!(attempts[..attempts.len() - 1].iter().all(|&f| !f));
 }
 
 #[test]

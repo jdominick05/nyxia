@@ -14,7 +14,7 @@ mod physical_backing_tests;
 #[cfg(test)]
 pub(super) use self::allocation::{GuestAllocation, PageState};
 pub(crate) use self::backing::PhysicalMapTargetOutcome;
-pub use self::backing::{BackingAlias, PhysicalPageMappingOp};
+pub use self::backing::{BackingAlias, PhysicalPageMappingOp, PhysicalPageMappingOutcome};
 #[cfg(test)]
 pub(super) use self::helpers::is_readable_win32_protection;
 #[cfg(test)]

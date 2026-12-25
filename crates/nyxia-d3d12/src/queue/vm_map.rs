@@ -4,10 +4,11 @@
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::sync::atomic::AtomicU32;
+use std::time::{Duration, Instant};
 
 use crate::com::{E_FAIL, E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
 use crate::device::DeviceOrigin;
-use crate::exports::{BackingAlias, XboxPageMappingOp};
+use crate::exports::{BackingAlias, XboxPageMappingOp, XboxPageMappingOutcome};
 
 use super::diag::{claim_queue_trace_slot, emit_queue_diag_line};
 use super::{
@@ -18,6 +19,18 @@ use super::{
 
 /// Process-wide cap on `NYXIA_TRACE_D3D12`-gated slot-31 trace lines.
 const QUEUE_UPDATE_PAGE_MAPPINGS_X_TRACE_CAP: u32 = 64;
+
+/// Maximum attempts for `UpdatePageMappingsX` when `apply_page_mappings_attempt` rejects due to a
+/// transient overlapping guest-memory pin (for example, a concurrent UMA auto-import ABA check or
+/// transient snapshot pin).
+const UPDATE_PAGE_MAPPINGS_MAX_ATTEMPTS: usize = 100;
+
+/// Fast spin-yield attempts before falling back to short sleeps under scheduler contention.
+const UPDATE_PAGE_MAPPINGS_YIELD_ATTEMPTS: usize = 64;
+
+/// Wall-clock cap for the sleep backoff phase so a genuinely retained permanent pin still fails
+/// closed promptly even on platforms with coarse sleep timer ticks.
+const UPDATE_PAGE_MAPPINGS_MAX_RETRY_WAIT: Duration = Duration::from_millis(50);
 
 static QUEUE_UPDATE_PAGE_MAPPINGS_X_TRACE_STATE: AtomicU32 = AtomicU32::new(0);
 
@@ -298,12 +311,38 @@ pub(super) unsafe extern "win64" fn xbox_queue_update_page_mappings_x(
         trace_update_page_mappings_x(num_regions, ops.len(), backing_page_count, flags, E_NOTIMPL);
         return E_NOTIMPL;
     };
-    prepare_page_mapping_ops(&obj.state, &ops);
-    let hr = if mapper.apply_page_mappings(&ops) {
-        S_OK
-    } else {
-        E_FAIL
-    };
+    let mut hr = E_FAIL;
+    let mut retry_start: Option<Instant> = None;
+    for attempt in 0..UPDATE_PAGE_MAPPINGS_MAX_ATTEMPTS {
+        let time_exhausted = retry_start
+            .is_some_and(|start| start.elapsed() >= UPDATE_PAGE_MAPPINGS_MAX_RETRY_WAIT);
+        let is_final_attempt = attempt + 1 == UPDATE_PAGE_MAPPINGS_MAX_ATTEMPTS || time_exhausted;
+        // Re-run preparation on every attempt so any slab imported onto a non-aliased range
+        // during a retry window is evicted before re-applying.
+        prepare_page_mapping_ops(&obj.state, &ops);
+        match mapper.apply_page_mappings_attempt(&ops, is_final_attempt) {
+            XboxPageMappingOutcome::Applied => {
+                hr = S_OK;
+                break;
+            }
+            XboxPageMappingOutcome::Failed => {
+                hr = E_FAIL;
+                break;
+            }
+            XboxPageMappingOutcome::OverlappingPin => {
+                if is_final_attempt {
+                    hr = E_FAIL;
+                    break;
+                }
+                if attempt < UPDATE_PAGE_MAPPINGS_YIELD_ATTEMPTS {
+                    std::thread::yield_now();
+                } else {
+                    retry_start.get_or_insert_with(Instant::now);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
     trace_update_page_mappings_x(num_regions, ops.len(), backing_page_count, flags, hr);
     hr
 }

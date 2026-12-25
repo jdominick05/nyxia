@@ -14,9 +14,12 @@ use nyxia_d3d12::{
     BackingAlias, BackingAliasResolver, D3D12RuntimeContext, EventSignalerCallback, FrameSink,
     GuestAllocationOutcome, GuestMemoryPin, GuestMemoryPinner, GuestResourceAllocator,
     GuestVirtualAllocation, NativeSwapchainPresenter, SessionHostGpu,
-    VirtualAllocationQueryCallback, XboxPageMappingOp, XboxVirtualMemoryMapper,
+    VirtualAllocationQueryCallback, XboxPageMappingOp, XboxPageMappingOutcome,
+    XboxVirtualMemoryMapper,
 };
-use nyxia_hle::kernel::{BackingAlias as HleBackingAlias, PhysicalPageMappingOp};
+use nyxia_hle::kernel::{
+    BackingAlias as HleBackingAlias, PhysicalPageMappingOp, PhysicalPageMappingOutcome,
+};
 use nyxia_hle::{
     KernelContext, XMemTitleHookAllocOutcome, xmem_alloc_through_title_hooks, xmem_free_guest,
 };
@@ -109,10 +112,9 @@ struct KernelXboxVirtualMemoryMapper {
     kernel: Arc<KernelContext>,
 }
 
-impl XboxVirtualMemoryMapper for KernelXboxVirtualMemoryMapper {
-    fn apply_page_mappings(&self, ops: &[XboxPageMappingOp]) -> bool {
-        let hle_ops: Vec<PhysicalPageMappingOp> = ops
-            .iter()
+impl KernelXboxVirtualMemoryMapper {
+    fn to_hle_ops(ops: &[XboxPageMappingOp]) -> Vec<PhysicalPageMappingOp> {
+        ops.iter()
             .map(|&op| match op {
                 XboxPageMappingOp::Map {
                     dest_va,
@@ -127,8 +129,30 @@ impl XboxVirtualMemoryMapper for KernelXboxVirtualMemoryMapper {
                     PhysicalPageMappingOp::Unmap { dest_va, byte_len }
                 }
             })
-            .collect();
+            .collect()
+    }
+}
+
+impl XboxVirtualMemoryMapper for KernelXboxVirtualMemoryMapper {
+    fn apply_page_mappings(&self, ops: &[XboxPageMappingOp]) -> bool {
+        let hle_ops = Self::to_hle_ops(ops);
         self.kernel.apply_xbox_page_mappings(&hle_ops)
+    }
+
+    fn apply_page_mappings_attempt(
+        &self,
+        ops: &[XboxPageMappingOp],
+        is_final_attempt: bool,
+    ) -> XboxPageMappingOutcome {
+        let hle_ops = Self::to_hle_ops(ops);
+        match self
+            .kernel
+            .apply_xbox_page_mappings_attempt(&hle_ops, is_final_attempt)
+        {
+            PhysicalPageMappingOutcome::Applied => XboxPageMappingOutcome::Applied,
+            PhysicalPageMappingOutcome::OverlappingPin => XboxPageMappingOutcome::OverlappingPin,
+            PhysicalPageMappingOutcome::Failed => XboxPageMappingOutcome::Failed,
+        }
     }
 }
 

@@ -8,7 +8,9 @@ use crate::kernel::{
 };
 
 use super::allocation::PageState;
-use super::backing::{BackingAlias, PhysicalMapTargetOutcome, PhysicalPageMappingOp};
+use super::backing::{
+    BackingAlias, PhysicalMapTargetOutcome, PhysicalPageMappingOp, PhysicalPageMappingOutcome,
+};
 use super::state::VirtualMemoryState;
 
 impl KernelContext {
@@ -237,8 +239,22 @@ impl KernelContext {
     /// `virtual_memory` write lock before any OS mapping mutation occurs, so a failing trailing
     /// operation leaves all prior mappings untouched.
     pub fn apply_xbox_page_mappings(&self, ops: &[PhysicalPageMappingOp]) -> bool {
+        self.apply_xbox_page_mappings_attempt(ops, true) == PhysicalPageMappingOutcome::Applied
+    }
+
+    /// Atomically validate and apply a batch of Xbox GPU virtual-memory page mapping operations,
+    /// distinguishing phase-1 [`PhysicalPageMappingOutcome::OverlappingPin`] rejections from
+    /// non-retryable failures.
+    ///
+    /// When `trace_overlapping_pin` is `false`, transient `overlapping_pin` rejections skip
+    /// emitting a capped HLE trace line so bounded retry callers only trace once on exhaustion.
+    pub fn apply_xbox_page_mappings_attempt(
+        &self,
+        ops: &[PhysicalPageMappingOp],
+        trace_overlapping_pin: bool,
+    ) -> PhysicalPageMappingOutcome {
         if ops.is_empty() {
-            return true;
+            return PhysicalPageMappingOutcome::Applied;
         }
         enum PreparedOp {
             Map {
@@ -286,7 +302,7 @@ impl KernelContext {
                             byte_len,
                             "invalid_param",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     };
                     if dest == 0
                         || backing == 0
@@ -303,7 +319,7 @@ impl KernelContext {
                             byte_len,
                             "invalid_param",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     }
                     let (Some(dest_end), Some(_)) =
                         (dest.checked_add(total_len), backing.checked_add(total_len))
@@ -316,18 +332,20 @@ impl KernelContext {
                             byte_len,
                             "invalid_param",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     };
                     if guard.has_overlapping_pin(dest, dest_end) {
                         set_last_error(ERROR_INVALID_ADDRESS);
-                        trace_xbox_page_mapping_rejected(
-                            op_idx,
-                            op_count,
-                            "map",
-                            byte_len,
-                            "overlapping_pin",
-                        );
-                        return false;
+                        if trace_overlapping_pin {
+                            trace_xbox_page_mapping_rejected(
+                                op_idx,
+                                op_count,
+                                "map",
+                                byte_len,
+                                "overlapping_pin",
+                            );
+                        }
+                        return PhysicalPageMappingOutcome::OverlappingPin;
                     }
                     let (dest_base, reservation_base, page_size) =
                         match lookup_physical_dest(&guard, dest, total_len) {
@@ -337,7 +355,7 @@ impl KernelContext {
                                 trace_xbox_page_mapping_rejected(
                                     op_idx, op_count, "map", byte_len, reason,
                                 );
-                                return false;
+                                return PhysicalPageMappingOutcome::Failed;
                             }
                         };
                     let Some(src) = guard.find_containing(backing, total_len) else {
@@ -349,7 +367,7 @@ impl KernelContext {
                             byte_len,
                             "backing_not_found",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     };
                     let src_rel = backing - src.region.base();
                     let Some(runs) = src.resolve_physical_subrange(src_rel, total_len) else {
@@ -361,7 +379,7 @@ impl KernelContext {
                             byte_len,
                             "backing_subrange_missing",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     };
                     prepared.push(PreparedOp::Map {
                         dest_base,
@@ -385,7 +403,7 @@ impl KernelContext {
                             byte_len,
                             "invalid_param",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     };
                     if dest == 0
                         || total_len == 0
@@ -400,7 +418,7 @@ impl KernelContext {
                             byte_len,
                             "invalid_param",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     }
                     let Some(dest_end) = dest.checked_add(total_len) else {
                         set_last_error(ERROR_INVALID_PARAMETER);
@@ -411,18 +429,20 @@ impl KernelContext {
                             byte_len,
                             "invalid_param",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     };
                     if guard.has_overlapping_pin(dest, dest_end) {
                         set_last_error(ERROR_INVALID_ADDRESS);
-                        trace_xbox_page_mapping_rejected(
-                            op_idx,
-                            op_count,
-                            "unmap",
-                            byte_len,
-                            "overlapping_pin",
-                        );
-                        return false;
+                        if trace_overlapping_pin {
+                            trace_xbox_page_mapping_rejected(
+                                op_idx,
+                                op_count,
+                                "unmap",
+                                byte_len,
+                                "overlapping_pin",
+                            );
+                        }
+                        return PhysicalPageMappingOutcome::OverlappingPin;
                     }
                     let (dest_base, reservation_base, page_size) =
                         match lookup_physical_dest(&guard, dest, total_len) {
@@ -432,7 +452,7 @@ impl KernelContext {
                                 trace_xbox_page_mapping_rejected(
                                     op_idx, op_count, "unmap", byte_len, reason,
                                 );
-                                return false;
+                                return PhysicalPageMappingOutcome::Failed;
                             }
                         };
                     prepared.push(PreparedOp::Unmap {
@@ -466,7 +486,7 @@ impl KernelContext {
                             total_len as u64,
                             "reservation_missing",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     };
                     let host_offset = (dest_base - reservation_base) + rel_offset;
                     let host_runs: Vec<PhysicalMapping> = runs
@@ -491,7 +511,7 @@ impl KernelContext {
                             total_len as u64,
                             "os_map_err",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     }
                     let Some(alloc) = guard.allocations.get_mut(&dest_base) else {
                         set_last_error(ERROR_INVALID_ADDRESS);
@@ -502,7 +522,7 @@ impl KernelContext {
                             total_len as u64,
                             "dest_alloc_missing",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     };
                     let first_idx = rel_offset / page_size;
                     let last_idx = (rel_offset + total_len) / page_size;
@@ -546,7 +566,7 @@ impl KernelContext {
                             total_len as u64,
                             "reservation_missing",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     };
                     let host_offset = (dest_base - reservation_base) + rel_offset;
                     if self
@@ -562,7 +582,7 @@ impl KernelContext {
                             total_len as u64,
                             "os_unmap_err",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     }
                     let Some(alloc) = guard.allocations.get_mut(&dest_base) else {
                         set_last_error(ERROR_INVALID_ADDRESS);
@@ -573,7 +593,7 @@ impl KernelContext {
                             total_len as u64,
                             "dest_alloc_missing",
                         );
-                        return false;
+                        return PhysicalPageMappingOutcome::Failed;
                     };
                     let first_idx = rel_offset / page_size;
                     let last_idx = (rel_offset + total_len) / page_size;
@@ -586,7 +606,7 @@ impl KernelContext {
             }
         }
         set_last_error(ERROR_SUCCESS);
-        true
+        PhysicalPageMappingOutcome::Applied
     }
 }
 
