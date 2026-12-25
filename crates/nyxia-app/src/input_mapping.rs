@@ -464,7 +464,7 @@ pub const fn reserved_hotkey_reason(
     release_shortcut: MouseReleaseShortcut,
 ) -> Option<&'static str> {
     match key {
-        BindableKey::F3 => Some("Perf HUD (F3)"),
+        BindableKey::F3 => Some("Performance HUD (F3)"),
         BindableKey::F11 => Some("Fullscreen (F11)"),
         BindableKey::F12 => Some("Screenshot (F12)"),
         BindableKey::F10 if matches!(release_shortcut, MouseReleaseShortcut::F10) => {
@@ -485,9 +485,9 @@ pub const fn contextual_hotkey_note(
     release_shortcut: MouseReleaseShortcut,
 ) -> Option<&'static str> {
     match key {
-        BindableKey::Tab => Some("Shift+Tab opens overlay"),
+        BindableKey::Tab => Some("Shift+Tab opens the overlay"),
         BindableKey::Enter => Some("Alt+Enter toggles fullscreen"),
-        BindableKey::Escape => Some("Closes overlay when open"),
+        BindableKey::Escape => Some("Closes the overlay when open"),
         BindableKey::Num0
         | BindableKey::Num1
         | BindableKey::Num2
@@ -497,7 +497,7 @@ pub const fn contextual_hotkey_note(
         | BindableKey::Num6
         | BindableKey::Num7
         | BindableKey::Num8
-        | BindableKey::Num9 => Some("Switches page in Bench mode"),
+        | BindableKey::Num9 => Some("Switches pages in benchmark mode"),
         BindableKey::ControlLeft
         | BindableKey::ControlRight
         | BindableKey::AltLeft

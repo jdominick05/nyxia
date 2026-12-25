@@ -5,7 +5,7 @@ use nyxia_vfs::{TitleVfs, VfsNodeKind};
 
 use super::NyxiaApp;
 use crate::artwork;
-use crate::library::{self, LibraryEntry, format_iec_bytes};
+use crate::library::{self, LibraryEntry, format_count, format_iec_bytes};
 use crate::theme::{self, AnimatedButton, ButtonVariant, ThemePalette};
 
 impl NyxiaApp {
@@ -83,7 +83,7 @@ impl NyxiaApp {
                                     ui.label("Kind");
                                     ui.label(entry.kind.badge_label());
                                     ui.end_row();
-                                    ui.label("Logical / On-Disk");
+                                    ui.label("Logical / on-disk");
                                     ui.label(format!(
                                         "{} / {} ({:.1}% saved)",
                                         format_iec_bytes(entry.logical_bytes),
@@ -91,10 +91,11 @@ impl NyxiaApp {
                                         entry.space_saved_pct()
                                     ));
                                     ui.end_row();
-                                    ui.label("Files / Dirs");
+                                    ui.label("Files / folders");
                                     ui.label(format!(
-                                        "{} files / {} dirs",
-                                        entry.file_count, entry.dir_count
+                                        "{} / {}",
+                                        format_count(entry.file_count, "file", "files"),
+                                        format_count(entry.dir_count, "folder", "folders")
                                     ));
                                     ui.end_row();
                                     ui.label("Chunks (Z/R/0/P)");
@@ -107,7 +108,7 @@ impl NyxiaApp {
                                         entry.parent_ref_chunks
                                     ));
                                     ui.end_row();
-                                    ui.label("BLAKE3 Root");
+                                    ui.label("BLAKE3 root");
                                     ui.label(
                                         RichText::new(&entry.root_hash_hex)
                                             .size(10.5)
@@ -125,7 +126,7 @@ impl NyxiaApp {
                     // Interactive Virtual File Browser (TitleVfs::read_dir)
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Virtual File Browser")
+                            RichText::new("Virtual file browser")
                                 .size(13.0)
                                 .strong()
                                 .color(palette.text_primary),
@@ -164,7 +165,7 @@ impl NyxiaApp {
                                 );
                             } else if self.inspect_vfs_entries.is_empty() {
                                 ui.label(
-                                    RichText::new("(Empty directory)")
+                                    RichText::new("(Empty folder)")
                                         .size(12.0)
                                         .color(palette.text_muted),
                                 );
@@ -236,7 +237,7 @@ impl NyxiaApp {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .add(theme::animated_button("Set Art...", palette))
+                            .add(theme::animated_button("Set cover art...", palette))
                             .clicked()
                         {
                             modal_set_art = Some(entry.clone());
@@ -244,7 +245,7 @@ impl NyxiaApp {
                         if ui
                             .add_enabled(
                                 !self.jobs.is_art_fetching(),
-                                theme::animated_button("Fetch Online Art", palette),
+                                theme::animated_button("Fetch cover art", palette),
                             )
                             .clicked()
                         {

@@ -59,9 +59,9 @@ impl NyxiaApp {
             return;
         }
         let message = if self.active_tab == Tab::Packer {
-            "Drop folder or .szvd file to populate Packer input"
+            "Drop a folder or .szvd archive to populate the Packer input"
         } else {
-            "Drop .szvd files or title folders to add to Nyxia Library"
+            "Drop .szvd archives or title folders to add them to the Nyxia library"
         };
         egui::Area::new(egui::Id::unique("nyxia_drop_overlay"))
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 18.0))
