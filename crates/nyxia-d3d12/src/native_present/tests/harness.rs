@@ -83,6 +83,7 @@ pub(super) struct StubSwapchainHost {
     pub(super) created_view_formats: Mutex<Vec<Format>>,
     pub(super) created_texture_formats: Mutex<Vec<Format>>,
     pub(super) recorded_barriers: Mutex<Vec<(TextureId, ResourceState, ResourceState)>>,
+    pub(super) recorded_texture_copies: Mutex<Vec<(TextureId, TextureId)>>,
     pub(super) recorded_render_pass_loads: Mutex<Vec<LoadOp>>,
     pub(super) recorded_blend_states: Mutex<Vec<BlendState>>,
     pub(super) recorded_viewports: Mutex<Vec<Viewport>>,
@@ -176,6 +177,7 @@ impl StubSwapchainHost {
             created_view_formats: Mutex::new(Vec::new()),
             created_texture_formats: Mutex::new(Vec::new()),
             recorded_barriers: Mutex::new(Vec::new()),
+            recorded_texture_copies: Mutex::new(Vec::new()),
             recorded_render_pass_loads: Mutex::new(Vec::new()),
             recorded_blend_states: Mutex::new(Vec::new()),
             recorded_viewports: Mutex::new(Vec::new()),
@@ -420,6 +422,10 @@ impl HostGpu for StubSwapchainHost {
     }
     fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
         self.copy_texture_calls.fetch_add(1, Ordering::AcqRel);
+        self.recorded_texture_copies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((copy.src.texture, copy.dst.texture));
         self.mock.copy_texture(list, copy)
     }
     fn copy_buffer_to_texture(

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use gantry_host_api::HostGpu;
 use gantry_host_api::command::{
@@ -95,7 +96,9 @@ fn overlay_uploads_only_on_generation_change_and_direct_copy_uses_load_pass() {
             ResourceState::Common,
         )
         .expect("frame 1 direct copy + 2 overlays");
-    assert_eq!(host.copy_texture_calls.load(Ordering::Acquire), 2);
+    // Frame 1 with staged overlays also captures the initial presenter-owned retained frame
+    // from the acquired swapchain image before overlay draws (+2 copy_texture calls total).
+    assert_eq!(host.copy_texture_calls.load(Ordering::Acquire), 3);
     assert_eq!(host.copy_buffer_to_texture_calls.load(Ordering::Acquire), 2);
     assert_eq!(host.draw_calls.load(Ordering::Acquire), 2);
     assert_eq!(host.map_calls.load(Ordering::Acquire), 1);
@@ -108,8 +111,14 @@ fn overlay_uploads_only_on_generation_change_and_direct_copy_uses_load_pass() {
         assert!(
             barriers
                 .iter()
-                .any(|&(_, b, a)| b == ResourceState::CopyDest && a == ResourceState::RenderTarget),
-            "direct copy with overlays must transition swapchain CopyDest -> RenderTarget"
+                .any(|&(_, b, a)| b == ResourceState::CopyDest && a == ResourceState::CopySource),
+            "direct copy refreshing retained frame must transition swapchain CopyDest -> CopySource"
+        );
+        assert!(
+            barriers.iter().any(
+                |&(_, b, a)| b == ResourceState::CopySource && a == ResourceState::RenderTarget
+            ),
+            "direct copy refreshing retained frame must transition swapchain CopySource -> RenderTarget"
         );
         assert!(
             barriers
@@ -139,7 +148,9 @@ fn overlay_uploads_only_on_generation_change_and_direct_copy_uses_load_pass() {
         );
     }
 
-    // Frame 2: unchanged generations -> ZERO new map/copy_buffer_to_texture, still draws both.
+    // Frame 2: unchanged generations within 250 ms -> ZERO new map/copy_buffer_to_texture,
+    // retained refresh is throttled (direct CopyDest -> RenderTarget), still draws both.
+    host.recorded_barriers.lock().unwrap().clear();
     presenter
         .present_texture(
             src_copy,
@@ -149,9 +160,19 @@ fn overlay_uploads_only_on_generation_change_and_direct_copy_uses_load_pass() {
             ResourceState::Common,
         )
         .expect("frame 2 unchanged generations");
+    assert_eq!(host.copy_texture_calls.load(Ordering::Acquire), 4);
     assert_eq!(host.copy_buffer_to_texture_calls.load(Ordering::Acquire), 2);
     assert_eq!(host.map_calls.load(Ordering::Acquire), 1);
     assert_eq!(host.draw_calls.load(Ordering::Acquire), 4);
+    {
+        let barriers = host.recorded_barriers.lock().unwrap();
+        assert!(
+            barriers
+                .iter()
+                .any(|&(_, b, a)| b == ResourceState::CopyDest && a == ResourceState::RenderTarget),
+            "throttled direct copy with overlays must transition swapchain CopyDest -> RenderTarget"
+        );
+    }
 
     // Frame 3: bump only slot 1's generation -> only 1 buffer-to-texture upload.
     let pill_gen11 = make_overlay_layer(16, 640, 240, 64, [12, 16, 22, 150], 11);
@@ -705,4 +726,271 @@ fn vk_overlay_compositor_blends_straight_alpha_with_zero_validation_errors() {
         val_before,
         "live Vulkan overlay compositor produced validation errors"
     );
+}
+
+#[test]
+fn represent_last_frame_emits_bumped_overlay_without_touching_guest_source_and_throttles_refresh() {
+    let host = StubSwapchainHost::new(true);
+    let presenter = NativeSwapchainPresenter::new(
+        host.clone(),
+        SurfaceTarget::win32(0x1000, 0x2000),
+        1280,
+        720,
+        PresentMode::Fifo,
+    )
+    .expect("create presenter");
+    let src = make_src_tex(&host, 1280, 720, Format::B8G8R8A8Unorm, true);
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+
+    // 1) Normal gameplay with NO staged overlays -> zero retained copy texture allocated.
+    let live_before = host.live_textures.load(Ordering::Acquire);
+    presenter
+        .present_texture_with_barrier_flag_at(
+            src,
+            1280,
+            720,
+            Format::B8G8R8A8Unorm,
+            ResourceState::Common,
+            t0,
+        )
+        .expect("present without overlays");
+    assert_eq!(host.copy_texture_calls.load(Ordering::Acquire), 1);
+    assert_eq!(host.live_textures.load(Ordering::Acquire), live_before);
+
+    // 2) Stage compilation pill gen 1 -> first present refreshes retained copy from the acquired
+    //    swapchain image (before overlay draws).
+    host.recorded_texture_copies.lock().unwrap().clear();
+    let pill_gen1 = make_overlay_layer(16, 640, 240, 64, [12, 16, 22, 208], 1);
+    presenter.set_overlay_layers(vec![pill_gen1]);
+    presenter
+        .present_texture_with_barrier_flag_at(
+            src,
+            1280,
+            720,
+            Format::B8G8R8A8Unorm,
+            ResourceState::Common,
+            t0 + ms(16),
+        )
+        .expect("present with overlay gen 1");
+    let copies = host.recorded_texture_copies.lock().unwrap().clone();
+    assert_eq!(
+        copies.len(),
+        2,
+        "expected guest->swapchain and swapchain->retained"
+    );
+    assert_eq!(copies[0].0, src);
+    let swapchain_img = copies[0].1;
+    assert_eq!(copies[1].0, swapchain_img);
+    let retained_tex = copies[1].1;
+    assert_ne!(retained_tex, src);
+    assert_ne!(retained_tex, swapchain_img);
+    assert_eq!(host.copy_buffer_to_texture_calls.load(Ordering::Acquire), 1);
+
+    // 3) Within 250 ms -> retained refresh is throttled (only 1 copy: guest->swapchain).
+    host.recorded_texture_copies.lock().unwrap().clear();
+    presenter
+        .present_texture_with_barrier_flag_at(
+            src,
+            1280,
+            720,
+            Format::B8G8R8A8Unorm,
+            ResourceState::Common,
+            t0 + ms(200),
+        )
+        .expect("throttled present");
+    assert_eq!(host.recorded_texture_copies.lock().unwrap().len(), 1);
+
+    // 4) At >= 250 ms -> retained refresh fires again (reusing the same retained texture).
+    host.recorded_texture_copies.lock().unwrap().clear();
+    presenter
+        .present_texture_with_barrier_flag_at(
+            src,
+            1280,
+            720,
+            Format::B8G8R8A8Unorm,
+            ResourceState::Common,
+            t0 + ms(266),
+        )
+        .expect("refreshed present at >= 250ms");
+    let refreshed = host.recorded_texture_copies.lock().unwrap().clone();
+    assert_eq!(refreshed.len(), 2);
+    assert_eq!(
+        refreshed[1].1, retained_tex,
+        "retained texture should be reused"
+    );
+
+    // 5) Destroy the guest source texture completely to prove represent_last_frame() never touches
+    //    or depends on guest-owned resources during a Present stall.
+    host.destroy_texture(src);
+    let presents_before = host.present_calls.load(Ordering::Acquire);
+    let uploads_before = host.copy_buffer_to_texture_calls.load(Ordering::Acquire);
+    let draws_before = host.draw_calls.load(Ordering::Acquire);
+    host.recorded_texture_copies.lock().unwrap().clear();
+    host.recorded_render_pass_loads.lock().unwrap().clear();
+
+    let pill_gen2 = make_overlay_layer(16, 640, 240, 64, [16, 185, 129, 224], 2);
+    presenter.set_overlay_layers(vec![pill_gen2]);
+    let res = presenter
+        .represent_last_frame()
+        .expect("represent_last_frame with bumped pill generation");
+    assert!(!res.out_of_date);
+    assert_eq!(
+        host.present_calls.load(Ordering::Acquire),
+        presents_before + 1
+    );
+    assert_eq!(
+        host.copy_buffer_to_texture_calls.load(Ordering::Acquire),
+        uploads_before + 1,
+        "bumped overlay generation must upload on represent_last_frame"
+    );
+    assert_eq!(
+        host.draw_calls.load(Ordering::Acquire),
+        draws_before + 1,
+        "represent_last_frame must draw staged overlay layer"
+    );
+    assert_eq!(
+        host.recorded_render_pass_loads.lock().unwrap().as_slice(),
+        &[LoadOp::Load]
+    );
+    let rep_copies = host.recorded_texture_copies.lock().unwrap().clone();
+    assert_eq!(rep_copies.len(), 1);
+    assert_eq!(
+        rep_copies[0].0, retained_tex,
+        "represent_last_frame must copy from presenter-owned retained texture"
+    );
+    assert_ne!(rep_copies[0].0, src);
+
+    // 6) Blit path refresh (>= 250 ms later) splits into Clear (guest blit) -> copy to retained ->
+    //    Load (overlay draw) so the retained frame never bakes in the pill.
+    let src_blit = make_src_tex(&host, 1920, 1080, Format::R8G8B8A8Unorm, true);
+    host.recorded_texture_copies.lock().unwrap().clear();
+    host.recorded_render_pass_loads.lock().unwrap().clear();
+    presenter
+        .present_texture_with_barrier_flag_at(
+            src_blit,
+            1920,
+            1080,
+            Format::R8G8B8A8Unorm,
+            ResourceState::Common,
+            t0 + ms(600),
+        )
+        .expect("blit path retained refresh");
+    assert_eq!(
+        host.recorded_render_pass_loads.lock().unwrap().as_slice(),
+        &[LoadOp::Clear, LoadOp::Load],
+        "blit refresh must separate guest Clear pass from overlay Load pass around retained copy"
+    );
+    let blit_copies = host.recorded_texture_copies.lock().unwrap().clone();
+    assert_eq!(blit_copies.len(), 1);
+    assert_eq!(blit_copies[0].1, retained_tex);
+    assert_eq!(host.wait_idle_calls.load(Ordering::Acquire), 0);
+
+    host.destroy_texture(src_blit);
+    drop(presenter);
+    assert_eq!(host.live_textures.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_views.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_buffers.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_pipelines.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_root_sigs.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_heaps.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn represent_last_frame_pre_first_frame_clears_black_and_resize_invalidates_retained_copy() {
+    let host = StubSwapchainHost::new(true);
+    let presenter = NativeSwapchainPresenter::new(
+        host.clone(),
+        SurfaceTarget::win32(0x1000, 0x2000),
+        1280,
+        720,
+        PresentMode::Fifo,
+    )
+    .expect("create presenter");
+
+    // 1) Pre-first-frame compilation backdrop: no retained frame yet -> clears swapchain image to
+    //    black, uploads + draws staged overlay, and presents with zero texture copies.
+    let pill_gen1 = make_overlay_layer(16, 640, 240, 64, [12, 16, 22, 208], 1);
+    presenter.set_overlay_layers(vec![pill_gen1]);
+    let res = presenter
+        .represent_last_frame()
+        .expect("pre-first-frame represent");
+    assert!(!res.out_of_date);
+    assert_eq!(host.present_calls.load(Ordering::Acquire), 1);
+    assert_eq!(host.copy_texture_calls.load(Ordering::Acquire), 0);
+    assert_eq!(host.copy_buffer_to_texture_calls.load(Ordering::Acquire), 1);
+    assert_eq!(host.draw_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        host.recorded_render_pass_loads.lock().unwrap().as_slice(),
+        &[LoadOp::Clear]
+    );
+
+    // 2) Normal guest present captures a retained copy (allocates 1 retained texture).
+    let src = make_src_tex(&host, 1280, 720, Format::B8G8R8A8Unorm, true);
+    let live_before_retain = host.live_textures.load(Ordering::Acquire);
+    presenter
+        .present_texture(src, 1280, 720, Format::B8G8R8A8Unorm, ResourceState::Common)
+        .expect("guest present captures retained copy");
+    assert_eq!(
+        host.live_textures.load(Ordering::Acquire),
+        live_before_retain + 1
+    );
+
+    // 3) Swapchain resize invalidates and destroys the retained copy; subsequent
+    //    represent_last_frame() falls back cleanly to black clear + updated overlay draw.
+    host.recorded_render_pass_loads.lock().unwrap().clear();
+    let copies_before_resize = host.copy_texture_calls.load(Ordering::Acquire);
+    presenter.request_resize(1920, 1080);
+    let pill_gen2 = make_overlay_layer(16, 1000, 240, 64, [16, 185, 129, 224], 2);
+    presenter.set_overlay_layers(vec![pill_gen2]);
+    let res = presenter
+        .represent_last_frame()
+        .expect("represent after resize");
+    assert!(!res.out_of_date);
+    assert_eq!(presenter.info().width, 1920);
+    assert_eq!(presenter.info().height, 1080);
+    assert_eq!(
+        host.live_textures.load(Ordering::Acquire),
+        live_before_retain,
+        "resize must destroy invalidated retained frame texture"
+    );
+    assert_eq!(
+        host.copy_texture_calls.load(Ordering::Acquire),
+        copies_before_resize,
+        "post-resize represent without a new guest Present must clear instead of copying stale frame"
+    );
+    assert_eq!(
+        host.recorded_render_pass_loads.lock().unwrap().as_slice(),
+        &[LoadOp::Clear]
+    );
+    assert_eq!(host.copy_buffer_to_texture_calls.load(Ordering::Acquire), 2);
+
+    // 4) OutOfDate on acquire recovers safely without poisoning subsequent presents, and
+    //    minimized (0x0) returns out_of_date cleanly without wedging.
+    host.next_acquire_out_of_date.store(true, Ordering::Release);
+    let res = presenter
+        .represent_last_frame()
+        .expect("represent recovers from OutOfDate");
+    assert!(!res.out_of_date);
+
+    presenter.request_resize(0, 0);
+    let min_res = presenter
+        .represent_last_frame()
+        .expect("represent while minimized");
+    assert!(min_res.out_of_date);
+
+    presenter.request_resize(1280, 720);
+    let restored = presenter
+        .present_texture(src, 1280, 720, Format::B8G8R8A8Unorm, ResourceState::Common)
+        .expect("normal guest present succeeds after represent + minimize");
+    assert!(!restored.out_of_date);
+
+    host.destroy_texture(src);
+    drop(presenter);
+    assert_eq!(host.live_textures.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_views.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_buffers.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_pipelines.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_root_sigs.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_heaps.load(Ordering::Acquire), 0);
 }

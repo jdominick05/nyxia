@@ -17,6 +17,14 @@ pub(crate) const COMPILATION_PILL_FADE_DURATION: Duration = Duration::from_milli
 /// Rolling window retained for guest-PSO preparation throughput (`PSOs/s`).
 pub(crate) const PIPELINE_RATE_WINDOW: Duration = Duration::from_secs(3);
 
+/// Minimum elapsed time since the last guest `Present` advance before the app triggers a
+/// presenter-side native overlay re-present to keep the compilation pill visibly live.
+pub(crate) const NATIVE_OVERLAY_REPRESENT_STALL_THRESHOLD: Duration = Duration::from_millis(250);
+
+/// Minimum interval between consecutive presenter-side native overlay re-presents during a guest
+/// `Present` stall (bounded to at most 4 Hz).
+pub(crate) const NATIVE_OVERLAY_REPRESENT_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Minimum elapsed span required before reporting a rolling `PSOs/s` throughput value,
 /// guarding against zero or sub-frame jitter spikes.
 const PIPELINE_RATE_MIN_ELAPSED: Duration = Duration::from_millis(100);
@@ -264,6 +272,14 @@ impl StartupPipelineTracker {
             .map(|t| now.saturating_duration_since(t))
     }
 
+    /// Elapsed duration since `frames_presented` last increased, or `None` if no guest `Present`
+    /// has advanced yet this session.
+    #[must_use]
+    pub(crate) fn time_since_last_frame_advance(&self, now: Instant) -> Option<Duration> {
+        self.last_frame_advance_at
+            .map(|t| now.saturating_duration_since(t))
+    }
+
     /// Record `(frames_presented, host pipeline_count, global pso_created_count, in_flight_compiles)`
     /// at every frame count and return `true` while the *startup* compilation burst should keep
     /// the progress screen visible.
@@ -426,4 +442,36 @@ pub(crate) fn compilation_pill_visible(
     pill: Option<CompilationPillState>,
 ) -> bool {
     show_compilation_indicator && !startup_screen_visible && pill.is_some()
+}
+
+/// Pure gating decision for whether the game window should trigger a presenter-side
+/// `represent_native_overlay()` repaint to keep the native compilation pill visibly live while
+/// guest `Present` calls are stalled.
+///
+/// Returns `true` only when:
+/// - the window is not closing (`!closing`),
+/// - the native Vulkan swapchain surface is shown (`show_native_surface`),
+/// - the compilation pill is visible (`compilation_pill_visible`),
+/// - no guest `Present` has advanced within [`NATIVE_OVERLAY_REPRESENT_STALL_THRESHOLD`]
+///   (`frame_stall` is `None` or strictly greater than `250 ms`), and
+/// - at least [`NATIVE_OVERLAY_REPRESENT_INTERVAL`] (`250 ms`) has elapsed since
+///   `last_represent_at` (or no re-present has fired yet).
+#[must_use]
+pub(crate) fn should_represent_native_overlay(
+    show_native_surface: bool,
+    compilation_pill_visible: bool,
+    closing: bool,
+    frame_stall: Option<Duration>,
+    last_represent_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if closing || !show_native_surface || !compilation_pill_visible {
+        return false;
+    }
+    let stalled = frame_stall.is_none_or(|d| d > NATIVE_OVERLAY_REPRESENT_STALL_THRESHOLD);
+    if !stalled {
+        return false;
+    }
+    last_represent_at
+        .is_none_or(|t| now.saturating_duration_since(t) >= NATIVE_OVERLAY_REPRESENT_INTERVAL)
 }

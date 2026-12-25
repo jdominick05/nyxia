@@ -19,8 +19,10 @@ use crate::runtime::{LaunchSessionTelemetry, RuntimeState};
 use super::launch::build_launch_probe_summary;
 use super::pill::{
     COMPILATION_PILL_FADE_DURATION, COMPILATION_PILL_IDLE_GRACE, CompilationPillState,
+    NATIVE_OVERLAY_REPRESENT_INTERVAL, NATIVE_OVERLAY_REPRESENT_STALL_THRESHOLD,
     STARTUP_PIPELINE_ACTIVITY_WINDOW, StartupPipelineTracker, compilation_pill_fade_alpha,
-    compilation_pill_visible, rolling_pso_rate, should_show_startup_screen,
+    compilation_pill_visible, rolling_pso_rate, should_represent_native_overlay,
+    should_show_startup_screen,
 };
 use super::state::{
     BTN_A, BTN_B, BTN_BACK, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT, BTN_DPAD_UP,
@@ -1412,4 +1414,146 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
     );
     assert_eq!(errored.status, BootProbeStatus::Error);
     assert_eq!(errored.gpu_runtime, GpuRuntimeKind::Unknown);
+}
+
+#[test]
+fn tracker_reports_time_since_last_frame_advance_across_stall_and_resume() {
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    let mut tracker = StartupPipelineTracker::new();
+
+    // Before any guest Present arrives, no frame advance timestamp exists.
+    assert_eq!(tracker.time_since_last_frame_advance(t0), None);
+    assert!(tracker.update(0, 0, 10, 0, t0));
+    assert_eq!(tracker.time_since_last_frame_advance(t0 + ms(100)), None);
+
+    // First frame advance stamps last_frame_advance_at.
+    assert!(tracker.update(1, 5, 15, 0, t0 + ms(200)));
+    assert_eq!(
+        tracker.time_since_last_frame_advance(t0 + ms(200)),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        tracker.time_since_last_frame_advance(t0 + ms(550)),
+        Some(ms(350))
+    );
+
+    // Stalled poll with same frame count does not reset the stall timer.
+    assert!(tracker.update(1, 5, 15, 1, t0 + ms(700)));
+    assert_eq!(
+        tracker.time_since_last_frame_advance(t0 + ms(700)),
+        Some(ms(500))
+    );
+
+    // Advancing frame_count resets stall duration back to zero.
+    assert!(!tracker.update(2, 6, 15, 1, t0 + ms(3000)));
+    assert_eq!(
+        tracker.time_since_last_frame_advance(t0 + ms(3000)),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        tracker.time_since_last_frame_advance(t0 + ms(3250)),
+        Some(ms(250))
+    );
+}
+
+#[test]
+fn native_overlay_represent_gate_enforces_stall_pill_cadence_and_close_guards() {
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    assert_eq!(NATIVE_OVERLAY_REPRESENT_STALL_THRESHOLD, ms(250));
+    assert_eq!(NATIVE_OVERLAY_REPRESENT_INTERVAL, ms(250));
+
+    // Fresh Present (<= 250 ms, including exact boundary) suppresses re-present.
+    for fresh in [Duration::ZERO, ms(16), ms(120), ms(250)] {
+        assert!(
+            !should_represent_native_overlay(true, true, false, Some(fresh), None, t0),
+            "fresh Present ({fresh:?}) must suppress re-present"
+        );
+    }
+
+    // Stalled (> 250 ms) + visible pill + native surface shown fires at bounded 250 ms cadence.
+    assert!(should_represent_native_overlay(
+        true,
+        true,
+        false,
+        Some(ms(251)),
+        None,
+        t0,
+    ));
+    assert!(!should_represent_native_overlay(
+        true,
+        true,
+        false,
+        Some(ms(400)),
+        Some(t0),
+        t0 + ms(100),
+    ));
+    assert!(!should_represent_native_overlay(
+        true,
+        true,
+        false,
+        Some(ms(500)),
+        Some(t0),
+        t0 + ms(249),
+    ));
+    assert!(should_represent_native_overlay(
+        true,
+        true,
+        false,
+        Some(ms(501)),
+        Some(t0),
+        t0 + ms(250),
+    ));
+
+    // Pre-first-frame stall (None) also fires at the bounded cadence when surface + pill are active.
+    assert!(should_represent_native_overlay(
+        true, true, false, None, None, t0
+    ));
+    assert!(!should_represent_native_overlay(
+        true,
+        true,
+        false,
+        None,
+        Some(t0),
+        t0 + ms(100),
+    ));
+    assert!(should_represent_native_overlay(
+        true,
+        true,
+        false,
+        None,
+        Some(t0),
+        t0 + ms(250),
+    ));
+
+    // Stalled + idle/hidden pill suppresses re-present.
+    assert!(!should_represent_native_overlay(
+        true,
+        false,
+        false,
+        Some(ms(1000)),
+        None,
+        t0,
+    ));
+
+    // Stalled + native surface hidden suppresses re-present.
+    assert!(!should_represent_native_overlay(
+        false,
+        true,
+        false,
+        Some(ms(1000)),
+        None,
+        t0,
+    ));
+
+    // Closing window suppresses re-present even while stalled with active pill.
+    assert!(!should_represent_native_overlay(
+        true,
+        true,
+        true,
+        Some(ms(1000)),
+        None,
+        t0,
+    ));
 }

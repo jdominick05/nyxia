@@ -18,9 +18,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gantry_host_api::command::{ScissorRect, Viewport};
-use gantry_host_api::resource::Format;
+use gantry_host_api::resource::{Format, ResourceState};
 use gantry_host_api::swapchain::SwapchainInfo;
 #[cfg(doc)]
 use gantry_host_api::swapchain::{PresentMode, SurfaceTarget, SwapchainDesc};
@@ -71,6 +72,10 @@ pub(super) const OVERLAY_UPLOAD_MIN_BYTES: u64 = 256 * 1024;
 
 /// Maximum overlay texture / viewport coordinate magnitude accepted before clamping/skipping.
 pub(super) const MAX_OVERLAY_DIM: u32 = 16_384;
+
+/// Minimum interval between presenter-side retained-frame refreshes while overlay layers are
+/// staged so normal gameplay with active overlays pays at most one GPU-to-GPU copy every 250 ms.
+pub(super) const RETAINED_FRAME_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// CPU-rasterized straight-alpha RGBA8 overlay subrect composited directly onto the native Vulkan
 /// swapchain by [`NativeSwapchainPresenter`].
@@ -175,6 +180,18 @@ pub(super) fn scissor_for_viewport(vp: Viewport, dst_w: u32, dst_h: u32) -> Scis
     }
 }
 
+/// Presenter-owned GPU copy of the most recently presented guest frame (captured prior to
+/// overlay draws) so [`NativeSwapchainPresenter::represent_last_frame`] can repaint updated
+/// overlay layers during guest `Present` stalls without touching guest-owned textures.
+pub(super) struct RetainedFrame {
+    pub(super) texture: TextureId,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) format: Format,
+    pub(super) state: ResourceState,
+    pub(super) valid: bool,
+}
+
 struct PresenterInner {
     swapchain: SwapchainId,
     info: SwapchainInfo,
@@ -184,6 +201,8 @@ struct PresenterInner {
     swapchain_views: Vec<(TextureId, TextureViewId)>,
     blit: Option<BlitPipelineState>,
     overlay: Option<OverlayCompositorState>,
+    retained_frame: Option<RetainedFrame>,
+    last_retained_refresh: Option<Instant>,
     needs_resize: bool,
 }
 
@@ -235,6 +254,7 @@ impl Drop for NativeSwapchainPresenter {
             return;
         };
         let _ = self.host.wait_idle();
+        self.clear_retained_frame(&mut inner);
         self.clear_swapchain_views(&mut inner);
         if let Some(overlay) = inner.overlay.take() {
             overlay.destroy(&self.host);

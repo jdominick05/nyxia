@@ -1,4 +1,6 @@
+use std::sync::TryLockError;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use gantry_host_api::command::{
     Barrier, ColorAttachment, DescriptorTable, DrawArgs, Extent3, LoadOp, RenderPassDesc,
@@ -10,7 +12,7 @@ use gantry_host_api::resource::{
     Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect, TextureDesc, TextureUsage,
     TextureViewDesc,
 };
-use gantry_host_api::swapchain::PresentResult;
+use gantry_host_api::swapchain::{AcquiredImage, PresentResult};
 use gantry_host_api::{
     CommandListId, DescriptorHeapId, GpuError, GpuResult, GraphicsPipelineId, TextureId,
     TextureViewId,
@@ -21,8 +23,8 @@ use super::shaders::{BlitPipelineState, CachedSrcView, StagingBlitTexture};
 use super::swapchain::{TIMESTAMP_QUERIES_PER_SLOT, TimestampRecordSlot};
 use super::{
     BLACK_CLEAR, MAX_CACHED_SRC_VIEWS, MAX_NATIVE_OVERLAY_LAYERS, NativeSwapchainPresenter,
-    PresenterInner, blit_sample_format, compute_letterbox_viewport, linear_partner_format,
-    scissor_for_viewport,
+    PresenterInner, RETAINED_FRAME_REFRESH_INTERVAL, RetainedFrame, blit_sample_format,
+    compute_letterbox_viewport, linear_partner_format, scissor_for_viewport,
 };
 
 impl NativeSwapchainPresenter {
@@ -54,40 +56,236 @@ impl NativeSwapchainPresenter {
         src_fmt: Format,
         src_state: ResourceState,
     ) -> GpuResult<(PresentResult, bool)> {
-        if src_w == 0 || src_h == 0 {
-            return Err(GpuError::InvalidArgument(
-                "presented texture dimensions must be non-zero",
-            ));
-        }
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.present_texture_with_barrier_flag_at(
+            src_tex,
+            src_w,
+            src_h,
+            src_fmt,
+            src_state,
+            Instant::now(),
+        )
+    }
 
+    /// Re-present the presenter-owned retained copy of the last guest frame (or a pure black
+    /// backdrop before the first retained frame exists) with the currently staged overlay layers.
+    ///
+    /// Keeps native GPU-composited overlays (such as the shader compilation pill) visually live
+    /// while guest `Present` calls are stalled, without touching any guest-owned texture or
+    /// blocking on a concurrent guest `present_texture` call.
+    pub fn represent_last_frame(&self) -> GpuResult<PresentResult> {
+        let mut inner = match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => {
+                // A guest `present_texture` is already executing and will consume the staged
+                // overlays immediately; avoid blocking the UI thread on swapchain contention.
+                return Ok(PresentResult {
+                    out_of_date: false,
+                    suboptimal: false,
+                });
+            }
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        };
+
+        let Some(acquired) = self.acquire_swapchain_image_locked(&mut inner)? else {
+            return Ok(PresentResult {
+                out_of_date: true,
+                suboptimal: false,
+            });
+        };
+
+        let dst_w = inner.info.width;
+        let dst_h = inner.info.height;
+        let dst_fmt = inner.info.format;
+        let dst_desc = match self.host.texture_desc(acquired.texture) {
+            Ok(d) => d,
+            Err(e) => {
+                inner.needs_resize = true;
+                return Err(e);
+            }
+        };
+
+        if let Some(ref mut overlay) = inner.overlay {
+            overlay.reap_retired(&self.host);
+        }
+
+        let overlay_layers = self
+            .overlay_staging
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let acquired_slot = match inner.cmd_ring.acquire(&self.host) {
+            Ok(slot) => slot,
+            Err(err) => {
+                inner.needs_resize = true;
+                return Err(err);
+            }
+        };
+        self.harvest_completed_timestamps(&mut inner);
+        let ring_index = acquired_slot.ring_index();
+        let cmd_list = acquired_slot.cmd_list();
+        let fence = acquired_slot.fence();
+        let signal_value = acquired_slot.signal_value();
+
+        let mut prepared_overlays = self.prepare_overlays(
+            &mut inner,
+            &overlay_layers,
+            ring_index,
+            dst_w,
+            dst_h,
+            dst_fmt,
+        );
+
+        let retained_src = inner.retained_frame.as_ref().and_then(|rf| {
+            (rf.valid
+                && rf.width == dst_w
+                && rf.height == dst_h
+                && rf.format == dst_fmt
+                && dst_desc.usage.copy_dest)
+                .then_some((rf.texture, rf.state))
+        });
+
+        let record_result = if let Some((ret_tex, ret_state)) = retained_src {
+            let direct_dst_view = if prepared_overlays.is_some() {
+                match self.get_or_create_swapchain_view(&mut inner, acquired.texture, dst_fmt) {
+                    Ok(view) => Some(view),
+                    Err(_) => {
+                        self.discard_prepared_overlays(prepared_overlays.take());
+                        self.overlay_compositor_ready
+                            .store(false, Ordering::Release);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            match self.record_direct_copy(
+                cmd_list,
+                None,
+                ret_tex,
+                dst_w,
+                dst_h,
+                ret_state,
+                acquired.texture,
+                direct_dst_view,
+                prepared_overlays.as_ref(),
+                None,
+            ) {
+                Ok(()) => Ok(()),
+                Err(RecordError::Overlay(_)) => {
+                    let _ = self.host.reset_command_list(cmd_list);
+                    self.discard_prepared_overlays(prepared_overlays.take());
+                    self.overlay_compositor_ready
+                        .store(false, Ordering::Release);
+                    self.record_direct_copy(
+                        cmd_list,
+                        None,
+                        ret_tex,
+                        dst_w,
+                        dst_h,
+                        ret_state,
+                        acquired.texture,
+                        None,
+                        None,
+                        None,
+                    )
+                    .map_err(RecordError::into_gpu_error)
+                }
+                Err(RecordError::Guest(err)) => Err(err),
+            }
+        } else {
+            let dst_view =
+                match self.get_or_create_swapchain_view(&mut inner, acquired.texture, dst_fmt) {
+                    Ok(view) => view,
+                    Err(err) => {
+                        self.discard_prepared_overlays(prepared_overlays.take());
+                        inner.cmd_ring.abort(&self.host, acquired_slot);
+                        inner.needs_resize = true;
+                        return Err(err);
+                    }
+                };
+            match self.record_clear_and_overlays(
+                cmd_list,
+                acquired.texture,
+                dst_view,
+                prepared_overlays.as_ref(),
+            ) {
+                Ok(()) => Ok(()),
+                Err(RecordError::Overlay(_)) => {
+                    let _ = self.host.reset_command_list(cmd_list);
+                    self.discard_prepared_overlays(prepared_overlays.take());
+                    self.overlay_compositor_ready
+                        .store(false, Ordering::Release);
+                    self.record_clear_and_overlays(cmd_list, acquired.texture, dst_view, None)
+                        .map_err(RecordError::into_gpu_error)
+                }
+                Err(RecordError::Guest(err)) => Err(err),
+            }
+        };
+
+        if let Err(err) = record_result {
+            self.discard_prepared_overlays(prepared_overlays.take());
+            inner.cmd_ring.abort(&self.host, acquired_slot);
+            inner.needs_resize = true;
+            return Err(err);
+        }
+
+        if let Err(err) = self
+            .host
+            .submit(&SubmitDesc::new(&[cmd_list]).signalling(fence, signal_value))
+        {
+            self.discard_prepared_overlays(prepared_overlays.take());
+            inner.cmd_ring.abort(&self.host, acquired_slot);
+            inner.needs_resize = true;
+            return Err(err);
+        }
+
+        inner.cmd_ring.commit(acquired_slot);
+        if let Some(prepared) = prepared_overlays {
+            self.commit_prepared_overlays(&mut inner, prepared, fence, signal_value);
+        }
+
+        let present_res = match self.host.present(inner.swapchain, acquired) {
+            Ok(res) => res,
+            Err(err) => {
+                inner.needs_resize = true;
+                return Err(err);
+            }
+        };
+        if present_res.out_of_date || present_res.suboptimal || acquired.suboptimal {
+            inner.needs_resize = true;
+        }
+        Ok(PresentResult {
+            out_of_date: present_res.out_of_date,
+            suboptimal: present_res.suboptimal || acquired.suboptimal,
+        })
+    }
+
+    fn acquire_swapchain_image_locked(
+        &self,
+        inner: &mut PresenterInner,
+    ) -> GpuResult<Option<AcquiredImage>> {
         // Apply any queued resize request before acquiring.
         if self.resize_pending.swap(false, Ordering::AcqRel) {
             let packed = self.pending_extent.load(Ordering::Acquire);
             let req_w = (packed >> 32) as u32;
             let req_h = packed as u32;
-            self.resize_locked(&mut inner, req_w, req_h)?;
+            self.resize_locked(inner, req_w, req_h)?;
         } else if inner.needs_resize
             && inner.last_nonzero_extent.0 > 0
             && inner.last_nonzero_extent.1 > 0
         {
             let (w, h) = inner.last_nonzero_extent;
-            self.resize_locked(&mut inner, w, h)?;
+            self.resize_locked(inner, w, h)?;
         }
 
         if inner.info.is_empty() {
-            return Ok((
-                PresentResult {
-                    out_of_date: true,
-                    suboptimal: false,
-                },
-                false,
-            ));
+            return Ok(None);
         }
 
         // Acquire the next swapchain image, recovering once from `OutOfDate`.
-        let acquired = match self.host.acquire_next_image(inner.swapchain, None) {
-            Ok(img) => img,
+        match self.host.acquire_next_image(inner.swapchain, None) {
+            Ok(img) => Ok(Some(img)),
             Err(GpuError::OutOfDate) => {
                 let (w, h) = if self.resize_pending.swap(false, Ordering::AcqRel) {
                     let packed = self.pending_extent.load(Ordering::Acquire);
@@ -96,39 +294,91 @@ impl NativeSwapchainPresenter {
                     inner.last_nonzero_extent
                 };
                 if w == 0 || h == 0 {
-                    return Ok((
-                        PresentResult {
-                            out_of_date: true,
-                            suboptimal: false,
-                        },
-                        false,
-                    ));
+                    return Ok(None);
                 }
-                self.resize_locked(&mut inner, w, h)?;
+                self.resize_locked(inner, w, h)?;
                 if inner.info.is_empty() {
-                    return Ok((
-                        PresentResult {
-                            out_of_date: true,
-                            suboptimal: false,
-                        },
-                        false,
-                    ));
+                    return Ok(None);
                 }
                 match self.host.acquire_next_image(inner.swapchain, None) {
-                    Ok(img) => img,
-                    Err(GpuError::OutOfDate) => {
-                        return Ok((
-                            PresentResult {
-                                out_of_date: true,
-                                suboptimal: false,
-                            },
-                            false,
-                        ));
-                    }
-                    Err(err) => return Err(err),
+                    Ok(img) => Ok(Some(img)),
+                    Err(GpuError::OutOfDate) => Ok(None),
+                    Err(err) => Err(err),
                 }
             }
-            Err(err) => return Err(err),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn ensure_retained_frame_target(
+        &self,
+        inner: &mut PresenterInner,
+        width: u32,
+        height: u32,
+        format: Format,
+    ) -> Option<RetainedCopyTarget> {
+        if let Some(ref rf) = inner.retained_frame {
+            if rf.width == width && rf.height == height && rf.format == format {
+                return Some(RetainedCopyTarget {
+                    texture: rf.texture,
+                    state_before: rf.state,
+                });
+            }
+            let _ = self.host.wait_idle();
+            self.clear_retained_frame(inner);
+        }
+
+        let desc = TextureDesc::texture_2d(
+            width,
+            height,
+            format,
+            TextureUsage {
+                copy_source: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Device)
+        .starting_in(ResourceState::Undefined);
+        let texture = self.host.create_texture(&desc).ok()?;
+        inner.retained_frame = Some(RetainedFrame {
+            texture,
+            width,
+            height,
+            format,
+            state: ResourceState::Undefined,
+            valid: false,
+        });
+        Some(RetainedCopyTarget {
+            texture,
+            state_before: ResourceState::Undefined,
+        })
+    }
+
+    pub(super) fn present_texture_with_barrier_flag_at(
+        &self,
+        src_tex: TextureId,
+        src_w: u32,
+        src_h: u32,
+        src_fmt: Format,
+        src_state: ResourceState,
+        now: Instant,
+    ) -> GpuResult<(PresentResult, bool)> {
+        if src_w == 0 || src_h == 0 {
+            return Err(GpuError::InvalidArgument(
+                "presented texture dimensions must be non-zero",
+            ));
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+
+        let Some(acquired) = self.acquire_swapchain_image_locked(&mut inner)? else {
+            return Ok((
+                PresentResult {
+                    out_of_date: true,
+                    suboptimal: false,
+                },
+                false,
+            ));
         };
 
         let dst_w = inner.info.width;
@@ -190,6 +440,19 @@ impl NativeSwapchainPresenter {
             dst_fmt,
         );
 
+        let should_refresh_retained = prepared_overlays.is_some()
+            && dst_desc.usage.copy_source
+            && dst_desc.usage.copy_dest
+            && inner.last_retained_refresh.is_none_or(|t| {
+                now.saturating_duration_since(t) >= RETAINED_FRAME_REFRESH_INTERVAL
+            });
+        let retained_target = if should_refresh_retained {
+            self.ensure_retained_frame_target(&mut inner, dst_w, dst_h, dst_fmt)
+        } else {
+            None
+        };
+        let mut retained_copied = retained_target.is_some();
+
         let record_result = if use_direct_copy {
             let direct_dst_view = if prepared_overlays.is_some() {
                 match self.get_or_create_swapchain_view(&mut inner, acquired.texture, dst_fmt) {
@@ -198,10 +461,17 @@ impl NativeSwapchainPresenter {
                         self.discard_prepared_overlays(prepared_overlays.take());
                         self.overlay_compositor_ready
                             .store(false, Ordering::Release);
+                        retained_copied = false;
                         None
                     }
                 }
             } else {
+                None
+            };
+            let direct_retained = if direct_dst_view.is_some() {
+                retained_target
+            } else {
+                retained_copied = false;
                 None
             };
             match self.record_direct_copy(
@@ -214,6 +484,7 @@ impl NativeSwapchainPresenter {
                 acquired.texture,
                 direct_dst_view,
                 prepared_overlays.as_ref(),
+                direct_retained,
             ) {
                 Ok(()) => Ok(()),
                 Err(RecordError::Overlay(_)) => {
@@ -221,6 +492,7 @@ impl NativeSwapchainPresenter {
                     self.discard_prepared_overlays(prepared_overlays.take());
                     self.overlay_compositor_ready
                         .store(false, Ordering::Release);
+                    retained_copied = false;
                     self.record_direct_copy(
                         cmd_list,
                         ts_slot,
@@ -229,6 +501,7 @@ impl NativeSwapchainPresenter {
                         src_h,
                         src_state,
                         acquired.texture,
+                        None,
                         None,
                         None,
                     )
@@ -263,6 +536,7 @@ impl NativeSwapchainPresenter {
                 ts_slot,
                 &prepared_blit,
                 prepared_overlays.as_ref(),
+                retained_target,
             ) {
                 Ok(()) => Ok(()),
                 Err(RecordError::Overlay(_)) => {
@@ -270,7 +544,8 @@ impl NativeSwapchainPresenter {
                     self.discard_prepared_overlays(prepared_overlays.take());
                     self.overlay_compositor_ready
                         .store(false, Ordering::Release);
-                    self.record_blit(cmd_list, ts_slot, &prepared_blit, None)
+                    retained_copied = false;
+                    self.record_blit(cmd_list, ts_slot, &prepared_blit, None, None)
                         .map_err(RecordError::into_gpu_error)
                 }
                 Err(RecordError::Guest(err)) => Err(err),
@@ -301,6 +576,11 @@ impl NativeSwapchainPresenter {
         if let Some(prepared) = prepared_overlays {
             self.commit_prepared_overlays(&mut inner, prepared, fence, signal_value);
         }
+        if retained_copied && let Some(ref mut rf) = inner.retained_frame {
+            rf.state = ResourceState::CopySource;
+            rf.valid = true;
+            inner.last_retained_refresh = Some(now);
+        }
         if !use_direct_copy
             && let Some(ref mut blit) = inner.blit
             && let Some(ref mut st) = blit.staging
@@ -329,6 +609,100 @@ impl NativeSwapchainPresenter {
         ))
     }
 
+    fn record_clear_and_overlays(
+        &self,
+        cmd: CommandListId,
+        dst_tex: TextureId,
+        dst_view: TextureViewId,
+        overlays: Option<&PreparedOverlayFrame>,
+    ) -> Result<(), RecordError> {
+        let whole = SubresourceRange::whole(TextureAspect::Color, 1, 1);
+        let active_overlays = overlays.filter(|ov| !ov.draws.is_empty());
+
+        self.host
+            .begin_command_list(cmd)
+            .map_err(RecordError::Guest)?;
+
+        let mut pre = Vec::with_capacity(1 + MAX_NATIVE_OVERLAY_LAYERS);
+        pre.push(Barrier::texture(
+            dst_tex,
+            whole,
+            ResourceState::Present,
+            ResourceState::RenderTarget,
+        ));
+        if let Some(ov) = active_overlays {
+            for up in &ov.uploads {
+                pre.push(Barrier::texture(
+                    up.texture,
+                    whole,
+                    up.state_before,
+                    ResourceState::CopyDest,
+                ));
+            }
+        }
+        self.host
+            .barriers(cmd, &pre)
+            .map_err(if active_overlays.is_some() {
+                RecordError::Overlay
+            } else {
+                RecordError::Guest
+            })?;
+
+        if let Some(ov) = active_overlays
+            && !ov.uploads.is_empty()
+        {
+            for up in &ov.uploads {
+                self.host
+                    .copy_buffer_to_texture(cmd, &up.copy)
+                    .map_err(RecordError::Overlay)?;
+            }
+            let mut mid = Vec::with_capacity(ov.uploads.len());
+            for up in &ov.uploads {
+                mid.push(Barrier::texture(
+                    up.texture,
+                    whole,
+                    ResourceState::CopyDest,
+                    ResourceState::ShaderResource,
+                ));
+            }
+            self.host
+                .barriers(cmd, &mid)
+                .map_err(RecordError::Overlay)?;
+        }
+
+        let colors = [ColorAttachment {
+            view: dst_view,
+            load: LoadOp::Clear,
+            store: StoreOp::Store,
+            clear: BLACK_CLEAR,
+        }];
+        let pass = RenderPassDesc {
+            colors: &colors,
+            depth: None,
+            area: None,
+        };
+        self.host
+            .begin_render_pass(cmd, &pass)
+            .map_err(RecordError::Guest)?;
+        if let Some(ov) = active_overlays {
+            self.record_overlay_draws(cmd, ov)
+                .map_err(RecordError::Overlay)?;
+        }
+        self.host.end_render_pass(cmd).map_err(RecordError::Guest)?;
+
+        let post = [Barrier::texture(
+            dst_tex,
+            whole,
+            ResourceState::RenderTarget,
+            ResourceState::Present,
+        )];
+        self.host.barriers(cmd, &post).map_err(RecordError::Guest)?;
+        self.host
+            .end_command_list(cmd)
+            .map_err(RecordError::Guest)?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_direct_copy(
         &self,
@@ -341,6 +715,7 @@ impl NativeSwapchainPresenter {
         dst_tex: TextureId,
         dst_view: Option<TextureViewId>,
         overlays: Option<&PreparedOverlayFrame>,
+        retained: Option<RetainedCopyTarget>,
     ) -> Result<(), RecordError> {
         let whole = SubresourceRange::whole(TextureAspect::Color, 1, 1);
         let active_overlays = overlays.filter(|ov| !ov.draws.is_empty() && dst_view.is_some());
@@ -350,7 +725,7 @@ impl NativeSwapchainPresenter {
             src_state
         };
 
-        let mut pre = Vec::with_capacity(2 + MAX_NATIVE_OVERLAY_LAYERS);
+        let mut pre = Vec::with_capacity(3 + MAX_NATIVE_OVERLAY_LAYERS);
         if src_state != ResourceState::CopySource {
             pre.push(Barrier::texture(
                 src_tex,
@@ -365,6 +740,16 @@ impl NativeSwapchainPresenter {
             ResourceState::Present,
             ResourceState::CopyDest,
         ));
+        if let Some(ret) = retained
+            && ret.state_before != ResourceState::CopyDest
+        {
+            pre.push(Barrier::texture(
+                ret.texture,
+                whole,
+                ret.state_before,
+                ResourceState::CopyDest,
+            ));
+        }
         if let Some(ov) = active_overlays {
             for up in &ov.uploads {
                 pre.push(Barrier::texture(
@@ -396,16 +781,43 @@ impl NativeSwapchainPresenter {
                 .write_timestamp(cmd, ts.heap, ts.first_query)
                 .map_err(RecordError::Guest)?;
         }
-        self.host
-            .barriers(cmd, &pre)
-            .map_err(if active_overlays.is_some() {
+        self.host.barriers(cmd, &pre).map_err(
+            if active_overlays.is_some() || retained.is_some() {
                 RecordError::Overlay
             } else {
                 RecordError::Guest
-            })?;
+            },
+        )?;
         self.host
             .copy_texture(cmd, &copy)
             .map_err(RecordError::Guest)?;
+
+        // Refresh the presenter-owned retained copy from the acquired swapchain image BEFORE
+        // drawing overlays so the retained frame never bakes in the old pill/HUD.
+        let dst_state_after_copy = if let Some(ret) = retained {
+            self.host
+                .barriers(
+                    cmd,
+                    &[Barrier::texture(
+                        dst_tex,
+                        whole,
+                        ResourceState::CopyDest,
+                        ResourceState::CopySource,
+                    )],
+                )
+                .map_err(RecordError::Overlay)?;
+            let retain_copy = TextureCopy {
+                src: TextureSubresource::whole(dst_tex, TextureAspect::Color),
+                dst: TextureSubresource::whole(ret.texture, TextureAspect::Color),
+                extent: Extent3::texture_2d(width, height),
+            };
+            self.host
+                .copy_texture(cmd, &retain_copy)
+                .map_err(RecordError::Overlay)?;
+            ResourceState::CopySource
+        } else {
+            ResourceState::CopyDest
+        };
 
         if let (Some(ov), Some(view)) = (active_overlays, dst_view) {
             for up in &ov.uploads {
@@ -413,7 +825,7 @@ impl NativeSwapchainPresenter {
                     .copy_buffer_to_texture(cmd, &up.copy)
                     .map_err(RecordError::Overlay)?;
             }
-            let mut mid = Vec::with_capacity(2 + MAX_NATIVE_OVERLAY_LAYERS);
+            let mut mid = Vec::with_capacity(3 + MAX_NATIVE_OVERLAY_LAYERS);
             if src_state != ResourceState::CopySource {
                 mid.push(Barrier::texture(
                     src_tex,
@@ -425,9 +837,17 @@ impl NativeSwapchainPresenter {
             mid.push(Barrier::texture(
                 dst_tex,
                 whole,
-                ResourceState::CopyDest,
+                dst_state_after_copy,
                 ResourceState::RenderTarget,
             ));
+            if let Some(ret) = retained {
+                mid.push(Barrier::texture(
+                    ret.texture,
+                    whole,
+                    ResourceState::CopyDest,
+                    ResourceState::CopySource,
+                ));
+            }
             for up in &ov.uploads {
                 mid.push(Barrier::texture(
                     up.texture,
@@ -473,7 +893,7 @@ impl NativeSwapchainPresenter {
                 .barriers(cmd, &post)
                 .map_err(RecordError::Overlay)?;
         } else {
-            let mut post = Vec::with_capacity(3);
+            let mut post = Vec::with_capacity(4);
             if src_state != ResourceState::CopySource {
                 post.push(Barrier::texture(
                     src_tex,
@@ -485,9 +905,17 @@ impl NativeSwapchainPresenter {
             post.push(Barrier::texture(
                 dst_tex,
                 whole,
-                ResourceState::CopyDest,
+                dst_state_after_copy,
                 ResourceState::Present,
             ));
+            if let Some(ret) = retained {
+                post.push(Barrier::texture(
+                    ret.texture,
+                    whole,
+                    ResourceState::CopyDest,
+                    ResourceState::CopySource,
+                ));
+            }
             if let Some(ts) = ts_slot {
                 post.push(Barrier::buffer(
                     ts.readback_buf,
@@ -495,7 +923,13 @@ impl NativeSwapchainPresenter {
                     ResourceState::CopyDest,
                 ));
             }
-            self.host.barriers(cmd, &post).map_err(RecordError::Guest)?;
+            self.host
+                .barriers(cmd, &post)
+                .map_err(if retained.is_some() {
+                    RecordError::Overlay
+                } else {
+                    RecordError::Guest
+                })?;
         }
 
         if let Some(ts) = ts_slot {
@@ -712,6 +1146,8 @@ impl NativeSwapchainPresenter {
             scissor,
             dst_tex,
             dst_view,
+            dst_w,
+            dst_h,
             src_tex,
             src_w,
             src_h,
@@ -729,6 +1165,7 @@ impl NativeSwapchainPresenter {
         ts_slot: Option<TimestampRecordSlot>,
         blit: &PreparedBlit,
         overlays: Option<&PreparedOverlayFrame>,
+        retained: Option<RetainedCopyTarget>,
     ) -> Result<(), RecordError> {
         let whole = SubresourceRange::whole(TextureAspect::Color, 1, 1);
         let active_overlays = overlays.filter(|ov| !ov.draws.is_empty());
@@ -933,11 +1370,95 @@ impl NativeSwapchainPresenter {
         self.host
             .draw(cmd, DrawArgs::new(3))
             .map_err(RecordError::Guest)?;
-        if let Some(ov) = active_overlays {
+        if retained.is_none()
+            && let Some(ov) = active_overlays
+        {
             self.record_overlay_draws(cmd, ov)
                 .map_err(RecordError::Overlay)?;
         }
         self.host.end_render_pass(cmd).map_err(RecordError::Guest)?;
+
+        // When refreshing the retained frame on the blit path, copy the letterboxed guest swapchain
+        // image BEFORE drawing overlays in a LoadOp::Load pass so the retained copy excludes pills.
+        let dst_final_state = if let Some(ret) = retained {
+            let mut to_copy = Vec::with_capacity(2);
+            to_copy.push(Barrier::texture(
+                blit.dst_tex,
+                whole,
+                ResourceState::RenderTarget,
+                ResourceState::CopySource,
+            ));
+            if ret.state_before != ResourceState::CopyDest {
+                to_copy.push(Barrier::texture(
+                    ret.texture,
+                    whole,
+                    ret.state_before,
+                    ResourceState::CopyDest,
+                ));
+            }
+            self.host
+                .barriers(cmd, &to_copy)
+                .map_err(RecordError::Overlay)?;
+            let retain_copy = TextureCopy {
+                src: TextureSubresource::whole(blit.dst_tex, TextureAspect::Color),
+                dst: TextureSubresource::whole(ret.texture, TextureAspect::Color),
+                extent: Extent3::texture_2d(blit.dst_w, blit.dst_h),
+            };
+            self.host
+                .copy_texture(cmd, &retain_copy)
+                .map_err(RecordError::Overlay)?;
+
+            if let Some(ov) = active_overlays {
+                let after_copy = [
+                    Barrier::texture(
+                        ret.texture,
+                        whole,
+                        ResourceState::CopyDest,
+                        ResourceState::CopySource,
+                    ),
+                    Barrier::texture(
+                        blit.dst_tex,
+                        whole,
+                        ResourceState::CopySource,
+                        ResourceState::RenderTarget,
+                    ),
+                ];
+                self.host
+                    .barriers(cmd, &after_copy)
+                    .map_err(RecordError::Overlay)?;
+
+                let ov_colors = [ColorAttachment::load(blit.dst_view)];
+                let ov_pass = RenderPassDesc {
+                    colors: &ov_colors,
+                    depth: None,
+                    area: None,
+                };
+                self.host
+                    .begin_render_pass(cmd, &ov_pass)
+                    .map_err(RecordError::Overlay)?;
+                self.record_overlay_draws(cmd, ov)
+                    .map_err(RecordError::Overlay)?;
+                self.host
+                    .end_render_pass(cmd)
+                    .map_err(RecordError::Overlay)?;
+                ResourceState::RenderTarget
+            } else {
+                self.host
+                    .barriers(
+                        cmd,
+                        &[Barrier::texture(
+                            ret.texture,
+                            whole,
+                            ResourceState::CopyDest,
+                            ResourceState::CopySource,
+                        )],
+                    )
+                    .map_err(RecordError::Overlay)?;
+                ResourceState::CopySource
+            }
+        } else {
+            ResourceState::RenderTarget
+        };
 
         let mut post = Vec::with_capacity(3);
         if blit.staging_info.is_none() && blit.src_state != ResourceState::ShaderResource {
@@ -951,7 +1472,7 @@ impl NativeSwapchainPresenter {
         post.push(Barrier::texture(
             blit.dst_tex,
             whole,
-            ResourceState::RenderTarget,
+            dst_final_state,
             ResourceState::Present,
         ));
         if let Some(ts) = ts_slot {
@@ -994,11 +1515,19 @@ impl RecordError {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RetainedCopyTarget {
+    texture: TextureId,
+    state_before: ResourceState,
+}
+
 struct PreparedBlit {
     viewport: Viewport,
     scissor: ScissorRect,
     dst_tex: TextureId,
     dst_view: TextureViewId,
+    dst_w: u32,
+    dst_h: u32,
     src_tex: TextureId,
     src_w: u32,
     src_h: u32,

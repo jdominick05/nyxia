@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Key, Pos2, Rect, Vec2};
 use nyxia_d3d12::dxgi::PresentedFrame;
@@ -45,6 +45,7 @@ pub struct GameWindowState {
     pub last_window_rect: Option<[f32; 4]>,
     pub screenshot_seq: u32,
     pub suppressed_hotkey_keys: SuppressedHotkeyKeys,
+    pub last_native_represent_at: Option<Instant>,
 }
 
 impl GameWindowState {
@@ -74,6 +75,7 @@ impl GameWindowState {
                 .map(|(x, y)| [x, y, cfg.width, cfg.height]),
             screenshot_seq: 0,
             suppressed_hotkey_keys: SuppressedHotkeyKeys::default(),
+            last_native_represent_at: None,
         }
     }
 }
