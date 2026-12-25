@@ -18,6 +18,10 @@ use crate::tls::GuestStaticTlsGuard;
 
 /// `E_NOINTERFACE` (`0x80004002`).
 pub const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+/// Canonical `IID_IXAudio2` (`{2B02E3CF-2E0B-4ec3-BE45-1B2A3FE7210D}`, XAudio 2.9 `XAudio2.h`).
+pub const IID_IXAUDIO2: [u8; 16] = [
+    0xCF, 0xE3, 0x02, 0x2B, 0x0B, 0x2E, 0xC3, 0x4E, 0xBE, 0x45, 0x1B, 0x2A, 0x3F, 0xE7, 0x21, 0x0D,
+];
 /// `WAVE_FORMAT_PCM` (`1`).
 pub const WAVE_FORMAT_PCM: u16 = 1;
 /// `WAVE_FORMAT_IEEE_FLOAT` (`3`).
@@ -1152,21 +1156,19 @@ fn audio_thread_loop(engine: Arc<XAudio2EngineState>, parent_ctx: Option<Weak<Ke
 nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_query_interface(
     this: *mut c_void,
-    _riid: *const u8,
+    riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    // SAFETY: `this` is a valid `XAudio2Object`; increment refcount.
+    // SAFETY: `this`, `riid`, and `ppv` are forwarded directly to `query_interface_checked`.
     unsafe {
-        xa2_add_ref(this);
-        *ppv = this;
+        crate::dstorage::query_interface_checked(
+            this,
+            riid,
+            ppv,
+            &[crate::dstorage::IID_IUNKNOWN, IID_IXAUDIO2],
+            xa2_add_ref,
+        )
     }
-    S_OK
 }
 }
 
@@ -3208,6 +3210,76 @@ mod tests {
         unsafe {
             (src_vtbl.base.destroy_voice)(cb_voice_ptr);
             (src_vtbl.base.destroy_voice)(voice_ptr);
+        }
+    }
+
+    #[test]
+    fn ixaudio2_query_interface_validates_iids_and_null_guards() {
+        let xa2_ptr = unsafe { create_test_xa2() };
+        let vtbl = xaudio2_vtbl();
+
+        // Supported IIDs: IUnknown and IXAudio2 (2.9) -> S_OK, *ppv = this, AddRef incremented.
+        for ok_iid in [crate::dstorage::IID_IUNKNOWN, IID_IXAUDIO2] {
+            let mut out: *mut c_void = std::ptr::null_mut();
+            // SAFETY: live `XAudio2Object` and valid 16-byte IID.
+            unsafe {
+                assert_eq!(
+                    (vtbl.query_interface)(xa2_ptr, ok_iid.as_ptr(), &mut out),
+                    S_OK
+                );
+                assert_eq!(out, xa2_ptr);
+                // Releasing the QI reference brings refcount back to 1.
+                assert_eq!((vtbl.release)(out), 1);
+            }
+        }
+
+        // Unsupported IIDs (arbitrary + older XAudio 2.8 IID) -> E_NOINTERFACE, *ppv zeroed,
+        // refcount unchanged.
+        let xaudio28_iid: [u8; 16] = [
+            0xc8, 0xda, 0xd8, 0x60, 0xa1, 0x5a, 0x8e, 0x4e, 0xb5, 0x97, 0x2f, 0x5e, 0x28, 0x83,
+            0xd4, 0x84,
+        ];
+        for bad_iid in [[0xAAu8; 16], xaudio28_iid] {
+            let mut out: *mut c_void = xa2_ptr;
+            // SAFETY: live `XAudio2Object` and valid 16-byte IID.
+            unsafe {
+                assert_eq!(
+                    (vtbl.query_interface)(xa2_ptr, bad_iid.as_ptr(), &mut out),
+                    E_NOINTERFACE
+                );
+            }
+            assert!(out.is_null(), "*ppv must be zeroed on E_NOINTERFACE");
+        }
+
+        // Null riid -> E_POINTER, *ppv zeroed, refcount unchanged.
+        let mut out_null_riid: *mut c_void = xa2_ptr;
+        // SAFETY: exercising null `riid` guard.
+        unsafe {
+            assert_eq!(
+                (vtbl.query_interface)(xa2_ptr, std::ptr::null(), &mut out_null_riid),
+                E_POINTER
+            );
+        }
+        assert!(out_null_riid.is_null(), "*ppv must be zeroed on null riid");
+
+        // Null ppv -> E_POINTER; null this -> E_INVALIDARG.
+        let mut out_null_this: *mut c_void = std::ptr::null_mut();
+        // SAFETY: exercising null `ppv` and null `this` guards.
+        unsafe {
+            assert_eq!(
+                (vtbl.query_interface)(xa2_ptr, IID_IXAUDIO2.as_ptr(), std::ptr::null_mut()),
+                E_POINTER
+            );
+            assert_eq!(
+                (vtbl.query_interface)(
+                    std::ptr::null_mut(),
+                    IID_IXAUDIO2.as_ptr(),
+                    &mut out_null_this
+                ),
+                E_INVALIDARG
+            );
+            // Only the initial reference remains.
+            assert_eq!((vtbl.release)(xa2_ptr), 0);
         }
     }
 }
