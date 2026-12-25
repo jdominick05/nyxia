@@ -1,10 +1,11 @@
 //! Integrated borderless window chrome for the Nyxia desktop launcher.
 //!
 //! Renders the seamless top drag strip, flush top-right procedural vector window
-//! controls (`Minimize`, `Maximize`/`Restore`, `Close`), 8-way edge/corner resize
-//! handles, and best-effort Windows 11 DWM rounded corners with a theme-matched
-//! curved outer border (falling back to a crisp `1px` `border_subtle` foreground
-//! stroke on Windows 10, Linux, and macOS).
+//! controls (`Minimize`, `Maximize`/`Restore`, `Close`), borderless edge/corner
+//! resize handles (strictly excluding the top-right window control cluster), and
+//! best-effort Windows 11 DWM rounded corners with a theme-matched curved outer
+//! border (falling back to a crisp `1px` `border_subtle` foreground stroke on
+//! Windows 10, Linux, and macOS).
 
 use egui::{
     Color32, CornerRadius, CursorIcon, Id, LayerId, Margin, Order, Painter, PointerButton, Pos2,
@@ -20,10 +21,11 @@ pub(super) const CHROME_BAR_HEIGHT: f32 = 30.0;
 const MINIMIZE_BUTTON_WIDTH: f32 = 38.0;
 const MAXIMIZE_BUTTON_WIDTH: f32 = 38.0;
 const CLOSE_BUTTON_WIDTH: f32 = 42.0;
+const WINDOW_CONTROLS_WIDTH: f32 =
+    MINIMIZE_BUTTON_WIDTH + MAXIMIZE_BUTTON_WIDTH + CLOSE_BUTTON_WIDTH;
 
 const RESIZE_EDGE_THICKNESS: f32 = 4.0;
 const RESIZE_CORNER_SIZE: f32 = 7.0;
-const RESIZE_NE_CORNER_SIZE: f32 = 3.0;
 
 const CLOSE_HOVER_FILL: Color32 = Color32::from_rgb(220, 38, 38);
 const CLOSE_PRESSED_FILL: Color32 = Color32::from_rgb(185, 28, 28);
@@ -50,6 +52,12 @@ impl WindowChromeState {
 
         #[cfg(windows)]
         {
+            if let Some(hwnd) = self.launcher_hwnd
+                && !win32_dwm::is_valid_window(hwnd)
+            {
+                self.launcher_hwnd = None;
+                self.dwm_rounded_active = false;
+            }
             if self.launcher_hwnd.is_none() {
                 self.launcher_hwnd = win32_dwm::find_launcher_hwnd();
             }
@@ -104,19 +112,23 @@ pub(super) fn attach_window_drag_area(ui: &mut Ui, rect: Rect, id: Id) -> Respon
     resp
 }
 
-/// Compute the 8 invisible borderless resize handle rectangles for `viewport`.
+/// Compute the invisible borderless resize handle rectangles for `viewport`.
 ///
-/// Corners (`NorthWest`, `SouthWest`, `SouthEast`) use `7×7px`, while `NorthEast`
-/// is kept tight at `3×3px` so it never steals clicks from the top-right `×` Close button.
+/// The top-right `118×30px` window-control cluster (`Minimize`, `Maximize`/`Restore`,
+/// `Close`) is strictly excluded from every handle: `North` stops at the left edge of
+/// `Minimize`, `East` begins below `CHROME_BAR_HEIGHT`, and no `NorthEast` handle is
+/// placed over `Close` so clicks on any window button (including the top-right corner)
+/// are never intercepted by a resize area.
 #[must_use]
-fn resize_handle_rects(viewport: Rect) -> [(ResizeDirection, Rect); 8] {
+fn resize_handle_rects(viewport: Rect) -> [(ResizeDirection, Rect); 7] {
     let l = viewport.left();
     let r = viewport.right();
     let t = viewport.top();
     let b = viewport.bottom();
     let c = RESIZE_CORNER_SIZE;
-    let ne = RESIZE_NE_CORNER_SIZE;
     let e = RESIZE_EDGE_THICKNESS;
+    let north_right = (r - WINDOW_CONTROLS_WIDTH - 1.0).max(l + c);
+    let east_top = (t + CHROME_BAR_HEIGHT + 1.0).min(b - c);
 
     [
         (
@@ -132,12 +144,8 @@ fn resize_handle_rects(viewport: Rect) -> [(ResizeDirection, Rect); 8] {
             Rect::from_min_max(Pos2::new(r - c, b - c), Pos2::new(r, b)),
         ),
         (
-            ResizeDirection::NorthEast,
-            Rect::from_min_max(Pos2::new(r - ne, t), Pos2::new(r, t + ne)),
-        ),
-        (
             ResizeDirection::North,
-            Rect::from_min_max(Pos2::new(l + c, t), Pos2::new(r - ne, t + e)),
+            Rect::from_min_max(Pos2::new(l + c, t), Pos2::new(north_right, t + e)),
         ),
         (
             ResizeDirection::South,
@@ -149,16 +157,15 @@ fn resize_handle_rects(viewport: Rect) -> [(ResizeDirection, Rect); 8] {
         ),
         (
             ResizeDirection::East,
-            Rect::from_min_max(Pos2::new(r - e, t + ne), Pos2::new(r, b - c)),
+            Rect::from_min_max(Pos2::new(r - e, east_top), Pos2::new(r, b - c)),
         ),
     ]
 }
 
-/// Resolve the 8-way borderless resize direction at `pos` inside `viewport`.
+/// Resolve the borderless resize direction at `pos` inside `viewport`.
 ///
-/// Returns `None` everywhere when `is_maximized` is `true` (preserving Fitts's Law
-/// on the top-right `×` Close button), outside `viewport`, in the window interior,
-/// or across the body of the `×` Close button.
+/// Returns `None` everywhere when `is_maximized` is `true`, outside `viewport`, in the
+/// window interior, or anywhere inside the top-right `118×30px` window button cluster.
 #[cfg(test)]
 #[must_use]
 pub(crate) fn resolve_resize_direction(
@@ -175,7 +182,7 @@ pub(crate) fn resolve_resize_direction(
     }
 
     for (dir, rect) in resize_handle_rects(viewport) {
-        if rect.contains(pos) {
+        if rect.width() > 0.0 && rect.height() > 0.0 && rect.contains(pos) {
             return Some(dir);
         }
     }
@@ -352,9 +359,7 @@ impl NyxiaApp {
                         ui.allocate_exact_size(handle_rect.size(), Sense::click_and_drag());
                     let resp = resp.on_hover_cursor(resize_cursor_icon(dir));
                     let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
-                    if (resp.is_pointer_button_down_on() && primary_pressed)
-                        || resp.drag_started_by(PointerButton::Primary)
-                    {
+                    if resp.is_pointer_button_down_on() && primary_pressed {
                         ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
                     }
                 });
@@ -533,6 +538,7 @@ mod win32_dwm {
             lpfn: unsafe extern "system" fn(Hwnd, Lparam) -> i32,
             l_param: Lparam,
         ) -> i32;
+        fn IsWindow(hwnd: Hwnd) -> i32;
         fn IsWindowVisible(hwnd: Hwnd) -> i32;
         fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
     }
@@ -587,10 +593,17 @@ mod win32_dwm {
         }
     }
 
+    /// Check whether a cached `HWND` still refers to a live window.
+    #[must_use]
+    pub(super) fn is_valid_window(hwnd: usize) -> bool {
+        // SAFETY: `IsWindow` safely validates any arbitrary window handle value.
+        unsafe { IsWindow(hwnd as Hwnd) != 0 }
+    }
+
     /// Apply Windows 11 DWM rounded corners and theme-matched border color to `hwnd`.
     ///
-    /// Returns `true` when `DWMWA_WINDOW_CORNER_PREFERENCE` succeeded (Windows 11+),
-    /// or `false` on older Windows versions where the caller falls back to a `1px` stroke.
+    /// Returns `true` when both `DWMWA_WINDOW_CORNER_PREFERENCE` and `DWMWA_BORDER_COLOR`
+    /// succeeded (Windows 11+), or `false` so the caller paints a crisp `1px` fallback stroke.
     #[must_use]
     pub(super) fn apply_dwm_chrome(
         hwnd: usize,
@@ -619,7 +632,7 @@ mod win32_dwm {
             colorref_from_color32(border_subtle)
         };
         // SAFETY: `hwnd` is the current thread's launcher window and `border_color` is a valid `u32`.
-        let _hr_border = unsafe {
+        let hr_border = unsafe {
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
@@ -628,7 +641,7 @@ mod win32_dwm {
             )
         };
 
-        hr_corner >= 0
+        hr_corner >= 0 && hr_border >= 0
     }
 }
 
@@ -663,10 +676,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_resize_direction_covers_all_eight_handles_and_respects_maximize() {
+    fn resolve_resize_direction_covers_handles_and_protects_window_buttons() {
         let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 680.0));
 
-        // All 4 corners
+        // Non-button corners
         assert_eq!(
             resolve_resize_direction(Pos2::new(2.0, 2.0), vp, false),
             Some(ResizeDirection::NorthWest)
@@ -683,14 +696,14 @@ mod tests {
             resolve_resize_direction(Pos2::new(1118.0, 678.0), vp, false),
             Some(ResizeDirection::SouthEast)
         );
-        assert_eq!(
-            resolve_resize_direction(Pos2::new(1119.0, 1.0), vp, false),
-            Some(ResizeDirection::NorthEast)
-        );
 
-        // All 4 edges
+        // All 4 edges outside the top-right 118×30px window button cluster
         assert_eq!(
             resolve_resize_direction(Pos2::new(560.0, 2.0), vp, false),
+            Some(ResizeDirection::North)
+        );
+        assert_eq!(
+            resolve_resize_direction(Pos2::new(1000.0, 2.0), vp, false),
             Some(ResizeDirection::North)
         );
         assert_eq!(
@@ -702,29 +715,39 @@ mod tests {
             Some(ResizeDirection::West)
         );
         assert_eq!(
+            resolve_resize_direction(Pos2::new(1118.0, 31.0), vp, false),
+            Some(ResizeDirection::East)
+        );
+        assert_eq!(
             resolve_resize_direction(Pos2::new(1118.0, 340.0), vp, false),
             Some(ResizeDirection::East)
         );
 
-        // Window interior and Close button body (including near NE corner outside 3×3px)
-        assert_eq!(
-            resolve_resize_direction(Pos2::new(560.0, 340.0), vp, false),
-            None
-        );
-        assert_eq!(
-            resolve_resize_direction(Pos2::new(1099.0, 15.0), vp, false),
-            None
-        );
-        assert_eq!(
-            resolve_resize_direction(Pos2::new(1115.0, 5.0), vp, false),
-            None
-        );
-        assert_eq!(
-            resolve_resize_direction(Pos2::new(-1.0, 10.0), vp, false),
-            None
-        );
+        // Zero overlap across the entire top-right 118×30px Minimize / Maximize / Close cluster
+        // (including top 4px rows of every button, right 4px column of Close, and extreme corner).
+        let controls_left = 1120.0 - WINDOW_CONTROLS_WIDTH;
+        for sample in [
+            Pos2::new(controls_left, 0.0),        // Minimize exact top-left corner
+            Pos2::new(controls_left + 1.0, 1.0),  // Minimize top edge
+            Pos2::new(controls_left + 19.0, 2.0), // Minimize top center
+            Pos2::new(controls_left + 57.0, 1.0), // Maximize top edge
+            Pos2::new(controls_left + 95.0, 2.0), // Close top edge
+            Pos2::new(1119.0, 0.5),               // Close extreme top-right corner
+            Pos2::new(1119.0, 2.0),               // Close upper-right fringe
+            Pos2::new(1118.0, 15.0),              // Close mid-right fringe
+            Pos2::new(1118.0, CHROME_BAR_HEIGHT), // Close exact bottom-right edge
+            Pos2::new(1099.0, 15.0),              // Close center
+            Pos2::new(560.0, 340.0),              // Window interior
+            Pos2::new(-1.0, 10.0),                // Outside viewport
+        ] {
+            assert_eq!(
+                resolve_resize_direction(sample, vp, false),
+                None,
+                "window button / interior point {sample:?} must not trigger resize"
+            );
+        }
 
-        // Maximized disables every single handle (Fitts's Law for Close button at (width, 0))
+        // Maximized disables every single handle
         for sample in [
             Pos2::new(1.0, 1.0),
             Pos2::new(1119.0, 1.0),
