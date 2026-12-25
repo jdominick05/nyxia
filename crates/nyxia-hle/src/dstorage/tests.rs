@@ -3256,6 +3256,7 @@ fn dstorage_phase_timers_record_delta_and_reset() {
 
 #[test]
 fn dstorage_queue_submit_records_global_phase_timers() {
+    let _tlock = lock_and_reset_telemetry_for_test();
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
     use std::io::Write;

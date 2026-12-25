@@ -227,7 +227,10 @@ impl FrameSink {
     /// Register (or clear) an observer invoked at most once per [`FrameSinkMilestone`].
     ///
     /// Any milestones already latched before registration are replayed immediately after releasing
-    /// the sink lock so late observers never miss early frames.
+    /// the sink lock so late observers never miss early frames. Note that
+    /// [`FrameSinkMilestone::FirstNonBlack`] only scans pixels and latches while an observer is
+    /// registered or first-nonblack frame retention (`enable_first_nonblack_frame_capture`) is
+    /// active, avoiding unnecessary full-frame scans on unobserved readback publishes.
     pub fn set_milestone_observer(
         &self,
         observer: Option<Arc<dyn Fn(FrameSinkMilestone, Instant) + Send + Sync>>,
