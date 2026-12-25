@@ -1,6 +1,6 @@
 //! `BufferAddressRegistry`, `UmaAutoImporter`, `GuestVaSync` fallback, and UMA slab aliasing.
 
-use crate::exports::{BackingAlias, BackingAliasResolver};
+use crate::exports::{BackingAlias, BackingAliasResolver, XboxPageMappingOp};
 use crate::resource::{
     ExternalHostImportBacking, ResourceInner, is_committed_readable_guest_range,
     is_readable_page_protection, range_touches_physical_allocation,
@@ -8,6 +8,7 @@ use crate::resource::{
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{BufferId, GpuError, HostGpu};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use super::copy::align_up_u64;
@@ -101,25 +102,210 @@ impl PlacedBufferExtentInner {
     }
 }
 
+/// Single active contiguous `UpdatePageMappingsX` sparse destination -> backing pool alias run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SparseAliasRun {
+    /// Non-zero mapped byte length (typically a multiple of 64 KiB).
+    pub(crate) byte_len: u64,
+    /// Stable physical backing pool guest VA mapped at `dest_va`.
+    pub(crate) backing_va: u64,
+}
+
+/// Raw entry captured from [`BufferAddressRegistry`] for immutable GPU snapshot construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawBackingEntry {
+    pub(crate) seq: u64,
+    pub(crate) base: u64,
+    pub(crate) size: u64,
+    pub(crate) id: BufferId,
+    pub(crate) is_uma_slab: bool,
+}
+
+/// Raw placed-buffer logical extent captured from [`BufferAddressRegistry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawPlacedExtent {
+    pub(crate) token: u64,
+    pub(crate) base: u64,
+    pub(crate) logical_size: u64,
+}
+
+/// Raw tracked `UpdatePageMappingsX` sparse alias run captured from [`BufferAddressRegistry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawSparseAlias {
+    pub(crate) dest_va: u64,
+    pub(crate) byte_len: u64,
+    pub(crate) backing_va: u64,
+}
+
+/// Point-in-time raw snapshot of [`BufferAddressRegistry`] state for GPU VA table building.
+pub(crate) struct RawVaRegistrySnapshot {
+    pub(crate) mutation_gen: u64,
+    pub(crate) entries: Vec<RawBackingEntry>,
+    pub(crate) placed_extents: Vec<RawPlacedExtent>,
+    pub(crate) sparse_aliases: Vec<RawSparseAlias>,
+    pub(crate) backing_alias_resolver: Option<BackingAliasResolver>,
+    pub(crate) telemetry: BufferAddressRegistryTelemetry,
+}
+
+/// Always-on fragmentation, churn, and residency telemetry for [`BufferAddressRegistry`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BufferAddressRegistryTelemetry {
+    /// Distinct live [`BufferId`] handles currently tracked.
+    pub live_id_count: usize,
+    /// Total live backing VA range entries (`by_base` buckets + `large` list).
+    pub live_entry_count: usize,
+    /// Live entries exceeding `BUFFER_ADDR_LARGE_THRESHOLD` (16 MiB).
+    pub large_entry_count: usize,
+    /// Live placed-buffer logical extents currently tracked.
+    pub live_placed_extent_count: usize,
+    /// Live coalesced `UpdatePageMappingsX` sparse destination alias runs.
+    pub active_sparse_alias_runs: usize,
+    /// Cumulative backing-entry insertions (`insert` + `insert_uma_slab`).
+    pub insert_count: u64,
+    /// Cumulative backing-entry removals (`remove_by_id` removing at least one entry).
+    pub remove_count: u64,
+    /// Cumulative placed-extent insertions.
+    pub placed_insert_count: u64,
+    /// Cumulative placed-extent removals.
+    pub placed_remove_count: u64,
+    /// Cumulative `UpdatePageMappingsX` batches applied.
+    pub page_mapping_batches: u64,
+    /// Cumulative `UpdatePageMappingsX` map operations applied.
+    pub page_mapping_map_ops: u64,
+    /// Cumulative `UpdatePageMappingsX` unmap operations applied.
+    pub page_mapping_unmap_ops: u64,
+    /// Cumulative 64 KiB pages mapped or unmapped via `UpdatePageMappingsX`.
+    pub page_mapping_remapped_pages: u64,
+    /// Monotonic mutation generation incremented on every registry state change.
+    pub mutation_generation: u64,
+}
+
+#[derive(Default)]
+struct RegistryTelemetryCounters {
+    insert_count: AtomicU64,
+    remove_count: AtomicU64,
+    placed_insert_count: AtomicU64,
+    placed_remove_count: AtomicU64,
+    page_mapping_batches: AtomicU64,
+    page_mapping_map_ops: AtomicU64,
+    page_mapping_unmap_ops: AtomicU64,
+    page_mapping_remapped_pages: AtomicU64,
+    mutation_gen: AtomicU64,
+}
+
+/// Punch out `[cut_start .. cut_end)` from a sorted, strictly non-overlapping `BTreeMap` of
+/// `dest_va -> SparseAliasRun`, trimming or splitting overlapping runs as needed.
+fn erase_sparse_alias_range(map: &mut BTreeMap<u64, SparseAliasRun>, cut_start: u64, cut_end: u64) {
+    if cut_start >= cut_end {
+        return;
+    }
+    let mut overlapping = Vec::new();
+    // Include at most one predecessor whose interval may straddle `cut_start`.
+    if let Some((&prev_start, &prev_run)) = map.range(..cut_start).next_back()
+        && prev_start.saturating_add(prev_run.byte_len) > cut_start
+    {
+        overlapping.push((prev_start, prev_run));
+    }
+    for (&start, &run) in map.range(cut_start..cut_end) {
+        overlapping.push((start, run));
+    }
+    for (start, run) in overlapping {
+        map.remove(&start);
+        let end = start.saturating_add(run.byte_len);
+        if start < cut_start {
+            map.insert(
+                start,
+                SparseAliasRun {
+                    byte_len: cut_start - start,
+                    backing_va: run.backing_va,
+                },
+            );
+        }
+        if end > cut_end {
+            let right_off = cut_end - start;
+            if let Some(right_backing) = run.backing_va.checked_add(right_off) {
+                map.insert(
+                    cut_end,
+                    SparseAliasRun {
+                        byte_len: end - cut_end,
+                        backing_va: right_backing,
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Insert `[dest_va .. dest_va + byte_len) -> backing_va` into `map`, overwriting any overlapping
+/// sparse aliases and coalescing with immediately adjacent contiguous backing runs.
+fn insert_sparse_alias_run(
+    map: &mut BTreeMap<u64, SparseAliasRun>,
+    mut dest_va: u64,
+    mut byte_len: u64,
+    mut backing_va: u64,
+) {
+    if dest_va == 0 || backing_va == 0 || byte_len == 0 {
+        return;
+    }
+    let Some(dest_end) = dest_va.checked_add(byte_len) else {
+        return;
+    };
+    if backing_va.checked_add(byte_len).is_none() {
+        return;
+    }
+    erase_sparse_alias_range(map, dest_va, dest_end);
+    // Coalesce with immediate predecessor if both guest VA and backing VA are contiguous.
+    if let Some((&prev_start, &prev_run)) = map.range(..dest_va).next_back()
+        && prev_start.checked_add(prev_run.byte_len) == Some(dest_va)
+        && prev_run.backing_va.checked_add(prev_run.byte_len) == Some(backing_va)
+        && let Some(merged_len) = prev_run.byte_len.checked_add(byte_len)
+    {
+        map.remove(&prev_start);
+        dest_va = prev_start;
+        backing_va = prev_run.backing_va;
+        byte_len = merged_len;
+    }
+    // Coalesce with immediate successor if both guest VA and backing VA are contiguous.
+    if let Some(cur_end) = dest_va.checked_add(byte_len)
+        && let Some(&next_run) = map.get(&cur_end)
+        && backing_va.checked_add(byte_len) == Some(next_run.backing_va)
+        && let Some(merged_len) = byte_len.checked_add(next_run.byte_len)
+    {
+        map.remove(&cur_end);
+        byte_len = merged_len;
+    }
+    map.insert(
+        dest_va,
+        SparseAliasRun {
+            byte_len,
+            backing_va,
+        },
+    );
+}
+
 /// Registry of live buffer GPU virtual address ranges for `IASetVertexBuffers`,
-/// `IASetIndexBuffer`, and `Set*Root*View` resolution.
+/// `IASetIndexBuffer`, `Set*Root*View`, and GPU-readable VA->BDA table snapshots.
 #[derive(Default)]
 pub struct BufferAddressRegistry {
     entries: RwLock<BufferAddressRegistryInner>,
     placed_extents: RwLock<PlacedBufferExtentInner>,
+    sparse_aliases: RwLock<BTreeMap<u64, SparseAliasRun>>,
     backing_alias_resolver: Option<BackingAliasResolver>,
+    telemetry: RegistryTelemetryCounters,
 }
 
 impl BufferAddressRegistry {
     /// Construct a new [`BufferAddressRegistry`] with an optional live `UpdatePageMappingsX`
     /// backing-VA alias resolver.
-    pub(crate) fn with_backing_alias_resolver(
+    pub fn with_backing_alias_resolver(
         backing_alias_resolver: Option<BackingAliasResolver>,
     ) -> Self {
         Self {
             entries: RwLock::new(BufferAddressRegistryInner::default()),
             placed_extents: RwLock::new(PlacedBufferExtentInner::default()),
+            sparse_aliases: RwLock::new(BTreeMap::new()),
             backing_alias_resolver,
+            telemetry: RegistryTelemetryCounters::default(),
         }
     }
 
@@ -178,6 +364,8 @@ impl BufferAddressRegistry {
                 .push((seq, size, id, is_uma_slab));
         }
         inner.by_id.entry(id).or_default().push((address, is_large));
+        self.telemetry.insert_count.fetch_add(1, Ordering::Relaxed);
+        self.telemetry.mutation_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Remove all registered VA entries referencing `id`.
@@ -189,6 +377,7 @@ impl BufferAddressRegistry {
         let Some(locations) = inner.by_id.remove(&id) else {
             return;
         };
+        let removed_count = locations.len() as u64;
         let mut had_large = false;
         for (base, is_large) in locations {
             if is_large {
@@ -206,11 +395,83 @@ impl BufferAddressRegistry {
         if inner.by_base.is_empty() {
             inner.small_max_size = 0;
         }
+        self.telemetry
+            .remove_count
+            .fetch_add(removed_count.max(1), Ordering::Relaxed);
+        self.telemetry.mutation_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Record a validated batch of applied `UpdatePageMappingsX` map/unmap operations so GPU
+    /// VA->BDA table snapshots split non-contiguous sparse remaps cleanly at their backing runs
+    /// and expose fragmentation telemetry.
+    pub fn apply_page_mapping_ops(&self, ops: &[XboxPageMappingOp]) {
+        if ops.is_empty() {
+            return;
+        }
+        const PAGE_SIZE: u64 = 64 * 1024;
+        let mut map_ops = 0u64;
+        let mut unmap_ops = 0u64;
+        let mut remapped_pages = 0u64;
+        let mut aliases = self
+            .sparse_aliases
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        for &op in ops {
+            match op {
+                XboxPageMappingOp::Map {
+                    dest_va,
+                    backing_va,
+                    byte_len,
+                } => {
+                    if byte_len == 0 {
+                        continue;
+                    }
+                    insert_sparse_alias_run(&mut aliases, dest_va, byte_len, backing_va);
+                    map_ops = map_ops.saturating_add(1);
+                    remapped_pages = remapped_pages.saturating_add(byte_len.div_ceil(PAGE_SIZE));
+                }
+                XboxPageMappingOp::Unmap { dest_va, byte_len } => {
+                    if byte_len == 0 {
+                        continue;
+                    }
+                    if let Some(end) = dest_va.checked_add(byte_len) {
+                        erase_sparse_alias_range(&mut aliases, dest_va, end);
+                    }
+                    unmap_ops = unmap_ops.saturating_add(1);
+                    remapped_pages = remapped_pages.saturating_add(byte_len.div_ceil(PAGE_SIZE));
+                }
+            }
+        }
+        if map_ops > 0 || unmap_ops > 0 {
+            self.telemetry
+                .page_mapping_batches
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry
+                .page_mapping_map_ops
+                .fetch_add(map_ops, Ordering::Relaxed);
+            self.telemetry
+                .page_mapping_unmap_ops
+                .fetch_add(unmap_ops, Ordering::Relaxed);
+            self.telemetry
+                .page_mapping_remapped_pages
+                .fetch_add(remapped_pages, Ordering::Relaxed);
+            // Bump `mutation_gen` while still holding `sparse_aliases` write lock so
+            // `snapshot_raw_state` (which acquires all three read locks in canonical order)
+            // always observes an exact linearizable generation.
+            self.telemetry.mutation_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Monotonic mutation generation incremented on every backing entry, placed extent, or
+    /// `UpdatePageMappingsX` sparse alias change.
+    #[must_use]
+    pub fn mutation_generation(&self) -> u64 {
+        self.telemetry.mutation_gen.load(Ordering::Acquire)
     }
 
     /// Number of distinct live `BufferId`s currently tracked.
-    #[cfg(test)]
-    pub(crate) fn live_id_count(&self) -> usize {
+    #[must_use]
+    pub fn live_id_count(&self) -> usize {
         self.entries
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -218,11 +479,181 @@ impl BufferAddressRegistry {
             .len()
     }
 
-    /// Number of non-empty base buckets + large entries currently tracked.
-    #[cfg(test)]
-    pub(crate) fn live_entry_count(&self) -> usize {
+    /// Number of live backing VA entries (`by_base` buckets + `large` entries) currently tracked.
+    #[must_use]
+    pub fn live_entry_count(&self) -> usize {
         let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
         inner.by_base.values().map(Vec::len).sum::<usize>() + inner.large.len()
+    }
+
+    /// Number of live backing VA entries exceeding `BUFFER_ADDR_LARGE_THRESHOLD` (16 MiB).
+    #[must_use]
+    pub fn large_entry_count(&self) -> usize {
+        self.entries
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .large
+            .len()
+    }
+
+    /// Number of active coalesced `UpdatePageMappingsX` sparse destination alias runs.
+    #[must_use]
+    pub fn active_sparse_alias_count(&self) -> usize {
+        self.sparse_aliases
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    /// Point-in-time snapshot of live counts, churn, and `UpdatePageMappingsX` telemetry.
+    #[must_use]
+    pub fn telemetry_snapshot(&self) -> BufferAddressRegistryTelemetry {
+        let (live_id_count, live_entry_count, large_entry_count) = {
+            let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
+            let entries = inner.by_base.values().map(Vec::len).sum::<usize>() + inner.large.len();
+            (inner.by_id.len(), entries, inner.large.len())
+        };
+        let live_placed_extent_count = self
+            .placed_extents
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .by_token
+            .len();
+        let active_sparse_alias_runs = self
+            .sparse_aliases
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        BufferAddressRegistryTelemetry {
+            live_id_count,
+            live_entry_count,
+            large_entry_count,
+            live_placed_extent_count,
+            active_sparse_alias_runs,
+            insert_count: self.telemetry.insert_count.load(Ordering::Relaxed),
+            remove_count: self.telemetry.remove_count.load(Ordering::Relaxed),
+            placed_insert_count: self.telemetry.placed_insert_count.load(Ordering::Relaxed),
+            placed_remove_count: self.telemetry.placed_remove_count.load(Ordering::Relaxed),
+            page_mapping_batches: self.telemetry.page_mapping_batches.load(Ordering::Relaxed),
+            page_mapping_map_ops: self.telemetry.page_mapping_map_ops.load(Ordering::Relaxed),
+            page_mapping_unmap_ops: self
+                .telemetry
+                .page_mapping_unmap_ops
+                .load(Ordering::Relaxed),
+            page_mapping_remapped_pages: self
+                .telemetry
+                .page_mapping_remapped_pages
+                .load(Ordering::Relaxed),
+            mutation_generation: self.telemetry.mutation_gen.load(Ordering::Acquire),
+        }
+    }
+
+    /// Capture an atomic, linearizable point-in-time raw copy of backing entries, placed extents,
+    /// and tracked sparse aliases by acquiring all three read locks in canonical order
+    /// (`entries` -> `placed_extents` -> `sparse_aliases`). All mutators bump `mutation_gen`
+    /// while holding their write lock, so concurrent updates can never produce a torn
+    /// mixed-generation snapshot. All locks are released before calling `HostGpu`.
+    pub(crate) fn snapshot_raw_state(&self) -> RawVaRegistrySnapshot {
+        let entries_guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let placed_guard = self
+            .placed_extents
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let aliases_guard = self
+            .sparse_aliases
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let mutation_gen = self.telemetry.mutation_gen.load(Ordering::Acquire);
+
+        let total_entries =
+            entries_guard.by_base.values().map(Vec::len).sum::<usize>() + entries_guard.large.len();
+        let mut entries = Vec::with_capacity(total_entries);
+        for (&base, bucket) in &entries_guard.by_base {
+            for &(seq, size, id, is_uma_slab) in bucket {
+                entries.push(RawBackingEntry {
+                    seq,
+                    base,
+                    size,
+                    id,
+                    is_uma_slab,
+                });
+            }
+        }
+        for &(seq, base, size, id, is_uma_slab) in &entries_guard.large {
+            entries.push(RawBackingEntry {
+                seq,
+                base,
+                size,
+                id,
+                is_uma_slab,
+            });
+        }
+        let live_id_count = entries_guard.by_id.len();
+        let large_entry_count = entries_guard.large.len();
+
+        let total_placed =
+            placed_guard.by_base.values().map(Vec::len).sum::<usize>() + placed_guard.large.len();
+        let mut placed_extents = Vec::with_capacity(total_placed);
+        for (&base, bucket) in &placed_guard.by_base {
+            for &(token, logical_size) in bucket {
+                placed_extents.push(RawPlacedExtent {
+                    token,
+                    base,
+                    logical_size,
+                });
+            }
+        }
+        for &(token, base, logical_size) in &placed_guard.large {
+            placed_extents.push(RawPlacedExtent {
+                token,
+                base,
+                logical_size,
+            });
+        }
+
+        let sparse_aliases = aliases_guard
+            .iter()
+            .map(|(&dest_va, run)| RawSparseAlias {
+                dest_va,
+                byte_len: run.byte_len,
+                backing_va: run.backing_va,
+            })
+            .collect::<Vec<_>>();
+
+        let telemetry = BufferAddressRegistryTelemetry {
+            live_id_count,
+            live_entry_count: entries.len(),
+            large_entry_count,
+            live_placed_extent_count: placed_extents.len(),
+            active_sparse_alias_runs: sparse_aliases.len(),
+            insert_count: self.telemetry.insert_count.load(Ordering::Relaxed),
+            remove_count: self.telemetry.remove_count.load(Ordering::Relaxed),
+            placed_insert_count: self.telemetry.placed_insert_count.load(Ordering::Relaxed),
+            placed_remove_count: self.telemetry.placed_remove_count.load(Ordering::Relaxed),
+            page_mapping_batches: self.telemetry.page_mapping_batches.load(Ordering::Relaxed),
+            page_mapping_map_ops: self.telemetry.page_mapping_map_ops.load(Ordering::Relaxed),
+            page_mapping_unmap_ops: self
+                .telemetry
+                .page_mapping_unmap_ops
+                .load(Ordering::Relaxed),
+            page_mapping_remapped_pages: self
+                .telemetry
+                .page_mapping_remapped_pages
+                .load(Ordering::Relaxed),
+            mutation_generation: mutation_gen,
+        };
+        drop(aliases_guard);
+        drop(placed_guard);
+        drop(entries_guard);
+
+        RawVaRegistrySnapshot {
+            mutation_gen,
+            entries,
+            placed_extents,
+            sparse_aliases,
+            backing_alias_resolver: self.backing_alias_resolver.clone(),
+            telemetry,
+        }
     }
 
     pub(super) fn resolve_raw_with_provenance(
@@ -399,6 +830,10 @@ impl BufferAddressRegistry {
                 .push((token, logical_size));
         }
         inner.by_token.insert(token, (base, is_large));
+        self.telemetry
+            .placed_insert_count
+            .fetch_add(1, Ordering::Relaxed);
+        self.telemetry.mutation_gen.fetch_add(1, Ordering::Release);
         Some(token)
     }
 
@@ -422,6 +857,10 @@ impl BufferAddressRegistry {
                 inner.small_max_size = 0;
             }
         }
+        self.telemetry
+            .placed_remove_count
+            .fetch_add(1, Ordering::Relaxed);
+        self.telemetry.mutation_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Return the remaining logical byte span (`logical_size - offset`) of the newest live placed
@@ -454,8 +893,8 @@ impl BufferAddressRegistry {
     }
 
     /// Number of live placed-buffer logical extents currently tracked.
-    #[cfg(test)]
-    pub(crate) fn live_placed_extent_count(&self) -> usize {
+    #[must_use]
+    pub fn live_placed_extent_count(&self) -> usize {
         self.placed_extents
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -943,6 +1382,11 @@ impl UmaAutoImporter {
         &self,
     ) -> Option<&crate::exports::VirtualAllocationQueryCallback> {
         self.virtual_allocation_query.as_ref()
+    }
+
+    /// Access the shared [`BufferAddressRegistry`] updated by this importer.
+    pub(crate) fn buffer_addrs(&self) -> &Arc<BufferAddressRegistry> {
+        &self.buffer_addrs
     }
 
     /// Register a live static `MEM_PHYSICAL` placed-buffer external host import so

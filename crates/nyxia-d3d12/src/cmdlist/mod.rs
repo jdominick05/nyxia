@@ -9,6 +9,7 @@ mod readback;
 mod recording;
 mod roots;
 mod uma;
+pub mod va_table;
 mod vtable;
 mod xbox_slots;
 
@@ -96,9 +97,18 @@ pub(crate) use recording::COMPUTE_SEGMENT_MAX_DISPATCHES;
 pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy, ReplayOp};
 #[cfg(test)]
 pub(crate) use uma::compute_uma_auto_import_window;
-pub use uma::{BufferAddressRegistry, UmaAutoImporter};
+pub use uma::{BufferAddressRegistry, BufferAddressRegistryTelemetry, UmaAutoImporter};
 #[allow(unused_imports)]
 pub(crate) use uma::{MAX_UMA_AUTO_IMPORT_WINDOW, contiguous_committed_readable_span};
+pub use va_table::{
+    GpuVaTableOwner, VA_ENTRY_FLAG_CHUNK_SPLIT, VA_ENTRY_FLAG_PLACED_CLAMPED,
+    VA_ENTRY_FLAG_SPARSE_ALIAS, VA_ENTRY_FLAG_UMA_SLAB, VA_SENTINEL_ALLOC_BYTES,
+    VA_SENTINEL_OFFSET_MASK, VA_SENTINEL_OFFSET_MASK_16, VA_SENTINEL_TAIL_SLACK_BYTES,
+    VA_SENTINEL_WINDOW_BYTES, VA_TABLE_ENTRY_STRIDE_BYTES, VaLookupResult, VaTableBinding,
+    VaTableBuildStats, VaTableEntry, VaTableHeader, VaTableSnapshot, VaTableUpload,
+    build_va_table_snapshot, sentinel_load_bda, sentinel_store_bda,
+    va_table_upload_visibility_barrier,
+};
 pub use vtable::{
     ID3D12GraphicsCommandListVtbl, ID3D12XboxGraphicsCommandListVtbl, XBOX_CMDLIST_EXT_BASE_SLOT,
     XBOX_CMDLIST_EXT_SLOT_COUNT, XBOX_CMDLIST_PRE_HEAPS_BASE_SLOT,

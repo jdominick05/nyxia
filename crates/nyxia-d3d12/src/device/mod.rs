@@ -10,7 +10,7 @@ mod xbox_slots;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::cmdlist::{BufferAddressRegistry, UmaAutoImporter};
+use crate::cmdlist::{BufferAddressRegistry, GpuVaTableOwner, UmaAutoImporter, VaTableBinding};
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_INVALIDARG, E_POINTER, GUID, HRESULT, IID_ID3D12DEVICE,
     IID_ID3D12DEVICE1, IID_ID3D12DEVICE2, IID_ID3D12DEVICE3, IID_ID3D12DEVICE4, IID_ID3D12DEVICE5,
@@ -490,6 +490,9 @@ pub struct DeviceState {
     /// before the first guest `Create*PipelineState`, by the runtime that loaded the journal
     /// file; stays empty when no journal is injected or `NYXIA_PIPELINE_USAGE_DISABLE=1`.
     usage_journal: std::sync::OnceLock<Arc<crate::pipeline_usage::PipelineUsageJournal>>,
+    /// Lazily-allocated GPU-readable Guest-VA -> Host-BDA translation table owner and dedicated
+    /// read-only zero / writable scratch-sink OOB sentinel buffers (`#933`).
+    pub va_table: Arc<GpuVaTableOwner>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -515,6 +518,7 @@ impl Drop for DeviceState {
         // PSO/`GraphicsPipelineTemplate` drops.
         inline_root_sigs.clear();
         drop(inline_root_sigs);
+        self.va_table.retire_all_for_device_drop();
         let deferred_views = self.deferred_view_reaper.take_for_device_drop();
         let deferred_textures = self.deferred_texture_reaper.take_for_device_drop();
         let deferred_buffers = self.deferred_buffer_reaper.take_for_device_drop();
@@ -647,6 +651,19 @@ impl DeviceState {
         &self,
     ) -> Option<&Arc<crate::pipeline_usage::PipelineUsageJournal>> {
         self.usage_journal.get()
+    }
+
+    /// Read-only accessor exposing the latest published GPU VA->BDA table binding and OOB
+    /// sentinel BDAs for `#934`/`#935` private root-constant binding, or `None` before first sync.
+    #[must_use]
+    pub fn current_va_table_binding(&self) -> Option<VaTableBinding> {
+        self.va_table.current_va_table_binding()
+    }
+
+    /// Synchronize the device's immutable GPU VA->BDA table snapshot from `buffer_addrs` and
+    /// return its active [`VaTableBinding`].
+    pub fn sync_va_table(&self) -> gantry_host_api::GpuResult<VaTableBinding> {
+        self.va_table.sync_snapshot()
     }
 
     /// Attach the persistent usage journal. Only the first attach wins, and nothing is attached
@@ -827,6 +844,11 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         Arc::clone(&deferred_host_handle_reaper),
         crate::pipeline_prewarm::PrewarmConfig::from_env(),
     );
+    let va_table = Arc::new(GpuVaTableOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&deferred_buffer_reaper),
+    ));
     let dev = ComObject::new(
         vtbl,
         DeviceState {
@@ -873,6 +895,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             eager_pipelines: AtomicBool::new(pipelines::eager_pipelines_from_env()),
             eager_translation: AtomicBool::new(pipelines::eager_translation_from_env()),
             usage_journal: std::sync::OnceLock::new(),
+            va_table,
             com_this: AtomicUsize::new(0),
         },
     );

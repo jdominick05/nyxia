@@ -813,6 +813,27 @@ impl DeferredBufferReaper {
         }
     }
 
+    /// Retire a standalone owned host buffer (no pin, range guard, or guest allocation) through
+    /// the device timeline.
+    ///
+    /// Used by device-owned GPU infrastructure such as `GpuVaTableOwner` so superseded immutable
+    /// GPU table buffers and transient upload staging buffers retire cleanly through the shared
+    /// `#932` timeline mechanism without mutating or destroying in-flight buffers.
+    pub(crate) fn retire_buffer(&self, host: &dyn HostGpu, buf_id: BufferId, estimated_bytes: u64) {
+        self.retire_or_drain_on_resource_drop(
+            host,
+            RetiredBuffer {
+                buf_id,
+                estimated_bytes,
+                pin: None,
+                range_guard: None,
+                guest_allocation: None,
+                tickets: Vec::new(),
+                retire_epoch: 0,
+            },
+        );
+    }
+
     /// Take all pending retired buffers for device teardown and mark this reaper closed.
     pub(crate) fn take_for_device_drop(&self) -> Vec<RetiredBuffer> {
         let (abandoned, entries) = {

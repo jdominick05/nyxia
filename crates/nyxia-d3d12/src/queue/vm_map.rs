@@ -322,6 +322,9 @@ pub(super) unsafe extern "win64" fn xbox_queue_update_page_mappings_x(
         prepare_page_mapping_ops(&obj.state, &ops);
         match mapper.apply_page_mappings_attempt(&ops, is_final_attempt) {
             XboxPageMappingOutcome::Applied => {
+                if let Some(buffer_addrs) = obj.state.buffer_addrs() {
+                    buffer_addrs.apply_page_mapping_ops(&ops);
+                }
                 hr = S_OK;
                 break;
             }

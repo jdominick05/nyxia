@@ -71,6 +71,7 @@ pub(super) unsafe extern "win64" fn dev_create_command_queue(
         unsafe { *desc },
         dev.state.device_origin,
         Some(Arc::clone(&dev.state.uma_importer)),
+        Some(Arc::clone(&dev.state.buffer_addrs)),
         dev.state.virtual_allocation_query.clone(),
     );
     q.state.set_frame_pacer(Some(Arc::clone(&dev.state.frame_pacer)));

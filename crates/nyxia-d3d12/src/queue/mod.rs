@@ -35,7 +35,7 @@ use gantry_host_api::{CommandListId, FenceId, GpuError, HostGpu, TextureId};
 
 #[cfg(test)]
 use crate::cmdlist::PendingBottomOfPipeWrite;
-use crate::cmdlist::UmaAutoImporter;
+use crate::cmdlist::{BufferAddressRegistry, UmaAutoImporter};
 use crate::com::{
     ComImpl, ComObject, ComPtr, DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, GUID, HRESULT,
     IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, S_OK,
@@ -437,6 +437,9 @@ pub struct CommandQueueState {
     /// Optional shared Xbox UMA auto-importer used by `UpdatePageMappingsX` for rare first-time
     /// eviction when a previously non-aliased static `MEM_PHYSICAL` range is remapped.
     uma_importer: Option<Arc<UmaAutoImporter>>,
+    /// Device-scoped buffer VA registry updated directly by `UpdatePageMappingsX` even on queues
+    /// without an attached `uma_importer`.
+    buffer_addrs: Option<Arc<BufferAddressRegistry>>,
     /// Lazily initialized synchronous texture readback context.
     sync_readback: Mutex<Option<StagingReadback>>,
     /// Lazily initialized async 2-slot readback ring shared weakly with the sink flusher.
@@ -743,6 +746,14 @@ impl CommandQueueState {
 
     pub(super) fn uma_importer(&self) -> Option<&Arc<UmaAutoImporter>> {
         self.uma_importer.as_ref()
+    }
+
+    /// Access the device's [`BufferAddressRegistry`] directly (falling back to `uma_importer`
+    /// when a test queue attached only an importer).
+    pub(super) fn buffer_addrs(&self) -> Option<&Arc<BufferAddressRegistry>> {
+        self.buffer_addrs
+            .as_ref()
+            .or_else(|| self.uma_importer.as_ref().map(|u| u.buffer_addrs()))
     }
 
     /// Validate and present a live [`ID3D12Resource`] directly to the effective [`FrameSink`].
@@ -1185,6 +1196,7 @@ pub(crate) fn new_command_queue_for_device(
     desc: D3D12_COMMAND_QUEUE_DESC,
     origin: DeviceOrigin,
     uma_importer: Option<Arc<UmaAutoImporter>>,
+    buffer_addrs: Option<Arc<BufferAddressRegistry>>,
     _virtual_allocation_query: Option<VirtualAllocationQueryCallback>,
 ) -> ComPtr<ID3D12CommandQueue> {
     let vtbl = match origin {
@@ -1202,6 +1214,7 @@ pub(crate) fn new_command_queue_for_device(
             frame_sink: Mutex::new(None),
             xbox_vm_mapper: Mutex::new(None),
             uma_importer,
+            buffer_addrs,
             sync_readback: Mutex::new(None),
             ring_readback: Arc::new(Mutex::new(None)),
             readback_flusher: Mutex::new(None),
@@ -1232,7 +1245,16 @@ pub fn new_command_queue_for_origin_with_descriptors(
     desc: D3D12_COMMAND_QUEUE_DESC,
     origin: DeviceOrigin,
 ) -> ComPtr<ID3D12CommandQueue> {
-    new_command_queue_for_device(host, upload_tracker, descriptors, desc, origin, None, None)
+    new_command_queue_for_device(
+        host,
+        upload_tracker,
+        descriptors,
+        desc,
+        origin,
+        None,
+        None,
+        None,
+    )
 }
 
 /// Create a new `ID3D12CommandQueue` COM object with the vtable layout for `origin`.

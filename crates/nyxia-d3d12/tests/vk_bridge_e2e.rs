@@ -11151,3 +11151,999 @@ fn vk_bridge_deferred_buffer_release_before_fence_wait_e2e() {
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+/// Build a clean-room SPIR-V 1.6 compute shader (`LocalSize 16 1 1`) that executes the exact
+/// GPU binary-search lookup against `VaTableEntry` (32-byte stride) and routes misses to the
+/// dedicated 68 KiB read-only zero-sentinel (loads) or writable scratch-sink (stores).
+///
+/// Push constants (`RootParameter::Constants { count: 12 }`, 48 bytes):
+/// - `0..2`: `table_bda` (`u64`)
+/// - `2`:    `entry_count` (`u32`)
+/// - `3`:    `flags` (`u32`)
+/// - `4..6`: `zero_sentinel_bda` (`u64`)
+/// - `6..8`: `sink_sentinel_bda` (`u64`)
+/// - `8..10`: `req_buf_bda` (`u64`) — array of 16 × 32-byte requests
+///   (`+0x00 guest_va: u64`, `+0x08 access_bytes: u64`, `+0x10 op: u32 (0=read,1=write)`, `+0x14 write_val: u32`)
+/// - `10..12`: `out_buf_bda` (`u64`) — array of 16 × 16-byte outputs
+///   (`+0x00 resolved_bda: u64`, `+0x08 read_val: u32`, `+0x0C hit_flag: u32`)
+fn build_va_table_lookup_compute_spirv() -> Vec<u32> {
+    const MAGIC: u32 = 0x0723_0203;
+    const VERSION: u32 = 0x0001_0600;
+    const OP_EXTENSION: u32 = 10;
+    const OP_MEMORY_MODEL: u32 = 14;
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_CAPABILITY: u32 = 17;
+    const OP_TYPE_VOID: u32 = 19;
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_TYPE_FUNCTION: u32 = 33;
+    const OP_CONSTANT_FALSE: u32 = 42;
+    const OP_CONSTANT: u32 = 43;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_VARIABLE: u32 = 59;
+    const OP_LOAD: u32 = 61;
+    const OP_STORE: u32 = 62;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const OP_COMPOSITE_EXTRACT: u32 = 81;
+    const OP_U_CONVERT: u32 = 113;
+    const OP_CONVERT_U_TO_PTR: u32 = 120;
+    const OP_IADD: u32 = 128;
+    const OP_ISUB: u32 = 130;
+    const OP_LOGICAL_AND: u32 = 167;
+    const OP_SELECT: u32 = 169;
+    const OP_I_NOT_EQUAL: u32 = 171;
+    const OP_U_GREATER_THAN: u32 = 172;
+    const OP_U_LESS_THAN: u32 = 176;
+    const OP_U_LESS_THAN_EQUAL: u32 = 178;
+    const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
+    const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
+    const OP_BITWISE_OR: u32 = 197;
+    const OP_BITWISE_AND: u32 = 199;
+    const OP_PHI: u32 = 245;
+    const OP_LOOP_MERGE: u32 = 246;
+    const OP_SELECTION_MERGE: u32 = 247;
+    const OP_LABEL: u32 = 248;
+    const OP_BRANCH: u32 = 249;
+    const OP_BRANCH_CONDITIONAL: u32 = 250;
+    const OP_RETURN: u32 = 253;
+
+    const CAP_SHADER: u32 = 1;
+    const CAP_INT64: u32 = 11;
+    const CAP_PSB: u32 = 5347;
+    const ADDR_PSB64: u32 = 5348;
+    const MEM_GLSL450: u32 = 1;
+    const EXEC_GLCOMPUTE: u32 = 5;
+    const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+    const SC_INPUT: u32 = 1;
+    const SC_PUSH_CONSTANT: u32 = 9;
+    const SC_PSB: u32 = 5349;
+    const DEC_BLOCK: u32 = 2;
+    const DEC_BUILTIN: u32 = 11;
+    const DEC_OFFSET: u32 = 35;
+    const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+    const MEM_ALIGNED: u32 = 2;
+
+    struct Spv {
+        next_id: u32,
+        words: Vec<u32>,
+    }
+    impl Spv {
+        fn new() -> Self {
+            Self {
+                next_id: 1,
+                words: vec![MAGIC, VERSION, 0, 0, 0],
+            }
+        }
+        fn id(&mut self) -> u32 {
+            let id = self.next_id;
+            self.next_id += 1;
+            id
+        }
+        fn op(&mut self, opcode: u32, operands: &[u32]) {
+            let wc = (operands.len() as u32) + 1;
+            self.words.push((wc << 16) | opcode);
+            self.words.extend_from_slice(operands);
+        }
+        fn encode_str(s: &str) -> Vec<u32> {
+            let mut bytes = s.as_bytes().to_vec();
+            bytes.push(0);
+            while !bytes.len().is_multiple_of(4) {
+                bytes.push(0);
+            }
+            bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        }
+        fn finish(mut self) -> Vec<u32> {
+            self.words[3] = self.next_id;
+            self.words
+        }
+    }
+
+    let mut s = Spv::new();
+    s.op(OP_CAPABILITY, &[CAP_SHADER]);
+    s.op(OP_CAPABILITY, &[CAP_INT64]);
+    s.op(OP_CAPABILITY, &[CAP_PSB]);
+    let ext = Spv::encode_str("SPV_KHR_physical_storage_buffer");
+    s.op(OP_EXTENSION, &ext);
+    s.op(OP_MEMORY_MODEL, &[ADDR_PSB64, MEM_GLSL450]);
+
+    let main_fn = s.id();
+    let var_push = s.id();
+    let var_gid = s.id();
+    let mut ep = vec![EXEC_GLCOMPUTE, main_fn];
+    ep.extend(Spv::encode_str("main"));
+    ep.push(var_push);
+    ep.push(var_gid);
+    s.op(OP_ENTRY_POINT, &ep);
+    s.op(
+        OP_EXECUTION_MODE,
+        &[main_fn, EXEC_MODE_LOCAL_SIZE, 16, 1, 1],
+    );
+
+    // Decorations
+    let ty_push_struct = s.id();
+    s.op(OP_DECORATE, &[ty_push_struct, DEC_BLOCK]);
+    for i in 0..12u32 {
+        s.op(OP_MEMBER_DECORATE, &[ty_push_struct, i, DEC_OFFSET, i * 4]);
+    }
+    s.op(
+        OP_DECORATE,
+        &[var_gid, DEC_BUILTIN, BUILTIN_GLOBAL_INVOCATION_ID],
+    );
+
+    // Types
+    let ty_void = s.id();
+    s.op(OP_TYPE_VOID, &[ty_void]);
+    let ty_bool = s.id();
+    s.op(OP_TYPE_BOOL, &[ty_bool]);
+    let ty_u32 = s.id();
+    s.op(OP_TYPE_INT, &[ty_u32, 32, 0]);
+    let ty_u64 = s.id();
+    s.op(OP_TYPE_INT, &[ty_u64, 64, 0]);
+    let ty_uvec3 = s.id();
+    s.op(OP_TYPE_VECTOR, &[ty_uvec3, ty_u32, 3]);
+
+    let mut push_members = vec![ty_push_struct];
+    push_members.extend([ty_u32; 12]);
+    s.op(OP_TYPE_STRUCT, &push_members);
+
+    let ty_ptr_push_struct = s.id();
+    s.op(
+        OP_TYPE_POINTER,
+        &[ty_ptr_push_struct, SC_PUSH_CONSTANT, ty_push_struct],
+    );
+    let ty_ptr_push_u32 = s.id();
+    s.op(
+        OP_TYPE_POINTER,
+        &[ty_ptr_push_u32, SC_PUSH_CONSTANT, ty_u32],
+    );
+    let ty_ptr_in_uvec3 = s.id();
+    s.op(OP_TYPE_POINTER, &[ty_ptr_in_uvec3, SC_INPUT, ty_uvec3]);
+    let ty_ptr_psb_u32 = s.id();
+    s.op(OP_TYPE_POINTER, &[ty_ptr_psb_u32, SC_PSB, ty_u32]);
+    let ty_ptr_psb_u64 = s.id();
+    s.op(OP_TYPE_POINTER, &[ty_ptr_psb_u64, SC_PSB, ty_u64]);
+    let ty_fn = s.id();
+    s.op(OP_TYPE_FUNCTION, &[ty_fn, ty_void]);
+
+    // Constants
+    let c_false = s.id();
+    s.op(OP_CONSTANT_FALSE, &[ty_bool, c_false]);
+    let c_u32: Vec<u32> = (0..12u32)
+        .map(|v| {
+            let id = s.id();
+            s.op(OP_CONSTANT, &[ty_u32, id, v]);
+            id
+        })
+        .collect();
+    let const_u64 = |s: &mut Spv, val: u64| -> u32 {
+        let id = s.id();
+        s.op(OP_CONSTANT, &[ty_u64, id, val as u32, (val >> 32) as u32]);
+        id
+    };
+    let c_u64_0 = const_u64(&mut s, 0);
+    let c_u64_4 = const_u64(&mut s, 4);
+    let c_u64_5 = const_u64(&mut s, 5);
+    let c_u64_8 = const_u64(&mut s, 8);
+    let c_u64_12 = const_u64(&mut s, 12);
+    let c_u64_16 = const_u64(&mut s, 16);
+    let c_u64_20 = const_u64(&mut s, 20);
+    let c_u64_32 = const_u64(&mut s, 32);
+    let c_u64_mask16 = const_u64(&mut s, nyxia_d3d12::cmdlist::VA_SENTINEL_OFFSET_MASK_16);
+
+    // Global variables
+    s.op(
+        OP_VARIABLE,
+        &[ty_ptr_push_struct, var_push, SC_PUSH_CONSTANT],
+    );
+    s.op(OP_VARIABLE, &[ty_ptr_in_uvec3, var_gid, SC_INPUT]);
+
+    // Helpers for loading push constants and PSB scalars
+    let load_pc_u32 = |s: &mut Spv, idx: usize| -> u32 {
+        let ptr = s.id();
+        s.op(
+            OP_ACCESS_CHAIN,
+            &[ty_ptr_push_u32, ptr, var_push, c_u32[idx]],
+        );
+        let val = s.id();
+        s.op(OP_LOAD, &[ty_u32, val, ptr]);
+        val
+    };
+    let load_pc_u64 = |s: &mut Spv, idx: usize| -> u32 {
+        let lo32 = load_pc_u32(s, idx);
+        let hi32 = load_pc_u32(s, idx + 1);
+        let lo64 = s.id();
+        s.op(OP_U_CONVERT, &[ty_u64, lo64, lo32]);
+        let hi64 = s.id();
+        s.op(OP_U_CONVERT, &[ty_u64, hi64, hi32]);
+        let hi_sh = s.id();
+        s.op(OP_SHIFT_LEFT_LOGICAL, &[ty_u64, hi_sh, hi64, c_u64_32]);
+        let full = s.id();
+        s.op(OP_BITWISE_OR, &[ty_u64, full, lo64, hi_sh]);
+        full
+    };
+    let load_psb_u64 = |s: &mut Spv, addr: u32| -> u32 {
+        let ptr = s.id();
+        s.op(OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u64, ptr, addr]);
+        let val = s.id();
+        s.op(OP_LOAD, &[ty_u64, val, ptr, MEM_ALIGNED, 8]);
+        val
+    };
+    let load_psb_u32 = |s: &mut Spv, addr: u32| -> u32 {
+        let ptr = s.id();
+        s.op(OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, ptr, addr]);
+        let val = s.id();
+        s.op(OP_LOAD, &[ty_u32, val, ptr, MEM_ALIGNED, 4]);
+        val
+    };
+    let store_psb_u64 = |s: &mut Spv, addr: u32, val: u32| {
+        let ptr = s.id();
+        s.op(OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u64, ptr, addr]);
+        s.op(OP_STORE, &[ptr, val, MEM_ALIGNED, 8]);
+    };
+    let store_psb_u32 = |s: &mut Spv, addr: u32, val: u32| {
+        let ptr = s.id();
+        s.op(OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, ptr, addr]);
+        s.op(OP_STORE, &[ptr, val, MEM_ALIGNED, 4]);
+    };
+
+    // Pre-allocate labels
+    let lbl_entry = s.id();
+    let lbl_loop_hdr = s.id();
+    let lbl_loop_body = s.id();
+    let lbl_loop_cont = s.id();
+    let lbl_loop_merge = s.id();
+    let lbl_check_cand = s.id();
+    let lbl_check_merge = s.id();
+    let lbl_do_write = s.id();
+    let lbl_do_read = s.id();
+    let lbl_op_merge = s.id();
+
+    s.op(OP_FUNCTION, &[ty_void, main_fn, 0, ty_fn]);
+    s.op(OP_LABEL, &[lbl_entry]);
+
+    let table_bda = load_pc_u64(&mut s, 0);
+    let entry_count = load_pc_u32(&mut s, 2);
+    let zero_sentinel_bda = load_pc_u64(&mut s, 4);
+    let sink_sentinel_bda = load_pc_u64(&mut s, 6);
+    let req_buf_bda = load_pc_u64(&mut s, 8);
+    let out_buf_bda = load_pc_u64(&mut s, 10);
+
+    let gid_vec = s.id();
+    s.op(OP_LOAD, &[ty_uvec3, gid_vec, var_gid]);
+    let lane = s.id();
+    s.op(OP_COMPOSITE_EXTRACT, &[ty_u32, lane, gid_vec, 0]);
+    let lane64 = s.id();
+    s.op(OP_U_CONVERT, &[ty_u64, lane64, lane]);
+
+    // Load request[lane] (32-byte stride: lane64 << 5)
+    let req_off = s.id();
+    s.op(OP_SHIFT_LEFT_LOGICAL, &[ty_u64, req_off, lane64, c_u64_5]);
+    let req_base = s.id();
+    s.op(OP_IADD, &[ty_u64, req_base, req_buf_bda, req_off]);
+    let guest_va = load_psb_u64(&mut s, req_base);
+    let req_acc_addr = s.id();
+    s.op(OP_IADD, &[ty_u64, req_acc_addr, req_base, c_u64_8]);
+    let access_bytes = load_psb_u64(&mut s, req_acc_addr);
+    let req_op_addr = s.id();
+    s.op(OP_IADD, &[ty_u64, req_op_addr, req_base, c_u64_16]);
+    let op_kind = load_psb_u32(&mut s, req_op_addr);
+    let req_wv_addr = s.id();
+    s.op(OP_IADD, &[ty_u64, req_wv_addr, req_base, c_u64_20]);
+    let write_val = load_psb_u32(&mut s, req_wv_addr);
+
+    // Binary search [lo=0, hi=entry_count) for first entry with guest_va_start > guest_va
+    let phi_lo = s.id();
+    let phi_hi = s.id();
+    let lo_next = s.id();
+    let hi_next = s.id();
+    s.op(OP_BRANCH, &[lbl_loop_hdr]);
+
+    s.op(OP_LABEL, &[lbl_loop_hdr]);
+    s.op(
+        OP_PHI,
+        &[ty_u32, phi_lo, c_u32[0], lbl_entry, lo_next, lbl_loop_cont],
+    );
+    s.op(
+        OP_PHI,
+        &[
+            ty_u32,
+            phi_hi,
+            entry_count,
+            lbl_entry,
+            hi_next,
+            lbl_loop_cont,
+        ],
+    );
+    let loop_cond = s.id();
+    s.op(OP_U_LESS_THAN, &[ty_bool, loop_cond, phi_lo, phi_hi]);
+    s.op(OP_LOOP_MERGE, &[lbl_loop_merge, lbl_loop_cont, 0]);
+    s.op(
+        OP_BRANCH_CONDITIONAL,
+        &[loop_cond, lbl_loop_body, lbl_loop_merge],
+    );
+
+    s.op(OP_LABEL, &[lbl_loop_body]);
+    let span = s.id();
+    s.op(OP_ISUB, &[ty_u32, span, phi_hi, phi_lo]);
+    let half = s.id();
+    s.op(OP_SHIFT_RIGHT_LOGICAL, &[ty_u32, half, span, c_u32[1]]);
+    let mid = s.id();
+    s.op(OP_IADD, &[ty_u32, mid, phi_lo, half]);
+    let mid64 = s.id();
+    s.op(OP_U_CONVERT, &[ty_u64, mid64, mid]);
+    let e_off = s.id();
+    s.op(OP_SHIFT_LEFT_LOGICAL, &[ty_u64, e_off, mid64, c_u64_5]);
+    let e_addr = s.id();
+    s.op(OP_IADD, &[ty_u64, e_addr, table_bda, e_off]);
+    let mid_guest_va = load_psb_u64(&mut s, e_addr);
+    let le = s.id();
+    s.op(OP_U_LESS_THAN_EQUAL, &[ty_bool, le, mid_guest_va, guest_va]);
+    let mid_p1 = s.id();
+    s.op(OP_IADD, &[ty_u32, mid_p1, mid, c_u32[1]]);
+    s.op(OP_SELECT, &[ty_u32, lo_next, le, mid_p1, phi_lo]);
+    s.op(OP_SELECT, &[ty_u32, hi_next, le, phi_hi, mid]);
+    s.op(OP_BRANCH, &[lbl_loop_cont]);
+
+    s.op(OP_LABEL, &[lbl_loop_cont]);
+    s.op(OP_BRANCH, &[lbl_loop_hdr]);
+
+    // Check candidate `lo - 1` if `lo > 0 && guest_va != 0 && access_bytes != 0`
+    s.op(OP_LABEL, &[lbl_loop_merge]);
+    let lo_gt_0 = s.id();
+    s.op(OP_U_GREATER_THAN, &[ty_bool, lo_gt_0, phi_lo, c_u32[0]]);
+    let va_nz = s.id();
+    s.op(OP_I_NOT_EQUAL, &[ty_bool, va_nz, guest_va, c_u64_0]);
+    let acc_nz = s.id();
+    s.op(OP_I_NOT_EQUAL, &[ty_bool, acc_nz, access_bytes, c_u64_0]);
+    let c1 = s.id();
+    s.op(OP_LOGICAL_AND, &[ty_bool, c1, lo_gt_0, va_nz]);
+    let has_cand = s.id();
+    s.op(OP_LOGICAL_AND, &[ty_bool, has_cand, c1, acc_nz]);
+    s.op(OP_SELECTION_MERGE, &[lbl_check_merge, 0]);
+    s.op(
+        OP_BRANCH_CONDITIONAL,
+        &[has_cand, lbl_check_cand, lbl_check_merge],
+    );
+
+    s.op(OP_LABEL, &[lbl_check_cand]);
+    let idx = s.id();
+    s.op(OP_ISUB, &[ty_u32, idx, phi_lo, c_u32[1]]);
+    let idx64 = s.id();
+    s.op(OP_U_CONVERT, &[ty_u64, idx64, idx]);
+    let cand_off = s.id();
+    s.op(OP_SHIFT_LEFT_LOGICAL, &[ty_u64, cand_off, idx64, c_u64_5]);
+    let cand_base = s.id();
+    s.op(OP_IADD, &[ty_u64, cand_base, table_bda, cand_off]);
+    let cand_gstart = load_psb_u64(&mut s, cand_base);
+    let cand_len_addr = s.id();
+    s.op(OP_IADD, &[ty_u64, cand_len_addr, cand_base, c_u64_8]);
+    let cand_len = load_psb_u64(&mut s, cand_len_addr);
+    let cand_hbda_addr = s.id();
+    s.op(OP_IADD, &[ty_u64, cand_hbda_addr, cand_base, c_u64_16]);
+    let cand_hbda = load_psb_u64(&mut s, cand_hbda_addr);
+
+    let off = s.id();
+    s.op(OP_ISUB, &[ty_u64, off, guest_va, cand_gstart]);
+    let in_len = s.id();
+    s.op(OP_U_LESS_THAN, &[ty_bool, in_len, off, cand_len]);
+    let rem = s.id();
+    s.op(OP_ISUB, &[ty_u64, rem, cand_len, off]);
+    let fits = s.id();
+    s.op(OP_U_LESS_THAN_EQUAL, &[ty_bool, fits, access_bytes, rem]);
+    let cand_hit = s.id();
+    s.op(OP_LOGICAL_AND, &[ty_bool, cand_hit, in_len, fits]);
+    let cand_resolved = s.id();
+    s.op(OP_IADD, &[ty_u64, cand_resolved, cand_hbda, off]);
+    s.op(OP_BRANCH, &[lbl_check_merge]);
+
+    s.op(OP_LABEL, &[lbl_check_merge]);
+    let is_hit = s.id();
+    s.op(
+        OP_PHI,
+        &[
+            ty_bool,
+            is_hit,
+            c_false,
+            lbl_loop_merge,
+            cand_hit,
+            lbl_check_cand,
+        ],
+    );
+    let hit_bda = s.id();
+    s.op(
+        OP_PHI,
+        &[
+            ty_u64,
+            hit_bda,
+            c_u64_0,
+            lbl_loop_merge,
+            cand_resolved,
+            lbl_check_cand,
+        ],
+    );
+
+    let is_write = s.id();
+    s.op(OP_I_NOT_EQUAL, &[ty_bool, is_write, op_kind, c_u32[0]]);
+    let masked_off = s.id();
+    s.op(
+        OP_BITWISE_AND,
+        &[ty_u64, masked_off, guest_va, c_u64_mask16],
+    );
+    let zero_fb = s.id();
+    s.op(OP_IADD, &[ty_u64, zero_fb, zero_sentinel_bda, masked_off]);
+    let sink_fb = s.id();
+    s.op(OP_IADD, &[ty_u64, sink_fb, sink_sentinel_bda, masked_off]);
+    let miss_bda = s.id();
+    s.op(OP_SELECT, &[ty_u64, miss_bda, is_write, sink_fb, zero_fb]);
+    let final_bda = s.id();
+    s.op(OP_SELECT, &[ty_u64, final_bda, is_hit, hit_bda, miss_bda]);
+
+    s.op(OP_SELECTION_MERGE, &[lbl_op_merge, 0]);
+    s.op(
+        OP_BRANCH_CONDITIONAL,
+        &[is_write, lbl_do_write, lbl_do_read],
+    );
+
+    s.op(OP_LABEL, &[lbl_do_write]);
+    store_psb_u32(&mut s, final_bda, write_val);
+    s.op(OP_BRANCH, &[lbl_op_merge]);
+
+    s.op(OP_LABEL, &[lbl_do_read]);
+    let loaded_val = load_psb_u32(&mut s, final_bda);
+    s.op(OP_BRANCH, &[lbl_op_merge]);
+
+    s.op(OP_LABEL, &[lbl_op_merge]);
+    let out_val = s.id();
+    s.op(
+        OP_PHI,
+        &[
+            ty_u32,
+            out_val,
+            c_u32[0],
+            lbl_do_write,
+            loaded_val,
+            lbl_do_read,
+        ],
+    );
+    let hit_u32 = s.id();
+    s.op(OP_SELECT, &[ty_u32, hit_u32, is_hit, c_u32[1], c_u32[0]]);
+
+    // Store output[lane] (16-byte stride: lane64 << 4)
+    let out_off = s.id();
+    s.op(OP_SHIFT_LEFT_LOGICAL, &[ty_u64, out_off, lane64, c_u64_4]);
+    let out_base = s.id();
+    s.op(OP_IADD, &[ty_u64, out_base, out_buf_bda, out_off]);
+    store_psb_u64(&mut s, out_base, final_bda);
+    let out_val_addr = s.id();
+    s.op(OP_IADD, &[ty_u64, out_val_addr, out_base, c_u64_8]);
+    store_psb_u32(&mut s, out_val_addr, out_val);
+    let out_hit_addr = s.id();
+    s.op(OP_IADD, &[ty_u64, out_hit_addr, out_base, c_u64_12]);
+    store_psb_u32(&mut s, out_hit_addr, hit_u32);
+
+    s.op(OP_RETURN, &[]);
+    s.op(OP_FUNCTION_END, &[]);
+    s.finish()
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn vk_bridge_va_table_gpu_lookup_and_sentinels_e2e_zero_validation_errors() {
+    use gantry_host_api::command::{CommandListKind, DispatchArgs, RootConstants, SubmitDesc};
+    use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
+    use gantry_host_api::pipeline::{
+        ComputePipelineDesc, RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc,
+    };
+    use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
+    use nyxia_d3d12::cmdlist::{
+        BufferAddressRegistry, GpuVaTableOwner, VA_SENTINEL_ALLOC_BYTES, sentinel_load_bda,
+        sentinel_store_bda,
+    };
+    use nyxia_d3d12::exports::XboxPageMappingOp;
+    use nyxia_d3d12::resource::{DeferredBufferReaper, DeviceTimeline};
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+
+    let registry = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let owner = GpuVaTableOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&registry),
+        Arc::clone(&reaper),
+    );
+
+    let rw_usage = BufferUsage {
+        shader_read: true,
+        unordered_access: true,
+        copy_source: true,
+        copy_dest: true,
+        ..BufferUsage::default()
+    };
+
+    // Allocate 3 live target buffers (4 KiB each) + request buffer (512 B) + output buffer (256 B).
+    let buf_a = host
+        .create_buffer(&BufferDesc::new(4096, rw_usage).in_memory(MemoryClass::Upload))
+        .expect("buf_a");
+    let buf_b = host
+        .create_buffer(&BufferDesc::new(4096, rw_usage).in_memory(MemoryClass::Upload))
+        .expect("buf_b");
+    let buf_c = host
+        .create_buffer(&BufferDesc::new(4096, rw_usage).in_memory(MemoryClass::Upload))
+        .expect("buf_c");
+    let req_buf = host
+        .create_buffer(&BufferDesc::new(16 * 32, rw_usage).in_memory(MemoryClass::Upload))
+        .expect("req_buf");
+    let out_buf = host
+        .create_buffer(&BufferDesc::new(16 * 16, rw_usage).in_memory(MemoryClass::Upload))
+        .expect("out_buf");
+
+    let bda_a = host.buffer_address(buf_a).expect("bda_a");
+    let bda_b = host.buffer_address(buf_b).expect("bda_b");
+    let bda_c = host.buffer_address(buf_c).expect("bda_c");
+    let req_bda = host.buffer_address(req_buf).expect("req_bda");
+    let out_bda = host.buffer_address(out_buf).expect("out_bda");
+
+    // Pre-fill buf_a, buf_b, buf_c with distinct recognizable u32 patterns.
+    let fill_words = |buf_id, tag: u32| {
+        let mut words = [0u32; 1024];
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = tag | (i as u32);
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut mapped = host.map_buffer(buf_id, 0, 4096).expect("map fill");
+        mapped.write(0, &bytes).expect("write fill");
+        host.unmap_buffer(mapped);
+    };
+    fill_words(buf_a, 0xA000_0000);
+    fill_words(buf_b, 0xB000_0000);
+    fill_words(buf_c, 0xC000_0000);
+
+    // Register:
+    // - buf_a at 0x1_0000_0000 (4 KiB UMA slab)
+    // - buf_b at 0x1_0000_0400 (1 KiB committed buffer shadowing middle of buf_a!)
+    // - buf_c at 0x2_0000_0000 (4 KiB committed buffer) + placed extent [0x2_0000_0000 .. +256 B)
+    // - UpdatePageMappingsX sparse alias 0x3_0000_0000 (64 KiB) -> 0x2_0000_0000 (intersects buf_c)
+    registry.insert_uma_slab(0x1_0000_0000, 4096, buf_a);
+    registry.insert(0x1_0000_0400, 1024, buf_b);
+    registry.insert(0x2_0000_0000, 4096, buf_c);
+    let _placed_tok = registry
+        .insert_placed_extent(0x2_0000_0000, 256)
+        .expect("placed token");
+    registry.apply_page_mapping_ops(&[XboxPageMappingOp::Map {
+        dest_va: 0x3_0000_0000,
+        backing_va: 0x2_0000_0000,
+        byte_len: 64 * 1024,
+    }]);
+
+    // Build compute pipeline from our raw SPIR-V VA-lookup shader.
+    let rs = host
+        .create_root_signature(&RootSignatureDesc {
+            parameters: &[RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 12,
+            }],
+            static_samplers: &[],
+        })
+        .expect("root sig");
+    let spirv_words = build_va_table_lookup_compute_spirv();
+    let pso = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs,
+            ShaderDesc {
+                stage: ShaderStage::Compute,
+                code: ShaderCode::Spirv(&spirv_words),
+                entry_point: "main",
+            },
+        ))
+        .expect("compute pipeline");
+
+    #[derive(Clone, Copy)]
+    struct Req {
+        guest_va: u64,
+        access_bytes: u64,
+        op: u32,
+        write_val: u32,
+    }
+    let requests: [Req; 16] = [
+        // 0: Valid read from buf_a prefix
+        Req {
+            guest_va: 0x1_0000_0000,
+            access_bytes: 4,
+            op: 0,
+            write_val: 0,
+        },
+        // 1: Valid read from LIFO-overlapped buf_b (shadows buf_a+0x400)
+        Req {
+            guest_va: 0x1_0000_0400,
+            access_bytes: 4,
+            op: 0,
+            write_val: 0,
+        },
+        // 2: Valid read from buf_a suffix after buf_b (buf_a+0x800 -> word 512)
+        Req {
+            guest_va: 0x1_0000_0800,
+            access_bytes: 4,
+            op: 0,
+            write_val: 0,
+        },
+        // 3: Valid read from buf_c at exact placed extent end-4 (word 63)
+        Req {
+            guest_va: 0x2_0000_00FC,
+            access_bytes: 4,
+            op: 0,
+            write_val: 0,
+        },
+        // 4: Straddling OOB read across placed extent boundary (remaining 4 < 8) -> zero sentinel
+        Req {
+            guest_va: 0x2_0000_00FC,
+            access_bytes: 8,
+            op: 0,
+            write_val: 0,
+        },
+        // 5: Valid read via UpdatePageMappingsX sparse alias -> buf_c[4]
+        Req {
+            guest_va: 0x3_0000_0010,
+            access_bytes: 4,
+            op: 0,
+            write_val: 0,
+        },
+        // 6: Unmapped unaligned guest VA read -> zero sentinel
+        Req {
+            guest_va: 0xDEAD_0000_1237,
+            access_bytes: 4,
+            op: 0,
+            write_val: 0,
+        },
+        // 7: Zero guest VA read -> zero sentinel
+        Req {
+            guest_va: 0,
+            access_bytes: 4,
+            op: 0,
+            write_val: 0,
+        },
+        // 8: Valid write to buf_a[4]
+        Req {
+            guest_va: 0x1_0000_0010,
+            access_bytes: 4,
+            op: 1,
+            write_val: 0xCAFE_1111,
+        },
+        // 9: Valid write to LIFO-overlapped buf_b[4] (must NOT touch buf_a!)
+        Req {
+            guest_va: 0x1_0000_0410,
+            access_bytes: 4,
+            op: 1,
+            write_val: 0xBEEF_2222,
+        },
+        // 10: Unmapped OOB write -> sink sentinel (must NOT corrupt zero sentinel or live bufs)
+        Req {
+            guest_va: 0x9_9999_0020,
+            access_bytes: 4,
+            op: 1,
+            write_val: 0xBAD0_DEAD,
+        },
+        // 11: Straddling OOB write at buf_a end-4 (8 bytes) -> sink sentinel
+        Req {
+            guest_va: 0x1_0000_0FFC,
+            access_bytes: 8,
+            op: 1,
+            write_val: 0xBAD1_DEAD,
+        },
+        // 12: High-tail OOB write (0xFFFF masked to 0xFFF0 + tail slack) -> sink sentinel
+        Req {
+            guest_va: 0x7_0000_FFFF,
+            access_bytes: 4,
+            op: 1,
+            write_val: 0xBAD2_DEAD,
+        },
+        // 13: High-tail OOB read (0xFFFF masked to 0xFFF0 + tail slack) -> zero sentinel (still 0!)
+        Req {
+            guest_va: 0x7_0000_FFFF,
+            access_bytes: 4,
+            op: 0,
+            write_val: 0,
+        },
+        // 14: Unmapped gap read between buf_a and buf_c -> zero sentinel
+        Req {
+            guest_va: 0x1_8000_0000,
+            access_bytes: 4,
+            op: 0,
+            write_val: 0,
+        },
+        // 15: Exact end boundary read (buf_a end) -> zero sentinel
+        Req {
+            guest_va: 0x1_0000_1000,
+            access_bytes: 4,
+            op: 0,
+            write_val: 0,
+        },
+    ];
+    let write_requests = || {
+        let mut bytes = Vec::with_capacity(16 * 32);
+        for r in &requests {
+            bytes.extend_from_slice(&r.guest_va.to_le_bytes());
+            bytes.extend_from_slice(&r.access_bytes.to_le_bytes());
+            bytes.extend_from_slice(&r.op.to_le_bytes());
+            bytes.extend_from_slice(&r.write_val.to_le_bytes());
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let mut mapped = host.map_buffer(req_buf, 0, 16 * 32).expect("map req");
+        mapped.write(0, &bytes).expect("write req");
+        host.unmap_buffer(mapped);
+    };
+    write_requests();
+
+    // Pass 1: Upload v1 via `sync_snapshot_with_copy` (device-local table + GlobalBarrier) and dispatch!
+    let cmd1 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd1");
+    host.begin_command_list(cmd1).expect("begin cmd1");
+    let upload1 = owner
+        .sync_snapshot_with_copy(cmd1, CommandListKind::Compute)
+        .expect("sync v1");
+    assert!(upload1.uploaded_new_version);
+    assert_eq!(upload1.binding.header.version, 1);
+
+    let hdr1 = upload1.binding.header;
+    let table1_buf = upload1.binding.table_buffer;
+    let zero_sentinel_buf = upload1.binding.zero_sentinel_buffer;
+    let shader_dw = hdr1.to_shader_dwords();
+    let pc1: [u32; 12] = [
+        shader_dw[0],
+        shader_dw[1],
+        shader_dw[2],
+        shader_dw[3],
+        shader_dw[4],
+        shader_dw[5],
+        shader_dw[6],
+        shader_dw[7],
+        req_bda as u32,
+        (req_bda >> 32) as u32,
+        out_bda as u32,
+        (out_bda >> 32) as u32,
+    ];
+    host.bind_compute_pipeline(cmd1, pso).expect("bind pso");
+    host.set_root_constants(
+        cmd1,
+        RootConstants {
+            parameter: 0,
+            data: &pc1,
+        },
+    )
+    .expect("set pc1");
+    host.dispatch(cmd1, DispatchArgs { x: 1, y: 1, z: 1 })
+        .expect("dispatch 1");
+    host.global_barriers(
+        cmd1,
+        &[GlobalBarrier {
+            before: SyncStages::COMPUTE_SHADING,
+            before_access: MemoryAccess::SHADER_WRITE,
+            after: SyncStages::ALL,
+            after_access: MemoryAccess::ANY_READ,
+        }],
+    )
+    .expect("post-dispatch barrier");
+    host.end_command_list(cmd1).expect("end cmd1");
+
+    let fence = host.create_fence(0).expect("fence");
+    host.submit(&SubmitDesc::new(&[cmd1]).signalling(fence, 1))
+        .expect("submit 1");
+    host.wait_fence(fence, 1, Some(5_000_000_000))
+        .expect("wait 1");
+    upload1.commit_after_submit();
+    host.destroy_command_list(cmd1);
+
+    // Read back outputs from Pass 1.
+    let read_outputs = || -> [(u64, u32, u32); 16] {
+        let mut raw = [0u8; 16 * 16];
+        let mut mapped = host.map_buffer(out_buf, 0, 16 * 16).expect("map out");
+        mapped.read(0, &mut raw).expect("read out");
+        host.unmap_buffer(mapped);
+        std::array::from_fn(|i| {
+            let b = &raw[i * 16..(i + 1) * 16];
+            (
+                u64::from_le_bytes(b[0..8].try_into().unwrap()),
+                u32::from_le_bytes(b[8..12].try_into().unwrap()),
+                u32::from_le_bytes(b[12..16].try_into().unwrap()),
+            )
+        })
+    };
+    let read_word = |buf_id, word_idx: usize| -> u32 {
+        let mut raw = [0u8; 4];
+        let mut mapped = host
+            .map_buffer(buf_id, (word_idx * 4) as u64, 4)
+            .expect("map word");
+        mapped.read(0, &mut raw).expect("read word");
+        host.unmap_buffer(mapped);
+        u32::from_le_bytes(raw)
+    };
+
+    let out1 = read_outputs();
+    // Hits:
+    assert_eq!(out1[0], (bda_a, 0xA000_0000, 1), "lane 0 buf_a prefix");
+    assert_eq!(out1[1], (bda_b, 0xB000_0000, 1), "lane 1 LIFO buf_b");
+    assert_eq!(
+        out1[2],
+        (bda_a + 0x800, 0xA000_0000 | 512, 1),
+        "lane 2 buf_a suffix"
+    );
+    assert_eq!(
+        out1[3],
+        (bda_c + 0xFC, 0xC000_0000 | 63, 1),
+        "lane 3 placed end-4"
+    );
+    assert_eq!(
+        out1[5],
+        (bda_c + 0x10, 0xC000_0000 | 4, 1),
+        "lane 5 sparse alias"
+    );
+    assert_eq!(out1[8], (bda_a + 0x10, 0, 1), "lane 8 valid write buf_a");
+    assert_eq!(out1[9], (bda_b + 0x10, 0, 1), "lane 9 valid write buf_b");
+
+    // Misses -> zero sentinel (loads) or sink sentinel (stores):
+    for &(lane, guest_va, is_write) in &[
+        (4usize, 0x2_0000_00FCu64, false),
+        (6, 0xDEAD_0000_1237, false),
+        (7, 0, false),
+        (10, 0x9_9999_0020, true),
+        (11, 0x1_0000_0FFC, true),
+        (12, 0x7_0000_FFFF, true),
+        (13, 0x7_0000_FFFF, false),
+        (14, 0x1_8000_0000, false),
+        (15, 0x1_0000_1000, false),
+    ] {
+        let want_bda = if is_write {
+            sentinel_store_bda(hdr1.sink_sentinel_bda, guest_va)
+        } else {
+            sentinel_load_bda(hdr1.zero_sentinel_bda, guest_va)
+        };
+        assert_eq!(
+            out1[lane],
+            (want_bda, 0, 0),
+            "lane {lane} OOB sentinel fallback mismatch"
+        );
+    }
+
+    // Verify valid writes landed in exact target buffers and OOB writes corrupted NOTHING!
+    assert_eq!(read_word(buf_a, 4), 0xCAFE_1111);
+    assert_eq!(read_word(buf_b, 4), 0xBEEF_2222);
+    // buf_a at offset 0x410 (word 260) was shadowed by buf_b, so it MUST be untouched!
+    assert_eq!(read_word(buf_a, 260), 0xA000_0000 | 260);
+    // buf_a tail word 1023 (straddled by lane 11 OOB write) MUST be untouched!
+    assert_eq!(read_word(buf_a, 1023), 0xA000_0000 | 1023);
+    // Dedicated read-only zero_sentinel MUST remain 100% zero across all 68 KiB!
+    {
+        let mut zero_bytes = vec![0xFFu8; VA_SENTINEL_ALLOC_BYTES as usize];
+        let mut mapped = host
+            .map_buffer(zero_sentinel_buf, 0, VA_SENTINEL_ALLOC_BYTES)
+            .expect("map zero sentinel");
+        mapped.read(0, &mut zero_bytes).expect("read zero sentinel");
+        host.unmap_buffer(mapped);
+        assert!(
+            zero_bytes.iter().all(|&b| b == 0),
+            "zero sentinel was corrupted by OOB stores!"
+        );
+    }
+
+    // Pass 2: Remove buf_b from registry -> publish v2 via `sync_snapshot_with_copy`!
+    // Lane 1 (0x1_0000_0400) must now resolve to buf_a + 0x400 (word 256)!
+    registry.remove_by_id(buf_b);
+    let cmd2 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd2");
+    host.begin_command_list(cmd2).expect("begin cmd2");
+    let upload2 = owner
+        .sync_snapshot_with_copy(cmd2, CommandListKind::Compute)
+        .expect("sync v2");
+    assert!(upload2.uploaded_new_version);
+    assert_eq!(upload2.binding.header.version, 2);
+    assert_ne!(upload2.binding.table_buffer, table1_buf);
+
+    let hdr2 = upload2.binding.header;
+    let shader_dw2 = hdr2.to_shader_dwords();
+    let pc2: [u32; 12] = [
+        shader_dw2[0],
+        shader_dw2[1],
+        shader_dw2[2],
+        shader_dw2[3],
+        shader_dw2[4],
+        shader_dw2[5],
+        shader_dw2[6],
+        shader_dw2[7],
+        req_bda as u32,
+        (req_bda >> 32) as u32,
+        out_bda as u32,
+        (out_bda >> 32) as u32,
+    ];
+    host.bind_compute_pipeline(cmd2, pso).expect("bind pso 2");
+    host.set_root_constants(
+        cmd2,
+        RootConstants {
+            parameter: 0,
+            data: &pc2,
+        },
+    )
+    .expect("set pc2");
+    host.dispatch(cmd2, DispatchArgs { x: 1, y: 1, z: 1 })
+        .expect("dispatch 2");
+    host.global_barriers(
+        cmd2,
+        &[GlobalBarrier {
+            before: SyncStages::COMPUTE_SHADING,
+            before_access: MemoryAccess::SHADER_WRITE,
+            after: SyncStages::ALL,
+            after_access: MemoryAccess::ANY_READ,
+        }],
+    )
+    .expect("post-dispatch barrier 2");
+    host.end_command_list(cmd2).expect("end cmd2");
+
+    host.submit(&SubmitDesc::new(&[cmd2]).signalling(fence, 2))
+        .expect("submit 2");
+    host.wait_fence(fence, 2, Some(5_000_000_000))
+        .expect("wait 2");
+    upload2.commit_after_submit();
+    host.destroy_command_list(cmd2);
+
+    let out2 = read_outputs();
+    assert_eq!(
+        out2[1],
+        (bda_a + 0x400, 0xA000_0000 | 256, 1),
+        "lane 1 must fall through to buf_a+0x400 after buf_b removal in v2"
+    );
+
+    // Clean teardown
+    drop(owner);
+    let _ = reaper.drain_live(&*host);
+    let _ = host.wait_idle();
+    host.destroy_fence(fence);
+    host.destroy_compute_pipeline(pso);
+    host.destroy_root_signature(rs);
+    host.destroy_buffer(out_buf);
+    host.destroy_buffer(req_buf);
+    host.destroy_buffer(buf_c);
+    host.destroy_buffer(buf_b);
+    host.destroy_buffer(buf_a);
+    drop(host);
+
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "vk_bridge_va_table_gpu_lookup_and_sentinels_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}

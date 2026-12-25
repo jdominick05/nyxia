@@ -1,0 +1,1106 @@
+//! Deterministic unit tests for GPU VA->BDA snapshot building, LIFO priority, placed logical
+//! extents, `UpdatePageMappingsX` sparse remap splitting, `max_buffer_bytes` chunk clamping,
+//! sentinel fallback contracts, `DeferredBufferReaper` version retirement, and the interval vs.
+//! 2-level page directory benchmark.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use gantry_host_api::command::{
+    Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+    DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+    ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+};
+use gantry_host_api::descriptor::{
+    Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+};
+use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+use gantry_host_api::execution::GlobalBarrier;
+use gantry_host_api::mock::MockHost;
+use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
+use gantry_host_api::resource::{
+    BufferDesc, BufferUsage, GpuAddress, MappedRange, MemoryClass, TextureDesc, TextureViewDesc,
+};
+use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+use gantry_host_api::{
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuResult,
+    GraphicsPipelineId, HostGpu, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+};
+
+use super::*;
+use crate::cmdlist::uma::BufferAddressRegistry;
+use crate::exports::{BackingAlias, BackingAliasResolver, XboxPageMappingOp};
+use crate::queue::ScratchBufferReaper;
+use crate::resource::{DeferredBufferReaper, DeviceTimeline};
+
+/// Test host wrapping `MockHost` with configurable `max_buffer_bytes`, `global_barriers`,
+/// synthetic buffer sizes/BDAs, fence completion control, and destroy/barrier call logs.
+struct VaTestHost {
+    inner: MockHost,
+    features: Features,
+    virtual_sizes: Mutex<HashMap<BufferId, u64>>,
+    virtual_bdas: Mutex<HashMap<BufferId, u64>>,
+    destroyed_buffers: Mutex<Vec<BufferId>>,
+    recorded_global_barriers: Mutex<Vec<GlobalBarrier>>,
+    recorded_barriers: Mutex<Vec<Barrier>>,
+    copy_count: AtomicUsize,
+    fence_overrides: Mutex<HashMap<FenceId, u64>>,
+    hold_fences: AtomicBool,
+    fail_global_barriers: AtomicBool,
+}
+
+impl VaTestHost {
+    fn new(max_buffer_bytes: u64, global_barriers: bool) -> Self {
+        let inner = MockHost::new();
+        let mut features = *inner.features();
+        features.max_buffer_bytes = max_buffer_bytes;
+        features.global_barriers = global_barriers;
+        Self {
+            inner,
+            features,
+            virtual_sizes: Mutex::new(HashMap::new()),
+            virtual_bdas: Mutex::new(HashMap::new()),
+            destroyed_buffers: Mutex::new(Vec::new()),
+            recorded_global_barriers: Mutex::new(Vec::new()),
+            recorded_barriers: Mutex::new(Vec::new()),
+            copy_count: AtomicUsize::new(0),
+            fence_overrides: Mutex::new(HashMap::new()),
+            hold_fences: AtomicBool::new(false),
+            fail_global_barriers: AtomicBool::new(false),
+        }
+    }
+
+    fn alloc_real(&self, size: u64) -> (BufferId, u64) {
+        let id = self
+            .inner
+            .create_buffer(
+                &BufferDesc::new(
+                    size,
+                    BufferUsage {
+                        shader_read: true,
+                        unordered_access: true,
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::default()
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("create real mock buffer");
+        let bda = self.inner.buffer_address(id).expect("real buffer address");
+        assert_ne!(bda, 0);
+        (id, bda)
+    }
+
+    fn alloc_virtual(&self, logical_size: u64, bda: u64) -> BufferId {
+        let id = self
+            .inner
+            .create_buffer(
+                &BufferDesc::new(
+                    256,
+                    BufferUsage {
+                        shader_read: true,
+                        ..BufferUsage::default()
+                    },
+                )
+                .in_memory(MemoryClass::Device),
+            )
+            .expect("create virtual mock buffer");
+        self.virtual_sizes.lock().unwrap().insert(id, logical_size);
+        self.virtual_bdas.lock().unwrap().insert(id, bda);
+        id
+    }
+
+    fn set_fence_override(&self, fence: FenceId, val: u64) {
+        self.fence_overrides.lock().unwrap().insert(fence, val);
+    }
+
+    fn was_destroyed(&self, id: BufferId) -> bool {
+        self.destroyed_buffers.lock().unwrap().contains(&id)
+    }
+}
+
+impl HostGpu for VaTestHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &Features {
+        &self.features
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, id: BufferId) {
+        self.destroyed_buffers.lock().unwrap().push(id);
+        self.inner.destroy_buffer(id);
+    }
+    fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
+        let mut desc = self.inner.buffer_desc(id)?;
+        if let Some(&sz) = self.virtual_sizes.lock().unwrap().get(&id) {
+            desc.size = sz;
+        }
+        Ok(desc)
+    }
+    fn buffer_address(&self, id: BufferId) -> GpuResult<GpuAddress> {
+        if let Some(&bda) = self.virtual_bdas.lock().unwrap().get(&id) {
+            return Ok(bda);
+        }
+        self.inner.buffer_address(id)
+    }
+    fn map_buffer(&self, id: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        self.inner.map_buffer(id, offset, size)
+    }
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, id: TextureId) {
+        self.inner.destroy_texture(id);
+    }
+    fn texture_desc(&self, id: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(id)
+    }
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, id: TextureViewId) {
+        self.inner.destroy_texture_view(id);
+    }
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, id: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(id);
+    }
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first, descriptors)
+    }
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, id: RootSignatureId) {
+        self.inner.destroy_root_signature(id);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(id);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(id);
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, id: CommandListId) {
+        self.inner.destroy_command_list(id);
+    }
+    fn begin_command_list(&self, cmd: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(cmd)
+    }
+    fn end_command_list(&self, cmd: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(cmd)
+    }
+    fn reset_command_list(&self, cmd: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(cmd)
+    }
+    fn barriers(&self, cmd: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.recorded_barriers
+            .lock()
+            .unwrap()
+            .extend_from_slice(barriers);
+        self.inner.barriers(cmd, barriers)
+    }
+    fn global_barriers(&self, _cmd: CommandListId, barriers: &[GlobalBarrier]) -> GpuResult<()> {
+        if !self.features.global_barriers {
+            return Err(gantry_host_api::GpuError::Unsupported("global barriers"));
+        }
+        if self.fail_global_barriers.load(Ordering::Acquire) {
+            return Err(gantry_host_api::GpuError::DeviceLost);
+        }
+        self.recorded_global_barriers
+            .lock()
+            .unwrap()
+            .extend_from_slice(barriers);
+        Ok(())
+    }
+    fn copy_buffer(&self, cmd: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.copy_count.fetch_add(1, Ordering::Relaxed);
+        self.inner.copy_buffer(cmd, copy)
+    }
+    fn copy_texture(&self, cmd: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(cmd, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        cmd: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(cmd, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        cmd: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(cmd, copy)
+    }
+    fn clear_render_target(
+        &self,
+        cmd: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(cmd, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        cmd: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(cmd, view, depth, stencil)
+    }
+    fn begin_render_pass(&self, cmd: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.inner.begin_render_pass(cmd, desc)
+    }
+    fn end_render_pass(&self, cmd: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(cmd)
+    }
+    fn set_viewports(&self, cmd: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(cmd, viewports)
+    }
+    fn set_scissors(&self, cmd: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(cmd, scissors)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        cmd: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(cmd, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        cmd: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(cmd, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        cmd: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(cmd, constants)
+    }
+    fn set_root_descriptor(&self, cmd: CommandListId, desc: RootDescriptor) -> GpuResult<()> {
+        self.inner.set_root_descriptor(cmd, desc)
+    }
+    fn set_descriptor_table(
+        &self,
+        cmd: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(cmd, table)
+    }
+    fn set_vertex_buffers(
+        &self,
+        cmd: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(cmd, first_slot, views)
+    }
+    fn set_index_buffer(&self, cmd: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(cmd, view)
+    }
+    fn draw(&self, cmd: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.inner.draw(cmd, args)
+    }
+    fn draw_indexed(&self, cmd: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.inner.draw_indexed(cmd, args)
+    }
+    fn dispatch(&self, cmd: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        self.inner.dispatch(cmd, args)
+    }
+    fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+        self.inner.create_fence(initial)
+    }
+    fn destroy_fence(&self, id: FenceId) {
+        self.inner.destroy_fence(id);
+    }
+    fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+        if self.hold_fences.load(Ordering::Acquire)
+            && let Some(&v) = self.fence_overrides.lock().unwrap().get(&id)
+        {
+            return Ok(v);
+        }
+        self.inner.fence_value(id)
+    }
+    fn wait_fence(&self, id: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.inner.wait_fence(id, value, timeout_ns)
+    }
+    fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, id: SwapchainId) {
+        self.inner.destroy_swapchain(id);
+    }
+    fn swapchain_info(&self, id: SwapchainId) -> GpuResult<SwapchainInfo> {
+        self.inner.swapchain_info(id)
+    }
+    fn acquire_next_image(
+        &self,
+        id: SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<AcquiredImage> {
+        self.inner.acquire_next_image(id, timeout_ns)
+    }
+    fn present(&self, id: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        self.inner.present(id, image)
+    }
+    fn resize_swapchain(
+        &self,
+        id: SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<SwapchainInfo> {
+        self.inner.resize_swapchain(id, width, height)
+    }
+}
+
+#[test]
+fn empty_table_snapshot_and_sentinel_fallback_never_pass_through_guest_va() {
+    let host = VaTestHost::new(256 * 1024 * 1024, true);
+    let reg = BufferAddressRegistry::default();
+    let snap = build_va_table_snapshot(&reg, &host, 1);
+
+    assert!(snap.entries.is_empty());
+    assert_eq!(snap.stats.emitted_entries, 0);
+    assert_eq!(snap.stats.table_byte_size, 32);
+    assert_eq!(snap.to_gpu_bytes().len(), 32);
+
+    assert_eq!(
+        snap.lookup_guest_va(0, 4),
+        VaLookupResult::Miss { probes: 0 }
+    );
+    assert_eq!(
+        snap.lookup_guest_va(0x1_0000_0000, 4),
+        VaLookupResult::Miss { probes: 0 }
+    );
+
+    let zero_bda = 0x5000_0000u64;
+    let sink_bda = 0x6000_0000u64;
+    let (load_bda, load_hit, _) =
+        snap.lookup_or_sentinel(0xDEAD_BEEF_1237, 4, false, zero_bda, sink_bda);
+    assert!(!load_hit);
+    assert_eq!(load_bda, zero_bda + 0x1230);
+    assert!(load_bda - zero_bda < VA_SENTINEL_WINDOW_BYTES);
+    assert_eq!((load_bda - zero_bda) % 16, 0);
+
+    let (store_bda, store_hit, _) =
+        snap.lookup_or_sentinel(0xDEAD_BEEF_FFFF, 16, true, zero_bda, sink_bda);
+    assert!(!store_hit);
+    assert_eq!(store_bda, sink_bda + 0xFFF0);
+    assert!(store_bda + 16 <= sink_bda + VA_SENTINEL_ALLOC_BYTES);
+    assert_ne!(load_bda, store_bda);
+}
+
+#[test]
+fn lifo_overlap_uma_slab_vs_committed_and_placed_extent_clamping() {
+    let host = VaTestHost::new(256 * 1024 * 1024, true);
+    let reg = BufferAddressRegistry::default();
+
+    // Base UMA slab: [0x1000_0000 .. 0x1001_0000) (64 KiB)
+    let (slab_id, slab_bda) = host.alloc_real(64 * 1024);
+    reg.insert_uma_slab(0x1000_0000, 64 * 1024, slab_id);
+
+    // Newer committed buffer shadowing middle [0x1000_4000 .. 0x1000_8000) (16 KiB)
+    let (mid_id, mid_bda) = host.alloc_real(16 * 1024);
+    reg.insert(0x1000_4000, 16 * 1024, mid_id);
+
+    // Placed logical extent clamping [0x1000_1000 .. 0x1000_2000) (4 KiB) inside slab prefix
+    let placed_tok = reg
+        .insert_placed_extent(0x1000_1000, 4 * 1024)
+        .expect("placed token");
+
+    let snap = build_va_table_snapshot(&reg, &host, 1);
+    assert_eq!(snap.stats.max_overlap_depth, 2);
+    assert_eq!(snap.stats.placed_extent_count, 1);
+    assert_eq!(snap.stats.placed_clamped_entries, 1);
+
+    // Expected strictly non-overlapping sorted entries:
+    // 0: [0x1000_0000 .. 0x1000_1000) -> slab + 0x0000 (UMA)
+    // 1: [0x1000_1000 .. 0x1000_2000) -> slab + 0x1000 (UMA | PLACED_CLAMPED)
+    // 2: [0x1000_2000 .. 0x1000_4000) -> slab + 0x2000 (UMA)
+    // 3: [0x1000_4000 .. 0x1000_8000) -> mid  + 0x0000 (committed, NOT UMA)
+    // 4: [0x1000_8000 .. 0x1001_0000) -> slab + 0x8000 (UMA)
+    assert_eq!(snap.entries.len(), 5);
+    assert_eq!(snap.entries[0].guest_va_start, 0x1000_0000);
+    assert_eq!(snap.entries[0].byte_len, 0x1000);
+    assert_eq!(snap.entries[0].host_bda_start, slab_bda);
+    assert_eq!(snap.entries[0].flags, VA_ENTRY_FLAG_UMA_SLAB);
+
+    assert_eq!(snap.entries[1].guest_va_start, 0x1000_1000);
+    assert_eq!(snap.entries[1].byte_len, 0x1000);
+    assert_eq!(snap.entries[1].host_bda_start, slab_bda + 0x1000);
+    assert_eq!(
+        snap.entries[1].flags,
+        VA_ENTRY_FLAG_UMA_SLAB | VA_ENTRY_FLAG_PLACED_CLAMPED
+    );
+
+    assert_eq!(snap.entries[2].guest_va_start, 0x1000_2000);
+    assert_eq!(snap.entries[2].byte_len, 0x2000);
+    assert_eq!(snap.entries[2].host_bda_start, slab_bda + 0x2000);
+
+    assert_eq!(snap.entries[3].guest_va_start, 0x1000_4000);
+    assert_eq!(snap.entries[3].byte_len, 0x4000);
+    assert_eq!(snap.entries[3].host_bda_start, mid_bda);
+    assert_eq!(snap.entries[3].flags, 0);
+
+    assert_eq!(snap.entries[4].guest_va_start, 0x1000_8000);
+    assert_eq!(snap.entries[4].byte_len, 0x8000);
+    assert_eq!(snap.entries[4].host_bda_start, slab_bda + 0x8000);
+
+    // Exact placed boundary hit (4 bytes at end - 4) vs straddling miss (8 bytes at end - 4).
+    assert!(matches!(
+        snap.lookup_guest_va(0x1000_1FFC, 4),
+        VaLookupResult::Hit {
+            host_bda,
+            remaining_bytes: 4,
+            ..
+        } if host_bda == slab_bda + 0x1FFC
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x1000_1FFC, 8),
+        VaLookupResult::Miss { .. }
+    ));
+    // Middle shadowed range hits `mid_bda`, not `slab_bda`.
+    assert!(matches!(
+        snap.lookup_guest_va(0x1000_4100, 16),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == mid_bda + 0x100
+    ));
+
+    // Removing `mid_id` and `placed_tok` restores the single contiguous 64 KiB slab!
+    reg.remove_by_id(mid_id);
+    reg.remove_placed_extent(placed_tok);
+    let snap2 = build_va_table_snapshot(&reg, &host, 2);
+    assert_eq!(snap2.entries.len(), 1);
+    assert_eq!(snap2.entries[0].guest_va_start, 0x1000_0000);
+    assert_eq!(snap2.entries[0].byte_len, 64 * 1024);
+    assert_eq!(snap2.entries[0].host_bda_start, slab_bda);
+
+    let telem = reg.telemetry_snapshot();
+    assert_eq!(telem.live_id_count, 1);
+    assert_eq!(telem.live_entry_count, 1);
+    assert_eq!(telem.live_placed_extent_count, 0);
+    assert_eq!(telem.insert_count, 2);
+    assert_eq!(telem.remove_count, 1);
+    assert_eq!(telem.placed_insert_count, 1);
+    assert_eq!(telem.placed_remove_count, 1);
+    assert_eq!(telem.mutation_generation, 5);
+}
+
+#[test]
+fn update_page_mappings_x_splits_non_contiguous_sparse_remaps_and_unmaps_holes() {
+    const PAGE: u64 = 64 * 1024;
+    let host = VaTestHost::new(256 * 1024 * 1024, true);
+    let reg = BufferAddressRegistry::default();
+
+    // Backing pool at 0x1_0000_0000 (4 pages = 256 KiB)
+    let pool_id = host.alloc_virtual(4 * PAGE, 0x7000_0000);
+    reg.insert_uma_slab(0x1_0000_0000, 4 * PAGE, pool_id);
+
+    // Map non-contiguous pages into destination 0x2_0000_0000:
+    // dest page 0 -> pool page 3 (0x1_0003_0000)
+    // dest page 1 -> pool page 1 (0x1_0001_0000)
+    // dest page 2 -> pool page 2 (0x1_0002_0000) (contiguous with dest page 1 -> coalesces!)
+    // dest page 3 -> unmapped hole
+    reg.apply_page_mapping_ops(&[
+        XboxPageMappingOp::Map {
+            dest_va: 0x2_0000_0000,
+            backing_va: 0x1_0003_0000,
+            byte_len: PAGE,
+        },
+        XboxPageMappingOp::Map {
+            dest_va: 0x2_0001_0000,
+            backing_va: 0x1_0001_0000,
+            byte_len: PAGE,
+        },
+        XboxPageMappingOp::Map {
+            dest_va: 0x2_0002_0000,
+            backing_va: 0x1_0002_0000,
+            byte_len: PAGE,
+        },
+    ]);
+
+    let snap = build_va_table_snapshot(&reg, &host, 1);
+    // Expected: pool (1 entry) + dest page 0 (1 entry) + coalesced dest pages 1..3 (1 entry) = 3.
+    assert_eq!(snap.entries.len(), 3);
+    assert_eq!(snap.stats.sparse_alias_run_count, 2);
+    assert_eq!(snap.stats.sparse_aliased_entries, 2);
+
+    // Dest page 0 -> host 0x7003_0000
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0000_0120, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x7003_0120 && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+    ));
+    // Straddling across non-contiguous page 0 -> page 1 boundary MUST miss!
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0000_FFFC, 8),
+        VaLookupResult::Miss { .. }
+    ));
+    // Dest page 1..2 contiguous backing run -> host 0x7001_0000..0x7003_0000
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0001_FFFC, 8),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == 0x7001_FFFC
+    ));
+    // Unmapped dest page 3 -> miss
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0003_0000, 4),
+        VaLookupResult::Miss { .. }
+    ));
+
+    // Punch an unmap hole into dest page 1 -> splits coalesced run and removes page 1!
+    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Unmap {
+        dest_va: 0x2_0001_0000,
+        byte_len: PAGE,
+    }]);
+    let snap2 = build_va_table_snapshot(&reg, &host, 2);
+    assert!(matches!(
+        snap2.lookup_guest_va(0x2_0001_0000, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    assert!(matches!(
+        snap2.lookup_guest_va(0x2_0002_0010, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == 0x7002_0010
+    ));
+    let telem = reg.telemetry_snapshot();
+    assert_eq!(telem.page_mapping_batches, 2);
+    assert_eq!(telem.page_mapping_map_ops, 3);
+    assert_eq!(telem.page_mapping_unmap_ops, 1);
+    assert_eq!(telem.page_mapping_remapped_pages, 4);
+}
+
+#[test]
+fn backing_alias_resolver_fallback_splits_non_contiguous_placed_sparse_region() {
+    const PAGE: u64 = 64 * 1024;
+    let host = VaTestHost::new(256 * 1024 * 1024, true);
+
+    // Install a BackingAliasResolver mapping 0x3_0000_0000 (page 0 -> pool+2P, page 1 -> unmapped,
+    // page 2 -> pool+0P) without calling `apply_page_mapping_ops`.
+    let resolver: BackingAliasResolver = Arc::new(move |va: u64, size: u64| {
+        let end = va.saturating_add(size);
+        let region_start = 0x3_0000_0000u64;
+        let region_end = region_start + 3 * PAGE;
+        if end <= region_start || va >= region_end {
+            return BackingAlias::NotAliased;
+        }
+        if va >= region_start && end <= region_start + PAGE {
+            BackingAlias::ContiguousBacking {
+                backing_va: 0x1_0002_0000 + (va - region_start),
+            }
+        } else if va >= region_start + 2 * PAGE && end <= region_start + 3 * PAGE {
+            BackingAlias::ContiguousBacking {
+                backing_va: 0x1_0000_0000 + (va - (region_start + 2 * PAGE)),
+            }
+        } else {
+            BackingAlias::NonContiguousOrUnmapped
+        }
+    });
+    let reg = BufferAddressRegistry::with_backing_alias_resolver(Some(resolver));
+    let pool_id = host.alloc_virtual(3 * PAGE, 0x8000_0000);
+    reg.insert_uma_slab(0x1_0000_0000, 3 * PAGE, pool_id);
+    let _ = reg.insert_placed_extent(0x3_0000_0000, 3 * PAGE);
+
+    let snap = build_va_table_snapshot(&reg, &host, 1);
+    assert!(matches!(
+        snap.lookup_guest_va(0x3_0000_0040, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x8002_0040
+                && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+                && (flags & VA_ENTRY_FLAG_PLACED_CLAMPED != 0)
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x3_0001_0040, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x3_0002_0040, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == 0x8000_0040
+    ));
+}
+
+#[test]
+fn max_buffer_bytes_chunk_boundary_clamping_uses_host_limit_never_hardcoded_2gib() {
+    // Use a custom 512 MiB host `max_buffer_bytes` (NOT 2 GiB) and a 1.25 GiB buffer,
+    // plus a 5 GiB buffer against a 2 GiB limit in a second check.
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let custom_cap = 512 * MIB;
+    let host = VaTestHost::new(custom_cap, true);
+    let reg = BufferAddressRegistry::default();
+
+    let big_len = 2 * custom_cap + 256 * MIB; // 1.25 GiB -> 3 chunks (512M, 512M, 256M)
+    let id = host.alloc_virtual(big_len, 0xA000_0000);
+    reg.insert_uma_slab(0x10_0000_0000, big_len, id);
+
+    let snap = build_va_table_snapshot(&reg, &host, 1);
+    assert_eq!(snap.chunk_cap_bytes, custom_cap);
+    assert_eq!(snap.stats.entries_exceeding_max_buffer_bytes, 1);
+    assert_eq!(snap.stats.chunk_split_count, 3);
+    assert_eq!(snap.entries.len(), 3);
+
+    for (i, expected_len) in [custom_cap, custom_cap, 256 * MIB].into_iter().enumerate() {
+        let e = snap.entries[i];
+        assert_eq!(e.guest_va_start, 0x10_0000_0000 + (i as u64) * custom_cap);
+        assert_eq!(e.byte_len, expected_len);
+        assert_eq!(e.host_bda_start, 0xA000_0000 + (i as u64) * custom_cap);
+        assert!(e.byte_len <= custom_cap);
+        assert_ne!(e.flags & VA_ENTRY_FLAG_CHUNK_SPLIT, 0);
+    }
+
+    // Access strictly before chunk boundary hits; access straddling the chunk boundary misses.
+    assert!(matches!(
+        snap.lookup_guest_va(0x10_0000_0000 + custom_cap - 4, 4),
+        VaLookupResult::Hit {
+            remaining_bytes: 4,
+            ..
+        }
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x10_0000_0000 + custom_cap - 4, 8),
+        VaLookupResult::Miss { .. }
+    ));
+
+    // Also verify > 2 GiB (5 GiB with 2 GiB cap -> 3 chunks: 2 GiB, 2 GiB, 1 GiB).
+    let host2 = VaTestHost::new(2 * GIB, true);
+    let reg2 = BufferAddressRegistry::default();
+    let id2 = host2.alloc_virtual(5 * GIB, 0x20_0000_0000);
+    reg2.insert_uma_slab(0x40_0000_0000, 5 * GIB, id2);
+    let snap2 = build_va_table_snapshot(&reg2, &host2, 1);
+    assert_eq!(snap2.entries.len(), 3);
+    assert_eq!(snap2.entries[0].byte_len, 2 * GIB);
+    assert_eq!(snap2.entries[1].byte_len, 2 * GIB);
+    assert_eq!(snap2.entries[2].byte_len, GIB);
+}
+
+#[test]
+fn binary_search_boundary_conditions_exhaustive() {
+    let host = VaTestHost::new(256 * 1024 * 1024, true);
+    let reg = BufferAddressRegistry::default();
+
+    let (b0, bda0) = host.alloc_real(4096);
+    let (b1, bda1) = host.alloc_real(4096);
+    let (b2, bda2) = host.alloc_real(4096);
+    // Disjoint intervals with gaps:
+    // [0x10000 .. 0x11000), [0x20000 .. 0x21000), [0x30000 .. 0x31000)
+    reg.insert(0x30000, 4096, b2);
+    reg.insert(0x10000, 4096, b0);
+    reg.insert(0x20000, 4096, b1);
+
+    let snap = build_va_table_snapshot(&reg, &host, 1);
+    assert_eq!(snap.entries.len(), 3);
+    // Verify strictly sorted order independent of insertion order.
+    assert_eq!(snap.entries[0].guest_va_start, 0x10000);
+    assert_eq!(snap.entries[1].guest_va_start, 0x20000);
+    assert_eq!(snap.entries[2].guest_va_start, 0x30000);
+
+    // Below first entry
+    assert!(matches!(
+        snap.lookup_guest_va(0xFFFF, 1),
+        VaLookupResult::Miss { .. }
+    ));
+    // Exact start
+    assert!(matches!(
+        snap.lookup_guest_va(0x10000, 4),
+        VaLookupResult::Hit { host_bda, remaining_bytes: 4096, entry_index: 0, .. }
+            if host_bda == bda0
+    ));
+    // Exact end - 1 (1 byte ok, 2 bytes straddles)
+    assert!(matches!(
+        snap.lookup_guest_va(0x10FFF, 1),
+        VaLookupResult::Hit { host_bda, remaining_bytes: 1, entry_index: 0, .. }
+            if host_bda == bda0 + 0xFFF
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x10FFF, 2),
+        VaLookupResult::Miss { .. }
+    ));
+    // Exact end -> miss
+    assert!(matches!(
+        snap.lookup_guest_va(0x11000, 1),
+        VaLookupResult::Miss { .. }
+    ));
+    // Unmapped gap between b0 and b1
+    assert!(matches!(
+        snap.lookup_guest_va(0x18000, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    // Middle and last entries
+    assert!(matches!(
+        snap.lookup_guest_va(0x20800, 8),
+        VaLookupResult::Hit { host_bda, remaining_bytes: 2048, entry_index: 1, .. }
+            if host_bda == bda1 + 0x800
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x30000, 4096),
+        VaLookupResult::Hit { host_bda, remaining_bytes: 4096, entry_index: 2, .. }
+            if host_bda == bda2
+    ));
+    // Above last entry and u64::MAX
+    assert!(matches!(
+        snap.lookup_guest_va(0x31000, 1),
+        VaLookupResult::Miss { .. }
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(u64::MAX, 16),
+        VaLookupResult::Miss { .. }
+    ));
+}
+
+#[test]
+fn gpu_owner_retires_superseded_versions_via_deferred_buffer_reaper_without_mutating_inflight() {
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+
+    // Simulate a live queue timeline fence held at value 0 while ticket 1 is in flight.
+    let fence = host.create_fence(0).expect("fence");
+    host.hold_fences.store(true, Ordering::Release);
+    host.set_fence_override(fence, 0);
+    let queue_reaper = Arc::new(ScratchBufferReaper::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        fence,
+    ));
+    timeline.register_queue(&queue_reaper);
+
+    let owner = GpuVaTableOwner::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&reg),
+        Arc::clone(&reaper),
+    );
+    assert!(owner.current_va_table_binding().is_none());
+
+    // Version 1: one buffer registered.
+    let (buf1, _) = host.alloc_real(4096);
+    reg.insert(0x1000_0000, 4096, buf1);
+    let b1 = owner.sync_snapshot().expect("sync v1");
+    assert_eq!(b1.header.version, 1);
+    assert_eq!(b1.header.entry_count, 1);
+    assert_ne!(b1.zero_sentinel_buffer, b1.sink_sentinel_buffer);
+    assert_ne!(b1.header.zero_sentinel_bda, b1.header.sink_sentinel_bda);
+
+    // Calling sync_snapshot again with no mutations reuses v1 without allocating a new buffer.
+    let b1_again = owner.sync_snapshot().expect("sync v1 cached");
+    assert_eq!(b1_again, b1);
+
+    // Simulate submission ticket 1 referencing v1 still in flight on the GPU!
+    queue_reaper.record_submitted(1);
+
+    // Mutate registry and publish Version 2 -> must allocate a DISTINCT immutable buffer and
+    // retire v1 into `DeferredBufferReaper` WITHOUT destroying v1 while ticket 1 is in flight!
+    let (buf2, _) = host.alloc_real(4096);
+    reg.insert(0x2000_0000, 4096, buf2);
+    let b2 = owner.sync_snapshot().expect("sync v2");
+    assert_eq!(b2.header.version, 2);
+    assert_eq!(b2.header.entry_count, 2);
+    assert_ne!(b2.table_buffer, b1.table_buffer);
+    assert_ne!(b2.header.table_bda, b1.header.table_bda);
+    // Sentinels remain stable across table versions.
+    assert_eq!(b2.zero_sentinel_buffer, b1.zero_sentinel_buffer);
+    assert_eq!(b2.sink_sentinel_buffer, b1.sink_sentinel_buffer);
+
+    assert!(
+        !host.was_destroyed(b1.table_buffer),
+        "v1 table buffer must NOT be destroyed while ticket 1 is still in flight"
+    );
+    assert_eq!(reaper.pending_count(), 1);
+
+    // Advance GPU fence to ticket 1 -> non-blocking reap now destroys v1 cleanly!
+    host.set_fence_override(fence, 1);
+    let reaped = reaper.reap_completed(&*host);
+    assert_eq!(reaped, 1);
+    assert!(host.was_destroyed(b1.table_buffer));
+    assert!(!host.was_destroyed(b2.table_buffer));
+
+    // Also test `sync_snapshot_with_copy` emits GPU copy + GlobalBarrier and retires staging on drop!
+    let cmd = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd");
+    host.begin_command_list(cmd).expect("begin");
+    let epoch = timeline.pin_recording_epoch();
+    let (buf3, _) = host.alloc_real(4096);
+    reg.insert(0x3000_0000, 4096, buf3);
+    let upload = owner
+        .sync_snapshot_with_copy(cmd, CommandListKind::Compute)
+        .expect("sync with copy");
+    assert!(upload.uploaded_new_version);
+    assert_eq!(upload.binding.header.version, 3);
+    assert_eq!(upload.binding.header.entry_count, 3);
+    assert_eq!(host.copy_count.load(Ordering::Relaxed), 1);
+    {
+        let gbs = host.recorded_global_barriers.lock().unwrap();
+        assert_eq!(gbs.len(), 1);
+        assert_eq!(gbs[0].before, gantry_host_api::execution::SyncStages::COPY);
+        assert_eq!(
+            gbs[0].after,
+            gantry_host_api::execution::SyncStages::COMPUTE_SHADING
+        );
+    }
+    // Before `commit_after_submit()`, the owner's `current_va_table_binding()` MUST still report
+    // `b2` (never the unsubmitted/uncopied v3!), and `b2` is NOT retired yet!
+    assert_eq!(owner.current_va_table_binding(), Some(b2));
+    assert!(!host.was_destroyed(b2.table_buffer));
+
+    let v3_binding = upload.binding;
+    host.end_command_list(cmd).expect("end");
+    queue_reaper.record_submitted(2);
+    timeline.transition_epoch_to_submitted(epoch, &queue_reaper, 2);
+    upload.commit_after_submit();
+    assert_eq!(owner.current_va_table_binding(), Some(v3_binding));
+    assert!(!host.was_destroyed(b2.table_buffer));
+
+    // Subsequent sync at the same generation hits the committed device-local fast path.
+    let cmd_cached = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd_cached");
+    host.begin_command_list(cmd_cached).expect("begin cached");
+    let cached_upload = owner
+        .sync_snapshot_with_copy(cmd_cached, CommandListKind::Compute)
+        .expect("cached sync");
+    assert!(!cached_upload.uploaded_new_version);
+    assert_eq!(cached_upload.binding, v3_binding);
+    cached_upload.commit_after_submit();
+    host.end_command_list(cmd_cached).expect("end cached");
+    host.destroy_command_list(cmd_cached);
+
+    // Complete ticket 2 -> both v2 and the copy staging buffer reap cleanly!
+    host.set_fence_override(fence, 2);
+    let reaped2 = reaper.reap_completed(&*host);
+    assert_eq!(reaped2, 2);
+    assert!(host.was_destroyed(b2.table_buffer));
+
+    host.destroy_command_list(cmd);
+    drop(owner);
+    let _ = reaper.reap_completed(&*host);
+    host.destroy_fence(fence);
+}
+
+#[test]
+fn unsubmitted_device_local_upload_never_pollutes_active_binding_and_self_heals() {
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let owner = GpuVaTableOwner::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&reg),
+        Arc::clone(&reaper),
+    );
+
+    let (buf1, _) = host.alloc_real(4096);
+    reg.insert(0x1000_0000, 4096, buf1);
+
+    let cmd1 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd1");
+    host.begin_command_list(cmd1).expect("begin cmd1");
+    let upload1 = owner
+        .sync_snapshot_with_copy(cmd1, CommandListKind::Compute)
+        .expect("sync 1");
+    assert!(upload1.uploaded_new_version);
+    let abandoned_table_buf = upload1.binding.table_buffer;
+    // Another queue inspecting `current_va_table_binding()` before submit sees `None`, never the
+    // uncopied buffer!
+    assert!(owner.current_va_table_binding().is_none());
+
+    // Discard `cmd1` without submitting -> drops `upload1` without calling `commit_after_submit`.
+    drop(upload1);
+    host.end_command_list(cmd1).expect("end cmd1");
+    host.destroy_command_list(cmd1);
+    assert!(owner.current_va_table_binding().is_none());
+    assert!(host.was_destroyed(abandoned_table_buf));
+
+    // Next sync self-heals: records a fresh copy (`uploaded_new_version == true`) at the SAME
+    // registry generation, and publishes cleanly once committed after submit!
+    let cmd2 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd2");
+    host.begin_command_list(cmd2).expect("begin cmd2");
+    let upload2 = owner
+        .sync_snapshot_with_copy(cmd2, CommandListKind::Compute)
+        .expect("sync 2");
+    assert!(upload2.uploaded_new_version);
+    assert_eq!(upload2.binding.header.version, 2);
+    assert!(owner.current_va_table_binding().is_none());
+
+    let committed_binding = upload2.binding;
+    host.end_command_list(cmd2).expect("end cmd2");
+    upload2.commit_after_submit();
+    assert_eq!(owner.current_va_table_binding(), Some(committed_binding));
+    assert_eq!(host.copy_count.load(Ordering::Relaxed), 2);
+    host.destroy_command_list(cmd2);
+}
+
+#[test]
+fn post_copy_barrier_failure_retires_buffers_through_reaper_instead_of_immediate_destroy() {
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let owner = GpuVaTableOwner::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&reg),
+        Arc::clone(&reaper),
+    );
+
+    let (buf1, _) = host.alloc_real(4096);
+    reg.insert(0x1000_0000, 4096, buf1);
+
+    let cmd = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd");
+    host.begin_command_list(cmd).expect("begin");
+    // Pin an active recording epoch so `DeferredBufferReaper` must hold any retired buffers until
+    // the command list resets/completes.
+    let epoch = timeline.pin_recording_epoch();
+    host.fail_global_barriers.store(true, Ordering::Release);
+
+    let res = owner.sync_snapshot_with_copy(cmd, CommandListKind::Compute);
+    assert!(res.is_err());
+    assert_eq!(host.copy_count.load(Ordering::Relaxed), 1);
+    assert!(owner.current_va_table_binding().is_none());
+    // Both `table_buf` and `staging_buf` were retired into `DeferredBufferReaper`, NOT destroyed
+    // synchronously while `cmd`'s recording epoch is pinned!
+    assert_eq!(reaper.pending_count(), 2);
+    assert!(host.destroyed_buffers.lock().unwrap().is_empty());
+
+    // Release the unsubmitted recording epoch -> both buffers now reap cleanly!
+    timeline.release_recording_epoch(epoch);
+    assert_eq!(reaper.reap_completed(&*host), 2);
+    assert_eq!(host.destroyed_buffers.lock().unwrap().len(), 2);
+    host.end_command_list(cmd).expect("end");
+    host.destroy_command_list(cmd);
+}
+
+#[test]
+fn interval_vs_page_directory_benchmark_is_deterministic_and_reports_profiles() {
+    let run1 = run_va_table_benchmark_suite();
+    let run2 = run_va_table_benchmark_suite();
+    assert_eq!(run1.len(), 4);
+    assert_eq!(run1.len(), run2.len());
+
+    for (a, b) in run1.iter().zip(run2.iter()) {
+        assert_eq!(a.profile, b.profile);
+        assert_eq!(a.emitted_intervals, b.emitted_intervals);
+        assert_eq!(a.page_dir_l2_tables, b.page_dir_l2_tables);
+        assert_eq!(
+            a.interval_table.gpu_memory_bytes,
+            b.interval_table.gpu_memory_bytes
+        );
+        assert_eq!(
+            a.page_directory.gpu_memory_bytes,
+            b.page_directory.gpu_memory_bytes
+        );
+        assert_eq!(
+            a.interval_table.worst_lookup_hops,
+            b.interval_table.worst_lookup_hops
+        );
+        assert_eq!(a.interval_table.hit_count, b.interval_table.hit_count);
+        assert_eq!(a.interval_table.miss_count, b.interval_table.miss_count);
+        assert_eq!(a.page_directory.hit_count, b.page_directory.hit_count);
+        assert_eq!(a.page_directory.miss_count, b.page_directory.miss_count);
+        // Both representations must agree 100% on hits and misses for every 64 KiB-aligned profile!
+        assert_eq!(
+            a.interval_table.hit_count, a.page_directory.hit_count,
+            "hit count mismatch on {}",
+            a.profile.name
+        );
+        assert_eq!(
+            a.interval_table.miss_count, a.page_directory.miss_count,
+            "miss count mismatch on {}",
+            a.profile.name
+        );
+    }
+
+    // Profile A-64: interval table is 100% L1-resident (<= 32 KiB) and far smaller than page dir.
+    assert_eq!(run1[0].interval_table.l1_32k_residency, 1.0);
+    assert!(run1[0].interval_table.gpu_memory_bytes < run1[0].page_directory.gpu_memory_bytes);
+
+    // Profile B-16384: interval table remains bounded (<= 520 KiB, 100% RDNA3 4 MiB L2 resident).
+    assert!(run1[3].emitted_intervals >= 16_000);
+    assert_eq!(run1[3].interval_table.l2_4m_residency, 1.0);
+    assert!(run1[3].interval_table.worst_lookup_hops <= 15);
+    assert_eq!(run1[3].page_directory.worst_lookup_hops, 2);
+
+    let md = format_benchmark_markdown_table(&run1);
+    assert!(md.contains("Profile A-64"));
+    assert!(md.contains("Profile B-16384"));
+    println!("\n=== Interval Table vs. 2-Level 64 KiB Sparse Page Directory Benchmark ===\n{md}");
+}
+
+#[test]
+fn device_state_va_table_is_lazy_and_tears_down_cleanly() {
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let dev = crate::device::create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+
+    // Lazy initialization: before first sync, no binding and zero sentinel allocations exist.
+    assert!(dev.state.current_va_table_binding().is_none());
+
+    let (buf_id, bda) = host.alloc_real(4096);
+    dev.state.buffer_addrs.insert(0x4000_0000, 4096, buf_id);
+    let binding = dev.state.sync_va_table().expect("device sync_va_table");
+    assert_eq!(binding.header.version, 1);
+    assert_eq!(binding.header.entry_count, 1);
+    assert_eq!(dev.state.current_va_table_binding(), Some(binding));
+
+    let snap = dev.state.va_table.latest_snapshot().expect("snapshot");
+    assert!(matches!(
+        snap.lookup_guest_va(0x4000_0100, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == bda + 0x100
+    ));
+
+    // Dropping DeviceState retires the table buffer and both sentinels cleanly.
+    drop(dev);
+    assert!(host.was_destroyed(binding.table_buffer));
+    assert!(host.was_destroyed(binding.zero_sentinel_buffer));
+    assert!(host.was_destroyed(binding.sink_sentinel_buffer));
+}

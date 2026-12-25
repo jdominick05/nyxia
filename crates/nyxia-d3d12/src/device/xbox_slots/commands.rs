@@ -201,6 +201,7 @@ unsafe fn xbox_create_command_queue_x_inner(
         desc,
         dev.state.device_origin,
         Some(Arc::clone(&dev.state.uma_importer)),
+        Some(Arc::clone(&dev.state.buffer_addrs)),
         dev.state.virtual_allocation_query.clone(),
     );
     queue
