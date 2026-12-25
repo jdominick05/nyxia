@@ -1119,12 +1119,21 @@ fn analyze_psb_core(
                         } else {
                             let addr_origin = origin_of(&origins, ops[2]);
                             if !addr_origin.is_concretely_rooted() {
-                                if addr_origin.buf_cond.is_empty() {
+                                if addr_origin.buf_cond.is_empty()
+                                    && !addr_origin.buf_cond.has_overflow()
+                                {
                                     unrooted = true;
                                     if build_site_plan {
                                         direct_unrooted_sites.insert(ops[1]);
                                     }
                                 } else {
+                                    if addr_origin.buf_cond.is_empty() {
+                                        // Overflowed DNF with zero surviving clauses: conservatively
+                                        // flag unrooted for analysis while recording in
+                                        // `param_sink_sites` so `fssm_va_rewrite` sees
+                                        // `has_overflow()` and fails closed.
+                                        unrooted = true;
+                                    }
                                     let sink = ParamSink {
                                         cond: addr_origin.buf_cond,
                                     };
@@ -1149,12 +1158,21 @@ fn analyze_psb_core(
                             has_non_psb_bitcast = true;
                             let addr_origin = origin_of(&origins, ops[2]);
                             if !addr_origin.is_concretely_rooted() {
-                                if addr_origin.buf_cond.is_empty() {
+                                if addr_origin.buf_cond.is_empty()
+                                    && !addr_origin.buf_cond.has_overflow()
+                                {
                                     unrooted = true;
                                     if build_site_plan {
                                         direct_unrooted_sites.insert(ops[1]);
                                     }
                                 } else {
+                                    if addr_origin.buf_cond.is_empty() {
+                                        // Overflowed DNF with zero surviving clauses: conservatively
+                                        // flag unrooted for analysis while recording in
+                                        // `param_sink_sites` so `fssm_va_rewrite` sees
+                                        // `has_overflow()` and fails closed.
+                                        unrooted = true;
+                                    }
                                     let sink = ParamSink {
                                         cond: addr_origin.buf_cond,
                                     };

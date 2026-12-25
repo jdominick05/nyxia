@@ -33,13 +33,15 @@
 //! - **Decision 5 (v1 uncached)**: Emits uncached lookups in v1; per-invocation caching is
 //!   deferred until live profiling establishes translation lookup cost.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use crate::cmdlist::va_table::{VA_SENTINEL_OFFSET_MASK_16, VA_TABLE_SHADER_BINDING_DWORDS};
 use crate::root_sig::RootParamMeta;
 
 use super::entry::parse_compute_spirv_meta_with_roots;
 use super::parse::{ParsedSpirvModule, parse_spirv_module_for_meta};
+use super::provenance::ClauseSet;
 use super::psb_analysis::analyze_psb_with_site_plan;
 use super::va_table_guard::{count_guest_root_block_members, pointee_byte_size};
 
@@ -50,6 +52,7 @@ const SPIRV_MAGIC: u32 = 0x0723_0203;
 const SPIRV_HEADER_WORDS: usize = 5;
 const EXEC_MODEL_GL_COMPUTE: u32 = 5;
 
+const OP_LINE: u32 = 8;
 const OP_MEMBER_NAME: u32 = 6;
 const OP_TYPE_BOOL: u32 = 20;
 const OP_TYPE_INT: u32 = 21;
@@ -67,6 +70,7 @@ const OP_FUNCTION: u32 = 54;
 const OP_FUNCTION_PARAMETER: u32 = 55;
 const OP_FUNCTION_END: u32 = 56;
 const OP_FUNCTION_CALL: u32 = 57;
+const OP_VARIABLE: u32 = 59;
 const OP_LOAD: u32 = 61;
 const OP_STORE: u32 = 62;
 const OP_COPY_MEMORY: u32 = 63;
@@ -80,8 +84,10 @@ const OP_MEMBER_DECORATE: u32 = 72;
 const OP_DECORATION_GROUP: u32 = 73;
 const OP_GROUP_DECORATE: u32 = 74;
 const OP_GROUP_MEMBER_DECORATE: u32 = 75;
+const OP_VECTOR_SHUFFLE: u32 = 79;
 const OP_COMPOSITE_CONSTRUCT: u32 = 80;
 const OP_COMPOSITE_EXTRACT: u32 = 81;
+const OP_COMPOSITE_INSERT: u32 = 82;
 const OP_COPY_OBJECT: u32 = 83;
 const OP_U_CONVERT: u32 = 113;
 const OP_CONVERT_PTR_TO_U: u32 = 117;
@@ -129,6 +135,8 @@ const OP_KILL: u32 = 252;
 const OP_RETURN: u32 = 253;
 const OP_RETURN_VALUE: u32 = 254;
 const OP_UNREACHABLE: u32 = 255;
+const OP_LIFETIME_START: u32 = 256;
+const OP_LIFETIME_STOP: u32 = 257;
 const OP_ATOMIC_FLAG_TEST_AND_SET: u32 = 318;
 const OP_ATOMIC_FLAG_CLEAR: u32 = 319;
 const OP_DECORATE_ID: u32 = 332;
@@ -1754,26 +1762,38 @@ impl SpirvEditor {
             // opcodes with trailing literals like OpCompositeExtract / OpLoad / OpStore /
             // OpLoopMerge / OpSelectionMerge / OpExtInst).
             match op {
-                OP_LABEL => {
-                    if let Some(&new_id) = remap.get(&ops[0]) {
-                        ops[0] = new_id;
+                OP_LABEL | OP_LINE | OP_LIFETIME_START | OP_LIFETIME_STOP => {
+                    if let Some(first) = ops.first_mut()
+                        && let Some(&new_id) = remap.get(first)
+                    {
+                        *first = new_id;
                     }
                 }
-                OP_COMPOSITE_EXTRACT => {
+                OP_VARIABLE => {
+                    for (idx, w) in ops.iter_mut().enumerate() {
+                        // Skip literal StorageClass at operand index 2.
+                        if idx != 2
+                            && let Some(&new_id) = remap.get(w)
+                        {
+                            *w = new_id;
+                        }
+                    }
+                }
+                OP_COMPOSITE_EXTRACT | OP_LOAD | OP_COPY_MEMORY_SIZED => {
                     for w in ops.iter_mut().take(3) {
                         if let Some(&new_id) = remap.get(w) {
                             *w = new_id;
                         }
                     }
                 }
-                OP_LOAD => {
-                    for w in ops.iter_mut().take(3) {
+                OP_COMPOSITE_INSERT | OP_VECTOR_SHUFFLE => {
+                    for w in ops.iter_mut().take(4) {
                         if let Some(&new_id) = remap.get(w) {
                             *w = new_id;
                         }
                     }
                 }
-                OP_STORE => {
+                OP_STORE | OP_COPY_MEMORY => {
                     for w in ops.iter_mut().take(2) {
                         if let Some(&new_id) = remap.get(w) {
                             *w = new_id;
@@ -2409,6 +2429,7 @@ impl SpirvEditor {
 
         // Reconstruct function body, tracking original block -> final tail block label for `OpPhi`.
         let mut new_body: Vec<RawInst> = Vec::with_capacity(body_snapshot.len() + 64);
+        let mut fresh_phi_indices: HashSet<usize> = HashSet::new();
         let mut orig_block_tail: HashMap<u32, u32> = HashMap::new();
         let mut cur_orig_lbl = 0u32;
         let mut cur_emitted_lbl = 0u32;
@@ -2598,6 +2619,7 @@ impl SpirvEditor {
                     new_body.push(RawInst::fresh(OP_BRANCH, &[merge_lbl]));
                     new_body.push(RawInst::fresh(OP_LABEL, &[merge_lbl]));
                     let zero_c = self.get_zero_const_for_type(res_ty);
+                    fresh_phi_indices.insert(new_body.len());
                     new_body.push(RawInst::fresh(
                         OP_PHI,
                         &[
@@ -2682,21 +2704,20 @@ impl SpirvEditor {
                 }
             }
             if is_terminator_op(op) && cur_emitted_lbl != cur_orig_lbl {
-                orig_block_tail
-                    .entry(cur_orig_lbl)
-                    .or_insert(cur_emitted_lbl);
+                orig_block_tail.insert(cur_orig_lbl, cur_emitted_lbl);
             }
             new_body.push(out_inst);
         }
 
-        // Update incoming block labels on original `OpPhi` instructions after block splits.
+        // Update incoming block labels on pre-existing `OpPhi` instructions (in both original and
+        // cloned functions) after block splits, skipping newly synthesized atomic-miss `OpPhi`s.
         let mut active_lbl = 0u32;
-        for inst in &mut new_body {
+        for (new_idx, inst) in new_body.iter_mut().enumerate() {
             if inst.opcode() == OP_LABEL && inst.ops().len() == 1 {
                 active_lbl = inst.ops()[0];
                 continue;
             }
-            if inst.opcode() == OP_PHI && inst.orig_start != usize::MAX {
+            if inst.opcode() == OP_PHI && !fresh_phi_indices.contains(&new_idx) {
                 let ops = inst.ops_mut();
                 let mut k = 3;
                 while k < ops.len() {
@@ -2839,11 +2860,9 @@ pub fn rewrite_fssm_compute_va_table(
         }
     }
 
-    // Partition helper functions with `param_sink_sites` into:
-    // - all-rooted (leave untouched),
-    // - all-unrooted (rewrite in place),
-    // - mixed rooted + unrooted (clone `H` -> `H_va` and redirect unrooted call sites).
-    let mut fn_sites_to_rewrite: HashMap<u32, HashSet<u32>> = HashMap::new();
+    // Collect direct unrooted sites and direct param-dependent sink sites per function
+    // (excluding `bvh_helper`'s `bvh_hook`-derived `OpConvertUToPtr` sites).
+    let mut direct_unrooted_by_fn: HashMap<u32, HashSet<u32>> = HashMap::new();
     for (&fn_id, sites) in &site_plan.direct_unrooted_sites {
         let excluded = bvh_excluded_sites.get(&fn_id);
         let filtered: HashSet<u32> = sites
@@ -2852,44 +2871,223 @@ pub fn rewrite_fssm_compute_va_table(
             .filter(|id| excluded.is_none_or(|ex| !ex.contains(id)))
             .collect();
         if !filtered.is_empty() {
-            fn_sites_to_rewrite
-                .entry(fn_id)
-                .or_default()
-                .extend(filtered);
+            direct_unrooted_by_fn.insert(fn_id, filtered);
         }
     }
 
-    // Collect all call sites targeting each helper with `param_sink_sites`.
-    // Map `callee_id -> Vec<(caller_fn_id, call_orig_start, is_rooted)>`.
-    let mut helper_call_classification: HashMap<u32, Vec<(u32, usize, bool)>> = HashMap::new();
-    for (&caller_id, calls) in &site_plan.call_sites {
-        for (call_start, callee_id, arg_origins) in calls {
-            let Some(sinks) = site_plan.param_sink_sites.get(callee_id) else {
-                continue;
-            };
-            let excluded = bvh_excluded_sites.get(callee_id);
-            let active_sinks: Vec<_> = sinks
-                .iter()
-                .filter(|(id, _)| excluded.is_none_or(|ex| !ex.contains(id)))
-                .collect();
-            if active_sinks.is_empty() {
-                continue;
+    let mut direct_param_sinks_by_fn: HashMap<u32, Vec<(u32, ClauseSet)>> = HashMap::new();
+    for (&fn_id, sinks) in &site_plan.param_sink_sites {
+        let excluded = bvh_excluded_sites.get(&fn_id);
+        let filtered: Vec<(u32, ClauseSet)> = sinks
+            .iter()
+            .copied()
+            .filter(|(id, _)| excluded.is_none_or(|ex| !ex.contains(id)))
+            .collect();
+        if !filtered.is_empty() {
+            if fn_id == main_entry_id || filtered.iter().any(|(_, cond)| cond.has_overflow()) {
+                // Entry point cannot have unresolved parameter-dependent sinks, and an overflowed
+                // DNF `ClauseSet` may have dropped a rooted disjunct -> fail closed.
+                return FssmVaRewriteOutcome::LeftUnrewritten;
             }
-            let mut all_rooted = true;
-            for (_, cond) in &active_sinks {
-                let inst_cond = cond.instantiate(arg_origins);
-                if !inst_cond.is_true() {
-                    if !inst_cond.is_empty() {
-                        // Transitive multi-level param-dependent helper call -> fail closed.
-                        return FssmVaRewriteOutcome::LeftUnrewritten;
-                    }
-                    all_rooted = false;
+            direct_param_sinks_by_fn.insert(fn_id, filtered);
+        }
+    }
+
+    // 1. Build the reachable helper call DAG and compute deterministic topological order
+    //    (callers before callees). Fail closed on any cycle or unknown callee.
+    let mut reachable_sorted: Vec<u32> = site_plan.reachable_fns.iter().copied().collect();
+    reachable_sorted.sort_unstable();
+    let mut dag_adj: HashMap<u32, Vec<u32>> = HashMap::with_capacity(reachable_sorted.len());
+    let mut in_degree: HashMap<u32, usize> = HashMap::with_capacity(reachable_sorted.len());
+    for &fn_id in &reachable_sorted {
+        dag_adj.insert(fn_id, Vec::new());
+        in_degree.insert(fn_id, 0);
+    }
+    for &caller_id in &reachable_sorted {
+        let Some(calls) = site_plan.call_sites.get(&caller_id) else {
+            continue;
+        };
+        let mut unique_callees: Vec<u32> = Vec::new();
+        for &(_, callee_id, _) in calls {
+            if !site_plan.reachable_fns.contains(&callee_id) {
+                return FssmVaRewriteOutcome::LeftUnrewritten;
+            }
+            if !unique_callees.contains(&callee_id) {
+                unique_callees.push(callee_id);
+            }
+        }
+        unique_callees.sort_unstable();
+        for &callee_id in &unique_callees {
+            *in_degree.get_mut(&callee_id).expect("reachable") += 1;
+        }
+        dag_adj.insert(caller_id, unique_callees);
+    }
+    let mut ready: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
+    for &fn_id in &reachable_sorted {
+        if in_degree[&fn_id] == 0 {
+            ready.push(Reverse(fn_id));
+        }
+    }
+    let mut topo_order: Vec<u32> = Vec::with_capacity(reachable_sorted.len());
+    while let Some(Reverse(fn_id)) = ready.pop() {
+        topo_order.push(fn_id);
+        for &callee_id in &dag_adj[&fn_id] {
+            let deg = in_degree.get_mut(&callee_id).expect("reachable");
+            *deg -= 1;
+            if *deg == 0 {
+                ready.push(Reverse(callee_id));
+            }
+        }
+    }
+    if topo_order.len() != reachable_sorted.len() {
+        // Cyclic helper call graph (recursive helpers cannot be specialized soundly) -> fail closed.
+        return FssmVaRewriteOutcome::LeftUnrewritten;
+    }
+
+    // 2. Bottom-up pass (reverse topological order): compute `effective_param_sinks(H)` combining
+    //    `H`'s direct `param_sink_sites` with every parameter-dependent condition propagated from
+    //    `H`'s outgoing sub-calls (`callee_cond.instantiate(arg_origins)`).
+    let mut effective_param_sinks: HashMap<u32, Vec<ClauseSet>> = HashMap::new();
+    for &fn_id in topo_order.iter().rev() {
+        if fn_id == main_entry_id {
+            continue;
+        }
+        let mut eff: Vec<ClauseSet> = Vec::new();
+        if let Some(sinks) = direct_param_sinks_by_fn.get(&fn_id) {
+            for &(_, cond) in sinks {
+                if !cond.is_true() && !cond.is_empty() && !eff.contains(&cond) {
+                    eff.push(cond);
                 }
             }
-            helper_call_classification
-                .entry(*callee_id)
-                .or_default()
-                .push((caller_id, *call_start, all_rooted));
+        }
+        if let Some(calls) = site_plan.call_sites.get(&fn_id) {
+            for (_, callee_id, arg_origins) in calls {
+                let Some(callee_sinks) = effective_param_sinks.get(callee_id) else {
+                    continue;
+                };
+                for &callee_cond in callee_sinks {
+                    let inst = callee_cond.instantiate(arg_origins);
+                    if inst.has_overflow() {
+                        return FssmVaRewriteOutcome::LeftUnrewritten;
+                    }
+                    if !inst.is_true() && !inst.is_empty() && !eff.contains(&inst) {
+                        eff.push(inst);
+                    }
+                }
+            }
+        }
+        if !eff.is_empty() {
+            effective_param_sinks.insert(fn_id, eff);
+        }
+    }
+
+    // 3. Top-down pass from `main_entry_id` (topological order): classify every live incoming call
+    //    edge across all helper levels into:
+    //    - `Untouched` (no param sinks, or all live incoming edges are rooted),
+    //    - `InPlaceVa` (all live incoming edges are unrooted -> rewrite in place),
+    //    - `SplitClone` (both rooted and unrooted live incoming edges -> clone `H -> H_va`).
+    //    Fail closed if any grounded condition remains partial or if a single call edge has mixed
+    //    rooted and unrooted sinks inside the same callee.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum HelperMode {
+        Untouched,
+        InPlaceVa,
+        SplitClone,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum CallerVariant {
+        Orig(u32),
+        VaClone(u32),
+    }
+
+    let mut helper_mode: HashMap<u32, HelperMode> = HashMap::new();
+    let mut incoming_rooted: HashMap<u32, bool> = HashMap::new();
+    let mut incoming_unrooted: HashMap<u32, bool> = HashMap::new();
+    // Map `callee_id -> Vec<(caller_variant, call_ordinal_in_caller, call_orig_start)>` for
+    // unrooted incoming edges that must target `callee_id`'s VA variant.
+    let mut incoming_unrooted_edges: HashMap<u32, Vec<(CallerVariant, usize, usize)>> =
+        HashMap::new();
+
+    for &fn_id in &topo_order {
+        let mode = if fn_id == main_entry_id || !effective_param_sinks.contains_key(&fn_id) {
+            HelperMode::Untouched
+        } else {
+            let has_r = incoming_rooted.get(&fn_id).copied().unwrap_or(false);
+            let has_u = incoming_unrooted.get(&fn_id).copied().unwrap_or(false);
+            match (has_r, has_u) {
+                (true, false) => HelperMode::Untouched,
+                (false, true) => HelperMode::InPlaceVa,
+                (true, true) => HelperMode::SplitClone,
+                (false, false) => return FssmVaRewriteOutcome::LeftUnrewritten,
+            }
+        };
+        if fn_id != main_entry_id {
+            helper_mode.insert(fn_id, mode);
+        }
+
+        let live_variants: [(Option<(CallerVariant, bool)>, usize); 2] = match mode {
+            HelperMode::Untouched => [(Some((CallerVariant::Orig(fn_id), false)), 0), (None, 1)],
+            HelperMode::InPlaceVa => [(Some((CallerVariant::Orig(fn_id), true)), 0), (None, 1)],
+            HelperMode::SplitClone => [
+                (Some((CallerVariant::Orig(fn_id), false)), 0),
+                (Some((CallerVariant::VaClone(fn_id), true)), 1),
+            ],
+        };
+
+        let Some(calls) = site_plan.call_sites.get(&fn_id) else {
+            continue;
+        };
+        let caller_eff_sinks = effective_param_sinks.get(&fn_id);
+        for (variant_opt, _) in live_variants {
+            let Some((caller_variant, params_unrooted)) = variant_opt else {
+                continue;
+            };
+            for (call_ordinal, (call_orig_start, callee_id, arg_origins)) in
+                calls.iter().enumerate()
+            {
+                let Some(callee_sinks) = effective_param_sinks.get(callee_id) else {
+                    continue;
+                };
+                let mut edge_has_rooted = false;
+                let mut edge_has_unrooted = false;
+                for &callee_cond in callee_sinks {
+                    let inst = callee_cond.instantiate(arg_origins);
+                    if inst.has_overflow() {
+                        // Overflowed DNF `ClauseSet` may have dropped a rooted disjunct -> fail closed.
+                        return FssmVaRewriteOutcome::LeftUnrewritten;
+                    }
+                    if inst.is_true() {
+                        edge_has_rooted = true;
+                    } else if inst.is_empty() {
+                        edge_has_unrooted = true;
+                    } else {
+                        if fn_id == main_entry_id
+                            || caller_eff_sinks.is_none_or(|s| !s.contains(&inst))
+                        {
+                            // Unresolved parameter condition -> fail closed.
+                            return FssmVaRewriteOutcome::LeftUnrewritten;
+                        }
+                        if params_unrooted {
+                            edge_has_unrooted = true;
+                        } else {
+                            edge_has_rooted = true;
+                        }
+                    }
+                }
+                if edge_has_rooted && edge_has_unrooted {
+                    // Single call edge mixes rooted and unrooted sinks in the same callee -> fail closed.
+                    return FssmVaRewriteOutcome::LeftUnrewritten;
+                }
+                if edge_has_unrooted {
+                    incoming_unrooted.insert(*callee_id, true);
+                    incoming_unrooted_edges
+                        .entry(*callee_id)
+                        .or_default()
+                        .push((caller_variant, call_ordinal, *call_orig_start));
+                } else {
+                    incoming_rooted.insert(*callee_id, true);
+                }
+            }
         }
     }
 
@@ -2914,57 +3112,100 @@ pub fn rewrite_fssm_compute_va_table(
         ..FssmVaRewriteStats::default()
     };
 
-    // Handle shared helper cloning / in-place param-sink rewriting.
+    // 4. Materialize specializations before any site rewriting so `OpFunctionCall` ordinals match
+    //    `site_plan.call_sites` 1-to-1 in BOTH original and cloned function bodies.
+    let mut fn_sites_to_rewrite: HashMap<u32, HashSet<u32>> = direct_unrooted_by_fn;
+    let mut clone_id_of: HashMap<u32, u32> = HashMap::new();
     let mut cloned_fn_sites: Vec<(u32, HashSet<u32>)> = Vec::new();
-    for (&callee_id, call_list) in &helper_call_classification {
-        let any_unrooted = call_list.iter().any(|&(_, _, rooted)| !rooted);
-        if !any_unrooted {
+
+    for &fn_id in &topo_order {
+        if fn_id == main_entry_id {
             continue;
         }
-        let any_rooted = call_list.iter().any(|&(_, _, rooted)| rooted);
-        let excluded = bvh_excluded_sites.get(&callee_id);
-        let param_sites: HashSet<u32> = site_plan.param_sink_sites[&callee_id]
-            .iter()
-            .map(|(id, _)| *id)
-            .filter(|id| excluded.is_none_or(|ex| !ex.contains(id)))
-            .collect();
-        if !any_rooted {
-            // Every caller is unrooted -> rewrite in place.
-            fn_sites_to_rewrite
-                .entry(callee_id)
-                .or_default()
-                .extend(param_sites);
-        } else {
-            // Mixed rooted + unrooted callers -> clone `callee_id` -> `cloned_id`, redirect ONLY
-            // unrooted call sites, and rewrite `param_sites` (+ any direct sites) in `cloned_id`.
-            let Some((cloned_id, remap)) = editor.clone_function(callee_id) else {
+        let mode = helper_mode
+            .get(&fn_id)
+            .copied()
+            .unwrap_or(HelperMode::Untouched);
+        let param_site_ids: Vec<u32> = direct_param_sinks_by_fn
+            .get(&fn_id)
+            .map(|sinks| sinks.iter().map(|&(id, _)| id).collect())
+            .unwrap_or_default();
+        match mode {
+            HelperMode::Untouched => {}
+            HelperMode::InPlaceVa => {
+                if !param_site_ids.is_empty() {
+                    fn_sites_to_rewrite
+                        .entry(fn_id)
+                        .or_default()
+                        .extend(param_site_ids);
+                }
+            }
+            HelperMode::SplitClone => {
+                let Some((cloned_id, remap)) = editor.clone_function(fn_id) else {
+                    return FssmVaRewriteOutcome::LeftUnrewritten;
+                };
+                stats.cloned_helpers += 1;
+                clone_id_of.insert(fn_id, cloned_id);
+
+                let mut remapped_sites: HashSet<u32> = HashSet::new();
+                for id in param_site_ids {
+                    let Some(&mapped) = remap.get(&id) else {
+                        return FssmVaRewriteOutcome::LeftUnrewritten;
+                    };
+                    remapped_sites.insert(mapped);
+                }
+                if let Some(direct) = fn_sites_to_rewrite.get(&fn_id) {
+                    for &id in direct {
+                        let Some(&mapped) = remap.get(&id) else {
+                            return FssmVaRewriteOutcome::LeftUnrewritten;
+                        };
+                        remapped_sites.insert(mapped);
+                    }
+                }
+                if !remapped_sites.is_empty() {
+                    cloned_fn_sites.push((cloned_id, remapped_sites));
+                }
+            }
+        }
+    }
+
+    // Retarget all unrooted incoming call edges targeting each `SplitClone` helper to its clone.
+    // Match by `call_ordinal` (and `orig_start` for original functions) because `clone_function`
+    // clears `orig_start` to `usize::MAX`.
+    for &callee_id in &topo_order {
+        let Some(&cloned_callee_id) = clone_id_of.get(&callee_id) else {
+            continue;
+        };
+        let Some(edges) = incoming_unrooted_edges.get(&callee_id) else {
+            continue;
+        };
+        for &(caller_variant, call_ordinal, call_orig_start) in edges {
+            let (target_caller_id, check_orig_start) = match caller_variant {
+                CallerVariant::Orig(cid) => (cid, true),
+                CallerVariant::VaClone(cid) => {
+                    let Some(&cloned_caller) = clone_id_of.get(&cid) else {
+                        return FssmVaRewriteOutcome::LeftUnrewritten;
+                    };
+                    (cloned_caller, false)
+                }
+            };
+            let Some(f) = editor.funcs.iter_mut().find(|f| f.id() == target_caller_id) else {
                 return FssmVaRewriteOutcome::LeftUnrewritten;
             };
-            stats.cloned_helpers += 1;
-            let mut remapped_sites: HashSet<u32> = param_sites
-                .iter()
-                .filter_map(|id| remap.get(id).copied())
-                .collect();
-            if let Some(direct) = fn_sites_to_rewrite.get(&callee_id) {
-                remapped_sites.extend(direct.iter().filter_map(|id| remap.get(id).copied()));
+            let Some(call_inst) = f
+                .body
+                .iter_mut()
+                .filter(|inst| inst.opcode() == OP_FUNCTION_CALL)
+                .nth(call_ordinal)
+            else {
+                return FssmVaRewriteOutcome::LeftUnrewritten;
+            };
+            if (check_orig_start && call_inst.orig_start != call_orig_start)
+                || call_inst.ops().get(2) != Some(&callee_id)
+            {
+                return FssmVaRewriteOutcome::LeftUnrewritten;
             }
-            cloned_fn_sites.push((cloned_id, remapped_sites));
-
-            // Redirect unrooted call sites in callers to `cloned_id`.
-            for &(caller_id, call_orig_start, rooted) in call_list {
-                if rooted {
-                    continue;
-                }
-                let Some(f) = editor.funcs.iter_mut().find(|f| f.id() == caller_id) else {
-                    return FssmVaRewriteOutcome::LeftUnrewritten;
-                };
-                let Some(call_inst) = f.body.iter_mut().find(|inst| {
-                    inst.orig_start == call_orig_start && inst.opcode() == OP_FUNCTION_CALL
-                }) else {
-                    return FssmVaRewriteOutcome::LeftUnrewritten;
-                };
-                call_inst.ops_mut()[2] = cloned_id;
-            }
+            call_inst.ops_mut()[2] = cloned_callee_id;
         }
     }
 
@@ -3000,6 +3241,7 @@ pub fn rewrite_fssm_compute_va_table(
     if verified.uses_unrooted_bda
         || verified.uses_unguarded_psb_bitcast
         || !verified.uses_va_translated_bda
+        || (bvh_hook_fn_id.is_some() && !verified.uses_bvh_software_traversal)
     {
         return FssmVaRewriteOutcome::LeftUnrewritten;
     }

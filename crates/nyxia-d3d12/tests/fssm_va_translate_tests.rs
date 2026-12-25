@@ -6,7 +6,8 @@ use std::process::{Command, Stdio};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use gantry_host_api::pipeline::ShaderStage;
+use gantry_host_api::descriptor::DescriptorKind;
+use gantry_host_api::pipeline::{ShaderStage, TableRange};
 use gfx10_spv::io::{Input, Io};
 use gfx10_spv::ir::{self, Reg};
 use gfx10_spv::spirv::{
@@ -95,6 +96,41 @@ fn enc_mubuf_store(vdata: u32, voff: u32, srsrc: u32, offset: u32) -> [u32; 2] {
     [w0, w1]
 }
 
+/// `buffer_load_format_xyzw v[vdst:vdst+3], voffset, srsrc, null offen offset:imm` (GFX10 op=0x03)
+fn enc_mubuf_load_format_xyzw(vdst: u32, voff: u32, srsrc: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xE000_0000 | (0x03 << 18) | (1 << 12) | (offset & 0xFFF);
+    let w1 = (125 << 24) | ((srsrc >> 2) << 16) | (vdst << 8) | voff;
+    [w0, w1]
+}
+
+/// `buffer_load_ushort vdst, voffset, srsrc, null offen offset:imm` (GFX10 op=0x0A)
+fn enc_mubuf_load_ushort(vdst: u32, voff: u32, srsrc: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xE000_0000 | (0x0A << 18) | (1 << 12) | (offset & 0xFFF);
+    let w1 = (125 << 24) | ((srsrc >> 2) << 16) | (vdst << 8) | voff;
+    [w0, w1]
+}
+
+/// `buffer_store_short vdata, voffset, srsrc, null offen offset:imm` (GFX10 op=0x1A)
+fn enc_mubuf_store_short(vdata: u32, voff: u32, srsrc: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xE000_0000 | (0x1A << 18) | (1 << 12) | (offset & 0xFFF);
+    let w1 = (125 << 24) | ((srsrc >> 2) << 16) | (vdata << 8) | voff;
+    [w0, w1]
+}
+
+/// `s_buffer_load_dwordx4 s[sdst:sdst+3], s[sbase:sbase+3], offset` (SMEM op=0x0A, soffset=NULL)
+fn enc_s_buffer_load_dwordx4(sdst: u32, sbase: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xF428_0000 | (sdst << 6) | (sbase >> 1);
+    let w1 = (125 << 25) | (offset & 0x1F_FFFF);
+    [w0, w1]
+}
+
+/// `s_load_dwordx8 s[sdst:sdst+7], s[sbase:sbase+1], offset` (SMEM op=0x03, soffset=NULL)
+fn enc_s_load_dwordx8(sdst: u32, sbase: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xF40C_0000 | (sdst << 6) | (sbase >> 1);
+    let w1 = (125 << 25) | (offset & 0x1F_FFFF);
+    [w0, w1]
+}
+
 /// `global_load_dword vdst, v[vaddr:vaddr+1], off offset:imm` (FLAT seg=2, GFX10 op=0x0C, saddr=NULL/0x7D)
 fn enc_global_load_dword(vdst: u32, vaddr: u32, offset: u32) -> [u32; 2] {
     let w0 = 0xDC00_8000 | (0x0C << 18) | (offset & 0xFFF);
@@ -116,6 +152,13 @@ fn enc_global_load_ubyte(vdst: u32, vaddr: u32, offset: u32) -> [u32; 2] {
     [w0, w1]
 }
 
+/// `global_load_ushort vdst, v[vaddr:vaddr+1], off offset:imm` (GFX10 op=0x0A)
+fn enc_global_load_ushort(vdst: u32, vaddr: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xDC00_8000 | (0x0A << 18) | (offset & 0xFFF);
+    let w1 = (vdst << 24) | (0x7D << 16) | vaddr;
+    [w0, w1]
+}
+
 /// `global_store_dword v[vaddr:vaddr+1], vdata, off offset:imm` (op=0x1C)
 fn enc_global_store_dword(vaddr: u32, vdata: u32, offset: u32) -> [u32; 2] {
     let w0 = 0xDC00_8000 | (0x1C << 18) | (offset & 0xFFF);
@@ -126,6 +169,13 @@ fn enc_global_store_dword(vaddr: u32, vdata: u32, offset: u32) -> [u32; 2] {
 /// `global_store_byte v[vaddr:vaddr+1], vdata, off offset:imm` (op=0x18)
 fn enc_global_store_byte(vaddr: u32, vdata: u32, offset: u32) -> [u32; 2] {
     let w0 = 0xDC00_8000 | (0x18 << 18) | (offset & 0xFFF);
+    let w1 = (0x7D << 16) | (vdata << 8) | vaddr;
+    [w0, w1]
+}
+
+/// `global_store_short v[vaddr:vaddr+1], vdata, off offset:imm` (op=0x1A)
+fn enc_global_store_short(vaddr: u32, vdata: u32, offset: u32) -> [u32; 2] {
+    let w0 = 0xDC00_8000 | (0x1A << 18) | (offset & 0xFFF);
     let w1 = (0x7D << 16) | (vdata << 8) | vaddr;
     [w0, w1]
 }
@@ -1473,5 +1523,1122 @@ fn id_bound_near_u32_max_fails_closed_without_panic() {
             matches!(outcome, FssmVaRewriteOutcome::LeftUnrewritten),
             "crafted SPIR-V with bound={bad_bound:#x} must return LeftUnrewritten without panicking"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Multi-level `DontInline` helper chains (`#969`): `rt_load_helper` +
+//    `subword_load_helper` (1B/2B) + `subword_store_helper` (2B 3x CAS) +
+//    `image_bvh64_intersect_ray` + inline static samplers + negative fail-closed
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multilevel_rt_load_helper_and_bvh64_rooted_unrooted_and_mixed() {
+    let rs_uav = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let root_uav = RootBlock::layout(&[RootShape::Descriptor], false).expect("root uav");
+    let bindings_uav = [
+        (0, SgprBinding::Descriptor { field: 0, dword: 0 }),
+        (1, SgprBinding::Descriptor { field: 0, dword: 1 }),
+        (2, SgprBinding::Descriptor { field: 0, dword: 2 }),
+        (3, SgprBinding::Descriptor { field: 0, dword: 3 }),
+    ];
+    let bvh_emit_opts = || {
+        EmitOptions::default()
+            .with_bvh_mode(BvhMode::Software(BvhSpec::rdna2_public_spec()))
+            .with_bvh_address_mode(BvhAddressMode::GuestVaHook)
+    };
+
+    // Case 1: Rooted-only `rt_load_helper` (`buffer_load_format_xyzw` on root UAV s[0:3]) + BVH64.
+    // All helpers in the 2-level `rt_load_helper` chain must remain 100% untouched (0 clones!).
+    {
+        let mut isa = build_bvh64_fssm_isa();
+        isa.pop(); // remove S_ENDPGM
+        isa.extend_from_slice(&enc_mubuf_load_format_xyzw(20, 1, 0, 80));
+        for i in 0..4u32 {
+            isa.extend_from_slice(&enc_mubuf_store(20 + i, 1, 0, 96 + i * 4));
+        }
+        isa.push(S_ENDPGM);
+
+        let prog = ir::build(&words_to_bytes(&isa), false, 256).expect("ir::build");
+        let raw = emit_compute_root_with(
+            &prog,
+            &Io {
+                inputs: Vec::new(),
+                interps: Vec::new(),
+                exports: Vec::new(),
+                initialized_sgprs: None,
+            },
+            &root_uav,
+            &bindings_uav,
+            [1, 1, 1],
+            0,
+            bvh_emit_opts(),
+        )
+        .expect("raw emit rooted rt_load + bvh");
+
+        let FssmVaRewriteOutcome::Rewritten { words, stats } =
+            rewrite_fssm_compute_va_table(&raw.words, &rs_uav.parameters)
+        else {
+            panic!("expected rooted-only rt_load_helper + bvh64 to rewrite cleanly");
+        };
+        validate_spirv_if_available("multilevel_rt_load_rooted_only_bvh64", &words);
+        assert!(stats.bvh_hook_replaced);
+        assert_eq!(
+            stats.cloned_helpers, 0,
+            "rooted-only rt_load_helper + bvh64 must clone zero helpers"
+        );
+        assert_eq!(stats.rewritten_load_sites, 0);
+        assert_eq!(stats.rewritten_store_sites, 0);
+        assert_eq!(stats.rewritten_atomic_sites, 0);
+
+        let meta = parse_compute_spirv_meta_with_roots(&words, Some(&rs_uav.parameters));
+        assert!(!meta.uses_unrooted_bda);
+        assert!(!meta.uses_unguarded_psb_bitcast);
+        assert!(meta.uses_va_translated_bda);
+        assert!(meta.uses_bvh_software_traversal);
+        assert_eq!(meta.va_table_root_param, Some(1));
+    }
+
+    // Case 2: Unrooted-only `rt_load_helper` alongside direct rooted `mubuf_load` in `main` + BVH64.
+    // `rt_load_helper` and both `subword_load_helper`s rewrite in place; ONLY `guarded_load_helper`
+    // is cloned (shared between direct rooted `main` callers and unrooted `rt_load_helper`!).
+    {
+        let mut isa = build_bvh64_fssm_isa();
+        isa.pop();
+        // Load an unrooted V# (demote_load(Buffer) == Unrooted) into s[8:11].
+        isa.extend_from_slice(&enc_s_buffer_load_dwordx4(8, 0, 80));
+        isa.extend_from_slice(&enc_mubuf_load_format_xyzw(20, 1, 8, 0));
+        for i in 0..4u32 {
+            isa.extend_from_slice(&enc_mubuf_store(20 + i, 1, 0, 96 + i * 4));
+        }
+        isa.push(S_ENDPGM);
+
+        let prog = ir::build(&words_to_bytes(&isa), false, 256).expect("ir::build");
+        let raw = emit_compute_root_with(
+            &prog,
+            &Io {
+                inputs: Vec::new(),
+                interps: Vec::new(),
+                exports: Vec::new(),
+                initialized_sgprs: None,
+            },
+            &root_uav,
+            &bindings_uav,
+            [1, 1, 1],
+            0,
+            bvh_emit_opts(),
+        )
+        .expect("raw emit unrooted rt_load + rooted mubuf + bvh");
+
+        let FssmVaRewriteOutcome::Rewritten { words, stats } =
+            rewrite_fssm_compute_va_table(&raw.words, &rs_uav.parameters)
+        else {
+            panic!("expected unrooted rt_load_helper + rooted mubuf + bvh64 to rewrite cleanly");
+        };
+        validate_spirv_if_available("multilevel_rt_load_unrooted_with_shared_leaf_bvh64", &words);
+        assert!(stats.bvh_hook_replaced);
+        assert_eq!(
+            stats.cloned_helpers, 1,
+            "only guarded_load_helper (shared with rooted main mubuf_load) should be cloned, got {}",
+            stats.cloned_helpers
+        );
+        assert!(stats.rewritten_load_sites >= 1);
+        assert!(stats.rewritten_atomic_sites >= 3); // 1 (sub1) + 2 (sub2)
+
+        let meta = parse_compute_spirv_meta_with_roots(&words, Some(&rs_uav.parameters));
+        assert!(!meta.uses_unrooted_bda);
+        assert!(!meta.uses_unguarded_psb_bitcast);
+        assert!(meta.uses_va_translated_bda);
+        assert!(meta.uses_bvh_software_traversal);
+    }
+
+    // Case 3: Pure unrooted-only `rt_load_helper` (no rooted `mubuf_load` in `main`) + BVH64.
+    // Entire 2-level chain rewrites in place with ZERO clones!
+    {
+        let mut isa = Vec::new();
+        // s[0:3] = root constants (unrooted V#), s[4:7] = root constants (BVH T#),
+        // s[8:9] = root constants (unrooted output guest VA).
+        isa.push(0x7E02_0280); // v_mov_b32 v1, 0
+        isa.push(0x7E04_0208); // v_mov_b32 v2, s8
+        isa.push(0x7E06_0209); // v_mov_b32 v3, s9
+        // Unrooted 2-level rt_load_helper call
+        isa.extend_from_slice(&enc_mubuf_load_format_xyzw(20, 1, 0, 0));
+        // Unrooted global loads for BVH ray packet (no guarded_load_helper call from main!)
+        for i in 0..12u32 {
+            isa.extend_from_slice(&enc_global_load_dword(4 + i, 2, i * 4));
+        }
+        isa.extend_from_slice(&enc_image_bvh64(16, 4, 4));
+        for i in 0..4u32 {
+            isa.extend_from_slice(&enc_global_store_dword(2, 16 + i, 64 + i * 4));
+            isa.extend_from_slice(&enc_global_store_dword(2, 20 + i, 80 + i * 4));
+        }
+        isa.push(S_ENDPGM);
+
+        let rs_consts = NyrsRootSignature {
+            parameters: vec![RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 10,
+            }],
+            static_samplers: Vec::new(),
+        };
+        let root_consts = RootBlock::layout(&[RootShape::Constants(10)], false).expect("root");
+        let bindings_consts: Vec<(u8, SgprBinding)> = (0..10u8)
+            .map(|d| {
+                (
+                    d,
+                    SgprBinding::Constant {
+                        field: 0,
+                        dword: u32::from(d),
+                    },
+                )
+            })
+            .collect();
+        let prog = ir::build(&words_to_bytes(&isa), false, 256).expect("ir::build");
+        let raw = emit_compute_root_with(
+            &prog,
+            &Io {
+                inputs: Vec::new(),
+                interps: Vec::new(),
+                exports: Vec::new(),
+                initialized_sgprs: None,
+            },
+            &root_consts,
+            &bindings_consts,
+            [1, 1, 1],
+            0,
+            bvh_emit_opts(),
+        )
+        .expect("raw emit pure unrooted rt_load + bvh");
+
+        let FssmVaRewriteOutcome::Rewritten { words, stats } =
+            rewrite_fssm_compute_va_table(&raw.words, &rs_consts.parameters)
+        else {
+            panic!("expected pure unrooted-only rt_load_helper + bvh64 to rewrite cleanly");
+        };
+        validate_spirv_if_available("multilevel_rt_load_pure_unrooted_bvh64", &words);
+        assert!(stats.bvh_hook_replaced);
+        assert_eq!(
+            stats.cloned_helpers, 0,
+            "pure unrooted-only 2-level chain must rewrite in place with zero clones"
+        );
+        let meta = parse_compute_spirv_meta_with_roots(&words, Some(&rs_consts.parameters));
+        assert!(!meta.uses_unrooted_bda);
+        assert!(!meta.uses_unguarded_psb_bitcast);
+        assert!(meta.uses_va_translated_bda);
+        assert!(meta.uses_bvh_software_traversal);
+    }
+
+    // Case 4: Mixed rooted + unrooted `rt_load_helper` call sites in the SAME shader + BVH64!
+    // Must clone `rt_load_helper`, `guarded_load_helper`, `subword_load_helper` (1B), AND
+    // `subword_load_helper` (2B) so rooted callers stay direct host-BDA and unrooted callers VA-translate!
+    {
+        let mut isa = build_bvh64_fssm_isa();
+        isa.pop();
+        // Rooted `buffer_load_format_xyzw` on root UAV s[0:3]
+        isa.extend_from_slice(&enc_mubuf_load_format_xyzw(20, 1, 0, 80));
+        // Unrooted V# loaded from s[0:3] -> unrooted `buffer_load_format_xyzw` on s[8:11]
+        isa.extend_from_slice(&enc_s_buffer_load_dwordx4(8, 0, 96));
+        isa.extend_from_slice(&enc_mubuf_load_format_xyzw(24, 1, 8, 0));
+        for i in 0..4u32 {
+            isa.extend_from_slice(&enc_mubuf_store(20 + i, 1, 0, 112 + i * 4));
+            isa.extend_from_slice(&enc_mubuf_store(24 + i, 1, 0, 128 + i * 4));
+        }
+        isa.push(S_ENDPGM);
+
+        let prog = ir::build(&words_to_bytes(&isa), false, 256).expect("ir::build");
+        let raw = emit_compute_root_with(
+            &prog,
+            &Io {
+                inputs: Vec::new(),
+                interps: Vec::new(),
+                exports: Vec::new(),
+                initialized_sgprs: None,
+            },
+            &root_uav,
+            &bindings_uav,
+            [1, 1, 1],
+            0,
+            bvh_emit_opts(),
+        )
+        .expect("raw emit mixed rt_load + bvh");
+
+        let FssmVaRewriteOutcome::Rewritten { words, stats } =
+            rewrite_fssm_compute_va_table(&raw.words, &rs_uav.parameters)
+        else {
+            panic!("expected mixed rooted+unrooted rt_load_helper + bvh64 to rewrite cleanly");
+        };
+        validate_spirv_if_available("multilevel_rt_load_mixed_bvh64", &words);
+        assert!(stats.bvh_hook_replaced);
+        assert_eq!(
+            stats.cloned_helpers, 4,
+            "expected rt_load_helper + guarded_load_helper + subword_load (1B & 2B) cloned, got {}",
+            stats.cloned_helpers
+        );
+        let meta = parse_compute_spirv_meta_with_roots(&words, Some(&rs_uav.parameters));
+        assert!(!meta.uses_unrooted_bda);
+        assert!(!meta.uses_unguarded_psb_bitcast);
+        assert!(meta.uses_va_translated_bda);
+        assert!(meta.uses_bvh_software_traversal);
+
+        // Also verify full production NOBC+FSSM compilation path!
+        let (dxbc, dxil) = build_fssm_compute_dxbc(&isa, 1, 4, &[(0, 4, 0, 0)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse dxbc");
+        let compiled = compile_nobc_fssm_to_spirv_with_meta(
+            &container,
+            &dxil,
+            ShaderStage::Compute,
+            Some(&rs_uav),
+        )
+        .expect("compile mixed rt_load + bvh64");
+        validate_spirv_if_available(
+            "multilevel_rt_load_mixed_bvh64_e2e_compile",
+            &compiled.words,
+        );
+        let e2e_meta =
+            parse_compute_spirv_meta_with_roots(&compiled.words, Some(&rs_uav.parameters));
+        assert!(!e2e_meta.uses_unrooted_bda);
+        assert!(!e2e_meta.uses_unguarded_psb_bitcast);
+        assert!(e2e_meta.uses_va_translated_bda);
+        assert!(e2e_meta.uses_bvh_software_traversal);
+        assert_eq!(e2e_meta.va_table_root_param, Some(1));
+    }
+}
+
+#[test]
+fn multilevel_subword16_cas_rt_load_bvh64_and_inline_sampler_rewrite_and_validate() {
+    // Combines in a SINGLE real `gfx10-spv`-compiled FSSM compute shader:
+    // - mixed rooted + unrooted 2-level `rt_load_helper`
+    // - mixed rooted + unrooted 16-bit straddling `subword_load_helper` (2x OpAtomicLoad)
+    // - mixed rooted + unrooted 16-bit `subword_store_helper` (3x CasRmwLoop)
+    // - `image_bvh64_intersect_ray` (`BvhMode::Software` + `GuestVaHook`)
+    // - inline constant `SQ_IMG_SAMP` + `image_sample_lz` (trailing `sampler_table` shift!)
+    let mut isa = Vec::new();
+    isa.push(0x7E02_0280); // v_mov_b32 v1, 0
+    // Load BVH T# from root UAV s[0:3] into s[8:11]
+    isa.extend_from_slice(&enc_s_buffer_load_dwordx4(8, 0, 0));
+    // Load unrooted V# from root UAV s[0:3] into s[12:15]
+    isa.extend_from_slice(&enc_s_buffer_load_dwordx4(12, 0, 16));
+    // Load 2D texture T# from root SRV descriptor table s[4:5] into s[16:23]
+    isa.extend_from_slice(&enc_s_load_dwordx8(16, 4, 0));
+    // Materialize inline constant SQ_IMG_SAMP into s[24:27]
+    isa.push(0xBE98_0380); // s_mov_b32 s24, 0
+    isa.push(0xBE99_0380); // s_mov_b32 s25, 0
+    isa.push(0xBE9A_0380); // s_mov_b32 s26, 0
+    isa.push(0xBE9B_0380); // s_mov_b32 s27, 0
+    // Sample 2D texture using inline static sampler -> v[32:35]
+    isa.push(0x7E04_0280); // v_mov_b32 v2, 0 (u)
+    isa.push(0x7E06_0280); // v_mov_b32 v3, 0 (v)
+    // image_sample_lz (op=0x27) v[32:35], v[2:3], s[16:23], s[24:27] dmask:0xf dim:2D
+    isa.push(0xF09C_0F08);
+    isa.push(((24 >> 2) << 21) | ((16 >> 2) << 16) | (32 << 8) | 2);
+
+    // Load ray packet (12 dwords) into v[4:15] + unrooted guest VA into v[36:37]
+    for i in 0..12u32 {
+        isa.extend_from_slice(&enc_mubuf_load(4 + i, 1, 0, 32 + i * 4));
+    }
+    isa.extend_from_slice(&enc_mubuf_load(36, 1, 0, 80));
+    isa.extend_from_slice(&enc_mubuf_load(37, 1, 0, 84));
+
+    // BVH64 intersection -> v[16:19]
+    isa.extend_from_slice(&enc_image_bvh64(16, 4, 8));
+
+    // Mixed rooted + unrooted 2-level `rt_load_helper`
+    isa.extend_from_slice(&enc_mubuf_load_format_xyzw(20, 1, 0, 96));
+    isa.extend_from_slice(&enc_mubuf_load_format_xyzw(24, 1, 12, 0));
+
+    // Rooted 16-bit `subword_load_helper` (2x OpAtomicLoad) + 16-bit `subword_store_helper` (3x CAS)
+    isa.extend_from_slice(&enc_mubuf_load_ushort(28, 1, 0, 112));
+    isa.extend_from_slice(&enc_mubuf_store_short(28, 1, 0, 116));
+
+    // Unrooted 16-bit `subword_load_helper` (2x OpAtomicLoad) + 16-bit `subword_store_helper` (3x CAS)
+    isa.extend_from_slice(&enc_global_load_ushort(29, 36, 3)); // straddling offset 3!
+    isa.extend_from_slice(&enc_global_store_short(36, 29, 7)); // straddling offset 7!
+
+    // Store combined results back to rooted UAV s[0:3]
+    for i in 0..4u32 {
+        isa.extend_from_slice(&enc_mubuf_store(16 + i, 1, 0, 128 + i * 4));
+        isa.extend_from_slice(&enc_mubuf_store(20 + i, 1, 0, 144 + i * 4));
+        isa.extend_from_slice(&enc_mubuf_store(24 + i, 1, 0, 160 + i * 4));
+        isa.extend_from_slice(&enc_mubuf_store(32 + i, 1, 0, 176 + i * 4));
+    }
+    isa.extend_from_slice(&enc_mubuf_store(29, 1, 0, 192));
+    isa.push(S_ENDPGM);
+
+    let rs = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange {
+                    kind: DescriptorKind::ShaderResourceView,
+                    count: 1,
+                }],
+            },
+        ],
+        static_samplers: Vec::new(),
+    };
+    let (dxbc, dxil) = build_fssm_compute_dxbc(&isa, 1, 6, &[(0, 4, 0, 0), (1, 2, 0, 4)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse dxbc");
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("compile combined rt_load + subword16 + bvh64 + inline_sampler");
+
+    assert_eq!(
+        compiled.inline_static_samplers.len(),
+        1,
+        "shader must materialize 1 inline static sampler"
+    );
+    validate_spirv_if_available(
+        "multilevel_subword16_cas_rt_load_bvh64_inline_sampler",
+        &compiled.words,
+    );
+    let meta = parse_compute_spirv_meta_with_roots(&compiled.words, Some(&rs.parameters));
+    assert!(!meta.uses_unrooted_bda);
+    assert!(!meta.uses_unguarded_psb_bitcast);
+    assert!(meta.uses_va_translated_bda);
+    assert!(meta.uses_bvh_software_traversal);
+    assert_eq!(meta.va_table_root_param, Some(2));
+}
+
+/// Build a minimal valid SPIR-V compute module with customizable helper call graphs for negative
+/// fail-closed tests:
+/// - `mode == 0`: mutual cycle `main -> H1 -> H2 -> H1` with param sink in `H1`
+/// - `mode == 1`: self cycle `main -> H1 -> H1` with param sink in `H1`
+/// - `mode == 2`: single-level mixed-within-single-call-edge `H(rooted, unrooted)`
+/// - `mode == 3`: 2-level mixed-within-single-call-edge `H_mid(rooted, unrooted) -> L(p0), L(p1)`
+fn build_synthetic_multilevel_negative_module(mode: u32) -> (Vec<u32>, Vec<RootParamMeta>) {
+    // Guest root_params: [Uav(u0), Constants(2)] -> pc struct { uvec4, u32, u32 }
+    // Member 0 = uvec4 (Buffer-rooted), members 1..2 = u32 (unrooted guest VA).
+    let root_params = vec![
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        },
+    ];
+    let mut w = vec![SPIRV_MAGIC, 0x0001_0600, 0, 200, 0];
+
+    emit_inst(&mut w, OP_CAPABILITY, &[1]); // Shader
+    emit_inst(&mut w, OP_CAPABILITY, &[11]); // Int64
+    emit_inst(&mut w, OP_CAPABILITY, &[5347]); // PhysicalStorageBufferAddresses
+    let ext_ops = emit_str_words("SPV_KHR_physical_storage_buffer");
+    emit_inst(&mut w, OP_EXTENSION, &ext_ops);
+    emit_inst(&mut w, OP_MEMORY_MODEL, &[5348, 1]);
+
+    let fn_main = 1u32;
+    let var_pc = 2u32;
+    let fn_h1 = 3u32;
+    let fn_h2 = 4u32;
+    let mut ep = vec![5, fn_main];
+    ep.extend(emit_str_words("main"));
+    ep.push(var_pc);
+    emit_inst(&mut w, OP_ENTRY_POINT, &ep);
+    emit_inst(&mut w, OP_EXECUTION_MODE, &[fn_main, 17, 1, 1, 1]);
+
+    let ty_pc_struct = 10u32;
+    emit_inst(&mut w, OP_DECORATE, &[ty_pc_struct, 2]); // Block
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_pc_struct, 0, 35, 0]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_pc_struct, 1, 35, 16]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_pc_struct, 2, 35, 20]);
+
+    let ty_void = 20u32;
+    let ty_u32 = 21u32;
+    let ty_u64 = 22u32;
+    let ty_v2u32 = 23u32;
+    let ty_v4u32 = 24u32;
+    let ptr_pc_struct = 25u32;
+    let ptr_pc_u32 = 26u32;
+    let ptr_pc_v4u32 = 27u32;
+    let ptr_psb_u32 = 28u32;
+    let ty_fn_void = 29u32;
+    let ty_fn_1p = 30u32;
+    let ty_fn_2p = 31u32;
+    let c0 = 32u32;
+    let c1 = 33u32;
+    let c2 = 34u32;
+
+    emit_inst(&mut w, OP_TYPE_VOID, &[ty_void]);
+    emit_inst(&mut w, OP_TYPE_INT, &[ty_u32, 32, 0]);
+    emit_inst(&mut w, OP_TYPE_INT, &[ty_u64, 64, 0]);
+    emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v2u32, ty_u32, 2]);
+    emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
+    emit_inst(
+        &mut w,
+        OP_TYPE_STRUCT,
+        &[ty_pc_struct, ty_v4u32, ty_u32, ty_u32],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ptr_pc_struct, SC_PUSH_CONSTANT, ty_pc_struct],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ptr_pc_u32, SC_PUSH_CONSTANT, ty_u32],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ptr_pc_v4u32, SC_PUSH_CONSTANT, ty_v4u32],
+    );
+    emit_inst(&mut w, OP_TYPE_POINTER, &[ptr_psb_u32, SC_PSB, ty_u32]);
+    emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn_void, ty_void]);
+    emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn_1p, ty_u32, ty_v2u32]);
+    emit_inst(
+        &mut w,
+        OP_TYPE_FUNCTION,
+        &[ty_fn_2p, ty_u32, ty_v2u32, ty_v2u32],
+    );
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c0, 0]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c1, 1]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c2, 2]);
+    emit_inst(
+        &mut w,
+        OP_VARIABLE,
+        &[ptr_pc_struct, var_pc, SC_PUSH_CONSTANT],
+    );
+
+    // Helper function(s)
+    match mode {
+        0 => {
+            // Mutual cycle: H1(p) loads p and calls H2(p); H2(p) calls H1(p).
+            emit_inst(
+                &mut w,
+                OP_FUNCTION,
+                &[ty_u32, fn_h1, FUNC_CONTROL_DONT_INLINE, ty_fn_1p],
+            );
+            emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_v2u32, 60]);
+            emit_inst(&mut w, OP_LABEL, &[61]);
+            emit_inst(&mut w, OP_BITCAST, &[ptr_psb_u32, 62, 60]);
+            emit_inst(&mut w, OP_LOAD, &[ty_u32, 63, 62, 2, 4]);
+            emit_inst(&mut w, OP_FUNCTION_CALL, &[ty_u32, 64, fn_h2, 60]);
+            emit_inst(&mut w, OP_I_ADD, &[ty_u32, 65, 63, 64]);
+            emit_inst(&mut w, OP_RETURN_VALUE, &[65]);
+            emit_inst(&mut w, OP_FUNCTION_END, &[]);
+
+            emit_inst(
+                &mut w,
+                OP_FUNCTION,
+                &[ty_u32, fn_h2, FUNC_CONTROL_DONT_INLINE, ty_fn_1p],
+            );
+            emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_v2u32, 70]);
+            emit_inst(&mut w, OP_LABEL, &[71]);
+            emit_inst(&mut w, OP_FUNCTION_CALL, &[ty_u32, 72, fn_h1, 70]);
+            emit_inst(&mut w, OP_RETURN_VALUE, &[72]);
+            emit_inst(&mut w, OP_FUNCTION_END, &[]);
+        }
+        1 => {
+            // Self cycle: H1(p) loads p and calls H1(p).
+            emit_inst(
+                &mut w,
+                OP_FUNCTION,
+                &[ty_u32, fn_h1, FUNC_CONTROL_DONT_INLINE, ty_fn_1p],
+            );
+            emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_v2u32, 60]);
+            emit_inst(&mut w, OP_LABEL, &[61]);
+            emit_inst(&mut w, OP_BITCAST, &[ptr_psb_u32, 62, 60]);
+            emit_inst(&mut w, OP_LOAD, &[ty_u32, 63, 62, 2, 4]);
+            emit_inst(&mut w, OP_FUNCTION_CALL, &[ty_u32, 64, fn_h1, 60]);
+            emit_inst(&mut w, OP_I_ADD, &[ty_u32, 65, 63, 64]);
+            emit_inst(&mut w, OP_RETURN_VALUE, &[65]);
+            emit_inst(&mut w, OP_FUNCTION_END, &[]);
+        }
+        2 => {
+            // Single-level mixed-within-single-call-edge: H1(p0, p1) loads both p0 and p1.
+            emit_inst(
+                &mut w,
+                OP_FUNCTION,
+                &[ty_u32, fn_h1, FUNC_CONTROL_DONT_INLINE, ty_fn_2p],
+            );
+            emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_v2u32, 60]);
+            emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_v2u32, 61]);
+            emit_inst(&mut w, OP_LABEL, &[62]);
+            emit_inst(&mut w, OP_BITCAST, &[ptr_psb_u32, 63, 60]);
+            emit_inst(&mut w, OP_LOAD, &[ty_u32, 64, 63, 2, 4]);
+            emit_inst(&mut w, OP_BITCAST, &[ptr_psb_u32, 65, 61]);
+            emit_inst(&mut w, OP_LOAD, &[ty_u32, 66, 65, 2, 4]);
+            emit_inst(&mut w, OP_I_ADD, &[ty_u32, 67, 64, 66]);
+            emit_inst(&mut w, OP_RETURN_VALUE, &[67]);
+            emit_inst(&mut w, OP_FUNCTION_END, &[]);
+        }
+        _ => {
+            // 2-level mixed-within-single-call-edge: H2(p) loads p; H1(p0, p1) calls H2(p0) & H2(p1).
+            emit_inst(
+                &mut w,
+                OP_FUNCTION,
+                &[ty_u32, fn_h2, FUNC_CONTROL_DONT_INLINE, ty_fn_1p],
+            );
+            emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_v2u32, 70]);
+            emit_inst(&mut w, OP_LABEL, &[71]);
+            emit_inst(&mut w, OP_BITCAST, &[ptr_psb_u32, 72, 70]);
+            emit_inst(&mut w, OP_LOAD, &[ty_u32, 73, 72, 2, 4]);
+            emit_inst(&mut w, OP_RETURN_VALUE, &[73]);
+            emit_inst(&mut w, OP_FUNCTION_END, &[]);
+
+            emit_inst(
+                &mut w,
+                OP_FUNCTION,
+                &[ty_u32, fn_h1, FUNC_CONTROL_DONT_INLINE, ty_fn_2p],
+            );
+            emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_v2u32, 60]);
+            emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_v2u32, 61]);
+            emit_inst(&mut w, OP_LABEL, &[62]);
+            emit_inst(&mut w, OP_FUNCTION_CALL, &[ty_u32, 63, fn_h2, 60]);
+            emit_inst(&mut w, OP_FUNCTION_CALL, &[ty_u32, 64, fn_h2, 61]);
+            emit_inst(&mut w, OP_I_ADD, &[ty_u32, 65, 63, 64]);
+            emit_inst(&mut w, OP_RETURN_VALUE, &[65]);
+            emit_inst(&mut w, OP_FUNCTION_END, &[]);
+        }
+    }
+
+    // Function main
+    emit_inst(&mut w, OP_FUNCTION, &[ty_void, fn_main, 0, ty_fn_void]);
+    emit_inst(&mut w, OP_LABEL, &[40]);
+    // Rooted uvec2 from member 0 (uvec4 root UAV) lanes 0..1
+    emit_inst(&mut w, OP_ACCESS_CHAIN, &[ptr_pc_v4u32, 41, var_pc, c0]);
+    emit_inst(&mut w, OP_LOAD, &[ty_v4u32, 42, 41]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 43, 42, 0]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 44, 42, 1]);
+    emit_inst(&mut w, OP_COMPOSITE_CONSTRUCT, &[ty_v2u32, 45, 43, 44]);
+    // Unrooted uvec2 from root constants members 1, 2
+    emit_inst(&mut w, OP_ACCESS_CHAIN, &[ptr_pc_u32, 46, var_pc, c1]);
+    emit_inst(&mut w, OP_LOAD, &[ty_u32, 47, 46]);
+    emit_inst(&mut w, OP_ACCESS_CHAIN, &[ptr_pc_u32, 48, var_pc, c2]);
+    emit_inst(&mut w, OP_LOAD, &[ty_u32, 49, 48]);
+    emit_inst(&mut w, OP_COMPOSITE_CONSTRUCT, &[ty_v2u32, 50, 47, 49]);
+    if mode <= 1 {
+        emit_inst(&mut w, OP_FUNCTION_CALL, &[ty_u32, 51, fn_h1, 50]);
+    } else {
+        // Single call edge passing (rooted, unrooted)!
+        emit_inst(&mut w, OP_FUNCTION_CALL, &[ty_u32, 51, fn_h1, 45, 50]);
+    }
+    // Store result to rooted UAV address so dead-code doesn't matter
+    emit_inst(&mut w, OP_BITCAST, &[ptr_psb_u32, 52, 45]);
+    emit_inst(&mut w, OP_STORE, &[52, 51, 2, 4]);
+    emit_inst(&mut w, OP_RETURN, &[]);
+    emit_inst(&mut w, OP_FUNCTION_END, &[]);
+    (w, root_params)
+}
+
+#[test]
+fn multilevel_negative_fail_closed_cycle_mixed_edge_tamper_and_rooted_noop() {
+    // 1. Cyclic helper call graphs (mutual cycle & self-cycle) MUST return LeftUnrewritten!
+    for (label, mode) in [("mutual_cycle", 0u32), ("self_cycle", 1u32)] {
+        let (words, params) = build_synthetic_multilevel_negative_module(mode);
+        let pre = parse_compute_spirv_meta_with_roots(&words, Some(&params));
+        assert!(
+            pre.uses_unrooted_bda,
+            "{label}: pre-rewrite must be unrooted"
+        );
+        assert_eq!(
+            rewrite_fssm_compute_va_table(&words, &params),
+            FssmVaRewriteOutcome::LeftUnrewritten,
+            "{label}: cyclic helper call graph must fail closed"
+        );
+    }
+
+    // 2. Mixed rooted + unrooted sinks within a SINGLE call edge MUST return LeftUnrewritten!
+    for (label, mode) in [
+        ("single_level_mixed_edge", 2u32),
+        ("two_level_mixed_edge", 3u32),
+    ] {
+        let (words, params) = build_synthetic_multilevel_negative_module(mode);
+        validate_spirv_if_available(label, &words);
+        let pre = parse_compute_spirv_meta_with_roots(&words, Some(&params));
+        assert!(
+            pre.uses_unrooted_bda,
+            "{label}: pre-rewrite must be unrooted"
+        );
+        assert_eq!(
+            rewrite_fssm_compute_va_table(&words, &params),
+            FssmVaRewriteOutcome::LeftUnrewritten,
+            "{label}: mixed rooted+unrooted within single call edge must fail closed"
+        );
+    }
+
+    // 3. Purely rooted 2-level `rt_load_helper` module WITHOUT BVH MUST be byte-identical `NoOp`!
+    {
+        let mut isa = Vec::new();
+        isa.push(0x7E02_0280); // v_mov_b32 v1, 0
+        isa.extend_from_slice(&enc_mubuf_load_format_xyzw(4, 1, 0, 0));
+        for i in 0..4u32 {
+            isa.extend_from_slice(&enc_mubuf_store(4 + i, 1, 0, 16 + i * 4));
+        }
+        isa.push(S_ENDPGM);
+
+        let rs = NyrsRootSignature {
+            parameters: vec![RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            }],
+            static_samplers: Vec::new(),
+        };
+        let (dxbc, dxil) = build_fssm_compute_dxbc(&isa, 1, 4, &[(0, 4, 0, 0)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse dxbc");
+        let compiled = compile_nobc_fssm_to_spirv_with_meta(
+            &container,
+            &dxil,
+            ShaderStage::Compute,
+            Some(&rs),
+        )
+        .expect("compile rooted 2-level rt_load");
+        validate_spirv_if_available("rooted_2level_rt_load_noop", &compiled.words);
+        assert_eq!(
+            rewrite_fssm_compute_va_table(&compiled.words, &rs.parameters),
+            FssmVaRewriteOutcome::NoOp,
+            "purely rooted 2-level rt_load_helper module without BVH must be byte-identical NoOp"
+        );
+        let meta = parse_compute_spirv_meta_with_roots(&compiled.words, Some(&rs.parameters));
+        assert!(!meta.uses_unrooted_bda);
+        assert!(!meta.uses_va_translated_bda);
+        assert!(!meta.uses_bvh_software_traversal);
+        assert_eq!(meta.va_table_root_param, None);
+    }
+
+    // 4. Tampered multi-level helper MUST be refused by `va_table_guard` + `psb_analysis`!
+    {
+        let mut isa = build_bvh64_fssm_isa();
+        isa.pop();
+        isa.extend_from_slice(&enc_mubuf_load_format_xyzw(20, 1, 0, 80));
+        isa.extend_from_slice(&enc_s_buffer_load_dwordx4(8, 0, 96));
+        isa.extend_from_slice(&enc_mubuf_load_format_xyzw(24, 1, 8, 0));
+        for i in 0..4u32 {
+            isa.extend_from_slice(&enc_mubuf_store(20 + i, 1, 0, 112 + i * 4));
+            isa.extend_from_slice(&enc_mubuf_store(24 + i, 1, 0, 128 + i * 4));
+        }
+        isa.push(S_ENDPGM);
+
+        let rs = NyrsRootSignature {
+            parameters: vec![RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            }],
+            static_samplers: Vec::new(),
+        };
+        let (dxbc, dxil) = build_fssm_compute_dxbc(&isa, 1, 4, &[(0, 4, 0, 0)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse dxbc");
+        let compiled = compile_nobc_fssm_to_spirv_with_meta(
+            &container,
+            &dxil,
+            ShaderStage::Compute,
+            Some(&rs),
+        )
+        .expect("compile mixed rt_load + bvh for tamper");
+        let base_meta = parse_compute_spirv_meta_with_roots(&compiled.words, Some(&rs.parameters));
+        assert!(!base_meta.uses_unrooted_bda);
+        assert!(base_meta.uses_va_translated_bda);
+        assert!(base_meta.uses_bvh_software_traversal);
+
+        // Locate original untouched `guarded_load_helper` (2 params: u64, bool; DontInline;
+        // does NOT call `F_va`) and its cloned VA twin `guarded_load_helper_va` (calls `F_va`).
+        let (va_start, _) = find_func_span(&compiled.words, |_, _, ctrl, params| {
+            (ctrl & FUNC_CONTROL_DONT_INLINE) != 0 && params.len() == 3
+        })
+        .expect("locate F_va");
+        let va_fn_id = compiled.words[va_start + 2];
+
+        let mut const_true = 0u32;
+        let mut const_false = 0u32;
+        let mut u64_ty = 0u32;
+        let mut at = 5usize;
+        while at < compiled.words.len() {
+            let wc = (compiled.words[at] >> 16) as usize;
+            let op = compiled.words[at] & 0xFFFF;
+            let ops = &compiled.words[at + 1..at + wc];
+            match op {
+                OP_TYPE_INT if ops.len() == 3 && ops[1] == 64 && ops[2] == 0 => u64_ty = ops[0],
+                OP_CONSTANT_TRUE if ops.len() == 2 => const_true = ops[1],
+                OP_CONSTANT_FALSE if ops.len() == 2 => const_false = ops[1],
+                OP_FUNCTION => break,
+                _ => {}
+            }
+            at += wc;
+        }
+        assert_ne!(const_true, 0);
+        assert_ne!(const_false, 0);
+        assert_ne!(u64_ty, 0);
+
+        // Find both 2-param (u64, bool) guarded_load_helper variants and classify which calls `F_va`.
+        let mut orig_guarded_load = 0u32;
+        let mut va_guarded_load = 0u32;
+        let mut va_guarded_span = (0usize, 0usize);
+        let mut pos = 5usize;
+        while pos < compiled.words.len() {
+            let wc = (compiled.words[pos] >> 16) as usize;
+            let op = compiled.words[pos] & 0xFFFF;
+            if op == OP_FUNCTION {
+                let f_start = pos;
+                let fn_id = compiled.words[pos + 2];
+                let ctrl = compiled.words[pos + 3];
+                let mut f_params = Vec::new();
+                let mut calls_va = false;
+                pos += wc;
+                while pos < compiled.words.len() {
+                    let iwc = (compiled.words[pos] >> 16) as usize;
+                    let iop = compiled.words[pos] & 0xFFFF;
+                    if iop == OP_FUNCTION_PARAMETER {
+                        f_params.push((compiled.words[pos + 1], compiled.words[pos + 2]));
+                    } else if iop == OP_FUNCTION_CALL && compiled.words[pos + 3] == va_fn_id {
+                        calls_va = true;
+                    } else if iop == OP_FUNCTION_END {
+                        let f_end = pos + iwc;
+                        if (ctrl & FUNC_CONTROL_DONT_INLINE) != 0
+                            && f_params.len() == 2
+                            && f_params[0].0 == u64_ty
+                            && f_params[1].0 != u64_ty
+                        {
+                            // Exclude `gantry_bvh_translate_va` (returns u64); guarded_load returns u32.
+                            if compiled.words[f_start + 1] != u64_ty {
+                                if calls_va {
+                                    va_guarded_load = fn_id;
+                                    va_guarded_span = (f_start, f_end);
+                                } else {
+                                    orig_guarded_load = fn_id;
+                                }
+                            }
+                        }
+                        pos = f_end;
+                        break;
+                    }
+                    pos += iwc;
+                }
+                continue;
+            }
+            pos += wc;
+        }
+        assert_ne!(orig_guarded_load, 0, "locate untouched guarded_load_helper");
+        assert_ne!(va_guarded_load, 0, "locate cloned guarded_load_helper_va");
+
+        // Tamper A: Redirect a call to `guarded_load_helper_va` inside `rt_load_helper_va` back to
+        // untouched `guarded_load_helper` -> unrooted address bypasses `F_va` -> MUST fail closed!
+        {
+            let mut t = compiled.words.clone();
+            let mut patched = false;
+            let mut cur = 5usize;
+            while cur < t.len() {
+                let wc = (t[cur] >> 16) as usize;
+                let op = t[cur] & 0xFFFF;
+                if op == OP_FUNCTION_CALL && t[cur + 3] == va_guarded_load {
+                    t[cur + 3] = orig_guarded_load;
+                    patched = true;
+                    break;
+                }
+                cur += wc;
+            }
+            assert!(patched);
+            let m = parse_compute_spirv_meta_with_roots(&t, Some(&rs.parameters));
+            assert!(
+                m.uses_unrooted_bda && !m.uses_va_translated_bda,
+                "bypassing guarded_load_helper_va inside rt_load_helper_va must fail closed: {m:?}"
+            );
+        }
+
+        // Tamper B: Flip `is_write = false` -> `true` inside `guarded_load_helper_va` -> MUST fail closed!
+        {
+            let mut t = compiled.words.clone();
+            let mut patched = false;
+            let mut cur = va_guarded_span.0;
+            while cur < va_guarded_span.1 {
+                let wc = (t[cur] >> 16) as usize;
+                let op = t[cur] & 0xFFFF;
+                if op == OP_FUNCTION_CALL
+                    && wc == 7
+                    && t[cur + 3] == va_fn_id
+                    && t[cur + 6] == const_false
+                {
+                    t[cur + 6] = const_true;
+                    patched = true;
+                    break;
+                }
+                cur += wc;
+            }
+            assert!(patched);
+            let m = parse_compute_spirv_meta_with_roots(&t, Some(&rs.parameters));
+            assert!(
+                m.uses_unrooted_bda && !m.uses_va_translated_bda,
+                "tampered is_write inside cloned leaf helper must fail closed: {m:?}"
+            );
+        }
+    }
+}
+
+/// Regression proof for `ClauseSet` DNF truncation overflow (`> MAX_DNF_CLAUSES = 4`):
+/// when a helper's address provenance disjunctively combines more than 4 independent parameters
+/// (`p0 + p1 + p2 + p3 + p4`), `ClauseSet` truncates the 5th clause and latches `overflow = true`.
+/// Calling that helper with `(0, 0, 0, 0, root_bda)` (actually rooted!) MUST fail closed
+/// (`LeftUnrewritten`) instead of misclassifying the dropped `p4` disjunct as unrooted and
+/// translating a direct host BDA through the guest VA table! Meanwhile, a 4-parameter helper
+/// (`<= MAX_DNF_CLAUSES`) classifies accurately (`NoOp` when rooted, `Rewritten` when unrooted).
+#[test]
+fn clauseset_dnf_overflow_fails_closed() {
+    const OP_CAPABILITY: u32 = 17;
+    const OP_EXTENSION: u32 = 10;
+    const OP_MEMORY_MODEL: u32 = 14;
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const OP_TYPE_VOID: u32 = 19;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_TYPE_FUNCTION: u32 = 33;
+    const OP_CONSTANT: u32 = 43;
+    const OP_VARIABLE: u32 = 59;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_PARAMETER: u32 = 55;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_FUNCTION_CALL: u32 = 57;
+    const OP_LABEL: u32 = 248;
+    const OP_RETURN: u32 = 253;
+    const OP_RETURN_VALUE: u32 = 254;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_LOAD: u32 = 61;
+    const OP_STORE: u32 = 62;
+    const OP_COMPOSITE_EXTRACT: u32 = 81;
+    const OP_U_CONVERT: u32 = 113;
+    const OP_CONVERT_U_TO_PTR: u32 = 120;
+    const OP_I_ADD: u32 = 128;
+    const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
+    const OP_BITWISE_OR: u32 = 197;
+
+    const SC_PUSH_CONSTANT: u32 = 9;
+    const SC_PSB: u32 = 5349;
+
+    fn emit_inst(out: &mut Vec<u32>, op: u32, ops: &[u32]) {
+        out.push((((ops.len() + 1) as u32) << 16) | op);
+        out.extend_from_slice(ops);
+    }
+
+    /// Build a valid Vulkan 1.3 SPIR-V compute module where helper `H` takes `n_params` `u64`
+    /// parameters, sums all of them via `OpIAdd` (`p0 + p1 + ... + p_{n-1}` -> `n_params` DNF
+    /// disjunctive clauses!), and performs an `OpConvertUToPtr` + `OpLoad`.
+    /// `main` calls `H(0, ..., 0, last_arg)` where `last_arg` is either the rooted `RootBlock`
+    /// BDA (`last_arg_rooted = true`) or a 1-hop unrooted guest VA (`last_arg_rooted = false`),
+    /// and stores the loaded `u32` back into the rooted buffer.
+    fn build_sum_params_module(n_params: usize, last_arg_rooted: bool) -> Vec<u32> {
+        let mut w = vec![0x0723_0203, 0x0001_0600, 0, 200, 0];
+        let ty_void = 1u32;
+        let ty_u32 = 2u32;
+        let ty_u64 = 3u32;
+        let ty_v4u32 = 4u32;
+        let ty_pc_struct = 5u32;
+        let ptr_pc_struct = 6u32;
+        let ptr_pc_v4u32 = 7u32;
+        let ptr_psb_u32 = 8u32;
+        let ty_fn_void = 9u32;
+        let ty_fn_h = 10u32;
+        let c0_u32 = 11u32;
+        let c32_u32 = 12u32;
+        let c0_u64 = 13u32;
+        let c_unrooted_u64 = 14u32;
+        let var_pc = 15u32;
+        let fn_main = 16u32;
+        let fn_h = 17u32;
+
+        emit_inst(&mut w, OP_CAPABILITY, &[1]); // Shader
+        emit_inst(&mut w, OP_CAPABILITY, &[11]); // Int64
+        emit_inst(&mut w, OP_CAPABILITY, &[5347]); // PhysicalStorageBufferAddresses
+        emit_inst(
+            &mut w,
+            OP_EXTENSION,
+            &[
+                u32::from_le_bytes(*b"SPV_"),
+                u32::from_le_bytes(*b"KHR_"),
+                u32::from_le_bytes(*b"phys"),
+                u32::from_le_bytes(*b"ical"),
+                u32::from_le_bytes(*b"_sto"),
+                u32::from_le_bytes(*b"rage"),
+                u32::from_le_bytes(*b"_buf"),
+                u32::from_le_bytes(*b"fer\0"),
+            ],
+        );
+        emit_inst(&mut w, OP_MEMORY_MODEL, &[5348, 1]);
+        emit_inst(
+            &mut w,
+            OP_ENTRY_POINT,
+            &[5, fn_main, u32::from_le_bytes(*b"main"), 0, var_pc],
+        );
+        emit_inst(&mut w, OP_EXECUTION_MODE, &[fn_main, 17, 1, 1, 1]);
+        emit_inst(&mut w, OP_DECORATE, &[ty_pc_struct, 2]); // Block
+        emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_pc_struct, 0, 35, 0]); // Offset 0
+
+        emit_inst(&mut w, OP_TYPE_VOID, &[ty_void]);
+        emit_inst(&mut w, OP_TYPE_INT, &[ty_u32, 32, 0]);
+        emit_inst(&mut w, OP_TYPE_INT, &[ty_u64, 64, 0]);
+        emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
+        emit_inst(&mut w, OP_TYPE_STRUCT, &[ty_pc_struct, ty_v4u32]);
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ptr_pc_struct, SC_PUSH_CONSTANT, ty_pc_struct],
+        );
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ptr_pc_v4u32, SC_PUSH_CONSTANT, ty_v4u32],
+        );
+        emit_inst(&mut w, OP_TYPE_POINTER, &[ptr_psb_u32, SC_PSB, ty_u32]);
+        emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn_void, ty_void]);
+        let mut fn_h_ops = vec![ty_fn_h, ty_u32];
+        fn_h_ops.extend(std::iter::repeat_n(ty_u64, n_params));
+        emit_inst(&mut w, OP_TYPE_FUNCTION, &fn_h_ops);
+
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c0_u32, 0]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c32_u32, 32]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u64, c0_u64, 0, 0]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u64, c_unrooted_u64, 0x1000, 0x7]);
+        emit_inst(
+            &mut w,
+            OP_VARIABLE,
+            &[ptr_pc_struct, var_pc, SC_PUSH_CONSTANT],
+        );
+
+        // Helper `fn_h(p0, ..., p_{n-1}) -> u32`:
+        emit_inst(
+            &mut w,
+            OP_FUNCTION,
+            &[ty_u32, fn_h, FUNC_CONTROL_DONT_INLINE, ty_fn_h],
+        );
+        let mut next_id = 30u32;
+        let mut param_ids = Vec::with_capacity(n_params);
+        for _ in 0..n_params {
+            let pid = next_id;
+            next_id += 1;
+            emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u64, pid]);
+            param_ids.push(pid);
+        }
+        let h_lbl = next_id;
+        next_id += 1;
+        emit_inst(&mut w, OP_LABEL, &[h_lbl]);
+        let mut acc = param_ids[0];
+        for &pid in &param_ids[1..] {
+            let sum = next_id;
+            next_id += 1;
+            emit_inst(&mut w, OP_I_ADD, &[ty_u64, sum, acc, pid]);
+            acc = sum;
+        }
+        let h_ptr = next_id;
+        let h_val = next_id + 1;
+        next_id += 2;
+        emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, h_ptr, acc]);
+        emit_inst(&mut w, OP_LOAD, &[ty_u32, h_val, h_ptr, 2, 4]);
+        emit_inst(&mut w, OP_RETURN_VALUE, &[h_val]);
+        emit_inst(&mut w, OP_FUNCTION_END, &[]);
+
+        // `main`:
+        emit_inst(&mut w, OP_FUNCTION, &[ty_void, fn_main, 0, ty_fn_void]);
+        let m_lbl = next_id;
+        let pc_ptr = next_id + 1;
+        let pc_v4 = next_id + 2;
+        let lo32 = next_id + 3;
+        let hi32 = next_id + 4;
+        let lo64 = next_id + 5;
+        let hi64 = next_id + 6;
+        let hi_sh = next_id + 7;
+        let root_bda = next_id + 8;
+        let res = next_id + 9;
+        let out_ptr = next_id + 10;
+        emit_inst(&mut w, OP_LABEL, &[m_lbl]);
+        emit_inst(
+            &mut w,
+            OP_ACCESS_CHAIN,
+            &[ptr_pc_v4u32, pc_ptr, var_pc, c0_u32],
+        );
+        emit_inst(&mut w, OP_LOAD, &[ty_v4u32, pc_v4, pc_ptr]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, lo32, pc_v4, 0]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, hi32, pc_v4, 1]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, lo64, lo32]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, hi64, hi32]);
+        emit_inst(
+            &mut w,
+            OP_SHIFT_LEFT_LOGICAL,
+            &[ty_u64, hi_sh, hi64, c32_u32],
+        );
+        emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, root_bda, lo64, hi_sh]);
+        let mut call_ops = vec![ty_u32, res, fn_h];
+        for _ in 0..n_params - 1 {
+            call_ops.push(c0_u64);
+        }
+        call_ops.push(if last_arg_rooted {
+            root_bda
+        } else {
+            c_unrooted_u64
+        });
+        emit_inst(&mut w, OP_FUNCTION_CALL, &call_ops);
+        emit_inst(
+            &mut w,
+            OP_CONVERT_U_TO_PTR,
+            &[ptr_psb_u32, out_ptr, root_bda],
+        );
+        emit_inst(&mut w, OP_STORE, &[out_ptr, res, 2, 4]);
+        emit_inst(&mut w, OP_RETURN, &[]);
+        emit_inst(&mut w, OP_FUNCTION_END, &[]);
+        w
+    }
+
+    let params = [RootParamMeta::Uav {
+        shader_register: 0,
+        register_space: 0,
+    }];
+
+    // 1. 5-param helper (`> MAX_DNF_CLAUSES = 4`) called with `(0, 0, 0, 0, root_bda)`:
+    //    `p4` is truncated from the DNF formula -> `overflow = true`. MUST fail closed!
+    let overflow_rooted = build_sum_params_module(5, true);
+    validate_spirv_if_available("clauseset_overflow_5param_rooted", &overflow_rooted);
+    assert_eq!(
+        rewrite_fssm_compute_va_table(&overflow_rooted, &params),
+        FssmVaRewriteOutcome::LeftUnrewritten,
+        "5-clause DNF overflow with rooted 5th param MUST fail closed (never mis-translate host BDA)"
+    );
+
+    // 2. 5-param helper called with `(0, 0, 0, 0, unrooted)` -> `overflow = true` -> MUST fail closed!
+    let overflow_unrooted = build_sum_params_module(5, false);
+    validate_spirv_if_available("clauseset_overflow_5param_unrooted", &overflow_unrooted);
+    assert_eq!(
+        rewrite_fssm_compute_va_table(&overflow_unrooted, &params),
+        FssmVaRewriteOutcome::LeftUnrewritten,
+        "5-clause DNF overflow with unrooted 5th param MUST fail closed"
+    );
+
+    // 3. Control: 4-param helper (`== MAX_DNF_CLAUSES = 4`, NO overflow):
+    //    - rooted 4th param -> `NoOp`
+    //    - unrooted 4th param -> `Rewritten` + `spirv-val` clean!
+    let exact4_rooted = build_sum_params_module(4, true);
+    validate_spirv_if_available("clauseset_exact4_rooted", &exact4_rooted);
+    assert_eq!(
+        rewrite_fssm_compute_va_table(&exact4_rooted, &params),
+        FssmVaRewriteOutcome::NoOp,
+        "4-clause DNF without overflow with rooted 4th param must stay NoOp"
+    );
+
+    let exact4_unrooted = build_sum_params_module(4, false);
+    validate_spirv_if_available("clauseset_exact4_unrooted", &exact4_unrooted);
+    match rewrite_fssm_compute_va_table(&exact4_unrooted, &params) {
+        FssmVaRewriteOutcome::Rewritten { words, .. } => {
+            validate_spirv_if_available("clauseset_exact4_unrooted_rewritten", &words);
+            let meta = parse_compute_spirv_meta_with_roots(&words, Some(&params));
+            assert!(!meta.uses_unrooted_bda && meta.uses_va_translated_bda);
+        }
+        other => panic!(
+            "4-clause DNF without overflow with unrooted 4th param must rewrite, got {other:?}"
+        ),
     }
 }

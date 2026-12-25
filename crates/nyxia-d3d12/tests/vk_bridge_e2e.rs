@@ -16094,3 +16094,1018 @@ fn vk_bridge_rt_stage_gate_and_timestamps_e2e() {
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+/// Build a real `gfx10-spv`-compiled FSSM compute shader combining:
+/// 1. Rooted 2-level `rt_load_helper` (`buffer_load_format_xyzw` using host root UAV BDA),
+/// 2. Unrooted synthetic-VA 2-level `rt_load_helper` (`8_8_8_8_UINT` via `guarded_load_helper_va`),
+/// 3. Unrooted synthetic-VA 16-bit straddling `rt_load_helper` (`16_UINT` at byte offset 7 via
+///    `subword_load_helper_va` 2x `OpAtomicLoad`),
+/// 4. Unmapped synthetic-VA `rt_load_helper` (OOB zero-sentinel safety), AND
+/// 5. Real `image_bvh64_intersect_ray` (`BvhMode::Software` + `GuestVaHook`) over TLAS + BLAS!
+fn build_fssm_multilevel_rt_load_and_bvh_dxbc() -> Vec<u8> {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use nyxia_d3d12::nobc_fssm::{
+        FSSM_MAGIC, FSSM_VERSION, NOBC_MAGIC, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION,
+    };
+
+    const RAY_BASE: u32 = 64;
+    const OUT_ROOTED_RT: u32 = 512;
+    const OUT_UNROOTED_RT4: u32 = 528;
+    const OUT_UNROOTED_RT16: u32 = 544;
+    const OUT_UNMAPPED_RT: u32 = 560;
+    const OUT_BVH_BASE: u32 = 640;
+
+    let enc_s_buf_ldx2 = |sdst: u32, sbase: u32, off: u32| -> [u32; 2] {
+        [
+            0xF424_0000 | (sdst << 6) | (sbase >> 1),
+            (125 << 25) | (off & 0x1F_FFFF),
+        ]
+    };
+    let enc_s_buf_ldx4 = |sdst: u32, sbase: u32, off: u32| -> [u32; 2] {
+        [
+            0xF428_0000 | (sdst << 6) | (sbase >> 1),
+            (125 << 25) | (off & 0x1F_FFFF),
+        ]
+    };
+    let enc_s_ldx4 = |sdst: u32, sbase: u32, off: u32| -> [u32; 2] {
+        [
+            0xF408_0000 | (sdst << 6) | (sbase >> 1),
+            (125 << 25) | (off & 0x1F_FFFF),
+        ]
+    };
+    let enc_mubuf_ld = |vdst: u32, voff: u32, off: u32| -> [u32; 2] {
+        [
+            0xE000_0000 | (0x0C << 18) | (1 << 12) | (off & 0xFFF),
+            (125 << 24) | (vdst << 8) | voff,
+        ]
+    };
+    let enc_mubuf_st = |vdata: u32, voff: u32, off: u32| -> [u32; 2] {
+        [
+            0xE000_0000 | (0x1C << 18) | (1 << 12) | (off & 0xFFF),
+            (125 << 24) | (vdata << 8) | voff,
+        ]
+    };
+    let enc_mubuf_ld_fmt_xyzw = |vdst: u32, voff: u32, srsrc: u32, off: u32| -> [u32; 2] {
+        [
+            0xE000_0000 | (0x03 << 18) | (1 << 12) | (off & 0xFFF),
+            (125 << 24) | ((srsrc >> 2) << 16) | (vdst << 8) | voff,
+        ]
+    };
+    let enc_bvh64 = |vdst: u32, vaddr: u32, srsrc: u32| -> [u32; 2] {
+        [0xF19C_9F01, ((srsrc >> 2) << 16) | (vdst << 8) | vaddr]
+    };
+    let s_mov_s = |sdst: u32, ssrc: u32| -> u32 { 0xBE80_0300 | (sdst << 16) | ssrc };
+    let s_mov_lit = |sdst: u32, lit: u32| -> [u32; 2] { [0xBE80_03FF | (sdst << 16), lit] };
+    let s_and_lit = |sdst: u32, ssrc1: u32, lit: u32| -> [u32; 2] {
+        [0x8700_00FF | (sdst << 16) | (ssrc1 << 8), lit]
+    };
+    let v_mov_imm = |vdst: u32, imm: u32| -> u32 { 0x7E00_0200 | (vdst << 17) | (128 + imm) };
+    let v_mov_v = |vdst: u32, vsrc: u32| -> u32 { 0x7E00_0200 | (vdst << 17) | (256 + vsrc) };
+    let v_lshlrev_imm = |vdst: u32, sh: u32, vsrc1: u32| -> u32 {
+        0x3400_0000 | (vdst << 17) | (vsrc1 << 9) | (128 + sh)
+    };
+    let v_add_nc = |vdst: u32, vsrc0: u32, vsrc1: u32| -> u32 {
+        0x4A00_0000 | (vdst << 17) | (vsrc1 << 9) | (256 + vsrc0)
+    };
+    let v_or_vv = |vdst: u32, vsrc0: u32, vsrc1: u32| -> u32 {
+        0x3800_0000 | (vdst << 17) | (vsrc1 << 9) | (256 + vsrc0)
+    };
+    let v_cndmask = |vdst: u32, vsrc0: u32, vsrc1: u32| -> u32 {
+        0x0200_0000 | (vdst << 17) | (vsrc1 << 9) | (256 + vsrc0)
+    };
+    let v_cmp_eq_imm = |imm: u32, vsrc1: u32| -> u32 { 0x7D84_0000 | (vsrc1 << 9) | (128 + imm) };
+    let s_mov_vcc = |sdst: u32| -> u32 { 0xBE80_036A | (sdst << 16) };
+    let s_and_vcc = |ssrc1: u32| -> u32 { 0x876A_006A | (ssrc1 << 8) };
+
+    let mut isa: Vec<u32> = Vec::new();
+    // 1. Load xform_va from ctrl_uav[24..32] into s[4:5], then load TLAS (s[8:11]),
+    //    BLAS (s[12:15]), and unmapped OOB BVH T# (s[16:19]).
+    isa.extend_from_slice(&enc_s_buf_ldx2(4, 0, 24));
+    isa.extend_from_slice(&enc_s_ldx4(8, 4, 16)); // tlas_tsharp
+    isa.extend_from_slice(&enc_s_ldx4(12, 4, 32)); // blas_tsharp
+    isa.extend_from_slice(&enc_s_ldx4(16, 4, 48)); // oob_tsharp
+
+    // 2. Build a ROOTED runtime-format V# in s[20:23] from root UAV s[0:3] (direct host BDA!):
+    //    format 60 = 8_8_8_8_UINT, dst_sel = 0xFAC (R,G,B,A), stride = 0, records = 1024.
+    isa.push(s_mov_s(20, 0));
+    isa.extend_from_slice(&s_and_lit(21, 1, 0xFFFF));
+    isa.extend_from_slice(&s_mov_lit(22, 1024));
+    isa.extend_from_slice(&s_mov_lit(23, (60 << 12) | 0xFAC));
+
+    // 3. Load 3 UNROOTED synthetic-VA V#s from ctrl_uav[256..304]:
+    //    - s[24:27]: SYNTH_TYPED_VA, format 60 (8_8_8_8_UINT)
+    //    - s[28:31]: SYNTH_TYPED_VA, format 11 (16_UINT, 2-byte subword)
+    //    - s[32:35]: UNMAPPED_TYPED_VA (0xDEAD_1000_0000), format 60
+    isa.extend_from_slice(&enc_s_buf_ldx4(24, 0, 256));
+    isa.extend_from_slice(&enc_s_buf_ldx4(28, 0, 272));
+    isa.extend_from_slice(&enc_s_buf_ldx4(32, 0, 288));
+    // Clear bit 23 (`ADD_TID_ENABLE`) on the dynamically loaded V# word3 registers so `gfx10-spv`
+    // proves `program_uses_runtime_add_tid == false` and keeps `required_subgroup_size == None`
+    // (portable across both RDNA Wave32 and Mesa `llvmpipe` SubgroupSize=8 without skipping the
+    // Xbox-origin compute PSO on Lavapipe!).
+    isa.extend_from_slice(&s_and_lit(27, 27, 0xFF7F_FFFF));
+    isa.extend_from_slice(&s_and_lit(31, 31, 0xFF7F_FFFF));
+    isa.extend_from_slice(&s_and_lit(35, 35, 0xFF7F_FFFF));
+
+    // 4. Execute ALL FOUR 2-level `rt_load_helper` calls (mixed rooted + unrooted)!
+    isa.push(v_mov_imm(38, 0)); // v38 = 0
+    // Rooted `rt_load_helper` (reads ctrl_uav[48..52] = [0x11, 0x22, 0x33, 0x44]) -> v[40:43]
+    isa.extend_from_slice(&enc_mubuf_ld_fmt_xyzw(40, 38, 20, 48));
+    // Unrooted 4B `rt_load_helper_va` (reads synth_typed[0..4] = [0x55, 0x66, 0x77, 0x88]) -> v[44:47]
+    isa.extend_from_slice(&enc_mubuf_ld_fmt_xyzw(44, 38, 24, 0));
+    // Unrooted 16-bit straddling `rt_load_helper_va` at byte offset 7 (reads [0xAB, 0xCD] -> 0xCDAB) -> v[48:51]
+    isa.extend_from_slice(&enc_mubuf_ld_fmt_xyzw(48, 38, 28, 7));
+    // Unmapped `rt_load_helper_va` (returns [0, 0, 0, 0]) -> v[52:55]
+    isa.extend_from_slice(&enc_mubuf_ld_fmt_xyzw(52, 38, 32, 0));
+
+    // Store typed-load outputs from lane 0 into ctrl_uav[512..576].
+    isa.push(0xBEA4_037E); // s_mov_b32 s36, exec_lo
+    isa.push(0x7DA4_0080); // v_cmpx_eq_u32 0, v0 (only lane 0!)
+    for i in 0..4u32 {
+        isa.extend_from_slice(&enc_mubuf_st(40 + i, 38, OUT_ROOTED_RT + i * 4));
+        isa.extend_from_slice(&enc_mubuf_st(44 + i, 38, OUT_UNROOTED_RT4 + i * 4));
+        isa.extend_from_slice(&enc_mubuf_st(48 + i, 38, OUT_UNROOTED_RT16 + i * 4));
+        isa.extend_from_slice(&enc_mubuf_st(52 + i, 38, OUT_UNMAPPED_RT + i * 4));
+    }
+    isa.push(0xBEFE_0324); // s_mov_b32 exec_lo, s36
+
+    // 5. Per-lane ray load & BVH64 traversal for lanes 0..4 (`v0 < 4`):
+    //    v1 = v0 * 48 = (v0 << 5) + (v0 << 4)
+    isa.push(v_lshlrev_imm(1, 5, 0));
+    isa.push(v_lshlrev_imm(2, 4, 0));
+    isa.push(v_add_nc(1, 1, 2));
+    isa.extend_from_slice(&enc_mubuf_ld(12, 1, RAY_BASE)); // extent
+    isa.extend_from_slice(&enc_mubuf_ld(13, 1, RAY_BASE + 4)); // orig.x
+    isa.extend_from_slice(&enc_mubuf_ld(14, 1, RAY_BASE + 8)); // orig.y
+    isa.extend_from_slice(&enc_mubuf_ld(15, 1, RAY_BASE + 12)); // orig.z
+    isa.extend_from_slice(&enc_mubuf_ld(16, 1, RAY_BASE + 16)); // dir.x
+    isa.extend_from_slice(&enc_mubuf_ld(17, 1, RAY_BASE + 20)); // dir.y
+    isa.extend_from_slice(&enc_mubuf_ld(18, 1, RAY_BASE + 24)); // dir.z
+    isa.extend_from_slice(&enc_mubuf_ld(19, 1, RAY_BASE + 28)); // inv_dir.x
+    isa.extend_from_slice(&enc_mubuf_ld(20, 1, RAY_BASE + 32)); // inv_dir.y
+    isa.extend_from_slice(&enc_mubuf_ld(21, 1, RAY_BASE + 36)); // inv_dir.z
+    isa.extend_from_slice(&enc_mubuf_ld(3, 1, RAY_BASE + 40)); // flags
+
+    // Narrow EXEC to lanes 0..3 (`3 > v0`):
+    isa.push(0xBEA4_037E); // s_mov_b32 s36, exec_lo
+    isa.push(0x7DA8_0083); // v_cmpx_gt_u32 3, v0 (lanes 0, 1, 2 active)
+
+    // TLAS box32 traversal (ptr = 5) -> v[24:27]
+    isa.push(v_mov_imm(10, 5));
+    isa.push(v_mov_imm(11, 0));
+    isa.extend_from_slice(&enc_bvh64(24, 10, 8));
+    isa.push(v_cmp_eq_imm(0x1E, 24));
+    isa.push(s_mov_vcc(37));
+
+    // BLAS root box32 traversal (ptr = 5) -> v[28:31]
+    isa.push(v_mov_imm(10, 5));
+    isa.push(v_mov_imm(11, 0));
+    isa.extend_from_slice(&enc_bvh64(28, 10, 12));
+
+    // Intersect closest sorted candidate child v28 (Tri 2 at z=1.0 is sorted first!)
+    isa.push(v_mov_v(10, 28));
+    isa.push(v_mov_imm(11, 0));
+    isa.extend_from_slice(&enc_bvh64(32, 10, 12)); // v[32:35] = (t_num, t_den, tri_id, hit)
+    isa.push(v_cmp_eq_imm(1, 35));
+    isa.push(s_and_vcc(37));
+    isa.push(v_mov_imm(56, 0));
+    isa.push(v_mov_imm(57, 1));
+    isa.push(v_cndmask(56, 56, 57)); // hit_bit = (v35 == 1 && tlas_ok) ? 1 : 0
+    isa.push(v_mov_imm(57, 0));
+    isa.push(v_cndmask(58, 57, 34)); // tri_id if hit else 0
+    isa.push(v_or_vv(34, 58, 56)); // v34 = tri_id | hit_bit
+
+    // Unmapped OOB BVH check for flags == 1 (lane 2)
+    isa.push(v_mov_imm(10, 5));
+    isa.push(v_mov_imm(11, 0));
+    isa.extend_from_slice(&enc_bvh64(56, 10, 16)); // oob_tsharp -> [u32::MAX; 4]
+    isa.push(v_cmp_eq_imm(1, 3));
+    isa.push(v_cndmask(32, 32, 56));
+    isa.push(v_cndmask(33, 33, 57));
+    isa.push(v_cndmask(34, 34, 58));
+    isa.push(v_cndmask(35, 35, 59));
+
+    // Store per-lane BVH outputs at ctrl_uav[OUT_BVH_BASE + lane * 16]
+    isa.push(v_lshlrev_imm(2, 4, 0));
+    isa.extend_from_slice(&enc_mubuf_st(32, 2, OUT_BVH_BASE));
+    isa.extend_from_slice(&enc_mubuf_st(33, 2, OUT_BVH_BASE + 4));
+    isa.extend_from_slice(&enc_mubuf_st(34, 2, OUT_BVH_BASE + 8));
+    isa.extend_from_slice(&enc_mubuf_st(35, 2, OUT_BVH_BASE + 12));
+    isa.push(0xBEFE_0324); // s_mov_b32 exec_lo, s36
+    isa.push(S_ENDPGM);
+
+    let isa_bytes: Vec<u8> = isa.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let code_off = 0x140usize;
+    let code_size = isa_bytes.len();
+    let code_end = code_off + code_size;
+    let ud_off = code_end;
+    let total_len = ud_off + 20;
+    let mut fssm = vec![0u8; total_len];
+    fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    fssm[0x08..0x0C].copy_from_slice(&((total_len - 16) as u32).to_le_bytes());
+    fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+    fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    fssm[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    fssm[0xF0..0xF4].copy_from_slice(&(ud_off as u32).to_le_bytes());
+    fssm[0xFC..0x100].copy_from_slice(&1u32.to_le_bytes());
+    fssm[0x138..0x13C].copy_from_slice(&(4u32 << 1).to_le_bytes()); // USER_SGPR = 4
+    fssm[0x13C..0x140].copy_from_slice(&32u32.to_le_bytes()); // local_size.x = 32
+    fssm[code_off..code_end].copy_from_slice(&isa_bytes);
+    fssm[ud_off..ud_off + 4].copy_from_slice(&0u32.to_le_bytes());
+    fssm[ud_off + 4..ud_off + 8].copy_from_slice(&4u32.to_le_bytes());
+    fssm[ud_off + 8..ud_off + 12].copy_from_slice(&0u32.to_le_bytes());
+    fssm[ud_off + 12..ud_off + 16].copy_from_slice(&0u32.to_le_bytes());
+    fssm[ud_off + 16..ud_off + 20].copy_from_slice(&0u32.to_le_bytes());
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&fssm).expect("zlib write");
+    let compressed = enc.finish().expect("zlib finish");
+    let mut xbch = vec![0u8; XBCH_HEADER_BYTES + compressed.len()];
+    xbch[0x00..0x04].copy_from_slice(&XBCH_MAGIC);
+    xbch[0x04..0x08].copy_from_slice(&XBCH_VERSION.to_le_bytes());
+    xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+    xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+    xbch[XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+    let program_version = (5u32 << 16) | (6u32 << 4);
+    let total_dxil_len = 24 + NOBC_MAGIC.len() + xbch.len();
+    let mut dxil = Vec::with_capacity(total_dxil_len);
+    dxil.extend_from_slice(&program_version.to_le_bytes());
+    dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+    dxil.extend_from_slice(b"DXIL");
+    dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    dxil.extend_from_slice(&16u32.to_le_bytes());
+    dxil.extend_from_slice(&(NOBC_MAGIC.len() as u32).to_le_bytes());
+    dxil.extend_from_slice(&NOBC_MAGIC);
+    dxil.extend_from_slice(&xbch);
+
+    build_dxbc_blob(&[(b"DXIL", &dxil)])
+}
+
+/// Live GPU E2E proof for `#969`: executes a real `gfx10-spv`-compiled FSSM compute shader
+/// combining multi-level `DontInline` `rt_load_helper` (BOTH rooted host buffer AND synthetic-VA
+/// unrooted 4-byte + 16-bit dword-straddling + unmapped buffers) AND `image_bvh64_intersect_ray`
+/// (`BvhMode::Software` + `GuestVaHook`), verifying `uses_bvh_software_traversal == true`, exact
+/// GPU readback results, `rt_timestamps.traversal_dispatches >= 1`, and `validation_errors == 0`.
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn fssm_multilevel_rt_load_and_bvh_e2e() {
+    use nyxia_d3d12::com::IID_ID3D12DEVICE;
+    use nyxia_d3d12::rt_control::{RtControlConfig, RtStage};
+    use nyxia_d3d12::{
+        D3D12RuntimeContext, FrameSink, ID3D12Device, win64_d3d12_xbox_create_device,
+    };
+
+    const CTRL_BYTES: u64 = 1024;
+    const VERTS_BYTES: u64 = 256;
+    const BLAS_BYTES: u64 = 512;
+    const TLAS_BYTES: u64 = 256;
+    const XFORM_BYTES: u64 = 128;
+    const TYPED_BYTES: u64 = 256;
+
+    const SYNTH_VERTS_VA: u64 = 0x7_2010_0000;
+    const SYNTH_BLAS_VA: u64 = 0x7_2020_0000;
+    const SYNTH_TLAS_VA: u64 = 0x7_2030_0000;
+    const SYNTH_XFORM_VA: u64 = 0x7_2040_0000;
+    const SYNTH_TYPED_VA: u64 = 0x7_2050_0000;
+    const UNMAPPED_BVH_VA: u64 = 0xDEAD_0000_0000;
+    const UNMAPPED_TYPED_VA: u64 = 0xDEAD_1000_0000;
+
+    const RAY_BASE: usize = 64;
+    const OUT_ROOTED_RT: usize = 512;
+    const OUT_UNROOTED_RT4: usize = 528;
+    const OUT_UNROOTED_RT16: usize = 544;
+    const OUT_UNMAPPED_RT: usize = 560;
+    const OUT_BVH_BASE: usize = 640;
+
+    let make_bvh_tsharp = |base: u64, size_42: u64| -> [u32; 4] {
+        let base_40 = base >> 8;
+        [
+            base_40 as u32,
+            (((base_40 >> 32) as u32) & 0xFF) | (1u32 << 31),
+            size_42 as u32,
+            (((size_42 >> 32) as u32) & 0x3FF) | (8u32 << 28),
+        ]
+    };
+    let make_typed_vsharp = |base: u64, size_bytes: u32, fmt_code: u32| -> [u32; 4] {
+        [
+            base as u32,
+            ((base >> 32) as u32) & 0xFFFF,
+            size_bytes,
+            (fmt_code << 12) | 0xFAC,
+        ]
+    };
+
+    let tris: [[[f32; 3]; 3]; 4] = [
+        [[0.0, 0.0, 2.0], [2.0, 0.0, 2.0], [2.0, 2.0, 2.0]],
+        [[0.0, 0.0, 2.0], [2.0, 2.0, 2.0], [0.0, 2.0, 2.0]],
+        [[0.25, 0.25, 1.0], [1.25, 0.25, 1.0], [0.25, 1.25, 1.0]],
+        [[-1.5, 0.0, 3.0], [-0.25, 0.0, 3.0], [-0.25, 1.5, 3.0]],
+    ];
+    let mut verts_bytes = vec![0u8; VERTS_BYTES as usize];
+    let mut off = 0usize;
+    for tri in &tris {
+        for v in tri {
+            for c in v {
+                verts_bytes[off..off + 4].copy_from_slice(&c.to_bits().to_le_bytes());
+                off += 4;
+            }
+        }
+    }
+
+    let mut xform_words = vec![0u32; (XFORM_BYTES / 4) as usize];
+    xform_words[4..8].copy_from_slice(&make_bvh_tsharp(SYNTH_TLAS_VA, 7));
+    xform_words[8..12].copy_from_slice(&make_bvh_tsharp(SYNTH_BLAS_VA, 7));
+    xform_words[12..16].copy_from_slice(&make_bvh_tsharp(UNMAPPED_BVH_VA, 7));
+    xform_words[16] = SYNTH_BLAS_VA as u32;
+    xform_words[17] = (SYNTH_BLAS_VA >> 32) as u32;
+    let xform_bytes: Vec<u8> = xform_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    // Synthetic-VA typed buffer payload:
+    // - bytes[0..4] = [0x55, 0x66, 0x77, 0x88] (8_8_8_8_UINT -> guarded_load_helper_va)
+    // - bytes[7..9] = [0xAB, 0xCD] (16_UINT straddling dword boundary -> subword_load_helper_va 2x OpAtomicLoad)
+    let mut typed_bytes = vec![0u8; TYPED_BYTES as usize];
+    typed_bytes[0] = 0x55;
+    typed_bytes[1] = 0x66;
+    typed_bytes[2] = 0x77;
+    typed_bytes[3] = 0x88;
+    typed_bytes[7] = 0xAB;
+    typed_bytes[8] = 0xCD;
+
+    let mut ctrl_words = vec![0u32; (CTRL_BYTES / 4) as usize];
+    for (i, &va) in [
+        SYNTH_VERTS_VA,
+        SYNTH_BLAS_VA,
+        SYNTH_TLAS_VA,
+        SYNTH_XFORM_VA,
+        UNMAPPED_BVH_VA,
+    ]
+    .iter()
+    .enumerate()
+    {
+        ctrl_words[i * 2] = va as u32;
+        ctrl_words[i * 2 + 1] = (va >> 32) as u32;
+    }
+    // Rooted typed load payload at ctrl_uav[48..52] = [0x11, 0x22, 0x33, 0x44].
+    ctrl_words[48 / 4] = 0x4433_2211;
+    // 3 rays for lanes 0, 1, 2:
+    let rays: [(f32, [f32; 3], [f32; 3], u32); 3] = [
+        (10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0], 0), // lane 0: hits Tri 2 (0x0301)
+        (0.5, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0], 0),  // lane 1: short miss (0)
+        (10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0], 1), // lane 2: unmapped BVH VA ([u32::MAX; 4])
+    ];
+    for (lane, &(extent, orig, dir, flags)) in rays.iter().enumerate() {
+        let base = (RAY_BASE / 4) + lane * 12;
+        ctrl_words[base] = extent.to_bits();
+        ctrl_words[base + 1] = orig[0].to_bits();
+        ctrl_words[base + 2] = orig[1].to_bits();
+        ctrl_words[base + 3] = orig[2].to_bits();
+        ctrl_words[base + 4] = dir[0].to_bits();
+        ctrl_words[base + 5] = dir[1].to_bits();
+        ctrl_words[base + 6] = dir[2].to_bits();
+        ctrl_words[base + 7] = (1.0 / dir[0]).to_bits();
+        ctrl_words[base + 8] = (1.0 / dir[1]).to_bits();
+        ctrl_words[base + 9] = (1.0 / dir[2]).to_bits();
+        ctrl_words[base + 10] = flags;
+    }
+    ctrl_words[256 / 4..272 / 4].copy_from_slice(&make_typed_vsharp(
+        SYNTH_TYPED_VA,
+        TYPED_BYTES as u32,
+        60, // 8_8_8_8_UINT
+    ));
+    ctrl_words[272 / 4..288 / 4].copy_from_slice(&make_typed_vsharp(
+        SYNTH_TYPED_VA,
+        TYPED_BYTES as u32,
+        11, // 16_UINT
+    ));
+    ctrl_words[288 / 4..304 / 4].copy_from_slice(&make_typed_vsharp(
+        UNMAPPED_TYPED_VA,
+        TYPED_BYTES as u32,
+        60, // 8_8_8_8_UINT
+    ));
+    let ctrl_bytes: Vec<u8> = ctrl_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let host_timestamps_supported =
+        host.features().timestamps && host.features().timestamp_frequency > 0;
+
+    let rt_ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
+    let _rt_guard = rt_ctx.enter();
+
+    let mut riid_bytes = [0u8; 16];
+    riid_bytes[0..4].copy_from_slice(&IID_ID3D12DEVICE.data1.to_le_bytes());
+    riid_bytes[4..6].copy_from_slice(&IID_ID3D12DEVICE.data2.to_le_bytes());
+    riid_bytes[6..8].copy_from_slice(&IID_ID3D12DEVICE.data3.to_le_bytes());
+    riid_bytes[8..16].copy_from_slice(&IID_ID3D12DEVICE.data4);
+
+    let pass1_dxbc = build_dxil_bvh_builder_dxbc();
+    let pass2_dxbc = build_fssm_multilevel_rt_load_and_bvh_dxbc();
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    // Structural pre-flight proof on the compiled SPIR-V of `pass2_dxbc`:
+    // 1. `required_subgroup_size == None` (so Mesa `llvmpipe` SubgroupSize=8 materializes & runs it).
+    // 2. Multi-level specialization kept untouched original `rt_load_helper` (for rooted `s[20:23]`)
+    //    AND cloned `rt_load_helper_va` (for the 3 unrooted synthetic-VA calls `s[24:35]`), with
+    //    `main` calling BOTH!
+    {
+        const OP_NAME: u32 = 5;
+        const OP_ENTRY_POINT: u32 = 15;
+        const OP_FUNCTION: u32 = 54;
+        const OP_FUNCTION_PARAMETER: u32 = 55;
+        const OP_FUNCTION_END: u32 = 56;
+        const OP_FUNCTION_CALL: u32 = 57;
+        const FUNC_CONTROL_DONT_INLINE: u32 = 0x2;
+
+        let container = nyxia_d3d12::dxbc::parse_dxbc_container(&pass2_dxbc).expect("parse dxbc");
+        let dxil = container.dxil_bytes.expect("dxil");
+        let compiled = nyxia_d3d12::nobc_fssm::compile_nobc_fssm_to_spirv_with_meta(
+            &container,
+            dxil,
+            gantry_host_api::pipeline::ShaderStage::Compute,
+            Some(&rs),
+        )
+        .expect("compile pass2_dxbc");
+        assert_eq!(
+            compiled.required_subgroup_size, None,
+            "pass2_dxbc must not require a fixed subgroup size (portable to Lavapipe SubgroupSize=8)"
+        );
+
+        let words = &compiled.words;
+        let mut entry_id = 0u32;
+        let mut bvh_hook_id = 0u32;
+        let mut fn_params: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        let mut fn_dont_inline: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut fn_calls: std::collections::HashMap<u32, Vec<u32>> =
+            std::collections::HashMap::new();
+        let mut cur_fn: Option<u32> = None;
+        let mut pos = 5usize;
+        while pos < words.len() {
+            let wc = (words[pos] >> 16) as usize;
+            let op = words[pos] & 0xFFFF;
+            match op {
+                OP_NAME if wc >= 3 => {
+                    let bytes: Vec<u8> = words[pos + 2..pos + wc]
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .take_while(|&b| b != 0)
+                        .collect();
+                    if bytes.as_slice() == b"gantry_bvh_translate_va" {
+                        bvh_hook_id = words[pos + 1];
+                    }
+                }
+                OP_ENTRY_POINT if wc >= 4 => entry_id = words[pos + 2],
+                OP_FUNCTION if wc == 5 => {
+                    let fid = words[pos + 2];
+                    let ctrl = words[pos + 3];
+                    cur_fn = Some(fid);
+                    fn_params.insert(fid, 0);
+                    fn_calls.entry(fid).or_default();
+                    if (ctrl & FUNC_CONTROL_DONT_INLINE) != 0 {
+                        fn_dont_inline.insert(fid);
+                    }
+                }
+                OP_FUNCTION_PARAMETER => {
+                    if let Some(fid) = cur_fn {
+                        *fn_params.entry(fid).or_default() += 1;
+                    }
+                }
+                OP_FUNCTION_CALL if wc >= 4 => {
+                    if let Some(fid) = cur_fn {
+                        fn_calls.entry(fid).or_default().push(words[pos + 3]);
+                    }
+                }
+                OP_FUNCTION_END => cur_fn = None,
+                _ => {}
+            }
+            pos += wc;
+        }
+        assert_ne!(entry_id, 0, "locate entry point in pass2 SPIR-V");
+        assert_ne!(
+            bvh_hook_id, 0,
+            "locate gantry_bvh_translate_va in pass2 SPIR-V"
+        );
+        // `gantry_bvh_translate_va` calls `F_va` directly (uniquely identifying `F_va` among
+        // other 3-param leaf helpers such as `guarded_store_helper` and `subword_load_helper`).
+        let va_fn_id = *fn_calls
+            .get(&bvh_hook_id)
+            .and_then(|cs| cs.first())
+            .expect("gantry_bvh_translate_va must call F_va");
+        assert!(
+            fn_dont_inline.contains(&va_fn_id) && fn_params.get(&va_fn_id) == Some(&3),
+            "expected F_va to be a 3-param DontInline helper"
+        );
+
+        // Any 9-param `DontInline` helper is `rt_load_helper` (original or cloned `_va`).
+        // Classify by whether any callee it invokes directly calls `F_va`.
+        let leaf_calls_va = |callee: u32| -> bool {
+            fn_calls
+                .get(&callee)
+                .is_some_and(|cs| cs.contains(&va_fn_id))
+        };
+        let mut orig_rt_load = 0u32;
+        let mut va_rt_load = 0u32;
+        for (&fid, &pcount) in &fn_params {
+            if fn_dont_inline.contains(&fid) && pcount == 9 {
+                let transitive_va = fn_calls
+                    .get(&fid)
+                    .is_some_and(|cs| cs.iter().any(|&c| leaf_calls_va(c)));
+                if transitive_va {
+                    va_rt_load = fid;
+                } else {
+                    orig_rt_load = fid;
+                }
+            }
+        }
+        assert_ne!(
+            orig_rt_load, 0,
+            "pass2 SPIR-V must retain untouched original rt_load_helper for rooted s[20:23]"
+        );
+        assert_ne!(
+            va_rt_load, 0,
+            "pass2 SPIR-V must emit cloned rt_load_helper_va for unrooted s[24:35]"
+        );
+        let main_calls = fn_calls.get(&entry_id).expect("main calls");
+        let orig_calls = main_calls.iter().filter(|&&c| c == orig_rt_load).count();
+        let va_calls = main_calls.iter().filter(|&&c| c == va_rt_load).count();
+        assert_eq!(
+            orig_calls, 1,
+            "main must call untouched original rt_load_helper once for rooted s[20:23], got {orig_calls}"
+        );
+        assert_eq!(
+            va_calls, 3,
+            "main must call cloned rt_load_helper_va 3 times for unrooted s[24:35], got {va_calls}"
+        );
+    }
+    let nyrs = rs.encode();
+
+    let ts_summary;
+    unsafe {
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &riid_bytes,
+                &mut dev_ptr,
+            ),
+            S_OK
+        );
+        let dev = &*(dev_ptr as *const ID3D12Device);
+        let dvt = &*dev.vtbl;
+        dev.state.set_rt_control(RtControlConfig {
+            stage: RtStage::All,
+            allow_pso: None,
+            deny_pso: Vec::new(),
+            timestamps_enabled: true,
+        });
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dev_ptr, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dev_ptr,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dev_ptr,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr,
+            ),
+            S_OK
+        );
+
+        let upload_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+
+        let create_buf =
+            |hp: &D3D12_HEAP_PROPERTIES, bytes: u64, flags: u32, state: u32| -> *mut c_void {
+                let mut out: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    (dvt.create_committed_resource)(
+                        dev_ptr,
+                        hp,
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC::buffer(bytes, flags),
+                        state,
+                        std::ptr::null(),
+                        &IID_ID3D12RESOURCE,
+                        &mut out,
+                    ),
+                    S_OK
+                );
+                out
+            };
+        let upload_bytes = |res_ptr: *mut c_void, data: &[u8]| {
+            let vt = &*(*(res_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.map)(res_ptr, 0, std::ptr::null(), &mut mapped), S_OK);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), mapped as *mut u8, data.len());
+            (vt.unmap)(res_ptr, 0, std::ptr::null());
+        };
+        let read_u32s = |res_ptr: *mut c_void, bytes: u64| -> Vec<u32> {
+            let mut raw = vec![0u32; (bytes / 4) as usize];
+            let vt = &*(*(res_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.map)(res_ptr, 0, std::ptr::null(), &mut mapped), S_OK);
+            std::ptr::copy_nonoverlapping(
+                mapped as *const u8,
+                raw.as_mut_ptr() as *mut u8,
+                bytes as usize,
+            );
+            (vt.unmap)(res_ptr, 0, std::ptr::null());
+            raw
+        };
+        let buf_id_of = |res_ptr: *mut c_void| -> gantry_host_api::handle::BufferId {
+            let r = &*(res_ptr as *const nyxia_d3d12::resource::ID3D12Resource);
+            match r.state.inner.handle {
+                nyxia_d3d12::resource::ResourceHandle::Buffer(id) => id,
+                _ => panic!("expected buffer"),
+            }
+        };
+        let host_va_of = |res_ptr: *mut c_void| -> u64 {
+            let r = &*(res_ptr as *const nyxia_d3d12::resource::ID3D12Resource);
+            ((*r.vtbl).get_gpu_virtual_address)(res_ptr)
+        };
+
+        let ctrl_up = create_buf(&upload_hp, CTRL_BYTES, 0, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let ctrl_uav = create_buf(
+            &default_hp,
+            CTRL_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let ctrl_rb = create_buf(&readback_hp, CTRL_BYTES, 0, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        let verts_up = create_buf(
+            &upload_hp,
+            VERTS_BYTES,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let verts_uav = create_buf(
+            &default_hp,
+            VERTS_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let blas_uav = create_buf(
+            &default_hp,
+            BLAS_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let tlas_uav = create_buf(
+            &default_hp,
+            TLAS_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let xform_up = create_buf(
+            &upload_hp,
+            XFORM_BYTES,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let xform_uav = create_buf(
+            &default_hp,
+            XFORM_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let typed_up = create_buf(
+            &upload_hp,
+            TYPED_BYTES,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let typed_uav = create_buf(
+            &default_hp,
+            TYPED_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+
+        upload_bytes(ctrl_up, &ctrl_bytes);
+        upload_bytes(verts_up, &verts_bytes);
+        upload_bytes(xform_up, &xform_bytes);
+        upload_bytes(typed_up, &typed_bytes);
+
+        let ctrl_va = host_va_of(ctrl_uav);
+        let verts_buf_id = buf_id_of(verts_uav);
+        let blas_buf_id = buf_id_of(blas_uav);
+        let tlas_buf_id = buf_id_of(tlas_uav);
+        let xform_buf_id = buf_id_of(xform_uav);
+        let typed_buf_id = buf_id_of(typed_uav);
+        dev.state
+            .buffer_addrs
+            .insert(SYNTH_VERTS_VA, VERTS_BYTES, verts_buf_id);
+        dev.state
+            .buffer_addrs
+            .insert(SYNTH_BLAS_VA, BLAS_BYTES, blas_buf_id);
+        dev.state
+            .buffer_addrs
+            .insert(SYNTH_TLAS_VA, TLAS_BYTES, tlas_buf_id);
+        dev.state
+            .buffer_addrs
+            .insert(SYNTH_XFORM_VA, XFORM_BYTES, xform_buf_id);
+        dev.state
+            .buffer_addrs
+            .insert(SYNTH_TYPED_VA, TYPED_BYTES, typed_buf_id);
+
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dev_ptr,
+                0,
+                nyrs.as_ptr() as *const c_void,
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            ),
+            S_OK
+        );
+        let create_pso = |dxbc: &[u8]| -> *mut c_void {
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                root_signature: rs_ptr,
+                cs: D3D12_SHADER_BYTECODE {
+                    shader_bytecode: dxbc.as_ptr() as *const c_void,
+                    byte_length: dxbc.len(),
+                },
+                node_mask: 0,
+                cached_pso: std::ptr::null(),
+                cached_pso_size: 0,
+                flags: 0,
+            };
+            let mut pso: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (dvt.create_compute_pipeline_state)(
+                    dev_ptr,
+                    &desc,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut pso,
+                ),
+                S_OK
+            );
+            pso
+        };
+        let pso_builder = create_pso(&pass1_dxbc);
+        let pso_multilevel = create_pso(&pass2_dxbc);
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        let xvt =
+            &*(cl_vt as *const _ as *const nyxia_d3d12::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+
+        let b_up = [
+            D3D12_RESOURCE_BARRIER::transition(
+                ctrl_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                verts_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                xform_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                typed_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                blas_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                tlas_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+        ];
+        (xvt.resource_barrier)(cl_ptr, b_up.len() as u32, b_up.as_ptr());
+        (xvt.copy_buffer_region)(cl_ptr, ctrl_uav, 0, ctrl_up, 0, CTRL_BYTES);
+        (xvt.copy_buffer_region)(cl_ptr, verts_uav, 0, verts_up, 0, VERTS_BYTES);
+        (xvt.copy_buffer_region)(cl_ptr, xform_uav, 0, xform_up, 0, XFORM_BYTES);
+        (xvt.copy_buffer_region)(cl_ptr, typed_uav, 0, typed_up, 0, TYPED_BYTES);
+
+        let b_uav = [
+            D3D12_RESOURCE_BARRIER::transition(
+                ctrl_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                verts_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                xform_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                typed_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+        ];
+        (xvt.resource_barrier)(cl_ptr, b_uav.len() as u32, b_uav.as_ptr());
+
+        // Pass 1: Build BLAS + TLAS into synthetic guest VAs.
+        (xvt.set_pipeline_state)(cl_ptr, pso_builder);
+        (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 0, ctrl_va);
+        (xvt.dispatch)(cl_ptr, 1, 1, 1);
+
+        let global_uav = D3D12_RESOURCE_BARRIER::uav(std::ptr::null_mut());
+        (xvt.resource_barrier)(cl_ptr, 1, &global_uav);
+
+        // Pass 2: Multi-level `rt_load_helper` (rooted + unrooted + 16-bit straddling + unmapped)
+        // + `image_bvh64_intersect_ray`!
+        (xvt.set_pipeline_state)(cl_ptr, pso_multilevel);
+        (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 0, ctrl_va);
+        (xvt.dispatch)(cl_ptr, 1, 1, 1);
+
+        let b_rb = [D3D12_RESOURCE_BARRIER::transition(
+            ctrl_uav,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        (xvt.resource_barrier)(cl_ptr, b_rb.len() as u32, b_rb.as_ptr());
+        (xvt.copy_buffer_region)(cl_ptr, ctrl_rb, 0, ctrl_uav, 0, CTRL_BYTES);
+        assert_eq!((xvt.close)(cl_ptr), S_OK);
+
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        // Verify structural classification after lazy materialization!
+        let ml_meta = (*(pso_multilevel as *const nyxia_d3d12::pipeline::ID3D12PipelineState))
+            .state
+            .compute_meta();
+        assert!(
+            !ml_meta.uses_unrooted_bda
+                && !ml_meta.uses_unguarded_psb_bitcast
+                && ml_meta.uses_va_translated_bda
+                && ml_meta.uses_bvh_software_traversal,
+            "multi-level rt_load + BVH shader must classify as verified software BVH traversal: {ml_meta:?}"
+        );
+
+        let out = read_u32s(ctrl_rb, CTRL_BYTES);
+        assert_eq!(
+            &out[OUT_ROOTED_RT / 4..OUT_ROOTED_RT / 4 + 4],
+            &[0x11, 0x22, 0x33, 0x44],
+            "rooted rt_load_helper must read direct host BDA without VA translation"
+        );
+        assert_eq!(
+            &out[OUT_UNROOTED_RT4 / 4..OUT_UNROOTED_RT4 / 4 + 4],
+            &[0x55, 0x66, 0x77, 0x88],
+            "unrooted synthetic-VA rt_load_helper_va must translate through guarded_load_helper_va"
+        );
+        assert_eq!(
+            &out[OUT_UNROOTED_RT16 / 4..OUT_UNROOTED_RT16 / 4 + 4],
+            &[0xCDAB, 0, 0, 0],
+            "unrooted synthetic-VA 16-bit straddling rt_load_helper_va must translate through subword_load_helper_va"
+        );
+        assert_eq!(
+            &out[OUT_UNMAPPED_RT / 4..OUT_UNMAPPED_RT / 4 + 4],
+            &[0, 0, 0, 0],
+            "unmapped synthetic-VA rt_load_helper_va must safely return zero sentinel"
+        );
+        let bvh_lane0 = &out[OUT_BVH_BASE / 4..OUT_BVH_BASE / 4 + 4];
+        let bvh_lane1 = &out[OUT_BVH_BASE / 4 + 4..OUT_BVH_BASE / 4 + 8];
+        let bvh_lane2 = &out[OUT_BVH_BASE / 4 + 8..OUT_BVH_BASE / 4 + 12];
+        assert_eq!(
+            bvh_lane0[2], 0x0301,
+            "lane 0 must hit front occluder Tri 2 (0x0301), got {bvh_lane0:#x?}"
+        );
+        assert_eq!(
+            bvh_lane1[2], 0,
+            "lane 1 short ray must miss (0), got {bvh_lane1:#x?}"
+        );
+        assert_eq!(
+            bvh_lane2,
+            &[u32::MAX; 4],
+            "lane 2 unmapped BVH VA must safely yield [u32::MAX; 4], got {bvh_lane2:#x?}"
+        );
+
+        let ts = dev.state.rt_timestamps_snapshot();
+        if host_timestamps_supported {
+            assert!(
+                ts.traversal_dispatches >= 1,
+                "expected rt_timestamps.traversal_dispatches >= 1, got {}",
+                ts.traversal_dispatches
+            );
+            assert_eq!(ts.dropped_samples, 0);
+        }
+        ts_summary = ts;
+
+        dev.state.buffer_addrs.remove_by_id(verts_buf_id);
+        dev.state.buffer_addrs.remove_by_id(blas_buf_id);
+        dev.state.buffer_addrs.remove_by_id(tlas_buf_id);
+        dev.state.buffer_addrs.remove_by_id(xform_buf_id);
+        dev.state.buffer_addrs.remove_by_id(typed_buf_id);
+        for ptr in [
+            pso_multilevel,
+            pso_builder,
+            rs_ptr,
+            typed_uav,
+            typed_up,
+            xform_uav,
+            xform_up,
+            tlas_uav,
+            blas_uav,
+            verts_uav,
+            verts_up,
+            ctrl_rb,
+            ctrl_uav,
+            ctrl_up,
+            fence_ptr,
+            cl_ptr,
+            alloc_ptr,
+            queue_ptr,
+            dev_ptr,
+        ] {
+            com_release(ptr);
+        }
+    }
+
+    let _ = host.wait_idle();
+    drop(_rt_guard);
+    drop(rt_ctx);
+    drop(host);
+
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "fssm_multilevel_rt_load_and_bvh_e2e PASS: adapter={adapter_name} | traversal_dispatches={} | validation_errors={errs}",
+        ts_summary.traversal_dispatches,
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
