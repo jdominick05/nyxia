@@ -399,6 +399,81 @@ fn host_mutex_recursion_ownership_and_timeout() {
 }
 
 #[test]
+fn host_mutex_release_all_and_reacquire_count_depth_three_and_non_owner_error() {
+    let mtx = Arc::new(HostMutex::new(false));
+    let threads = default_thread();
+
+    // Unowned mutex rejects `release_all`, and `reacquire_count(0)` is a safe no-op.
+    assert!(mtx.release_all().is_err());
+    mtx.reacquire_count(0);
+    assert!(!mtx.is_owned());
+
+    // Acquire to recursion depth 3 on the main thread.
+    assert!(mtx.try_acquire());
+    assert_eq!(mtx.wait(), WaitResult::Signaled);
+    assert_eq!(mtx.wait_timeout(Duration::ZERO), WaitResult::Signaled);
+    assert!(mtx.is_owned());
+
+    // A non-owner thread cannot release_all or acquire while owned at depth 3.
+    let mtx_check = Arc::clone(&mtx);
+    let non_owner = threads
+        .spawn(
+            ThreadConfig::default(),
+            Box::new(move || {
+                assert!(mtx_check.release_all().is_err());
+                assert!(!mtx_check.try_acquire());
+            }),
+        )
+        .unwrap();
+    non_owner.join().unwrap();
+
+    // Spawn a thread blocked in `wait_multiple` to verify `release_all` notifies broadcasters.
+    let mtx_waiter = Arc::clone(&mtx);
+    let waiter = threads
+        .spawn(
+            ThreadConfig::default(),
+            Box::new(move || {
+                let objs = [Waitable::Mutex(&mtx_waiter)];
+                let res = wait_multiple(&objs, false, Some(Duration::from_secs(2))).unwrap();
+                assert_eq!(res, MultiWaitResult::Signaled(0));
+                assert!(mtx_waiter.is_owned());
+                std::thread::sleep(Duration::from_millis(15));
+                assert_eq!(mtx_waiter.release_all().unwrap(), 1);
+            }),
+        )
+        .unwrap();
+
+    std::thread::sleep(Duration::from_millis(15));
+    assert_eq!(mtx.release_all().unwrap(), 3);
+
+    // Block in `reacquire_count(3)` until the waiter releases, then verify depth 3 was restored.
+    waiter.join().unwrap();
+    mtx.reacquire_count(3);
+    assert!(mtx.is_owned());
+
+    // Must release exactly 3 times before another thread can acquire.
+    mtx.release().unwrap();
+    assert!(mtx.is_owned());
+    mtx.release().unwrap();
+    assert!(mtx.is_owned());
+
+    let mtx_probe = Arc::clone(&mtx);
+    let still_owned = threads
+        .spawn(
+            ThreadConfig::default(),
+            Box::new(move || {
+                assert!(!mtx_probe.try_acquire());
+            }),
+        )
+        .unwrap();
+    still_owned.join().unwrap();
+
+    mtx.release().unwrap();
+    assert!(!mtx.is_owned());
+    assert!(mtx.release().is_err());
+}
+
+#[test]
 fn address_wait_table_wake_single_and_all() {
     let table = Arc::new(AddressWaitTable::new());
     let word = Arc::new(AtomicU32::new(7));

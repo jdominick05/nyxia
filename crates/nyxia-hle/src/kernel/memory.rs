@@ -2046,6 +2046,7 @@ impl KernelContext {
             guard
                 .page_mapping_aliases
                 .clear_range(alloc_base as u64, alloc_end as u64);
+            self.purge_sync_primitives_in_range(alloc_base, alloc_end);
             drop(guard);
             if let Some(region) = host_region_to_free
                 && self.memory.free(region).is_err()

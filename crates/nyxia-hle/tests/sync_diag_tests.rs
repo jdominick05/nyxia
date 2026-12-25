@@ -127,7 +127,9 @@ fn wait_diagnostics_gate_threshold_format_and_cap() {
         });
         assert!(!ctx.sleep_condition_variable_cs(0, 0, 1));
         assert!(!ctx.sleep_condition_variable_srw(0, 0, 1, 0));
+        ctx.enter_critical_section(cs_addr);
         assert!(!ctx.sleep_condition_variable_cs(cv_addr, cs_addr, 1));
+        ctx.leave_critical_section(cs_addr);
         assert!(recent_hle_calls(32).is_empty());
     }
 
@@ -153,8 +155,12 @@ fn wait_diagnostics_gate_threshold_format_and_cap() {
             ctx.wait_for_multiple_objects(&two_poll, false, 0),
             WAIT_TIMEOUT
         );
+        ctx.enter_critical_section(cs_addr);
         assert!(!ctx.sleep_condition_variable_cs(cv_addr, cs_addr, 0));
+        ctx.leave_critical_section(cs_addr);
+        ctx.acquire_srw_exclusive(srw_addr);
         assert!(!ctx.sleep_condition_variable_srw(cv_addr, srw_addr, 0, 0));
+        ctx.release_srw_exclusive(srw_addr);
         let value = AtomicU32::new(7u32);
         let compare = 7u32;
         assert!(!unsafe {
@@ -256,7 +262,9 @@ fn wait_diagnostics_gate_threshold_format_and_cap() {
 
         // Condition variable waits.
         clear_hle_trace();
+        ctx.enter_critical_section(cs_addr);
         assert!(!ctx.sleep_condition_variable_cs(cv_addr, cs_addr, 110));
+        ctx.leave_critical_section(cs_addr);
         let calls = recent_hle_calls(32);
         assert_eq!(calls.len(), 1, "{calls:?}");
         let line = &calls[0];
@@ -269,7 +277,9 @@ fn wait_diagnostics_gate_threshold_format_and_cap() {
         assert!(parse_waited_us(line) >= 100_000, "{line}");
 
         clear_hle_trace();
+        ctx.acquire_srw_exclusive(srw_addr);
         assert!(!ctx.sleep_condition_variable_srw(cv_addr, srw_addr, 110, 0));
+        ctx.release_srw_exclusive(srw_addr);
         let calls = recent_hle_calls(32);
         assert_eq!(calls.len(), 1, "{calls:?}");
         let line = &calls[0];
@@ -1143,4 +1153,84 @@ fn thread_summary_counts_suspended_running_exited_and_pending_handles() {
     assert_eq!(summary.exited, 0);
     assert_eq!(summary.created, 1);
     assert!(summary.pending_handles.is_empty());
+}
+
+#[test]
+fn sleep_condition_variable_cs_recursive_depth_three_and_non_owner_error() {
+    use nyxia_hle::kernel::{ERROR_ACCESS_DENIED, ERROR_SUCCESS, get_last_error};
+
+    let tmp = TempDir::new("cv-cs-recursive");
+    let ctx = make_ctx(tmp.path());
+    let _guard = KernelContext::enter(&ctx);
+
+    let cv_box = Box::new([0u64; 4]);
+    let cs_box = Box::new([0u64; 8]);
+    let cv_addr = cv_box.as_ptr() as usize;
+    let cs_addr = cs_box.as_ptr() as usize;
+    ctx.initialize_condition_variable(cv_addr);
+    ctx.initialize_critical_section(cs_addr);
+
+    // Non-owner must fail immediately without waiting or acquiring the CS.
+    let started = Instant::now();
+    assert!(!ctx.sleep_condition_variable_cs(cv_addr, cs_addr, 500));
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "non-owner SleepConditionVariableCS must fail immediately without waiting"
+    );
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    // Verify non-owner did not acquire the CS.
+    let ctx_probe = Arc::clone(&ctx);
+    thread::spawn(move || {
+        let _g = KernelContext::enter(&ctx_probe);
+        assert!(ctx_probe.try_enter_critical_section(cs_addr));
+        ctx_probe.leave_critical_section(cs_addr);
+    })
+    .join()
+    .unwrap();
+
+    // Acquire the CS recursively to depth 3 on the sleeper thread.
+    ctx.enter_critical_section(cs_addr);
+    ctx.enter_critical_section(cs_addr);
+    ctx.enter_critical_section(cs_addr);
+
+    // Waker must be able to enter the CS (proving all 3 recursive holds were released)
+    // and wake the sleeper cleanly.
+    let ctx_waker = Arc::clone(&ctx);
+    let waker = thread::spawn(move || {
+        let _g = KernelContext::enter(&ctx_waker);
+        thread::sleep(Duration::from_millis(15));
+        ctx_waker.enter_critical_section(cs_addr);
+        ctx_waker.wake_condition_variable(cv_addr);
+        ctx_waker.leave_critical_section(cs_addr);
+    });
+
+    assert!(ctx.sleep_condition_variable_cs(cv_addr, cs_addr, 2000));
+    assert_eq!(get_last_error(), ERROR_SUCCESS);
+    waker.join().unwrap();
+
+    // Recursion depth 3 must have been restored: leaving twice still keeps CS owned.
+    ctx.leave_critical_section(cs_addr);
+    ctx.leave_critical_section(cs_addr);
+    let ctx_check = Arc::clone(&ctx);
+    thread::spawn(move || {
+        let _g = KernelContext::enter(&ctx_check);
+        assert!(
+            !ctx_check.try_enter_critical_section(cs_addr),
+            "CS must still be owned after 2 of 3 leaves"
+        );
+    })
+    .join()
+    .unwrap();
+
+    // Leaving the 3rd time releases ownership completely.
+    ctx.leave_critical_section(cs_addr);
+    let ctx_free = Arc::clone(&ctx);
+    thread::spawn(move || {
+        let _g = KernelContext::enter(&ctx_free);
+        assert!(ctx_free.try_enter_critical_section(cs_addr));
+        ctx_free.leave_critical_section(cs_addr);
+    })
+    .join()
+    .unwrap();
 }
