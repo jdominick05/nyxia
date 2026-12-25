@@ -1,0 +1,705 @@
+//! Recording state retention, epoch tracking, root flushing, and segment/pass lifecycle.
+
+use crate::host_handle::{OwnedComputePipeline, OwnedDescriptorHeap, OwnedRootSignature};
+use crate::pipeline::{GraphicsPipelineTemplate, UnavailablePsoInfo};
+use crate::trace::PsoTraceStage;
+use gantry_host_api::command::{
+    ColorAttachment, CommandListKind, DepthAttachment, LoadOp, RenderPassDesc, StoreOp,
+};
+use gantry_host_api::{CommandListId, DescriptorHeapId, GpuError, GpuResult, HostGpu};
+use std::sync::Arc;
+
+use super::{
+    BoundGraphicsPso, BoundTable, COMPUTE_SEGMENT_MAX_DISPATCHES, Recording, ReplayOp, Segment,
+};
+
+impl Recording {
+    pub(in crate::cmdlist) fn descriptor_heap_ids(&self) -> Vec<DescriptorHeapId> {
+        self.descriptor_heaps.iter().map(|h| h.id()).collect()
+    }
+
+    pub(in crate::cmdlist) fn retain_compute_pipeline(
+        &mut self,
+        pipeline: &Arc<OwnedComputePipeline>,
+    ) {
+        if !self
+            .retained_compute_pipelines
+            .iter()
+            .any(|cur| Arc::ptr_eq(cur, pipeline))
+        {
+            self.retained_compute_pipelines.push(Arc::clone(pipeline));
+        }
+    }
+
+    pub(in crate::cmdlist) fn retain_graphics_pipeline(
+        &mut self,
+        tmpl: &Arc<GraphicsPipelineTemplate>,
+    ) {
+        if !self
+            .retained_graphics_pipelines
+            .iter()
+            .any(|cur| Arc::ptr_eq(cur, tmpl))
+        {
+            self.retained_graphics_pipelines.push(Arc::clone(tmpl));
+        }
+    }
+
+    pub(in crate::cmdlist) fn retain_mesh_pipeline(
+        &mut self,
+        pso: &Arc<crate::pipeline::MeshPipelineTemplate>,
+    ) {
+        if !self
+            .retained_mesh_pipelines
+            .iter()
+            .any(|cur| Arc::ptr_eq(cur, pso))
+        {
+            self.retained_mesh_pipelines.push(Arc::clone(pso));
+        }
+    }
+
+    pub(in crate::cmdlist) fn retain_descriptor_heap(&mut self, heap: &Arc<OwnedDescriptorHeap>) {
+        if !self
+            .retained_descriptor_heaps
+            .iter()
+            .any(|cur| Arc::ptr_eq(cur, heap))
+        {
+            self.retained_descriptor_heaps.push(Arc::clone(heap));
+        }
+    }
+
+    pub(in crate::cmdlist) fn retain_root_signature(&mut self, rs: &Arc<OwnedRootSignature>) {
+        if !self
+            .retained_root_signatures
+            .iter()
+            .any(|cur| Arc::ptr_eq(cur, rs))
+        {
+            self.retained_root_signatures.push(Arc::clone(rs));
+        }
+    }
+
+    pub(in crate::cmdlist) fn active_segment(&self) -> Option<&Segment> {
+        self.segments.last()
+    }
+
+    pub(in crate::cmdlist) fn ensure_recording_epoch(&mut self) {
+        if self.closed {
+            return;
+        }
+        if self.recording_epoch.is_none()
+            && let Some(ref timeline) = self.device_timeline
+        {
+            self.recording_epoch = Some(timeline.pin_recording_epoch());
+        }
+    }
+
+    pub(in crate::cmdlist) fn release_recording_epoch(&mut self) {
+        if let Some(epoch) = self.recording_epoch.take()
+            && let Some(ref timeline) = self.device_timeline
+        {
+            timeline.release_recording_epoch(epoch);
+        }
+    }
+
+    pub(in crate::cmdlist) fn transition_recording_epoch_to_submitted(
+        &mut self,
+        reaper: &Arc<crate::queue::ScratchBufferReaper>,
+        ticket: u64,
+    ) {
+        if let Some(epoch) = self.recording_epoch.take()
+            && let Some(ref timeline) = self.device_timeline
+        {
+            timeline.transition_epoch_to_submitted(epoch, reaper, ticket);
+        }
+    }
+
+    pub(in crate::cmdlist) fn active_segment_id_pinned(&mut self) -> Option<CommandListId> {
+        if self.closed {
+            return None;
+        }
+        let id = self.segments.last()?.id;
+        self.ensure_recording_epoch();
+        Some(id)
+    }
+
+    pub(in crate::cmdlist) fn record_err_for(&mut self, op: &'static str, res: GpuResult<()>) {
+        if let Err(e) = res {
+            if self.last_error.is_none() {
+                self.last_error = Some(e);
+                self.last_error_op = Some(op);
+            }
+        }
+    }
+
+    pub(in crate::cmdlist) fn record_err(&mut self, res: GpuResult<()>) {
+        if let Err(e) = res {
+            if self.last_error.is_none() {
+                self.last_error = Some(e);
+            }
+        }
+    }
+
+    pub(in crate::cmdlist) fn push_replay_op(&mut self, op: ReplayOp) {
+        if let Some(seg) = self.segments.last_mut() {
+            seg.replay_ops.push(op);
+        }
+    }
+
+    pub(in crate::cmdlist) fn record_frame_inspect_skip(
+        &mut self,
+        class: &'static str,
+        pso_ordinal: Option<u64>,
+        reason: &'static str,
+    ) {
+        let local_pass_index = if self.in_pass {
+            let pass_count = self
+                .segments
+                .iter()
+                .flat_map(|s| s.replay_ops.iter())
+                .filter(|op| matches!(op, ReplayOp::BeginRenderPass { .. }))
+                .count();
+            pass_count
+                .checked_sub(1)
+                .and_then(|n| u32::try_from(n).ok())
+        } else {
+            None
+        };
+        if self.local_skip_events.len() < 4096 {
+            let replay_op_index = u32::try_from(
+                self.segments
+                    .iter()
+                    .map(|s| s.replay_ops.len())
+                    .sum::<usize>(),
+            )
+            .unwrap_or(u32::MAX);
+            // Compute skip guards run before `flush_compute_root` emits `SetDescriptorTable` ops,
+            // so the bound UAVs must be read from the live compute root state here.
+            let bound_uav_views = if class.ends_with("_dispatches") {
+                let mut bound: Vec<(&u32, &BoundTable)> = self.compute_root.tables.iter().collect();
+                bound.sort_unstable_by_key(|(param, _)| **param);
+                crate::frame_inspect::collect_bound_uav_views(
+                    bound
+                        .iter()
+                        .map(|(_, t)| (t.heap.as_ref(), t.ranges.as_slice())),
+                )
+            } else {
+                Vec::new()
+            };
+            self.local_skip_events
+                .push(crate::frame_inspect::LocalSkipEvent {
+                    class,
+                    pso_ordinal,
+                    reason,
+                    local_pass_index,
+                    replay_op_index,
+                    bound_uav_views,
+                });
+        }
+    }
+
+    pub(in crate::cmdlist) fn record_op_for(
+        &mut self,
+        op_name: &'static str,
+        res: GpuResult<()>,
+        op: ReplayOp,
+    ) {
+        if res.is_ok() {
+            self.push_replay_op(op);
+        } else {
+            self.record_err_for(op_name, res);
+        }
+    }
+
+    pub(in crate::cmdlist) fn record_op(&mut self, res: GpuResult<()>, op: ReplayOp) {
+        let op_name = op.op_name();
+        self.record_op_for(op_name, res, op);
+    }
+
+    pub(in crate::cmdlist) fn flush_graphics_root(
+        &mut self,
+        host: &Arc<dyn HostGpu>,
+        cmd: CommandListId,
+    ) -> Result<(), &'static str> {
+        if self.graphics_pso.is_none() {
+            return Err("no_graphics_pipeline");
+        }
+        if !self.graphics_root.dirty {
+            return Ok(());
+        }
+        let pso_ordinal = if crate::trace::d3d12_trace_enabled() {
+            self.bound_graphics_variant
+                .and_then(|id| crate::frame_inspect::lookup_graphics_pso_ordinal(host, id))
+        } else {
+            None
+        };
+        let mut ops = Vec::new();
+        let res = self.graphics_root.replay_with_bound_tables(
+            &**host,
+            cmd,
+            "graphics",
+            &mut ops,
+            Some(&mut self.bound_table_ranges),
+            pso_ordinal,
+        );
+        if let Some(seg) = self.segments.last_mut() {
+            seg.replay_ops.extend(ops);
+        }
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                self.record_err_for("FlushGraphicsRoot", Err(e));
+                Err(reason)
+            }
+        }
+    }
+
+    pub(in crate::cmdlist) fn flush_compute_root(
+        &mut self,
+        host: &Arc<dyn HostGpu>,
+        cmd: CommandListId,
+    ) -> Result<(), &'static str> {
+        if self.compute_pso.is_none() {
+            return Err("no_compute_pipeline");
+        }
+        if !self.compute_root.dirty {
+            return Ok(());
+        }
+        let pso_ordinal = if crate::trace::d3d12_trace_enabled() {
+            self.compute_pso
+                .as_ref()
+                .and_then(|p| crate::frame_inspect::lookup_compute_pso_ordinal(host, p.id()))
+        } else {
+            None
+        };
+        let mut ops = Vec::new();
+        let res = self.compute_root.replay_with_bound_tables(
+            &**host,
+            cmd,
+            "compute",
+            &mut ops,
+            Some(&mut self.bound_table_ranges),
+            pso_ordinal,
+        );
+        if let Some(seg) = self.segments.last_mut() {
+            seg.replay_ops.extend(ops);
+        }
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                self.record_err_for("FlushComputeRoot", Err(e));
+                Err(reason)
+            }
+        }
+    }
+
+    /// Bind the variant of the current graphics PSO for the effective topology.
+    ///
+    /// Returns `false` when deferred host materialization failed (the error is latched and the
+    /// PSO binding is dropped), so callers can fail closed instead of drawing without a pipeline.
+    pub(in crate::cmdlist) fn ensure_graphics_variant(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+    ) -> bool {
+        let Some(bound) = &self.graphics_pso else {
+            return true;
+        };
+        match bound {
+            BoundGraphicsPso::Vertex(tmpl) => {
+                let wanted_topo = self.topology.unwrap_or(tmpl.base_topology);
+                // Lock hierarchy: the (per-command-list) recording mutex is held by the caller
+                // here, then the template's single-flight cache (leaf locks only). The
+                // materializing leader never takes any recording lock, so this wait cannot
+                // deadlock. Base variants are already materialized at `SetPipelineState` (outside
+                // the recording lock); only topology-override variants can compile here.
+                match tmpl.get_or_create(host, wanted_topo) {
+                    Ok(pipe_id) => {
+                        tmpl.note_bound();
+                        if let Some(meta) = tmpl.resolved_meta() {
+                            self.graphics_pso_uses_unrooted_bda = meta.uses_unrooted_bda;
+                            self.graphics_pso_uses_unbounded_psb_bitcast =
+                                meta.uses_unbounded_psb_bitcast;
+                        }
+                        if self.bound_graphics_variant != Some(pipe_id) {
+                            let r = host.bind_graphics_pipeline(cmd, pipe_id);
+                            if r.is_ok() {
+                                self.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
+                                self.bound_graphics_variant = Some(pipe_id);
+                                self.graphics_root.dirty = true;
+                            } else {
+                                self.record_err_for("SetPipelineState", r);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.fail_deferred_graphics_bind(PsoTraceStage::Vertex, e);
+                        return false;
+                    }
+                }
+            }
+            BoundGraphicsPso::Mesh(mesh) => {
+                // Already materialized at `SetPipelineState`; a hit here never compiles. Should
+                // it ever have to (no host handle yet), the single-flight leader still takes no
+                // recording lock, so waiting here cannot deadlock.
+                match mesh.get_or_create(host) {
+                    Ok(pipe_id) => {
+                        mesh.note_bound();
+                        if self.bound_graphics_variant != Some(pipe_id) {
+                            let r = host.bind_graphics_pipeline(cmd, pipe_id);
+                            if r.is_ok() {
+                                self.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
+                                self.bound_graphics_variant = Some(pipe_id);
+                                self.graphics_root.dirty = true;
+                            } else {
+                                self.record_err_for("SetPipelineState", r);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.fail_deferred_graphics_bind(PsoTraceStage::Mesh, e);
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Handle a failed deferred graphics/mesh host materialization at bind time (the failure was
+    /// already counted and traced by the template when it was fresh).
+    ///
+    /// Windows-origin lists fail closed: the error is latched for Close(). Xbox-origin lists
+    /// mirror the eager Unavailable PSO fallback instead (draws skip, Close() stays S_OK,
+    /// a later valid PSO bind works). Either way the previous binding is dropped so no draw can
+    /// run a stale pipeline.
+    pub(in crate::cmdlist) fn fail_deferred_graphics_bind(
+        &mut self,
+        stage: PsoTraceStage,
+        err: GpuError,
+    ) {
+        if self.is_xbox {
+            self.apply_unavailable_pso(UnavailablePsoInfo {
+                stage,
+                ordinal: None,
+                reason: crate::trace::classify_host_pipeline_error(&err),
+            });
+        } else {
+            self.record_err_for("SetPipelineState", Err(err));
+            self.graphics_pso = None;
+            self.bound_graphics_variant = None;
+        }
+    }
+
+    /// Xbox-origin counterpart of [Self::fail_deferred_graphics_bind] for compute.
+    pub(in crate::cmdlist) fn fail_deferred_compute_bind(&mut self, err: GpuError) {
+        if self.is_xbox {
+            self.apply_unavailable_pso(UnavailablePsoInfo {
+                stage: PsoTraceStage::Compute,
+                ordinal: None,
+                reason: crate::trace::classify_host_pipeline_error(&err),
+            });
+        } else {
+            self.record_err_for("SetPipelineState", Err(err));
+            self.compute_pso = None;
+            self.compute_workgroup_size = [1, 1, 1];
+            self.compute_pso_uses_unrooted_bda = false;
+            self.compute_pso_uses_unbounded_psb_bitcast = false;
+            self.compute_root.pso_params = None;
+        }
+    }
+
+    /// Bind an Unavailable PSO: remember why it is unavailable (so draws/dispatches skip) and
+    /// drop the previous live binding of the matching phase.
+    pub(in crate::cmdlist) fn apply_unavailable_pso(&mut self, info: UnavailablePsoInfo) {
+        match info.stage {
+            PsoTraceStage::Compute => {
+                self.unavailable_compute_pso = Some(info);
+                self.compute_pso = None;
+                self.compute_workgroup_size = [1, 1, 1];
+                self.compute_pso_uses_unrooted_bda = false;
+                self.compute_pso_uses_unbounded_psb_bitcast = false;
+                self.compute_root.pso_params = None;
+            }
+            PsoTraceStage::Vertex | PsoTraceStage::Pixel | PsoTraceStage::Mesh => {
+                self.unavailable_graphics_pso = Some(info);
+                self.graphics_pso = None;
+                self.graphics_pso_uses_unrooted_bda = false;
+                self.graphics_pso_uses_unbounded_psb_bitcast = false;
+                self.graphics_root.pso_params = None;
+                self.bound_graphics_variant = None;
+            }
+        }
+    }
+
+    fn replay_dynamic_om_state(&mut self, host: &dyn HostGpu, cmd: CommandListId) {
+        let features = host.features();
+        if let Some(f) = self.blend_factor
+            && features.blend_factor
+        {
+            let r = host.set_blend_factor(cmd, f);
+            self.record_op(r, ReplayOp::SetBlendFactor(f));
+        }
+        if let Some(s) = self.stencil_ref
+            && features.stencil_reference
+        {
+            let r = host.set_stencil_reference(cmd, s);
+            self.record_op(r, ReplayOp::SetStencilReference(s));
+        }
+        if let Some((min_depth, max_depth)) = self.depth_bounds
+            && features.depth_bounds
+        {
+            let r = host.set_depth_bounds(cmd, min_depth, max_depth);
+            self.record_op(r, ReplayOp::SetDepthBounds(min_depth, max_depth));
+        }
+    }
+
+    pub(in crate::cmdlist) fn ensure_segment_kind(
+        &mut self,
+        host: &dyn HostGpu,
+        wanted: CommandListKind,
+    ) -> Option<CommandListId> {
+        if self.closed {
+            return None;
+        }
+        self.ensure_recording_epoch();
+        if let Some(seg) = self.segments.last() {
+            if seg.kind == wanted && !seg.ended {
+                return Some(seg.id);
+            }
+        }
+        // End current pass and current segment if switching kind on a DIRECT list.
+        if self.in_pass {
+            if let Some(seg) = self.segments.last() {
+                let r = host.end_render_pass(seg.id);
+                self.record_op(r, ReplayOp::EndRenderPass);
+            }
+            self.in_pass = false;
+        }
+        if let Some(seg) = self.segments.last_mut() {
+            if !seg.ended {
+                let seg_id = seg.id;
+                seg.ended = true;
+                let r = host.end_command_list(seg_id);
+                self.record_err_for("EndCommandList", r);
+            }
+        }
+        match host.create_command_list(wanted) {
+            Ok(id) => {
+                if let Err(e) = host.begin_command_list(id) {
+                    self.record_err_for("BeginCommandList", Err(e));
+                    host.destroy_command_list(id);
+                    return None;
+                }
+                self.segments.push(Segment {
+                    id,
+                    kind: wanted,
+                    ended: false,
+                    dispatch_count: 0,
+                    replay_ops: Vec::new(),
+                });
+                // Replay retained state onto the newly created segment.
+                if !self.descriptor_heaps.is_empty() && host.features().descriptor_heap_roots {
+                    let heaps = self.descriptor_heap_ids();
+                    let r = host.set_descriptor_heaps(id, &heaps);
+                    if r.is_ok() {
+                        self.push_replay_op(ReplayOp::SetDescriptorHeaps(heaps));
+                    } else {
+                        self.record_err_for("SetDescriptorHeaps", r);
+                    }
+                }
+                match wanted {
+                    CommandListKind::Compute => {
+                        if let Some(pso) = self.compute_pso.as_ref() {
+                            let pso_id = pso.id();
+                            let r = host.bind_compute_pipeline(id, pso_id);
+                            self.record_op(r, ReplayOp::BindComputePipeline(pso_id));
+                        }
+                        self.compute_root.dirty = true;
+                    }
+                    CommandListKind::Graphics => {
+                        self.bound_graphics_variant = None;
+                        self.ensure_graphics_variant(host, id);
+                        self.graphics_root.dirty = true;
+                        if !self.viewports.is_empty() {
+                            let r = host.set_viewports(id, &self.viewports);
+                            if r.is_ok() {
+                                let vps = self.viewports.clone();
+                                self.push_replay_op(ReplayOp::SetViewports(vps));
+                            } else {
+                                self.record_err_for("RSSetViewports", r);
+                            }
+                        }
+                        if !self.scissors.is_empty() {
+                            let r = host.set_scissors(id, &self.scissors);
+                            if r.is_ok() {
+                                let scs = self.scissors.clone();
+                                self.push_replay_op(ReplayOp::SetScissors(scs));
+                            } else {
+                                self.record_err_for("RSSetScissorRects", r);
+                            }
+                        }
+                        self.replay_dynamic_om_state(host, id);
+                        let mut vb_err = None;
+                        let mut ok_vbs = Vec::new();
+                        for (slot, views) in &self.vertex_buffers {
+                            match host.set_vertex_buffers(id, *slot, views) {
+                                Ok(()) => ok_vbs.push(ReplayOp::SetVertexBuffers {
+                                    first_slot: *slot,
+                                    views: views.clone(),
+                                }),
+                                Err(e) => {
+                                    vb_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(seg) = self.segments.last_mut() {
+                            seg.replay_ops.extend(ok_vbs);
+                        }
+                        if let Some(e) = vb_err {
+                            self.record_err_for("IASetVertexBuffers", Err(e));
+                        }
+                        if let Some(ib) = self.index_buffer {
+                            let r = host.set_index_buffer(id, ib);
+                            self.record_op(r, ReplayOp::SetIndexBuffer(ib));
+                        }
+                    }
+                    CommandListKind::Copy => {}
+                }
+                Some(id)
+            }
+            Err(e) => {
+                self.record_err_for("CreateCommandList", Err(e));
+                None
+            }
+        }
+    }
+
+    /// End the active open `CommandListKind::Compute` segment and open a fresh `Compute` segment,
+    /// replaying descriptor heaps and the bound compute PSO and marking `compute_root.dirty = true`
+    /// so the next dispatch flushes root bindings onto the new segment.
+    pub(in crate::cmdlist) fn split_compute_segment(
+        &mut self,
+        host: &dyn HostGpu,
+    ) -> Option<CommandListId> {
+        if self.closed {
+            return None;
+        }
+        if let Some(seg) = self.segments.last_mut()
+            && seg.kind == CommandListKind::Compute
+            && !seg.ended
+        {
+            let seg_id = seg.id;
+            seg.ended = true;
+            let r = host.end_command_list(seg_id);
+            self.record_err_for("EndCommandList", r);
+        }
+        let next_id = self.ensure_segment_kind(host, CommandListKind::Compute)?;
+        self.has_split_compute_segments = true;
+        Some(next_id)
+    }
+
+    /// Return the active open `Compute` segment for a dispatch, splitting onto a fresh `Compute`
+    /// segment first if the current segment already reached [`COMPUTE_SEGMENT_MAX_DISPATCHES`].
+    pub(in crate::cmdlist) fn ensure_compute_segment_for_dispatch(
+        &mut self,
+        host: &dyn HostGpu,
+    ) -> Option<CommandListId> {
+        let needs_split = self.active_segment().is_some_and(|seg| {
+            seg.kind == CommandListKind::Compute
+                && !seg.ended
+                && seg.dispatch_count >= COMPUTE_SEGMENT_MAX_DISPATCHES
+        });
+        if needs_split {
+            self.split_compute_segment(host)
+        } else {
+            self.ensure_segment_kind(host, CommandListKind::Compute)
+        }
+    }
+
+    /// Increment the recorded dispatch counter on the active segment (saturating).
+    #[inline]
+    pub(in crate::cmdlist) fn increment_active_segment_dispatch_count(&mut self) {
+        if let Some(seg) = self.segments.last_mut() {
+            seg.dispatch_count = seg.dispatch_count.saturating_add(1);
+        }
+    }
+
+    pub(in crate::cmdlist) fn end_pass_if_active(&mut self, host: &dyn HostGpu) {
+        if self.in_pass {
+            if let Some(seg) = self.active_segment() {
+                let r = host.end_render_pass(seg.id);
+                self.record_op(r, ReplayOp::EndRenderPass);
+            }
+            self.in_pass = false;
+        }
+    }
+
+    pub(in crate::cmdlist) fn ensure_pass_open(
+        &mut self,
+        host: &dyn HostGpu,
+    ) -> Option<CommandListId> {
+        let cmd = self.ensure_segment_kind(host, CommandListKind::Graphics)?;
+        if !self.ensure_graphics_variant(host, cmd) {
+            // Deferred materialization failed: fail closed, never draw with a stale pipeline.
+            return None;
+        }
+        if !self.in_pass {
+            if self.bound_rtvs.is_empty() && self.bound_dsv.is_none() {
+                return Some(cmd);
+            }
+            let colors: Vec<ColorAttachment> = self
+                .bound_rtvs
+                .iter()
+                .map(|&v| ColorAttachment::load(v))
+                .collect();
+            let depth = self.bound_dsv.map(|v| DepthAttachment {
+                view: v,
+                depth_load: LoadOp::Load,
+                depth_store: StoreOp::Store,
+                stencil_load: LoadOp::Load,
+                stencil_store: StoreOp::Store,
+                clear_depth: 0.0,
+                clear_stencil: 0,
+                read_only: false,
+                stencil_read_only: None,
+            });
+            let mut desc = RenderPassDesc::color(&colors);
+            if let Some(d) = depth {
+                desc = desc.with_depth(d);
+            }
+            if let Err(e) = host.begin_render_pass(cmd, &desc) {
+                self.record_err_for("BeginRenderPass", Err(e));
+                return None;
+            }
+            self.push_replay_op(ReplayOp::BeginRenderPass {
+                colors,
+                depth,
+                area: None,
+            });
+            self.in_pass = true;
+            // Re-apply dynamic viewport/scissor state inside the newly opened render pass.
+            if !self.viewports.is_empty() {
+                let r = host.set_viewports(cmd, &self.viewports);
+                if r.is_ok() {
+                    let vps = self.viewports.clone();
+                    self.push_replay_op(ReplayOp::SetViewports(vps));
+                } else {
+                    self.record_err_for("RSSetViewports", r);
+                }
+            }
+            if !self.scissors.is_empty() {
+                let r = host.set_scissors(cmd, &self.scissors);
+                if r.is_ok() {
+                    let scs = self.scissors.clone();
+                    self.push_replay_op(ReplayOp::SetScissors(scs));
+                } else {
+                    self.record_err_for("RSSetScissorRects", r);
+                }
+            }
+            self.replay_dynamic_om_state(host, cmd);
+        }
+        Some(cmd)
+    }
+}

@@ -1,0 +1,1048 @@
+//! Command-list recording state, segments, replay log, and lazy root flushing.
+
+mod draw_dispatch;
+mod state;
+
+use crate::heap::{CpuDescriptorSlot, HeapEntry};
+use crate::host_handle::{OwnedComputePipeline, OwnedDescriptorHeap, OwnedRootSignature};
+use crate::pipeline::{GraphicsPipelineTemplate, UnavailablePsoInfo};
+use crate::resource::{ResourceInner, XboxTextureGuestBacking};
+use crate::root_sig::RootParamMeta;
+use crate::trace::d3d12_trace_enabled;
+use crate::types::{
+    D3D_PRIMITIVE_TOPOLOGY, D3D12_COMMAND_LIST_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW,
+};
+use gantry_host_api::command::{
+    Barrier, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, ColorAttachment,
+    CommandListKind, DepthAttachment, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs,
+    IndexBufferView, IndirectArgs, Rect, RenderPassDesc, RootConstants, RootDescriptor,
+    ScissorRect, TextureCopy, TextureResolve, VertexBufferView, Viewport,
+};
+use gantry_host_api::descriptor::{
+    BufferView, Descriptor, DescriptorKind, DescriptorRange, SamplerDesc,
+};
+use gantry_host_api::pipeline::PrimitiveTopology;
+use gantry_host_api::resource::{GpuAddress, ResourceState, SubresourceRange};
+use gantry_host_api::{
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, GpuError, GpuResult,
+    GraphicsPipelineId, HostGpu, TextureId, TextureViewId,
+};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+
+use super::queries::PendingQueryResolve;
+use super::readback::PendingB4g4r4a4Readback;
+
+/// Owned replay record for one `HostGpu` command-list recording call.
+///
+/// Replayed onto a fresh one-shot [`CommandListId`] only when a closed D3D12 command list is
+/// resubmitted (or appears more than once in the same `ExecuteCommandLists` batch), keeping the
+/// first submit zero-overhead.
+#[derive(Clone, Debug)]
+pub(crate) enum ReplayOp {
+    Barriers(Vec<Barrier>),
+    CopyBuffer(BufferCopy),
+    CopyTexture(TextureCopy),
+    CopyBufferToTexture(BufferTextureCopy),
+    CopyTextureToBuffer(BufferTextureCopy),
+    FillBuffer(BufferFill),
+    ClearColorTexture {
+        texture: TextureId,
+        subresource: SubresourceRange,
+        color: ClearColor,
+    },
+    ClearRenderTarget {
+        view: TextureViewId,
+        color: [f32; 4],
+    },
+    ClearDepthStencil {
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    },
+    ClearDepthStencilPlanes {
+        view: TextureViewId,
+        depth: Option<f32>,
+        stencil: Option<u8>,
+    },
+    ResolveTexture(TextureResolve),
+    BeginRenderPass {
+        colors: Vec<ColorAttachment>,
+        depth: Option<DepthAttachment>,
+        area: Option<Rect>,
+    },
+    EndRenderPass,
+    SetDescriptorHeaps(Vec<DescriptorHeapId>),
+    BindGraphicsPipeline(GraphicsPipelineId),
+    BindComputePipeline(ComputePipelineId),
+    SetRootConstants {
+        parameter: u32,
+        data: Vec<u32>,
+    },
+    SetRootDescriptor(RootDescriptor),
+    SetDescriptorTable {
+        parameter: u32,
+        ranges: Vec<DescriptorRange>,
+    },
+    SetViewports(Vec<Viewport>),
+    SetScissors(Vec<ScissorRect>),
+    SetBlendFactor([f32; 4]),
+    SetStencilReference(u32),
+    SetDepthBounds(f32, f32),
+    SetVertexBuffers {
+        first_slot: u32,
+        views: Vec<VertexBufferView>,
+    },
+    SetIndexBuffer(IndexBufferView),
+    Draw(DrawArgs),
+    DrawIndexed(DrawIndexedArgs),
+    Dispatch(DispatchArgs),
+    DrawIndirect(IndirectArgs),
+    DrawIndexedIndirect(IndirectArgs),
+    DispatchIndirect(GpuAddress),
+    DispatchIndirectEx(IndirectArgs),
+    DrawMeshTasks(DispatchArgs),
+    DrawMeshTasksIndirect(IndirectArgs),
+}
+
+impl ReplayOp {
+    /// Privacy-safe static command-list operation name for first-error attribution.
+    pub(super) const fn op_name(&self) -> &'static str {
+        match self {
+            ReplayOp::Barriers(_) => "ResourceBarrier",
+            ReplayOp::CopyBuffer(_) => "CopyBuffer",
+            ReplayOp::CopyTexture(_) => "CopyTexture",
+            ReplayOp::CopyBufferToTexture(_) => "CopyBufferToTexture",
+            ReplayOp::CopyTextureToBuffer(_) => "CopyTextureToBuffer",
+            ReplayOp::FillBuffer(_) => "FillBuffer",
+            ReplayOp::ClearColorTexture { .. } => "ClearUnorderedAccessView",
+            ReplayOp::ClearRenderTarget { .. } => "ClearRenderTargetView",
+            ReplayOp::ClearDepthStencil { .. } | ReplayOp::ClearDepthStencilPlanes { .. } => {
+                "ClearDepthStencilView"
+            }
+            ReplayOp::ResolveTexture(_) => "ResolveSubresource",
+            ReplayOp::BeginRenderPass { .. } => "BeginRenderPass",
+            ReplayOp::EndRenderPass => "EndRenderPass",
+            ReplayOp::SetDescriptorHeaps(_) => "SetDescriptorHeaps",
+            ReplayOp::BindGraphicsPipeline(_) | ReplayOp::BindComputePipeline(_) => {
+                "SetPipelineState"
+            }
+            ReplayOp::SetRootConstants { .. } => "SetRootConstants",
+            ReplayOp::SetRootDescriptor(_) => "SetRootDescriptor",
+            ReplayOp::SetDescriptorTable { .. } => "SetDescriptorTable",
+            ReplayOp::SetViewports(_) => "RSSetViewports",
+            ReplayOp::SetScissors(_) => "RSSetScissorRects",
+            ReplayOp::SetBlendFactor(_) => "OMSetBlendFactor",
+            ReplayOp::SetStencilReference(_) => "OMSetStencilRef",
+            ReplayOp::SetDepthBounds(_, _) => "OMSetDepthBounds",
+            ReplayOp::SetVertexBuffers { .. } => "IASetVertexBuffers",
+            ReplayOp::SetIndexBuffer(_) => "IASetIndexBuffer",
+            ReplayOp::Draw(_) => "DrawInstanced",
+            ReplayOp::DrawIndexed(_) => "DrawIndexedInstanced",
+            ReplayOp::Dispatch(_) => "Dispatch",
+            ReplayOp::DrawIndirect(_)
+            | ReplayOp::DrawIndexedIndirect(_)
+            | ReplayOp::DispatchIndirect(_)
+            | ReplayOp::DispatchIndirectEx(_)
+            | ReplayOp::DrawMeshTasksIndirect(_) => "ExecuteIndirect",
+            ReplayOp::DrawMeshTasks(_) => "DrawMeshTasks",
+        }
+    }
+
+    pub(super) fn replay(&self, host: &dyn HostGpu, cmd: CommandListId) -> GpuResult<()> {
+        match self {
+            ReplayOp::Barriers(barriers) => host.barriers(cmd, barriers),
+            ReplayOp::CopyBuffer(copy) => host.copy_buffer(cmd, copy),
+            ReplayOp::CopyTexture(copy) => host.copy_texture(cmd, copy),
+            ReplayOp::CopyBufferToTexture(copy) => host.copy_buffer_to_texture(cmd, copy),
+            ReplayOp::CopyTextureToBuffer(copy) => host.copy_texture_to_buffer(cmd, copy),
+            ReplayOp::FillBuffer(fill) => host.fill_buffer(cmd, fill),
+            ReplayOp::ClearColorTexture {
+                texture,
+                subresource,
+                color,
+            } => host.clear_color_texture(cmd, *texture, *subresource, *color),
+            ReplayOp::ClearRenderTarget { view, color } => {
+                host.clear_render_target(cmd, *view, *color)
+            }
+            ReplayOp::ClearDepthStencil {
+                view,
+                depth,
+                stencil,
+            } => host.clear_depth_stencil(cmd, *view, *depth, *stencil),
+            ReplayOp::ClearDepthStencilPlanes {
+                view,
+                depth,
+                stencil,
+            } => host.clear_depth_stencil_planes(cmd, *view, *depth, *stencil),
+            ReplayOp::ResolveTexture(resolve) => host.resolve_texture(cmd, resolve),
+            ReplayOp::BeginRenderPass {
+                colors,
+                depth,
+                area,
+            } => {
+                let mut desc = RenderPassDesc::color(colors);
+                if let Some(d) = *depth {
+                    desc = desc.with_depth(d);
+                }
+                if let Some(r) = *area {
+                    desc = desc.in_area(r);
+                }
+                host.begin_render_pass(cmd, &desc)
+            }
+            ReplayOp::EndRenderPass => host.end_render_pass(cmd),
+            ReplayOp::SetDescriptorHeaps(heaps) => host.set_descriptor_heaps(cmd, heaps),
+            ReplayOp::BindGraphicsPipeline(pipe) => host.bind_graphics_pipeline(cmd, *pipe),
+            ReplayOp::BindComputePipeline(pipe) => host.bind_compute_pipeline(cmd, *pipe),
+            ReplayOp::SetRootConstants { parameter, data } => {
+                host.set_root_constants(cmd, RootConstants::new(*parameter, data))
+            }
+            ReplayOp::SetRootDescriptor(desc) => host.set_root_descriptor(cmd, *desc),
+            ReplayOp::SetDescriptorTable { parameter, ranges } => {
+                host.set_descriptor_table(cmd, DescriptorTable::new(*parameter, ranges))
+            }
+            ReplayOp::SetViewports(viewports) => host.set_viewports(cmd, viewports),
+            ReplayOp::SetScissors(scissors) => host.set_scissors(cmd, scissors),
+            ReplayOp::SetBlendFactor(factor) => host.set_blend_factor(cmd, *factor),
+            ReplayOp::SetStencilReference(reference) => host.set_stencil_reference(cmd, *reference),
+            ReplayOp::SetDepthBounds(min_depth, max_depth) => {
+                host.set_depth_bounds(cmd, *min_depth, *max_depth)
+            }
+            ReplayOp::SetVertexBuffers { first_slot, views } => {
+                host.set_vertex_buffers(cmd, *first_slot, views)
+            }
+            ReplayOp::SetIndexBuffer(view) => host.set_index_buffer(cmd, *view),
+            ReplayOp::Draw(args) => host.draw(cmd, *args),
+            ReplayOp::DrawIndexed(args) => host.draw_indexed(cmd, *args),
+            ReplayOp::Dispatch(args) => host.dispatch(cmd, *args),
+            ReplayOp::DrawIndirect(args) => host.draw_indirect(cmd, *args),
+            ReplayOp::DrawIndexedIndirect(args) => host.draw_indexed_indirect(cmd, *args),
+            ReplayOp::DispatchIndirect(address) => host.dispatch_indirect(cmd, *address),
+            ReplayOp::DispatchIndirectEx(args) => host.dispatch_indirect_ex(cmd, *args),
+            ReplayOp::DrawMeshTasks(args) => host.draw_mesh_tasks(cmd, *args),
+            ReplayOp::DrawMeshTasksIndirect(args) => host.draw_mesh_tasks_indirect(cmd, *args),
+        }
+    }
+}
+
+/// Process-wide cap on `NYXIA_TRACE_D3D12`-gated `cmdlist_resubmit` trace lines.
+const CMDLIST_RESUBMIT_TRACE_CAP: usize = 64;
+
+/// Process-wide counter for `cmdlist_resubmit` trace lines; touched only when trace is enabled.
+static CMDLIST_RESUBMIT_TRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn trace_cmdlist_resubmit(ops: usize, empty: bool, status: &str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if CMDLIST_RESUBMIT_TRACE_COUNT.load(Ordering::Relaxed) >= CMDLIST_RESUBMIT_TRACE_CAP {
+        return;
+    }
+    if CMDLIST_RESUBMIT_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= CMDLIST_RESUBMIT_TRACE_CAP {
+        return;
+    }
+    eprintln!("[nyxia-d3d12] cmdlist_resubmit ops={ops} empty={empty} status={status}");
+}
+
+/// Maximum compute dispatches recorded into one `CommandListKind::Compute` segment before
+/// splitting onto a fresh segment so chunked queue submission can insert WDDM preemption
+/// boundaries without CPU `wait_fence` stalls.
+pub(crate) const COMPUTE_SEGMENT_MAX_DISPATCHES: u32 = 128;
+
+pub(super) struct Segment {
+    pub(super) id: CommandListId,
+    pub(super) kind: CommandListKind,
+    pub(super) ended: bool,
+    pub(super) dispatch_count: u32,
+    pub(super) replay_ops: Vec<ReplayOp>,
+}
+
+const SPARSE_NULL_WRITE_CHUNK: usize = 4096;
+
+pub(super) struct BoundTable {
+    pub(super) heap: Arc<HeapEntry>,
+    pub(super) ranges: Vec<DescriptorRange>,
+}
+
+/// Lazily populate any still-`Empty` slots in `ranges` with a heap-type-appropriate null
+/// descriptor before passing the ranges to `host.set_descriptor_table`.
+///
+/// The read-locked fast path allocates nothing and issues no host calls when every slot in
+/// `ranges` is already populated. On the slow path the write lock is acquired and each slot is
+/// re-checked so concurrently populated descriptors are never overwritten.
+pub(super) fn ensure_table_ranges_written(
+    host: &dyn HostGpu,
+    heap: &HeapEntry,
+    ranges: &[DescriptorRange],
+) -> GpuResult<()> {
+    let Some(host_heap) = heap.host_heap_id() else {
+        return Ok(());
+    };
+    let null_desc = match heap.desc.ty {
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => Descriptor::Buffer(BufferView::raw(0, 0)),
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => Descriptor::Sampler(SamplerDesc::default()),
+        _ => return Ok(()),
+    };
+    let has_empty = {
+        let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+        let cap = (heap.desc.num_descriptors as usize).min(slots.len());
+        let mut found = false;
+        'scan: for range in ranges {
+            let start = range.first as usize;
+            let Some(end) = start.checked_add(range.count as usize) else {
+                continue;
+            };
+            if end > cap {
+                continue;
+            }
+            if slots[start..end]
+                .iter()
+                .any(|slot| matches!(slot, CpuDescriptorSlot::Empty))
+            {
+                found = true;
+                break 'scan;
+            }
+        }
+        found
+    };
+    if !has_empty {
+        return Ok(());
+    }
+
+    let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
+    let cap = (heap.desc.num_descriptors as usize).min(slots.len());
+    let mut nulls: Vec<Descriptor> = Vec::new();
+    for range in ranges {
+        let start = range.first as usize;
+        let Some(end) = start.checked_add(range.count as usize) else {
+            continue;
+        };
+        if end > cap {
+            continue;
+        }
+        let mut idx = start;
+        while idx < end {
+            if !matches!(slots[idx], CpuDescriptorSlot::Empty) {
+                idx += 1;
+                continue;
+            }
+            let run_start = idx;
+            while idx < end && matches!(slots[idx], CpuDescriptorSlot::Empty) {
+                idx += 1;
+            }
+            let mut cursor = run_start;
+            while cursor < idx {
+                let chunk_len = (idx - cursor).min(SPARSE_NULL_WRITE_CHUNK);
+                if nulls.len() < chunk_len {
+                    nulls.resize(chunk_len, null_desc);
+                }
+                let chunk_start_u32 = cursor as u32;
+                let chunk_len_u32 = chunk_len as u32;
+                host.write_descriptors(host_heap, chunk_start_u32, &nulls[..chunk_len])?;
+                host.descriptors_written(DescriptorRange::new(
+                    host_heap,
+                    chunk_start_u32,
+                    chunk_len_u32,
+                ));
+                for slot in &mut slots[cursor..cursor + chunk_len] {
+                    *slot = CpuDescriptorSlot::Shader(null_desc);
+                }
+                cursor += chunk_len;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn heap_kind_token(heap_ty: u32) -> &'static str {
+    match heap_ty {
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => "cbv_srv_uav",
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => "sampler",
+        _ => "other",
+    }
+}
+
+fn pso_param_table_diag(
+    pso_params: Option<&[RootParamMeta]>,
+    param: u32,
+) -> (Option<&'static str>, Option<usize>, Option<u64>) {
+    let Some(meta) = pso_params.and_then(|ps| ps.get(param as usize)) else {
+        return (None, None, None);
+    };
+    match meta {
+        RootParamMeta::Constants { .. } => (Some("constants"), None, None),
+        RootParamMeta::Cbv { .. } => (Some("cbv"), None, None),
+        RootParamMeta::Srv { .. } => (Some("srv"), None, None),
+        RootParamMeta::Uav { .. } => (Some("uav"), None, None),
+        RootParamMeta::ResourceHeap => (Some("res_heap"), None, None),
+        RootParamMeta::SamplerHeap => (Some("smp_heap"), None, None),
+        RootParamMeta::Table { ranges, .. } => {
+            let host_ranges = crate::root_sig::coalesce_host_table_ranges(ranges);
+            let total_descs: u64 = host_ranges
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(u64::from(r.count)));
+            let kind = if host_ranges.is_empty() {
+                "empty_table"
+            } else if host_ranges
+                .iter()
+                .all(|r| r.kind == DescriptorKind::Sampler)
+            {
+                "sampler_table"
+            } else if host_ranges
+                .iter()
+                .all(|r| r.kind != DescriptorKind::Sampler)
+            {
+                "cbv_srv_uav_table"
+            } else {
+                "mixed_table"
+            };
+            (Some(kind), Some(host_ranges.len()), Some(total_descs))
+        }
+    }
+}
+
+/// Privacy-safe bounded scan of descriptor-slot kinds inside a failing table range.
+///
+/// Called only when `d3d12_trace_enabled()` is true and a root-table flush fails. Counts slot
+/// kinds and records the table-relative index of the first texture or storage-texture slot; never
+/// inspects or emits absolute addresses.
+fn scan_table_slot_summary(
+    heap: &HeapEntry,
+    ranges: &[DescriptorRange],
+) -> (u32, u32, u32, u32, u32, Option<u32>) {
+    const MAX_SCAN: usize = 4096;
+    let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+    let mut empty = 0u32;
+    let mut buffer = 0u32;
+    let mut tex = 0u32;
+    let mut storage_tex = 0u32;
+    let mut sampler = 0u32;
+    let mut first_tex_slot: Option<u32> = None;
+    let mut budget = MAX_SCAN;
+    let mut table_slot = 0u32;
+    for r in ranges {
+        if budget == 0 {
+            break;
+        }
+        let start = r.first as usize;
+        let want = (r.count as usize).min(budget);
+        let end = start.saturating_add(want).min(slots.len());
+        if start < end {
+            for (i, slot) in slots[start..end].iter().enumerate() {
+                let rel = table_slot.saturating_add(i as u32);
+                match slot {
+                    CpuDescriptorSlot::Empty => empty = empty.saturating_add(1),
+                    CpuDescriptorSlot::Shader(Descriptor::Buffer(_)) => {
+                        buffer = buffer.saturating_add(1);
+                    }
+                    CpuDescriptorSlot::Shader(Descriptor::Texture(_)) => {
+                        tex = tex.saturating_add(1);
+                        if first_tex_slot.is_none() {
+                            first_tex_slot = Some(rel);
+                        }
+                    }
+                    CpuDescriptorSlot::Shader(Descriptor::StorageTexture(_)) => {
+                        storage_tex = storage_tex.saturating_add(1);
+                        if first_tex_slot.is_none() {
+                            first_tex_slot = Some(rel);
+                        }
+                    }
+                    CpuDescriptorSlot::Shader(
+                        Descriptor::Sampler(_) | Descriptor::SamplerEx(_),
+                    ) => {
+                        sampler = sampler.saturating_add(1);
+                    }
+                    _ => {}
+                }
+            }
+            budget -= end - start;
+        }
+        table_slot = table_slot.saturating_add(r.count);
+    }
+    (empty, buffer, tex, storage_tex, sampler, first_tex_slot)
+}
+
+#[derive(Default)]
+pub(super) struct PhaseRootState {
+    pub(super) bound: bool,
+    pub(super) params: Vec<RootParamMeta>,
+    /// Root-signature parameters from the currently bound PSO for this phase, when known.
+    ///
+    /// Preserved across `Set*RootSignature` (`clear`), cleared on `Reset`, `ClearState`, or
+    /// binding an unavailable PSO (`clear_all` / `pso_params = None`).
+    pub(super) pso_params: Option<Arc<Vec<RootParamMeta>>>,
+    pub(super) constants: HashMap<u32, Vec<u32>>,
+    pub(super) descriptors: HashMap<u32, (u64, u64)>,
+    pub(super) tables: HashMap<u32, BoundTable>,
+    pub(super) dirty: bool,
+}
+
+impl PhaseRootState {
+    pub(super) fn clear(&mut self) {
+        self.bound = false;
+        self.params.clear();
+        self.constants.clear();
+        self.descriptors.clear();
+        self.tables.clear();
+        self.dirty = false;
+    }
+
+    pub(super) fn clear_all(&mut self) {
+        self.clear();
+        self.pso_params = None;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn replay(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        phase_name: &'static str,
+        replay_ops: &mut Vec<ReplayOp>,
+    ) -> GpuResult<()> {
+        self.replay_with_bound_tables(host, cmd, phase_name, replay_ops, None, None)
+    }
+
+    pub(super) fn replay_with_bound_tables(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        phase_name: &'static str,
+        replay_ops: &mut Vec<ReplayOp>,
+        mut bound_table_ranges: Option<&mut Vec<(Arc<HeapEntry>, u32, u32)>>,
+        pso_ordinal: Option<u64>,
+    ) -> GpuResult<()> {
+        let mut first_err: Option<gantry_host_api::GpuError> = None;
+        for (&param, words) in &self.constants {
+            match host.set_root_constants(cmd, RootConstants::new(param, words)) {
+                Ok(()) => replay_ops.push(ReplayOp::SetRootConstants {
+                    parameter: param,
+                    data: words.clone(),
+                }),
+                Err(e) => {
+                    crate::trace::trace_cmdlist_root_flush_err(
+                        phase_name,
+                        "constants",
+                        param,
+                        crate::trace::classify_host_pipeline_error(&e),
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        for (&param, &(address, size)) in &self.descriptors {
+            let desc = RootDescriptor {
+                parameter: param,
+                address,
+                size,
+            };
+            match host.set_root_descriptor(cmd, desc) {
+                Ok(()) => replay_ops.push(ReplayOp::SetRootDescriptor(desc)),
+                Err(e) => {
+                    crate::trace::trace_cmdlist_root_flush_err(
+                        phase_name,
+                        "descriptor",
+                        param,
+                        crate::trace::classify_host_pipeline_error(&e),
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        let pso_params = self.pso_params.as_deref().map(Vec::as_slice);
+        for (&param, bound) in &self.tables {
+            let effective_ranges: Cow<'_, [DescriptorRange]> = if let Some(RootParamMeta::Table {
+                ranges: pso_ranges,
+                ..
+            }) =
+                pso_params.and_then(|ps| ps.get(param as usize))
+                && let (Some(host_heap), Some(first_range)) =
+                    (bound.heap.host_heap_id(), bound.ranges.first())
+                && let Some(adapted) = super::roots::build_table_descriptor_ranges(
+                    host_heap,
+                    bound.heap.desc.ty,
+                    bound.heap.desc.num_descriptors,
+                    first_range.first,
+                    pso_ranges,
+                ) {
+                if adapted == bound.ranges {
+                    Cow::Borrowed(&bound.ranges)
+                } else {
+                    if let Some(tracked) = bound_table_ranges.as_deref_mut()
+                        && !tracked.is_empty()
+                    {
+                        for range in &adapted {
+                            if !tracked.iter().any(|(h, s, c)| {
+                                Arc::ptr_eq(h, &bound.heap)
+                                    && *s == range.first
+                                    && *c == range.count
+                            }) {
+                                tracked.push((Arc::clone(&bound.heap), range.first, range.count));
+                            }
+                        }
+                    }
+                    Cow::Owned(adapted)
+                }
+            } else {
+                Cow::Borrowed(&bound.ranges)
+            };
+            let emit_table_err = |e: &gantry_host_api::GpuError| {
+                if !crate::trace::d3d12_trace_enabled() {
+                    return;
+                }
+                let bound_descs: u64 = effective_ranges
+                    .iter()
+                    .fold(0u64, |acc, r| acc.saturating_add(u64::from(r.count)));
+                let (pso_kind, pso_ranges, pso_descs) = pso_param_table_diag(pso_params, param);
+                let (
+                    empty_slots,
+                    buffer_slots,
+                    tex_slots,
+                    storage_tex_slots,
+                    sampler_slots,
+                    first_tex_slot,
+                ) = scan_table_slot_summary(&bound.heap, effective_ranges.as_ref());
+                let diag = crate::trace::RootFlushTableDiag {
+                    heap_kind: heap_kind_token(bound.heap.desc.ty),
+                    bound_ranges: effective_ranges.len(),
+                    bound_descs,
+                    pso_kind,
+                    pso_ranges,
+                    pso_descs,
+                    pso_ordinal,
+                    empty_slots,
+                    buffer_slots,
+                    tex_slots,
+                    storage_tex_slots,
+                    sampler_slots,
+                    first_tex_slot,
+                };
+                crate::trace::trace_cmdlist_root_flush_table_err(
+                    phase_name,
+                    param,
+                    crate::trace::classify_host_pipeline_error(e),
+                    &diag,
+                );
+            };
+            if let Err(e) =
+                ensure_table_ranges_written(host, &bound.heap, effective_ranges.as_ref())
+            {
+                emit_table_err(&e);
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                continue;
+            }
+            match host
+                .set_descriptor_table(cmd, DescriptorTable::new(param, effective_ranges.as_ref()))
+            {
+                Ok(()) => replay_ops.push(ReplayOp::SetDescriptorTable {
+                    parameter: param,
+                    ranges: effective_ranges.into_owned(),
+                }),
+                Err(e) => {
+                    emit_table_err(&e);
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => {
+                self.dirty = false;
+                Ok(())
+            }
+        }
+    }
+}
+/// Deferred bottom-of-pipe guest-memory store recorded on Xbox command-list slots 71 and 72.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingBottomOfPipeWrite {
+    /// Atomic 32-bit `Release` store (`Write32BitValueBottomOfPipeX`, slot 71).
+    U32 { address: u64, value: u32 },
+    /// Atomic 64-bit `Release` store (`Write64BitValueBottomOfPipeX`, slot 72).
+    U64 { address: u64, value: u64 },
+}
+/// Deferred guest-UMA memory-to-memory copy recorded via Xbox slot 62 (`CopyMemoryToMemoryX`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingGuestUmaCopy {
+    /// Destination guest virtual address.
+    pub(crate) dst_va: u64,
+    /// Source guest virtual address.
+    pub(crate) src_va: u64,
+    /// Byte length to copy (always `> 0`).
+    pub(crate) size: u64,
+    /// Caller-supplied flags word.
+    pub(crate) flags: u32,
+}
+
+/// Owned aligned zero-initialized Rust heap buffer backing a slot-148 inline upload chunk when
+/// no guest `GuestResourceAllocator` allocation is active.
+pub(super) struct AlignedHeapBlock {
+    ptr: std::ptr::NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+
+// SAFETY: `AlignedHeapBlock` uniquely owns its heap allocation from `std::alloc::alloc_zeroed`,
+// and raw pointers derived from it are synchronized via `Recording` and GPU retirement before
+// `Drop` calls `std::alloc::dealloc`.
+unsafe impl Send for AlignedHeapBlock {}
+unsafe impl Sync for AlignedHeapBlock {}
+
+impl AlignedHeapBlock {
+    pub(super) fn new_zeroed(size: usize, align: usize) -> Option<Self> {
+        if size == 0 || !align.is_power_of_two() {
+            return None;
+        }
+        let layout = std::alloc::Layout::from_size_align(size, align).ok()?;
+        // SAFETY: `size > 0` and `layout` was validated by `Layout::from_size_align`.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = std::ptr::NonNull::new(raw)?;
+        Some(Self { ptr, layout })
+    }
+
+    #[inline]
+    pub(super) fn base_addr(&self) -> usize {
+        self.ptr.as_ptr() as usize
+    }
+}
+
+impl Drop for AlignedHeapBlock {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated via `std::alloc::alloc_zeroed(self.layout)`.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+/// CPU-writable backing memory owned by one Xbox slot-148 inline command-buffer upload chunk.
+///
+/// Implements [`crate::exports::GuestMemoryPin`] so `GuestVaSync` fallback blocks retain the CPU
+/// backing strictly until after `ResourceInner::drop` destroys the host buffer and any concurrent
+/// `UploadTracker::flush_all_mapped` upgrade finishes.
+pub(super) enum InlineUploadCpuBacking {
+    /// Guest virtual allocation acquired from [`crate::exports::GuestResourceAllocator`].
+    Guest {
+        allocator: Arc<dyn crate::exports::GuestResourceAllocator>,
+        raw_addr: usize,
+        attributes: u64,
+    },
+    /// Process-heap aligned zero-initialized allocation fallback (retained strictly for `Drop`).
+    Heap(#[allow(dead_code)] AlignedHeapBlock),
+}
+
+impl Drop for InlineUploadCpuBacking {
+    fn drop(&mut self) {
+        if let InlineUploadCpuBacking::Guest {
+            allocator,
+            raw_addr,
+            attributes,
+        } = self
+        {
+            allocator.free(*raw_addr, *attributes);
+        }
+    }
+}
+
+impl crate::exports::GuestMemoryPin for InlineUploadCpuBacking {}
+
+/// Host-GPU synchronization backing for an Xbox slot-148 inline command-buffer upload chunk.
+pub(super) enum InlineUploadBacking {
+    /// Zero-copy GPU-visible buffer created via `HostGpu::import_host_buffer`.
+    Imported {
+        import_range: Option<crate::resource::HostImportRangeGuard>,
+        cpu_backing: InlineUploadCpuBacking,
+    },
+    /// `MemoryClass::Upload` host buffer synchronized on `Close` and `ExecuteCommandLists` via
+    /// `UploadTracker` (`GuestVaSync`), which owns both `buf_id` destruction and `cpu_backing`.
+    GuestVaSync { resource_inner: Arc<ResourceInner> },
+    /// Standalone `MemoryClass::Upload` fallback used when no `UploadTracker` is wired (e.g.
+    /// unit tests creating a command list directly via `new_xbox_command_list`).
+    HostUploadFallback { cpu_backing: InlineUploadCpuBacking },
+}
+
+/// Per-command-list bump-allocated upload chunk created by Xbox slot 148.
+///
+/// Retained across `ClearState`, `Close`, and `ExecuteCommandLists` (including resubmission) and
+/// retired only on `Reset` or `Drop` after GPU completion is confirmed.
+pub(super) struct InlineUploadBlock {
+    pub(super) buf_id: BufferId,
+    pub(super) usable_base: usize,
+    pub(super) usable_size: u64,
+    pub(super) cursor: u64,
+    pub(super) backing: InlineUploadBacking,
+}
+
+impl InlineUploadBlock {
+    /// Bump-allocate `size` bytes aligned to `effective_align` inside this block while preserving
+    /// at least `min_tail` remaining bytes from the returned pointer to the end of the block.
+    ///
+    /// Zero-initializes `[ptr .. ptr + size)` before returning.
+    pub(super) fn try_bump_alloc(
+        &mut self,
+        size: u64,
+        effective_align: u64,
+        min_tail: u64,
+    ) -> Option<*mut u8> {
+        let base = self.usable_base as u64;
+        if !base.is_multiple_of(effective_align) {
+            return None;
+        }
+        let aligned_off = super::copy::align_up_u64(self.cursor, effective_align)?;
+        let end_off = aligned_off.checked_add(size)?;
+        let tail_end = aligned_off.checked_add(size.max(min_tail))?;
+        if end_off > self.usable_size || tail_end > self.usable_size {
+            return None;
+        }
+        let aligned_addr = base.checked_add(aligned_off)?;
+        let addr_usize = usize::try_from(aligned_addr).ok()?;
+        let size_usize = usize::try_from(size).ok()?;
+        self.cursor = end_off;
+        let ptr = addr_usize as *mut u8;
+        // SAFETY: `[addr_usize .. addr_usize + size_usize)` lies strictly within our owned,
+        // committed, CPU-writable `[usable_base .. usable_base + usable_size)` chunk.
+        unsafe { ptr.write_bytes(0, size_usize) };
+        Some(ptr)
+    }
+
+    /// Flush CPU writes into the host `Upload` buffer on `Close()` for non-imported fallbacks.
+    pub(super) fn flush_on_close(&self, host: &dyn HostGpu) -> GpuResult<()> {
+        match &self.backing {
+            InlineUploadBacking::Imported { .. } => Ok(()),
+            InlineUploadBacking::GuestVaSync { resource_inner } => {
+                resource_inner.flush_upload_if_mapped()
+            }
+            InlineUploadBacking::HostUploadFallback { .. } => {
+                let len = self.cursor.min(self.usable_size);
+                if len == 0 {
+                    return Ok(());
+                }
+                let upload_len = super::copy::align_up_u64(len, 4)
+                    .unwrap_or(len)
+                    .min(self.usable_size);
+                let upload_usize = usize::try_from(upload_len).map_err(|_| GpuError::OutOfRange)?;
+                // SAFETY: `[self.usable_base .. self.usable_base + upload_usize)` lies inside
+                // `cpu_backing`, which is owned by `self`, committed, and initialized.
+                let data = unsafe {
+                    std::slice::from_raw_parts(self.usable_base as *const u8, upload_usize)
+                };
+                let mut mapped = host.map_buffer(self.buf_id, 0, upload_len)?;
+                let write_res = mapped.write(0, data);
+                host.unmap_buffer(mapped);
+                write_res
+            }
+        }
+    }
+
+    /// Destroy the host buffer and release all CPU/import resources after GPU quiescence (or when
+    /// the command list was never submitted).
+    pub(super) fn destroy_after_quiesce(self, host: &dyn HostGpu) {
+        match self.backing {
+            InlineUploadBacking::Imported {
+                import_range,
+                cpu_backing,
+            } => {
+                host.destroy_buffer(self.buf_id);
+                drop(import_range);
+                drop(cpu_backing);
+            }
+            InlineUploadBacking::GuestVaSync { resource_inner } => {
+                drop(resource_inner);
+            }
+            InlineUploadBacking::HostUploadFallback { cpu_backing } => {
+                host.destroy_buffer(self.buf_id);
+                drop(cpu_backing);
+            }
+        }
+    }
+
+    /// Fail closed when GPU completion cannot be confirmed (e.g. device loss): skip destroying
+    /// potentially in-flight host buffers and keep any imported/synced CPU backing pinned.
+    pub(super) fn leak_on_quiesce_failure(self) {
+        match self.backing {
+            InlineUploadBacking::Imported {
+                import_range,
+                cpu_backing,
+            } => {
+                std::mem::forget(import_range);
+                std::mem::forget(cpu_backing);
+            }
+            InlineUploadBacking::GuestVaSync { resource_inner } => {
+                std::mem::forget(resource_inner);
+            }
+            InlineUploadBacking::HostUploadFallback { cpu_backing } => {
+                drop(cpu_backing);
+            }
+        }
+    }
+}
+
+pub(super) struct Recording {
+    pub(super) list_type: D3D12_COMMAND_LIST_TYPE,
+    /// Xbox-origin command list: a deferred host pipeline failure degrades to the same skipped
+    /// Unavailable PSO the eager path produces instead of latching a Close() error.
+    pub(super) is_xbox: bool,
+    pub(super) segments: Vec<Segment>,
+    /// `true` when at least one `CommandListKind::Compute` segment was split via
+    /// [`Self::split_compute_segment`] since creation or the last `Reset`.
+    pub(super) has_split_compute_segments: bool,
+    /// Temporary upload staging buffers referenced by recorded commands (e.g. `ClearUAV`,
+    /// `RECTLIST`/`QUADLIST` draw lowering, and `CopyTextureRegion`).
+    ///
+    /// Kept alive until `Reset` or `Drop`, then retired non-blockingly on the submitting queue's
+    /// monotonic timeline fence (or destroyed immediately if never submitted).
+    pub(super) scratch_buffers: Vec<BufferId>,
+    /// Bump-allocated inline command-buffer upload chunks created by Xbox slot 148.
+    ///
+    /// Kept alive across `ClearState`, `Close`, and `ExecuteCommandLists` and released only on
+    /// `Reset` or `Drop` after GPU completion is confirmed.
+    pub(super) inline_upload_blocks: Vec<InlineUploadBlock>,
+    /// Per-queue `(reaper, latest_ticket)` pairs for submissions that executed this recording
+    /// while `scratch_buffers` or `inline_upload_blocks` was non-empty.
+    pub(super) scratch_retire_tickets: Vec<(Arc<crate::queue::ScratchBufferReaper>, u64)>,
+    /// Deferred `B8G8R8A8_UNORM` -> `DXGI_FORMAT_B4G4R4A4_UNORM` texture-to-buffer repacks.
+    ///
+    /// Retained until `Reset` or `Drop` (matching `scratch_buffers`) so closed command-list
+    /// resubmission repacks consistently after each execution.
+    pub(super) pending_b4g4r4a4_readbacks: Vec<PendingB4g4r4a4Readback>,
+    /// Xbox placed texture state transitions recorded on this command list, applied only after
+    /// `HostGpu::submit` succeeds so unsubmitted or reset barriers never corrupt tracked state.
+    pub(super) pending_xbox_texture_transitions:
+        Vec<(Arc<XboxTextureGuestBacking>, Option<u32>, ResourceState)>,
+    /// Per-resource subresource-0 texture layout/state transitions recorded on this command list,
+    /// committed only after `HostGpu::submit` succeeds so unsubmitted or reset lists never
+    /// mutate live `ResourceInner` state. Stored as `Weak` so unsubmitted or un-reset command
+    /// lists never keep destroyed resources alive.
+    pub(super) pending_texture_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)>,
+    /// Bottom-of-pipe guest-memory writes recorded via Xbox slots 71 and 72.
+    ///
+    /// Snapshotted on submit (so resubmission re-triggers them) and cleared on `Reset`,
+    /// `ClearState`, and `Drop`.
+    pub(super) pending_bop_writes: Vec<PendingBottomOfPipeWrite>,
+    /// Deferred guest-UMA memory copies recorded via Xbox slot 62 (`CopyMemoryToMemoryX`).
+    ///
+    /// Snapshotted on submit (so resubmission replays them) and cleared on `Reset`,
+    /// `ClearState`, and `Drop`.
+    pub(super) pending_uma_copies: Vec<PendingGuestUmaCopy>,
+    /// Deferred query resolutions recorded via `ResolveQueryData`.
+    ///
+    /// Snapshotted on submit (so resubmission re-materializes them) and cleared on `Reset`,
+    /// `ClearState`, and `Drop`.
+    pub(super) pending_query_resolves: Vec<PendingQueryResolve>,
+    /// Shader-visible descriptor table ranges bound on Xbox-origin command lists.
+    ///
+    /// Cleared on `Reset` and `ClearState`; mirrored immediately in `record_root_table` and
+    /// again (alongside full shader-visible heap scans) before `HostGpu::submit`.
+    pub(super) bound_table_ranges: Vec<(Arc<HeapEntry>, u32, u32)>,
+    pub(super) closed: bool,
+    pub(super) submitted_since_reset: bool,
+    pub(super) in_pass: bool,
+    /// Optional device timeline used to pin an active recording epoch while this command list is
+    /// recording host commands or closed-unsubmitted.
+    pub(super) device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
+    /// Active recording epoch pinned on `device_timeline` once host commands are recorded; held
+    /// across `Close` and released on `Reset`, `Drop`, or transitioned to a submitted queue ticket
+    /// in `ExecuteCommandLists`.
+    pub(super) recording_epoch: Option<u64>,
+    pub(super) bound_rtvs: Vec<TextureViewId>,
+    pub(super) bound_rtv0_dims: Option<(u32, u32)>,
+    pub(super) bound_rtv0_tex_id: Option<TextureId>,
+    pub(super) last_drawn_rtv0: Option<Weak<ResourceInner>>,
+    pub(super) bound_dsv: Option<TextureViewId>,
+    pub(super) compute_root: PhaseRootState,
+    pub(super) graphics_root: PhaseRootState,
+    pub(super) compute_pso: Option<Arc<OwnedComputePipeline>>,
+    /// Workgroup dimensions (`LocalSize` / resolved `LocalSizeId`) of `compute_pso`, or `[1, 1, 1]`.
+    pub(super) compute_workgroup_size: [u32; 3],
+    /// Whether `compute_pso`'s `"main"` entry converts unrooted addresses to `PhysicalStorageBuffer`.
+    pub(super) compute_pso_uses_unrooted_bda: bool,
+    /// Whether `compute_pso`'s `"main"` entry (or a reachable helper) executes `OpBitcast` from a
+    /// non-PSB value directly to `PhysicalStorageBuffer`.
+    pub(super) compute_pso_uses_unbounded_psb_bitcast: bool,
+    pub(super) graphics_pso: Option<BoundGraphicsPso>,
+    /// Whether `graphics_pso`'s vertex/mesh or fragment `"main"` entry converts unrooted addresses
+    /// to `PhysicalStorageBuffer`.
+    pub(super) graphics_pso_uses_unrooted_bda: bool,
+    /// Whether `graphics_pso`'s vertex/mesh or fragment `"main"` entry (or a reachable helper)
+    /// executes `OpBitcast` from a non-PSB value directly to `PhysicalStorageBuffer`.
+    pub(super) graphics_pso_uses_unbounded_psb_bitcast: bool,
+    pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
+    pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,
+    pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,
+    pub(super) topology: Option<PrimitiveTopology>,
+    pub(super) raw_topology: D3D_PRIMITIVE_TOPOLOGY,
+    pub(super) descriptor_heaps: Vec<Arc<OwnedDescriptorHeap>>,
+    /// Every compute pipeline bound on this command list since creation/`Reset`.
+    pub(super) retained_compute_pipelines: Vec<Arc<OwnedComputePipeline>>,
+    /// Every graphics pipeline template bound on this command list since creation/`Reset`.
+    pub(super) retained_graphics_pipelines: Vec<Arc<GraphicsPipelineTemplate>>,
+    /// Every mesh pipeline bound on this command list since creation/`Reset`.
+    pub(super) retained_mesh_pipelines: Vec<Arc<crate::pipeline::MeshPipelineTemplate>>,
+    /// Every descriptor heap bound on this command list since creation/`Reset`.
+    pub(super) retained_descriptor_heaps: Vec<Arc<OwnedDescriptorHeap>>,
+    /// Every effective root signature referenced by bound PSOs since creation/`Reset`.
+    /// Declared after pipeline/heap retention so pipelines drop before root signatures.
+    pub(super) retained_root_signatures: Vec<Arc<OwnedRootSignature>>,
+    pub(super) viewports: Vec<Viewport>,
+    pub(super) scissors: Vec<ScissorRect>,
+    pub(super) stencil_ref: Option<u32>,
+    pub(super) blend_factor: Option<[f32; 4]>,
+    /// Persisted dynamic depth-bounds range `[min_depth, max_depth]` set via Xbox slot 70
+    /// (`OMSetDepthBounds`). Always holds a Gantry-valid range (`0.0 <= min <= max <= 1.0`, after
+    /// D3D12 `NaN -> 0.0` conversion); inverted post-conversion ranges clear this field to `None`
+    /// so stale bounds are never replayed. Replayed on graphics-segment creation and render-pass
+    /// open when `host.features().depth_bounds` is enabled, and cleared on `Reset`/`ClearState`.
+    ///
+    /// Graphics PSO streams whose `DEPTH_STENCIL1` sets `depth_bounds_test_enable != 0` enable
+    /// `DepthState::depth_bounds_test` when `host.features().depth_bounds` is enabled and a valid
+    /// depth format is attached; otherwise stream creation fails closed with `E_NOTIMPL`.
+    ///
+    /// Residual limitation: inverted post-conversion ranges (`min > max`) still clear this field
+    /// rather than performing fail-all draw blanking, because Gantry refuses `min > max`.
+    pub(super) depth_bounds: Option<(f32, f32)>,
+    pub(super) vertex_buffers: Vec<(u32, Vec<VertexBufferView>)>,
+    pub(super) guest_vertex_buffers: BTreeMap<u32, (VertexBufferView, D3D12_VERTEX_BUFFER_VIEW)>,
+    pub(super) index_buffer: Option<IndexBufferView>,
+    pub(super) guest_index_buffer: Option<(IndexBufferView, D3D12_INDEX_BUFFER_VIEW)>,
+    pub(super) last_error: Option<gantry_host_api::GpuError>,
+    pub(super) last_error_op: Option<&'static str>,
+    /// Last validated slot-131 scalar flag pair, or `None` after creation/reset/clear.
+    pub(super) ext_slot_131: Option<(u32, u32)>,
+    /// Last validated slot-132 scalar flag word, or `None` after creation/reset/clear.
+    pub(super) ext_slot_132: Option<u32>,
+    /// Accepted slot-131 call count since creation/reset/clear.
+    pub(super) ext_slot_131_accepted: u64,
+    /// Accepted slot-132 call count since creation/reset/clear.
+    pub(super) ext_slot_132_accepted: u64,
+    /// Inspector-local skip events recorded strictly while `frame_inspect::is_capturing()` is true.
+    /// Remains empty (zero heap allocation) during normal execution.
+    pub(super) local_skip_events: Vec<crate::frame_inspect::LocalSkipEvent>,
+}
+
+/// Bound graphics-phase pipeline state (`Vertex` template or `Mesh` pipeline).
+#[derive(Clone)]
+pub(super) enum BoundGraphicsPso {
+    Vertex(Arc<GraphicsPipelineTemplate>),
+    Mesh(Arc<crate::pipeline::MeshPipelineTemplate>),
+}
+
+impl BoundGraphicsPso {
+    pub(super) fn as_vertex(&self) -> Option<&Arc<GraphicsPipelineTemplate>> {
+        match self {
+            Self::Vertex(tmpl) => Some(tmpl),
+            Self::Mesh(_) => None,
+        }
+    }
+
+    pub(super) fn is_mesh(&self) -> bool {
+        matches!(self, Self::Mesh(_))
+    }
+}
