@@ -8,8 +8,8 @@
 use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of, transmute};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use gantry_host_api::HostGpu;
 use gantry_host_api::mock::MockHost;
@@ -48,6 +48,10 @@ use nyxia_d3d12::types::{
 use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
 };
+
+/// Serializes tests that allocate or release `ID3D12ShaderCacheSession` objects so the
+/// allocator cannot reuse a just-freed address in `ACTIVE_SESSIONS` across stale-pointer checks.
+static SESSION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy)]
 enum TestOrigin {
@@ -470,6 +474,7 @@ fn constants_layout_and_iid_match_public_sdk() {
 
 #[test]
 fn create_session_succeeds_on_windows_origin() {
+    let _session_guard = SESSION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for origin in [TestOrigin::Windows] {
         let dev_ptr = create_device_ptr(origin);
         let create = create_session_fn(dev_ptr);
@@ -558,6 +563,7 @@ fn create_session_succeeds_on_windows_origin() {
 
 #[test]
 fn create_session_validation_output_zeroing_and_riid_conventions() {
+    let _session_guard = SESSION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for origin in [TestOrigin::Windows] {
         let dev_ptr = create_device_ptr(origin);
         let create = create_session_fn(dev_ptr);
@@ -748,6 +754,7 @@ fn create_session_validation_output_zeroing_and_riid_conventions() {
 
 #[test]
 fn session_get_desc_roundtrips_both_sret_orders_and_refuses_unsafe_targets() {
+    let _session_guard = SESSION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for origin in [TestOrigin::Windows] {
         let dev_ptr = create_device_ptr(origin);
         let create = create_session_fn(dev_ptr);
@@ -863,6 +870,7 @@ fn session_get_desc_roundtrips_both_sret_orders_and_refuses_unsafe_targets() {
 
 #[test]
 fn session_find_store_two_call_pattern_and_error_codes() {
+    let _session_guard = SESSION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for origin in [TestOrigin::Windows] {
         let dev_ptr = create_device_ptr(origin);
         let create = create_session_fn(dev_ptr);
@@ -1216,6 +1224,7 @@ fn session_find_store_two_call_pattern_and_error_codes() {
 
 #[test]
 fn session_store_value_cache_full_defaults_and_huge_size_guards() {
+    let _session_guard = SESSION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for origin in [TestOrigin::Windows] {
         let dev_ptr = create_device_ptr(origin);
         let create = create_session_fn(dev_ptr);
@@ -1367,6 +1376,7 @@ fn session_store_value_cache_full_defaults_and_huge_size_guards() {
 
 #[test]
 fn session_set_delete_on_destroy_and_stub_methods_are_safe() {
+    let _session_guard = SESSION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for origin in [TestOrigin::Windows] {
         let dev_ptr = create_device_ptr(origin);
         let create = create_session_fn(dev_ptr);

@@ -1,0 +1,1451 @@
+//! Device descriptor registry, Xbox CPU descriptor token table, and deferred texture-view reaper.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::mem::align_of;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+
+use gantry_host_api::descriptor::{
+    AddressMode, BorderColor, BufferView, CompareOp, Descriptor, DescriptorRange, Filter,
+    SamplerBorder, SamplerDesc, SamplerReduction,
+};
+use gantry_host_api::{DescriptorHeapId, HostGpu, TextureViewId};
+
+use crate::exports::{GuestMemoryPinner, VirtualAllocationQueryCallback};
+use crate::resource::{is_committed_writable_guest_range, is_readable_page_protection};
+use crate::trace::trace_xbox_desc_mirror;
+#[cfg(test)]
+use crate::types::D3D12_DESCRIPTOR_HEAP_DESC;
+use crate::types::{
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+};
+
+use super::encoding::{
+    DESCRIPTOR_HANDLE_INCREMENT, MAX_XBOX_DESC_TOKENS, XBOX_DESC_TOKEN_MAGIC,
+    decode_xbox_desc_token, encode_xbox_desc_token,
+};
+use super::storage::{CpuDescriptorSlot, HeapCpuBacking, HeapEntry, UavTextureSubresource};
+#[cfg(test)]
+use super::storage::{OwnedHeapBacking, try_alloc_descriptor_heap_storage};
+
+/// Maximum region-walk iterations when scanning a placed guest descriptor heap range.
+const MAX_PLACED_SCAN_STEPS: usize = 1 << 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DescriptorKey {
+    Buffer(BufferView),
+    Texture(TextureViewId),
+    StorageTexture(TextureViewId),
+    Sampler {
+        filter: Filter,
+        mip_filter: Filter,
+        address_u: AddressMode,
+        address_v: AddressMode,
+        address_w: AddressMode,
+        mip_lod_bias_bits: u32,
+        max_anisotropy: u32,
+        compare: Option<CompareOp>,
+        min_lod_bits: u32,
+        max_lod_bits: u32,
+        border_color: BorderColor,
+    },
+    SamplerEx {
+        min_filter: Filter,
+        mag_filter: Filter,
+        mip_filter: Filter,
+        reduction: SamplerReduction,
+        address_u: AddressMode,
+        address_v: AddressMode,
+        address_w: AddressMode,
+        mip_lod_bias_bits: u32,
+        max_anisotropy: u32,
+        compare: Option<CompareOp>,
+        min_lod_bits: u32,
+        max_lod_bits: u32,
+        border: SamplerBorder,
+    },
+}
+
+impl DescriptorKey {
+    fn from_descriptor(desc: Descriptor) -> Option<Self> {
+        match desc {
+            Descriptor::Buffer(bv) => Some(Self::Buffer(bv)),
+            Descriptor::Texture(id) => Some(Self::Texture(id)),
+            Descriptor::StorageTexture(id) => Some(Self::StorageTexture(id)),
+            Descriptor::Sampler(s) => Some(Self::Sampler {
+                filter: s.filter,
+                mip_filter: s.mip_filter,
+                address_u: s.address_u,
+                address_v: s.address_v,
+                address_w: s.address_w,
+                mip_lod_bias_bits: s.mip_lod_bias.to_bits(),
+                max_anisotropy: s.max_anisotropy,
+                compare: s.compare,
+                min_lod_bits: s.min_lod.to_bits(),
+                max_lod_bits: s.max_lod.to_bits(),
+                border_color: s.border_color,
+            }),
+            Descriptor::SamplerEx(s) => Some(Self::SamplerEx {
+                min_filter: s.min_filter,
+                mag_filter: s.mag_filter,
+                mip_filter: s.mip_filter,
+                reduction: s.reduction,
+                address_u: s.address_u,
+                address_v: s.address_v,
+                address_w: s.address_w,
+                mip_lod_bias_bits: s.mip_lod_bias.to_bits(),
+                max_anisotropy: s.max_anisotropy,
+                compare: s.compare,
+                min_lod_bits: s.min_lod.to_bits(),
+                max_lod_bits: s.max_lod.to_bits(),
+                border: s.border,
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DescriptorTokenKey {
+    heap_type: u32,
+    desc: DescriptorKey,
+    uav_subresource: Option<UavTextureSubresource>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DescriptorTokenRecord {
+    generation: u32,
+    heap_type: u32,
+    pub(super) desc: Descriptor,
+    uav_subresource: Option<UavTextureSubresource>,
+}
+
+/// Process-wide monotonic generator producing unique non-zero per-registry token generations so
+/// tokens copied across separate devices never alias.
+static NEXT_TOKEN_REGISTRY_GEN: AtomicU32 = AtomicU32::new(1);
+
+fn allocate_registry_generation() -> u32 {
+    loop {
+        let cur = NEXT_TOKEN_REGISTRY_GEN.load(Ordering::Relaxed);
+        let next = if cur == u32::MAX { 1 } else { cur + 1 };
+        if NEXT_TOKEN_REGISTRY_GEN
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return cur;
+        }
+    }
+}
+
+/// Immutable append-only device-scoped token table with value deduplication.
+///
+/// Entries for destroyed texture views may be cleared to `None` so raw-copied guest tokens can
+/// never re-materialize a destroyed [`TextureViewId`] into a live host descriptor heap.
+pub(super) struct DescriptorTokenTable {
+    generation: u32,
+    records: Vec<Option<DescriptorTokenRecord>>,
+    dedup: HashMap<DescriptorTokenKey, u32>,
+}
+
+impl DescriptorTokenTable {
+    fn new() -> Self {
+        Self {
+            generation: allocate_registry_generation(),
+            records: Vec::new(),
+            dedup: HashMap::new(),
+        }
+    }
+
+    fn intern(
+        &mut self,
+        heap_type: u32,
+        desc: Descriptor,
+        uav_subresource: Option<UavTextureSubresource>,
+    ) -> Option<(u32, u32)> {
+        let key = DescriptorTokenKey {
+            heap_type,
+            desc: DescriptorKey::from_descriptor(desc)?,
+            uav_subresource,
+        };
+        if let Some(&token_id) = self.dedup.get(&key) {
+            return Some((token_id, self.generation));
+        }
+        if self.records.len() >= MAX_XBOX_DESC_TOKENS {
+            return None;
+        }
+        let token_id = u32::try_from(self.records.len() + 1).ok()?;
+        self.records.push(Some(DescriptorTokenRecord {
+            generation: self.generation,
+            heap_type,
+            desc,
+            uav_subresource,
+        }));
+        self.dedup.insert(key, token_id);
+        Some((token_id, self.generation))
+    }
+
+    pub(super) fn resolve(
+        &self,
+        token_id: u32,
+        generation: u32,
+        expected_heap_type: u32,
+    ) -> Option<DescriptorTokenRecord> {
+        if generation != self.generation || token_id == 0 {
+            return None;
+        }
+        let rec = self.records.get((token_id - 1) as usize)?.as_ref()?;
+        if rec.generation != generation || rec.heap_type != expected_heap_type {
+            return None;
+        }
+        Some(*rec)
+    }
+
+    fn invalidate_texture_views(&mut self, dead_views: &HashSet<TextureViewId>) -> usize {
+        if dead_views.is_empty() {
+            return 0;
+        }
+        let mut invalidated = 0usize;
+        for slot in &mut self.records {
+            let matches_dead = slot.as_ref().is_some_and(|rec| {
+                matches!(
+                    rec.desc,
+                    Descriptor::Texture(view) | Descriptor::StorageTexture(view)
+                    if dead_views.contains(&view)
+                )
+            });
+            if matches_dead {
+                if let Some(rec) = slot.take()
+                    && let Some(desc_key) = DescriptorKey::from_descriptor(rec.desc)
+                {
+                    self.dedup.remove(&DescriptorTokenKey {
+                        heap_type: rec.heap_type,
+                        desc: desc_key,
+                        uav_subresource: rec.uav_subresource,
+                    });
+                }
+                invalidated += 1;
+            }
+        }
+        invalidated
+    }
+}
+
+/// Authoritative insertion failure for [`DescriptorRegistry::try_insert`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegistryInsertError {
+    /// Candidate CPU range is invalid or overlaps/duplicates a live heap range.
+    RangeConflict,
+    /// Numeric heap ID space is exhausted (`0` or `u32::MAX`).
+    IdExhausted,
+}
+
+fn ranges_overlap(a_base: usize, a_len: usize, b_base: usize, b_len: usize) -> bool {
+    let (Some(a_end), Some(b_end)) = (a_base.checked_add(a_len), b_base.checked_add(b_len)) else {
+        return true;
+    };
+    a_base < b_end && b_base < a_end
+}
+
+/// A resolved CPU descriptor handle pointing at a live heap slot.
+#[derive(Clone)]
+pub struct ResolvedCpuDescriptor {
+    /// Numeric heap ID in the registry.
+    pub heap_id: u32,
+    /// Zero-based slot index in the heap.
+    pub slot: u32,
+    /// Live heap entry kept alive by this resolved handle.
+    pub entry: Arc<HeapEntry>,
+}
+
+/// Device-owned registry mapping numeric heap IDs to [`HeapEntry`] records and owning the
+/// Xbox-origin immutable CPU descriptor token table.
+///
+/// Lock ordering: `scrub_gate` -> `heaps` -> `all_cbv_srv_uav_heaps` (leaf) / `tokens` ->
+/// per-heap `slots` -> `uav_subresources` / `last_synced`.
+pub struct DescriptorRegistry {
+    pub(super) next_id: AtomicU32,
+    scrub_gate: RwLock<()>,
+    pub(super) heaps: RwLock<HashMap<u32, Arc<HeapEntry>>>,
+    pub(super) all_cbv_srv_uav_heaps: Mutex<Vec<Weak<HeapEntry>>>,
+    pub(super) tokens: RwLock<DescriptorTokenTable>,
+    placed_range_query: RwLock<Option<VirtualAllocationQueryCallback>>,
+    memory_pinner: RwLock<Option<Arc<dyn GuestMemoryPinner>>>,
+}
+
+impl Default for DescriptorRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct ChangedTokenCandidate {
+    slot: u32,
+    prev_w1: u64,
+    token_id: u32,
+    generation: u32,
+    packed_w1: u64,
+}
+
+struct ResolvedMirrorEntry {
+    slot: u32,
+    prev_w1: u64,
+    packed_w1: u64,
+    desc: Descriptor,
+    uav_subresource: Option<UavTextureSubresource>,
+}
+
+struct ClearedTokenCandidate {
+    slot: u32,
+    prev_w1: u64,
+}
+
+fn null_descriptor_for_heap(heap_type: u32) -> Option<Descriptor> {
+    match heap_type {
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => Some(Descriptor::Buffer(BufferView::raw(0, 0))),
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => Some(Descriptor::Sampler(SamplerDesc::default())),
+        _ => None,
+    }
+}
+
+impl DescriptorRegistry {
+    /// Create an empty descriptor registry (heap IDs start at `1`).
+    pub fn new() -> Self {
+        Self {
+            next_id: AtomicU32::new(1),
+            scrub_gate: RwLock::new(()),
+            heaps: RwLock::new(HashMap::new()),
+            all_cbv_srv_uav_heaps: Mutex::new(Vec::new()),
+            tokens: RwLock::new(DescriptorTokenTable::new()),
+            placed_range_query: RwLock::new(None),
+            memory_pinner: RwLock::new(None),
+        }
+    }
+
+    /// Acquire the shared read side of the outermost descriptor scrub gate so descriptor writes,
+    /// syncs, and copies cannot race with [`Self::scrub_texture_views`].
+    ///
+    /// Callers must never nest two `scrub_gate` read guards on the same thread (to avoid
+    /// write-preferring RWLock starvation on Windows SRWLock).
+    pub(crate) fn lock_scrub_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.scrub_gate.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Install guest virtual-memory query/pin callbacks used to validate `Placed` descriptor
+    /// heap backing reads and writes before dereferencing guest addresses.
+    pub(crate) fn set_memory_hooks(
+        &self,
+        placed_range_query: Option<VirtualAllocationQueryCallback>,
+        memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    ) {
+        *self
+            .placed_range_query
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = placed_range_query;
+        *self
+            .memory_pinner
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = memory_pinner;
+    }
+
+    /// Intern an immutable Xbox CPU descriptor token for `(heap_type, desc, uav_subresource)`
+    /// and return its encoded 32-byte `[u64; 4]` words.
+    pub(crate) fn intern_xbox_token(
+        &self,
+        heap_type: u32,
+        desc: Descriptor,
+        uav_subresource: Option<UavTextureSubresource>,
+    ) -> Option<[u64; 4]> {
+        let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
+        let (token_id, generation) = table.intern(heap_type, desc, uav_subresource)?;
+        Some(encode_xbox_desc_token(token_id, generation))
+    }
+
+    /// Write an encoded 32-byte Xbox CPU descriptor token into `entry`'s CPU backing at `slot`
+    /// and update `entry.last_synced[slot]` when tracked.
+    ///
+    /// For `Placed` heaps, verifies committed CPU writability (preferring
+    /// `GuestMemoryPinner::pin_writable`, falling back to `is_committed_writable_guest_range`)
+    /// before touching guest memory; returns `false` without faulting if unmapped, unwritable,
+    /// or when no validation hook is installed.
+    pub(crate) fn write_xbox_slot_token(
+        &self,
+        entry: &HeapEntry,
+        slot: u32,
+        words: [u64; 4],
+    ) -> bool {
+        if slot >= entry.desc.num_descriptors {
+            return false;
+        }
+        let wrote = match &entry.cpu_backing {
+            HeapCpuBacking::Owned(storage) => {
+                let Some(cell) = storage.get(slot as usize) else {
+                    return false;
+                };
+                cell.write_words(words);
+                true
+            }
+            HeapCpuBacking::Placed(backing) => {
+                let Some(slot_offset) = (slot as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
+                else {
+                    return false;
+                };
+                let Some(slot_end) = slot_offset.checked_add(DESCRIPTOR_HANDLE_INCREMENT) else {
+                    return false;
+                };
+                if slot_end > backing.byte_len {
+                    return false;
+                }
+                let Some(addr) = backing.address.checked_add(slot_offset) else {
+                    return false;
+                };
+                if addr == 0 || !addr.is_multiple_of(align_of::<AtomicU64>()) {
+                    return false;
+                }
+                let pinner = self
+                    .memory_pinner
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let query = self
+                    .placed_range_query
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let _pin = if let Some(pinner) = pinner {
+                    let Some(pin) = pinner.pin_writable(addr, DESCRIPTOR_HANDLE_INCREMENT) else {
+                        return false;
+                    };
+                    Some(pin)
+                } else if let Some(query) = query {
+                    if !is_committed_writable_guest_range(
+                        &query,
+                        addr as u64,
+                        DESCRIPTOR_HANDLE_INCREMENT as u64,
+                    ) {
+                        return false;
+                    }
+                    None
+                } else {
+                    return false;
+                };
+                // SAFETY: `addr` is non-null, 8-byte aligned, inside `backing`, and either held
+                // under a live writable `_pin` or verified committed+writable via `query`.
+                let atomics = unsafe { &*(addr as *const [AtomicU64; 4]) };
+                atomics[3].store(words[3], Ordering::Relaxed);
+                atomics[2].store(words[2], Ordering::Relaxed);
+                atomics[1].store(words[1], Ordering::Relaxed);
+                atomics[0].store(words[0], Ordering::Release);
+                true
+            }
+        };
+        if wrote {
+            entry.set_last_synced_word(slot, words[1]);
+        }
+        wrote
+    }
+
+    /// Mirror a single descriptor write's opaque 32-byte Xbox token into `entry` slot `slot`.
+    ///
+    /// If token interning fails (e.g., table cap or unsupported variant), zeroes the CPU slot and
+    /// `last_synced` entry wherever the backing is writable so no stale prior token can be copied.
+    pub(crate) fn record_xbox_slot_token(
+        &self,
+        entry: &HeapEntry,
+        slot: u32,
+        desc: Descriptor,
+        uav_subresource: Option<UavTextureSubresource>,
+    ) {
+        let words = self
+            .intern_xbox_token(entry.desc.ty, desc, uav_subresource)
+            .unwrap_or([0; 4]);
+        let _ = self.write_xbox_slot_token(entry, slot, words);
+    }
+
+    /// Return the numeric heap ID of `entry` if registered (pointer-identity check).
+    fn find_heap_id(&self, entry: &HeapEntry) -> u32 {
+        let target = entry as *const HeapEntry;
+        let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
+        for (&id, candidate) in heaps.iter() {
+            if Arc::as_ptr(candidate) == target {
+                return id;
+            }
+        }
+        0
+    }
+
+    /// Scan a slice of readable, 32-byte-aligned `[AtomicU64; 4]` slots in `[start_slot..end_slot)`
+    /// against `last_synced` (or unconditionally check magic tokens when `last_synced` is empty,
+    /// e.g. non-shader-visible staging heaps during `CopyDescriptors*`).
+    fn collect_slot_changes(
+        slots_ptr: *const [AtomicU64; 4],
+        slots_base: u32,
+        count: u32,
+        last_synced: &[u64],
+        clear_untracked_owned: bool,
+        changed: &mut Vec<ChangedTokenCandidate>,
+        cleared: &mut Vec<ClearedTokenCandidate>,
+    ) {
+        let use_last_synced = !last_synced.is_empty();
+        for i in 0..count {
+            let slot = slots_base + i;
+            let prev = if use_last_synced {
+                let Some(&p) = last_synced.get(slot as usize) else {
+                    break;
+                };
+                p
+            } else {
+                0
+            };
+            // SAFETY: Caller guarantees `slots_ptr` covers `count` valid, 8-byte-aligned,
+            // committed-readable `[AtomicU64; 4]` elements for the duration of this call.
+            let cell = unsafe { &*slots_ptr.add(i as usize) };
+            let w0 = cell[0].load(Ordering::Acquire);
+            if w0 != XBOX_DESC_TOKEN_MAGIC {
+                if (use_last_synced && prev != 0) || (!use_last_synced && clear_untracked_owned) {
+                    cleared.push(ClearedTokenCandidate {
+                        slot,
+                        prev_w1: prev,
+                    });
+                }
+                continue;
+            }
+            let w1 = cell[1].load(Ordering::Relaxed);
+            if use_last_synced && w1 == prev {
+                continue;
+            }
+            let w2 = cell[2].load(Ordering::Relaxed);
+            let w3 = cell[3].load(Ordering::Relaxed);
+            if let Some((token_id, generation, packed_w1)) =
+                decode_xbox_desc_token([w0, w1, w2, w3])
+            {
+                changed.push(ChangedTokenCandidate {
+                    slot,
+                    prev_w1: prev,
+                    token_id,
+                    generation,
+                    packed_w1,
+                });
+            }
+        }
+    }
+
+    /// Scan `[start_slot .. start_slot + count)` of `entry`'s CPU backing for raw-copied Xbox
+    /// descriptor tokens and mirror any changed or cleared slots into `host`.
+    ///
+    /// Lock ordering: `placed_range_query`/`memory_pinner` (discover and pin all readable
+    /// subranges BEFORE locking `last_synced`) -> `last_synced` (pure memory leaf scan) ->
+    /// drop pins -> `scrub_gate` (read) -> `tokens` (resolve) -> `slots` ->
+    /// `uav_subresources` / `last_synced` (commit).
+    /// No `heaps` lock is held across scanning or host calls, and no guest callback runs under
+    /// `last_synced` or `scrub_gate`.
+    pub(crate) fn sync_heap_range(
+        &self,
+        host: &dyn HostGpu,
+        entry: &HeapEntry,
+        start_slot: u32,
+        count: u32,
+        source: &'static str,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let Some(host_heap) = entry.host_heap_id() else {
+            return;
+        };
+        let Some(null_desc) = null_descriptor_for_heap(entry.desc.ty) else {
+            return;
+        };
+        let Some(end_slot) = start_slot.checked_add(count) else {
+            return;
+        };
+        if end_slot > entry.desc.num_descriptors {
+            return;
+        }
+        let is_owned = matches!(entry.cpu_backing, HeapCpuBacking::Owned(_));
+        let mut changed: Vec<ChangedTokenCandidate> = Vec::new();
+        let mut cleared: Vec<ClearedTokenCandidate> = Vec::new();
+        let uses_last_synced = match &entry.cpu_backing {
+            HeapCpuBacking::Owned(storage) => {
+                let s = start_slot as usize;
+                let e = end_slot as usize;
+                let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(slice) = storage.get_range(s..e) {
+                    // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]` wrapping
+                    // `[AtomicU64; 4]` with identical size and alignment.
+                    let ptr = slice.as_ptr().cast::<[AtomicU64; 4]>();
+                    Self::collect_slot_changes(
+                        ptr,
+                        start_slot,
+                        count,
+                        &last_synced,
+                        is_owned,
+                        &mut changed,
+                        &mut cleared,
+                    );
+                }
+                !last_synced.is_empty()
+            }
+            HeapCpuBacking::Placed(backing) => {
+                let query = self
+                    .placed_range_query
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let pinner = self
+                    .memory_pinner
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let Some(range_off) =
+                    (start_slot as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
+                else {
+                    return;
+                };
+                let Some(range_len) = (count as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
+                else {
+                    return;
+                };
+                let Some(range_end_off) = range_off.checked_add(range_len) else {
+                    return;
+                };
+                if range_end_off > backing.byte_len {
+                    return;
+                }
+                let Some(range_start) = backing.address.checked_add(range_off) else {
+                    return;
+                };
+                let Some(range_end) = range_start.checked_add(range_len) else {
+                    return;
+                };
+                if range_start == 0
+                    || !range_start.is_multiple_of(align_of::<AtomicU64>())
+                    || !backing.address.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT)
+                {
+                    return;
+                }
+                // Discover and pin all readable subranges BEFORE locking `last_synced` so no
+                // guest query or pinner callback ever executes under `last_synced`.
+                let mut readable_runs: Vec<(
+                    usize,
+                    u32,
+                    u32,
+                    Option<Box<dyn crate::exports::GuestMemoryPin>>,
+                )> = Vec::new();
+                if let Some(ref query) = query {
+                    let mut cursor = range_start;
+                    let mut steps = 0usize;
+                    while cursor < range_end && steps < MAX_PLACED_SCAN_STEPS {
+                        steps += 1;
+                        let Some(info) = query(cursor) else {
+                            break;
+                        };
+                        if info.region_size == 0 {
+                            break;
+                        }
+                        let Some(region_end) = info.region_base.checked_add(info.region_size)
+                        else {
+                            break;
+                        };
+                        if cursor < info.region_base || region_end <= cursor {
+                            break;
+                        }
+                        let sub_end = region_end.min(range_end);
+                        if info.committed && is_readable_page_protection(info.protection) {
+                            // Align inward to 32-byte slot boundaries relative to `backing.address`.
+                            let rel_start = cursor - backing.address;
+                            let rel_end = sub_end - backing.address;
+                            let aligned_rel_start = rel_start.div_ceil(DESCRIPTOR_HANDLE_INCREMENT)
+                                * DESCRIPTOR_HANDLE_INCREMENT;
+                            let aligned_rel_end = (rel_end / DESCRIPTOR_HANDLE_INCREMENT)
+                                * DESCRIPTOR_HANDLE_INCREMENT;
+                            if aligned_rel_start < aligned_rel_end {
+                                let sub_addr = backing.address + aligned_rel_start;
+                                let sub_bytes = aligned_rel_end - aligned_rel_start;
+                                let sub_slot =
+                                    (aligned_rel_start / DESCRIPTOR_HANDLE_INCREMENT) as u32;
+                                let sub_count = (sub_bytes / DESCRIPTOR_HANDLE_INCREMENT) as u32;
+                                let pin = if let Some(ref pinner) = pinner {
+                                    let Some(pin) = pinner.pin_readable(sub_addr, sub_bytes) else {
+                                        cursor = sub_end;
+                                        continue;
+                                    };
+                                    Some(pin)
+                                } else {
+                                    None
+                                };
+                                readable_runs.push((sub_addr, sub_slot, sub_count, pin));
+                            }
+                        }
+                        cursor = sub_end;
+                    }
+                } else if let Some(ref pinner) = pinner
+                    && let Some(pin) = pinner.pin_readable(range_start, range_len)
+                {
+                    readable_runs.push((range_start, start_slot, count, Some(pin)));
+                }
+                let uses_last_synced = {
+                    let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+                    for &(sub_addr, sub_slot, sub_count, _) in &readable_runs {
+                        Self::collect_slot_changes(
+                            sub_addr as *const [AtomicU64; 4],
+                            sub_slot,
+                            sub_count,
+                            &last_synced,
+                            false,
+                            &mut changed,
+                            &mut cleared,
+                        );
+                    }
+                    !last_synced.is_empty()
+                };
+                drop(readable_runs);
+                uses_last_synced
+            }
+        };
+        if changed.is_empty() && cleared.is_empty() {
+            return;
+        }
+        let mut mirrored_count = 0u64;
+        let mut cleared_count = 0u64;
+        {
+            let _scrub_guard = self.lock_scrub_read();
+            let resolved: Vec<ResolvedMirrorEntry> = {
+                let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
+                changed
+                    .into_iter()
+                    .filter_map(|c| {
+                        let rec = table.resolve(c.token_id, c.generation, entry.desc.ty)?;
+                        Some(ResolvedMirrorEntry {
+                            slot: c.slot,
+                            prev_w1: c.prev_w1,
+                            packed_w1: c.packed_w1,
+                            desc: rec.desc,
+                            uav_subresource: rec.uav_subresource,
+                        })
+                    })
+                    .collect()
+            };
+            if resolved.is_empty() && cleared.is_empty() {
+                return;
+            }
+            let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
+            let mut run_descs: Vec<Descriptor> = Vec::new();
+            let mut idx = 0usize;
+            while idx < resolved.len() {
+                // Skip entries whose `last_synced` changed concurrently, or non-shader-visible
+                // staging slots that already match both `desc` and `uav_subresource`.
+                let first = &resolved[idx];
+                let should_write = if uses_last_synced {
+                    let cur = entry
+                        .last_synced
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(first.slot as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    cur == first.prev_w1
+                } else {
+                    let same_desc = slots
+                        .get(first.slot as usize)
+                        .is_some_and(|s| *s == CpuDescriptorSlot::Shader(first.desc));
+                    let same_uav = entry.get_uav_subresource(first.slot) == first.uav_subresource;
+                    !(same_desc && same_uav)
+                };
+                if !should_write {
+                    idx += 1;
+                    continue;
+                }
+                // Group contiguous slots that need writing into one host batch.
+                let run_start = idx;
+                run_descs.clear();
+                run_descs.push(first.desc);
+                let mut next_slot = first.slot.saturating_add(1);
+                idx += 1;
+                while idx < resolved.len() && resolved[idx].slot == next_slot {
+                    let cand = &resolved[idx];
+                    let cand_write = if uses_last_synced {
+                        let cur = entry
+                            .last_synced
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(cand.slot as usize)
+                            .copied()
+                            .unwrap_or(0);
+                        cur == cand.prev_w1
+                    } else {
+                        let same_desc = slots
+                            .get(cand.slot as usize)
+                            .is_some_and(|s| *s == CpuDescriptorSlot::Shader(cand.desc));
+                        let same_uav = entry.get_uav_subresource(cand.slot) == cand.uav_subresource;
+                        !(same_desc && same_uav)
+                    };
+                    if !cand_write {
+                        break;
+                    }
+                    run_descs.push(cand.desc);
+                    next_slot = next_slot.saturating_add(1);
+                    idx += 1;
+                }
+                let run_len = run_descs.len();
+                let start_slot_u32 = resolved[run_start].slot;
+                if host
+                    .write_descriptors(host_heap, start_slot_u32, &run_descs)
+                    .is_ok()
+                {
+                    host.descriptors_written(DescriptorRange::new(
+                        host_heap,
+                        start_slot_u32,
+                        run_len as u32,
+                    ));
+                    for item in &resolved[run_start..run_start + run_len] {
+                        if let Some(target) = slots.get_mut(item.slot as usize) {
+                            *target = CpuDescriptorSlot::Shader(item.desc);
+                        }
+                        entry.set_uav_subresource(item.slot, item.uav_subresource);
+                        if uses_last_synced {
+                            entry.set_last_synced_word(item.slot, item.packed_w1);
+                        }
+                        mirrored_count += 1;
+                    }
+                } else {
+                    // Fallback per-slot so one stale token (e.g. destroyed TextureId) does not
+                    // abort valid neighboring descriptors.
+                    for item in &resolved[run_start..run_start + run_len] {
+                        if host
+                            .write_descriptors(host_heap, item.slot, &[item.desc])
+                            .is_ok()
+                        {
+                            host.descriptors_written(DescriptorRange::new(host_heap, item.slot, 1));
+                            if let Some(target) = slots.get_mut(item.slot as usize) {
+                                *target = CpuDescriptorSlot::Shader(item.desc);
+                            }
+                            entry.set_uav_subresource(item.slot, item.uav_subresource);
+                            if uses_last_synced {
+                                entry.set_last_synced_word(item.slot, item.packed_w1);
+                            }
+                            mirrored_count += 1;
+                        }
+                    }
+                }
+            }
+            for item in &cleared {
+                if uses_last_synced {
+                    let cur = entry
+                        .last_synced
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(item.slot as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    if cur != item.prev_w1 {
+                        continue;
+                    }
+                } else {
+                    let already_clear = slots.get(item.slot as usize).is_none_or(|s| {
+                        matches!(s, CpuDescriptorSlot::Empty)
+                            || (*s == CpuDescriptorSlot::Shader(null_desc)
+                                && entry.get_uav_subresource(item.slot).is_none())
+                    });
+                    if already_clear {
+                        continue;
+                    }
+                }
+                if host
+                    .write_descriptors(host_heap, item.slot, &[null_desc])
+                    .is_ok()
+                {
+                    host.descriptors_written(DescriptorRange::new(host_heap, item.slot, 1));
+                    if let Some(target) = slots.get_mut(item.slot as usize) {
+                        *target = CpuDescriptorSlot::Shader(null_desc);
+                    }
+                    entry.set_uav_subresource(item.slot, None);
+                    if uses_last_synced {
+                        entry.set_last_synced_word(item.slot, 0);
+                    }
+                    cleared_count += 1;
+                }
+            }
+        }
+        if mirrored_count > 0 || cleared_count > 0 {
+            trace_xbox_desc_mirror(
+                self.find_heap_id(entry),
+                entry.trace_kind(),
+                mirrored_count,
+                cleared_count,
+                source,
+            );
+        }
+    }
+
+    /// Scan all live shader-visible `CBV_SRV_UAV` and `SAMPLER` heaps for raw-copied Xbox CPU
+    /// descriptor tokens and mirror changed/cleared slots into `host`.
+    ///
+    /// For write-watched `Owned` heaps, polls OS dirty pages (reset-before-read) and scans only
+    /// modified slot ranges (falling back to a full scan on overflow). `Placed` and unwatched
+    /// heaps always perform a full scan.
+    ///
+    /// Returns the set of watched `HeapEntry` pointers already fully covered by this submit's
+    /// dirty-page sync so callers can skip redundant bound-table pre-sync for those heaps only.
+    ///
+    /// Snapshots heap entries and drops the `heaps` lock before scanning or invoking `host`.
+    pub(crate) fn sync_all_shader_visible_heaps(&self, host: &dyn HostGpu) -> HashSet<usize> {
+        let snapshot: Vec<Arc<HeapEntry>> = {
+            let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
+            heaps
+                .values()
+                .filter(|entry| {
+                    let shader_visible =
+                        entry.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0;
+                    let shader_type = entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                        || entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+                    shader_visible && shader_type && entry.host_heap.is_some()
+                })
+                .cloned()
+                .collect()
+        };
+        let mut covered_watched = HashSet::new();
+        for entry in snapshot {
+            if let HeapCpuBacking::Owned(ref backing) = entry.cpu_backing
+                && backing.is_watched()
+            {
+                if let Some(ranges) = backing.poll_dirty_slot_ranges(entry.desc.num_descriptors) {
+                    for (start_slot, count) in ranges {
+                        self.sync_heap_range(host, &entry, start_slot, count, "dirty_page");
+                    }
+                } else {
+                    self.sync_heap_range(host, &entry, 0, entry.desc.num_descriptors, "heap_scan");
+                }
+                covered_watched.insert(Arc::as_ptr(&entry) as usize);
+            } else {
+                self.sync_heap_range(host, &entry, 0, entry.desc.num_descriptors, "heap_scan");
+            }
+        }
+        covered_watched
+    }
+
+    /// Scrub every live `CBV_SRV_UAV` descriptor slot (including heaps detached from `heaps`
+    /// while still referenced by a command list's `BoundTable`) and Xbox descriptor token
+    /// referencing any [`TextureViewId`] in `dead_views`, replacing host heap entries with the
+    /// null resource descriptor before their parent texture is destroyed during live reclamation.
+    ///
+    /// Preserves strict lock ordering (`scrub_gate` write -> `heaps` snapshot+drop ->
+    /// `all_cbv_srv_uav_heaps` upgrade+prune+drop -> `tokens` write+drop -> per-heap `slots` ->
+    /// `uav_subresources` / `last_synced`). Owned CPU backing cells are zeroed under `slots`
+    /// atomically; guest-owned `Placed` RAM is never mutated, while `last_synced` is cleared for
+    /// both `Owned` and `Placed` heaps and token invalidation prevents [`Self::sync_heap_range`]
+    /// from ever re-materializing a dead view.
+    pub(crate) fn scrub_texture_views(
+        &self,
+        host: &dyn HostGpu,
+        dead_views: &HashSet<TextureViewId>,
+    ) -> usize {
+        if dead_views.is_empty() {
+            return 0;
+        }
+        let _scrub_guard = self.scrub_gate.write().unwrap_or_else(|p| p.into_inner());
+        let mut seen_ptrs = HashSet::new();
+        let mut snapshot: Vec<Arc<HeapEntry>> = {
+            let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
+            heaps
+                .values()
+                .filter(|entry| entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                .map(|entry| {
+                    seen_ptrs.insert(Arc::as_ptr(entry) as usize);
+                    Arc::clone(entry)
+                })
+                .collect()
+        };
+        {
+            let mut all_heaps = self
+                .all_cbv_srv_uav_heaps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            all_heaps.retain(|weak| {
+                let Some(entry) = weak.upgrade() else {
+                    return false;
+                };
+                if seen_ptrs.insert(Arc::as_ptr(&entry) as usize) {
+                    snapshot.push(entry);
+                }
+                true
+            });
+        }
+        {
+            let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
+            table.invalidate_texture_views(dead_views);
+        }
+        let Some(null_desc) = null_descriptor_for_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        else {
+            return 0;
+        };
+        let mut scrubbed_total = 0usize;
+        for entry in snapshot {
+            let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
+            let mut matching: Vec<u32> = Vec::new();
+            for (idx, slot) in slots.iter().enumerate() {
+                let is_dead = matches!(
+                    *slot,
+                    CpuDescriptorSlot::Shader(
+                        Descriptor::Texture(view) | Descriptor::StorageTexture(view)
+                    ) if dead_views.contains(&view)
+                );
+                if is_dead && let Ok(slot_u32) = u32::try_from(idx) {
+                    matching.push(slot_u32);
+                }
+            }
+            if matching.is_empty() {
+                continue;
+            }
+            let owned_storage = match &entry.cpu_backing {
+                HeapCpuBacking::Owned(storage) => Some(storage),
+                HeapCpuBacking::Placed(_) => None,
+            };
+            if let Some(host_heap) = entry.host_heap_id() {
+                let mut i = 0usize;
+                while i < matching.len() {
+                    let run_start = matching[i];
+                    let mut run_len = 1u32;
+                    while i + (run_len as usize) < matching.len()
+                        && matching[i + (run_len as usize)] == run_start + run_len
+                    {
+                        run_len += 1;
+                    }
+                    let nulls = vec![null_desc; run_len as usize];
+                    if host.write_descriptors(host_heap, run_start, &nulls).is_ok() {
+                        host.descriptors_written(DescriptorRange::new(
+                            host_heap, run_start, run_len,
+                        ));
+                    } else {
+                        for offset in 0..run_len {
+                            let s = run_start + offset;
+                            if host.write_descriptors(host_heap, s, &[null_desc]).is_ok() {
+                                host.descriptors_written(DescriptorRange::new(host_heap, s, 1));
+                            }
+                        }
+                    }
+                    for offset in 0..run_len {
+                        let s = run_start + offset;
+                        if let Some(target) = slots.get_mut(s as usize) {
+                            *target = CpuDescriptorSlot::Shader(null_desc);
+                        }
+                        entry.set_uav_subresource(s, None);
+                        if let Some(storage) = owned_storage
+                            && let Some(cell) = storage.get(s as usize)
+                        {
+                            cell.write_words([0; 4]);
+                        }
+                        entry.set_last_synced_word(s, 0);
+                        scrubbed_total += 1;
+                    }
+                    i += run_len as usize;
+                }
+            } else {
+                for s in matching {
+                    if let Some(target) = slots.get_mut(s as usize) {
+                        *target = CpuDescriptorSlot::Empty;
+                    }
+                    entry.set_uav_subresource(s, None);
+                    if let Some(storage) = owned_storage
+                        && let Some(cell) = storage.get(s as usize)
+                    {
+                        cell.write_words([0; 4]);
+                    }
+                    entry.set_last_synced_word(s, 0);
+                    scrubbed_total += 1;
+                }
+            }
+        }
+        scrubbed_total
+    }
+
+    /// Return whether `[base, base + byte_len)` is non-empty and disjoint from every live
+    /// heap's CPU range (owned or placed).
+    ///
+    /// This is an advisory preflight for creation; [`Self::try_insert`] rechecks under the
+    /// registry write lock so concurrent duplicate/overlapping placements cannot both succeed.
+    #[must_use]
+    pub(crate) fn cpu_range_available(&self, base: usize, byte_len: usize) -> bool {
+        if base == 0 || byte_len == 0 {
+            return false;
+        }
+        if base.checked_add(byte_len).is_none() {
+            return false;
+        }
+        let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
+        for entry in heaps.values() {
+            let Some((entry_base, entry_len)) = entry.cpu_range() else {
+                return false;
+            };
+            if ranges_overlap(base, byte_len, entry_base, entry_len) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Authoritatively register a new heap and return its numeric ID.
+    ///
+    /// Validates the candidate CPU range and rejects any overlap/duplicate against live
+    /// entries while holding the registry write lock, then allocates a wrap-safe non-zero ID
+    /// (`0`/`u32::MAX` exhaustion returns `IdExhausted`). No host call runs under the lock.
+    pub(crate) fn try_insert(&self, entry: Arc<HeapEntry>) -> Result<u32, RegistryInsertError> {
+        let Some((base, byte_len)) = entry.cpu_range() else {
+            return Err(RegistryInsertError::RangeConflict);
+        };
+        if base.checked_add(byte_len).is_none() {
+            return Err(RegistryInsertError::RangeConflict);
+        }
+        let mut heaps = self.heaps.write().unwrap_or_else(|p| p.into_inner());
+        for existing in heaps.values() {
+            let Some((existing_base, existing_len)) = existing.cpu_range() else {
+                return Err(RegistryInsertError::RangeConflict);
+            };
+            if ranges_overlap(base, byte_len, existing_base, existing_len) {
+                return Err(RegistryInsertError::RangeConflict);
+            }
+        }
+        let mut cur = self.next_id.load(Ordering::Relaxed);
+        let id = loop {
+            if cur == 0 || cur == u32::MAX {
+                return Err(RegistryInsertError::IdExhausted);
+            }
+            match self.next_id.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break cur,
+                Err(next) => cur = next,
+            }
+        };
+        if entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+            let mut all_heaps = self
+                .all_cbv_srv_uav_heaps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            all_heaps.retain(|weak| weak.strong_count() > 0);
+            all_heaps.push(Arc::downgrade(&entry));
+        }
+        heaps.insert(id, entry);
+        Ok(id)
+    }
+
+    /// Register a new heap and return its numeric ID.
+    ///
+    /// IDs are allocated without wraparound; a zero id is never issued and exhaustion or a
+    /// CPU-range conflict returns `None`. Existing callers keep this compatibility surface;
+    /// heap creation uses the internal range-aware insert path to distinguish those errors.
+    pub fn insert(&self, entry: Arc<HeapEntry>) -> Option<u32> {
+        self.try_insert(entry).ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_id_for_test(&self, next: u32) {
+        self.next_id.store(next, Ordering::Relaxed);
+    }
+
+    /// Look up heaps by host descriptor heap ID (frame inspector only; scans the registry).
+    pub(crate) fn heaps_by_host_ids(
+        &self,
+        wanted: &std::collections::HashSet<DescriptorHeapId>,
+    ) -> HashMap<DescriptorHeapId, Arc<HeapEntry>> {
+        if wanted.is_empty() {
+            return HashMap::new();
+        }
+        self.heaps
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter_map(|entry| {
+                let id = entry.host_heap_id()?;
+                wanted.contains(&id).then(|| (id, Arc::clone(entry)))
+            })
+            .collect()
+    }
+
+    /// Look up a heap by numeric ID.
+    pub fn get(&self, id: u32) -> Option<Arc<HeapEntry>> {
+        self.heaps
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    /// Resolve a `D3D12_CPU_DESCRIPTOR_HANDLE` to a live heap slot.
+    ///
+    /// Resolution is pointer-value arithmetic only and never dereferences `handle.ptr`.
+    /// A null, misaligned, out-of-range, foreign, or destroyed-heap handle resolves to `None`.
+    ///
+    /// Lifetime limitation: CPU handles are raw addresses of descriptor backing and are not
+    /// generational. Public D3D12 docs forbid using a handle after its heap is destroyed. If the
+    /// allocator later reuses a freed backing address for a new live heap, an old handle value can
+    /// alias that new heap (ABA); this is inherent to address-valued handles and is recorded as a
+    /// documented limitation with a synthetic reuse test.
+    pub fn resolve_cpu_handle(
+        &self,
+        handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> Option<ResolvedCpuDescriptor> {
+        let ptr = handle.ptr;
+        if ptr == 0 {
+            return None;
+        }
+        let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
+        for (&heap_id, entry) in heaps.iter() {
+            let Some((base, byte_len)) = entry.cpu_range() else {
+                continue;
+            };
+            let Some(offset) = ptr.checked_sub(base) else {
+                continue;
+            };
+            if offset >= byte_len || !offset.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT) {
+                continue;
+            }
+            let slot = offset / DESCRIPTOR_HANDLE_INCREMENT;
+            if slot >= entry.desc.num_descriptors as usize {
+                continue;
+            }
+            return Some(ResolvedCpuDescriptor {
+                heap_id,
+                slot: slot as u32,
+                entry: Arc::clone(entry),
+            });
+        }
+        None
+    }
+
+    /// Resolve a live `ID3D12DescriptorHeap` COM pointer to its heap entry.
+    ///
+    /// The pointer is compared against live registry records as an integer value and is
+    /// never dereferenced.
+    pub fn resolve_heap_object(&self, this: *const c_void) -> Option<Arc<HeapEntry>> {
+        let ptr = this as usize;
+        if ptr == 0 {
+            return None;
+        }
+        let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
+        heaps
+            .values()
+            .find(|entry| entry.com_ptr.load(Ordering::Acquire) == ptr)
+            .cloned()
+    }
+
+    /// Remove a heap on drop.
+    pub fn remove(&self, id: u32) {
+        self.heaps
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+    }
+}
+
+#[cfg(test)]
+/// Build a shader-visible CBV/SRV/UAV [`HeapEntry`] backed by a detached mock host heap.
+pub(crate) fn new_test_heap_entry(host: &Arc<dyn HostGpu>, count: u32) -> Arc<HeapEntry> {
+    let (storage, slots) = try_alloc_descriptor_heap_storage(count).expect("storage");
+    let host_heap = host
+        .create_descriptor_heap(&gantry_host_api::descriptor::DescriptorHeapDesc {
+            kind: gantry_host_api::descriptor::DescriptorKind::ShaderResourceView,
+            count,
+            shader_visible: true,
+        })
+        .expect("host heap");
+    Arc::new(HeapEntry {
+        desc: D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: count,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        host_heap: Some(Arc::new(
+            crate::host_handle::OwnedDescriptorHeap::new_detached(Arc::clone(host), host_heap),
+        )),
+        slots: RwLock::new(slots),
+        uav_subresources: RwLock::new(HashMap::new()),
+        last_synced: Mutex::new(Vec::new()),
+        cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
+        com_ptr: AtomicUsize::new(0),
+    })
+}
+
+#[derive(Debug)]
+struct DeferredTextureViewReaperInner {
+    retired: Vec<TextureViewId>,
+    seen: HashSet<TextureViewId>,
+    closed: bool,
+    quiesce_failed: bool,
+}
+
+/// Device-owned deferral queue for previously-exposed host [`TextureViewId`] handles.
+///
+/// In D3D12, CPU RTV/DSV descriptor handles passed to `OMSetRenderTargets`,
+/// `ClearRenderTargetView`, `ClearDepthStencilView`, and descriptor copies are consumed
+/// synchronously at recording time; titles legally overwrite or release CPU descriptor
+/// slots while open, closed-unsubmitted, or in-flight command lists still reference the
+/// prior host view. Destroying the view immediately on overwrite or heap drop would
+/// poison open Gantry command lists with `GpuError::InvalidHandle`.
+///
+/// Views retired here remain live until `DeviceState::drop` quiesces the host via
+/// [`HostGpu::wait_idle`] and destroys every retired handle once (or abandons them
+/// fail-closed if `wait_idle` fails). If an `ID3D12DescriptorHeap` outlives its device,
+/// its drop path observes the closed reaper and quiesces before destroying its remaining
+/// live views once (still failing closed if `wait_idle` fails or previously failed).
+#[derive(Debug)]
+pub struct DeferredTextureViewReaper {
+    inner: Mutex<DeferredTextureViewReaperInner>,
+}
+
+impl Default for DeferredTextureViewReaper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DeferredTextureViewReaper {
+    /// Create a new device-scoped deferred texture-view reaper.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(DeferredTextureViewReaperInner {
+                retired: Vec::new(),
+                seen: HashSet::new(),
+                closed: false,
+                quiesce_failed: false,
+            }),
+        }
+    }
+
+    /// Create an already-closed reaper for standalone test descriptor heaps constructed
+    /// without a parent `DeviceState`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_detached() -> Self {
+        Self {
+            inner: Mutex::new(DeferredTextureViewReaperInner {
+                retired: Vec::new(),
+                seen: HashSet::new(),
+                closed: true,
+                quiesce_failed: false,
+            }),
+        }
+    }
+
+    /// Number of retired texture views currently awaiting quiescent destruction.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retired
+            .len()
+    }
+
+    /// Record a previously-exposed [`TextureViewId`] for deferred destruction without
+    /// invoking [`HostGpu::destroy_texture_view`] immediately.
+    ///
+    /// Deduplicates by handle so duplicate retirement never double-destroys a view.
+    pub fn retire(&self, view: TextureViewId) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.seen.insert(view) {
+            inner.retired.push(view);
+        }
+    }
+
+    /// Record a batch of previously-exposed [`TextureViewId`] handles under one lock
+    /// acquisition without invoking [`HostGpu::destroy_texture_view`] immediately.
+    pub fn retire_batch(&self, views: &[TextureViewId]) {
+        if views.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for &view in views {
+            if inner.seen.insert(view) {
+                inner.retired.push(view);
+            }
+        }
+    }
+
+    /// Take all pending retired views for device teardown and mark this reaper closed.
+    ///
+    /// The caller must quiesce the host via [`HostGpu::wait_idle`] before destroying the
+    /// returned views, and call [`Self::mark_quiesce_failed`] if `wait_idle` fails.
+    pub(crate) fn take_for_device_drop(&self) -> Vec<TextureViewId> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.closed = true;
+        if inner.quiesce_failed {
+            inner.retired.clear();
+            return Vec::new();
+        }
+        std::mem::take(&mut inner.retired)
+    }
+
+    /// Record that [`HostGpu::wait_idle`] failed during teardown so any surviving heaps
+    /// fail closed rather than destroying potentially in-flight views.
+    pub(crate) fn mark_quiesce_failed(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.quiesce_failed = true;
+        inner.retired.clear();
+    }
+
+    /// Quiesce `host` via [`HostGpu::wait_idle`] and destroy all pending retired views,
+    /// marking this reaper closed. Fails closed without destroying views if `wait_idle`
+    /// returns an error.
+    pub fn drain_after_quiesce(&self, host: &dyn HostGpu) {
+        let views = self.take_for_device_drop();
+        if views.is_empty() {
+            return;
+        }
+        if host.wait_idle().is_ok() {
+            for view in views {
+                host.destroy_texture_view(view);
+            }
+        } else {
+            self.mark_quiesce_failed();
+        }
+    }
+
+    /// Retire live RTV/DSV views from a dropping descriptor heap while its parent device
+    /// is still live, or quiesce-and-destroy them if the device has already dropped.
+    pub(crate) fn retire_or_drain_on_heap_drop(&self, host: &dyn HostGpu, views: &[TextureViewId]) {
+        if views.is_empty() {
+            return;
+        }
+        let to_destroy = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.quiesce_failed {
+                inner.retired.clear();
+                return;
+            }
+            if !inner.closed {
+                for &view in views {
+                    if inner.seen.insert(view) {
+                        inner.retired.push(view);
+                    }
+                }
+                return;
+            }
+            let mut out = std::mem::take(&mut inner.retired);
+            for &view in views {
+                if inner.seen.insert(view) {
+                    out.push(view);
+                }
+            }
+            out
+        };
+        if to_destroy.is_empty() {
+            return;
+        }
+        if host.wait_idle().is_ok() {
+            for view in to_destroy {
+                host.destroy_texture_view(view);
+            }
+        } else {
+            self.mark_quiesce_failed();
+        }
+    }
+}
