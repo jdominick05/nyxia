@@ -1,0 +1,40 @@
+//! `ID3D12PipelineState` COM object for Compute and Graphics PSOs (with per-topology variants).
+
+mod spirv_meta;
+mod state;
+mod template;
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+pub use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
+#[cfg(test)]
+use spirv_meta::{AddrOrigin, ClauseSet, ParamClause, SpirvPsbFlags};
+pub use spirv_meta::{
+    ComputeSpirvMeta, GraphicsSpirvMeta, parse_compute_spirv_meta,
+    parse_compute_spirv_meta_with_roots, parse_spirv_unbounded_psb_bitcast,
+    parse_spirv_unrooted_bda,
+};
+pub(crate) use spirv_meta::{parse_graphics_spirv_meta_with_roots, sanitize_workgroup_size};
+#[allow(unused_imports)]
+pub(crate) use state::new_compute_pipeline_with_owner;
+pub use state::{
+    ID3D12PipelineState, PipelineState, new_compute_pipeline, new_compute_pipeline_with_meta,
+    new_compute_pipeline_with_reaper, new_compute_pipeline_with_root_params,
+    new_compute_pipeline_with_root_params_and_meta, new_graphics_pipeline,
+    new_graphics_pipeline_with_root_params, new_mesh_pipeline_with_root_params,
+    new_unavailable_pipeline,
+};
+pub(crate) use state::{
+    new_compute_pipeline_with_shared_template, new_graphics_pipeline_with_shared_template,
+    new_mesh_pipeline_with_shared_template,
+};
+#[allow(unused_imports)]
+pub(crate) use template::{CreatedGraphicsPipeline, create_host_graphics_pipeline};
+pub(crate) use template::{
+    GraphicsPipelineState, MaterializeKind, create_host_mesh_pipeline, note_fresh_deferred_failure,
+};
+pub use template::{
+    GraphicsPipelineTemplate, GraphicsVariantCache, ID3D12PipelineStateVtbl, PipelineKind,
+    UnavailablePsoInfo,
+};

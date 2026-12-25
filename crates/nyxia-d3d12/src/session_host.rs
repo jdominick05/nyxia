@@ -21,7 +21,7 @@ use gantry_host_api::command::{
 use gantry_host_api::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
 };
-use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features, MemoryBudgetUsage};
 use gantry_host_api::execution::{GlobalBarrier, MemoryCopy, ValueWait, ValueWrite};
 use gantry_host_api::pipeline::{
     ComputePipelineDesc, GraphicsPipelineDesc, GraphicsPipelineDescEx, MeshPipelineDesc,
@@ -238,7 +238,7 @@ pub(crate) fn estimate_texture_bytes(desc: &TextureDesc) -> u64 {
 /// is called:
 /// - metadata getters (`adapter_info`, `features`, `device_info`) return cached
 ///   snapshots without failing or panicking;
-/// - `host_memory_import_alignment` returns `None`;
+/// - `host_memory_import_alignment` and `memory_budget_usage` return `None`;
 /// - `destroy_*` and `descriptors_written` become no-ops;
 /// - every `GpuResult<T>` method returns `Err(GpuError::DeviceLost)`;
 /// - [`resource_stats`](Self::resource_stats) continues returning the final
@@ -1387,6 +1387,12 @@ impl HostGpu for SessionHostGpu {
         self.require_inner()?
             .clear_color_texture(list, texture, subresource, color)
     }
+
+    // ── live memory budget & usage ───────────────────────────────────────────
+
+    fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
+        self.inner_arc().and_then(|h| h.memory_budget_usage())
+    }
 }
 
 #[cfg(test)]
@@ -1409,6 +1415,7 @@ mod tests {
         wait_idle_calls: Arc<AtomicUsize>,
         dropped: Arc<AtomicBool>,
         import_alignment: Option<u64>,
+        memory_budget_usage: Option<MemoryBudgetUsage>,
         mapping_buf: Mutex<Vec<u8>>,
         wait_fence_entered: Option<mpsc::Sender<()>>,
         wait_fence_release: Option<Mutex<mpsc::Receiver<()>>>,
@@ -1439,6 +1446,10 @@ mod tests {
                 wait_idle_calls,
                 dropped,
                 import_alignment: Some(4096),
+                memory_budget_usage: Some(MemoryBudgetUsage {
+                    device_local_usage: 256 * 1024,
+                    device_local_budget: 1024 * 1024,
+                }),
                 mapping_buf: Mutex::new(vec![0u8; 64]),
                 wait_fence_entered: None,
                 wait_fence_release: None,
@@ -1841,6 +1852,10 @@ mod tests {
             self.import_alignment
         }
 
+        fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
+            self.memory_budget_usage
+        }
+
         fn fill_buffer(&self, _list: CommandListId, _fill: &BufferFill) -> GpuResult<()> {
             Ok(())
         }
@@ -1877,6 +1892,13 @@ mod tests {
         assert!(session.features().queries);
         assert_eq!(session.device_info().memory_budget, 1024 * 1024);
         assert_eq!(session.host_memory_import_alignment(), Some(4096));
+        assert_eq!(
+            session.memory_budget_usage(),
+            Some(MemoryBudgetUsage {
+                device_local_usage: 256 * 1024,
+                device_local_budget: 1024 * 1024,
+            })
+        );
         assert!(!session.is_revoked());
 
         // Forwarded calls succeed before shutdown (including overridden growth methods).
@@ -1941,6 +1963,7 @@ mod tests {
         assert!(leaked_com_ref.features().indirect_draws);
         assert_eq!(leaked_com_ref.device_info().memory_budget, 1024 * 1024);
         assert_eq!(leaked_com_ref.host_memory_import_alignment(), None);
+        assert_eq!(leaked_com_ref.memory_budget_usage(), None);
 
         // All `GpuResult` methods return `Err(GpuError::DeviceLost)` once revoked.
         assert!(matches!(
@@ -1997,6 +2020,37 @@ mod tests {
         leaked_com_ref.destroy_fence(fence);
         leaked_com_ref.destroy_command_list(list);
         assert_eq!(destroy_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn session_host_memory_budget_usage_forwards_live_and_returns_none_after_revocation() {
+        let expected = MemoryBudgetUsage {
+            device_local_usage: 512 * 1024 * 1024,
+            device_local_budget: 8 * 1024 * 1024 * 1024,
+        };
+        let mut mock = CountingMockHost::new(
+            HostToken::new(1),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        mock.memory_budget_usage = Some(expected);
+        let session = SessionHostGpu::new(Arc::new(mock));
+
+        assert_eq!(session.memory_budget_usage(), Some(expected));
+        assert!(session.shutdown());
+        assert_eq!(session.memory_budget_usage(), None);
+
+        // When the inner host reports `None` (extension unavailable), forwarding preserves `None`.
+        let mut none_mock = CountingMockHost::new(
+            HostToken::new(2),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        none_mock.memory_budget_usage = None;
+        let none_session = SessionHostGpu::new(Arc::new(none_mock));
+        assert_eq!(none_session.memory_budget_usage(), None);
+        assert!(none_session.shutdown());
+        assert_eq!(none_session.memory_budget_usage(), None);
     }
 
     #[test]
