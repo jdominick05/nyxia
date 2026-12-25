@@ -1,6 +1,8 @@
 //! Linux (`libc`) implementations of [`HostMemory`], [`PageWatch`], and [`HostClock`].
 
 use std::ffi::c_void;
+#[cfg(target_pointer_width = "64")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::clock::HostClock;
@@ -10,6 +12,138 @@ use crate::memory::{
     uncovered_physical_gaps, validate_physical_runs, validate_reserve_args, validate_subrange,
 };
 use crate::watch::{PageWatch, WatchCallback, WatchHandle};
+
+/// Exclusive 40-bit GPU virtual address ceiling (`1 TiB`) on 64-bit Linux.
+///
+/// Guest virtual reservations must satisfy `base + size <= GUEST_GPU_VA_CEILING` so every
+/// guest byte address has bits `[63:40] == 0`, matching the Windows backend and preserving
+/// Gantry's 48-bit BDA invariant even on LA57 Linux kernels.
+#[cfg(target_pointer_width = "64")]
+const GUEST_GPU_VA_CEILING: usize = 1usize << 40;
+
+/// Lower wrap-around floor (`4 GiB`) for downward Linux guest VA hint stepping, staying well
+/// above typical low-memory PIE/heap mappings and `vm.mmap_min_addr`.
+#[cfg(target_pointer_width = "64")]
+const GUEST_GPU_VA_FLOOR: usize = 0x0000_0001_0000_0000;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!((GUEST_GPU_VA_CEILING & (ALLOCATION_GRANULARITY - 1)) == 0);
+    assert!(GUEST_GPU_VA_FLOOR < GUEST_GPU_VA_CEILING);
+};
+
+#[cfg(target_pointer_width = "64")]
+static NEXT_LINUX_VA_HINT: AtomicUsize = AtomicUsize::new(GUEST_GPU_VA_CEILING);
+
+fn is_within_guest_va_limit(base: usize, size: usize) -> bool {
+    #[cfg(target_pointer_width = "64")]
+    {
+        base.checked_add(size)
+            .is_some_and(|end| end <= GUEST_GPU_VA_CEILING)
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        base.checked_add(size).is_some()
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+fn compute_below_ceiling_hint(cursor: usize, total: usize, align: usize) -> Option<usize> {
+    if align == 0 || !align.is_power_of_two() || align >= GUEST_GPU_VA_CEILING {
+        return None;
+    }
+    if total == 0 || total > GUEST_GPU_VA_CEILING {
+        return None;
+    }
+    let ceiling = cursor.min(GUEST_GPU_VA_CEILING);
+    let start = ceiling.checked_sub(total)?;
+    let hint = start & !(align - 1);
+    (hint != 0).then_some(hint)
+}
+
+#[cfg(target_pointer_width = "64")]
+fn reserve_bounded_64(size: usize, align: usize, total: usize) -> OsResult<usize> {
+    // Any non-zero `align`-aligned reservation `[base, base + size)` below `GUEST_GPU_VA_CEILING`
+    // requires `base >= align` and therefore `total = size + align <= GUEST_GPU_VA_CEILING`.
+    if align >= GUEST_GPU_VA_CEILING || total > GUEST_GPU_VA_CEILING {
+        return Err(OsError::OutOfMemory);
+    }
+
+    const MAX_ATTEMPTS: usize = 64;
+    let mut stride = total.max(align);
+    let mut cursor = NEXT_LINUX_VA_HINT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            let base = if cur > GUEST_GPU_VA_CEILING || cur <= GUEST_GPU_VA_FLOOR {
+                GUEST_GPU_VA_CEILING
+            } else {
+                cur
+            };
+            let next = compute_below_ceiling_hint(base, total, align)
+                .filter(|&h| h > GUEST_GPU_VA_FLOOR)
+                .unwrap_or(GUEST_GPU_VA_CEILING);
+            Some(next)
+        })
+        .unwrap_or(GUEST_GPU_VA_CEILING);
+
+    for attempt in 0..MAX_ATTEMPTS {
+        let Some(hint) = compute_below_ceiling_hint(cursor, total, align).or_else(|| {
+            cursor = GUEST_GPU_VA_CEILING;
+            compute_below_ceiling_hint(cursor, total, align)
+        }) else {
+            return Err(OsError::OutOfMemory);
+        };
+
+        // SAFETY: hint-only anonymous private `PROT_NONE` reservation without `MAP_FIXED`;
+        // never overwrites existing mappings.
+        let raw = unsafe {
+            libc::mmap(
+                hint as *mut c_void,
+                total,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(OsError::OutOfMemory);
+        }
+
+        let raw_addr = raw as usize;
+        let aligned = (raw_addr + align - 1) & !(align - 1);
+        if is_within_guest_va_limit(aligned, size) {
+            let prefix = aligned - raw_addr;
+            if prefix > 0 {
+                // SAFETY: unmapping unused unaligned leading bytes of our own mmap.
+                unsafe { libc::munmap(raw, prefix) };
+            }
+            let suffix_addr = aligned + size;
+            let suffix = (raw_addr + total) - suffix_addr;
+            if suffix > 0 {
+                // SAFETY: unmapping unused trailing bytes of our own mmap.
+                unsafe { libc::munmap(suffix_addr as *mut c_void, suffix) };
+            }
+            return Ok(aligned);
+        }
+
+        // Hint collided and kernel fell back above the 40-bit ceiling: unmap and probe lower.
+        // SAFETY: `raw` was just returned by `mmap(..., total, ...)`.
+        unsafe { libc::munmap(raw, total) };
+
+        let step = if attempt == 0 {
+            stride
+        } else {
+            stride = stride.saturating_mul(2).min(GUEST_GPU_VA_CEILING / 16);
+            stride
+        };
+        cursor = hint.saturating_sub(step);
+        if cursor <= GUEST_GPU_VA_FLOOR {
+            cursor = GUEST_GPU_VA_CEILING;
+        }
+    }
+
+    Err(OsError::OutOfMemory)
+}
 
 /// Linux `memfd_create`-backed anonymous shared memory section with a linear RW view.
 #[derive(Debug)]
@@ -129,34 +263,41 @@ impl LinuxMemory {
             .checked_add(align)
             .ok_or(OsError::InvalidArgument("size + alignment overflow"))?;
 
-        // SAFETY: anonymous private `PROT_NONE` reservation.
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                total,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(OsError::OutOfMemory);
-        }
+        #[cfg(target_pointer_width = "64")]
+        let aligned = reserve_bounded_64(size, align, total)?;
 
-        let raw_addr = raw as usize;
-        let aligned = (raw_addr + align - 1) & !(align - 1);
-        let prefix = aligned - raw_addr;
-        if prefix > 0 {
-            // SAFETY: unmapping unused unaligned leading bytes of our own mmap.
-            unsafe { libc::munmap(raw, prefix) };
-        }
-        let suffix_addr = aligned + size;
-        let suffix = (raw_addr + total) - suffix_addr;
-        if suffix > 0 {
-            // SAFETY: unmapping unused trailing bytes of our own mmap.
-            unsafe { libc::munmap(suffix_addr as *mut c_void, suffix) };
-        }
+        #[cfg(not(target_pointer_width = "64"))]
+        let aligned = {
+            // SAFETY: anonymous private `PROT_NONE` reservation.
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    total,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                return Err(OsError::OutOfMemory);
+            }
+
+            let raw_addr = raw as usize;
+            let aligned = (raw_addr + align - 1) & !(align - 1);
+            let prefix = aligned - raw_addr;
+            if prefix > 0 {
+                // SAFETY: unmapping unused unaligned leading bytes of our own mmap.
+                unsafe { libc::munmap(raw, prefix) };
+            }
+            let suffix_addr = aligned + size;
+            let suffix = (raw_addr + total) - suffix_addr;
+            if suffix > 0 {
+                // SAFETY: unmapping unused trailing bytes of our own mmap.
+                unsafe { libc::munmap(suffix_addr as *mut c_void, suffix) };
+            }
+            aligned
+        };
 
         Ok(VirtualRegion::from_raw(aligned, size, write_watch))
     }
@@ -191,6 +332,7 @@ impl HostMemory for LinuxMemory {
         if let Some(hint) = preferred_base
             && hint != 0
             && hint.is_multiple_of(align)
+            && is_within_guest_va_limit(hint, size)
         {
             // SAFETY: hint-only anonymous PROT_NONE mmap without MAP_FIXED; never overwrites existing mappings.
             let raw = unsafe {
@@ -205,10 +347,11 @@ impl HostMemory for LinuxMemory {
             };
             if raw != libc::MAP_FAILED {
                 let addr = raw as usize;
-                if addr.is_multiple_of(align) {
+                if addr.is_multiple_of(align) && is_within_guest_va_limit(addr, size) {
                     return Ok(VirtualRegion::from_raw(addr, size, false));
                 }
-                // SAFETY: `raw` is a fresh anonymous mapping of `size` bytes that did not satisfy `align`.
+                // SAFETY: `raw` is a fresh anonymous mapping of `size` bytes that did not satisfy
+                // `align` or the 40-bit guest VA ceiling.
                 unsafe { libc::munmap(raw, size) };
             }
         }
@@ -441,5 +584,131 @@ impl HostClock for LinuxClock {
 
     fn sleep(&self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    use crate::error::OsError;
+    use crate::memory::{ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, VirtualRegion};
+
+    use super::{
+        GUEST_GPU_VA_CEILING, LinuxMemory, compute_below_ceiling_hint, is_within_guest_va_limit,
+    };
+
+    fn assert_region_within_40bit_va(region: &VirtualRegion, expected_size: usize, align: usize) {
+        let eff_align = if align == 0 {
+            ALLOCATION_GRANULARITY
+        } else {
+            align
+        };
+        assert_ne!(region.base(), 0, "reservation base must be non-zero");
+        assert_eq!(region.size(), expected_size);
+        assert_eq!(
+            region.base() % eff_align,
+            0,
+            "base {:#x} is not aligned to {eff_align:#x}",
+            region.base()
+        );
+        let end = region
+            .base()
+            .checked_add(region.size())
+            .expect("region base + size must not overflow");
+        assert!(
+            end <= GUEST_GPU_VA_CEILING,
+            "reservation [{:#x}, {end:#x}) exceeds 40-bit GPU VA ceiling ({:#x})",
+            region.base(),
+            GUEST_GPU_VA_CEILING
+        );
+    }
+
+    #[test]
+    fn guest_va_limit_helper_checks_exact_40bit_boundaries() {
+        let g = ALLOCATION_GRANULARITY;
+        assert!(is_within_guest_va_limit(g, g));
+        assert!(is_within_guest_va_limit(GUEST_GPU_VA_CEILING - g, g));
+        assert!(!is_within_guest_va_limit(GUEST_GPU_VA_CEILING - g, 2 * g));
+        assert!(!is_within_guest_va_limit(GUEST_GPU_VA_CEILING, g));
+        assert!(!is_within_guest_va_limit(GUEST_GPU_VA_CEILING + g, g));
+        assert!(!is_within_guest_va_limit(usize::MAX - (g - 1), 2 * g));
+    }
+
+    #[test]
+    fn below_ceiling_hint_respects_alignment_and_bounds() {
+        let g = ALLOCATION_GRANULARITY;
+        let align_2m = 2 * 1024 * 1024;
+
+        let h1 = compute_below_ceiling_hint(GUEST_GPU_VA_CEILING, 2 * g, g).unwrap();
+        assert_eq!(h1 % g, 0);
+        assert!(h1 + 2 * g <= GUEST_GPU_VA_CEILING);
+
+        let h2 = compute_below_ceiling_hint(GUEST_GPU_VA_CEILING, 3 * align_2m, align_2m).unwrap();
+        assert_eq!(h2 % align_2m, 0);
+        assert!(h2 + 3 * align_2m <= GUEST_GPU_VA_CEILING);
+
+        assert_eq!(
+            compute_below_ceiling_hint(GUEST_GPU_VA_CEILING, GUEST_GPU_VA_CEILING, g),
+            None
+        );
+        assert_eq!(
+            compute_below_ceiling_hint(GUEST_GPU_VA_CEILING, g, GUEST_GPU_VA_CEILING),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_reservations_and_hints_enforce_40bit_va_ceiling() {
+        let mem = LinuxMemory::new();
+        let g = ALLOCATION_GRANULARITY;
+        let align_2m = 2 * 1024 * 1024;
+        let align_4m = 4 * 1024 * 1024;
+
+        // Hold multiple concurrent reservations across alignments to exercise cursor stepping.
+        let mut live = Vec::new();
+        for &(size, align) in &[
+            (g, 0),
+            (4 * g, g),
+            (g, align_2m),
+            (align_2m, align_2m),
+            (g, align_4m),
+            (align_4m, align_4m),
+        ] {
+            let r = mem.reserve(size, align).unwrap();
+            assert_region_within_40bit_va(&r, size, align);
+            mem.commit(&r, 0, mem.page_size(), MemoryProtection::ReadWrite)
+                .unwrap();
+            // SAFETY: first page of `r` was just committed ReadWrite.
+            unsafe {
+                *r.as_mut_ptr() = 0x5A;
+                assert_eq!(*r.as_ptr(), 0x5A);
+            }
+            live.push(r);
+        }
+
+        // Above-ceiling or straddling hints must fall through to bounded below-40-bit reserve.
+        for &hint in &[
+            GUEST_GPU_VA_CEILING,
+            GUEST_GPU_VA_CEILING + 0x0000_00C7_0000_0000,
+            GUEST_GPU_VA_CEILING - g,
+        ] {
+            let r = mem.reserve_at(Some(hint), 2 * g, g).unwrap();
+            assert_region_within_40bit_va(&r, 2 * g, g);
+            assert_ne!(r.base(), hint);
+            mem.free(r).unwrap();
+        }
+
+        // Impossible below-40-bit requests must fail closed with OutOfMemory.
+        assert!(matches!(
+            mem.reserve(g, GUEST_GPU_VA_CEILING),
+            Err(OsError::OutOfMemory)
+        ));
+        assert!(matches!(
+            mem.reserve(GUEST_GPU_VA_CEILING, g),
+            Err(OsError::OutOfMemory)
+        ));
+
+        for r in live {
+            mem.free(r).unwrap();
+        }
     }
 }
