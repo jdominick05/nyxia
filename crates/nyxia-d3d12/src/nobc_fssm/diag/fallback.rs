@@ -48,8 +48,8 @@ pub(in super::super) enum FssmEmitMode {
 impl FssmEmitMode {
     fn from_options(opts: &EmitOptions) -> Self {
         match (opts.helper_lane_policy(), opts.bvh_mode()) {
-            (HelperLanePolicy::Strict, BvhMode::Refuse) => Self::Strict,
-            (HelperLanePolicy::Approximate, BvhMode::Refuse) => Self::Approx,
+            (HelperLanePolicy::Strict, BvhMode::Refuse | BvhMode::Software(_)) => Self::Strict,
+            (HelperLanePolicy::Approximate, BvhMode::Refuse | BvhMode::Software(_)) => Self::Approx,
             (HelperLanePolicy::Strict, BvhMode::StubMiss) => Self::BvhStub,
             (HelperLanePolicy::Approximate, BvhMode::StubMiss) => Self::ApproxAndBvhStub,
         }
