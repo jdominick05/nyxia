@@ -1,25 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-labelledby="nyxia-title nyxia-desc">
   <title id="nyxia-title">Nyxia — Open-Source Xbox Series X|S Emulator</title>
-  <desc id="nyxia-desc">Dark obsidian and emerald banner with NX monogram, NYXIA wordmark, and subtitle Open-Source Xbox Series X|S Emulator · Portable · Vulkan 1.3.</desc>
+  <desc id="nyxia-desc">Precision graphite studio banner with emerald NX hexagonal mark, NYXIA wordmark, and subtitle Xbox Series X|S Emulator · Portable · Powered by Gantry.</desc>
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#070b0a"/>
-      <stop offset="55%" stop-color="#0b1210"/>
-      <stop offset="100%" stop-color="#060908"/>
+      <stop offset="0%" stop-color="#111316"/>
+      <stop offset="52%" stop-color="#15181D"/>
+      <stop offset="100%" stop-color="#0D0F12"/>
     </linearGradient>
-    <radialGradient id="aura-left" cx="15%" cy="50%" r="36%">
-      <stop offset="0%" stop-color="#10b981" stop-opacity="0.22"/>
-      <stop offset="60%" stop-color="#059669" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#070b0a" stop-opacity="0"/>
+    <radialGradient id="aura-mark" cx="15.5%" cy="50%" r="30%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#059669" stop-opacity="0.045"/>
+      <stop offset="100%" stop-color="#111316" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="aura-right" cx="88%" cy="18%" r="34%">
-      <stop offset="0%" stop-color="#34d399" stop-opacity="0.12"/>
-      <stop offset="100%" stop-color="#070b0a" stop-opacity="0"/>
+    <radialGradient id="studio-sheen" cx="86%" cy="14%" r="36%">
+      <stop offset="0%" stop-color="#94a3b8" stop-opacity="0.055"/>
+      <stop offset="100%" stop-color="#0D0F12" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="emerald-line" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#34d399"/>
-      <stop offset="45%" stop-color="#10b981" stop-opacity="0.8"/>
-      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    <linearGradient id="hex-fill" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1A1F27"/>
+      <stop offset="100%" stop-color="#111419"/>
     </linearGradient>
     <linearGradient id="hex-stroke" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#6ee7b7"/>
@@ -30,37 +29,50 @@
       <stop offset="0%" stop-color="#6ee7b7"/>
       <stop offset="100%" stop-color="#10b981"/>
     </linearGradient>
+    <linearGradient id="emerald-line" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="42%" stop-color="#10b981" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </linearGradient>
     <linearGradient id="wordmark" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#f8fafc"/>
-      <stop offset="100%" stop-color="#cbd5e1"/>
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
     </linearGradient>
   </defs>
 
-  <rect x="2" y="2" width="1196" height="296" rx="18" fill="url(#bg)" stroke="#10b981" stroke-opacity="0.32" stroke-width="1.5"/>
-  <rect x="2" y="2" width="1196" height="296" rx="18" fill="url(#aura-left)"/>
-  <rect x="2" y="2" width="1196" height="296" rx="18" fill="url(#aura-right)"/>
+  <!-- Studio Graphite Card -->
+  <rect x="1" y="1" width="1198" height="298" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1198" height="298" rx="16" fill="url(#aura-mark)"/>
+  <rect x="1" y="1" width="1198" height="298" rx="16" fill="url(#studio-sheen)"/>
+  <rect x="1" y="1" width="1198" height="298" rx="16" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
+  <line x1="17" y1="2" x2="1183" y2="2" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="1"/>
 
-  <g stroke="#10b981" stroke-opacity="0.14" stroke-width="1" fill="none">
-    <path d="M 880 2 L 1040 162 L 1198 162"/>
-    <path d="M 960 2 L 1120 162"/>
-    <path d="M 28 28 H 58 M 28 28 V 58"/>
-    <path d="M 1172 272 H 1142 M 1172 272 V 242"/>
+  <!-- Subtle Architectural Framing & Precision Traces -->
+  <g fill="none" stroke-width="1">
+    <path d="M 904 1 L 1062 159 L 1199 159" stroke="#FFFFFF" stroke-opacity="0.05"/>
+    <path d="M 976 1 L 1134 159" stroke="#FFFFFF" stroke-opacity="0.04"/>
+    <path d="M 1020 117 L 1062 159 H 1126" stroke="#10b981" stroke-opacity="0.32" stroke-width="1.25"/>
+    <path d="M 24 24 H 48 M 24 24 V 48" stroke="#FFFFFF" stroke-opacity="0.12"/>
+    <path d="M 1176 276 H 1152 M 1176 276 V 252" stroke="#FFFFFF" stroke-opacity="0.12"/>
   </g>
+  <circle cx="1062" cy="159" r="2.75" fill="#34d399" fill-opacity="0.72"/>
 
+  <!-- Hexagonal NX Mark -->
   <g>
-    <polygon points="175,68 246,109 246,191 175,232 104,191 104,109" fill="#0d1714" stroke="url(#hex-stroke)" stroke-width="2.5"/>
-    <polygon points="175,78 237,114 237,186 175,222 113,186 113,114" fill="none" stroke="#34d399" stroke-opacity="0.22" stroke-width="1"/>
-    <path d="M130 182 V118 H141 L163 159 V118 H173 V182 H162 L140 141 V182 Z" fill="#f1f5f9"/>
-    <path d="M181 118 H193 L221 182 H209 Z" fill="url(#x-grad)"/>
-    <path d="M209 118 H221 L193 182 H181 Z" fill="#34d399" fill-opacity="0.88"/>
+    <polygon points="174,68 245,109 245,191 174,232 103,191 103,109" fill="url(#hex-fill)" stroke="url(#hex-stroke)" stroke-width="2.25"/>
+    <polygon points="174,77 237,113.5 237,186.5 174,223 111,186.5 111,113.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
+    <path d="M129 182 V118 H140 L162 159 V118 H172 V182 H161 L139 141 V182 Z" fill="#F1F5F9"/>
+    <path d="M180 118 H192 L220 182 H208 Z" fill="url(#x-grad)"/>
+    <path d="M208 118 H220 L192 182 H180 Z" fill="#34d399" fill-opacity="0.88"/>
   </g>
 
+  <!-- Typography & Eyebrow -->
   <g font-family="'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif">
-    <rect x="296" y="58" width="292" height="26" rx="13" fill="#052e23" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-    <text x="442" y="75" text-anchor="middle" fill="#6ee7b7" font-size="11.5" font-weight="700" letter-spacing="2">CLEAN-ROOM · AGPL-3.0 · GANTRY</text>
+    <rect x="294" y="57" width="312" height="26" rx="13" fill="#13221D" stroke="#10b981" stroke-opacity="0.36" stroke-width="1"/>
+    <text x="450" y="74.2" text-anchor="middle" fill="#6EE7B7" font-size="11.5" font-weight="700" letter-spacing="1.7">OPEN-SOURCE · AGPL-3.0 · VULKAN 1.3</text>
 
-    <text x="294" y="160" fill="url(#wordmark)" font-size="78" font-weight="800" letter-spacing="10">NYXIA</text>
-    <rect x="296" y="182" width="520" height="2.5" rx="1.25" fill="url(#emerald-line)"/>
-    <text x="296" y="218" fill="#cbd5e1" font-size="22" font-weight="500" letter-spacing="0.4">Open-Source Xbox Series X|S Emulator · Portable · Vulkan 1.3</text>
+    <text x="292" y="160" fill="url(#wordmark)" font-size="78" font-weight="800" letter-spacing="10">NYXIA</text>
+    <rect x="294" y="182" width="528" height="2" rx="1" fill="url(#emerald-line)"/>
+    <text x="294" y="219" fill="#CBD5E1" font-size="21.5" font-weight="500" letter-spacing="0.25">Xbox Series X|S Emulator · Portable · Powered by Gantry</text>
   </g>
 </svg>

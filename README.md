@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>A clean-room, open-source Xbox Series X|S (Gen9) emulator focused on portability, space-saving <code>.szvd</code> game storage, and modern Vulkan 1.3 graphics.</strong>
+  <strong>An open-source Xbox Series X|S (Gen9) emulator focused on portability, space-saving <code>.szvd</code> game storage, and modern Vulkan 1.3 graphics.</strong>
 </p>
 
 <p align="center">
@@ -17,6 +17,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#highlights">Highlights</a> ·
   <a href="#in-game-controls">Controls</a> ·
   <a href="#system-requirements">Requirements</a> ·
   <a href="docs/compatibility.md">Compatibility</a> ·
@@ -30,31 +31,41 @@
 > [!NOTE]
 > **Pre-Alpha Status (`v0.1.0-alpha.7+`):** Nyxia is in active early development. It can boot an unmodified commercial Xbox Series X|S title on real Vulkan 1.3 GPUs through sign-in, 4K video playback, menus, and live controller or keyboard input with full 2D rendering; **3D world rendering** is the active next milestone. See the [Compatibility Matrix](docs/compatibility.md) and [Roadmap](docs/roadmap.md) for current progress and upcoming milestones.
 
-## Quick Start
+## Highlights
 
-1. **Download & Extract:** Grab the latest portable archive (`.zip` for Windows or `.tar.gz` for Linux) from the [Releases page](https://github.com/jdominick05/nyxia/releases) and extract it anywhere—no installer required. *(See [SECURITY.md](SECURITY.md) to verify official release signatures.)*
-2. **Launch Nyxia:** Run `nyxia-app` to open the desktop library. Your configuration (`nyxia-config.json`) stays right beside the app, while saves and the shader/pipeline cache default to your system's user data and cache directories (saves can be redirected with `--save-dir` or `NYXIA_SAVE_DIR`).
-3. **Add Your Games:** Point Nyxia at your legally dumped Xbox Series X|S game folder or compressed `.szvd` archive.
-4. **Play:** Connect a controller (or customize keyboard bindings in **Settings**) and click **Launch**.
-
-> **Tip — Save Disk Space:** Open the built-in **Packer** tab inside `nyxia-app` to compress large game folders into single-file `.szvd` archives (with automatic deduplication, integrity checks, and small update overlays) without needing to extract them to play.
+- **Desktop Shell:** Poster Grid and List library views with 2:3 cover artwork, 8 Dark & Light themes, a 2-pane **Settings** workspace with **Game Saves** management and save slots, and a built-in **Archive Packer** (`.szvd` compression, delta overlays, and BLAKE3 Merkle verification).
+- **In-Game Experience:** Split-pane `Shift+Tab` command overlay (inline frame cap, HUD tier, audio, fullscreen, and native screenshot capture), 3-tier GPU-composited `F3` performance HUD (`Minimal`, `Detailed`, `Developer`), and live shader compilation progress.
+- **Portable by Default:** Extract and run anywhere—no installer required. Configuration (`nyxia-config.json`) stays beside `nyxia-app`, while saves and shader/pipeline caches default to standard user directories (override saves with `--save-dir` or `NYXIA_SAVE_DIR`).
 
 ### Desktop UI Preview
 
 <p align="center">
-  <img src="docs/assets/nyxia-ui-library.png" alt="Nyxia Portable Game Library UI" width="49%">
-  <img src="docs/assets/nyxia-ui-packer.png" alt="Nyxia .szvd Archive & Delta Manager UI" width="49%">
+  <img src="docs/assets/nyxia-ui-library.png" alt="Nyxia Desktop Library — Dark Theme" width="49%">
+  <img src="docs/assets/nyxia-ui-library-light.png" alt="Nyxia Desktop Library — Light Theme" width="49%">
 </p>
 <p align="center">
-  <sub>Nyxia portable desktop shell — Game Library and built-in <code>.szvd</code> Packer.</sub>
+  <img src="docs/assets/nyxia-ui-packer.png" alt="Nyxia Built-In .szvd Archive Packer" width="49%">
+  <img src="docs/assets/nyxia-ui-settings.png" alt="Nyxia 2-Pane Settings Workspace" width="49%">
 </p>
+<p align="center">
+  <sub>Nyxia desktop shell — Game Library (Dark &amp; Light), built-in <code>.szvd</code> Archive Packer, and 2-pane Settings workspace.</sub>
+</p>
+
+## Quick Start
+
+1. **Download & Extract:** Grab the latest portable archive (`.zip` for Windows or `.tar.gz` for Linux) from the [Releases page](https://github.com/jdominick05/nyxia/releases) and extract it anywhere. *(See [SECURITY.md](SECURITY.md) to verify official release signatures.)*
+2. **Launch Nyxia:** Run `nyxia-app` to open the desktop library.
+3. **Add Your Games:** Point Nyxia at your legally dumped Xbox Series X|S game folder or compressed `.szvd` archive.
+4. **Play:** Connect a controller (or customize keyboard bindings in **Settings**) and click **Launch**.
+
+> **Tip — Save Disk Space:** Open the built-in **Archive Packer** tab inside `nyxia-app` to compress large game folders into single-file `.szvd` archives with automatic deduplication, BLAKE3 Merkle integrity checks, and small delta update overlays—playable directly without extracting.
 
 ## In-Game Controls
 
 | Shortcut | Action |
 |---|---|
-| `Shift+Tab` | Toggle the translucent in-game overlay (always releases mouse capture) |
-| `F3` | Cycle performance HUD (`Off` → `Minimal` → `Detailed` → `Developer`) |
+| `Shift+Tab` | Toggle the split-pane in-game command overlay (always releases mouse capture) |
+| `F3` | Cycle GPU-composited performance HUD (`Off` → `Minimal` → `Detailed` → `Developer`) |
 | `F11` / `Alt+Enter` | Toggle borderless fullscreen |
 | `F12` | Capture a native-resolution PNG screenshot to `screenshots/` |
 | `Ctrl+Alt` *(configurable)* | Release mouse capture while gameplay is focused |
@@ -77,10 +88,11 @@ Every release includes the built-in 10-page **Nyxia Capability Bench** so you ca
 
 Want to run the benchmark from the CLI or with an AI coding agent? See [Reporting Compatibility Findings](docs/compatibility.md#reporting-compatibility-findings).
 
-## Legal & Clean-Room
+## Legal & Licensing
 
-- **Bring your own legally dumped games.** Nyxia does **not** include or link to games, firmware, BIOS, or encryption keys, and contains no DRM-bypass or decryption tools.
-- **100% clean-room open source.** Licensed under [AGPL-3.0-or-later](LICENSE) on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core. Piracy is strictly unsupported.
+Built from scratch under [AGPL-3.0-or-later](LICENSE) using only public hardware and OS specifications, on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core.
+
+**Bring your own legally dumped games.** Nyxia ships no games, firmware, BIOS, encryption keys, or DRM-bypass tools. Piracy is strictly unsupported.
 
 ## For Developers
 
@@ -88,4 +100,5 @@ Want to run the benchmark from the CLI or with an AI coding agent? See [Reportin
 - [docs/architecture.md](docs/architecture.md) — Emulator stack, crate boundaries, and graphics/caching design.
 - [docs/compatibility.md](docs/compatibility.md) — Compatibility tiers, subsystem coverage, and GPU hardware matrix.
 - [docs/szvd-format.md](docs/szvd-format.md) — `.szvd` v1 binary specification, chunk cache tuning, and `nyxia-pack` CLI examples.
+- [docs/faq.md](docs/faq.md) & [docs/roadmap.md](docs/roadmap.md) — Frequently asked questions and upcoming milestones.
 - [SECURITY.md](SECURITY.md) — Verifying SLSA Level 3 release attestations, SHA-256 checksums, and reporting vulnerabilities.
