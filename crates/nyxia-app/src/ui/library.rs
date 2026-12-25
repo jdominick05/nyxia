@@ -1,8 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use egui::{
-    CornerRadius, Margin, ProgressBar, RichText, ScrollArea, Stroke, TextureOptions, Ui, Vec2,
-};
+use egui::{CornerRadius, Margin, ProgressBar, ScrollArea, Stroke, TextureOptions, Ui, Vec2};
 
 use super::NyxiaApp;
 use super::widgets::{
@@ -119,17 +117,11 @@ impl NyxiaApp {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(theme::text_page_title("Game library").color(palette.text_primary));
                 ui.label(
-                    RichText::new("Game library")
-                        .size(22.0)
-                        .strong()
-                        .color(palette.text_primary),
-                );
-                ui.label(
-                    RichText::new(
+                    theme::text_caption(
                         "Portable .szvd archives, delta overlays, and loose title folders",
                     )
-                    .size(12.0)
                     .color(palette.text_muted),
                 );
             });
@@ -260,11 +252,7 @@ impl NyxiaApp {
             .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Filter:")
-                            .color(palette.text_secondary)
-                            .size(12.5),
-                    );
+                    ui.label(theme::text_body("Filter:").color(palette.text_secondary));
                     text_input_with_menu(
                         ui,
                         palette,
@@ -352,12 +340,11 @@ impl NyxiaApp {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Scanning library")
-                                .size(12.5)
+                            theme::text_body("Scanning library")
                                 .strong()
                                 .color(palette.text_primary),
                         );
-                        let bar_w = (ui.available_width() - 260.0).max(120.0);
+                        let bar_w = (ui.available_width() - 300.0).max(120.0);
                         ui.add(
                             ProgressBar::new(frac)
                                 .desired_width(bar_w)
@@ -366,13 +353,12 @@ impl NyxiaApp {
                                 .animate(!self.deterministic),
                         );
                         ui.label(
-                            RichText::new(format!(
+                            theme::text_mono_value(format!(
                                 "{:4.0}% · {} found · {}",
                                 frac * 100.0,
                                 scan.progress.entries_found,
                                 scan.progress.current_label
                             ))
-                            .size(11.5)
                             .color(palette.text_secondary),
                         );
                     });
@@ -390,13 +376,12 @@ impl NyxiaApp {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!(
+                            theme::text_body(format!(
                                 "Fetching cover art {} / {} — {}",
                                 (art.done + 1).min(art.total),
                                 art.total,
                                 art.current_title
                             ))
-                            .size(12.5)
                             .strong()
                             .color(palette.text_primary),
                         );
@@ -409,8 +394,7 @@ impl NyxiaApp {
                                 .animate(!self.deterministic),
                         );
                         ui.label(
-                            RichText::new(format!("{:4.0}%", frac * 100.0))
-                                .size(12.0)
+                            theme::text_mono_value(format!("{:4.0}%", frac * 100.0))
                                 .strong()
                                 .color(palette.accent_bright),
                         );
@@ -432,7 +416,7 @@ impl NyxiaApp {
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(msg).size(12.0).color(palette.text_secondary));
+                        ui.label(theme::text_caption(msg).color(palette.text_secondary));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(theme::animated_small_button("Dismiss", palette))
@@ -457,8 +441,7 @@ impl NyxiaApp {
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(self.scan_warnings[0].as_str())
-                            .size(12.0)
+                        theme::text_caption(self.scan_warnings[0].as_str())
                             .color(palette.badge_warn_fg),
                     );
                 });
@@ -488,17 +471,14 @@ impl NyxiaApp {
                 ui.vertical_centered(|ui| {
                     ui.add_space(28.0);
                     ui.label(
-                        RichText::new("No matching titles in configured library sources")
-                            .size(15.0)
-                            .strong()
+                        theme::text_section_title("No matching titles in configured library sources")
                             .color(palette.text_primary),
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(
+                        theme::text_caption(
                             "Click \"Add folder...\" or \"Add .szvd archive...\", or drag and drop .szvd archives or folders into this window.",
                         )
-                        .size(12.0)
                         .color(palette.text_muted),
                     );
                     ui.add_space(28.0);
@@ -555,9 +535,7 @@ impl NyxiaApp {
                                         // Row 1: Title + badges + primary buttons
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new(&entry.display_name)
-                                                    .size(15.5)
-                                                    .strong()
+                                                theme::text_section_title(&entry.display_name)
                                                     .color(palette.text_primary),
                                             );
                                             render_entry_kind_badge(ui, entry, palette);
@@ -617,11 +595,14 @@ impl NyxiaApp {
                                         // Row 2: Path + file/chunk counts + overlay names
                                         ui.horizontal_wrapped(|ui| {
                                             ui.label(
-                                                RichText::new(entry.path.display().to_string())
-                                                    .size(11.5)
-                                                    .color(palette.text_muted),
+                                                theme::text_caption(
+                                                    entry.path.display().to_string(),
+                                                )
+                                                .color(palette.text_muted),
                                             );
-                                            ui.label(RichText::new("·").color(palette.text_muted));
+                                            ui.label(
+                                                theme::text_caption("·").color(palette.text_muted),
+                                            );
                                             let meta_summary = if entry.kind == EntryKind::LooseDir
                                             {
                                                 format!(
@@ -646,14 +627,14 @@ impl NyxiaApp {
                                                 )
                                             };
                                             ui.label(
-                                                RichText::new(meta_summary)
-                                                    .size(11.5)
+                                                theme::text_caption(meta_summary)
                                                     .color(palette.text_secondary),
                                             );
 
                                             if !entry.delta_overlays.is_empty() {
                                                 ui.label(
-                                                    RichText::new("·").color(palette.text_muted),
+                                                    theme::text_caption("·")
+                                                        .color(palette.text_muted),
                                                 );
                                                 let names: Vec<String> = entry
                                                     .delta_overlays
@@ -670,11 +651,10 @@ impl NyxiaApp {
                                                     "Overlays"
                                                 };
                                                 ui.label(
-                                                    RichText::new(format!(
+                                                    theme::text_caption(format!(
                                                         "{overlay_prefix}: {}",
                                                         names.join(", ")
                                                     ))
-                                                    .size(11.5)
                                                     .color(palette.accent_bright),
                                                 );
                                             }
@@ -688,7 +668,7 @@ impl NyxiaApp {
                                             let pct = frac * 100.0;
                                             ui.horizontal(|ui| {
                                                 let bar_w =
-                                                    (ui.available_width() - 335.0).max(150.0);
+                                                    (ui.available_width() - 415.0).max(120.0);
                                                 ui.add(
                                                     ProgressBar::new(frac)
                                                         .desired_width(bar_w)
@@ -697,20 +677,18 @@ impl NyxiaApp {
                                                         .animate(false),
                                                 );
                                                 ui.label(
-                                                    RichText::new(format!("{pct:5.1}%"))
-                                                        .size(12.0)
+                                                    theme::text_mono_value(format!("{pct:5.1}%"))
                                                         .strong()
                                                         .color(palette.accent_bright),
                                                 );
                                                 ui.label(
-                                                    RichText::new(format!(
+                                                    theme::text_mono_value(format!(
                                                         "{} / {} · {:.0} MB/s · ETA {}",
                                                         format_iec_bytes(job.snapshot.bytes_done),
                                                         format_iec_bytes(job.snapshot.bytes_total),
                                                         job.mb_per_sec,
                                                         job.eta_text
                                                     ))
-                                                    .size(11.5)
                                                     .color(palette.text_secondary),
                                                 );
                                             });
@@ -735,20 +713,18 @@ impl NyxiaApp {
                                                         }),
                                                 );
                                                 ui.label(
-                                                    RichText::new(format!(
+                                                    theme::text_mono_value(format!(
                                                         "{} on disk / {} logical",
                                                         format_iec_bytes(entry.container_bytes),
                                                         format_iec_bytes(entry.logical_bytes),
                                                     ))
-                                                    .size(11.5)
                                                     .color(palette.text_secondary),
                                                 );
                                                 if saved > 0.05 {
                                                     ui.label(
-                                                        RichText::new(format!(
+                                                        theme::text_mono_value(format!(
                                                             "({saved:.1}% saved)"
                                                         ))
-                                                        .size(11.5)
                                                         .strong()
                                                         .color(palette.accent_bright),
                                                     );
@@ -771,8 +747,7 @@ impl NyxiaApp {
                                                             .add_enabled(
                                                                 !art_fetching,
                                                                 theme::animated_small_button(
-                                                                    RichText::new("Fetch art")
-                                                                        .size(11.5),
+                                                                    "Fetch art",
                                                                     palette,
                                                                 ),
                                                             )
@@ -829,8 +804,7 @@ impl NyxiaApp {
 
                                         ui.add_space(6.0);
                                         ui.label(
-                                            RichText::new(&entry.display_name)
-                                                .size(14.0)
+                                            theme::text_body(&entry.display_name)
                                                 .strong()
                                                 .color(palette.text_primary),
                                         );
@@ -858,10 +832,12 @@ impl NyxiaApp {
                                                         .animate(false),
                                                 );
                                                 ui.label(
-                                                    RichText::new(format!("{:.0}%", frac * 100.0))
-                                                        .size(11.0)
-                                                        .strong()
-                                                        .color(palette.accent_bright),
+                                                    theme::text_mono_caption(format!(
+                                                        "{:.0}%",
+                                                        frac * 100.0
+                                                    ))
+                                                    .strong()
+                                                    .color(palette.accent_bright),
                                                 );
                                             });
                                         } else {
@@ -876,8 +852,7 @@ impl NyxiaApp {
                                                 format_iec_bytes(entry.container_bytes)
                                             };
                                             ui.label(
-                                                RichText::new(size_line)
-                                                    .size(11.5)
+                                                theme::text_mono_value(size_line)
                                                     .color(palette.text_secondary),
                                             );
                                         }

@@ -1,4 +1,4 @@
-use egui::{CornerRadius, Margin, RichText, Stroke, Ui, Vec2};
+use egui::{CornerRadius, Margin, Stroke, Ui, Vec2};
 
 use super::{NyxiaApp, Tab};
 use crate::theme::{self, ThemePalette};
@@ -22,15 +22,9 @@ impl NyxiaApp {
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(theme::text_display("NYXIA").color(palette.text_primary));
                         ui.label(
-                            RichText::new("NYXIA")
-                                .size(20.0)
-                                .strong()
-                                .color(palette.text_primary),
-                        );
-                        ui.label(
-                            RichText::new("XBOX SERIES X|S")
-                                .size(9.5)
+                            theme::text_badge("XBOX SERIES X|S")
                                 .strong()
                                 .color(palette.accent_bright),
                         );
@@ -46,8 +40,7 @@ impl NyxiaApp {
                 ui.add_space(12.0);
 
                 ui.label(
-                    RichText::new("NAVIGATION")
-                        .size(10.0)
+                    theme::text_badge("NAVIGATION")
                         .strong()
                         .color(palette.text_muted),
                 );
@@ -80,13 +73,10 @@ impl NyxiaApp {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new("Gantry VkHost · Vulkan 1.3")
-                            .size(10.5)
-                            .color(palette.text_muted),
+                        theme::text_badge("Gantry VkHost · Vulkan 1.3").color(palette.text_muted),
                     );
                     ui.label(
-                        RichText::new(self.config_status.summary_label())
-                            .size(10.5)
+                        theme::text_badge(self.config_status.summary_label())
                             .color(palette.text_secondary),
                     );
                     ui.add_space(6.0);
@@ -163,12 +153,12 @@ impl NyxiaApp {
                 ui.set_min_width(ui.available_width());
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(RichText::new(title).size(13.5).strong().color(if selected {
+                    ui.label(theme::text_body(title).strong().color(if selected {
                         palette.accent_soft
                     } else {
                         palette.text_primary
                     }));
-                    ui.label(RichText::new(subtitle).size(10.5).color(palette.text_muted));
+                    ui.label(theme::text_badge(subtitle).color(palette.text_muted));
                 });
             })
             .response;

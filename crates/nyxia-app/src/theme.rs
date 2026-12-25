@@ -4,7 +4,8 @@
 //! every panel, card, badge, input, and monogram adapts cleanly across themes.
 
 use egui::{
-    Color32, CornerRadius, Frame, Margin, NumExt as _, Painter, Pos2, Rect, Stroke, Vec2, Visuals,
+    Color32, CornerRadius, FontId, Frame, Margin, NumExt as _, Painter, Pos2, Rect, RichText,
+    Stroke, TextStyle, Vec2, Visuals,
 };
 use serde::{Deserialize, Serialize};
 
@@ -337,12 +338,151 @@ pub struct ThemePalette {
     pub is_dark: bool,
 }
 
-/// Apply `palette` and spacing rules to `ctx`.
+/// Centralized typography scale tokens (in logical points) shared across the
+/// launcher tabs, modals, `Shift+Tab` overlay, startup screen, and `F3` HUD.
+///
+/// Proportional styles are used for headings, labels, navigation, and buttons;
+/// monospace styles are used for numeric metrics, telemetry values, key
+/// bindings, hashes, and log lines.
+pub const FONT_SIZE_PAGE_TITLE: f32 = 22.0;
+/// Hero metric figures, brand wordmark, and startup screen headline.
+pub const FONT_SIZE_DISPLAY: f32 = 20.0;
+/// Card titles, section headers, library entry titles, and overlay titles.
+pub const FONT_SIZE_SECTION_TITLE: f32 = 15.0;
+/// Standard body copy, form labels, sub-section headers, and nav titles.
+pub const FONT_SIZE_BODY: f32 = 13.0;
+/// Button labels across launcher controls and overlay actions.
+pub const FONT_SIZE_BUTTON: f32 = 13.0;
+/// Secondary descriptions, muted subtitles, helper notes, and metadata text.
+pub const FONT_SIZE_CAPTION: f32 = 11.5;
+/// Compact pill badges, micro uppercase labels, and dense HUD row keys.
+pub const FONT_SIZE_BADGE: f32 = 10.0;
+/// Standard monospace numeric and technical values (metrics, timings, bindings).
+pub const FONT_SIZE_MONO_VALUE: f32 = 11.5;
+/// Compact monospace telemetry values (HUD rows, pill details, hashes, logs).
+pub const FONT_SIZE_MONO_CAPTION: f32 = 10.0;
+
+/// Custom [`egui::TextStyle`] name for hero display text (`20.0` proportional).
+pub const TEXT_STYLE_DISPLAY: &str = "display";
+/// Custom [`egui::TextStyle`] name for section/card titles (`15.0` proportional).
+pub const TEXT_STYLE_SECTION_TITLE: &str = "section_title";
+/// Custom [`egui::TextStyle`] name for captions and muted labels (`11.5` proportional).
+pub const TEXT_STYLE_CAPTION: &str = "caption";
+/// Custom [`egui::TextStyle`] name for compact monospace values (`10.0` monospace).
+pub const TEXT_STYLE_MONO_CAPTION: &str = "mono_caption";
+
+/// Construct a bold proportional page title (`22.0`).
+#[must_use]
+pub fn text_page_title(text: impl Into<String>) -> RichText {
+    RichText::new(text)
+        .font(FontId::proportional(FONT_SIZE_PAGE_TITLE))
+        .strong()
+}
+
+/// Construct a bold proportional hero display label (`20.0`).
+#[must_use]
+pub fn text_display(text: impl Into<String>) -> RichText {
+    RichText::new(text)
+        .font(FontId::proportional(FONT_SIZE_DISPLAY))
+        .strong()
+}
+
+/// Construct a bold proportional section or card title (`15.0`).
+#[must_use]
+pub fn text_section_title(text: impl Into<String>) -> RichText {
+    RichText::new(text)
+        .font(FontId::proportional(FONT_SIZE_SECTION_TITLE))
+        .strong()
+}
+
+/// Construct standard proportional body text (`13.0`).
+#[must_use]
+pub fn text_body(text: impl Into<String>) -> RichText {
+    RichText::new(text).font(FontId::proportional(FONT_SIZE_BODY))
+}
+
+/// Construct proportional button label text (`13.0`).
+#[must_use]
+pub fn text_button(text: impl Into<String>) -> RichText {
+    RichText::new(text).font(FontId::proportional(FONT_SIZE_BUTTON))
+}
+
+/// Construct secondary/muted proportional caption text (`11.5`).
+#[must_use]
+pub fn text_caption(text: impl Into<String>) -> RichText {
+    RichText::new(text).font(FontId::proportional(FONT_SIZE_CAPTION))
+}
+
+/// Construct compact proportional badge or micro-label text (`10.0`).
+#[must_use]
+pub fn text_badge(text: impl Into<String>) -> RichText {
+    RichText::new(text).font(FontId::proportional(FONT_SIZE_BADGE))
+}
+
+/// Construct bold hero monospace stat figure text (`20.0` monospace).
+#[must_use]
+pub fn text_mono_stat(text: impl Into<String>) -> RichText {
+    RichText::new(text)
+        .font(FontId::monospace(FONT_SIZE_DISPLAY))
+        .strong()
+}
+
+/// Construct bold emphasized monospace metric text (`13.0` monospace).
+#[must_use]
+pub fn text_mono_emphasis(text: impl Into<String>) -> RichText {
+    RichText::new(text)
+        .font(FontId::monospace(FONT_SIZE_BODY))
+        .strong()
+}
+
+/// Construct standard monospace numeric/technical value text (`11.5` monospace).
+#[must_use]
+pub fn text_mono_value(text: impl Into<String>) -> RichText {
+    RichText::new(text).font(FontId::monospace(FONT_SIZE_MONO_VALUE))
+}
+
+/// Construct compact monospace telemetry/log text (`10.0` monospace).
+#[must_use]
+pub fn text_mono_caption(text: impl Into<String>) -> RichText {
+    RichText::new(text).font(FontId::monospace(FONT_SIZE_MONO_CAPTION))
+}
+
+/// Apply `palette`, typography scale, and spacing rules to `ctx`.
 pub fn apply_nyxia_theme(ctx: &egui::Context, palette: &ThemePalette, deterministic: bool) {
     let mut style = (*ctx.global_style()).clone();
     if deterministic {
         style.animation_time = 0.0;
     }
+    style.text_styles = [
+        (
+            TextStyle::Heading,
+            FontId::proportional(FONT_SIZE_PAGE_TITLE),
+        ),
+        (
+            TextStyle::Name(TEXT_STYLE_DISPLAY.into()),
+            FontId::proportional(FONT_SIZE_DISPLAY),
+        ),
+        (
+            TextStyle::Name(TEXT_STYLE_SECTION_TITLE.into()),
+            FontId::proportional(FONT_SIZE_SECTION_TITLE),
+        ),
+        (TextStyle::Body, FontId::proportional(FONT_SIZE_BODY)),
+        (TextStyle::Button, FontId::proportional(FONT_SIZE_BUTTON)),
+        (
+            TextStyle::Name(TEXT_STYLE_CAPTION.into()),
+            FontId::proportional(FONT_SIZE_CAPTION),
+        ),
+        (TextStyle::Small, FontId::proportional(FONT_SIZE_BADGE)),
+        (
+            TextStyle::Monospace,
+            FontId::monospace(FONT_SIZE_MONO_VALUE),
+        ),
+        (
+            TextStyle::Name(TEXT_STYLE_MONO_CAPTION.into()),
+            FontId::monospace(FONT_SIZE_MONO_CAPTION),
+        ),
+    ]
+    .into();
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.window_margin = Margin::same(14);
@@ -426,7 +566,7 @@ pub fn pill_badge(ui: &mut egui::Ui, label: &str, fill: Color32, text: Color32, 
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(label).size(11.0).strong().color(text));
+            ui.label(text_badge(label).strong().color(text));
         });
 }
 
@@ -827,6 +967,134 @@ mod tests {
         for theme in ThemeId::ALL {
             let p = theme.palette();
             assert_eq!(p.badge_ok_bg, p.accent_soft_bg, "{theme:?} badge_ok_bg");
+        }
+    }
+
+    #[test]
+    fn typography_scale_has_strict_descending_order() {
+        const {
+            assert!(FONT_SIZE_PAGE_TITLE > FONT_SIZE_DISPLAY);
+            assert!(FONT_SIZE_DISPLAY > FONT_SIZE_SECTION_TITLE);
+            assert!(FONT_SIZE_SECTION_TITLE > FONT_SIZE_BODY);
+            assert!(FONT_SIZE_BODY == FONT_SIZE_BUTTON);
+            assert!(FONT_SIZE_BODY > FONT_SIZE_CAPTION);
+            assert!(FONT_SIZE_CAPTION > FONT_SIZE_BADGE);
+            assert!(FONT_SIZE_MONO_VALUE > FONT_SIZE_MONO_CAPTION);
+            assert!(FONT_SIZE_BADGE > 0.0);
+            assert!(FONT_SIZE_MONO_CAPTION > 0.0);
+        }
+    }
+
+    #[test]
+    fn apply_nyxia_theme_populates_all_text_styles() {
+        let ctx = egui::Context::default();
+        for theme in ThemeId::ALL {
+            let palette = theme.palette();
+            apply_nyxia_theme(&ctx, &palette, true);
+            let style = ctx.global_style();
+
+            let heading = style
+                .text_styles
+                .get(&TextStyle::Heading)
+                .expect("Heading style");
+            assert_eq!(heading.family, egui::FontFamily::Proportional);
+            assert_eq!(heading.size, FONT_SIZE_PAGE_TITLE);
+
+            let display = style
+                .text_styles
+                .get(&TextStyle::Name(TEXT_STYLE_DISPLAY.into()))
+                .expect("display style");
+            assert_eq!(display.family, egui::FontFamily::Proportional);
+            assert_eq!(display.size, FONT_SIZE_DISPLAY);
+
+            let section = style
+                .text_styles
+                .get(&TextStyle::Name(TEXT_STYLE_SECTION_TITLE.into()))
+                .expect("section_title style");
+            assert_eq!(section.family, egui::FontFamily::Proportional);
+            assert_eq!(section.size, FONT_SIZE_SECTION_TITLE);
+
+            let body = style.text_styles.get(&TextStyle::Body).expect("Body style");
+            assert_eq!(body.family, egui::FontFamily::Proportional);
+            assert_eq!(body.size, FONT_SIZE_BODY);
+
+            let button = style
+                .text_styles
+                .get(&TextStyle::Button)
+                .expect("Button style");
+            assert_eq!(button.family, egui::FontFamily::Proportional);
+            assert_eq!(button.size, FONT_SIZE_BUTTON);
+
+            let caption = style
+                .text_styles
+                .get(&TextStyle::Name(TEXT_STYLE_CAPTION.into()))
+                .expect("caption style");
+            assert_eq!(caption.family, egui::FontFamily::Proportional);
+            assert_eq!(caption.size, FONT_SIZE_CAPTION);
+
+            let small = style
+                .text_styles
+                .get(&TextStyle::Small)
+                .expect("Small style");
+            assert_eq!(small.family, egui::FontFamily::Proportional);
+            assert_eq!(small.size, FONT_SIZE_BADGE);
+
+            let mono = style
+                .text_styles
+                .get(&TextStyle::Monospace)
+                .expect("Monospace style");
+            assert_eq!(mono.family, egui::FontFamily::Monospace);
+            assert_eq!(mono.size, FONT_SIZE_MONO_VALUE);
+
+            let mono_caption = style
+                .text_styles
+                .get(&TextStyle::Name(TEXT_STYLE_MONO_CAPTION.into()))
+                .expect("mono_caption style");
+            assert_eq!(mono_caption.family, egui::FontFamily::Monospace);
+            assert_eq!(mono_caption.size, FONT_SIZE_MONO_CAPTION);
+        }
+    }
+
+    #[test]
+    fn typography_helpers_use_expected_font_families_and_sizes() {
+        let ctx = egui::Context::default();
+        apply_nyxia_theme(&ctx, &ThemeId::EmeraldDark.palette(), true);
+        let style = ctx.global_style();
+
+        let resolve = |rt: RichText| -> FontId {
+            let job = egui::WidgetText::from(rt).into_layout_job(
+                &style,
+                egui::FontSelection::Default,
+                egui::Align::LEFT,
+            );
+            job.sections[0].format.font_id.clone()
+        };
+
+        let prop_cases = [
+            (text_page_title("Title"), FONT_SIZE_PAGE_TITLE),
+            (text_display("NYXIA"), FONT_SIZE_DISPLAY),
+            (text_section_title("Card"), FONT_SIZE_SECTION_TITLE),
+            (text_body("Body"), FONT_SIZE_BODY),
+            (text_button("Click"), FONT_SIZE_BUTTON),
+            (text_caption("Muted"), FONT_SIZE_CAPTION),
+            (text_badge("TAG"), FONT_SIZE_BADGE),
+        ];
+        for (rt, expected_size) in prop_cases {
+            let fid = resolve(rt);
+            assert_eq!(fid.family, egui::FontFamily::Proportional);
+            assert_eq!(fid.size, expected_size);
+        }
+
+        let mono_cases = [
+            (text_mono_stat("67.40 GiB"), FONT_SIZE_DISPLAY),
+            (text_mono_emphasis("60.0 FPS"), FONT_SIZE_BODY),
+            (text_mono_value("16.67 ms"), FONT_SIZE_MONO_VALUE),
+            (text_mono_caption("0x0000"), FONT_SIZE_MONO_CAPTION),
+        ];
+        for (rt, expected_size) in mono_cases {
+            let fid = resolve(rt);
+            assert_eq!(fid.family, egui::FontFamily::Monospace);
+            assert_eq!(fid.size, expected_size);
         }
     }
 

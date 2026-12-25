@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use egui::{Align2, CornerRadius, Margin, RichText, Stroke, Vec2};
+use egui::{Align2, CornerRadius, Margin, Stroke, Vec2};
 use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS};
 
 use super::{NyxiaApp, PackerMode, Tab, TitleWindowSession};
@@ -12,7 +12,7 @@ use crate::game_window::{CliLaunchState, LaunchRequest, LaunchTarget, LaunchView
 use crate::library::{self, EntryKind, LibraryEntry, VerifyStatus};
 use crate::native_surface::NativePresentationSurface;
 use crate::runtime::LaunchSession;
-use crate::theme::ThemePalette;
+use crate::theme::{self, ThemePalette};
 
 impl NyxiaApp {
     pub(super) fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
@@ -74,8 +74,7 @@ impl NyxiaApp {
                     .inner_margin(Margin::symmetric(20, 12))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new(message)
-                                .size(14.0)
+                            theme::text_body(message)
                                 .strong()
                                 .color(palette.accent_soft),
                         );
