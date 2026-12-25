@@ -4,11 +4,13 @@ mod dual_plane;
 mod resource_barrier;
 mod xbox_enhanced;
 
+use crate::enhanced_barriers::adapt_global_barrier_for_kind;
 use crate::resource::{ResourceInner, XboxTextureGuestBacking};
 use crate::types::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
 };
 use gantry_host_api::command::{Barrier, Extent3, Offset3, TextureSubresource};
+use gantry_host_api::execution::GlobalBarrier;
 use gantry_host_api::resource::{Format, ResourceState, SubresourceRange, TextureAspect};
 use gantry_host_api::{CommandListId, HostGpu, TextureId};
 use std::sync::{Arc, Weak};
@@ -107,6 +109,24 @@ fn emit_barriers_op(
     rec.record_op(r, ReplayOp::Barriers(barriers));
 }
 
+fn emit_global_barriers_op(
+    host: &dyn HostGpu,
+    rec: &mut Recording,
+    cmd: CommandListId,
+    mut barriers: Vec<GlobalBarrier>,
+) {
+    if barriers.is_empty() {
+        return;
+    }
+    if let Some(seg) = rec.active_segment() {
+        for barrier in &mut barriers {
+            *barrier = adapt_global_barrier_for_kind(*barrier, seg.kind);
+        }
+    }
+    let r = host.global_barriers(cmd, &barriers);
+    rec.record_op(r, ReplayOp::GlobalBarriers(barriers));
+}
+
 fn emit_barriers_with_tex_transitions(
     host: &dyn HostGpu,
     rec: &mut Recording,
@@ -125,5 +145,105 @@ fn emit_barriers_with_tex_transitions(
         rec.pending_xbox_texture_transitions.extend(tex_transitions);
         rec.pending_texture_state_transitions
             .extend(state_transitions);
+    }
+}
+
+enum PendingBarrierBatch {
+    Resource {
+        barriers: Vec<Barrier>,
+        tex_transitions: Vec<(Arc<XboxTextureGuestBacking>, Option<u32>, ResourceState)>,
+        state_transitions: Vec<(Weak<ResourceInner>, ResourceState)>,
+    },
+    Global(Vec<GlobalBarrier>),
+}
+
+/// Ordered queue of resource and global barrier batches collected before locking `Recording`.
+#[derive(Default)]
+struct PendingBarrierQueue {
+    batches: Vec<PendingBarrierBatch>,
+    barriers: Vec<Barrier>,
+    tex_transitions: Vec<(Arc<XboxTextureGuestBacking>, Option<u32>, ResourceState)>,
+    state_transitions: Vec<(Weak<ResourceInner>, ResourceState)>,
+}
+
+impl PendingBarrierQueue {
+    fn is_empty(&self) -> bool {
+        self.batches.is_empty() && self.barriers.is_empty()
+    }
+
+    fn push_resource(&mut self, barrier: Barrier) {
+        self.barriers.push(barrier);
+    }
+
+    fn push_tex_transition(
+        &mut self,
+        backing: Arc<XboxTextureGuestBacking>,
+        subresource: Option<u32>,
+        after: ResourceState,
+    ) {
+        self.tex_transitions.push((backing, subresource, after));
+    }
+
+    fn push_state_transition(&mut self, inner: Weak<ResourceInner>, after: ResourceState) {
+        self.state_transitions.push((inner, after));
+    }
+
+    fn flush_resources_into_batches(&mut self) {
+        if self.barriers.is_empty() {
+            return;
+        }
+        let barriers = std::mem::take(&mut self.barriers);
+        let tex_transitions = std::mem::take(&mut self.tex_transitions);
+        let state_transitions = std::mem::take(&mut self.state_transitions);
+        self.batches.push(PendingBarrierBatch::Resource {
+            barriers,
+            tex_transitions,
+            state_transitions,
+        });
+    }
+
+    fn push_global(&mut self, barrier: GlobalBarrier) {
+        self.flush_resources_into_batches();
+        if let Some(PendingBarrierBatch::Global(existing)) = self.batches.last_mut() {
+            existing.push(barrier);
+        } else {
+            self.batches
+                .push(PendingBarrierBatch::Global(vec![barrier]));
+        }
+    }
+
+    fn push_globals(&mut self, barriers: Vec<GlobalBarrier>) {
+        if barriers.is_empty() {
+            return;
+        }
+        self.flush_resources_into_batches();
+        if let Some(PendingBarrierBatch::Global(existing)) = self.batches.last_mut() {
+            existing.extend(barriers);
+        } else {
+            self.batches.push(PendingBarrierBatch::Global(barriers));
+        }
+    }
+
+    fn emit_all(mut self, host: &dyn HostGpu, rec: &mut Recording, cmd: CommandListId) {
+        self.flush_resources_into_batches();
+        for batch in self.batches {
+            match batch {
+                PendingBarrierBatch::Resource {
+                    barriers,
+                    tex_transitions,
+                    state_transitions,
+                } => emit_barriers_with_tex_transitions(
+                    host,
+                    rec,
+                    cmd,
+                    barriers,
+                    tex_transitions,
+                    state_transitions,
+                ),
+                PendingBarrierBatch::Global(barriers) => {
+                    emit_global_barriers_op(host, rec, cmd, barriers);
+                }
+            }
+        }
     }
 }

@@ -9,6 +9,8 @@
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 
+use gantry_host_api::command::CommandListKind;
+use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
 use gantry_host_api::resource::ResourceState;
 
 pub use crate::types::{
@@ -350,6 +352,298 @@ pub const fn barrier_layout_to_resource_state(
     }
 }
 
+/// Map a [`D3D12_BARRIER_SYNC`] bitmask to Gantry [`SyncStages`].
+///
+/// Every bit with a Gantry equivalent is translated precisely. `D3D12_BARRIER_SYNC_ALL` and any
+/// unmapped sync bit (raytracing build/copy/postbuild-info, clear-UAV, video, split barriers, or
+/// unknown bits) widen conservatively to [`SyncStages::ALL`] so ordering is never dropped.
+#[must_use]
+pub const fn d3d12_barrier_sync_to_gantry(sync: D3D12_BARRIER_SYNC) -> SyncStages {
+    const MAPPED_SYNC_MASK: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC_ALL
+        | D3D12_BARRIER_SYNC_DRAW
+        | D3D12_BARRIER_SYNC_INDEX_INPUT
+        | D3D12_BARRIER_SYNC_VERTEX_SHADING
+        | D3D12_BARRIER_SYNC_PIXEL_SHADING
+        | D3D12_BARRIER_SYNC_DEPTH_STENCIL
+        | D3D12_BARRIER_SYNC_RENDER_TARGET
+        | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+        | D3D12_BARRIER_SYNC_COPY
+        | D3D12_BARRIER_SYNC_RESOLVE
+        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+        | D3D12_BARRIER_SYNC_PREDICATION
+        | D3D12_BARRIER_SYNC_ALL_SHADING
+        | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING;
+
+    if sync == D3D12_BARRIER_SYNC_NONE {
+        return SyncStages::NONE;
+    }
+    if (sync & D3D12_BARRIER_SYNC_ALL) != 0 || (sync & !MAPPED_SYNC_MASK) != 0 {
+        return SyncStages::ALL;
+    }
+
+    let mut stages = SyncStages::NONE;
+    if (sync & D3D12_BARRIER_SYNC_DRAW) != 0 {
+        stages = stages
+            .union(SyncStages::INDEX_INPUT)
+            .union(SyncStages::VERTEX_SHADING)
+            .union(SyncStages::PIXEL_SHADING)
+            .union(SyncStages::DEPTH_STENCIL)
+            .union(SyncStages::RENDER_TARGET);
+    }
+    if (sync & D3D12_BARRIER_SYNC_INDEX_INPUT) != 0 {
+        stages = stages.union(SyncStages::INDEX_INPUT);
+    }
+    if (sync & D3D12_BARRIER_SYNC_VERTEX_SHADING) != 0 {
+        stages = stages.union(SyncStages::VERTEX_SHADING);
+    }
+    if (sync & D3D12_BARRIER_SYNC_PIXEL_SHADING) != 0 {
+        stages = stages.union(SyncStages::PIXEL_SHADING);
+    }
+    if (sync & D3D12_BARRIER_SYNC_DEPTH_STENCIL) != 0 {
+        stages = stages.union(SyncStages::DEPTH_STENCIL);
+    }
+    if (sync & D3D12_BARRIER_SYNC_RENDER_TARGET) != 0 {
+        stages = stages.union(SyncStages::RENDER_TARGET);
+    }
+    if (sync & D3D12_BARRIER_SYNC_COMPUTE_SHADING) != 0 {
+        stages = stages.union(SyncStages::COMPUTE_SHADING);
+    }
+    if (sync & (D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_RESOLVE)) != 0 {
+        stages = stages.union(SyncStages::COPY);
+    }
+    if (sync & (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT | D3D12_BARRIER_SYNC_PREDICATION)) != 0 {
+        stages = stages.union(SyncStages::INDIRECT);
+    }
+    if (sync & D3D12_BARRIER_SYNC_ALL_SHADING) != 0 {
+        stages = stages
+            .union(SyncStages::VERTEX_SHADING)
+            .union(SyncStages::PIXEL_SHADING)
+            .union(SyncStages::COMPUTE_SHADING);
+    }
+    if (sync & D3D12_BARRIER_SYNC_NON_PIXEL_SHADING) != 0 {
+        stages = stages
+            .union(SyncStages::VERTEX_SHADING)
+            .union(SyncStages::COMPUTE_SHADING);
+    }
+    stages
+}
+
+/// Map a [`D3D12_BARRIER_ACCESS`] bitmask to Gantry [`MemoryAccess`].
+///
+/// `D3D12_BARRIER_ACCESS_NO_ACCESS` maps to [`MemoryAccess::NONE`]. `D3D12_BARRIER_ACCESS_COMMON`
+/// (`0`) represents all compatible accesses and widens to `ANY_READ | ANY_WRITE`. Raytracing
+/// acceleration structure reads and writes map to [`MemoryAccess::SHADER_READ`] and
+/// [`MemoryAccess::SHADER_WRITE`]; unmapped read/write bits widen to `ANY_READ`/`ANY_WRITE`.
+#[must_use]
+pub const fn d3d12_barrier_access_to_gantry(access: D3D12_BARRIER_ACCESS) -> MemoryAccess {
+    const KNOWN_ACCESS_MASK: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_VERTEX_BUFFER
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
+        | D3D12_BARRIER_ACCESS_INDEX_BUFFER
+        | D3D12_BARRIER_ACCESS_RENDER_TARGET
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+        | D3D12_BARRIER_ACCESS_STREAM_OUTPUT
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
+        | D3D12_BARRIER_ACCESS_COPY_DEST
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE
+        | D3D12_BARRIER_ACCESS_RESOLVE_DEST
+        | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+        | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE
+        | D3D12_BARRIER_ACCESS_VIDEO_DECODE_READ
+        | D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE
+        | D3D12_BARRIER_ACCESS_VIDEO_PROCESS_READ
+        | D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE
+        | D3D12_BARRIER_ACCESS_VIDEO_ENCODE_READ
+        | D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE
+        | D3D12_BARRIER_ACCESS_NO_ACCESS;
+
+    if (access & D3D12_BARRIER_ACCESS_NO_ACCESS) != 0 {
+        return MemoryAccess::NONE;
+    }
+    if access == D3D12_BARRIER_ACCESS_COMMON {
+        return MemoryAccess::ANY_READ.union(MemoryAccess::ANY_WRITE);
+    }
+
+    let mut out = MemoryAccess::NONE;
+    if (access & D3D12_BARRIER_ACCESS_VERTEX_BUFFER) != 0 {
+        out = out.union(MemoryAccess::VERTEX_READ);
+    }
+    if (access & D3D12_BARRIER_ACCESS_CONSTANT_BUFFER) != 0 {
+        out = out.union(MemoryAccess::CONSTANT_READ);
+    }
+    if (access & D3D12_BARRIER_ACCESS_INDEX_BUFFER) != 0 {
+        out = out.union(MemoryAccess::INDEX_READ);
+    }
+    if (access & D3D12_BARRIER_ACCESS_RENDER_TARGET) != 0 {
+        out = out
+            .union(MemoryAccess::RENDER_TARGET_READ)
+            .union(MemoryAccess::RENDER_TARGET_WRITE);
+    }
+    if (access & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS) != 0 {
+        out = out
+            .union(MemoryAccess::SHADER_READ)
+            .union(MemoryAccess::SHADER_WRITE);
+    }
+    if (access & D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE) != 0 {
+        out = out.union(MemoryAccess::DEPTH_STENCIL_WRITE);
+    }
+    if (access & D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ) != 0 {
+        out = out.union(MemoryAccess::DEPTH_STENCIL_READ);
+    }
+    if (access
+        & (D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ))
+        != 0
+    {
+        out = out.union(MemoryAccess::SHADER_READ);
+    }
+    if (access & D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE) != 0 {
+        out = out.union(MemoryAccess::SHADER_WRITE);
+    }
+    if (access & D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT) != 0 {
+        out = out.union(MemoryAccess::INDIRECT_READ);
+    }
+    if (access & (D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RESOLVE_DEST)) != 0 {
+        out = out.union(MemoryAccess::COPY_WRITE);
+    }
+    if (access & (D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE)) != 0 {
+        out = out.union(MemoryAccess::COPY_READ);
+    }
+    if (access
+        & (D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE
+            | D3D12_BARRIER_ACCESS_VIDEO_DECODE_READ
+            | D3D12_BARRIER_ACCESS_VIDEO_PROCESS_READ
+            | D3D12_BARRIER_ACCESS_VIDEO_ENCODE_READ))
+        != 0
+    {
+        out = out.union(MemoryAccess::ANY_READ);
+    }
+    if (access
+        & (D3D12_BARRIER_ACCESS_STREAM_OUTPUT
+            | D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE
+            | D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE
+            | D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE))
+        != 0
+    {
+        out = out.union(MemoryAccess::ANY_WRITE);
+    }
+    if (access & !KNOWN_ACCESS_MASK) != 0 {
+        out = out
+            .union(MemoryAccess::ANY_READ)
+            .union(MemoryAccess::ANY_WRITE);
+    }
+    out
+}
+
+/// Whether `stages` contains a performing stage for every access bit in `access` under Gantry's
+/// `GlobalBarrier::check` rules.
+const fn stages_perform_access(stages: SyncStages, access: MemoryAccess) -> bool {
+    if stages.contains(SyncStages::ALL) || access.is_empty() {
+        return true;
+    }
+    if stages.is_empty() {
+        return false;
+    }
+    const SHADING: SyncStages = SyncStages::VERTEX_SHADING
+        .union(SyncStages::PIXEL_SHADING)
+        .union(SyncStages::COMPUTE_SHADING);
+
+    if access.contains(MemoryAccess::INDIRECT_READ) && !stages.contains(SyncStages::INDIRECT) {
+        return false;
+    }
+    if access.contains(MemoryAccess::INDEX_READ) && !stages.contains(SyncStages::INDEX_INPUT) {
+        return false;
+    }
+    if access.contains(MemoryAccess::VERTEX_READ) && !stages.contains(SyncStages::VERTEX_SHADING) {
+        return false;
+    }
+    if (access.contains(MemoryAccess::CONSTANT_READ)
+        || access.contains(MemoryAccess::SHADER_READ)
+        || access.contains(MemoryAccess::SHADER_WRITE))
+        && (stages.bits() & SHADING.bits()) == 0
+    {
+        return false;
+    }
+    if (access.contains(MemoryAccess::RENDER_TARGET_READ)
+        || access.contains(MemoryAccess::RENDER_TARGET_WRITE))
+        && !stages.contains(SyncStages::RENDER_TARGET)
+    {
+        return false;
+    }
+    if (access.contains(MemoryAccess::DEPTH_STENCIL_READ)
+        || access.contains(MemoryAccess::DEPTH_STENCIL_WRITE))
+        && !stages.contains(SyncStages::DEPTH_STENCIL)
+    {
+        return false;
+    }
+    if (access.contains(MemoryAccess::COPY_READ) || access.contains(MemoryAccess::COPY_WRITE))
+        && !stages.contains(SyncStages::COPY)
+    {
+        return false;
+    }
+    true
+}
+
+/// Translate a [`D3D12_GLOBAL_BARRIER`] into a Gantry [`GlobalBarrier`].
+///
+/// If either side has memory accesses without a performing stage in its translated [`SyncStages`],
+/// that side widens conservatively to [`SyncStages::ALL`] so `VkHost::global_barriers` never
+/// refuses the barrier.
+#[must_use]
+pub const fn translate_global_barrier(barrier: D3D12_GLOBAL_BARRIER) -> GlobalBarrier {
+    let before_access = d3d12_barrier_access_to_gantry(barrier.access_before);
+    let after_access = d3d12_barrier_access_to_gantry(barrier.access_after);
+
+    let raw_before = d3d12_barrier_sync_to_gantry(barrier.sync_before);
+    let before = if stages_perform_access(raw_before, before_access) {
+        raw_before
+    } else {
+        SyncStages::ALL
+    };
+
+    let raw_after = d3d12_barrier_sync_to_gantry(barrier.sync_after);
+    let after = if stages_perform_access(raw_after, after_access) {
+        raw_after
+    } else {
+        SyncStages::ALL
+    };
+
+    GlobalBarrier::new(before, before_access, after, after_access)
+}
+
+/// Widen either side of a [`GlobalBarrier`] to [`SyncStages::ALL`] when `kind` cannot perform one
+/// of its stage bits (for example, graphics stages emitted onto an active compute segment of a
+/// `DIRECT` command list).
+#[must_use]
+pub const fn adapt_global_barrier_for_kind(
+    barrier: GlobalBarrier,
+    kind: CommandListKind,
+) -> GlobalBarrier {
+    let allowed = match kind {
+        CommandListKind::Graphics => return barrier,
+        CommandListKind::Compute => SyncStages::INDIRECT
+            .union(SyncStages::COMPUTE_SHADING)
+            .union(SyncStages::COPY)
+            .union(SyncStages::ALL),
+        CommandListKind::Copy => SyncStages::COPY.union(SyncStages::ALL),
+    };
+    let before = if allowed.contains(barrier.before) {
+        barrier.before
+    } else {
+        SyncStages::ALL
+    };
+    let after = if allowed.contains(barrier.after) {
+        barrier.after
+    } else {
+        SyncStages::ALL
+    };
+    GlobalBarrier::new(before, barrier.before_access, after, barrier.after_access)
+}
+
 /// Map a [`D3D12_BARRIER_ACCESS`] bitmask to a buffer-compatible Gantry [`ResourceState`].
 ///
 /// Only buffer-legal states are ever returned so `VkHost::buffer_state` never rejects a lowered
@@ -358,7 +652,11 @@ pub const fn barrier_layout_to_resource_state(
 pub const fn barrier_access_to_buffer_state(access: D3D12_BARRIER_ACCESS) -> ResourceState {
     if access == D3D12_BARRIER_ACCESS_COMMON || access == D3D12_BARRIER_ACCESS_NO_ACCESS {
         ResourceState::Common
-    } else if access & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS != 0 {
+    } else if access
+        & (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE)
+        != 0
+    {
         ResourceState::UnorderedAccess
     } else if access & (D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RESOLVE_DEST) != 0 {
         ResourceState::CopyDest
@@ -373,7 +671,11 @@ pub const fn barrier_access_to_buffer_state(access: D3D12_BARRIER_ACCESS) -> Res
         ResourceState::VertexBuffer
     } else if access & D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT != 0 {
         ResourceState::IndirectArgument
-    } else if access & D3D12_BARRIER_ACCESS_SHADER_RESOURCE != 0 {
+    } else if access
+        & (D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ)
+        != 0
+    {
         ResourceState::ShaderResource
     } else {
         ResourceState::Common
@@ -624,9 +926,277 @@ mod tests {
             ResourceState::ShaderResource
         );
         assert_eq!(
+            barrier_access_to_buffer_state(
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+            ),
+            ResourceState::UnorderedAccess
+        );
+        assert_eq!(
+            barrier_access_to_buffer_state(
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+            ),
+            ResourceState::ShaderResource
+        );
+        assert_eq!(
+            barrier_access_to_buffer_state(
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+            ),
+            ResourceState::UnorderedAccess
+        );
+        assert_eq!(
             barrier_access_to_buffer_state(D3D12_BARRIER_ACCESS_RENDER_TARGET),
             ResourceState::Common
         );
+    }
+
+    #[test]
+    fn barrier_sync_mapping_covers_gantry_bits_and_widens_unmapped() {
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_NONE),
+            SyncStages::NONE
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_ALL),
+            SyncStages::ALL
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_DRAW),
+            SyncStages::INDEX_INPUT
+                | SyncStages::VERTEX_SHADING
+                | SyncStages::PIXEL_SHADING
+                | SyncStages::DEPTH_STENCIL
+                | SyncStages::RENDER_TARGET
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_INDEX_INPUT),
+            SyncStages::INDEX_INPUT
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_VERTEX_SHADING),
+            SyncStages::VERTEX_SHADING
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_PIXEL_SHADING),
+            SyncStages::PIXEL_SHADING
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_DEPTH_STENCIL),
+            SyncStages::DEPTH_STENCIL
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_RENDER_TARGET),
+            SyncStages::RENDER_TARGET
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+            SyncStages::COMPUTE_SHADING
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_COPY),
+            SyncStages::COPY
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_RESOLVE),
+            SyncStages::COPY
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT),
+            SyncStages::INDIRECT
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_PREDICATION),
+            SyncStages::INDIRECT
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_ALL_SHADING),
+            SyncStages::VERTEX_SHADING | SyncStages::PIXEL_SHADING | SyncStages::COMPUTE_SHADING
+        );
+        assert_eq!(
+            d3d12_barrier_sync_to_gantry(D3D12_BARRIER_SYNC_NON_PIXEL_SHADING),
+            SyncStages::VERTEX_SHADING | SyncStages::COMPUTE_SHADING
+        );
+
+        for unmapped in [
+            D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+            D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+            D3D12_BARRIER_SYNC_VIDEO_DECODE,
+            D3D12_BARRIER_SYNC_VIDEO_PROCESS,
+            D3D12_BARRIER_SYNC_VIDEO_ENCODE,
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_BARRIER_SYNC_SPLIT,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            0x0400_0000,
+        ] {
+            assert_eq!(
+                d3d12_barrier_sync_to_gantry(unmapped),
+                SyncStages::ALL,
+                "unmapped sync mask {unmapped:#x} must widen to SyncStages::ALL"
+            );
+        }
+    }
+
+    #[test]
+    fn barrier_access_mapping_covers_gantry_and_rt_bits() {
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_NO_ACCESS),
+            MemoryAccess::NONE
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_COMMON),
+            MemoryAccess::ANY_READ | MemoryAccess::ANY_WRITE
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_VERTEX_BUFFER),
+            MemoryAccess::VERTEX_READ
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_CONSTANT_BUFFER),
+            MemoryAccess::CONSTANT_READ
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_INDEX_BUFFER),
+            MemoryAccess::INDEX_READ
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_RENDER_TARGET),
+            MemoryAccess::RENDER_TARGET_READ | MemoryAccess::RENDER_TARGET_WRITE
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE),
+            MemoryAccess::DEPTH_STENCIL_WRITE
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ),
+            MemoryAccess::DEPTH_STENCIL_READ
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            MemoryAccess::SHADER_READ
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT),
+            MemoryAccess::INDIRECT_READ
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_COPY_DEST),
+            MemoryAccess::COPY_WRITE
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_COPY_SOURCE),
+            MemoryAccess::COPY_READ
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_RESOLVE_DEST),
+            MemoryAccess::COPY_WRITE
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(D3D12_BARRIER_ACCESS_RESOLVE_SOURCE),
+            MemoryAccess::COPY_READ
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+            ),
+            MemoryAccess::SHADER_READ
+        );
+        assert_eq!(
+            d3d12_barrier_access_to_gantry(
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+            ),
+            MemoryAccess::SHADER_WRITE
+        );
+    }
+
+    #[test]
+    fn translate_global_barrier_widens_unperformed_sides_and_passes_check() {
+        // Compute -> compute UAV keeps narrow Compute stages.
+        let cs_uav = translate_global_barrier(D3D12_GLOBAL_BARRIER {
+            sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        });
+        assert_eq!(
+            cs_uav,
+            GlobalBarrier::new(
+                SyncStages::COMPUTE_SHADING,
+                MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+                SyncStages::COMPUTE_SHADING,
+                MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+            )
+        );
+        assert!(cs_uav.check(CommandListKind::Graphics).is_ok());
+        assert!(cs_uav.check(CommandListKind::Compute).is_ok());
+
+        // RT build write -> compute RT read widens unmapped build sync to ALL and maps RT accesses.
+        let rt_wr = translate_global_barrier(D3D12_GLOBAL_BARRIER {
+            sync_before: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            access_before: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+            access_after: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+        });
+        assert_eq!(
+            rt_wr,
+            GlobalBarrier::new(
+                SyncStages::ALL,
+                MemoryAccess::SHADER_WRITE,
+                SyncStages::COMPUTE_SHADING,
+                MemoryAccess::SHADER_READ,
+            )
+        );
+        assert!(rt_wr.check(CommandListKind::Graphics).is_ok());
+        assert!(rt_wr.check(CommandListKind::Compute).is_ok());
+
+        // Access with no performing stage on its side widens that side to ALL so VkHost accepts it.
+        let mismatched = translate_global_barrier(D3D12_GLOBAL_BARRIER {
+            sync_before: D3D12_BARRIER_SYNC_COPY,
+            sync_after: D3D12_BARRIER_SYNC_NONE,
+            access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        });
+        assert_eq!(mismatched.before, SyncStages::ALL);
+        assert_eq!(mismatched.after, SyncStages::ALL);
+        assert!(mismatched.check(CommandListKind::Graphics).is_ok());
+        assert!(mismatched.check(CommandListKind::Compute).is_ok());
+        assert!(mismatched.check(CommandListKind::Copy).is_ok());
+
+        // NONE sync with NO_ACCESS remains a valid Gantry no-op side.
+        let noop_side = translate_global_barrier(D3D12_GLOBAL_BARRIER {
+            sync_before: D3D12_BARRIER_SYNC_NONE,
+            sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            access_before: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        });
+        assert_eq!(noop_side.before, SyncStages::NONE);
+        assert_eq!(noop_side.before_access, MemoryAccess::NONE);
+        assert!(noop_side.is_noop());
+        assert!(noop_side.check(CommandListKind::Compute).is_ok());
+
+        // Graphics-only stages adapt cleanly to ALL on Compute and Copy segments.
+        let gfx_only = translate_global_barrier(D3D12_GLOBAL_BARRIER {
+            sync_before: D3D12_BARRIER_SYNC_RENDER_TARGET,
+            sync_after: D3D12_BARRIER_SYNC_ALL_SHADING,
+            access_before: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        });
+        for kind in [
+            CommandListKind::Graphics,
+            CommandListKind::Compute,
+            CommandListKind::Copy,
+        ] {
+            let adapted = adapt_global_barrier_for_kind(gfx_only, kind);
+            assert!(
+                adapted.check(kind).is_ok(),
+                "adapted global barrier must pass GlobalBarrier::check({kind:?})"
+            );
+        }
     }
 
     #[test]

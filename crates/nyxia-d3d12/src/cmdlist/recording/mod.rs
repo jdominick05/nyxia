@@ -22,6 +22,7 @@ use gantry_host_api::command::{
 use gantry_host_api::descriptor::{
     BufferView, Descriptor, DescriptorKind, DescriptorRange, SamplerDesc,
 };
+use gantry_host_api::execution::GlobalBarrier;
 use gantry_host_api::pipeline::PrimitiveTopology;
 use gantry_host_api::resource::{GpuAddress, ResourceState, SubresourceRange};
 use gantry_host_api::{
@@ -44,6 +45,7 @@ use super::readback::PendingB4g4r4a4Readback;
 #[derive(Clone, Debug)]
 pub(crate) enum ReplayOp {
     Barriers(Vec<Barrier>),
+    GlobalBarriers(Vec<GlobalBarrier>),
     CopyBuffer(BufferCopy),
     CopyTexture(TextureCopy),
     CopyBufferToTexture(BufferTextureCopy),
@@ -113,6 +115,7 @@ impl ReplayOp {
     pub(super) const fn op_name(&self) -> &'static str {
         match self {
             ReplayOp::Barriers(_) => "ResourceBarrier",
+            ReplayOp::GlobalBarriers(_) => "GlobalBarrier",
             ReplayOp::CopyBuffer(_) => "CopyBuffer",
             ReplayOp::CopyTexture(_) => "CopyTexture",
             ReplayOp::CopyBufferToTexture(_) => "CopyBufferToTexture",
@@ -155,6 +158,7 @@ impl ReplayOp {
     pub(super) fn replay(&self, host: &dyn HostGpu, cmd: CommandListId) -> GpuResult<()> {
         match self {
             ReplayOp::Barriers(barriers) => host.barriers(cmd, barriers),
+            ReplayOp::GlobalBarriers(barriers) => host.global_barriers(cmd, barriers),
             ReplayOp::CopyBuffer(copy) => host.copy_buffer(cmd, copy),
             ReplayOp::CopyTexture(copy) => host.copy_texture(cmd, copy),
             ReplayOp::CopyBufferToTexture(copy) => host.copy_buffer_to_texture(cmd, copy),

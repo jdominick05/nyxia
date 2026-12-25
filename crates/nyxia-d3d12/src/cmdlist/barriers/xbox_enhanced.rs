@@ -4,7 +4,7 @@ use crate::com::{E_INVALIDARG, HRESULT, S_OK};
 use crate::enhanced_barriers::{
     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_TYPE_BUFFER,
     D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, barrier_access_to_buffer_state,
-    barrier_layout_to_resource_state, decode_barrier_subresource_range,
+    barrier_layout_to_resource_state, decode_barrier_subresource_range, translate_global_barrier,
 };
 use crate::resource::{ID3D12Resource, ResourceHandle, ResourceInner, XboxTextureGuestBacking};
 use crate::trace::{
@@ -15,14 +15,17 @@ use crate::types::{D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DIMEN
 use gantry_host_api::command::Barrier;
 use gantry_host_api::resource::{ResourceState, SubresourceRange};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::super::recording::PendingBottomOfPipeWrite;
 use super::super::roots::ffi_array;
 use super::super::{ID3D12GraphicsCommandList, is_active_cmdlist};
 use super::dual_plane::{apply_dual_transition_range, sync_dual_plane_depth_to_storage};
-use super::{emit_barriers_op, emit_barriers_with_tex_transitions};
+use super::{
+    PendingBarrierQueue, emit_barriers_op, emit_barriers_with_tex_transitions,
+    emit_global_barriers_op,
+};
 
 nyxia_guest_fn! {
 /// Xbox-origin `ID3D12GraphicsCommandList::Write32BitValueBottomOfPipeX` handler (slot 71).
@@ -209,8 +212,8 @@ nyxia_guest_fn! {
 /// Xbox-origin `ID3D12GraphicsCommandList7::Barrier` Enhanced Barriers handler (slot 146).
 ///
 /// Byte offset `0x490`. On Win64 `rcx = this`, `rdx = num_barrier_groups` (`u32`, upper bits
-/// ignored), `r8 = p_barrier_groups` (`*const D3D12_BARRIER_GROUP`). Lowers texture and buffer
-/// barriers onto Gantry while driving `DualDepthUavState` companion sync and
+/// ignored), `r8 = p_barrier_groups` (`*const D3D12_BARRIER_GROUP`). Lowers global, texture, and
+/// buffer barriers onto Gantry while driving `DualDepthUavState` companion sync and
 /// `pending_xbox_texture_transitions` identically to legacy `ResourceBarrier`.
 pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
     this: *mut c_void,
@@ -298,16 +301,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         }
     }
 
-    if global_count > 0 {
-        static GLOBAL_TRACED: AtomicBool = AtomicBool::new(false);
-        if d3d12_trace_enabled() && !GLOBAL_TRACED.swap(true, Ordering::Relaxed) {
-            eprintln!(
-                "[nyxia-d3d12] EnhancedBarrier global group validated (count={global_count}); pinned Gantry Barrier exposes Buffer/Texture targets only"
-            );
-        }
-    }
-
-    if texture_count == 0 && buffer_count == 0 {
+    if global_count == 0 && texture_count == 0 && buffer_count == 0 {
         trace_xbox_ext_slot_status(
             146,
             "live",
@@ -317,17 +311,18 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         return S_OK;
     }
 
-    let mut translated = Vec::new();
-    let mut pending_tex_transitions: Vec<(
-        Arc<XboxTextureGuestBacking>,
-        Option<u32>,
-        ResourceState,
-    )> = Vec::new();
-    let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
-
     if !has_dual {
+        let mut queue = PendingBarrierQueue::default();
         for g in groups {
             match g.ty {
+                D3D12_BARRIER_TYPE_GLOBAL if g.num_barriers > 0 => {
+                    // SAFETY: Validated above.
+                    let Some(gs) = (unsafe { ffi_array(g.u.p_global_barriers, g.num_barriers, u32::MAX) }) else {
+                        continue;
+                    };
+                    let globals = gs.iter().map(|gb| translate_global_barrier(*gb)).collect();
+                    queue.push_globals(globals);
+                }
                 D3D12_BARRIER_TYPE_TEXTURE if g.num_barriers > 0 => {
                     // SAFETY: Validated above.
                     let Some(ts) = (unsafe { ffi_array(g.u.p_texture_barriers, g.num_barriers, u32::MAX) }) else {
@@ -397,13 +392,9 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                             && before != after
                         {
                             if decoded.is_whole {
-                                pending_tex_transitions.push((Arc::clone(backing), None, after));
+                                queue.push_tex_transition(Arc::clone(backing), None, after);
                             } else if let Some(idx) = decoded.single_subresource {
-                                pending_tex_transitions.push((
-                                    Arc::clone(backing),
-                                    Some(idx),
-                                    after,
-                                ));
+                                queue.push_tex_transition(Arc::clone(backing), Some(idx), after);
                             } else {
                                 for layer in
                                     decoded.base_layer..decoded.base_layer + decoded.layer_count
@@ -411,11 +402,11 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                                     for mip in
                                         decoded.base_mip..decoded.base_mip + decoded.mip_count
                                     {
-                                        pending_tex_transitions.push((
+                                        queue.push_tex_transition(
                                             Arc::clone(backing),
                                             Some(layer * mip_levels + mip),
                                             after,
-                                        ));
+                                        );
                                     }
                                 }
                             }
@@ -423,7 +414,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                         if before != after
                             && (decoded.is_whole || (decoded.base_mip == 0 && decoded.base_layer == 0))
                         {
-                            pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
+                            queue.push_state_transition(Arc::downgrade(&res.state.inner), after);
                         }
                         if before != after {
                             trace_cmdlist_barrier_tex("EnhancedBarrier", tex_id, before, after);
@@ -435,7 +426,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                             base_layer: decoded.base_layer,
                             layer_count: decoded.layer_count,
                         };
-                        translated.push(Barrier::texture(tex_id, range, before, after));
+                        queue.push_resource(Barrier::texture(tex_id, range, before, after));
                     }
                 }
                 D3D12_BARRIER_TYPE_BUFFER if g.num_barriers > 0 => {
@@ -461,13 +452,13 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                         if before == after && !is_uav_barrier {
                             continue;
                         }
-                        translated.push(Barrier::buffer(buf_id, before, after));
+                        queue.push_resource(Barrier::buffer(buf_id, before, after));
                     }
                 }
                 _ => {}
             }
         }
-        if !translated.is_empty() {
+        if !queue.is_empty() {
             let mut rec = obj
                 .state
                 .recording
@@ -475,14 +466,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                 .unwrap_or_else(|p| p.into_inner());
             rec.end_pass_if_active(&*obj.state.host);
             if let Some(cmd) = rec.active_segment_id_pinned() {
-                emit_barriers_with_tex_transitions(
-                    &*obj.state.host,
-                    &mut rec,
-                    cmd,
-                    translated,
-                    pending_tex_transitions,
-                    pending_state_transitions,
-                );
+                queue.emit_all(&*obj.state.host, &mut rec, cmd);
             }
         }
         trace_xbox_ext_slot_status(
@@ -496,6 +480,14 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         return S_OK;
     }
 
+    let mut translated = Vec::new();
+    let mut pending_tex_transitions: Vec<(
+        Arc<XboxTextureGuestBacking>,
+        Option<u32>,
+        ResourceState,
+    )> = Vec::new();
+    let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
+
     let mut rec = obj
         .state
         .recording
@@ -508,6 +500,25 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
 
     for g in groups {
         match g.ty {
+            D3D12_BARRIER_TYPE_GLOBAL if g.num_barriers > 0 => {
+                // SAFETY: Validated above.
+                let Some(gs) = (unsafe { ffi_array(g.u.p_global_barriers, g.num_barriers, u32::MAX) }) else {
+                    continue;
+                };
+                let pending = std::mem::take(&mut translated);
+                let pending_tx = std::mem::take(&mut pending_tex_transitions);
+                let pending_st = std::mem::take(&mut pending_state_transitions);
+                emit_barriers_with_tex_transitions(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    pending,
+                    pending_tx,
+                    pending_st,
+                );
+                let globals = gs.iter().map(|gb| translate_global_barrier(*gb)).collect();
+                emit_global_barriers_op(&*obj.state.host, &mut rec, cmd, globals);
+            }
             D3D12_BARRIER_TYPE_TEXTURE if g.num_barriers > 0 => {
                 // SAFETY: Validated above.
                 let Some(ts) = (unsafe { ffi_array(g.u.p_texture_barriers, g.num_barriers, u32::MAX) }) else {

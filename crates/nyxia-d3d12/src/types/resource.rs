@@ -468,6 +468,9 @@ pub const D3D12_RESOURCE_STATE_COPY_SOURCE: D3D12_RESOURCE_STATES = 0x800;
 pub const D3D12_RESOURCE_STATE_RESOLVE_DEST: D3D12_RESOURCE_STATES = 0x1000;
 /// Resolve source.
 pub const D3D12_RESOURCE_STATE_RESOLVE_SOURCE: D3D12_RESOURCE_STATES = 0x2000;
+/// Raytracing acceleration structure.
+pub const D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE: D3D12_RESOURCE_STATES =
+    0x0040_0000;
 /// Generic read (`0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800`).
 pub const D3D12_RESOURCE_STATE_GENERIC_READ: D3D12_RESOURCE_STATES = 0xAC3;
 /// Present.
@@ -479,7 +482,11 @@ pub const fn d3d12_state_to_gantry(state: D3D12_RESOURCE_STATES) -> ResourceStat
         ResourceState::Common
     } else if state & D3D12_RESOURCE_STATE_RENDER_TARGET != 0 {
         ResourceState::RenderTarget
-    } else if state & D3D12_RESOURCE_STATE_UNORDERED_ACCESS != 0 {
+    } else if state
+        & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+            | D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)
+        != 0
+    {
         ResourceState::UnorderedAccess
     } else if state & D3D12_RESOURCE_STATE_DEPTH_WRITE != 0 {
         ResourceState::DepthStencilWrite
@@ -632,6 +639,16 @@ pub struct D3D12_RESOURCE_TRANSITION_BARRIER {
     pub state_after: D3D12_RESOURCE_STATES,
 }
 
+/// `D3D12_RESOURCE_ALIASING_BARRIER`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_RESOURCE_ALIASING_BARRIER {
+    /// Resource using the aliased memory before the barrier (or null).
+    pub resource_before: *mut c_void,
+    /// Resource using the aliased memory after the barrier (or null).
+    pub resource_after: *mut c_void,
+}
+
 /// `D3D12_RESOURCE_UAV_BARRIER`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -646,6 +663,8 @@ pub struct D3D12_RESOURCE_UAV_BARRIER {
 pub union D3D12_RESOURCE_BARRIER_UNION {
     /// Transition barrier payload.
     pub transition: D3D12_RESOURCE_TRANSITION_BARRIER,
+    /// Aliasing barrier payload.
+    pub aliasing: D3D12_RESOURCE_ALIASING_BARRIER,
     /// UAV barrier payload.
     pub uav: D3D12_RESOURCE_UAV_BARRIER,
 }
@@ -661,6 +680,16 @@ pub struct D3D12_RESOURCE_BARRIER {
     /// Payload union.
     pub u: D3D12_RESOURCE_BARRIER_UNION,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<D3D12_RESOURCE_ALIASING_BARRIER>() == 16);
+    assert!(std::mem::align_of::<D3D12_RESOURCE_ALIASING_BARRIER>() == 8);
+    assert!(std::mem::offset_of!(D3D12_RESOURCE_ALIASING_BARRIER, resource_before) == 0);
+    assert!(std::mem::offset_of!(D3D12_RESOURCE_ALIASING_BARRIER, resource_after) == 8);
+    assert!(std::mem::size_of::<D3D12_RESOURCE_BARRIER_UNION>() == 24);
+    assert!(std::mem::size_of::<D3D12_RESOURCE_BARRIER>() == 32);
+    assert!(std::mem::align_of::<D3D12_RESOURCE_BARRIER>() == 8);
+};
 
 impl D3D12_RESOURCE_BARRIER {
     /// Construct a transition barrier.
@@ -679,6 +708,20 @@ impl D3D12_RESOURCE_BARRIER {
                     subresource,
                     state_before,
                     state_after,
+                },
+            },
+        }
+    }
+
+    /// Construct an aliasing barrier.
+    pub const fn aliasing(resource_before: *mut c_void, resource_after: *mut c_void) -> Self {
+        Self {
+            ty: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+            flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            u: D3D12_RESOURCE_BARRIER_UNION {
+                aliasing: D3D12_RESOURCE_ALIASING_BARRIER {
+                    resource_before,
+                    resource_after,
                 },
             },
         }

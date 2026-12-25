@@ -3416,6 +3416,366 @@ fn xbox_cmdlist_uma_straddling_capped_window_and_span_enforcement() {
     drop(backing);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapturedBarrierEvent {
+    Resource(Barrier),
+    Global(gantry_host_api::execution::GlobalBarrier),
+}
+
+struct CaptureBarriersHost {
+    inner: gantry_host_api::mock::MockHost,
+    features: gantry_host_api::device::Features,
+    list_kinds: Mutex<HashMap<CommandListId, CommandListKind>>,
+    recorded: Mutex<Vec<Barrier>>,
+    recorded_globals: Mutex<Vec<gantry_host_api::execution::GlobalBarrier>>,
+    recorded_globals_by_list:
+        Mutex<Vec<(CommandListId, gantry_host_api::execution::GlobalBarrier)>>,
+    recorded_events: Mutex<Vec<CapturedBarrierEvent>>,
+    fail_global_barriers: AtomicBool,
+}
+
+impl CaptureBarriersHost {
+    fn new() -> Self {
+        let inner = gantry_host_api::mock::MockHost::new();
+        let mut features = inner.features().clone();
+        features.global_barriers = true;
+        Self {
+            inner,
+            features,
+            list_kinds: Mutex::new(HashMap::new()),
+            recorded: Mutex::new(Vec::new()),
+            recorded_globals: Mutex::new(Vec::new()),
+            recorded_globals_by_list: Mutex::new(Vec::new()),
+            recorded_events: Mutex::new(Vec::new()),
+            fail_global_barriers: AtomicBool::new(false),
+        }
+    }
+
+    fn clear_captured(&self) {
+        self.recorded.lock().unwrap().clear();
+        self.recorded_globals.lock().unwrap().clear();
+        self.recorded_globals_by_list.lock().unwrap().clear();
+        self.recorded_events.lock().unwrap().clear();
+    }
+}
+
+impl HostGpu for CaptureBarriersHost {
+    fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &gantry_host_api::device::Features {
+        &self.features
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, id: BufferId) {
+        self.inner.destroy_buffer(id);
+    }
+    fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(id)
+    }
+    fn buffer_address(&self, id: BufferId) -> GpuResult<gantry_host_api::resource::GpuAddress> {
+        self.inner.buffer_address(id)
+    }
+    fn map_buffer(
+        &self,
+        id: BufferId,
+        offset: u64,
+        size: u64,
+    ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+        self.inner.map_buffer(id, offset, size)
+    }
+    fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(
+        &self,
+        desc: &gantry_host_api::resource::TextureDesc,
+    ) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, id: TextureId) {
+        self.inner.destroy_texture(id);
+    }
+    fn texture_desc(&self, id: TextureId) -> GpuResult<gantry_host_api::resource::TextureDesc> {
+        self.inner.texture_desc(id)
+    }
+    fn create_texture_view(
+        &self,
+        desc: &gantry_host_api::resource::TextureViewDesc,
+    ) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, id: TextureViewId) {
+        self.inner.destroy_texture_view(id);
+    }
+    fn create_descriptor_heap(
+        &self,
+        desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+    ) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, id: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(id);
+    }
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first, descriptors)
+    }
+    fn copy_descriptors(
+        &self,
+        copies: &[gantry_host_api::descriptor::DescriptorCopy],
+    ) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn create_root_signature(
+        &self,
+        desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+    ) -> GpuResult<gantry_host_api::RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, id: gantry_host_api::RootSignatureId) {
+        self.inner.destroy_root_signature(id);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(id);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(id);
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        let id = self.inner.create_command_list(kind)?;
+        self.list_kinds.lock().unwrap().insert(id, kind);
+        Ok(id)
+    }
+    fn destroy_command_list(&self, list: CommandListId) {
+        self.list_kinds.lock().unwrap().remove(&list);
+        self.inner.destroy_command_list(list);
+    }
+    fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+    fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.recorded.lock().unwrap().extend_from_slice(barriers);
+        self.recorded_events
+            .lock()
+            .unwrap()
+            .extend(barriers.iter().copied().map(CapturedBarrierEvent::Resource));
+        self.inner.barriers(list, barriers)
+    }
+    fn global_barriers(
+        &self,
+        list: CommandListId,
+        barriers: &[gantry_host_api::execution::GlobalBarrier],
+    ) -> GpuResult<()> {
+        if self.fail_global_barriers.load(Ordering::Relaxed) {
+            return Err(GpuError::Unsupported("global barriers"));
+        }
+        let kind = *self
+            .list_kinds
+            .lock()
+            .unwrap()
+            .get(&list)
+            .ok_or(GpuError::InvalidHandle)?;
+        for barrier in barriers {
+            barrier.check(kind)?;
+        }
+        self.recorded_globals
+            .lock()
+            .unwrap()
+            .extend_from_slice(barriers);
+        self.recorded_globals_by_list
+            .lock()
+            .unwrap()
+            .extend(barriers.iter().copied().map(|b| (list, b)));
+        self.recorded_events
+            .lock()
+            .unwrap()
+            .extend(barriers.iter().copied().map(CapturedBarrierEvent::Global));
+        Ok(())
+    }
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_viewports(&self, list: CommandListId, vps: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, vps)
+    }
+    fn set_scissors(&self, list: CommandListId, scs: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scs)
+    }
+    fn bind_graphics_pipeline(&self, list: CommandListId, p: GraphicsPipelineId) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, p)
+    }
+    fn bind_compute_pipeline(&self, list: CommandListId, p: ComputePipelineId) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, p)
+    }
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+    fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        self.inner.dispatch(list, args)
+    }
+    fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+        self.inner.create_fence(initial)
+    }
+    fn destroy_fence(&self, id: FenceId) {
+        self.inner.destroy_fence(id);
+    }
+    fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+        self.inner.fence_value(id)
+    }
+    fn wait_fence(&self, id: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.inner.wait_fence(id, value, timeout_ns)
+    }
+    fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(
+        &self,
+        desc: &gantry_host_api::swapchain::SwapchainDesc,
+    ) -> GpuResult<gantry_host_api::SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, id: gantry_host_api::SwapchainId) {
+        self.inner.destroy_swapchain(id);
+    }
+    fn swapchain_info(
+        &self,
+        id: gantry_host_api::SwapchainId,
+    ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.swapchain_info(id)
+    }
+    fn resize_swapchain(
+        &self,
+        id: gantry_host_api::SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.resize_swapchain(id, width, height)
+    }
+    fn acquire_next_image(
+        &self,
+        id: gantry_host_api::SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+        self.inner.acquire_next_image(id, timeout_ns)
+    }
+    fn present(
+        &self,
+        id: gantry_host_api::SwapchainId,
+        image: gantry_host_api::swapchain::AcquiredImage,
+    ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+        self.inner.present(id, image)
+    }
+}
+
 #[test]
 fn enhanced_barriers_lower_texture_buffer_global_dual_and_xbox_backing() {
     use crate::enhanced_barriers::{
@@ -3438,306 +3798,9 @@ fn enhanced_barriers_lower_texture_buffer_global_dual_and_xbox_backing() {
         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
     };
+    use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
 
-    struct CaptureBarriersHost {
-        inner: gantry_host_api::mock::MockHost,
-        recorded: Mutex<Vec<Barrier>>,
-    }
-    impl HostGpu for CaptureBarriersHost {
-        fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
-            self.inner.adapter_info()
-        }
-        fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
-            self.inner.device_info()
-        }
-        fn features(&self) -> &gantry_host_api::device::Features {
-            self.inner.features()
-        }
-        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
-            self.inner.create_buffer(desc)
-        }
-        fn destroy_buffer(&self, id: BufferId) {
-            self.inner.destroy_buffer(id);
-        }
-        fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
-            self.inner.buffer_desc(id)
-        }
-        fn buffer_address(&self, id: BufferId) -> GpuResult<gantry_host_api::resource::GpuAddress> {
-            self.inner.buffer_address(id)
-        }
-        fn map_buffer(
-            &self,
-            id: BufferId,
-            offset: u64,
-            size: u64,
-        ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
-            self.inner.map_buffer(id, offset, size)
-        }
-        fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
-            self.inner.unmap_buffer(range);
-        }
-        fn create_texture(
-            &self,
-            desc: &gantry_host_api::resource::TextureDesc,
-        ) -> GpuResult<TextureId> {
-            self.inner.create_texture(desc)
-        }
-        fn destroy_texture(&self, id: TextureId) {
-            self.inner.destroy_texture(id);
-        }
-        fn texture_desc(&self, id: TextureId) -> GpuResult<gantry_host_api::resource::TextureDesc> {
-            self.inner.texture_desc(id)
-        }
-        fn create_texture_view(
-            &self,
-            desc: &gantry_host_api::resource::TextureViewDesc,
-        ) -> GpuResult<TextureViewId> {
-            self.inner.create_texture_view(desc)
-        }
-        fn destroy_texture_view(&self, id: TextureViewId) {
-            self.inner.destroy_texture_view(id);
-        }
-        fn create_descriptor_heap(
-            &self,
-            desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
-        ) -> GpuResult<DescriptorHeapId> {
-            self.inner.create_descriptor_heap(desc)
-        }
-        fn destroy_descriptor_heap(&self, id: DescriptorHeapId) {
-            self.inner.destroy_descriptor_heap(id);
-        }
-        fn write_descriptors(
-            &self,
-            heap: DescriptorHeapId,
-            first: u32,
-            descriptors: &[Descriptor],
-        ) -> GpuResult<()> {
-            self.inner.write_descriptors(heap, first, descriptors)
-        }
-        fn copy_descriptors(
-            &self,
-            copies: &[gantry_host_api::descriptor::DescriptorCopy],
-        ) -> GpuResult<()> {
-            self.inner.copy_descriptors(copies)
-        }
-        fn descriptors_written(&self, range: DescriptorRange) {
-            self.inner.descriptors_written(range);
-        }
-        fn create_root_signature(
-            &self,
-            desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
-        ) -> GpuResult<gantry_host_api::RootSignatureId> {
-            self.inner.create_root_signature(desc)
-        }
-        fn destroy_root_signature(&self, id: gantry_host_api::RootSignatureId) {
-            self.inner.destroy_root_signature(id);
-        }
-        fn create_graphics_pipeline(
-            &self,
-            desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
-        ) -> GpuResult<GraphicsPipelineId> {
-            self.inner.create_graphics_pipeline(desc)
-        }
-        fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
-            self.inner.destroy_graphics_pipeline(id);
-        }
-        fn create_compute_pipeline(
-            &self,
-            desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
-        ) -> GpuResult<ComputePipelineId> {
-            self.inner.create_compute_pipeline(desc)
-        }
-        fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
-            self.inner.destroy_compute_pipeline(id);
-        }
-        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
-            self.inner.create_command_list(kind)
-        }
-        fn destroy_command_list(&self, list: CommandListId) {
-            self.inner.destroy_command_list(list);
-        }
-        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
-            self.inner.begin_command_list(list)
-        }
-        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
-            self.inner.end_command_list(list)
-        }
-        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
-            self.inner.reset_command_list(list)
-        }
-        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
-            self.recorded.lock().unwrap().extend_from_slice(barriers);
-            self.inner.barriers(list, barriers)
-        }
-        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
-            self.inner.copy_buffer(list, copy)
-        }
-        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
-            self.inner.copy_texture(list, copy)
-        }
-        fn copy_buffer_to_texture(
-            &self,
-            list: CommandListId,
-            copy: &BufferTextureCopy,
-        ) -> GpuResult<()> {
-            self.inner.copy_buffer_to_texture(list, copy)
-        }
-        fn copy_texture_to_buffer(
-            &self,
-            list: CommandListId,
-            copy: &BufferTextureCopy,
-        ) -> GpuResult<()> {
-            self.inner.copy_texture_to_buffer(list, copy)
-        }
-        fn clear_render_target(
-            &self,
-            list: CommandListId,
-            view: TextureViewId,
-            color: [f32; 4],
-        ) -> GpuResult<()> {
-            self.inner.clear_render_target(list, view, color)
-        }
-        fn clear_depth_stencil(
-            &self,
-            list: CommandListId,
-            view: TextureViewId,
-            depth: f32,
-            stencil: u8,
-        ) -> GpuResult<()> {
-            self.inner.clear_depth_stencil(list, view, depth, stencil)
-        }
-        fn begin_render_pass(
-            &self,
-            list: CommandListId,
-            desc: &RenderPassDesc<'_>,
-        ) -> GpuResult<()> {
-            self.inner.begin_render_pass(list, desc)
-        }
-        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
-            self.inner.end_render_pass(list)
-        }
-        fn set_viewports(&self, list: CommandListId, vps: &[Viewport]) -> GpuResult<()> {
-            self.inner.set_viewports(list, vps)
-        }
-        fn set_scissors(&self, list: CommandListId, scs: &[ScissorRect]) -> GpuResult<()> {
-            self.inner.set_scissors(list, scs)
-        }
-        fn bind_graphics_pipeline(
-            &self,
-            list: CommandListId,
-            p: GraphicsPipelineId,
-        ) -> GpuResult<()> {
-            self.inner.bind_graphics_pipeline(list, p)
-        }
-        fn bind_compute_pipeline(
-            &self,
-            list: CommandListId,
-            p: ComputePipelineId,
-        ) -> GpuResult<()> {
-            self.inner.bind_compute_pipeline(list, p)
-        }
-        fn set_root_constants(
-            &self,
-            list: CommandListId,
-            constants: RootConstants<'_>,
-        ) -> GpuResult<()> {
-            self.inner.set_root_constants(list, constants)
-        }
-        fn set_root_descriptor(
-            &self,
-            list: CommandListId,
-            descriptor: RootDescriptor,
-        ) -> GpuResult<()> {
-            self.inner.set_root_descriptor(list, descriptor)
-        }
-        fn set_descriptor_table(
-            &self,
-            list: CommandListId,
-            table: DescriptorTable<'_>,
-        ) -> GpuResult<()> {
-            self.inner.set_descriptor_table(list, table)
-        }
-        fn set_vertex_buffers(
-            &self,
-            list: CommandListId,
-            first: u32,
-            views: &[VertexBufferView],
-        ) -> GpuResult<()> {
-            self.inner.set_vertex_buffers(list, first, views)
-        }
-        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
-            self.inner.set_index_buffer(list, view)
-        }
-        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
-            self.inner.draw(list, args)
-        }
-        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
-            self.inner.draw_indexed(list, args)
-        }
-        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
-            self.inner.dispatch(list, args)
-        }
-        fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
-            self.inner.create_fence(initial)
-        }
-        fn destroy_fence(&self, id: FenceId) {
-            self.inner.destroy_fence(id);
-        }
-        fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
-            self.inner.fence_value(id)
-        }
-        fn wait_fence(&self, id: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
-            self.inner.wait_fence(id, value, timeout_ns)
-        }
-        fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
-            self.inner.submit(desc)
-        }
-        fn wait_idle(&self) -> GpuResult<()> {
-            self.inner.wait_idle()
-        }
-        fn create_swapchain(
-            &self,
-            desc: &gantry_host_api::swapchain::SwapchainDesc,
-        ) -> GpuResult<gantry_host_api::SwapchainId> {
-            self.inner.create_swapchain(desc)
-        }
-        fn destroy_swapchain(&self, id: gantry_host_api::SwapchainId) {
-            self.inner.destroy_swapchain(id);
-        }
-        fn swapchain_info(
-            &self,
-            id: gantry_host_api::SwapchainId,
-        ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
-            self.inner.swapchain_info(id)
-        }
-        fn resize_swapchain(
-            &self,
-            id: gantry_host_api::SwapchainId,
-            width: u32,
-            height: u32,
-        ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
-            self.inner.resize_swapchain(id, width, height)
-        }
-        fn acquire_next_image(
-            &self,
-            id: gantry_host_api::SwapchainId,
-            timeout_ns: Option<u64>,
-        ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
-            self.inner.acquire_next_image(id, timeout_ns)
-        }
-        fn present(
-            &self,
-            id: gantry_host_api::SwapchainId,
-            image: gantry_host_api::swapchain::AcquiredImage,
-        ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
-            self.inner.present(id, image)
-        }
-    }
-
-    let host_impl = Arc::new(CaptureBarriersHost {
-        inner: gantry_host_api::mock::MockHost::new(),
-        recorded: Mutex::new(Vec::new()),
-    });
+    let host_impl = Arc::new(CaptureBarriersHost::new());
     let host: Arc<dyn HostGpu> = host_impl.clone();
 
     let tex_desc = gantry_host_api::resource::TextureDesc {
@@ -4021,7 +4084,21 @@ fn enhanced_barriers_lower_texture_buffer_global_dual_and_xbox_backing() {
     );
 
     let recorded = host_impl.recorded.lock().unwrap().clone();
+    let recorded_globals = host_impl.recorded_globals.lock().unwrap().clone();
+    let recorded_events = host_impl.recorded_events.lock().unwrap().clone();
+    let expected_global = GlobalBarrier::new(
+        SyncStages::ALL,
+        MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+        SyncStages::ALL,
+        MemoryAccess::SHADER_READ,
+    );
+    assert_eq!(recorded_globals, vec![expected_global]);
     assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded_events.len(), 5);
+    assert_eq!(
+        recorded_events[0],
+        CapturedBarrierEvent::Global(expected_global)
+    );
     assert_eq!(recorded[0].before, ResourceState::Undefined);
     assert_eq!(recorded[0].after, ResourceState::RenderTarget);
     assert_eq!(
@@ -4137,6 +4214,488 @@ fn enhanced_barriers_lower_texture_buffer_global_dual_and_xbox_backing() {
     drop(depth_res);
     drop(buf_res);
     drop(tex_res);
+}
+
+#[test]
+fn global_barriers_lower_null_uav_aliasing_enhanced_dual_and_replay() {
+    use crate::enhanced_barriers::{
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_UNION, D3D12_BARRIER_SYNC_ALL_SHADING,
+        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_SYNC_SPLIT, D3D12_BARRIER_SYNC_VIDEO_DECODE, D3D12_BARRIER_TYPE_BUFFER,
+        D3D12_BARRIER_TYPE_GLOBAL, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER,
+    };
+    use crate::resource::{
+        ResourceHandle, UploadTracker, new_resource, new_resource_with_dual_depth_uav,
+    };
+    use crate::types::{
+        D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_PROPERTIES,
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
+    };
+    use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
+
+    let host_impl = Arc::new(CaptureBarriersHost::new());
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let upload_tracker = UploadTracker::default();
+
+    let buf_id = host
+        .create_buffer(&BufferDesc::new(
+            256,
+            BufferUsage {
+                unordered_access: true,
+                copy_source: true,
+                copy_dest: true,
+                ..BufferUsage::NONE
+            },
+        ))
+        .expect("buf");
+    let buf_rd = D3D12_RESOURCE_DESC {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        alignment: 0,
+        width: 256,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: DXGI_FORMAT_UNKNOWN,
+        sample_desc: DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        },
+        layout: 1,
+        flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let buf_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(buf_id),
+        buf_rd,
+        D3D12_HEAP_PROPERTIES::default(),
+        0,
+        MemoryClass::Device,
+        0,
+        &upload_tracker,
+    );
+
+    let depth_desc = gantry_host_api::resource::TextureDesc {
+        dimension: gantry_host_api::resource::TextureDimension::D2,
+        format: Format::D32Float,
+        width: 8,
+        height: 8,
+        depth: 1,
+        mip_levels: 1,
+        array_layers: 1,
+        sample_count: 1,
+        usage: gantry_host_api::resource::TextureUsage {
+            depth_stencil: true,
+            sampled: true,
+            copy_source: true,
+            copy_dest: true,
+            ..gantry_host_api::resource::TextureUsage::NONE
+        },
+        memory: MemoryClass::Device,
+        initial_state: ResourceState::DepthStencilWrite,
+    };
+    let depth_id = host.create_texture(&depth_desc).expect("depth");
+    let dual_state = Arc::new(DualDepthUavState::new(
+        depth_id,
+        DXGI_FORMAT_D32_FLOAT,
+        Format::D32Float,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        8,
+        8,
+        1,
+        1,
+        ResourceState::DepthStencilWrite,
+    ));
+    let (storage_id, _) = dual_state
+        .ensure_storage(host.as_ref(), Format::R32Float)
+        .expect("companion storage");
+    let depth_rd = D3D12_RESOURCE_DESC {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        alignment: 0,
+        width: 8,
+        height: 8,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: DXGI_FORMAT_D32_FLOAT,
+        sample_desc: DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        },
+        layout: 0,
+        flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let depth_res = new_resource_with_dual_depth_uav(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id: depth_id,
+            format: Format::D32Float,
+        },
+        depth_rd,
+        D3D12_HEAP_PROPERTIES::default(),
+        0,
+        MemoryClass::Device,
+        0,
+        &upload_tracker,
+        Arc::clone(&dual_state),
+        Box::new(|| {}),
+    );
+
+    let cl = new_xbox_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(RwLock::new(HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cmdlist");
+    let cl_ptr = cl.as_void_ptr();
+
+    // 1. NULL-resource UAV barrier alone (bypasses empty `translated` early-return).
+    let null_uav = [D3D12_RESOURCE_BARRIER::uav(std::ptr::null_mut())];
+    unsafe { cmd_resource_barrier(cl_ptr, 1, null_uav.as_ptr()) };
+    assert_eq!(
+        *host_impl.recorded_globals.lock().unwrap(),
+        vec![GlobalBarrier::FULL]
+    );
+    assert!(host_impl.recorded.lock().unwrap().is_empty());
+
+    // 2. ALIASING barrier alone with unmapped/dummy pointers (never dereferenced).
+    host_impl.clear_captured();
+    let alias_only = [D3D12_RESOURCE_BARRIER::aliasing(
+        0xDEAD_BEEFusize as *mut c_void,
+        0xCAFE_BABEusize as *mut c_void,
+    )];
+    unsafe { cmd_resource_barrier(cl_ptr, 1, alias_only.as_ptr()) };
+    assert_eq!(
+        *host_impl.recorded_globals.lock().unwrap(),
+        vec![GlobalBarrier::FULL]
+    );
+    assert!(host_impl.recorded.lock().unwrap().is_empty());
+
+    // 3. Interleaved slice order in non-dual path: transition -> NULL UAV -> RT transition.
+    host_impl.clear_captured();
+    let interleaved = [
+        D3D12_RESOURCE_BARRIER::transition(
+            buf_res.as_void_ptr(),
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        ),
+        D3D12_RESOURCE_BARRIER::uav(std::ptr::null_mut()),
+        D3D12_RESOURCE_BARRIER::transition(
+            buf_res.as_void_ptr(),
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        ),
+    ];
+    unsafe { cmd_resource_barrier(cl_ptr, interleaved.len() as u32, interleaved.as_ptr()) };
+    assert_eq!(
+        *host_impl.recorded_events.lock().unwrap(),
+        vec![
+            CapturedBarrierEvent::Resource(Barrier::buffer(
+                buf_id,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            )),
+            CapturedBarrierEvent::Global(GlobalBarrier::FULL),
+            CapturedBarrierEvent::Resource(Barrier::buffer(
+                buf_id,
+                ResourceState::CopyDest,
+                ResourceState::UnorderedAccess,
+            )),
+        ]
+    );
+
+    // 4. Dual-depth path with NULL UAV and ALIASING preserves slice order.
+    host_impl.clear_captured();
+    let dual_and_globals = [
+        D3D12_RESOURCE_BARRIER::transition(
+            depth_res.as_void_ptr(),
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        ),
+        D3D12_RESOURCE_BARRIER::uav(std::ptr::null_mut()),
+        D3D12_RESOURCE_BARRIER::aliasing(std::ptr::null_mut(), buf_res.as_void_ptr()),
+        D3D12_RESOURCE_BARRIER::transition(
+            buf_res.as_void_ptr(),
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        ),
+    ];
+    unsafe {
+        cmd_resource_barrier(
+            cl_ptr,
+            dual_and_globals.len() as u32,
+            dual_and_globals.as_ptr(),
+        )
+    };
+    let events = host_impl.recorded_events.lock().unwrap().clone();
+    let last_dual_idx = events
+        .iter()
+        .rposition(|e| {
+            matches!(
+                e,
+                CapturedBarrierEvent::Resource(Barrier {
+                    target: gantry_host_api::command::BarrierTarget::Texture { texture, .. },
+                    ..
+                }) if *texture == storage_id
+            )
+        })
+        .expect("dual companion barrier recorded");
+    let first_global_idx = events
+        .iter()
+        .position(|e| *e == CapturedBarrierEvent::Global(GlobalBarrier::FULL))
+        .expect("global barrier recorded");
+    let trailing_buf_idx = events
+        .iter()
+        .rposition(|e| {
+            *e == CapturedBarrierEvent::Resource(Barrier::buffer(
+                buf_id,
+                ResourceState::UnorderedAccess,
+                ResourceState::CopySource,
+            ))
+        })
+        .expect("trailing buffer transition recorded");
+    assert!(last_dual_idx < first_global_idx);
+    assert!(first_global_idx < trailing_buf_idx);
+    assert_eq!(
+        *host_impl.recorded_globals.lock().unwrap(),
+        vec![GlobalBarrier::FULL, GlobalBarrier::FULL]
+    );
+
+    // 5. Enhanced GLOBAL-only call: compute->compute UAV, RT write->read, unmapped sync widening.
+    host_impl.clear_captured();
+    let enhanced_globals = [
+        D3D12_GLOBAL_BARRIER {
+            sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        },
+        D3D12_GLOBAL_BARRIER {
+            sync_before: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            sync_after: D3D12_BARRIER_SYNC_ALL_SHADING,
+            access_before: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+            access_after: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+        },
+        D3D12_GLOBAL_BARRIER {
+            sync_before: D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+                | D3D12_BARRIER_SYNC_VIDEO_DECODE,
+            sync_after: D3D12_BARRIER_SYNC_SPLIT,
+            access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        },
+    ];
+    let global_only_group = [D3D12_BARRIER_GROUP {
+        ty: D3D12_BARRIER_TYPE_GLOBAL,
+        num_barriers: enhanced_globals.len() as u32,
+        u: D3D12_BARRIER_GROUP_UNION {
+            p_global_barriers: enhanced_globals.as_ptr(),
+        },
+    }];
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_146(cl_ptr, 1, global_only_group.as_ptr() as usize, 0) },
+        S_OK
+    );
+    let expected_enhanced = vec![
+        GlobalBarrier::new(
+            SyncStages::COMPUTE_SHADING,
+            MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+            SyncStages::COMPUTE_SHADING,
+            MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+        ),
+        GlobalBarrier::new(
+            SyncStages::ALL,
+            MemoryAccess::SHADER_WRITE,
+            SyncStages::VERTEX_SHADING | SyncStages::PIXEL_SHADING | SyncStages::COMPUTE_SHADING,
+            MemoryAccess::SHADER_READ,
+        ),
+        GlobalBarrier::new(
+            SyncStages::ALL,
+            MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+            SyncStages::ALL,
+            MemoryAccess::SHADER_READ,
+        ),
+    ];
+    assert_eq!(
+        *host_impl.recorded_globals.lock().unwrap(),
+        expected_enhanced
+    );
+    assert!(host_impl.recorded.lock().unwrap().is_empty());
+
+    // 6. Enhanced mixed group ordering: BUFFER -> GLOBAL -> BUFFER emits GLOBAL in between.
+    host_impl.clear_captured();
+    let buf_before = [D3D12_BUFFER_BARRIER {
+        sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        access_before: D3D12_BARRIER_ACCESS_COPY_DEST,
+        access_after: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+        p_resource: buf_res.as_void_ptr(),
+        offset: 0,
+        size: 256,
+    }];
+    let mid_global = [D3D12_GLOBAL_BARRIER {
+        sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        access_after: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    }];
+    let buf_after = [D3D12_BUFFER_BARRIER {
+        sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        access_before: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+        access_after: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+        p_resource: buf_res.as_void_ptr(),
+        offset: 0,
+        size: 256,
+    }];
+    let ordered_groups = [
+        D3D12_BARRIER_GROUP {
+            ty: D3D12_BARRIER_TYPE_BUFFER,
+            num_barriers: 1,
+            u: D3D12_BARRIER_GROUP_UNION {
+                p_buffer_barriers: buf_before.as_ptr(),
+            },
+        },
+        D3D12_BARRIER_GROUP {
+            ty: D3D12_BARRIER_TYPE_GLOBAL,
+            num_barriers: 1,
+            u: D3D12_BARRIER_GROUP_UNION {
+                p_global_barriers: mid_global.as_ptr(),
+            },
+        },
+        D3D12_BARRIER_GROUP {
+            ty: D3D12_BARRIER_TYPE_BUFFER,
+            num_barriers: 1,
+            u: D3D12_BARRIER_GROUP_UNION {
+                p_buffer_barriers: buf_after.as_ptr(),
+            },
+        },
+    ];
+    assert_eq!(
+        unsafe {
+            xbox_cmdlist_ext_slot_146(
+                cl_ptr,
+                ordered_groups.len(),
+                ordered_groups.as_ptr() as usize,
+                0,
+            )
+        },
+        S_OK
+    );
+    assert_eq!(
+        *host_impl.recorded_events.lock().unwrap(),
+        vec![
+            CapturedBarrierEvent::Resource(Barrier::buffer(
+                buf_id,
+                ResourceState::CopyDest,
+                ResourceState::UnorderedAccess,
+            )),
+            CapturedBarrierEvent::Global(GlobalBarrier::new(
+                SyncStages::COMPUTE_SHADING,
+                MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+                SyncStages::COMPUTE_SHADING,
+                MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+            )),
+            CapturedBarrierEvent::Resource(Barrier::buffer(
+                buf_id,
+                ResourceState::UnorderedAccess,
+                ResourceState::ShaderResource,
+            )),
+        ]
+    );
+
+    // 7. Replay of resubmitted closed command list preserves every GlobalBarrier in order.
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
+    let expected_all_globals: Vec<GlobalBarrier> = {
+        let rec = cl.state.recording.lock().unwrap();
+        rec.segments
+            .iter()
+            .flat_map(|s| s.replay_ops.iter())
+            .flat_map(|op| match op {
+                ReplayOp::GlobalBarriers(bs) => bs.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+    assert_eq!(expected_all_globals.len(), 9);
+    host_impl.clear_captured();
+    let (replayed_ids, _) = cl
+        .state
+        .materialize_replay_segments_for_submit()
+        .expect("replay materialize");
+    assert_eq!(replayed_ids.len(), 1);
+    let replayed_id = replayed_ids[0];
+    let replayed_globals = host_impl.recorded_globals_by_list.lock().unwrap().clone();
+    assert_eq!(replayed_globals.len(), expected_all_globals.len());
+    assert!(replayed_globals.iter().all(|(id, _)| *id == replayed_id));
+    let replayed_only: Vec<GlobalBarrier> = replayed_globals.into_iter().map(|(_, b)| b).collect();
+    assert_eq!(replayed_only, expected_all_globals);
+    host.destroy_command_list(replayed_id);
+
+    // 8. Compute command list widens graphics stages in Enhanced GLOBAL barriers to ALL,
+    //    and host errors fail closed at Close instead of silently dropping.
+    let compute_cl = new_xbox_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(RwLock::new(HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .expect("compute cmdlist");
+    let compute_ptr = compute_cl.as_void_ptr();
+    host_impl.clear_captured();
+    let gfx_stage_global = [D3D12_GLOBAL_BARRIER {
+        sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        sync_after: D3D12_BARRIER_SYNC_ALL_SHADING,
+        access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    }];
+    let compute_group = [D3D12_BARRIER_GROUP {
+        ty: D3D12_BARRIER_TYPE_GLOBAL,
+        num_barriers: 1,
+        u: D3D12_BARRIER_GROUP_UNION {
+            p_global_barriers: gfx_stage_global.as_ptr(),
+        },
+    }];
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_146(compute_ptr, 1, compute_group.as_ptr() as usize, 0) },
+        S_OK
+    );
+    assert_eq!(
+        *host_impl.recorded_globals.lock().unwrap(),
+        vec![GlobalBarrier::new(
+            SyncStages::COMPUTE_SHADING,
+            MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+            SyncStages::ALL,
+            MemoryAccess::SHADER_READ,
+        )]
+    );
+
+    host_impl
+        .fail_global_barriers
+        .store(true, Ordering::Relaxed);
+    unsafe { cmd_resource_barrier(compute_ptr, 1, null_uav.as_ptr()) };
+    assert_eq!(unsafe { cmd_close(compute_ptr) }, E_FAIL);
+
+    drop(compute_cl);
+    drop(cl);
+    drop(depth_res);
+    drop(buf_res);
 }
 
 #[test]
