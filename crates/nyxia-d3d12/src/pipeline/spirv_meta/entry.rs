@@ -1,0 +1,254 @@
+use std::collections::HashMap;
+
+use super::parse::parse_spirv_module_for_meta;
+use super::psb_analysis::{SpirvPsbFlags, analyze_psb_in_entries};
+use crate::root_sig::RootParamMeta;
+
+/// BDA/PSB guard flags of a graphics-family (mesh) pipeline, unioned over its stage modules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphicsSpirvMeta {
+    /// Whether any stage converts an unrooted address to a `PhysicalStorageBuffer` pointer.
+    pub uses_unrooted_bda: bool,
+    /// Whether any stage bitcasts a non-`PhysicalStorageBuffer` value to a
+    /// `PhysicalStorageBuffer` pointer without an exact bounds guard.
+    pub uses_unbounded_psb_bitcast: bool,
+}
+
+/// Parsed compute-pipeline metadata scanned directly from compiled SPIR-V words.
+///
+/// Scanning lives in `pipeline.rs` (outside `TRANSLATOR_FILES`) so persistent
+/// shader-cache fingerprints remain unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputeSpirvMeta {
+    /// Declared compute workgroup dimensions (`LocalSize` / resolved `LocalSizeId`),
+    /// guaranteed non-zero per axis (`[1, 1, 1]` when absent, unresolvable, or invalid).
+    pub workgroup_size: [u32; 3],
+    /// `true` when the `"main"` `GLCompute` entry point (directly or via helper functions)
+    /// converts an unrooted address — one not anchored to a host-translated `PushConstant`
+    /// `uvec4`/`uvec2` root descriptor, table, heap, or 1-hop descriptor-table/heap V# load — to
+    /// a `PhysicalStorageBuffer` (`5349`) pointer via `OpConvertUToPtr` or `OpBitcast`.
+    ///
+    /// Distinguishes shaders performing raw-guest-VA / second-order BDA dereferences (e.g.
+    /// `global_load_*` / `xbox.global_load_*` using addresses loaded from guest buffer memory or
+    /// `u32` root constants) from non-BDA shaders whose translators declare unused
+    /// `PhysicalStorageBuffer` pointer types or dereference host-translated root descriptors and
+    /// 1-hop descriptor-table/heap entries.
+    pub uses_unrooted_bda: bool,
+    /// `true` when any function reachable from the `"main"` `GLCompute` entry point performs
+    /// `OpBitcast` converting a non-`PhysicalStorageBuffer` value directly to a
+    /// `PhysicalStorageBuffer` (`5349`) pointer type that is either not guarded by an exact
+    /// `#715` overflow-safe V# byte-size bounds check or whose derived pointer reaches a
+    /// mutating memory operation or untracked consumer (only `#715`-guarded read-only `OpLoad` /
+    /// `OpAtomicLoad` bitcasts are admitted on Xbox command lists).
+    pub uses_unbounded_psb_bitcast: bool,
+}
+
+impl Default for ComputeSpirvMeta {
+    fn default() -> Self {
+        Self {
+            workgroup_size: [1, 1, 1],
+            uses_unrooted_bda: false,
+            uses_unbounded_psb_bitcast: false,
+        }
+    }
+}
+
+/// Normalize a workgroup size triple, falling back to `[1, 1, 1]` if any axis is zero.
+#[inline]
+#[must_use]
+pub(crate) const fn sanitize_workgroup_size(size: [u32; 3]) -> [u32; 3] {
+    if size[0] == 0 || size[1] == 0 || size[2] == 0 {
+        [1, 1, 1]
+    } else {
+        size
+    }
+}
+
+fn resolve_local_size_id(
+    ids: [u32; 3],
+    int32_types: &HashMap<u32, u32>,
+    const_u32_words: &HashMap<u32, (u32, u32)>,
+) -> Option<[u32; 3]> {
+    let mut out = [0u32; 3];
+    for (slot, id) in out.iter_mut().zip(ids) {
+        let &(ty_id, raw) = const_u32_words.get(&id)?;
+        let &signedness = int32_types.get(&ty_id)?;
+        let val = match signedness {
+            0 => raw,
+            1 => u32::try_from(raw as i32).ok()?,
+            _ => return None,
+        };
+        if val == 0 {
+            return None;
+        }
+        *slot = val;
+    }
+    Some(out)
+}
+
+/// Scan compiled compute SPIR-V `words` for the `"main"` `GLCompute` entry point's
+/// workgroup size (`OpExecutionMode LocalSize` or constant-resolved
+/// `OpExecutionModeId LocalSizeId`) and whether it performs unrooted
+/// `PhysicalStorageBuffer` (`5349`) BDA pointer conversions.
+///
+/// Forwards to [`parse_compute_spirv_meta_with_roots`] with `root_params = None` (treating every
+/// `PushConstant` `uvec4` member as `BufferRooted` and every `uvec2` member as `TableRooted`).
+/// Fails closed to [`ComputeSpirvMeta::default`] (`workgroup_size = [1, 1, 1]`,
+/// `uses_unrooted_bda = false`) on malformed or truncated SPIR-V.
+#[must_use]
+pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
+    parse_compute_spirv_meta_with_roots(words, None)
+}
+
+/// Scan compiled compute SPIR-V `words` with optional root-signature parameter metadata so
+/// `RootParamMeta::ResourceHeap` and `RootParamMeta::SamplerHeap` `uvec4` `PushConstant` members
+/// are classified as `TableRooted` while root descriptors (`Cbv`/`Srv`/`Uav`) stay `BufferRooted`.
+///
+/// Fails closed to [`ComputeSpirvMeta::default`] on malformed or truncated SPIR-V.
+#[must_use]
+pub fn parse_compute_spirv_meta_with_roots(
+    words: &[u32],
+    root_params: Option<&[RootParamMeta]>,
+) -> ComputeSpirvMeta {
+    const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+
+    let Some(parsed) = parse_spirv_module_for_meta(words) else {
+        return ComputeSpirvMeta::default();
+    };
+
+    let main_entry_id = parsed
+        .main_entries
+        .iter()
+        .find_map(|&(model, id)| (model == EXEC_MODEL_GL_COMPUTE).then_some(id));
+
+    let workgroup_size = if let Some(entry_id) = main_entry_id {
+        if let Some(&(_, dims)) = parsed.local_sizes.iter().find(|&&(id, _)| id == entry_id) {
+            sanitize_workgroup_size(dims)
+        } else if let Some(&(_, id_dims)) = parsed
+            .local_size_ids
+            .iter()
+            .find(|&&(id, _)| id == entry_id)
+        {
+            resolve_local_size_id(id_dims, &parsed.int32_types, &parsed.const_u32_words)
+                .map(sanitize_workgroup_size)
+                .unwrap_or([1, 1, 1])
+        } else {
+            [1, 1, 1]
+        }
+    } else {
+        [1, 1, 1]
+    };
+
+    let psb_flags = main_entry_id.map_or_else(SpirvPsbFlags::default, |entry_id| {
+        analyze_psb_in_entries(
+            words,
+            &[entry_id],
+            &parsed.funcs,
+            &parsed.int32_types,
+            &parsed.float32_types,
+            &parsed.vec_types,
+            &parsed.struct_members,
+            &parsed.ptr_types,
+            &parsed.psb_ptr_types,
+            &parsed.pc_vars,
+            &parsed.const_u32_words,
+            &parsed.const_ids,
+            &parsed.const_zero_ids,
+            &parsed.undef_ids,
+            root_params,
+        )
+    });
+
+    ComputeSpirvMeta {
+        workgroup_size,
+        uses_unrooted_bda: psb_flags.uses_unrooted_bda,
+        uses_unbounded_psb_bitcast: psb_flags.uses_unbounded_psb_bitcast,
+    }
+}
+
+/// Union of the BDA/PSB guard flags over every stage module of a graphics-family pipeline
+/// (vertex/mesh plus fragment), scanned with the pipeline's base root-signature layout.
+///
+/// Lives in `pipeline.rs` (outside `TRANSLATOR_FILES`). Deferred mesh PSOs (#783) compute it
+/// inside their single-flight translation, before the first bind completes.
+#[must_use]
+pub(crate) fn parse_graphics_spirv_meta_with_roots(
+    stage_words: &[&[u32]],
+    root_params: Option<&[RootParamMeta]>,
+) -> GraphicsSpirvMeta {
+    let mut meta = GraphicsSpirvMeta::default();
+    for words in stage_words {
+        let flags = parse_spirv_psb_flags(words, root_params);
+        meta.uses_unrooted_bda |= flags.uses_unrooted_bda;
+        meta.uses_unbounded_psb_bitcast |= flags.uses_unbounded_psb_bitcast;
+    }
+    meta
+}
+
+fn parse_spirv_psb_flags(words: &[u32], root_params: Option<&[RootParamMeta]>) -> SpirvPsbFlags {
+    const EXEC_MODEL_VERTEX: u32 = 0;
+    const EXEC_MODEL_FRAGMENT: u32 = 4;
+    const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+    const EXEC_MODEL_MESH_EXT: u32 = 5365;
+
+    let Some(parsed) = parse_spirv_module_for_meta(words) else {
+        return SpirvPsbFlags::default();
+    };
+
+    let entry_ids: Vec<u32> = parsed
+        .main_entries
+        .iter()
+        .filter_map(|&(model, id)| {
+            matches!(
+                model,
+                EXEC_MODEL_VERTEX
+                    | EXEC_MODEL_FRAGMENT
+                    | EXEC_MODEL_GL_COMPUTE
+                    | EXEC_MODEL_MESH_EXT
+            )
+            .then_some(id)
+        })
+        .collect();
+
+    analyze_psb_in_entries(
+        words,
+        &entry_ids,
+        &parsed.funcs,
+        &parsed.int32_types,
+        &parsed.float32_types,
+        &parsed.vec_types,
+        &parsed.struct_members,
+        &parsed.ptr_types,
+        &parsed.psb_ptr_types,
+        &parsed.pc_vars,
+        &parsed.const_u32_words,
+        &parsed.const_ids,
+        &parsed.const_zero_ids,
+        &parsed.undef_ids,
+        root_params,
+    )
+}
+
+/// Scan compiled SPIR-V `words` across `Vertex` (`0`), `Fragment` (`4`), and `GLCompute` (`5`)
+/// `"main"` entry points to determine whether any entry converts an unrooted address to a
+/// `PhysicalStorageBuffer` (`5349`) pointer.
+///
+/// Uses 2-tier host-rooted provenance with optional `root_params` so 1-hop loads from `uvec2`
+/// descriptor tables and `ResourceHeap`/`SamplerHeap` `uvec4` roots are classified as
+/// `BufferRooted`, while 2-hop buffer pointer chases, root constants, and constants remain
+/// `Unrooted`. Fails closed to `false` on malformed or truncated SPIR-V.
+#[must_use]
+pub fn parse_spirv_unrooted_bda(words: &[u32], root_params: Option<&[RootParamMeta]>) -> bool {
+    parse_spirv_psb_flags(words, root_params).uses_unrooted_bda
+}
+
+/// Scan compiled SPIR-V `words` across `Vertex` (`0`), `Fragment` (`4`), and `GLCompute` (`5`)
+/// `"main"` entry points to determine whether any reachable function executes `OpBitcast`
+/// converting a non-`PhysicalStorageBuffer` value directly to a `PhysicalStorageBuffer` (`5349`)
+/// pointer type.
+///
+/// Fails closed to `false` on malformed or truncated SPIR-V.
+#[must_use]
+pub fn parse_spirv_unbounded_psb_bitcast(words: &[u32]) -> bool {
+    parse_spirv_psb_flags(words, None).uses_unbounded_psb_bitcast
+}
