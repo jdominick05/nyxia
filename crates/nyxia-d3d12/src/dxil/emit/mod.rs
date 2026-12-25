@@ -24,7 +24,7 @@ mod memory;
 mod setup;
 
 #[cfg(test)]
-pub(super) use descriptors::populate_root_table_push_sources;
+pub(super) use descriptors::{build_root_block, populate_root_table_push_sources};
 
 pub(super) struct DxilEmitter<'a, 'b> {
     pub(super) container: &'a DxbcContainer<'b>,
@@ -87,9 +87,9 @@ pub(super) struct DxilEmitter<'a, 'b> {
     pub(super) ty_uav_img2d: u32,
 
     pub(super) cbv_sources: HashMap<(u32, u32), CbvSource>,
-    pub(super) srv_sources: HashMap<u32, BufferSource>,
-    pub(super) uav_sources: HashMap<u32, BufferSource>,
-    pub(super) sampler_sources: HashMap<u32, SamplerSource>,
+    pub(super) srv_sources: HashMap<(u32, u32), BufferSource>,
+    pub(super) uav_sources: HashMap<(u32, u32), BufferSource>,
+    pub(super) sampler_sources: HashMap<(u32, u32), SamplerSource>,
     pub(super) resource_heap_member: Option<usize>,
     pub(super) sampler_heap_member: Option<usize>,
     pub(super) ptr_pc_v2u32: u32,

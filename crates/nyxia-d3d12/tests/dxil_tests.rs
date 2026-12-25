@@ -2,7 +2,9 @@
 
 use gantry_host_api::descriptor::DescriptorKind;
 use gantry_host_api::pipeline::{ShaderStage, TableRange};
-use nyxia_d3d12::dxbc::{DXBC_MAGIC, compile_dxbc_to_spirv_with_root};
+use nyxia_d3d12::dxbc::{
+    DXBC_MAGIC, compile_dxbc_to_spirv_with_root, compile_dxbc_to_spirv_with_root_meta,
+};
 use nyxia_d3d12::dxil::{
     DXIL_MAGIC, LLVM_BITCODE_MAGIC, compile_dxil_to_spirv, parse_dxil_bitcode,
     parse_dxil_program_header,
@@ -1702,4 +1704,845 @@ fn real_dxc_sm6_wave_tgsm_atomic_compiles_to_valid_spirv() {
     assert!(ops.contains(&335), "missing OpGroupNonUniformAny");
     assert!(ops.contains(&360), "missing OpGroupNonUniformBitwiseOr");
     validate_spirv_if_available("wave_tgsm_atomic_cs_6_0", &spv);
+}
+
+#[derive(Clone, Copy)]
+enum WaveSizeMdEncoding {
+    SingleNode(i64),
+    RangeNode(i64, i64, i64),
+    Scalar(i64),
+    EmptyNode,
+}
+
+fn build_cs_with_wave_size_dxbc(wave_prop: Option<(u32, WaveSizeMdEncoding)>) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4); // MODULE_BLOCK_ID
+
+    // TYPE_BLOCK_ID_NEW (17): 0=void, 1=i32, 2=fn void()
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(21, &[0, 0]); // 2: void()
+    bw.end_block();
+
+    // Global function 0: main
+    bw.unabbrev(8, &[2, 0, 0, 0]);
+
+    // Global constants (val_ids 1..):
+    // 1: i32 4 (numthreads tag)
+    // 2: i32 64
+    // 3: i32 1
+    // 4: i32 0 (CST_CODE_NULL — matches real DXC encoding of zero i32)
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // SETTYPE i32
+    bw.unabbrev(4, &[encode_sign_rotated(4)]); // 1: i32 4
+    bw.unabbrev(4, &[encode_sign_rotated(64)]); // 2: i32 64
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 3: i32 1
+    bw.unabbrev(2, &[]); // 4: i32 0 (CST_CODE_NULL)
+    if let Some((tag, enc)) = wave_prop {
+        bw.unabbrev(4, &[encode_sign_rotated(i64::from(tag))]); // 5: tag
+        match enc {
+            WaveSizeMdEncoding::SingleNode(v) | WaveSizeMdEncoding::Scalar(v) => {
+                bw.unabbrev(4, &[encode_sign_rotated(v)]); // 6: wave value
+            }
+            WaveSizeMdEncoding::RangeNode(min, max, pref) => {
+                bw.unabbrev(4, &[encode_sign_rotated(min)]); // 6: min
+                if max == 0 {
+                    bw.unabbrev(2, &[]); // 7: max = CST_CODE_NULL (0)
+                } else {
+                    bw.unabbrev(4, &[encode_sign_rotated(max)]); // 7: max
+                }
+                if pref == 0 {
+                    bw.unabbrev(2, &[]); // 8: pref = CST_CODE_NULL (0)
+                } else {
+                    bw.unabbrev(4, &[encode_sign_rotated(pref)]); // 8: pref
+                }
+            }
+            WaveSizeMdEncoding::EmptyNode => {}
+        }
+    }
+    bw.end_block();
+
+    // VALUE_SYMTAB_BLOCK_ID (14)
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.end_block();
+
+    // METADATA_BLOCK_ID (15)
+    bw.enter_subblock(15, 4);
+    bw.unabbrev(2, &[1, 1]); // md 0: i32 4 (numthreads tag)
+    bw.unabbrev(2, &[1, 2]); // md 1: i32 64
+    bw.unabbrev(2, &[1, 3]); // md 2: i32 1
+    bw.unabbrev(3, &[2, 3, 3]); // md 3: [64, 1, 1]
+    let props_md = match wave_prop {
+        None => {
+            bw.unabbrev(3, &[1, 4]); // md 4: [tag=4, md 3]
+            4u64
+        }
+        Some((_, WaveSizeMdEncoding::SingleNode(_))) => {
+            bw.unabbrev(2, &[1, 5]); // md 4: tag
+            bw.unabbrev(2, &[1, 6]); // md 5: wave_val
+            bw.unabbrev(3, &[6]); // md 6: [md 5]
+            bw.unabbrev(3, &[1, 4, 5, 7]); // md 7: [tag=4, md 3, tag=wave, md 6]
+            7u64
+        }
+        Some((_, WaveSizeMdEncoding::RangeNode(_, _, _))) => {
+            bw.unabbrev(2, &[1, 5]); // md 4: tag
+            bw.unabbrev(2, &[1, 6]); // md 5: min
+            bw.unabbrev(2, &[1, 7]); // md 6: max
+            bw.unabbrev(2, &[1, 8]); // md 7: pref
+            bw.unabbrev(3, &[6, 7, 8]); // md 8: [md 5, md 6, md 7]
+            bw.unabbrev(3, &[1, 4, 5, 9]); // md 9: [tag=4, md 3, tag=wave, md 8]
+            9u64
+        }
+        Some((_, WaveSizeMdEncoding::Scalar(_))) => {
+            bw.unabbrev(2, &[1, 5]); // md 4: tag
+            bw.unabbrev(2, &[1, 6]); // md 5: wave_val
+            bw.unabbrev(3, &[1, 4, 5, 6]); // md 6: [tag=4, md 3, tag=wave, md 5]
+            6u64
+        }
+        Some((_, WaveSizeMdEncoding::EmptyNode)) => {
+            bw.unabbrev(2, &[1, 5]); // md 4: tag
+            bw.unabbrev(3, &[]); // md 5: []
+            bw.unabbrev(3, &[1, 4, 5, 6]); // md 6: [tag=4, md 3, tag=wave, md 5]
+            6u64
+        }
+    };
+    let ep_md = props_md + 1;
+    bw.unabbrev(3, &[0, 0, 0, 0, props_md + 1]); // entryPoint [null, null, null, null, props_md]
+    bw.unabbrev_str(4, &[], "dx.entryPoints");
+    bw.unabbrev(10, &[ep_md]);
+    bw.end_block();
+
+    // FUNCTION_BLOCK_ID (12)
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]);
+    bw.unabbrev(10, &[]); // ret void
+    bw.end_block();
+    bw.end_block();
+
+    let dxil = build_dxil_chunk(5, 6, 8, &bw.finish());
+    build_dxbc_container(&[(b"DXIL", &dxil)])
+}
+
+#[test]
+fn dxil_wave_size_metadata_propagates_and_validates() {
+    // Tag 23 = 64 via single-element node, SM 6.8 3-element fixed node [64, 0, 0], and scalar.
+    for enc in [
+        WaveSizeMdEncoding::SingleNode(64),
+        WaveSizeMdEncoding::RangeNode(64, 0, 0),
+        WaveSizeMdEncoding::Scalar(64),
+        WaveSizeMdEncoding::RangeNode(32, 64, 64),
+    ] {
+        let dxbc = build_cs_with_wave_size_dxbc(Some((23, enc)));
+        let parsed = nyxia_d3d12::dxbc::parse_dxbc_container(&dxbc).expect("parse DXBC");
+        let (hdr, bc) = parse_dxil_program_header(parsed.dxil_bytes.unwrap()).expect("DXIL hdr");
+        let module = parse_dxil_bitcode(hdr, bc).expect("parse DXIL bitcode");
+        assert_eq!(module.wave_size, Some(64));
+
+        let compiled = compile_dxbc_to_spirv_with_root_meta(&dxbc, ShaderStage::Compute, None)
+            .expect("compile wave64 DXIL");
+        assert_eq!(compiled.words[0], SPIRV_MAGIC);
+        assert_eq!(compiled.required_subgroup_size, Some(64));
+        validate_spirv_if_available("wave_size_tag23_64", &compiled.words);
+    }
+
+    // Tag 23 = 32 propagates Some(32), and ShaderCache preserves required_subgroup_size.
+    let dxbc_32 = build_cs_with_wave_size_dxbc(Some((23, WaveSizeMdEncoding::SingleNode(32))));
+    let cache = ShaderCache::new();
+    let miss = cache
+        .get_or_compile_with_root_info(&dxbc_32, ShaderStage::Compute, None)
+        .expect("cache miss");
+    assert!(!miss.cache_hit);
+    assert_eq!(miss.required_subgroup_size, Some(32));
+    let hit = cache
+        .get_or_compile_with_root_info(&dxbc_32, ShaderStage::Compute, None)
+        .expect("cache hit");
+    assert!(hit.cache_hit);
+    assert_eq!(hit.required_subgroup_size, Some(32));
+    assert_eq!(cache.hits(), 1);
+
+    // DXIL 1.6/1.7 kDxilWaveSizeTag (tag 11) = 64 / 32 also propagates cleanly.
+    for expected in [32u32, 64u32] {
+        let dxbc_11 = build_cs_with_wave_size_dxbc(Some((
+            11,
+            WaveSizeMdEncoding::SingleNode(i64::from(expected)),
+        )));
+        let compiled = compile_dxbc_to_spirv_with_root_meta(&dxbc_11, ShaderStage::Compute, None)
+            .expect("compile tag11 wave DXIL");
+        assert_eq!(compiled.required_subgroup_size, Some(expected));
+    }
+
+    // Invalid WaveSize values outside {32, 64} fail closed with ShaderBridgeError::Malformed.
+    for (tag, enc) in [
+        (23, WaveSizeMdEncoding::SingleNode(16)),
+        (23, WaveSizeMdEncoding::RangeNode(16, 0, 0)),
+        (23, WaveSizeMdEncoding::Scalar(16)),
+        (23, WaveSizeMdEncoding::SingleNode(0)),
+        (23, WaveSizeMdEncoding::SingleNode(128)),
+        (23, WaveSizeMdEncoding::RangeNode(4, 16, 0)),
+        (23, WaveSizeMdEncoding::EmptyNode),
+        (11, WaveSizeMdEncoding::SingleNode(16)),
+    ] {
+        let bad_dxbc = build_cs_with_wave_size_dxbc(Some((tag, enc)));
+        let err = compile_dxbc_to_spirv_with_root_meta(&bad_dxbc, ShaderStage::Compute, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, ShaderBridgeError::Malformed(_)),
+            "expected Malformed for invalid WaveSize tag {tag}, got {err:?}"
+        );
+    }
+
+    // Absence of WaveSize metadata yields None (synthetic and existing DXC fixtures).
+    let no_ws_dxbc = build_cs_with_wave_size_dxbc(None);
+    let compiled_none =
+        compile_dxbc_to_spirv_with_root_meta(&no_ws_dxbc, ShaderStage::Compute, None)
+            .expect("compile DXIL without WaveSize");
+    assert_eq!(compiled_none.required_subgroup_size, None);
+
+    let existing_cs = include_bytes!("fixtures/wave_tgsm_atomic_cs_6_0.dxil");
+    let existing_root = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: vec![],
+    };
+    let existing_compiled = compile_dxbc_to_spirv_with_root_meta(
+        existing_cs,
+        ShaderStage::Compute,
+        Some(&existing_root),
+    )
+    .expect("compile wave_tgsm_atomic_cs_6_0");
+    assert_eq!(existing_compiled.required_subgroup_size, None);
+
+    let existing_vs = include_bytes!("fixtures/tri_vs_6_0.dxil");
+    let vs_root = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: vec![],
+    };
+    let existing_vs_compiled =
+        compile_dxbc_to_spirv_with_root_meta(existing_vs, ShaderStage::Vertex, Some(&vs_root))
+            .expect("compile tri_vs_6_0");
+    assert_eq!(existing_vs_compiled.required_subgroup_size, None);
+}
+
+/// Collect constant push-constant struct member indices accessed via `OpAccessChain` on the
+/// PushConstant `OpVariable` in a SPIR-V binary.
+fn collect_push_constant_member_indices(spv: &[u32]) -> Vec<u32> {
+    use std::collections::HashMap;
+    let mut u32_consts: HashMap<u32, u32> = HashMap::new();
+    let mut pc_vars: Vec<u32> = Vec::new();
+    let mut members: Vec<u32> = Vec::new();
+    let mut i = 5usize;
+    while i < spv.len() {
+        let word = spv[i];
+        let wc = (word >> 16) as usize;
+        let op = word & 0xFFFF;
+        if wc == 0 || i + wc > spv.len() {
+            break;
+        }
+        match op {
+            43 if wc == 4 => {
+                // OpConstant: [ty, id, val]
+                u32_consts.insert(spv[i + 2], spv[i + 3]);
+            }
+            59 if wc >= 4 && spv[i + 3] == 9 => {
+                // OpVariable with StorageClass::PushConstant (9)
+                pc_vars.push(spv[i + 2]);
+            }
+            65 if wc >= 5 => {
+                // OpAccessChain: [res_ty, res_id, base, idx0, ...]
+                let base = spv[i + 3];
+                if pc_vars.contains(&base) {
+                    if let Some(&member_idx) = u32_consts.get(&spv[i + 4]) {
+                        members.push(member_idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    members
+}
+
+#[test]
+fn dxil_same_register_in_distinct_spaces_compiles_to_distinct_root_slots() {
+    // Compute shader reading t0 space0 & t0 space1 and writing u0 space0 & u0 space1.
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4); // MODULE_BLOCK_ID
+
+    // TYPE_BLOCK_ID_NEW (17):
+    // 0: void, 1: i32, 2: i8, 3: i1, 4: opaque (handle),
+    // 5: res_ret {i32, i32, i32, i32, i32},
+    // 6: void(), 7: createHandle, 8: rawBufferLoad.i32, 9: rawBufferStore.i32
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(7, &[8]); // 2: i8
+    bw.unabbrev(7, &[1]); // 3: i1
+    bw.unabbrev(6, &[]); // 4: opaque (handle)
+    bw.unabbrev(18, &[0, 1, 1, 1, 1, 1]); // 5: {i32, i32, i32, i32, i32}
+    bw.unabbrev(21, &[0, 0]); // 6: void()
+    bw.unabbrev(21, &[0, 4, 1, 2, 1, 1, 3]); // 7: createHandle
+    bw.unabbrev(21, &[0, 5, 1, 4, 1, 1, 2, 1]); // 8: rawBufferLoad.i32
+    bw.unabbrev(21, &[0, 0, 1, 4, 1, 1, 1, 1, 1, 1, 2, 1]); // 9: rawBufferStore.i32
+    bw.end_block();
+
+    // Global functions (0..=3)
+    bw.unabbrev(8, &[6, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[7, 0, 1, 0]); // 1: dx.op.createHandle
+    bw.unabbrev(8, &[8, 0, 1, 0]); // 2: dx.op.rawBufferLoad.i32
+    bw.unabbrev(8, &[9, 0, 1, 0]); // 3: dx.op.rawBufferStore.i32
+
+    // Global constants (4..=14)
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 4: i32 0
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 5: i32 1
+    bw.unabbrev(4, &[encode_sign_rotated(4)]); // 6: i32 4 (align / numthreads tag)
+    bw.unabbrev(4, &[encode_sign_rotated(11)]); // 7: i32 11 (RawBuffer kind)
+    bw.unabbrev(4, &[encode_sign_rotated(57)]); // 8: i32 57 (CREATE_HANDLE)
+    bw.unabbrev(4, &[encode_sign_rotated(139)]); // 9: i32 139 (RAW_BUFFER_LOAD)
+    bw.unabbrev(4, &[encode_sign_rotated(140)]); // 10: i32 140 (RAW_BUFFER_STORE)
+    bw.unabbrev(1, &[2]); // i8
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 11: i8 0 (SRV class)
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 12: i8 1 (UAV class / mask=1)
+    bw.unabbrev(1, &[3]); // i1
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 13: i1 0
+    bw.end_block();
+
+    // VALUE_SYMTAB_BLOCK_ID (14)
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[2], "dx.op.rawBufferLoad.i32");
+    bw.unabbrev_str(1, &[3], "dx.op.rawBufferStore.i32");
+    bw.end_block();
+
+    // METADATA_BLOCK_ID (15)
+    bw.enter_subblock(15, 4);
+    bw.unabbrev_str(1, &[], "srv_s0"); // md 0
+    bw.unabbrev_str(1, &[], "srv_s1"); // md 1
+    bw.unabbrev_str(1, &[], "uav_s0"); // md 2
+    bw.unabbrev_str(1, &[], "uav_s1"); // md 3
+    bw.unabbrev(2, &[1, 4]); // md 4: i32 0
+    bw.unabbrev(2, &[1, 5]); // md 5: i32 1
+    bw.unabbrev(2, &[1, 6]); // md 6: i32 4
+    bw.unabbrev(2, &[1, 7]); // md 7: i32 11 (RawBuffer)
+    // Resource entry fields: [range_id, null, name, space, reg, count, kind]
+    // md 8: SRV range 0 -> t0, space0
+    bw.unabbrev(3, &[5, 0, 1, 5, 5, 6, 8]);
+    // md 9: SRV range 1 -> t0, space1
+    bw.unabbrev(3, &[6, 0, 2, 6, 5, 6, 8]);
+    // md 10: UAV range 0 -> u0, space0
+    bw.unabbrev(3, &[5, 0, 3, 5, 5, 6, 8]);
+    // md 11: UAV range 1 -> u0, space1
+    bw.unabbrev(3, &[6, 0, 4, 6, 5, 6, 8]);
+    bw.unabbrev(3, &[9, 10]); // md 12: srv list [md 8, md 9]
+    bw.unabbrev(3, &[11, 12]); // md 13: uav list [md 10, md 11]
+    bw.unabbrev(3, &[13, 14, 0, 0]); // md 14: dx.resources [srv, uav, null, null]
+    bw.unabbrev(3, &[6, 6, 6]); // md 15: [1, 1, 1]
+    bw.unabbrev(3, &[7, 16]); // md 16: props [tag=4, md 15]
+    bw.unabbrev(3, &[0, 0, 0, 0, 17]); // md 17: entryPoint
+    bw.unabbrev_str(4, &[], "dx.resources");
+    bw.unabbrev(10, &[14]);
+    bw.unabbrev_str(4, &[], "dx.entryPoints");
+    bw.unabbrev(10, &[17]);
+    bw.end_block();
+
+    // FUNCTION_BLOCK_ID (12), next_val = 14
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]);
+    let mut nv = 14u64;
+    let rel = |target: u64, cur: u64| -> u64 { cur - target };
+
+    // 14: h_srv0 = createHandle(57, i8 0, range=0, idx=0, i1 0) -> t0, space0
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(1, nv),
+            rel(8, nv),
+            rel(11, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(13, nv),
+        ],
+    );
+    nv += 1;
+    // 15: h_srv1 = createHandle(57, i8 0, range=1, idx=0, i1 0) -> t0, space1
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(1, nv),
+            rel(8, nv),
+            rel(11, nv),
+            rel(5, nv),
+            rel(4, nv),
+            rel(13, nv),
+        ],
+    );
+    nv += 1;
+    // 16: h_uav0 = createHandle(57, i8 1, range=0, idx=0, i1 0) -> u0, space0
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(1, nv),
+            rel(8, nv),
+            rel(12, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(13, nv),
+        ],
+    );
+    nv += 1;
+    // 17: h_uav1 = createHandle(57, i8 1, range=1, idx=0, i1 0) -> u0, space1
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(1, nv),
+            rel(8, nv),
+            rel(12, nv),
+            rel(5, nv),
+            rel(4, nv),
+            rel(13, nv),
+        ],
+    );
+    nv += 1;
+    // 18: r0 = rawBufferLoad(139, h_srv0, 0, 0, mask=1, align=4)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(9, nv),
+            rel(14, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(12, nv),
+            rel(6, nv),
+        ],
+    );
+    nv += 1;
+    // 19: v0 = extractvalue r0, 0
+    bw.unabbrev(26, &[rel(18, nv), 0]);
+    nv += 1;
+    // 20: r1 = rawBufferLoad(139, h_srv1, 0, 0, mask=1, align=4)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(9, nv),
+            rel(15, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(12, nv),
+            rel(6, nv),
+        ],
+    );
+    nv += 1;
+    // 21: v1 = extractvalue r1, 0
+    bw.unabbrev(26, &[rel(20, nv), 0]);
+    nv += 1;
+    // rawBufferStore(140, h_uav0, 0, 0, v0, 0, 0, 0, mask=1, align=4)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(3, nv),
+            rel(10, nv),
+            rel(16, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(19, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(12, nv),
+            rel(6, nv),
+        ],
+    );
+    // rawBufferStore(140, h_uav1, 0, 0, v1, 0, 0, 0, mask=1, align=4)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(3, nv),
+            rel(10, nv),
+            rel(17, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(21, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(12, nv),
+            rel(6, nv),
+        ],
+    );
+    bw.unabbrev(10, &[]); // ret void
+    bw.end_block();
+    bw.end_block();
+
+    let dxil = build_dxil_chunk(5, 6, 0, &bw.finish());
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+
+    let root_sig = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 1,
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 1,
+            },
+        ],
+        static_samplers: vec![],
+    };
+
+    let spv = compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, Some(&root_sig))
+        .expect("compile multi-space SRV/UAV DXIL");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    let members = collect_push_constant_member_indices(&spv);
+    assert_eq!(
+        members,
+        vec![0, 1, 2, 3],
+        "t0 space0/space1 and u0 space0/space1 must reference distinct RootBlock members"
+    );
+    validate_spirv_if_available("multi_space_srv_uav_cs", &spv);
+
+    // Omitting u0, space1 must fail rather than silently aliasing onto u0, space0.
+    let missing_space1 = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 1,
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ],
+        static_samplers: vec![],
+    };
+    assert!(matches!(
+        compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, Some(&missing_space1)),
+        Err(ShaderBridgeError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn dxil_same_register_texture_and_sampler_in_distinct_spaces_compile_to_distinct_slots() {
+    // Fragment shader sampling (t0, space0) with (s0, space0) and (t0, space1) with (s0, space1).
+    let mut bw = BitWriter::new();
+    bw.enter_subblock(8, 4); // MODULE_BLOCK_ID
+
+    // TYPE_BLOCK_ID_NEW (17):
+    // 0: void, 1: i32, 2: f32, 3: i8, 4: i1, 5: opaque (handle),
+    // 6: res_ret {f32, f32, f32, f32, i32},
+    // 7: void(), 8: createHandle, 9: sample.f32, 10: storeOutput.f32
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[32]); // 1: i32
+    bw.unabbrev(3, &[]); // 2: f32
+    bw.unabbrev(7, &[8]); // 3: i8
+    bw.unabbrev(7, &[1]); // 4: i1
+    bw.unabbrev(6, &[]); // 5: opaque
+    bw.unabbrev(18, &[0, 2, 2, 2, 2, 1]); // 6: {f32, f32, f32, f32, i32}
+    bw.unabbrev(21, &[0, 0]); // 7: void()
+    bw.unabbrev(21, &[0, 5, 1, 3, 1, 1, 4]); // 8: createHandle
+    bw.unabbrev(21, &[0, 6, 1, 5, 5, 2, 2, 2, 2, 1, 1, 1, 2]); // 9: dx.op.sample.f32
+    bw.unabbrev(21, &[0, 0, 1, 1, 1, 3, 2]); // 10: dx.op.storeOutput.f32
+    bw.end_block();
+
+    // Global functions (0..=3)
+    bw.unabbrev(8, &[7, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[8, 0, 1, 0]); // 1: dx.op.createHandle
+    bw.unabbrev(8, &[9, 0, 1, 0]); // 2: dx.op.sample.f32
+    bw.unabbrev(8, &[10, 0, 1, 0]); // 3: dx.op.storeOutput.f32
+
+    // Global constants (4..=15)
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[1]); // i32
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 4: i32 0
+    bw.unabbrev(4, &[encode_sign_rotated(1)]); // 5: i32 1
+    bw.unabbrev(4, &[encode_sign_rotated(2)]); // 6: i32 2 (Texture2D kind)
+    bw.unabbrev(4, &[encode_sign_rotated(14)]); // 7: i32 14 (Sampler kind)
+    bw.unabbrev(4, &[encode_sign_rotated(5)]); // 8: i32 5 (STORE_OUTPUT)
+    bw.unabbrev(4, &[encode_sign_rotated(57)]); // 9: i32 57 (CREATE_HANDLE)
+    bw.unabbrev(4, &[encode_sign_rotated(60)]); // 10: i32 60 (SAMPLE)
+    bw.unabbrev(1, &[3]); // i8
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 11: i8 0 (SRV class / col 0)
+    bw.unabbrev(4, &[encode_sign_rotated(3)]); // 12: i8 3 (Sampler class)
+    bw.unabbrev(1, &[4]); // i1
+    bw.unabbrev(4, &[encode_sign_rotated(0)]); // 13: i1 0
+    bw.unabbrev(1, &[2]); // f32
+    bw.unabbrev(6, &[u64::from(0.5f32.to_bits())]); // 14: f32 0.5
+    bw.unabbrev(3, &[]); // 15: undef f32
+    bw.end_block();
+
+    // VALUE_SYMTAB_BLOCK_ID (14)
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[2], "dx.op.sample.f32");
+    bw.unabbrev_str(1, &[3], "dx.op.storeOutput.f32");
+    bw.end_block();
+
+    // METADATA_BLOCK_ID (15)
+    bw.enter_subblock(15, 4);
+    bw.unabbrev_str(1, &[], "tex_s0"); // md 0
+    bw.unabbrev_str(1, &[], "tex_s1"); // md 1
+    bw.unabbrev_str(1, &[], "smp_s0"); // md 2
+    bw.unabbrev_str(1, &[], "smp_s1"); // md 3
+    bw.unabbrev(2, &[1, 4]); // md 4: i32 0
+    bw.unabbrev(2, &[1, 5]); // md 5: i32 1
+    bw.unabbrev(2, &[1, 6]); // md 6: i32 2 (Texture2D)
+    bw.unabbrev(2, &[1, 7]); // md 7: i32 14 (Sampler)
+    // md 8: SRV range 0 -> t0, space0 (Texture2D)
+    bw.unabbrev(3, &[5, 0, 1, 5, 5, 6, 7]);
+    // md 9: SRV range 1 -> t0, space1 (Texture2D)
+    bw.unabbrev(3, &[6, 0, 2, 6, 5, 6, 7]);
+    // md 10: Sampler range 0 -> s0, space0
+    bw.unabbrev(3, &[5, 0, 3, 5, 5, 6, 8]);
+    // md 11: Sampler range 1 -> s0, space1
+    bw.unabbrev(3, &[6, 0, 4, 6, 5, 6, 8]);
+    bw.unabbrev(3, &[9, 10]); // md 12: srv list
+    bw.unabbrev(3, &[11, 12]); // md 13: sampler list
+    bw.unabbrev(3, &[13, 0, 0, 14]); // md 14: dx.resources [srv, null, null, sampler]
+    bw.unabbrev_str(4, &[], "dx.resources");
+    bw.unabbrev(10, &[14]);
+    bw.end_block();
+
+    // FUNCTION_BLOCK_ID (12), next_val = 16
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]);
+    let mut nv = 16u64;
+    let rel = |target: u64, cur: u64| -> u64 { cur - target };
+
+    // 16: h_tex0 = createHandle(57, i8 0, range=0, idx=0, i1 0) -> t0, space0
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(1, nv),
+            rel(9, nv),
+            rel(11, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(13, nv),
+        ],
+    );
+    nv += 1;
+    // 17: h_tex1 = createHandle(57, i8 0, range=1, idx=0, i1 0) -> t0, space1
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(1, nv),
+            rel(9, nv),
+            rel(11, nv),
+            rel(5, nv),
+            rel(4, nv),
+            rel(13, nv),
+        ],
+    );
+    nv += 1;
+    // 18: h_smp0 = createHandle(57, i8 3, range=0, idx=0, i1 0) -> s0, space0
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(1, nv),
+            rel(9, nv),
+            rel(12, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(13, nv),
+        ],
+    );
+    nv += 1;
+    // 19: h_smp1 = createHandle(57, i8 3, range=1, idx=0, i1 0) -> s0, space1
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(1, nv),
+            rel(9, nv),
+            rel(12, nv),
+            rel(5, nv),
+            rel(4, nv),
+            rel(13, nv),
+        ],
+    );
+    nv += 1;
+    // 20: s0 = sample(60, h_tex0, h_smp0, 0.5, 0.5, undef, undef, 0, 0, 0, undef)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(10, nv),
+            rel(16, nv),
+            rel(18, nv),
+            rel(14, nv),
+            rel(14, nv),
+            rel(15, nv),
+            rel(15, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(15, nv),
+        ],
+    );
+    nv += 1;
+    // 21: c0 = extractvalue s0, 0
+    bw.unabbrev(26, &[rel(20, nv), 0]);
+    nv += 1;
+    // 22: s1 = sample(60, h_tex1, h_smp1, 0.5, 0.5, undef, undef, 0, 0, 0, undef)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(2, nv),
+            rel(10, nv),
+            rel(17, nv),
+            rel(19, nv),
+            rel(14, nv),
+            rel(14, nv),
+            rel(15, nv),
+            rel(15, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(15, nv),
+        ],
+    );
+    nv += 1;
+    // 23: c1 = extractvalue s1, 0
+    bw.unabbrev(26, &[rel(22, nv), 0]);
+    nv += 1;
+    // 24: sum = fadd c0, c1 (BINOP FADD=0)
+    bw.unabbrev(2, &[rel(21, nv), rel(23, nv), 0]);
+    nv += 1;
+    // storeOutput(5, 0, 0, i8 0, sum)
+    bw.unabbrev(
+        34,
+        &[
+            0,
+            0,
+            rel(3, nv),
+            rel(8, nv),
+            rel(4, nv),
+            rel(4, nv),
+            rel(11, nv),
+            rel(24, nv),
+        ],
+    );
+    bw.unabbrev(10, &[]); // ret void
+    bw.end_block();
+    bw.end_block();
+
+    let osgn = build_sig_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let dxil = build_dxil_chunk(0, 6, 0, &bw.finish());
+    let dxbc = build_dxbc_container(&[(b"OSGN", &osgn), (b"DXIL", &dxil)]);
+
+    let root_sig = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 1,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::Sampler, 1)],
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 1,
+                ranges: vec![TableRange::new(DescriptorKind::Sampler, 1)],
+            },
+        ],
+        static_samplers: vec![],
+    };
+
+    let spv = compile_dxil_to_spirv(&dxbc, ShaderStage::Fragment, Some(&root_sig))
+        .expect("compile multi-space texture+sampler DXIL");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    let members = collect_push_constant_member_indices(&spv);
+    assert_eq!(
+        members,
+        vec![0, 2, 1, 3],
+        "t0 space0/space1 and s0 space0/space1 must reference distinct RootBlock members"
+    );
+    validate_spirv_if_available("multi_space_tex_sampler_ps", &spv);
+
+    // Omitting s0, space1 must fail rather than aliasing onto s0, space0.
+    let missing_sampler_space1 = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 1,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::Sampler, 1)],
+            },
+        ],
+        static_samplers: vec![],
+    };
+    assert!(matches!(
+        compile_dxil_to_spirv(&dxbc, ShaderStage::Fragment, Some(&missing_sampler_space1)),
+        Err(ShaderBridgeError::Unsupported(_))
+    ));
 }
