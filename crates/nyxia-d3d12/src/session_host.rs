@@ -246,6 +246,21 @@ pub(crate) fn estimate_texture_bytes(desc: &TextureDesc) -> u64 {
 /// - any previously returned [`MappedRange`] keeps its inner `Arc<dyn HostGpu>`
 ///   alive until `unmap_buffer` completes, preventing use-after-free across a
 ///   concurrent shutdown.
+struct InFlightCompileGuard<'a>(&'a AtomicU64);
+
+impl<'a> InFlightCompileGuard<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightCompileGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct SessionHostGpu {
     revoked: AtomicBool,
     inner: Mutex<Option<Arc<dyn HostGpu>>>,
@@ -256,6 +271,7 @@ pub struct SessionHostGpu {
     active_mappings: Mutex<HashMap<MappingKey, ActiveMapping>>,
     resources: Mutex<ResourceTracker>,
     pipeline_creations: Arc<AtomicU64>,
+    in_flight_compiles: Arc<AtomicU64>,
 }
 
 impl SessionHostGpu {
@@ -277,6 +293,7 @@ impl SessionHostGpu {
             active_mappings: Mutex::new(HashMap::new()),
             resources: Mutex::new(ResourceTracker::default()),
             pipeline_creations: Arc::new(AtomicU64::new(0)),
+            in_flight_compiles: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -288,6 +305,18 @@ impl SessionHostGpu {
     #[must_use]
     pub fn pipeline_creations_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.pipeline_creations)
+    }
+
+    /// Return a shared counter of host pipeline creations currently in flight for this session.
+    #[must_use]
+    pub fn in_flight_compiles_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.in_flight_compiles)
+    }
+
+    /// Return the number of host pipeline creations currently in flight for this session.
+    #[must_use]
+    pub fn in_flight_compiles(&self) -> u64 {
+        self.in_flight_compiles.load(Ordering::Acquire)
     }
 
     /// Return a snapshot of live, peak, and cumulative host resource counters
@@ -711,7 +740,9 @@ impl HostGpu for SessionHostGpu {
         &self,
         desc: &GraphicsPipelineDesc<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
-        let id = self.require_inner()?.create_graphics_pipeline(desc)?;
+        let inner = self.require_inner()?;
+        let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let id = inner.create_graphics_pipeline(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
@@ -740,7 +771,9 @@ impl HostGpu for SessionHostGpu {
         &self,
         desc: &ComputePipelineDesc<'_>,
     ) -> GpuResult<ComputePipelineId> {
-        let id = self.require_inner()?.create_compute_pipeline(desc)?;
+        let inner = self.require_inner()?;
+        let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let id = inner.create_compute_pipeline(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
@@ -1059,7 +1092,9 @@ impl HostGpu for SessionHostGpu {
     // ── mesh shaders (RFC 0009 / RFC 0014) ───────────────────────────────────
 
     fn create_mesh_pipeline(&self, desc: &MeshPipelineDesc<'_>) -> GpuResult<GraphicsPipelineId> {
-        let id = self.require_inner()?.create_mesh_pipeline(desc)?;
+        let inner = self.require_inner()?;
+        let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let id = inner.create_mesh_pipeline(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
@@ -1079,7 +1114,9 @@ impl HostGpu for SessionHostGpu {
         &self,
         desc: &MeshPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
-        let id = self.require_inner()?.create_mesh_pipeline_ex(desc)?;
+        let inner = self.require_inner()?;
+        let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let id = inner.create_mesh_pipeline_ex(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
@@ -1228,7 +1265,9 @@ impl HostGpu for SessionHostGpu {
         &self,
         desc: &GraphicsPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
-        let id = self.require_inner()?.create_graphics_pipeline_ex(desc)?;
+        let inner = self.require_inner()?;
+        let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let id = inner.create_graphics_pipeline_ex(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
@@ -3332,5 +3371,474 @@ mod tests {
 
         assert!(!session.shutdown_and_release_resources(false));
         assert_eq!(mock.snapshot_events().len(), 4);
+    }
+
+    #[test]
+    fn in_flight_compiles_tracks_all_five_pipeline_sites_errors_and_concurrency() {
+        use gantry_host_api::pipeline::{
+            DepthState, MeshPipelineDesc, MeshPipelineDescEx, PrimitiveTopology, RasterState,
+            ShaderCode, ShaderDesc, ShaderStage,
+        };
+
+        struct GatedPipelineHost {
+            inner: TrackingMockHost,
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+            fail: AtomicBool,
+            panic_on_create: AtomicBool,
+        }
+
+        impl GatedPipelineHost {
+            fn gate(&self) -> GpuResult<()> {
+                let _ = self.entered.send(());
+                let _ = self.release.lock().unwrap().recv();
+                if self.panic_on_create.load(Ordering::Acquire) {
+                    panic!("simulated pipeline creation panic");
+                }
+                if self.fail.load(Ordering::Acquire) {
+                    return Err(GpuError::InvalidArgument("synthetic compile error"));
+                }
+                Ok(())
+            }
+        }
+
+        impl HostGpu for GatedPipelineHost {
+            fn adapter_info(&self) -> &AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, buffer: BufferId) {
+                self.inner.destroy_buffer(buffer);
+            }
+            fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(buffer)
+            }
+            fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+                self.inner.buffer_address(buffer)
+            }
+            fn map_buffer(
+                &self,
+                buffer: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<MappedRange<'_>> {
+                self.inner.map_buffer(buffer, offset, size)
+            }
+            fn unmap_buffer(&self, range: MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, texture: TextureId) {
+                self.inner.destroy_texture(texture);
+            }
+            fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+                self.inner.texture_desc(texture)
+            }
+            fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, view: TextureViewId) {
+                self.inner.destroy_texture_view(view);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(heap);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                first: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, first, descriptors)
+            }
+            fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, signature: RootSignatureId) {
+                self.inner.destroy_root_signature(signature);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.gate()?;
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn create_graphics_pipeline_ex(
+                &self,
+                desc: &GraphicsPipelineDescEx<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.gate()?;
+                self.inner.create_graphics_pipeline_ex(desc)
+            }
+            fn create_mesh_pipeline(
+                &self,
+                desc: &MeshPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.gate()?;
+                self.inner.create_mesh_pipeline(desc)
+            }
+            fn create_mesh_pipeline_ex(
+                &self,
+                desc: &MeshPipelineDescEx<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.gate()?;
+                self.inner.create_mesh_pipeline_ex(desc)
+            }
+            fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(pipeline);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.gate()?;
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(pipeline);
+            }
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.inner.destroy_command_list(list);
+            }
+            fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+            fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+            fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+            fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.inner.barriers(list, barriers)
+            }
+            fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+            fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(list, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer_to_texture(list, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(list, copy)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, viewports)
+            }
+            fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scissors)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, pipeline)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, pipeline)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first_slot: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first_slot, views)
+            }
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+            fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+            fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+            fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+            fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(initial_value)
+            }
+            fn destroy_fence(&self, fence: FenceId) {
+                self.inner.destroy_fence(fence);
+            }
+            fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(fence)
+            }
+            fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(desc)
+            }
+            fn wait_fence(
+                &self,
+                fence: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(fence, value, timeout_ns)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, swapchain: SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+            fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+            fn acquire_next_image(
+                &self,
+                swapchain: SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+            fn present(
+                &self,
+                swapchain: SwapchainId,
+                image: AcquiredImage,
+            ) -> GpuResult<PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+            fn resize_swapchain(
+                &self,
+                swapchain: SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gated = Arc::new(GatedPipelineHost {
+            inner: TrackingMockHost::new(),
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+            fail: AtomicBool::new(false),
+            panic_on_create: AtomicBool::new(false),
+        });
+        let session = Arc::new(SessionHostGpu::new(Arc::clone(&gated) as Arc<dyn HostGpu>));
+        let other_session = SessionHostGpu::new(Arc::new(TrackingMockHost::new()));
+        assert_eq!(session.in_flight_compiles(), 0);
+        assert_eq!(other_session.in_flight_compiles(), 0);
+
+        let rs = session
+            .create_root_signature(&RootSignatureDesc {
+                parameters: &[],
+                static_samplers: &[],
+            })
+            .unwrap();
+
+        // Spawn all 5 pipeline creation sites concurrently and verify the counter reaches 5,
+        // stays isolated to `session` (`other_session` stays 0), and returns to 0 after release.
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut handles = Vec::new();
+        for site in 0..5 {
+            let s = Arc::clone(&session);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let vs = ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&[]), "main");
+                let ps = ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&[]), "main");
+                let ms = ShaderDesc::new(ShaderStage::Mesh, ShaderCode::Spirv(&[]), "main");
+                let cs = ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&[]), "main");
+                let gfx = GraphicsPipelineDesc {
+                    root_signature: rs,
+                    vertex: vs,
+                    fragment: ps,
+                    vertices: &[],
+                    topology: PrimitiveTopology::TriangleList,
+                    render_targets: &[],
+                    depth_format: None,
+                    depth: DepthState::default(),
+                    raster: RasterState::default(),
+                    sample_count: 1,
+                };
+                let mesh = MeshPipelineDesc {
+                    root_signature: rs,
+                    task: None,
+                    mesh: ms,
+                    fragment: ps,
+                    render_targets: &[],
+                    depth_format: None,
+                    depth: DepthState::default(),
+                    raster: RasterState::default(),
+                    sample_count: 1,
+                };
+                b.wait();
+                match site {
+                    0 => s.create_graphics_pipeline(&gfx).map(|_| ()),
+                    1 => s
+                        .create_graphics_pipeline_ex(&GraphicsPipelineDescEx::new(gfx))
+                        .map(|_| ()),
+                    2 => s.create_mesh_pipeline(&mesh).map(|_| ()),
+                    3 => s
+                        .create_mesh_pipeline_ex(&MeshPipelineDescEx::new(mesh))
+                        .map(|_| ()),
+                    _ => s
+                        .create_compute_pipeline(&ComputePipelineDesc {
+                            root_signature: rs,
+                            shader: cs,
+                            subgroup_size: None,
+                        })
+                        .map(|_| ()),
+                }
+            }));
+        }
+
+        for _ in 0..5 {
+            entered_rx.recv().unwrap();
+        }
+        assert_eq!(session.in_flight_compiles(), 5);
+        assert_eq!(
+            session.in_flight_compiles_counter().load(Ordering::Acquire),
+            5
+        );
+        assert_eq!(other_session.in_flight_compiles(), 0);
+
+        for _ in 0..5 {
+            release_tx.send(()).unwrap();
+        }
+        for h in handles {
+            assert!(h.join().unwrap().is_ok());
+        }
+        assert_eq!(session.in_flight_compiles(), 0);
+        assert_eq!(
+            session.pipeline_creations_counter().load(Ordering::Acquire),
+            5
+        );
+
+        // Error path returns counter to 0 without incrementing pipeline_creations.
+        gated.fail.store(true, Ordering::Release);
+        release_tx.send(()).unwrap();
+        let err_res = session.create_compute_pipeline(&ComputePipelineDesc {
+            root_signature: rs,
+            shader: ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&[]), "main"),
+            subgroup_size: None,
+        });
+        assert!(err_res.is_err());
+        let _ = entered_rx.recv().unwrap();
+        assert_eq!(session.in_flight_compiles(), 0);
+        assert_eq!(
+            session.pipeline_creations_counter().load(Ordering::Acquire),
+            5
+        );
+
+        // Panic path unwinds the RAII guard cleanly back to 0.
+        gated.fail.store(false, Ordering::Release);
+        gated.panic_on_create.store(true, Ordering::Release);
+        release_tx.send(()).unwrap();
+        let s_panic = Arc::clone(&session);
+        let panic_res = std::thread::spawn(move || {
+            let _ = s_panic.create_compute_pipeline(&ComputePipelineDesc {
+                root_signature: rs,
+                shader: ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&[]), "main"),
+                subgroup_size: None,
+            });
+        })
+        .join();
+        assert!(panic_res.is_err());
+        let _ = entered_rx.recv().unwrap();
+        assert_eq!(session.in_flight_compiles(), 0);
     }
 }

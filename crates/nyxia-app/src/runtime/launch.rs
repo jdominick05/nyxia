@@ -491,6 +491,25 @@ impl LaunchSession {
             })
     }
 
+    /// Return the total number of host pipeline creations and shader-cache translations
+    /// currently in flight for this session.
+    #[must_use]
+    pub fn in_flight_shader_compiles(&self) -> u64 {
+        let host_in_flight = self
+            .session_host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map_or(0, |h| h.in_flight_compiles());
+        let cache_in_flight = self
+            .shader_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map_or(0, |sc| sc.in_flight_compiles());
+        host_in_flight.saturating_add(cache_in_flight)
+    }
+
     /// Return the process-global count of guest `Create*PipelineState` calls that translated and
     /// validated successfully (graphics + mesh + compute `pso.created_total`).
     ///

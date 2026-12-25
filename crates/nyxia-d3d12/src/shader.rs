@@ -1550,6 +1550,21 @@ pub(crate) struct WalFileState {
     pub(crate) wal_needs_truncate: bool,
 }
 
+struct InFlightTranslateGuard<'a>(&'a AtomicU64);
+
+impl<'a> InFlightTranslateGuard<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightTranslateGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// In-memory BLAKE3-keyed cache of compiled SPIR-V modules and deterministic rejections.
 ///
 /// Lock ordering invariant: `self.in_flight` -> `self.modules` -> `self.delta_queue`.
@@ -1564,6 +1579,7 @@ pub struct ShaderCache {
     misses: AtomicU64,
     negative_hits: AtomicU64,
     budget_hits: AtomicU64,
+    in_flight_compiles: AtomicU64,
     loaded_compiled: u64,
     loaded_exceeded_budget: u64,
     loaded_failed: u64,
@@ -1589,6 +1605,7 @@ impl ShaderCache {
             misses: AtomicU64::new(0),
             negative_hits: AtomicU64::new(0),
             budget_hits: AtomicU64::new(0),
+            in_flight_compiles: AtomicU64::new(0),
             loaded_compiled: 0,
             loaded_exceeded_budget: 0,
             loaded_failed: 0,
@@ -1629,6 +1646,7 @@ impl ShaderCache {
             misses: AtomicU64::new(0),
             negative_hits: AtomicU64::new(0),
             budget_hits: AtomicU64::new(0),
+            in_flight_compiles: AtomicU64::new(0),
             loaded_compiled,
             loaded_exceeded_budget,
             loaded_failed,
@@ -1741,6 +1759,12 @@ impl ShaderCache {
     /// Total budget-exceeded short-circuit cache hits.
     pub fn budget_hits(&self) -> u64 {
         self.budget_hits.load(Ordering::Relaxed)
+    }
+
+    /// Number of leader shader translations currently in flight in this cache.
+    #[must_use]
+    pub fn in_flight_compiles(&self) -> u64 {
+        self.in_flight_compiles.load(Ordering::Acquire)
     }
 
     /// Capture a point-in-time snapshot of all cache telemetry counters.
@@ -2021,6 +2045,7 @@ impl ShaderCache {
             CacheLookup::Hit(result) => result,
             CacheLookup::Wait(slot) => slot.wait(),
             CacheLookup::Lead(slot) => {
+                let _in_flight_guard = InFlightTranslateGuard::enter(&self.in_flight_compiles);
                 let guard = LeaderGuard {
                     cache: self,
                     key,
@@ -2651,5 +2676,95 @@ mod tests {
         assert!(hit.cache_hit);
         assert_eq!(hit.words.len(), 5);
         assert_eq!(hit.exceeded_budget_words, None);
+    }
+
+    #[test]
+    fn shader_cache_in_flight_compiles_returns_to_zero_on_success_error_panic_and_concurrency() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        let cache = Arc::new(ShaderCache::new());
+        let other_cache = ShaderCache::new();
+        assert_eq!(cache.in_flight_compiles(), 0);
+        assert_eq!(other_cache.in_flight_compiles(), 0);
+
+        // Two distinct shaders compiling concurrently -> in_flight_compiles() == 2,
+        // isolated from `other_cache`, returning to 0 on completion.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (rel1_tx, rel1_rx) = mpsc::channel();
+        let (rel2_tx, rel2_rx) = mpsc::channel();
+
+        let blob_a = vec![0x01, 0x02, 0x03, 0x04];
+        let blob_b = vec![0x05, 0x06, 0x07, 0x08];
+
+        let c1 = Arc::clone(&cache);
+        let e1 = entered_tx.clone();
+        let t1 = thread::spawn(move || {
+            c1.get_or_compile_with_translator(
+                &blob_a,
+                ShaderStage::Compute,
+                None,
+                ShaderCompileOptions::default(),
+                0,
+                |_| {
+                    e1.send(()).unwrap();
+                    rel1_rx.recv().unwrap();
+                    Ok(CompiledSpirv::without_subgroup_size(vec![
+                        SPIRV_MAGIC,
+                        0x0001_0600,
+                        0,
+                        1,
+                        0,
+                    ]))
+                },
+            )
+        });
+
+        let c2 = Arc::clone(&cache);
+        let e2 = entered_tx;
+        let t2 = thread::spawn(move || {
+            c2.get_or_compile_with_translator(
+                &blob_b,
+                ShaderStage::Fragment,
+                None,
+                ShaderCompileOptions::default(),
+                0,
+                |_| {
+                    e2.send(()).unwrap();
+                    rel2_rx.recv().unwrap();
+                    Err(ShaderBridgeError::Unsupported("synthetic translation fail"))
+                },
+            )
+        });
+
+        entered_rx.recv().unwrap();
+        entered_rx.recv().unwrap();
+        assert_eq!(cache.in_flight_compiles(), 2);
+        assert_eq!(other_cache.in_flight_compiles(), 0);
+
+        rel1_tx.send(()).unwrap();
+        assert!(t1.join().unwrap().is_ok());
+        assert_eq!(cache.in_flight_compiles(), 1);
+
+        rel2_tx.send(()).unwrap();
+        assert!(t2.join().unwrap().is_err());
+        assert_eq!(cache.in_flight_compiles(), 0);
+
+        // Panic inside leader translation also drops the RAII guard cleanly to 0.
+        let c3 = Arc::clone(&cache);
+        let blob_c = vec![0x09, 0x0A, 0x0B, 0x0C];
+        let panic_res = thread::spawn(move || {
+            let _ = c3.get_or_compile_with_translator(
+                &blob_c,
+                ShaderStage::Vertex,
+                None,
+                ShaderCompileOptions::default(),
+                0,
+                |_| panic!("synthetic translate panic"),
+            );
+        })
+        .join();
+        assert!(panic_res.is_err());
+        assert_eq!(cache.in_flight_compiles(), 0);
     }
 }
