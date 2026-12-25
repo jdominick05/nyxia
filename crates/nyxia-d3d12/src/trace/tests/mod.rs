@@ -3898,3 +3898,139 @@ fn classify_gfx10_spv_errors_return_exact_static_labels_without_offsets() {
         );
     }
 }
+
+#[test]
+fn d3d12_phase_timers_record_delta_and_reset() {
+    let timers = D3d12PhaseTimers::new();
+    assert_eq!(timers.snapshot(), D3d12PhaseTimersSnapshot::default());
+
+    timers.record_spvcache_load_ns(150_000);
+    timers.record_vk_pipeline_cache_init_ns(320_000);
+    timers.record_guest_pso_create_ns(PsoStageKind::Graphics, 800);
+    timers.record_guest_pso_create_ns(PsoStageKind::Graphics, 600);
+    timers.record_guest_pso_create_ns(PsoStageKind::Mesh, 25_000);
+    timers.record_guest_pso_create_ns(PsoStageKind::Compute, 10_000);
+    timers.record_queue_submit_stall_ns(4_000);
+    timers.record_queue_submit_stall_ns(90_000);
+
+    let snap1 = timers.snapshot();
+    assert_eq!(snap1.spvcache_load.count, 1);
+    assert_eq!(snap1.spvcache_load.total_us, 150);
+    assert_eq!(snap1.spvcache_load.max_us, 150);
+    assert_eq!(snap1.vk_pipeline_cache_init.count, 1);
+    assert_eq!(snap1.vk_pipeline_cache_init.total_us, 320);
+    assert_eq!(snap1.vk_pipeline_cache_init.max_us, 320);
+    assert_eq!(snap1.guest_pso_create.count, 4);
+    assert_eq!(snap1.guest_pso_create.total_us, 36);
+    assert_eq!(snap1.guest_pso_create.max_us, 25);
+    assert_eq!(snap1.guest_pso_create_by_stage[0].count, 2);
+    assert_eq!(snap1.guest_pso_create_by_stage[0].total_us, 1);
+    assert_eq!(snap1.guest_pso_create_by_stage[0].max_us, 0);
+    assert_eq!(snap1.guest_pso_create_by_stage[1].count, 1);
+    assert_eq!(snap1.guest_pso_create_by_stage[1].total_us, 25);
+    assert_eq!(snap1.guest_pso_create_by_stage[2].count, 1);
+    assert_eq!(snap1.guest_pso_create_by_stage[2].total_us, 10);
+    assert_eq!(snap1.queue_submit_stall.count, 2);
+    assert_eq!(snap1.queue_submit_stall.total_us, 94);
+    assert_eq!(snap1.queue_submit_stall.max_us, 90);
+
+    // Second window tests saturating_sub and high-water peak retention.
+    timers.record_guest_pso_create_ns(PsoStageKind::Compute, 50_000);
+    timers.record_queue_submit_stall_ns(10_000);
+    let snap2 = timers.snapshot();
+    let delta = snap2.saturating_sub(snap1);
+    assert_eq!(delta.spvcache_load.count, 0);
+    assert_eq!(delta.guest_pso_create.count, 1);
+    assert_eq!(delta.guest_pso_create.total_us, 50);
+    assert_eq!(delta.guest_pso_create.max_us, 50);
+    assert_eq!(delta.guest_pso_create_by_stage[2].count, 1);
+    assert_eq!(delta.guest_pso_create_by_stage[2].max_us, 50);
+    assert_eq!(delta.queue_submit_stall.count, 1);
+    assert_eq!(delta.queue_submit_stall.total_us, 10);
+    assert_eq!(delta.queue_submit_stall.max_us, 0);
+
+    timers.reset();
+    assert_eq!(timers.snapshot(), D3d12PhaseTimersSnapshot::default());
+}
+
+#[test]
+fn frame_sink_milestone_observer_fires_once_and_never_enables_readback() {
+    use crate::dxgi::{FrameSink, FrameSinkMilestone, PresentedFrame};
+    use std::sync::Arc;
+
+    let sink = FrameSink::new();
+    assert!(!sink.needs_readback());
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    sink.set_milestone_observer(Some(Arc::new(move |m, _at| {
+        events_cb.lock().unwrap().push(m);
+    })));
+    assert!(
+        !sink.needs_readback(),
+        "observer must never enable readback"
+    );
+
+    // Zero-readback present fires FirstPresented only (no draws yet).
+    sink.advance_without_readback();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![FrameSinkMilestone::FirstPresented]
+    );
+    assert!(!sink.needs_readback());
+
+    // Record a GPU draw, then present again -> FirstFrameWithDrawsOrDispatches fires once.
+    record_draw_call();
+    sink.advance_without_readback();
+    sink.advance_without_readback();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            FrameSinkMilestone::FirstPresented,
+            FrameSinkMilestone::FirstFrameWithDrawsOrDispatches,
+        ]
+    );
+
+    // Late observer receives replayed milestones without requiring new presents.
+    let replayed = Arc::new(Mutex::new(Vec::new()));
+    let replayed_cb = Arc::clone(&replayed);
+    sink.set_milestone_observer(Some(Arc::new(move |m, _at| {
+        replayed_cb.lock().unwrap().push(m);
+    })));
+    assert_eq!(
+        *replayed.lock().unwrap(),
+        vec![
+            FrameSinkMilestone::FirstPresented,
+            FrameSinkMilestone::FirstFrameWithDrawsOrDispatches,
+        ]
+    );
+
+    // Publishing a black frame does NOT fire FirstNonBlack; a non-black frame fires it once.
+    let black = PresentedFrame {
+        width: 1,
+        height: 1,
+        rgba8: vec![0, 0, 0, 255],
+        frame_index: 3,
+        elapsed_ms: 1.0,
+    };
+    sink.publish(black);
+    assert_eq!(replayed.lock().unwrap().len(), 2);
+
+    let nonblack = PresentedFrame {
+        width: 1,
+        height: 1,
+        rgba8: vec![12, 0, 0, 255],
+        frame_index: 4,
+        elapsed_ms: 2.0,
+    };
+    sink.publish(nonblack.clone());
+    sink.publish(nonblack);
+    assert_eq!(
+        *replayed.lock().unwrap(),
+        vec![
+            FrameSinkMilestone::FirstPresented,
+            FrameSinkMilestone::FirstFrameWithDrawsOrDispatches,
+            FrameSinkMilestone::FirstNonBlack,
+        ]
+    );
+}

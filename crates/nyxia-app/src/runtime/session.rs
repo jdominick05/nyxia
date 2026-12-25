@@ -370,6 +370,7 @@ pub(super) fn run_session_thread(
                         }
                     };
                     if let Some(cache_path) = pipeline_cache_path {
+                        let pc_started = Instant::now();
                         let (initial_bytes, load_outcome, load_warn) =
                             load_pipeline_cache_bytes_with_outcome(&cache_path);
                         if let Some(warn) = load_warn {
@@ -378,6 +379,9 @@ pub(super) fn run_session_thread(
                         let vk_host = Arc::new(
                             VkHost::with_pipeline_cache(vk_ctx, &initial_bytes)
                                 .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
+                        );
+                        nyxia_d3d12::trace::record_vk_pipeline_cache_init_duration(
+                            pc_started.elapsed(),
                         );
                         let renderdoc_target_guard = nyxia_d3d12::register_renderdoc_vulkan_target(
                             extract_raw_vk_instance(&vk_host),
@@ -412,9 +416,13 @@ pub(super) fn run_session_thread(
                             Some(renderdoc_target_guard),
                         ))
                     } else {
+                        let pc_started = Instant::now();
                         let vk_host = Arc::new(
                             VkHost::new(vk_ctx)
                                 .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
+                        );
+                        nyxia_d3d12::trace::record_vk_pipeline_cache_init_duration(
+                            pc_started.elapsed(),
                         );
                         let renderdoc_target_guard = nyxia_d3d12::register_renderdoc_vulkan_target(
                             extract_raw_vk_instance(&vk_host),

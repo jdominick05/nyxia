@@ -382,6 +382,9 @@ pub fn show_launch_viewports(
                 frame_count,
                 startup_compiling_pipelines,
             );
+            if matches!(runtime_state, RuntimeState::Running { .. }) && !startup_screen_visible {
+                win.session.record_startup_barrier_end();
+            }
             // In-game pill: only the pill honours the toggle; the startup screen never does.
             let raw_pill = win.startup_pipeline_tracker.compilation_pill(tracker_now);
             let res_stats = win.session.resource_stats();

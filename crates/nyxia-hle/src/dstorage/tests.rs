@@ -3173,3 +3173,157 @@ fn worker_pool_reuses_threads_across_multi_segment_submits_and_handles_reentranc
     }
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn dstorage_phase_timers_record_delta_and_reset() {
+    let timers = DStoragePhaseTimers::new();
+    assert_eq!(timers.snapshot(), DStoragePhaseTimersSnapshot::default());
+
+    // Sub-microsecond nanosecond samples accumulate without losing precision when summed.
+    timers.record_submit_segment_ns(700);
+    timers.record_submit_segment_ns(600);
+    timers.record_submit_segment_ns(12_000);
+    timers.record_decompress_ns(DStorageDecompressKind::Zlib, 4_500);
+    timers.record_decompress_ns(DStorageDecompressKind::Zlib, 9_500);
+    timers.record_decompress_ns(DStorageDecompressKind::BcPack, 30_000);
+    timers.record_queue_depth(3);
+    timers.record_queue_depth(11);
+    timers.record_queue_depth(5);
+    timers.record_submit_to_completion_ns(50_000);
+    timers.record_submit_to_completion_ns(20_000);
+
+    let snap1 = timers.snapshot();
+    assert_eq!(snap1.submit_segment.count, 3);
+    assert_eq!(snap1.submit_segment.total_us, 13);
+    assert_eq!(snap1.submit_segment.max_us, 12);
+    assert_eq!(snap1.decompress_zlib.count, 2);
+    assert_eq!(snap1.decompress_zlib.total_us, 14);
+    assert_eq!(snap1.decompress_zlib.max_us, 9);
+    assert_eq!(snap1.decompress_bcpack.count, 1);
+    assert_eq!(snap1.decompress_bcpack.total_us, 30);
+    assert_eq!(snap1.decompress_bcpack.max_us, 30);
+    assert_eq!(snap1.peak_queue_depth, 11);
+    assert_eq!(snap1.submit_to_completion.count, 2);
+    assert_eq!(snap1.submit_to_completion.total_us, 70);
+    assert_eq!(snap1.submit_to_completion.max_us, 50);
+
+    // Record more samples and verify delta calculation (including peak high-water behavior).
+    timers.record_submit_segment_ns(5_000);
+    timers.record_decompress_ns(DStorageDecompressKind::Zlib, 40_000);
+    timers.record_queue_depth(8);
+    timers.record_submit_to_completion_ns(100_000);
+
+    let snap2 = timers.snapshot();
+    let delta = snap2.saturating_sub(snap1);
+    assert_eq!(delta.submit_segment.count, 1);
+    assert_eq!(delta.submit_segment.total_us, 5);
+    assert_eq!(delta.submit_segment.max_us, 0);
+    assert_eq!(delta.decompress_zlib.count, 1);
+    assert_eq!(delta.decompress_zlib.total_us, 40);
+    assert_eq!(delta.decompress_zlib.max_us, 40);
+    assert_eq!(delta.decompress_bcpack.count, 0);
+    assert_eq!(delta.peak_queue_depth, 0);
+    assert_eq!(delta.submit_to_completion.count, 1);
+    assert_eq!(delta.submit_to_completion.total_us, 100);
+    assert_eq!(delta.submit_to_completion.max_us, 100);
+
+    // Higher peak depth surfaces in delta.
+    timers.record_queue_depth(19);
+    let delta_peak = timers.snapshot().saturating_sub(snap2);
+    assert_eq!(delta_peak.peak_queue_depth, 19);
+
+    // Reset zeroes every timer and peak depth.
+    timers.reset();
+    assert_eq!(timers.snapshot(), DStoragePhaseTimersSnapshot::default());
+}
+
+#[test]
+fn dstorage_queue_submit_records_global_phase_timers() {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    let before = dstorage_phase_timers_snapshot();
+
+    let payload: Vec<u8> = (0..2048).map(|i| (i % 251) as u8).collect();
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&payload).unwrap();
+    let compressed = enc.finish().unwrap();
+    let mut dst_a = vec![0u8; payload.len()];
+    let mut dst_b = vec![0u8; payload.len()];
+
+    let q_desc = DStorageQueueDesc {
+        source_type: 1,
+        capacity: 16,
+        priority: 0,
+        name: std::ptr::null(),
+        device: std::ptr::null_mut(),
+    };
+    let mut queue: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        create_queue_impl(QueueFlavor::Xbox, q_desc, 0, &mut queue);
+    }
+    let status = Box::into_raw(Box::new(DStorageStatusArrayObject {
+        lp_vtbl: dstorage_status_array_vtbl(),
+        refcount: AtomicU32::new(1),
+        entries: Mutex::new(vec![
+            StatusEntry {
+                complete: false,
+                hresult: S_OK,
+            };
+            2
+        ]),
+    })) as *mut c_void;
+
+    let req_a = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, true, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_a.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: dst_a.len() as u32,
+        source: DStorageRequestSourceXbox {
+            source: compressed.as_ptr() as *const c_void,
+        },
+        source_size: compressed.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 1,
+        name: std::ptr::null(),
+    };
+    let req_b = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_b.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: dst_b.len() as u32,
+        source: DStorageRequestSourceXbox {
+            source: payload.as_ptr() as *const c_void,
+        },
+        source_size: payload.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 2,
+        name: std::ptr::null(),
+    };
+
+    unsafe {
+        queue_enqueue_request_xbox(queue, &req_a);
+        queue_enqueue_request_xbox(queue, &req_b);
+        queue_enqueue_status(queue, status, 0);
+        queue_submit(queue);
+    }
+
+    assert_eq!(dst_a, payload);
+    assert_eq!(dst_b, payload);
+    assert!(unsafe { status_is_complete(status, 0) });
+
+    let after = dstorage_phase_timers_snapshot();
+    let delta = after.saturating_sub(before);
+    assert!(delta.submit_segment.count >= 1);
+    assert!(delta.decompress_zlib.count >= 1);
+    assert!(delta.submit_to_completion.count >= 1);
+    assert!(after.peak_queue_depth >= 3);
+
+    unsafe {
+        assert_eq!(queue_release(queue), 0);
+        assert_eq!(status_release(status), 0);
+    }
+}

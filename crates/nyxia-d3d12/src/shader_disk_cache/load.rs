@@ -56,6 +56,15 @@ pub(crate) fn load_shader_cache_from_path_with_caps_and_fp(
     max_uncompressed_bytes: usize,
     expected_fingerprint: [u8; 32],
 ) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
+    struct SpvCacheLoadTimerGuard(std::time::Instant);
+    impl Drop for SpvCacheLoadTimerGuard {
+        fn drop(&mut self) {
+            let ns = u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            crate::trace::record_spvcache_load_ns(ns);
+        }
+    }
+    let _spvcache_timer = SpvCacheLoadTimerGuard(std::time::Instant::now());
+
     if !is_valid_cache_file_path(path) {
         return (
             ShaderCache::new(),

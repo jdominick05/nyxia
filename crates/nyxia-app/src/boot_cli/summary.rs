@@ -6,9 +6,10 @@ use std::sync::Arc;
 use crate::boot_summary::{
     BootFaultSummary, BootGpuMilestonesSummary, BootProbeStatus, DStorageSummary,
     ExecuteIndirectSummary, FssmShaderCompilationSummary, GpuRuntimeKind, HostResourcesSummary,
-    PipelineCacheSummary, ResourceCounterSummary, ResourceMemoryProfileSummary, ShaderCacheSummary,
-    UploadFlushSummary, VkPipelineFeedbackSummary, Wave67StderrTelemetry, XboxExtSlotSummary,
-    dstorage_telemetry_delta, xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
+    PhaseTimersSummary, PipelineCacheSummary, ResourceCounterSummary, ResourceMemoryProfileSummary,
+    ShaderCacheSummary, TimeToFirst3dSummary, UploadFlushSummary, VkPipelineFeedbackSummary,
+    Wave67StderrTelemetry, XboxExtSlotSummary, dstorage_telemetry_delta, xbox_ext_slot_stats_delta,
+    xbox_ext_slot_summaries_from_stats,
 };
 use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver, UsageJournalSaver};
 use nyxia_d3d12::SessionHostGpu;
@@ -191,6 +192,8 @@ pub(crate) struct BootProbeFacts {
     pub(super) pipeline_cache: Option<PipelineCacheSummary>,
     pub(super) shader_cache: Option<ShaderCacheSummary>,
     pub(super) vk_pipeline_feedback: Option<VkPipelineFeedbackSummary>,
+    pub(super) time_to_first_3d: Option<TimeToFirst3dSummary>,
+    pub(super) phase_timers: Option<PhaseTimersSummary>,
 }
 
 /// Aggregated Wave 67 telemetry outcomes populated by RAII delta guards during a boot probe.
@@ -625,6 +628,37 @@ impl DStorageDeltaGuard<'_> {
 }
 
 impl Drop for DStorageDeltaGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(super) struct PhaseTimersDeltaGuard<'a> {
+    pub(super) before: Option<(
+        nyxia_hle::dstorage::DStoragePhaseTimersSnapshot,
+        nyxia_d3d12::trace::D3d12PhaseTimersSnapshot,
+    )>,
+    pub(super) out: &'a mut Option<PhaseTimersSummary>,
+    pub(super) finalized: bool,
+}
+
+impl PhaseTimersDeltaGuard<'_> {
+    pub(super) fn finalize(&mut self) -> Option<PhaseTimersSummary> {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some((before_ds, before_d3d)) = self.before {
+                let delta_ds =
+                    nyxia_hle::dstorage::dstorage_phase_timers_snapshot().saturating_sub(before_ds);
+                let delta_d3d =
+                    nyxia_d3d12::trace::snapshot_d3d12_phase_timers().saturating_sub(before_d3d);
+                *self.out = Some(PhaseTimersSummary::from_snapshots(delta_ds, delta_d3d));
+            }
+        }
+        *self.out
+    }
+}
+
+impl Drop for PhaseTimersDeltaGuard<'_> {
     fn drop(&mut self) {
         let _ = self.finalize();
     }

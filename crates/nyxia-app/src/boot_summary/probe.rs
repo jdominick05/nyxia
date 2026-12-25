@@ -13,6 +13,7 @@ use super::resources::{
     UploadFlushSummary,
 };
 use super::telemetry::{PipelineCacheSummary, ShaderCacheSummary, VkPipelineFeedbackSummary};
+use super::timeline::{PhaseTimersSummary, TimeToFirst3dSummary};
 
 /// Privacy-safe summary entry for a single `--dump-frame-at <FRAME=PATH>` target.
 ///
@@ -123,6 +124,12 @@ pub(crate) struct BootProbeSummary {
     /// from concrete `VkHost::pipeline_metrics()` (omitted when no `VkHost` is active).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) vk_pipeline_feedback: Option<VkPipelineFeedbackSummary>,
+    /// Additive `time_to_first_3d` milestone timeline and host-commit boundary snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) time_to_first_3d: Option<TimeToFirst3dSummary>,
+    /// Additive bounded phase timers for DirectStorage (`nyxia-hle`) and D3D12 (`nyxia-d3d12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) phase_timers: Option<PhaseTimersSummary>,
 }
 
 impl BootProbeSummary {
@@ -172,6 +179,8 @@ impl BootProbeSummary {
             pipeline_cache: None,
             shader_cache: None,
             vk_pipeline_feedback: None,
+            time_to_first_3d: None,
+            phase_timers: None,
         }
     }
 }

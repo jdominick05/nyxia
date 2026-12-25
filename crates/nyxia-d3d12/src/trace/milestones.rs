@@ -436,6 +436,22 @@ pub fn snapshot_gpu_execution_milestones() -> GpuExecutionMilestonesSnapshot {
     GPU_MILESTONES.snapshot()
 }
 
+/// Total observed GPU draw, mesh-draw, compute-dispatch, and recorded indirect draw/dispatch count
+/// across the process-global counters (lock-free atomic loads).
+#[must_use]
+pub fn observed_gpu_draw_and_dispatch_count() -> u64 {
+    let ei = super::cmdlist::snapshot_execute_indirect_telemetry();
+    GPU_MILESTONES
+        .draw_calls
+        .load(Ordering::Relaxed)
+        .saturating_add(GPU_MILESTONES.compute_dispatches.load(Ordering::Relaxed))
+        .saturating_add(GPU_MILESTONES.mesh_draws_recorded.load(Ordering::Relaxed))
+        .saturating_add(ei.draw.recorded)
+        .saturating_add(ei.draw_indexed.recorded)
+        .saturating_add(ei.dispatch.recorded)
+        .saturating_add(ei.dispatch_mesh.recorded)
+}
+
 /// Reset the process-global [`GpuExecutionMilestones`] counters to zero.
 pub fn reset_gpu_execution_milestones() {
     GPU_MILESTONES.reset();

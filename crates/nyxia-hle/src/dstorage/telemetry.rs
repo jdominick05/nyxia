@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::gdk::S_OK;
 use crate::kernel::KernelContext;
@@ -313,4 +314,241 @@ pub fn format_dstorage_telemetry_summary(snap: &DStorageTelemetrySnapshot) -> St
     }
     out.push_str("])");
     out
+}
+
+/// Decompression kind attributed by [`DStoragePhaseTimers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DStorageDecompressKind {
+    /// Xbox DirectStorage zlib (`flate2`) decompression.
+    Zlib,
+    /// Xbox DirectStorage BCPack texture decompression.
+    BcPack,
+}
+
+/// Read-only snapshot of one bounded DirectStorage phase timer (`count`, cumulative and max us).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DStoragePhaseTimerSnapshot {
+    /// Number of recorded samples.
+    pub count: u64,
+    /// Cumulative elapsed duration in microseconds (converted from nanosecond accumulators).
+    pub total_us: u64,
+    /// Maximum single-sample duration in microseconds.
+    pub max_us: u64,
+}
+
+impl DStoragePhaseTimerSnapshot {
+    /// Component-wise delta against `baseline`.
+    ///
+    /// `count` and `total_us` use saturating subtraction; `max_us` is reported when it strictly
+    /// exceeded `baseline.max_us`, or `0` otherwise.
+    #[must_use]
+    pub const fn saturating_sub(self, baseline: Self) -> Self {
+        Self {
+            count: self.count.saturating_sub(baseline.count),
+            total_us: self.total_us.saturating_sub(baseline.total_us),
+            max_us: if self.max_us > baseline.max_us {
+                self.max_us
+            } else {
+                0
+            },
+        }
+    }
+}
+
+/// Read-only snapshot of bounded DirectStorage phase timers and peak queue depth.
+///
+/// Contains aggregate timings and queue depth only; never exposes addresses, PFNs, or paths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DStoragePhaseTimersSnapshot {
+    /// `Submit` contiguous request-segment execution duration.
+    pub submit_segment: DStoragePhaseTimerSnapshot,
+    /// Zlib decompression duration (`count`, cumulative and max microseconds).
+    pub decompress_zlib: DStoragePhaseTimerSnapshot,
+    /// BCPack decompression duration (`count`, cumulative and max microseconds).
+    pub decompress_bcpack: DStoragePhaseTimerSnapshot,
+    /// Peak pending queue depth observed across DirectStorage queues.
+    pub peak_queue_depth: u64,
+    /// Submit-to-completion latency from `Submit()` entry until barrier/batch completion.
+    pub submit_to_completion: DStoragePhaseTimerSnapshot,
+}
+
+impl DStoragePhaseTimersSnapshot {
+    /// Component-wise delta against `baseline`.
+    #[must_use]
+    pub const fn saturating_sub(self, baseline: Self) -> Self {
+        Self {
+            submit_segment: self.submit_segment.saturating_sub(baseline.submit_segment),
+            decompress_zlib: self
+                .decompress_zlib
+                .saturating_sub(baseline.decompress_zlib),
+            decompress_bcpack: self
+                .decompress_bcpack
+                .saturating_sub(baseline.decompress_bcpack),
+            peak_queue_depth: if self.peak_queue_depth > baseline.peak_queue_depth {
+                self.peak_queue_depth
+            } else {
+                0
+            },
+            submit_to_completion: self
+                .submit_to_completion
+                .saturating_sub(baseline.submit_to_completion),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct AtomicPhaseTimerNs {
+    count: AtomicU64,
+    total_ns: AtomicU64,
+    max_ns: AtomicU64,
+}
+
+impl AtomicPhaseTimerNs {
+    const fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            total_ns: AtomicU64::new(0),
+            max_ns: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn record_ns(&self, ns: u64) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.total_ns.fetch_add(ns, Ordering::Relaxed);
+        self.max_ns.fetch_max(ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn snapshot(&self) -> DStoragePhaseTimerSnapshot {
+        DStoragePhaseTimerSnapshot {
+            count: self.count.load(Ordering::Acquire),
+            total_us: self.total_ns.load(Ordering::Acquire) / 1_000,
+            max_us: self.max_ns.load(Ordering::Acquire) / 1_000,
+        }
+    }
+
+    #[inline]
+    fn reset(&self) {
+        self.count.store(0, Ordering::Release);
+        self.total_ns.store(0, Ordering::Release);
+        self.max_ns.store(0, Ordering::Release);
+    }
+}
+
+/// Lock-free, O(1) bounded DirectStorage phase timers backed by atomic `u64` nanosecond
+/// accumulators and `fetch_max` high-water marks.
+#[derive(Debug, Default)]
+pub struct DStoragePhaseTimers {
+    submit_segment: AtomicPhaseTimerNs,
+    decompress_zlib: AtomicPhaseTimerNs,
+    decompress_bcpack: AtomicPhaseTimerNs,
+    peak_queue_depth: AtomicU64,
+    submit_to_completion: AtomicPhaseTimerNs,
+}
+
+impl DStoragePhaseTimers {
+    /// Construct a zero-initialized DirectStorage phase timer set.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            submit_segment: AtomicPhaseTimerNs::new(),
+            decompress_zlib: AtomicPhaseTimerNs::new(),
+            decompress_bcpack: AtomicPhaseTimerNs::new(),
+            peak_queue_depth: AtomicU64::new(0),
+            submit_to_completion: AtomicPhaseTimerNs::new(),
+        }
+    }
+
+    /// Record one `Submit` request-segment execution duration in nanoseconds.
+    #[inline]
+    pub fn record_submit_segment_ns(&self, ns: u64) {
+        self.submit_segment.record_ns(ns);
+    }
+
+    /// Record one decompression duration in nanoseconds for `kind`.
+    #[inline]
+    pub fn record_decompress_ns(&self, kind: DStorageDecompressKind, ns: u64) {
+        match kind {
+            DStorageDecompressKind::Zlib => self.decompress_zlib.record_ns(ns),
+            DStorageDecompressKind::BcPack => self.decompress_bcpack.record_ns(ns),
+        }
+    }
+
+    /// Update peak observed pending queue depth via lock-free `fetch_max`.
+    #[inline]
+    pub fn record_queue_depth(&self, depth: u64) {
+        self.peak_queue_depth.fetch_max(depth, Ordering::Relaxed);
+    }
+
+    /// Record one submit-to-completion latency sample in nanoseconds.
+    #[inline]
+    pub fn record_submit_to_completion_ns(&self, ns: u64) {
+        self.submit_to_completion.record_ns(ns);
+    }
+
+    /// Capture a read-only snapshot of all DirectStorage phase timers.
+    #[must_use]
+    pub fn snapshot(&self) -> DStoragePhaseTimersSnapshot {
+        DStoragePhaseTimersSnapshot {
+            submit_segment: self.submit_segment.snapshot(),
+            decompress_zlib: self.decompress_zlib.snapshot(),
+            decompress_bcpack: self.decompress_bcpack.snapshot(),
+            peak_queue_depth: self.peak_queue_depth.load(Ordering::Acquire),
+            submit_to_completion: self.submit_to_completion.snapshot(),
+        }
+    }
+
+    /// Reset all phase timers and peak queue depth to zero.
+    pub fn reset(&self) {
+        self.submit_segment.reset();
+        self.decompress_zlib.reset();
+        self.decompress_bcpack.reset();
+        self.peak_queue_depth.store(0, Ordering::Release);
+        self.submit_to_completion.reset();
+    }
+}
+
+static DSTORAGE_PHASE_TIMERS: DStoragePhaseTimers = DStoragePhaseTimers::new();
+
+/// Access the process-global [`DStoragePhaseTimers`] accumulators.
+#[must_use]
+pub fn dstorage_phase_timers() -> &'static DStoragePhaseTimers {
+    &DSTORAGE_PHASE_TIMERS
+}
+
+/// Capture a read-only snapshot of the process-global DirectStorage phase timers.
+#[must_use]
+pub fn dstorage_phase_timers_snapshot() -> DStoragePhaseTimersSnapshot {
+    DSTORAGE_PHASE_TIMERS.snapshot()
+}
+
+/// Reset the process-global DirectStorage phase timers to zero.
+pub fn reset_dstorage_phase_timers() {
+    DSTORAGE_PHASE_TIMERS.reset();
+}
+
+#[inline]
+fn duration_to_ns(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[inline]
+pub(super) fn record_submit_segment_duration(d: Duration) {
+    DSTORAGE_PHASE_TIMERS.record_submit_segment_ns(duration_to_ns(d));
+}
+
+#[inline]
+pub(super) fn record_decompress_duration(kind: DStorageDecompressKind, d: Duration) {
+    DSTORAGE_PHASE_TIMERS.record_decompress_ns(kind, duration_to_ns(d));
+}
+
+#[inline]
+pub(super) fn record_queue_depth(depth: u64) {
+    DSTORAGE_PHASE_TIMERS.record_queue_depth(depth);
+}
+
+#[inline]
+pub(super) fn record_submit_to_completion_duration(d: Duration) {
+    DSTORAGE_PHASE_TIMERS.record_submit_to_completion_ns(duration_to_ns(d));
 }

@@ -5,7 +5,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::boot_summary::{
-    BootFaultSummary, PipelineCacheSummary, ShaderCacheSummary, VkPipelineFeedbackSummary,
+    BootFaultSummary, PhaseTimersSummary, PipelineCacheSummary, ShaderCacheSummary,
+    TimeToFirst3dSummary, TimeToFirst3dTracker, VkPipelineFeedbackSummary,
 };
 use crate::native_surface::{NativePresentStatus, NativeWindowTarget};
 use crate::pipeline_cache::resolve_gui_cache_paths;
@@ -101,6 +102,10 @@ pub struct LaunchSession {
     pub(super) capture_first_nonblack: bool,
     pub(super) stop_initiated: AtomicBool,
     pub(super) session_started_at: Instant,
+    pub(super) timeline: Arc<TimeToFirst3dTracker>,
+    pub(super) startup_barrier_recorded: AtomicBool,
+    pub(super) baseline_dstorage_phase_timers: nyxia_hle::dstorage::DStoragePhaseTimersSnapshot,
+    pub(super) baseline_d3d12_phase_timers: nyxia_d3d12::trace::D3d12PhaseTimersSnapshot,
     pub(super) high_res_timer: Option<HighResTimerGuard>,
     pub(super) audio_stream: Option<AudioPlaybackStream>,
     pub(super) join_handle: Option<JoinHandle<()>>,
@@ -142,8 +147,16 @@ impl LaunchSession {
         validation: bool,
         settings: Arc<Mutex<Demo3dSettings>>,
     ) -> Self {
+        let session_started_at = Instant::now();
+        let baseline_dstorage_phase_timers = nyxia_hle::dstorage::dstorage_phase_timers_snapshot();
+        let baseline_d3d12_phase_timers = nyxia_d3d12::trace::snapshot_d3d12_phase_timers();
+        let timeline = Arc::new(TimeToFirst3dTracker::new(
+            session_started_at,
+            crate::perf_hud::query_host_commit_bytes(),
+        ));
         let frame_sink = Arc::new(FrameSink::new());
         frame_sink.enable_first_nonblack_frame_capture();
+        timeline.attach_to_frame_sink(&frame_sink);
         let input_target = Arc::new(Mutex::new(None));
         let logs = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(Mutex::new(RuntimeState::Starting));
@@ -202,7 +215,11 @@ impl LaunchSession {
             native_teardown_done: Arc::new(AtomicBool::new(false)),
             capture_first_nonblack: true,
             stop_initiated: AtomicBool::new(false),
-            session_started_at: Instant::now(),
+            session_started_at,
+            timeline,
+            startup_barrier_recorded: AtomicBool::new(false),
+            baseline_dstorage_phase_timers,
+            baseline_d3d12_phase_timers,
             high_res_timer: Some(HighResTimerGuard::acquire()),
             audio_stream: None,
             join_handle: Some(handle),
@@ -216,8 +233,16 @@ impl LaunchSession {
         validation: bool,
         settings: Arc<Mutex<BenchSessionSettings>>,
     ) -> Self {
+        let session_started_at = Instant::now();
+        let baseline_dstorage_phase_timers = nyxia_hle::dstorage::dstorage_phase_timers_snapshot();
+        let baseline_d3d12_phase_timers = nyxia_d3d12::trace::snapshot_d3d12_phase_timers();
+        let timeline = Arc::new(TimeToFirst3dTracker::new(
+            session_started_at,
+            crate::perf_hud::query_host_commit_bytes(),
+        ));
         let frame_sink = Arc::new(FrameSink::new());
         frame_sink.enable_first_nonblack_frame_capture();
+        timeline.attach_to_frame_sink(&frame_sink);
         let input_target = Arc::new(Mutex::new(None));
         let logs = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(Mutex::new(RuntimeState::Starting));
@@ -290,7 +315,11 @@ impl LaunchSession {
             native_teardown_done: Arc::new(AtomicBool::new(false)),
             capture_first_nonblack: true,
             stop_initiated: AtomicBool::new(false),
-            session_started_at: Instant::now(),
+            session_started_at,
+            timeline,
+            startup_barrier_recorded: AtomicBool::new(false),
+            baseline_dstorage_phase_timers,
+            baseline_d3d12_phase_timers,
             high_res_timer: Some(HighResTimerGuard::acquire()),
             audio_stream,
             join_handle: Some(handle),
@@ -396,6 +425,33 @@ impl LaunchSession {
     #[must_use]
     pub fn session_started_at(&self) -> Instant {
         self.session_started_at
+    }
+
+    /// Record the one-shot `startup_barrier_end_ms` milestone once the session is running and the
+    /// startup barrier / startup screen has dismissed.
+    pub(crate) fn record_startup_barrier_end(&self) {
+        if !self.startup_barrier_recorded.swap(true, Ordering::AcqRel) {
+            self.timeline.record_startup_barrier_end(
+                Instant::now(),
+                crate::perf_hud::query_host_commit_bytes(),
+            );
+        }
+    }
+
+    /// Snapshot the additive `time_to_first_3d` milestone timeline for `--probe-summary-json`.
+    #[must_use]
+    pub(crate) fn time_to_first_3d_snapshot(&self) -> TimeToFirst3dSummary {
+        self.timeline.snapshot()
+    }
+
+    /// Snapshot the session-scoped delta of bounded DirectStorage and D3D12 phase timers.
+    #[must_use]
+    pub(crate) fn phase_timers_delta(&self) -> PhaseTimersSummary {
+        let ds_delta = nyxia_hle::dstorage::dstorage_phase_timers_snapshot()
+            .saturating_sub(self.baseline_dstorage_phase_timers);
+        let d3d12_delta = nyxia_d3d12::trace::snapshot_d3d12_phase_timers()
+            .saturating_sub(self.baseline_d3d12_phase_timers);
+        PhaseTimersSummary::from_snapshots(ds_delta, d3d12_delta)
     }
 
     /// Return whether safe pause/resume is supported for this session kind.
@@ -727,12 +783,20 @@ impl LaunchSession {
             pipeline_cache_override,
             shader_cache_override,
         );
+        let session_started_at = Instant::now();
+        let baseline_dstorage_phase_timers = nyxia_hle::dstorage::dstorage_phase_timers_snapshot();
+        let baseline_d3d12_phase_timers = nyxia_d3d12::trace::snapshot_d3d12_phase_timers();
+        let timeline = Arc::new(TimeToFirst3dTracker::new(
+            session_started_at,
+            crate::perf_hud::query_host_commit_bytes(),
+        ));
         let frame_sink = Arc::new(FrameSink::new());
         // Latch the first non-black frame only when requested (frame dump / diagnostic probe)
         // so normal native GUI launches show immediately without a startup readback drain.
         if capture_first_nonblack {
             frame_sink.enable_first_nonblack_frame_capture();
         }
+        timeline.attach_to_frame_sink(&frame_sink);
         let input_target = Arc::new(Mutex::new(None));
         let logs = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(Mutex::new(RuntimeState::Starting));
@@ -826,7 +890,11 @@ impl LaunchSession {
             native_teardown_done,
             capture_first_nonblack,
             stop_initiated: AtomicBool::new(false),
-            session_started_at: Instant::now(),
+            session_started_at,
+            timeline,
+            startup_barrier_recorded: AtomicBool::new(false),
+            baseline_dstorage_phase_timers,
+            baseline_d3d12_phase_timers,
             high_res_timer: Some(HighResTimerGuard::acquire()),
             audio_stream: None,
             join_handle: Some(handle),

@@ -8,6 +8,7 @@ mod probe;
 mod render;
 mod resources;
 mod telemetry;
+mod timeline;
 
 #[cfg(test)]
 mod tests;
@@ -40,4 +41,10 @@ pub(crate) use self::resources::{
 pub(crate) use self::telemetry::{
     PipelineCacheSummary, ShaderCacheSummary, VkPipelineFeedbackSummary, Wave67StderrTelemetry,
     emit_wave67_telemetry_stderr, format_wave67_telemetry_stderr_lines,
+};
+#[allow(unused_imports)]
+pub(crate) use self::timeline::{
+    D3d12GuestPsoCreateByStageSummary, D3d12PhaseTimersSummary, DStorageDecompressTimersSummary,
+    DStoragePhaseTimersSummary, PhaseTimerSummary, PhaseTimersSummary, TimeToFirst3dSummary,
+    TimeToFirst3dTracker,
 };

@@ -15,7 +15,7 @@ use super::execute::{DStorageScratch, execute_request, execute_request_xbox, wit
 use super::queue::{
     DStorageQueueObject, DStorageRequestResult, QueuedRequestXbox, record_request_failure,
 };
-use super::telemetry::record_bcpack_outcome;
+use super::telemetry::{record_bcpack_outcome, record_submit_segment_duration};
 
 /// Maximum number of scoped worker threads spawned for a parallel `Submit` segment.
 pub(super) const MAX_SUBMIT_WORKERS: usize = 12;
@@ -558,7 +558,17 @@ pub(super) fn execute_request_segment(
     segment: Vec<SegmentRequest>,
     parent_ctx: Option<&Arc<KernelContext>>,
 ) -> Vec<SegmentOutcome> {
-    if segment.len() <= 1 {
+    if segment.is_empty() {
+        return Vec::new();
+    }
+    struct SegmentTimerGuard(std::time::Instant);
+    impl Drop for SegmentTimerGuard {
+        fn drop(&mut self) {
+            record_submit_segment_duration(self.0.elapsed());
+        }
+    }
+    let _timer = SegmentTimerGuard(std::time::Instant::now());
+    if segment.len() == 1 {
         return with_thread_scratch(|scratch| {
             segment
                 .into_iter()

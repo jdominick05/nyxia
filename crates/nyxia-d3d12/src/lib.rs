@@ -71,7 +71,10 @@ pub use device::{
     ID3D12Device, create_device, create_device_with_callbacks, create_device_with_event_signaler,
     d3d12_create_device,
 };
-pub use dxgi::{FrameSink, IDXGIFactory4, IDXGISwapChain3, PresentedFrame, create_dxgi_factory4};
+pub use dxgi::{
+    FrameSink, FrameSinkMilestone, IDXGIFactory4, IDXGISwapChain3, PresentedFrame,
+    create_dxgi_factory4,
+};
 pub use exports::{
     BackingAlias, BackingAliasResolver, D3D12RuntimeContext, D3D12RuntimeGuard,
     EventSignalerCallback, GuestAllocationOutcome, GuestMemoryPin, GuestMemoryPinner,

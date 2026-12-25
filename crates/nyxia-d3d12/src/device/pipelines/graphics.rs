@@ -14,11 +14,11 @@ use crate::pipeline::{
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, RootParamMeta};
 use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
 use crate::trace::{
-    PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoStageKind, PsoStreamRejectDetail,
-    PsoTraceStage, classify_host_pipeline_error, d3d12_trace_enabled, next_pso_ordinal,
-    record_pso_created, record_pso_unique_canonical, record_successful_graphics_pso,
-    record_successful_mesh_pso, snapshot_gpu_execution_milestones, trace_device_slot,
-    trace_pso_diag, trace_pso_host_err_detail, trace_pso_stream_reject,
+    GuestPsoCreateTimer, PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoStageKind,
+    PsoStreamRejectDetail, PsoTraceStage, classify_host_pipeline_error, d3d12_trace_enabled,
+    next_pso_ordinal, record_pso_created, record_pso_unique_canonical,
+    record_successful_graphics_pso, record_successful_mesh_pso, snapshot_gpu_execution_milestones,
+    trace_device_slot, trace_pso_diag, trace_pso_host_err_detail, trace_pso_stream_reject,
 };
 use crate::types::{
     D3D12_APPEND_ALIGNED_ELEMENT, D3D12_BLEND_DESC, D3D12_DEPTH_STENCIL_DESC,
@@ -462,6 +462,7 @@ pub(super) unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     slot: u32,
     depth_bounds_test: bool,
 ) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
+    let _guest_pso_timer = GuestPsoCreateTimer::new(PsoStageKind::Graphics);
     if d.vs.shader_bytecode.is_null() || d.vs.byte_length == 0 {
         trace_pso_stream_reject(&PsoStreamRejectDetail {
             slot,
@@ -887,6 +888,7 @@ pub(super) unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
     slot: u32,
     depth_bounds_test: bool,
 ) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
+    let _guest_pso_timer = GuestPsoCreateTimer::new(PsoStageKind::Mesh);
     if ms.shader_bytecode.is_null() || ms.byte_length == 0 {
         trace_pso_stream_reject(&PsoStreamRejectDetail {
             slot,

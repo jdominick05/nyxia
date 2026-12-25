@@ -18,6 +18,7 @@ use super::abi::{
     E_NOTIMPL, MAX_DSTORAGE_REQUEST_BYTES,
 };
 use super::queue::{DStorageFileObject, DStorageRequestResult, QueuedRequestXbox};
+use super::telemetry::{DStorageDecompressKind, record_decompress_duration};
 
 static BCPACK_TABLES: Mutex<Option<Arc<BcPackTableSet>>> = Mutex::new(None);
 
@@ -184,6 +185,14 @@ pub(super) fn execute_request(req: &DStorageRequest) -> i32 {
 
 fn decompress_zlib_into(compressed: &[u8], dst: &mut [u8]) -> Result<usize, i32> {
     use std::io::Read;
+
+    struct ZlibTimerGuard(std::time::Instant);
+    impl Drop for ZlibTimerGuard {
+        fn drop(&mut self) {
+            record_decompress_duration(DStorageDecompressKind::Zlib, self.0.elapsed());
+        }
+    }
+    let _timer = ZlibTimerGuard(std::time::Instant::now());
 
     let mut decoder = flate2::read::ZlibDecoder::new(compressed);
     let mut written = 0usize;
@@ -585,7 +594,11 @@ fn execute_bcpack_request_xbox(
         Err(err) => return err,
     };
     let decompressed = ensure_scratch_len(&mut scratch.dst, dst_len);
-    match crate::bcpack::decompress_with_tables(mode, src_pinned.bytes, decompressed, tables) {
+    let bcpack_started = std::time::Instant::now();
+    let bcpack_res =
+        crate::bcpack::decompress_with_tables(mode, src_pinned.bytes, decompressed, tables);
+    record_decompress_duration(DStorageDecompressKind::BcPack, bcpack_started.elapsed());
+    match bcpack_res {
         Ok(written) if written == dst_len => {}
         Ok(_) => {
             return DStorageRequestResult::err(E_FAIL, "bcpack_decompress_failed", src_len as u64);

@@ -350,6 +350,94 @@ fn parse_proc_statm_rss_bytes(statm: &str, page_size: u64) -> Option<u64> {
         .and_then(|pages| pages.checked_mul(page_size))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_commit_bytes(status: &str) -> Option<u64> {
+    let mut rss_anon = None;
+    let mut vm_swap = None;
+    let mut vm_rss = None;
+    let mut vm_data = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("RssAnon:") {
+            rss_anon = parse_proc_kib_to_bytes(rest);
+        } else if let Some(rest) = line.strip_prefix("VmSwap:") {
+            vm_swap = parse_proc_kib_to_bytes(rest);
+        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+            vm_rss = parse_proc_kib_to_bytes(rest);
+        } else if let Some(rest) = line.strip_prefix("VmData:") {
+            vm_data = parse_proc_kib_to_bytes(rest);
+        }
+    }
+    let swap = vm_swap.unwrap_or(0);
+    if let Some(anon) = rss_anon {
+        Some(anon.saturating_add(swap))
+    } else if let Some(rss) = vm_rss {
+        Some(rss.saturating_add(swap))
+    } else {
+        vm_data
+    }
+}
+
+/// Best-effort query of the current process's host commit charge in bytes.
+///
+/// - Windows: `PROCESS_MEMORY_COUNTERS::PagefileUsage` via `K32GetProcessMemoryInfo`.
+/// - Linux: `RssAnon + VmSwap` (falling back to `VmRSS + VmSwap` or `VmData`) from `/proc/self/status`.
+/// - Other platforms: returns `None`.
+#[must_use]
+pub fn query_host_commit_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut std::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+
+        let mut pmc = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        // SAFETY: `pmc.cb` is initialized to the exact size of `PROCESS_MEMORY_COUNTERS`.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) } != 0;
+        ok.then_some(pmc.pagefile_usage as u64)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| parse_proc_status_commit_bytes(&s))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
 /// Complete telemetry snapshot consumed by [`render_perf_hud`].
 #[derive(Debug, Clone)]
 pub struct PerfHudSnapshot {
@@ -1245,5 +1333,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn parse_proc_status_commit_bytes_prefers_anon_plus_swap_and_falls_back() {
+        let with_anon = "\
+Name:\tnyxia
+VmRSS:\t2048 kB
+RssAnon:\t1024 kB
+VmSwap:\t256 kB
+VmData:\t4096 kB
+";
+        assert_eq!(
+            parse_proc_status_commit_bytes(with_anon),
+            Some((1024 + 256) * 1024)
+        );
+
+        let rss_only = "VmRSS:\t512 kB\nVmSwap:\t128 kB\n";
+        assert_eq!(
+            parse_proc_status_commit_bytes(rss_only),
+            Some((512 + 128) * 1024)
+        );
+
+        let data_only = "VmData:\t300 kB\n";
+        assert_eq!(parse_proc_status_commit_bytes(data_only), Some(300 * 1024));
+
+        assert_eq!(parse_proc_status_commit_bytes("Name:\tnyxia\n"), None);
+
+        // Live OS query returns Some(> 0) on supported platforms (Windows/Linux).
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(query_host_commit_bytes().is_some_and(|b| b > 0));
     }
 }
