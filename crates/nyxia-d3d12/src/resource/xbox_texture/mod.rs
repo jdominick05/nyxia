@@ -1,0 +1,22 @@
+//! Guest UMA backing metadata and asynchronous staging-upload helpers for Xbox placed textures.
+
+mod batch;
+mod guest_backing;
+mod layout;
+mod staging;
+
+pub(crate) use batch::{PreparedTextureUpload, TextureUploadBatch};
+pub(crate) use guest_backing::XboxTextureGuestBacking;
+#[allow(unused_imports)]
+pub(super) use guest_backing::XboxTextureUploadState;
+#[allow(unused_imports)]
+pub(crate) use layout::has_any_nonzero_byte;
+pub(crate) use layout::{
+    XboxTextureLayout, XboxTextureSubresourceLayout, compute_xbox_texture_layout,
+};
+pub(crate) use staging::{
+    BATCH_STAGING_CHUNK_BYTES, MAX_POOLED_STAGING_BUFFERS, MAX_POOLED_STAGING_BYTES,
+    XboxTextureStagingReaper,
+};
+#[allow(unused_imports)]
+pub(crate) use staging::{MAX_INFLIGHT_STAGING_BUFFERS, MAX_INFLIGHT_STAGING_BYTES};
