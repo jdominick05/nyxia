@@ -1638,11 +1638,11 @@ impl DxilScanner {
                     stage,
                     Some(&synth_rs),
                 ) {
-                    Ok(words) => {
+                    Ok(compiled) => {
                         outcome = CompileOutcomeKind::CompiledOk;
                         if self.options.spirv_val_requested {
                             if self.spirv_val_available {
-                                match validate_spirv(&words) {
+                                match validate_spirv(&compiled.words) {
                                     None => self.spirv_val_passed_unique += 1,
                                     Some(cat) => {
                                         self.spirv_val_failed_unique += 1;
@@ -1655,7 +1655,7 @@ impl DxilScanner {
                                 self.spirv_val_skipped_unique += 1;
                             }
                         }
-                        drop(words);
+                        drop(compiled);
                     }
                     Err(e) => {
                         outcome = CompileOutcomeKind::CompiledFailed;

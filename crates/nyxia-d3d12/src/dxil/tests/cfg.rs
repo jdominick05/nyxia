@@ -355,21 +355,21 @@ fn root_table_push_sources_coalesce_multi_range_offsets() {
         }))
     ));
     assert!(matches!(
-        srv.get(&10),
+        srv.get(&(10, 2)),
         Some(BufferSource::TableSlot {
             member_idx: 7,
             byte_offset: 64,
         })
     ));
     assert!(matches!(
-        srv.get(&12),
+        srv.get(&(12, 2)),
         Some(BufferSource::TableSlot {
             member_idx: 7,
             byte_offset: 128,
         })
     ));
     assert!(matches!(
-        uav.get(&10),
+        uav.get(&(10, 2)),
         Some(BufferSource::TableSlot {
             member_idx: 7,
             byte_offset: 160,
@@ -382,24 +382,192 @@ fn root_table_push_sources_coalesce_multi_range_offsets() {
     ];
     populate_root_table_push_sources(8, 4, 0, &smp_ranges, &mut cbv, &mut srv, &mut uav, &mut smp);
     assert!(matches!(
-        smp.get(&4),
+        smp.get(&(4, 0)),
         Some(SamplerSource::TableSlot {
             member_idx: 8,
             byte_offset: 0,
         })
     ));
     assert!(matches!(
-        smp.get(&6),
+        smp.get(&(6, 0)),
         Some(SamplerSource::TableSlot {
             member_idx: 8,
             byte_offset: 32,
         })
     ));
     assert!(matches!(
-        smp.get(&7),
+        smp.get(&(7, 0)),
         Some(SamplerSource::TableSlot {
             member_idx: 8,
             byte_offset: 48,
         })
     ));
+}
+
+#[test]
+fn root_signature_same_register_in_distinct_spaces_maps_to_distinct_slots() {
+    use crate::dxbc::SpvBuilder;
+    use crate::root_sig::{NyrsRootSignature, RootParamMeta};
+    use gantry_host_api::descriptor::SamplerDesc;
+    use gantry_host_api::pipeline::{StaticSampler, TableRange};
+
+    let rs = NyrsRootSignature {
+        parameters: vec![
+            // Root SRVs at t0 in space0 and space1
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 1,
+            },
+            // Root UAVs at u0 in space0 and space1
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 1,
+            },
+            // Descriptor tables at t1/u1/s1 in space0 and space2
+            RootParamMeta::Table {
+                shader_register: 1,
+                register_space: 0,
+                ranges: vec![
+                    TableRange::new(DescriptorKind::ShaderResourceView, 1),
+                    TableRange::new(DescriptorKind::UnorderedAccessView, 1),
+                ],
+            },
+            RootParamMeta::Table {
+                shader_register: 1,
+                register_space: 2,
+                ranges: vec![
+                    TableRange::new(DescriptorKind::ShaderResourceView, 1),
+                    TableRange::new(DescriptorKind::UnorderedAccessView, 1),
+                ],
+            },
+            RootParamMeta::Table {
+                shader_register: 1,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::Sampler, 1)],
+            },
+            RootParamMeta::Table {
+                shader_register: 1,
+                register_space: 2,
+                ranges: vec![TableRange::new(DescriptorKind::Sampler, 1)],
+            },
+        ],
+        static_samplers: vec![
+            StaticSampler {
+                shader_register: 0,
+                register_space: 0,
+                desc: SamplerDesc::default(),
+            },
+            StaticSampler {
+                shader_register: 0,
+                register_space: 1,
+                desc: SamplerDesc::default(),
+            },
+        ],
+    };
+
+    let mut b = SpvBuilder::new();
+    let ty_u32 = b.alloc();
+    let ty_v2u32 = b.alloc();
+    let ty_v4u32 = b.alloc();
+    let mut iface_vars = Vec::new();
+    let root = build_root_block(
+        &mut b,
+        ty_u32,
+        ty_v2u32,
+        ty_v4u32,
+        true,
+        Some(&rs),
+        &mut iface_vars,
+    );
+
+    // Root SRV t0 space0 vs space1 -> distinct push-constant members
+    assert!(matches!(
+        root.srv_sources.get(&(0, 0)),
+        Some(BufferSource::RootDescriptor { member_idx: 0 })
+    ));
+    assert!(matches!(
+        root.srv_sources.get(&(0, 1)),
+        Some(BufferSource::RootDescriptor { member_idx: 1 })
+    ));
+    // Root UAV u0 space0 vs space1 -> distinct push-constant members
+    assert!(matches!(
+        root.uav_sources.get(&(0, 0)),
+        Some(BufferSource::RootDescriptor { member_idx: 2 })
+    ));
+    assert!(matches!(
+        root.uav_sources.get(&(0, 1)),
+        Some(BufferSource::RootDescriptor { member_idx: 3 })
+    ));
+    // Table SRV t1 space0 vs space2 -> distinct table members
+    assert!(matches!(
+        root.srv_sources.get(&(1, 0)),
+        Some(BufferSource::TableSlot {
+            member_idx: 4,
+            byte_offset: 0,
+        })
+    ));
+    assert!(matches!(
+        root.srv_sources.get(&(1, 2)),
+        Some(BufferSource::TableSlot {
+            member_idx: 5,
+            byte_offset: 0,
+        })
+    ));
+    // Table UAV u1 space0 vs space2 -> distinct table members
+    assert!(matches!(
+        root.uav_sources.get(&(1, 0)),
+        Some(BufferSource::TableSlot {
+            member_idx: 4,
+            byte_offset: 32,
+        })
+    ));
+    assert!(matches!(
+        root.uav_sources.get(&(1, 2)),
+        Some(BufferSource::TableSlot {
+            member_idx: 5,
+            byte_offset: 32,
+        })
+    ));
+    // Table sampler s1 space0 vs space2 -> distinct table members
+    assert!(matches!(
+        root.sampler_sources.get(&(1, 0)),
+        Some(SamplerSource::TableSlot {
+            member_idx: 6,
+            byte_offset: 0,
+        })
+    ));
+    assert!(matches!(
+        root.sampler_sources.get(&(1, 2)),
+        Some(SamplerSource::TableSlot {
+            member_idx: 7,
+            byte_offset: 0,
+        })
+    ));
+    // Static sampler s0 space0 vs space1 -> distinct byte offsets in static-sampler member
+    assert!(matches!(
+        root.sampler_sources.get(&(0, 0)),
+        Some(SamplerSource::StaticSampler {
+            member_idx: 8,
+            byte_offset: 0,
+        })
+    ));
+    assert!(matches!(
+        root.sampler_sources.get(&(0, 1)),
+        Some(SamplerSource::StaticSampler {
+            member_idx: 8,
+            byte_offset: 16,
+        })
+    ));
+    // Unmapped spaces do not alias
+    assert!(!root.srv_sources.contains_key(&(0, 2)));
+    assert!(!root.uav_sources.contains_key(&(0, 2)));
+    assert!(!root.sampler_sources.contains_key(&(0, 2)));
 }

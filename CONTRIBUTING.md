@@ -12,16 +12,23 @@ All contributions are licensed under the [GNU AGPL v3.0 or later](LICENSE).
 - **Core Rust, OS & Graphics:** Build out `nyxia-vfs`, `nyxia-os`, and upcoming HLE / D3D12 slices backed by unit tests, integration tests, and `--validation` GPU checks.
 
 Reference docs:
-- [README.md](README.md) — player overview and `nyxia-pack` quickstart
+- [README.md](README.md) — player overview, Quick Start, and controls
 - [docs/architecture.md](docs/architecture.md) — Hybrid Path C stack and workspace crate boundaries
 - [docs/roadmap.md](docs/roadmap.md) — milestone and platform rollout plan
-- [docs/szvd-format.md](docs/szvd-format.md) — `.szvd` v1 container specification
+- [docs/szvd-format.md](docs/szvd-format.md) — `.szvd` v1 container specification and `nyxia-pack` CLI examples
+- [docs/compatibility.md](docs/compatibility.md) — compatibility status, subsystem gaps, and GPU hardware matrix
 - [docs/faq.md](docs/faq.md) — common player and licensing questions
+- [SECURITY.md](SECURITY.md) — SLSA Level 3 release verification and vulnerability reporting
 - [AGENTS.md](AGENTS.md) — clean-room rules, PR workflow, and visual regression contract
 
 ## Build & Verification Gate
 
-Requires stable Rust **`1.88+`** (edition 2024):
+### Prerequisites
+
+- **All platforms:** Stable Rust **`1.88+`** (edition 2024), `git` (for fetching public MIT [Gantry](https://github.com/jdominick05/gantry) from GitHub), and a **Vulkan 1.3** driver (`VK_LAYER_KHRONOS_validation` if running with `--validation`).
+- **Linux desktop:** `libvulkan1`, `mesa-vulkan-drivers` (or your vendor Vulkan ICD), an X11 or Wayland runtime, and `xdg-desktop-portal` for native file pickers (`vulkan-tools` and `vulkan-validationlayers` are helpful for diagnostics).
+
+### Verification Gate
 
 ```bash
 cargo fmt --all -- --check
@@ -34,6 +41,30 @@ python3 -I tools/privacy_scan.py .
 ```
 
 Any Vulkan validation error fails `--smoke --validation`. GitHub Actions verifies all four checks (`linux-check`, `windows-check`, `linux-lavapipe`, `privacy`) on every PR.
+
+### Local Run, Diagnostic & Visual-Check Commands
+
+```bash
+# Launch the portable egui desktop application
+cargo run --release -p nyxia-app
+
+# Launch a .szvd archive or loose title directory directly in the game window
+cargo run --release -p nyxia-app -- --launch path/to/title.szvd
+
+# Run the clean-room D3D12 and 3D Temporal GFX10.3 homebrew demos
+cargo run --release -p nyxia-app -- --homebrew-demo --validation
+cargo run --release -p nyxia-app -- --homebrew-3d-demo --validation
+
+# Diagnostic probes (no guest execution for --audit-imports / --dry-run-boot / --scan-dxil)
+cargo run --release -p nyxia-app -- --audit-imports path/to/title.szvd
+cargo run --release -p nyxia-app -- --dry-run-boot path/to/title.szvd
+cargo run --release -p nyxia-app -- --scan-dxil path/to/title.szvd --spirv-val
+cargo run --release -p nyxia-app -- --boot-probe path/to/title.szvd --stage entry --timeout-ms 15000
+
+# Render deterministic UI screenshots and check against golden PNGs
+cargo run --release -p nyxia-app -- --dump-ui-png target/visual-actual
+python3 -I tools/visual_check.py --golden-dir tests/golden --actual-dir target/visual-actual --diff-dir target/visual-diffs --max-delta 2 --max-mean-delta 0.25
+```
 
 ## Pull Request Guidelines
 

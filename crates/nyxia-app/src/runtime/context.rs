@@ -585,6 +585,54 @@ impl HostGpu for TrackedPresenterHost {
     ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
         self.inner.resize_swapchain(swapchain, width, height)
     }
+    fn create_query_heap(
+        &self,
+        desc: &gantry_host_api::query::QueryHeapDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::QueryHeapId> {
+        self.inner.create_query_heap(desc)
+    }
+    fn destroy_query_heap(&self, heap: gantry_host_api::QueryHeapId) {
+        self.inner.destroy_query_heap(heap);
+    }
+    fn reset_queries(
+        &self,
+        list: gantry_host_api::CommandListId,
+        range: gantry_host_api::query::QueryRange,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.reset_queries(list, range)
+    }
+    fn begin_query(
+        &self,
+        list: gantry_host_api::CommandListId,
+        heap: gantry_host_api::QueryHeapId,
+        index: u32,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.begin_query(list, heap, index)
+    }
+    fn end_query(
+        &self,
+        list: gantry_host_api::CommandListId,
+        heap: gantry_host_api::QueryHeapId,
+        index: u32,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.end_query(list, heap, index)
+    }
+    fn resolve_queries(
+        &self,
+        list: gantry_host_api::CommandListId,
+        range: gantry_host_api::query::QueryRange,
+        destination: gantry_host_api::resource::GpuAddress,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.resolve_queries(list, range, destination)
+    }
+    fn write_timestamp(
+        &self,
+        list: gantry_host_api::CommandListId,
+        heap: gantry_host_api::QueryHeapId,
+        index: u32,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.write_timestamp(list, heap, index)
+    }
 }
 
 /// Try creating a [`NativeSwapchainPresenter`] using the ordered `PresentMode` candidates for

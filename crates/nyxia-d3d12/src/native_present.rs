@@ -16,7 +16,7 @@
 //!
 //! Neither path performs any GPU-to-CPU readback or synchronous per-frame fence wait.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::command::{
@@ -32,16 +32,18 @@ use gantry_host_api::pipeline::{
     RasterState, RenderTargetState, RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc,
     ShaderStage, StaticSampler, TableRange,
 };
+use gantry_host_api::query::{QueryHeapDesc, QueryKind, QueryRange};
 use gantry_host_api::resource::{
-    Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect, TextureDesc, TextureUsage,
-    TextureViewDesc,
+    BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect,
+    TextureDesc, TextureUsage, TextureViewDesc,
 };
 use gantry_host_api::swapchain::{
     PresentMode, PresentResult, SurfaceTarget, SwapchainDesc, SwapchainInfo,
 };
 use gantry_host_api::{
-    CommandListId, DescriptorHeapId, FenceId, GpuError, GpuResult, GraphicsPipelineId, HostGpu,
-    RootSignatureId, SwapchainId, TextureId, TextureViewId,
+    BufferId, CommandListId, DescriptorHeapId, FenceId, GpuAddress, GpuError, GpuResult,
+    GraphicsPipelineId, HostGpu, QueryHeapId, RootSignatureId, SwapchainId, TextureId,
+    TextureViewId,
 };
 
 /// Preferred swapchain image count (falls back to 2 if the surface caps `max_image_count` at 2).
@@ -730,6 +732,13 @@ impl AcquiredCmdSlot {
             Self::Ring { signal_value, .. } | Self::Overflow { signal_value, .. } => *signal_value,
         }
     }
+
+    fn ring_index(&self) -> Option<usize> {
+        match self {
+            Self::Ring { index, .. } => Some(*index),
+            Self::Overflow { .. } => None,
+        }
+    }
 }
 
 struct PresenterCmdRing {
@@ -838,6 +847,19 @@ impl PresenterCmdRing {
         }
     }
 
+    fn slot_retired_submit_value(&self, host: &Arc<dyn HostGpu>, index: usize) -> Option<u64> {
+        let slot = self.slots.get(index)?;
+        if slot.submit_value != 0
+            && host
+                .fence_value(slot.fence)
+                .is_ok_and(|v| v >= slot.submit_value)
+        {
+            Some(slot.submit_value)
+        } else {
+            None
+        }
+    }
+
     fn destroy_all(&mut self, host: &Arc<dyn HostGpu>) {
         for s in self.overflow.drain(..) {
             s.destroy(host);
@@ -848,11 +870,161 @@ impl PresenterCmdRing {
     }
 }
 
+const TIMESTAMP_QUERIES_PER_SLOT: u32 = 2;
+const TIMESTAMP_SLOT_BYTES: u64 = (TIMESTAMP_QUERIES_PER_SLOT as u64) * QueryRange::RESULT_BYTES;
+/// Sentinel bit pattern (`u32::MAX`, a quiet NaN) indicating no valid GPU frame time yet.
+const NO_GPU_FRAME_MS_BITS: u32 = u32::MAX;
+
+/// Convert a `(start_ticks, end_ticks)` GPU timestamp pair and `timestamp_frequency` (ticks/sec)
+/// into elapsed milliseconds.
+///
+/// Returns `None` when `timestamp_frequency == 0`, `end_ticks < start_ticks` (clock wrap or
+/// reversed ticks), or the converted `f32` value is non-finite.
+#[must_use]
+pub(crate) fn timestamp_delta_to_ms(
+    start_ticks: u64,
+    end_ticks: u64,
+    timestamp_frequency: u64,
+) -> Option<f32> {
+    if timestamp_frequency == 0 || end_ticks < start_ticks {
+        return None;
+    }
+    let delta = end_ticks.saturating_sub(start_ticks);
+    let ms = ((delta as f64) / (timestamp_frequency as f64) * 1000.0) as f32;
+    (ms.is_finite() && ms >= 0.0).then_some(ms)
+}
+
+#[derive(Clone, Copy)]
+struct TimestampRecordSlot {
+    heap: QueryHeapId,
+    first_query: u32,
+    readback_buf: BufferId,
+    dst_addr: GpuAddress,
+    buf_before: ResourceState,
+}
+
+/// Asynchronous per-ring-slot GPU timestamp query ring.
+///
+/// Allocates `2 * PRESENTER_CMD_RING_SLOTS` timestamp queries and one small `MemoryClass::Readback`
+/// buffer (16 bytes per slot plus alignment padding). Completed slots are harvested only after
+/// their owning [`PresenterCmdSlot`] fence has retired, so presentation never blocks on the GPU.
+struct TimestampQueryRing {
+    heap: QueryHeapId,
+    readback_buf: BufferId,
+    base_offset: u64,
+    readback_addr: GpuAddress,
+    frequency: u64,
+    slot_pending: [bool; PRESENTER_CMD_RING_SLOTS],
+    buf_initialized: bool,
+}
+
+impl TimestampQueryRing {
+    fn try_new(host: &Arc<dyn HostGpu>) -> Option<Self> {
+        let features = *host.features();
+        if !features.timestamps || features.timestamp_frequency == 0 {
+            return None;
+        }
+        let query_count = (PRESENTER_CMD_RING_SLOTS as u32) * TIMESTAMP_QUERIES_PER_SLOT;
+        let heap = host
+            .create_query_heap(&QueryHeapDesc::new(QueryKind::Timestamp, query_count))
+            .ok()?;
+
+        let buf_size =
+            (PRESENTER_CMD_RING_SLOTS as u64) * TIMESTAMP_SLOT_BYTES + QueryRange::RESULT_BYTES;
+        let buf_desc = BufferDesc::new(
+            buf_size,
+            BufferUsage {
+                copy_dest: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Readback);
+        let readback_buf = match host.create_buffer(&buf_desc) {
+            Ok(buf) => buf,
+            Err(_) => {
+                host.destroy_query_heap(heap);
+                return None;
+            }
+        };
+        let raw_addr = match host.buffer_address(readback_buf) {
+            Ok(addr) => addr,
+            Err(_) => {
+                host.destroy_buffer(readback_buf);
+                host.destroy_query_heap(heap);
+                return None;
+            }
+        };
+        let rem = raw_addr % QueryRange::RESULT_BYTES;
+        let base_offset = if rem == 0 {
+            0
+        } else {
+            QueryRange::RESULT_BYTES - rem
+        };
+        let Some(readback_addr) = raw_addr.checked_add(base_offset) else {
+            host.destroy_buffer(readback_buf);
+            host.destroy_query_heap(heap);
+            return None;
+        };
+
+        Some(Self {
+            heap,
+            readback_buf,
+            base_offset,
+            readback_addr,
+            frequency: features.timestamp_frequency,
+            slot_pending: [false; PRESENTER_CMD_RING_SLOTS],
+            buf_initialized: false,
+        })
+    }
+
+    fn record_slot(&self, index: usize) -> TimestampRecordSlot {
+        let slot_u64 = index as u64;
+        TimestampRecordSlot {
+            heap: self.heap,
+            first_query: (index as u32) * TIMESTAMP_QUERIES_PER_SLOT,
+            readback_buf: self.readback_buf,
+            dst_addr: self.readback_addr + slot_u64 * TIMESTAMP_SLOT_BYTES,
+            buf_before: if self.buf_initialized {
+                ResourceState::CopyDest
+            } else {
+                ResourceState::Common
+            },
+        }
+    }
+
+    fn mark_submitted(&mut self, index: usize) {
+        if let Some(flag) = self.slot_pending.get_mut(index) {
+            *flag = true;
+        }
+        self.buf_initialized = true;
+    }
+
+    fn read_slot_ms(&self, host: &Arc<dyn HostGpu>, index: usize) -> Option<f32> {
+        let byte_offset = self.base_offset + (index as u64) * TIMESTAMP_SLOT_BYTES;
+        let mut mapped = host
+            .map_buffer(self.readback_buf, byte_offset, TIMESTAMP_SLOT_BYTES)
+            .ok()?;
+        let mut raw = [0u8; TIMESTAMP_SLOT_BYTES as usize];
+        let read_res = mapped.read(0, &mut raw);
+        host.unmap_buffer(mapped);
+        read_res.ok()?;
+        let t_start = u64::from_le_bytes(raw[0..8].try_into().ok()?);
+        let t_end = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+        timestamp_delta_to_ms(t_start, t_end, self.frequency)
+    }
+
+    fn destroy(self, host: &Arc<dyn HostGpu>) {
+        host.destroy_query_heap(self.heap);
+        host.destroy_buffer(self.readback_buf);
+    }
+}
+
 struct PresenterInner {
     swapchain: SwapchainId,
     info: SwapchainInfo,
     last_nonzero_extent: (u32, u32),
     cmd_ring: PresenterCmdRing,
+    timestamps: Option<TimestampQueryRing>,
     swapchain_views: Vec<(TextureId, TextureViewId)>,
     blit: Option<BlitPipelineState>,
     needs_resize: bool,
@@ -868,6 +1040,7 @@ pub struct NativeSwapchainPresenter {
     inner: Mutex<PresenterInner>,
     resize_pending: AtomicBool,
     pending_extent: AtomicU64,
+    last_gpu_frame_ms_bits: AtomicU32,
 }
 
 impl NativeSwapchainPresenter {
@@ -914,6 +1087,7 @@ impl NativeSwapchainPresenter {
                 return Err(err);
             }
         };
+        let timestamps = TimestampQueryRing::try_new(&host);
 
         Ok(Self {
             host,
@@ -922,13 +1096,30 @@ impl NativeSwapchainPresenter {
                 info,
                 last_nonzero_extent: (info.width.max(width), info.height.max(height)),
                 cmd_ring,
+                timestamps,
                 swapchain_views: Vec::new(),
                 blit: None,
                 needs_resize: false,
             }),
             resize_pending: AtomicBool::new(false),
             pending_extent: AtomicU64::new(0),
+            last_gpu_frame_ms_bits: AtomicU32::new(NO_GPU_FRAME_MS_BITS),
         })
+    }
+
+    /// Return the latest asynchronously measured GPU presentation pass duration in milliseconds,
+    /// or `None` when GPU timestamps are unsupported or no submitted slot has retired yet.
+    ///
+    /// Note: this measures the presenter's GPU copy/blit pass only, not guest work submitted on
+    /// other queues. Lock-free and non-blocking.
+    #[must_use]
+    pub fn last_gpu_frame_ms(&self) -> Option<f32> {
+        let bits = self.last_gpu_frame_ms_bits.load(Ordering::Acquire);
+        if bits == NO_GPU_FRAME_MS_BITS {
+            return None;
+        }
+        let ms = f32::from_bits(bits);
+        (ms.is_finite() && ms >= 0.0).then_some(ms)
     }
 
     /// Queue a non-blocking swapchain resize to `(width, height)` applied before the next acquire.
@@ -1081,6 +1272,12 @@ impl NativeSwapchainPresenter {
                 return Err(err);
             }
         };
+        // Harvest any retired timestamp ring slots (including the newly acquired ring slot before
+        // we overwrite its queries/readback slice) with zero synchronous GPU waits.
+        self.harvest_completed_timestamps(&mut inner);
+        let ring_index = acquired_slot.ring_index();
+        let ts_slot =
+            ring_index.and_then(|idx| inner.timestamps.as_ref().map(|ts| ts.record_slot(idx)));
         let cmd_list = acquired_slot.cmd_list();
         let fence = acquired_slot.fence();
         let signal_value = acquired_slot.signal_value();
@@ -1090,6 +1287,7 @@ impl NativeSwapchainPresenter {
                 cmd_list,
                 fence,
                 signal_value,
+                ts_slot,
                 src_tex,
                 src_w,
                 src_h,
@@ -1102,6 +1300,7 @@ impl NativeSwapchainPresenter {
                 cmd_list,
                 fence,
                 signal_value,
+                ts_slot,
                 src_tex,
                 src_w,
                 src_h,
@@ -1121,6 +1320,9 @@ impl NativeSwapchainPresenter {
             return Err(err);
         }
         inner.cmd_ring.commit(acquired_slot);
+        if let (Some(idx), Some(ts)) = (ring_index, inner.timestamps.as_mut()) {
+            ts.mark_submitted(idx);
+        }
 
         let present_res = match self.host.present(inner.swapchain, acquired) {
             Ok(res) => res,
@@ -1143,8 +1345,40 @@ impl NativeSwapchainPresenter {
         ))
     }
 
+    fn harvest_completed_timestamps(&self, inner: &mut PresenterInner) {
+        let Some(ref mut ts) = inner.timestamps else {
+            return;
+        };
+        let mut ready: [Option<(usize, u64)>; PRESENTER_CMD_RING_SLOTS] =
+            [None; PRESENTER_CMD_RING_SLOTS];
+        let mut ready_len = 0usize;
+        for idx in 0..PRESENTER_CMD_RING_SLOTS {
+            if ts.slot_pending[idx]
+                && let Some(submit_val) = inner.cmd_ring.slot_retired_submit_value(&self.host, idx)
+            {
+                ready[ready_len] = Some((idx, submit_val));
+                ready_len += 1;
+            }
+        }
+        if ready_len == 0 {
+            return;
+        }
+        // Harvest oldest-to-newest so the most recently completed frame wins.
+        let slice = &mut ready[..ready_len];
+        slice.sort_unstable_by_key(|entry| entry.map_or(0, |(_, val)| val));
+        for entry in slice.iter().flatten() {
+            let (idx, _) = *entry;
+            ts.slot_pending[idx] = false;
+            if let Some(ms) = ts.read_slot_ms(&self.host, idx) {
+                self.last_gpu_frame_ms_bits
+                    .store(ms.to_bits(), Ordering::Release);
+            }
+        }
+    }
+
     fn resize_locked(&self, inner: &mut PresenterInner, width: u32, height: u32) -> GpuResult<()> {
         let _ = self.host.wait_idle();
+        self.harvest_completed_timestamps(inner);
         self.clear_swapchain_views(inner);
         let new_info = self.host.resize_swapchain(inner.swapchain, width, height)?;
         let format_changed = new_info.format != inner.info.format;
@@ -1189,6 +1423,7 @@ impl NativeSwapchainPresenter {
         cmd: CommandListId,
         fence: FenceId,
         signal_value: u64,
+        ts_slot: Option<TimestampRecordSlot>,
         src_tex: TextureId,
         width: u32,
         height: u32,
@@ -1217,7 +1452,7 @@ impl NativeSwapchainPresenter {
         } else {
             src_state
         };
-        let mut post = Vec::with_capacity(2);
+        let mut post = Vec::with_capacity(3);
         if src_state != ResourceState::CopySource {
             post.push(Barrier::texture(
                 src_tex,
@@ -1232,6 +1467,13 @@ impl NativeSwapchainPresenter {
             ResourceState::CopyDest,
             ResourceState::Present,
         ));
+        if let Some(ts) = ts_slot {
+            post.push(Barrier::buffer(
+                ts.readback_buf,
+                ts.buf_before,
+                ResourceState::CopyDest,
+            ));
+        }
 
         let copy = TextureCopy {
             src: TextureSubresource::whole(src_tex, TextureAspect::Color),
@@ -1240,9 +1482,25 @@ impl NativeSwapchainPresenter {
         };
 
         self.host.begin_command_list(cmd)?;
+        if let Some(ts) = ts_slot {
+            self.host.reset_queries(
+                cmd,
+                QueryRange::new(ts.heap, ts.first_query, TIMESTAMP_QUERIES_PER_SLOT),
+            )?;
+            self.host.write_timestamp(cmd, ts.heap, ts.first_query)?;
+        }
         self.host.barriers(cmd, &pre)?;
         self.host.copy_texture(cmd, &copy)?;
         self.host.barriers(cmd, &post)?;
+        if let Some(ts) = ts_slot {
+            self.host
+                .write_timestamp(cmd, ts.heap, ts.first_query + 1)?;
+            self.host.resolve_queries(
+                cmd,
+                QueryRange::new(ts.heap, ts.first_query, TIMESTAMP_QUERIES_PER_SLOT),
+                ts.dst_addr,
+            )?;
+        }
         self.host.end_command_list(cmd)?;
         self.host
             .submit(&SubmitDesc::new(&[cmd]).signalling(fence, signal_value))?;
@@ -1487,6 +1745,7 @@ impl NativeSwapchainPresenter {
         cmd: CommandListId,
         fence: FenceId,
         signal_value: u64,
+        ts_slot: Option<TimestampRecordSlot>,
         src_tex: TextureId,
         src_w: u32,
         src_h: u32,
@@ -1554,6 +1813,13 @@ impl NativeSwapchainPresenter {
         };
 
         self.host.begin_command_list(cmd)?;
+        if let Some(ts) = ts_slot {
+            self.host.reset_queries(
+                cmd,
+                QueryRange::new(ts.heap, ts.first_query, TIMESTAMP_QUERIES_PER_SLOT),
+            )?;
+            self.host.write_timestamp(cmd, ts.heap, ts.first_query)?;
+        }
 
         if let Some((st_tex, st_state)) = staging_info {
             let mut pre = Vec::with_capacity(3);
@@ -1646,7 +1912,7 @@ impl NativeSwapchainPresenter {
         self.host.draw(cmd, DrawArgs::new(3))?;
         self.host.end_render_pass(cmd)?;
 
-        let mut post = Vec::with_capacity(2);
+        let mut post = Vec::with_capacity(3);
         if staging_info.is_none() && src_state != ResourceState::ShaderResource {
             post.push(Barrier::texture(
                 src_tex,
@@ -1661,7 +1927,23 @@ impl NativeSwapchainPresenter {
             ResourceState::RenderTarget,
             ResourceState::Present,
         ));
+        if let Some(ts) = ts_slot {
+            post.push(Barrier::buffer(
+                ts.readback_buf,
+                ts.buf_before,
+                ResourceState::CopyDest,
+            ));
+        }
         self.host.barriers(cmd, &post)?;
+        if let Some(ts) = ts_slot {
+            self.host
+                .write_timestamp(cmd, ts.heap, ts.first_query + 1)?;
+            self.host.resolve_queries(
+                cmd,
+                QueryRange::new(ts.heap, ts.first_query, TIMESTAMP_QUERIES_PER_SLOT),
+                ts.dst_addr,
+            )?;
+        }
         self.host.end_command_list(cmd)?;
         self.host
             .submit(&SubmitDesc::new(&[cmd]).signalling(fence, signal_value))?;
@@ -1685,6 +1967,9 @@ impl Drop for NativeSwapchainPresenter {
         if let Some(blit) = inner.blit.take() {
             blit.destroy(&self.host);
         }
+        if let Some(ts) = inner.timestamps.take() {
+            ts.destroy(&self.host);
+        }
         inner.cmd_ring.destroy_all(&self.host);
         self.host.destroy_swapchain(inner.swapchain);
     }
@@ -1693,7 +1978,7 @@ impl Drop for NativeSwapchainPresenter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::process::Command;
     use std::sync::atomic::AtomicU32;
 
@@ -1701,6 +1986,25 @@ mod tests {
     use gantry_host_api::mock::MockHost;
     use gantry_host_api::swapchain::AcquiredImage;
     use gantry_host_api::{BufferId, ComputePipelineId, FenceId, QueryHeapId, TilePoolId};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RecordedQueryOp {
+        Reset {
+            heap: QueryHeapId,
+            first: u32,
+            count: u32,
+        },
+        WriteTimestamp {
+            heap: QueryHeapId,
+            index: u32,
+        },
+        Resolve {
+            heap: QueryHeapId,
+            first: u32,
+            count: u32,
+            destination: GpuAddress,
+        },
+    }
 
     /// Test stub wrapping [`MockHost`] with a working single-plane swapchain and call counters.
     struct StubSwapchainHost {
@@ -1716,6 +2020,12 @@ mod tests {
         present_calls: AtomicU32,
         resize_calls: AtomicU32,
         destroy_swapchain_calls: AtomicU32,
+        create_query_heap_calls: AtomicU32,
+        reset_queries_calls: AtomicU32,
+        write_timestamp_calls: AtomicU32,
+        resolve_queries_calls: AtomicU32,
+        live_buffers: AtomicU32,
+        live_query_heaps: AtomicU32,
         live_views: AtomicU32,
         live_pipelines: AtomicU32,
         live_root_sigs: AtomicU32,
@@ -1730,6 +2040,8 @@ mod tests {
         next_present_suboptimal: AtomicBool,
         next_present_error: AtomicBool,
         fail_next_view_create: AtomicBool,
+        fail_create_query_heap: AtomicBool,
+        fail_create_buffer: AtomicBool,
         reject_srgb_reinterpret_view: AtomicBool,
         created_view_formats: Mutex<Vec<Format>>,
         created_texture_formats: Mutex<Vec<Format>>,
@@ -1746,12 +2058,29 @@ mod tests {
         next_sc_idx: u32,
         swapchains: HashMap<u32, StubSwapchain>,
         max_images: u32,
+        next_qh_idx: u32,
+        query_heaps: HashMap<u32, QueryHeapDesc>,
+        buffers: HashMap<BufferId, (GpuAddress, u64)>,
+        in_render_pass: HashMap<CommandListId, bool>,
+        recorded_query_ops: Vec<RecordedQueryOp>,
+        pending_timestamp_pairs: VecDeque<(u64, u64)>,
+        submitted_signals: Vec<(FenceId, u64)>,
     }
 
     impl StubSwapchainHost {
         fn new(single_plane_swapchain: bool) -> Arc<Self> {
+            Self::with_timestamps(single_plane_swapchain, false, 0)
+        }
+
+        fn with_timestamps(
+            single_plane_swapchain: bool,
+            timestamps: bool,
+            timestamp_frequency: u64,
+        ) -> Arc<Self> {
             let mut features = Features::default();
             features.single_plane_swapchain = single_plane_swapchain;
+            features.timestamps = timestamps;
+            features.timestamp_frequency = timestamp_frequency;
             Arc::new(Self {
                 mock: MockHost::new(),
                 features,
@@ -1759,6 +2088,13 @@ mod tests {
                     next_sc_idx: 1,
                     swapchains: HashMap::new(),
                     max_images: 4,
+                    next_qh_idx: 1,
+                    query_heaps: HashMap::new(),
+                    buffers: HashMap::new(),
+                    in_render_pass: HashMap::new(),
+                    recorded_query_ops: Vec::new(),
+                    pending_timestamp_pairs: VecDeque::new(),
+                    submitted_signals: Vec::new(),
                 }),
                 map_calls: AtomicU32::new(0),
                 wait_fence_calls: AtomicU32::new(0),
@@ -1769,6 +2105,12 @@ mod tests {
                 present_calls: AtomicU32::new(0),
                 resize_calls: AtomicU32::new(0),
                 destroy_swapchain_calls: AtomicU32::new(0),
+                create_query_heap_calls: AtomicU32::new(0),
+                reset_queries_calls: AtomicU32::new(0),
+                write_timestamp_calls: AtomicU32::new(0),
+                resolve_queries_calls: AtomicU32::new(0),
+                live_buffers: AtomicU32::new(0),
+                live_query_heaps: AtomicU32::new(0),
                 live_views: AtomicU32::new(0),
                 live_pipelines: AtomicU32::new(0),
                 live_root_sigs: AtomicU32::new(0),
@@ -1783,6 +2125,8 @@ mod tests {
                 next_present_suboptimal: AtomicBool::new(false),
                 next_present_error: AtomicBool::new(false),
                 fail_next_view_create: AtomicBool::new(false),
+                fail_create_query_heap: AtomicBool::new(false),
+                fail_create_buffer: AtomicBool::new(false),
                 reject_srgb_reinterpret_view: AtomicBool::new(false),
                 created_view_formats: Mutex::new(Vec::new()),
                 created_texture_formats: Mutex::new(Vec::new()),
@@ -1831,9 +2175,30 @@ mod tests {
             &self,
             desc: &gantry_host_api::resource::BufferDesc,
         ) -> GpuResult<BufferId> {
-            self.mock.create_buffer(desc)
+            if self.fail_create_buffer.load(Ordering::Acquire) {
+                return Err(GpuError::OutOfMemory);
+            }
+            let id = self.mock.create_buffer(desc)?;
+            let addr = self.mock.buffer_address(id)?;
+            self.live_buffers.fetch_add(1, Ordering::AcqRel);
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .buffers
+                .insert(id, (addr, desc.size));
+            Ok(id)
         }
         fn destroy_buffer(&self, buffer: BufferId) {
+            if self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .buffers
+                .remove(&buffer)
+                .is_some()
+            {
+                self.live_buffers.fetch_sub(1, Ordering::AcqRel);
+            }
             self.mock.destroy_buffer(buffer);
         }
         fn buffer_desc(
@@ -1964,12 +2329,22 @@ mod tests {
             self.mock.destroy_command_list(list);
         }
         fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .in_render_pass
+                .insert(list, false);
             self.mock.begin_command_list(list)
         }
         fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
             self.mock.end_command_list(list)
         }
         fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .in_render_pass
+                .insert(list, false);
             self.mock.reset_command_list(list)
         }
         fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
@@ -2022,9 +2397,19 @@ mod tests {
             list: CommandListId,
             desc: &RenderPassDesc<'_>,
         ) -> GpuResult<()> {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .in_render_pass
+                .insert(list, true);
             self.mock.begin_render_pass(list, desc)
         }
         fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .in_render_pass
+                .insert(list, false);
             self.mock.end_render_pass(list)
         }
         fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
@@ -2138,7 +2523,15 @@ mod tests {
             self.mock.fence_value(fence)
         }
         fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
-            self.mock.submit(desc)
+            self.mock.submit(desc)?;
+            if let Some(signal) = desc.signal {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .submitted_signals
+                    .push((signal.fence, signal.value));
+            }
+            Ok(())
         }
         fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
             self.wait_fence_calls.fetch_add(1, Ordering::AcqRel);
@@ -2281,7 +2674,138 @@ mod tests {
             &self,
             desc: &gantry_host_api::query::QueryHeapDesc,
         ) -> GpuResult<QueryHeapId> {
-            self.mock.create_query_heap(desc)
+            self.create_query_heap_calls.fetch_add(1, Ordering::AcqRel);
+            if self.fail_create_query_heap.load(Ordering::Acquire) {
+                return Err(GpuError::OutOfMemory);
+            }
+            if desc.kind == QueryKind::Timestamp && !self.features.timestamps {
+                return Err(GpuError::Unsupported("timestamps"));
+            }
+            if desc.count == 0 {
+                return Err(GpuError::InvalidArgument("empty query heap"));
+            }
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let idx = st.next_qh_idx;
+            st.next_qh_idx += 1;
+            st.query_heaps.insert(idx, *desc);
+            self.live_query_heaps.fetch_add(1, Ordering::AcqRel);
+            Ok(QueryHeapId::new(idx, 0))
+        }
+        fn destroy_query_heap(&self, heap: QueryHeapId) {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.query_heaps.remove(&heap.index()).is_some() {
+                self.live_query_heaps.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        fn reset_queries(&self, list: CommandListId, range: QueryRange) -> GpuResult<()> {
+            self.reset_queries_calls.fetch_add(1, Ordering::AcqRel);
+            if !self.features.timestamps {
+                return Err(GpuError::Unsupported("queries"));
+            }
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if *st.in_render_pass.get(&list).unwrap_or(&false) {
+                return Err(GpuError::InvalidArgument(
+                    "query reset inside a render pass",
+                ));
+            }
+            let desc = *st
+                .query_heaps
+                .get(&range.heap.index())
+                .ok_or(GpuError::InvalidHandle)?;
+            if range.end() > desc.count {
+                return Err(GpuError::OutOfRange);
+            }
+            st.recorded_query_ops.push(RecordedQueryOp::Reset {
+                heap: range.heap,
+                first: range.first,
+                count: range.count,
+            });
+            Ok(())
+        }
+        fn write_timestamp(
+            &self,
+            _list: CommandListId,
+            heap: QueryHeapId,
+            index: u32,
+        ) -> GpuResult<()> {
+            self.write_timestamp_calls.fetch_add(1, Ordering::AcqRel);
+            if !self.features.timestamps {
+                return Err(GpuError::Unsupported("timestamps"));
+            }
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let desc = *st
+                .query_heaps
+                .get(&heap.index())
+                .ok_or(GpuError::InvalidHandle)?;
+            if desc.kind != QueryKind::Timestamp {
+                return Err(GpuError::InvalidArgument(
+                    "query heap is not a timestamp heap",
+                ));
+            }
+            if index >= desc.count {
+                return Err(GpuError::OutOfRange);
+            }
+            st.recorded_query_ops
+                .push(RecordedQueryOp::WriteTimestamp { heap, index });
+            Ok(())
+        }
+        fn resolve_queries(
+            &self,
+            list: CommandListId,
+            range: QueryRange,
+            destination: GpuAddress,
+        ) -> GpuResult<()> {
+            self.resolve_queries_calls.fetch_add(1, Ordering::AcqRel);
+            if !self.features.timestamps {
+                return Err(GpuError::Unsupported("queries"));
+            }
+            if destination % QueryRange::RESULT_BYTES != 0 {
+                return Err(GpuError::InvalidArgument(
+                    "query resolve destination alignment",
+                ));
+            }
+            let (target_buf, target_offset, pair) = {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if *st.in_render_pass.get(&list).unwrap_or(&false) {
+                    return Err(GpuError::InvalidArgument(
+                        "query resolve inside a render pass",
+                    ));
+                }
+                let desc = *st
+                    .query_heaps
+                    .get(&range.heap.index())
+                    .ok_or(GpuError::InvalidHandle)?;
+                if range.end() > desc.count {
+                    return Err(GpuError::OutOfRange);
+                }
+                let found = st.buffers.iter().find_map(|(&id, &(base, size))| {
+                    if destination >= base && destination + range.resolved_bytes() <= base + size {
+                        Some((id, destination - base))
+                    } else {
+                        None
+                    }
+                });
+                let (buf_id, offset) =
+                    found.ok_or(GpuError::InvalidArgument("address is not in a buffer"))?;
+                st.recorded_query_ops.push(RecordedQueryOp::Resolve {
+                    heap: range.heap,
+                    first: range.first,
+                    count: range.count,
+                    destination,
+                });
+                let pair = st.pending_timestamp_pairs.pop_front();
+                (buf_id, offset, pair)
+            };
+            if let Some((t0, t1)) = pair {
+                let mut bytes = [0u8; 16];
+                bytes[0..8].copy_from_slice(&t0.to_le_bytes());
+                bytes[8..16].copy_from_slice(&t1.to_le_bytes());
+                let mut mapped = self.mock.map_buffer(target_buf, target_offset, 16)?;
+                let write_res = mapped.write(0, &bytes);
+                self.mock.unmap_buffer(mapped);
+                write_res?;
+            }
+            Ok(())
         }
         fn create_tile_pool(
             &self,
@@ -3168,5 +3692,377 @@ mod tests {
         ring.destroy_all(&host);
         assert_eq!(manual.live_cmd_lists.load(Ordering::Acquire), 0);
         assert_eq!(manual.live_fences.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn timestamp_delta_to_ms_handles_normal_and_edge_cases() {
+        // 1 GHz clock: 1_500_000 ticks = 1.5 ms.
+        let ms = timestamp_delta_to_ms(1_000, 1_501_000, 1_000_000_000).unwrap();
+        assert!((ms - 1.5).abs() < 1e-6);
+
+        // Sub-millisecond delta at 1 GHz: 250_000 ticks = 0.25 ms.
+        let ms = timestamp_delta_to_ms(0, 250_000, 1_000_000_000).unwrap();
+        assert!((ms - 0.25).abs() < 1e-6);
+
+        // 25 MHz GPU clock: 250_000 ticks = 10.0 ms.
+        let ms = timestamp_delta_to_ms(500_000, 750_000, 25_000_000).unwrap();
+        assert!((ms - 10.0).abs() < 1e-5);
+
+        // Zero delta (instantaneous / coarse clock): valid 0.0 ms.
+        assert_eq!(timestamp_delta_to_ms(42, 42, 1_000_000_000), Some(0.0));
+
+        // Zero frequency -> None.
+        assert_eq!(timestamp_delta_to_ms(100, 200, 0), None);
+
+        // Reversed / wrapped ticks (t_end < t_start) -> None.
+        assert_eq!(timestamp_delta_to_ms(200, 100, 1_000_000_000), None);
+        assert_eq!(
+            timestamp_delta_to_ms(u64::MAX - 10, 50, 1_000_000_000),
+            None
+        );
+
+        // Large non-wrapped delta stays finite.
+        let huge = timestamp_delta_to_ms(0, u64::MAX, 1_000_000_000).unwrap();
+        assert!(huge.is_finite() && huge > 0.0);
+    }
+
+    #[test]
+    fn timestamps_disabled_or_zero_frequency_makes_zero_query_calls() {
+        for (ts_flag, freq) in [(false, 0), (false, 1_000_000_000), (true, 0)] {
+            let host = StubSwapchainHost::with_timestamps(true, ts_flag, freq);
+            let presenter = NativeSwapchainPresenter::new(
+                host.clone(),
+                SurfaceTarget::win32(0x1000, 0x2000),
+                1280,
+                720,
+                PresentMode::Fifo,
+            )
+            .expect("create presenter");
+
+            assert_eq!(presenter.last_gpu_frame_ms(), None);
+            assert_eq!(host.create_query_heap_calls.load(Ordering::Acquire), 0);
+            assert_eq!(host.live_buffers.load(Ordering::Acquire), 0);
+
+            // Direct copy path.
+            let src_copy = make_src_tex(&host, 1280, 720, Format::B8G8R8A8Unorm, true);
+            presenter
+                .present_texture(
+                    src_copy,
+                    1280,
+                    720,
+                    Format::B8G8R8A8Unorm,
+                    ResourceState::Common,
+                )
+                .expect("direct copy present");
+
+            // Fullscreen blit path.
+            let src_blit = make_src_tex(&host, 1920, 1080, Format::R8G8B8A8Unorm, true);
+            presenter
+                .present_texture(
+                    src_blit,
+                    1920,
+                    1080,
+                    Format::R8G8B8A8Unorm,
+                    ResourceState::Common,
+                )
+                .expect("blit present");
+
+            assert_eq!(presenter.last_gpu_frame_ms(), None);
+            assert_eq!(host.create_query_heap_calls.load(Ordering::Acquire), 0);
+            assert_eq!(host.reset_queries_calls.load(Ordering::Acquire), 0);
+            assert_eq!(host.write_timestamp_calls.load(Ordering::Acquire), 0);
+            assert_eq!(host.resolve_queries_calls.load(Ordering::Acquire), 0);
+            assert_eq!(host.map_calls.load(Ordering::Acquire), 0);
+            assert_eq!(host.wait_fence_calls.load(Ordering::Acquire), 0);
+
+            host.destroy_texture(src_copy);
+            host.destroy_texture(src_blit);
+            drop(presenter);
+            assert_eq!(host.live_query_heaps.load(Ordering::Acquire), 0);
+            assert_eq!(host.live_buffers.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn timestamp_allocation_failure_degrades_cleanly_without_leaks() {
+        // 1) Query heap creation fails -> zero errors, zero buffer allocations, None.
+        let host = StubSwapchainHost::with_timestamps(true, true, 1_000_000_000);
+        host.fail_create_query_heap.store(true, Ordering::Release);
+        let presenter = NativeSwapchainPresenter::new(
+            host.clone(),
+            SurfaceTarget::win32(0x1000, 0x2000),
+            1280,
+            720,
+            PresentMode::Fifo,
+        )
+        .expect("presenter degrades cleanly on query heap failure");
+        assert_eq!(host.live_query_heaps.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_buffers.load(Ordering::Acquire), 0);
+        let src = make_src_tex(&host, 1280, 720, Format::B8G8R8A8Unorm, true);
+        presenter
+            .present_texture(src, 1280, 720, Format::B8G8R8A8Unorm, ResourceState::Common)
+            .expect("present succeeds");
+        assert_eq!(presenter.last_gpu_frame_ms(), None);
+        assert_eq!(host.reset_queries_calls.load(Ordering::Acquire), 0);
+        host.destroy_texture(src);
+        drop(presenter);
+
+        // 2) Readback buffer creation fails -> query heap is destroyed immediately, None.
+        let host2 = StubSwapchainHost::with_timestamps(true, true, 1_000_000_000);
+        host2.fail_create_buffer.store(true, Ordering::Release);
+        let presenter2 = NativeSwapchainPresenter::new(
+            host2.clone(),
+            SurfaceTarget::win32(0x1000, 0x2000),
+            1280,
+            720,
+            PresentMode::Fifo,
+        )
+        .expect("presenter degrades cleanly on readback buffer failure");
+        assert_eq!(host2.create_query_heap_calls.load(Ordering::Acquire), 1);
+        assert_eq!(host2.live_query_heaps.load(Ordering::Acquire), 0);
+        assert_eq!(host2.live_buffers.load(Ordering::Acquire), 0);
+        assert_eq!(presenter2.last_gpu_frame_ms(), None);
+        drop(presenter2);
+    }
+
+    #[test]
+    fn timestamps_enabled_records_both_paths_and_harvests_asynchronously_without_waits() {
+        let host = StubSwapchainHost::with_timestamps(true, true, 1_000_000_000);
+        *host.manual_fences.lock().unwrap() = Some(HashMap::new());
+        {
+            let mut st = host.state.lock().unwrap();
+            // Frame 0 (slot 0, direct copy): 2.5 ms.
+            st.pending_timestamp_pairs
+                .push_back((10_000_000, 12_500_000));
+            // Frame 1 (slot 1, blit): reversed/wrapped -> must be ignored without corrupting sample.
+            st.pending_timestamp_pairs.push_back((50_000, 10_000));
+            // Frame 2 (slot 2, direct copy): 4.25 ms.
+            st.pending_timestamp_pairs
+                .push_back((20_000_000, 24_250_000));
+        }
+
+        let presenter = NativeSwapchainPresenter::new(
+            host.clone(),
+            SurfaceTarget::win32(0x1000, 0x2000),
+            1280,
+            720,
+            PresentMode::Mailbox,
+        )
+        .expect("create presenter with timestamps");
+        assert_eq!(host.create_query_heap_calls.load(Ordering::Acquire), 1);
+        assert_eq!(host.live_query_heaps.load(Ordering::Acquire), 1);
+        assert_eq!(host.live_buffers.load(Ordering::Acquire), 1);
+        assert_eq!(presenter.last_gpu_frame_ms(), None);
+
+        let src_copy = make_src_tex(&host, 1280, 720, Format::B8G8R8A8Unorm, true);
+        let src_blit = make_src_tex(&host, 1920, 1080, Format::R8G8B8A8Unorm, true);
+
+        // Frame 0 (slot 0, direct copy fast path): fence NOT signaled -> no map, still None.
+        presenter
+            .present_texture(
+                src_copy,
+                1280,
+                720,
+                Format::B8G8R8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("frame 0 direct copy");
+        assert_eq!(host.copy_texture_calls.load(Ordering::Acquire), 1);
+        assert_eq!(host.draw_calls.load(Ordering::Acquire), 0);
+        assert_eq!(host.reset_queries_calls.load(Ordering::Acquire), 1);
+        assert_eq!(host.write_timestamp_calls.load(Ordering::Acquire), 2);
+        assert_eq!(host.resolve_queries_calls.load(Ordering::Acquire), 1);
+        assert_eq!(host.map_calls.load(Ordering::Acquire), 0);
+        assert_eq!(host.wait_fence_calls.load(Ordering::Acquire), 0);
+        assert_eq!(host.wait_idle_calls.load(Ordering::Acquire), 0);
+        assert_eq!(presenter.last_gpu_frame_ms(), None);
+
+        // Frame 1 (slot 1, fullscreen textured blit path): slot 0 still in flight -> no map yet.
+        presenter
+            .present_texture(
+                src_blit,
+                1920,
+                1080,
+                Format::R8G8B8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("frame 1 blit");
+        assert_eq!(host.draw_calls.load(Ordering::Acquire), 1);
+        assert_eq!(host.reset_queries_calls.load(Ordering::Acquire), 2);
+        assert_eq!(host.write_timestamp_calls.load(Ordering::Acquire), 4);
+        assert_eq!(host.resolve_queries_calls.load(Ordering::Acquire), 2);
+        assert_eq!(host.map_calls.load(Ordering::Acquire), 0);
+        assert_eq!(host.wait_fence_calls.load(Ordering::Acquire), 0);
+        assert_eq!(presenter.last_gpu_frame_ms(), None);
+
+        // Verify exact recorded query sequence and slot offsets for slots 0 & 1.
+        {
+            let st = host.state.lock().unwrap();
+            assert_eq!(st.recorded_query_ops.len(), 8);
+            match (
+                st.recorded_query_ops[0],
+                st.recorded_query_ops[1],
+                st.recorded_query_ops[2],
+                st.recorded_query_ops[3],
+            ) {
+                (
+                    RecordedQueryOp::Reset {
+                        heap: h0,
+                        first: 0,
+                        count: 2,
+                    },
+                    RecordedQueryOp::WriteTimestamp { heap: h1, index: 0 },
+                    RecordedQueryOp::WriteTimestamp { heap: h2, index: 1 },
+                    RecordedQueryOp::Resolve {
+                        heap: h3,
+                        first: 0,
+                        count: 2,
+                        destination: addr0,
+                    },
+                ) => {
+                    assert_eq!(h0, h1);
+                    assert_eq!(h0, h2);
+                    assert_eq!(h0, h3);
+                    assert_eq!(addr0 % 8, 0);
+                    match (
+                        st.recorded_query_ops[4],
+                        st.recorded_query_ops[5],
+                        st.recorded_query_ops[6],
+                        st.recorded_query_ops[7],
+                    ) {
+                        (
+                            RecordedQueryOp::Reset {
+                                first: 2, count: 2, ..
+                            },
+                            RecordedQueryOp::WriteTimestamp { index: 2, .. },
+                            RecordedQueryOp::WriteTimestamp { index: 3, .. },
+                            RecordedQueryOp::Resolve {
+                                first: 2,
+                                count: 2,
+                                destination: addr1,
+                                ..
+                            },
+                        ) => {
+                            assert_eq!(addr1, addr0 + 16);
+                        }
+                        other => panic!("unexpected slot 1 query ops: {other:?}"),
+                    }
+                }
+                other => panic!("unexpected slot 0 query ops: {other:?}"),
+            }
+        }
+
+        // Complete frame 0's fence (slot 0), leaving slot 1 in flight.
+        let sig0 = host.state.lock().unwrap().submitted_signals[0];
+        host.manual_fences
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .insert(sig0.0, sig0.1);
+
+        // Frame 2 (slot 2): harvests retired slot 0 -> 2.5 ms, with zero synchronous waits.
+        presenter
+            .present_texture(
+                src_copy,
+                1280,
+                720,
+                Format::B8G8R8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("frame 2 direct copy");
+        assert_eq!(host.map_calls.load(Ordering::Acquire), 1);
+        assert_eq!(host.wait_fence_calls.load(Ordering::Acquire), 0);
+        assert_eq!(host.wait_idle_calls.load(Ordering::Acquire), 0);
+        let ms = presenter.last_gpu_frame_ms().expect("slot 0 harvested");
+        assert!((ms - 2.5).abs() < 1e-5, "expected 2.5 ms, got {ms}");
+
+        // Frame 3 (overflow): re-submit slot 0 first so all 3 ring slots are in flight, then present
+        // a 4th frame which must take overflow with zero query calls.
+        presenter
+            .present_texture(
+                src_copy,
+                1280,
+                720,
+                Format::B8G8R8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("frame 3 reuses slot 0");
+        let resets_before_overflow = host.reset_queries_calls.load(Ordering::Acquire);
+        presenter
+            .present_texture(
+                src_copy,
+                1280,
+                720,
+                Format::B8G8R8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("frame 4 uses overflow slot");
+        assert_eq!(
+            host.reset_queries_calls.load(Ordering::Acquire),
+            resets_before_overflow,
+            "overflow slot must not emit timestamp queries"
+        );
+
+        // Complete slot 1 (which wrote reversed ticks) and slot 2 (4.25 ms):
+        // harvesting oldest-to-newest ignores slot 1's invalid delta and publishes slot 2's 4.25 ms.
+        let (sig1, sig2) = {
+            let st = host.state.lock().unwrap();
+            (st.submitted_signals[1], st.submitted_signals[2])
+        };
+        {
+            let mut mf = host.manual_fences.lock().unwrap();
+            let map = mf.as_mut().unwrap();
+            map.insert(sig1.0, sig1.1);
+        }
+        presenter
+            .present_texture(
+                src_blit,
+                1920,
+                1080,
+                Format::R8G8B8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("frame 5 harvests invalid slot 1");
+        let preserved = presenter
+            .last_gpu_frame_ms()
+            .expect("invalid reversed delta must preserve prior valid sample");
+        assert!(
+            (preserved - 2.5).abs() < 1e-5,
+            "expected preserved 2.5 ms, got {preserved}"
+        );
+
+        {
+            let mut mf = host.manual_fences.lock().unwrap();
+            let map = mf.as_mut().unwrap();
+            map.insert(sig2.0, sig2.1);
+        }
+        presenter
+            .present_texture(
+                src_copy,
+                1280,
+                720,
+                Format::B8G8R8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("frame 6 harvests slot 2");
+        let updated = presenter.last_gpu_frame_ms().expect("slot 2 harvested");
+        assert!(
+            (updated - 4.25).abs() < 1e-5,
+            "expected 4.25 ms, got {updated}"
+        );
+        assert_eq!(host.wait_fence_calls.load(Ordering::Acquire), 0);
+        assert_eq!(host.wait_idle_calls.load(Ordering::Acquire), 0);
+
+        host.destroy_texture(src_copy);
+        host.destroy_texture(src_blit);
+        drop(presenter);
+
+        // Zero leaked host handles after Drop.
+        assert_eq!(host.live_query_heaps.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_buffers.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_cmd_lists.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_fences.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_swapchains.load(Ordering::Acquire), 0);
     }
 }
