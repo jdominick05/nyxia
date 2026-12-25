@@ -886,3 +886,532 @@ fn corrupt_destination_file_is_replaced_on_commit_while_foreign_is_refused() {
         close_provider_and_user(u, p);
     }
 }
+
+#[test]
+fn browse_gamesave_root_empty_missing_populated_and_corrupt_files() {
+    let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = TestDir::new("browse-root");
+
+    // 1. Missing root returns empty inventory with full quota.
+    let missing = base.path().join("does-not-exist");
+    let inv_missing = browse_gamesave_root(&missing).expect("missing root ok");
+    assert!(inv_missing.is_empty());
+    assert_eq!(inv_missing.used_bytes, 0);
+    assert_eq!(inv_missing.quota_bytes, XGAMESAVE_DEFAULT_QUOTA_BYTES);
+    assert_eq!(
+        inv_missing.remaining_quota_bytes,
+        XGAMESAVE_DEFAULT_QUOTA_BYTES
+    );
+    assert_eq!(inv_missing.skipped_files, 0);
+    assert_eq!(inv_missing.total_containers(), 0);
+    assert_eq!(inv_missing.total_blobs(), 0);
+
+    // 2. Non-directory root fails closed with privacy-safe error.
+    let not_a_dir = base.path().join("secret-user-marker-file");
+    fs::write(&not_a_dir, b"file").unwrap();
+    let err = browse_gamesave_root(&not_a_dir).unwrap_err();
+    assert_eq!(err, GameSaveBrowseError::NotADirectory);
+    assert!(!err.to_string().contains("secret-user-marker-file"));
+
+    // 3. Populate two partitions via the real XGameSave provider.
+    let root = base.path().join("gamesave");
+    fs::create_dir_all(&root).unwrap();
+    let scid_a = "00000000-0000-0000-0000-00000000000a";
+    let scid_b = "00000000-0000-0000-0000-00000000000b";
+    let xuid_a = 0x0009_0000_0000_0001u64;
+    let xuid_b = 0x0009_0000_0000_0002u64;
+
+    {
+        let _g = enter_gamesave_root(Some(root.clone()));
+        let (u1, p1) = open_provider(xuid_a, scid_a);
+        assert_eq!(
+            write_container_update(
+                p1,
+                "profile/slot_1",
+                Some("Main Slot"),
+                &[("header", b"HDR1"), ("payload.bin", &[0xAB; 64])],
+                &[],
+            ),
+            S_OK
+        );
+        assert_eq!(
+            write_container_update(p1, "Save", Some("Upper"), &[("k", b"123")], &[]),
+            S_OK
+        );
+        assert_eq!(
+            write_container_update(p1, "save", Some("Lower"), &[("k", b"4567")], &[]),
+            S_OK
+        );
+        close_provider_and_user(u1, p1);
+
+        let (u2, p2) = open_provider(xuid_b, scid_b);
+        assert_eq!(
+            write_container_update(p2, "settings", Some("Settings"), &[("cfg", b"xyz")], &[]),
+            S_OK
+        );
+        close_provider_and_user(u2, p2);
+    }
+
+    // Inject corrupt .gs inside partition A, misplaced .gs in root, and ignored .tmp.
+    let key_a = SaveKey {
+        scid: scid_a.to_string(),
+        xuid: xuid_a,
+    };
+    let part_a_dir = partition_dir_path(&root, &key_a);
+    fs::write(
+        part_a_dir.join("c_00000000000000000000000000000000.gs"),
+        b"bad",
+    )
+    .unwrap();
+    fs::write(part_a_dir.join(".leftover.tmp"), b"ignored").unwrap();
+    fs::write(root.join("stray.gs"), b"misplaced").unwrap();
+
+    let inv = browse_gamesave_root(&root).expect("browse populated root");
+    assert_eq!(inv.partitions.len(), 2);
+    assert_eq!(inv.total_containers(), 4);
+    assert_eq!(inv.total_blobs(), 5);
+    // 4 + 64 + 3 + 4 + 3 = 78 bytes
+    assert_eq!(inv.used_bytes, 78);
+    assert_eq!(
+        inv.remaining_quota_bytes,
+        XGAMESAVE_DEFAULT_QUOTA_BYTES - 78
+    );
+    // 1 corrupt .gs inside partition A + 1 misplaced stray.gs in root.
+    assert_eq!(inv.skipped_files, 2);
+
+    let pa = &inv.partitions[0];
+    assert_eq!(pa.scid, scid_a);
+    assert_eq!(pa.xuid, xuid_a);
+    assert_eq!(pa.used_bytes, 75);
+    assert_eq!(pa.remaining_quota_bytes, XGAMESAVE_DEFAULT_QUOTA_BYTES - 75);
+    assert_eq!(pa.skipped_files, 1);
+    assert_eq!(pa.containers.len(), 3);
+    assert_eq!(pa.containers[0].name, "Save");
+    assert_eq!(pa.containers[1].name, "profile/slot_1");
+    assert_eq!(pa.containers[1].display_name, "Main Slot");
+    assert_eq!(pa.containers[1].blob_count(), 2);
+    assert_eq!(pa.containers[1].total_size_bytes, 68);
+    assert_eq!(pa.containers[2].name, "save");
+
+    let pb = &inv.partitions[1];
+    assert_eq!(pb.scid, scid_b);
+    assert_eq!(pb.xuid, xuid_b);
+    assert_eq!(pb.used_bytes, 3);
+    assert_eq!(pb.skipped_files, 0);
+}
+
+#[test]
+fn delete_gamesave_container_and_clear_root_validate_identity_and_safety() {
+    let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TestDir::new("browse-delete");
+    let scid = "00000000-0000-0000-0000-0000000000aa";
+    let xuid = 0x0009_0000_0000_0009u64;
+
+    {
+        let _g = enter_gamesave_root(Some(dir.path().to_path_buf()));
+        let (u, p) = open_provider(xuid, scid);
+        assert_eq!(
+            write_container_update(p, "alpha", Some("Alpha"), &[("b", b"aaa")], &[]),
+            S_OK
+        );
+        assert_eq!(
+            write_container_update(p, "beta", Some("Beta"), &[("b", b"bbbb")], &[]),
+            S_OK
+        );
+        close_provider_and_user(u, p);
+    }
+
+    // Invalid SCID and invalid container names fail closed.
+    assert_eq!(
+        delete_gamesave_container(dir.path(), "", xuid, "alpha"),
+        Err(GameSaveBrowseError::InvalidScid)
+    );
+    assert_eq!(
+        delete_gamesave_container(dir.path(), scid, xuid, "../escape"),
+        Err(GameSaveBrowseError::InvalidContainerName)
+    );
+
+    // Delete alpha only.
+    assert_eq!(
+        delete_gamesave_container(dir.path(), scid, xuid, "alpha"),
+        Ok(true)
+    );
+    assert_eq!(
+        delete_gamesave_container(dir.path(), scid, xuid, "alpha"),
+        Ok(false)
+    );
+    let inv = browse_gamesave_root(dir.path()).unwrap();
+    assert_eq!(inv.total_containers(), 1);
+    assert_eq!(inv.partitions[0].containers[0].name, "beta");
+
+    // Corrupt file at hashed container path is refused (never blindly deleted).
+    let key = SaveKey {
+        scid: scid.to_string(),
+        xuid,
+    };
+    let corrupt_target = container_file_path(dir.path(), &key, "corrupt_slot");
+    fs::write(&corrupt_target, b"NOT_NXGSAVE1").unwrap();
+    assert_eq!(
+        delete_gamesave_container(dir.path(), scid, xuid, "corrupt_slot"),
+        Err(GameSaveBrowseError::IdentityMismatch)
+    );
+    assert!(corrupt_target.exists());
+
+    // Add unrelated file and run clear_gamesave_root: only valid NXGSAVE1 beta is removed.
+    let unrelated = dir.path().join("notes.txt");
+    fs::write(&unrelated, b"keep me").unwrap();
+    assert_eq!(clear_gamesave_root(dir.path()), Ok(1));
+    assert!(unrelated.exists());
+    assert!(corrupt_target.exists());
+    let inv_after = browse_gamesave_root(dir.path()).unwrap();
+    assert!(inv_after.is_empty());
+}
+
+#[test]
+fn loose_export_and_import_roundtrip_preserves_metadata_and_bytes() {
+    let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let work = TestDir::new("loose-roundtrip");
+    let src_root = work.path().join("src_gamesave");
+    let export_dir = work.path().join("exported");
+    let dst_root = work.path().join("dst_gamesave");
+
+    let scid1 = "00000000-0000-0000-0000-000000000111";
+    let scid2 = "00000000-0000-0000-0000-000000000222";
+    let xuid1 = 0xDEAD_BEEF_CAFE_0001u64; // > 2^53 to verify lossless u64 JSON encoding
+    let xuid2 = 0x0009_0000_0000_0007u64;
+    let binary_blob: Vec<u8> = (0..=255u8).collect();
+
+    {
+        let _g = enter_gamesave_root(Some(src_root.clone()));
+        let (u1, p1) = open_provider(xuid1, scid1);
+        assert_eq!(
+            write_container_update(
+                p1,
+                "profile/slot_1",
+                Some("Run #1 \"Quoted\" — Café"),
+                &[("bin/data.sav", &binary_blob), ("meta", b"ok")],
+                &[],
+            ),
+            S_OK
+        );
+        assert_eq!(
+            write_container_update(p1, "Save", Some("Case Upper"), &[("v", b"UP")], &[]),
+            S_OK
+        );
+        assert_eq!(
+            write_container_update(p1, "save", Some("Case Lower"), &[("v", b"lo")], &[]),
+            S_OK
+        );
+        // Empty container (0 blobs).
+        assert_eq!(
+            write_container_update(p1, "empty_box", Some("Empty"), &[], &[]),
+            S_OK
+        );
+        close_provider_and_user(u1, p1);
+
+        let (u2, p2) = open_provider(xuid2, scid2);
+        assert_eq!(
+            write_container_update(p2, "config", Some("Config"), &[("opts", b"12345")], &[]),
+            S_OK
+        );
+        close_provider_and_user(u2, p2);
+    }
+
+    let before_inv = browse_gamesave_root(&src_root).expect("browse source");
+    let exported = export_loose_saves(&src_root, &export_dir).expect("export loose saves");
+    assert_eq!(exported.schema_version, LOOSE_EXPORT_SCHEMA_VERSION);
+    assert_eq!(exported.partition_count, 2);
+    assert_eq!(exported.container_count, 5);
+    assert_eq!(exported.blob_count, 5);
+    assert_eq!(exported.total_bytes, 256 + 2 + 2 + 2 + 5);
+    assert_eq!(exported.skipped_files, 0);
+    assert!(export_dir.join(LOOSE_EXPORT_MANIFEST_FILENAME).is_file());
+
+    // Exporting again into a non-empty folder must fail closed.
+    assert_eq!(
+        export_loose_saves(&src_root, &export_dir),
+        Err(GameSaveExportError::DestinationNonEmpty)
+    );
+
+    // Import into a brand-new gamesave root.
+    let imported = import_loose_saves(&export_dir, &dst_root, ImportConflictPolicy::FailIfNonEmpty)
+        .expect("import loose saves");
+    assert_eq!(imported.partition_count, 2);
+    assert_eq!(imported.container_count, 5);
+    assert_eq!(imported.blob_count, 5);
+    assert_eq!(imported.total_bytes, exported.total_bytes);
+    assert!(!imported.backup_created);
+    assert_eq!(imported.backup_dir_name, None);
+
+    // Inventory matches source byte-for-byte including timestamps, display names, and high-bit XUID.
+    let after_inv = browse_gamesave_root(&dst_root).expect("browse imported");
+    assert_eq!(after_inv, before_inv);
+
+    // Verify real XGameSaveProvider reads back exact blob bytes from imported store.
+    {
+        let _g = enter_gamesave_root(Some(dst_root.clone()));
+        let (u1, p1) = open_provider(xuid1, scid1);
+        assert_eq!(
+            read_blob(p1, "profile/slot_1", "bin/data.sav"),
+            Ok(binary_blob)
+        );
+        assert_eq!(read_blob(p1, "profile/slot_1", "meta"), Ok(b"ok".to_vec()));
+        assert_eq!(read_blob(p1, "Save", "v"), Ok(b"UP".to_vec()));
+        assert_eq!(read_blob(p1, "save", "v"), Ok(b"lo".to_vec()));
+        close_provider_and_user(u1, p1);
+
+        let (u2, p2) = open_provider(xuid2, scid2);
+        assert_eq!(read_blob(p2, "config", "opts"), Ok(b"12345".to_vec()));
+        close_provider_and_user(u2, p2);
+    }
+}
+
+#[test]
+fn loose_import_conflict_policies_fail_and_backup_and_replace() {
+    let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let work = TestDir::new("loose-conflicts");
+    let src_v1 = work.path().join("v1");
+    let src_v2 = work.path().join("v2");
+    let exp_v2 = work.path().join("exp_v2");
+    let target = work.path().join("slot_a").join("gamesave");
+
+    let scid = "00000000-0000-0000-0000-000000000333";
+    let xuid = 0x0009_0000_0000_0010u64;
+
+    // Seed target directly with v1 save.
+    {
+        let _g = enter_gamesave_root(Some(target.clone()));
+        let (u, p) = open_provider(xuid, scid);
+        assert_eq!(
+            write_container_update(p, "slot", Some("V1"), &[("state", b"old-v1")], &[]),
+            S_OK
+        );
+        close_provider_and_user(u, p);
+    }
+    let _ = &src_v1;
+
+    // Build and export v2 save.
+    {
+        let _g = enter_gamesave_root(Some(src_v2.clone()));
+        let (u, p) = open_provider(xuid, scid);
+        assert_eq!(
+            write_container_update(p, "slot", Some("V2"), &[("state", b"new-v2-data")], &[]),
+            S_OK
+        );
+        close_provider_and_user(u, p);
+    }
+    export_loose_saves(&src_v2, &exp_v2).expect("export v2");
+
+    // 1. FailIfNonEmpty refuses to clobber target.
+    assert_eq!(
+        import_loose_saves(&exp_v2, &target, ImportConflictPolicy::FailIfNonEmpty),
+        Err(GameSaveExportError::TargetNonEmpty)
+    );
+    let still_v1 = browse_gamesave_root(&target).unwrap();
+    assert_eq!(still_v1.partitions[0].containers[0].display_name, "V1");
+
+    // 2. BackupAndReplace creates timestamped sibling backup and commits v2 atomically.
+    let summary = import_loose_saves(&exp_v2, &target, ImportConflictPolicy::BackupAndReplace)
+        .expect("backup and replace");
+    assert!(summary.backup_created);
+    let backup_name = summary
+        .backup_dir_name
+        .expect("backup sibling basename recorded");
+    assert!(backup_name.starts_with("gamesave.backup-"));
+    assert!(!backup_name.contains('/') && !backup_name.contains('\\'));
+
+    let now_v2 = browse_gamesave_root(&target).unwrap();
+    assert_eq!(now_v2.partitions[0].containers[0].display_name, "V2");
+    assert_eq!(now_v2.used_bytes, b"new-v2-data".len() as u64);
+
+    let backup_dir = target.parent().unwrap().join(&backup_name);
+    let backed_up = browse_gamesave_root(&backup_dir).unwrap();
+    assert_eq!(backed_up.partitions[0].containers[0].display_name, "V1");
+    assert_eq!(backed_up.used_bytes, b"old-v1".len() as u64);
+}
+
+#[test]
+fn loose_import_rejects_malformed_traversal_checksum_and_over_quota() {
+    let work = TestDir::new("loose-rejections");
+    let target = work.path().join("target_slot").join("gamesave");
+
+    // Missing manifest.
+    let empty_src = work.path().join("empty_src");
+    fs::create_dir_all(&empty_src).unwrap();
+    assert_eq!(
+        import_loose_saves(&empty_src, &target, ImportConflictPolicy::FailIfNonEmpty),
+        Err(GameSaveExportError::MissingManifest)
+    );
+
+    let write_case = |name: &str, manifest: &str, payload: Option<(&str, &[u8])>| -> PathBuf {
+        let dir = work.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(LOOSE_EXPORT_MANIFEST_FILENAME), manifest).unwrap();
+        if let Some((rel, bytes)) = payload {
+            let p = dir.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(p, bytes).unwrap();
+        }
+        dir
+    };
+
+    // Malformed JSON & duplicate keys.
+    let bad_json = write_case("bad_json", "{not json", None);
+    assert!(matches!(
+        import_loose_saves(&bad_json, &target, ImportConflictPolicy::FailIfNonEmpty),
+        Err(GameSaveExportError::MalformedManifest { .. })
+    ));
+    let dup_key = write_case(
+        "dup_key",
+        r#"{"schema_version":1,"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[]}"#,
+        None,
+    );
+    assert_eq!(
+        import_loose_saves(&dup_key, &target, ImportConflictPolicy::FailIfNonEmpty),
+        Err(GameSaveExportError::MalformedManifest {
+            reason: "duplicate_json_key"
+        })
+    );
+
+    // Unsupported schema_version.
+    let bad_ver = write_case(
+        "bad_ver",
+        r#"{"schema_version":2,"format":"nyxia-loose-gamesave","partitions":[]}"#,
+        None,
+    );
+    assert_eq!(
+        import_loose_saves(&bad_ver, &target, ImportConflictPolicy::FailIfNonEmpty),
+        Err(GameSaveExportError::UnsupportedSchemaVersion { version: 2 })
+    );
+
+    // Unsupported format.
+    let bad_fmt = write_case(
+        "bad_fmt",
+        r#"{"schema_version":1,"format":"other-tool","partitions":[]}"#,
+        None,
+    );
+    assert_eq!(
+        import_loose_saves(&bad_fmt, &target, ImportConflictPolicy::FailIfNonEmpty),
+        Err(GameSaveExportError::UnsupportedFormat)
+    );
+
+    // Container path traversal rejected.
+    let bad_container = write_case(
+        "bad_container",
+        r#"{"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[{"scid":"scid1","xuid":"0x1","containers":[{"name":"../escape","display_name":"Bad","last_modified_unix_secs":0,"blobs":[]}]}]}"#,
+        None,
+    );
+    assert_eq!(
+        import_loose_saves(
+            &bad_container,
+            &target,
+            ImportConflictPolicy::FailIfNonEmpty
+        ),
+        Err(GameSaveExportError::InvalidContainerName)
+    );
+
+    // Blob name path traversal rejected.
+    let bad_blob_name = write_case(
+        "bad_blob_name",
+        r#"{"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[{"scid":"scid1","xuid":"0x1","containers":[{"name":"slot1","display_name":"S","last_modified_unix_secs":0,"blobs":[{"name":"../secret","size_bytes":2,"file":"payloads/a.bin"}]}]}]}"#,
+        Some(("payloads/a.bin", b"hi")),
+    );
+    assert_eq!(
+        import_loose_saves(
+            &bad_blob_name,
+            &target,
+            ImportConflictPolicy::FailIfNonEmpty
+        ),
+        Err(GameSaveExportError::InvalidBlobName)
+    );
+
+    // Payload file path traversal rejected (and outside file never read).
+    fs::write(work.path().join("outside.bin"), b"secret").unwrap();
+    let bad_payload_path = write_case(
+        "bad_payload_path",
+        r#"{"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[{"scid":"scid1","xuid":"0x1","containers":[{"name":"slot1","display_name":"S","last_modified_unix_secs":0,"blobs":[{"name":"data","size_bytes":6,"file":"../outside.bin"}]}]}]}"#,
+        None,
+    );
+    assert_eq!(
+        import_loose_saves(
+            &bad_payload_path,
+            &target,
+            ImportConflictPolicy::FailIfNonEmpty
+        ),
+        Err(GameSaveExportError::UnsafePayloadPath)
+    );
+
+    // Payload size mismatch rejected.
+    let bad_size = write_case(
+        "bad_size",
+        r#"{"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[{"scid":"scid1","xuid":"0x1","containers":[{"name":"slot1","display_name":"S","last_modified_unix_secs":0,"blobs":[{"name":"data","size_bytes":99,"file":"payloads/a.bin"}]}]}]}"#,
+        Some(("payloads/a.bin", b"short")),
+    );
+    assert_eq!(
+        import_loose_saves(&bad_size, &target, ImportConflictPolicy::FailIfNonEmpty),
+        Err(GameSaveExportError::PayloadSizeMismatch)
+    );
+
+    // Payload SHA-256 mismatch rejected.
+    let bad_sha = write_case(
+        "bad_sha",
+        r#"{"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[{"scid":"scid1","xuid":"0x1","containers":[{"name":"slot1","display_name":"S","last_modified_unix_secs":0,"blobs":[{"name":"data","size_bytes":5,"sha256":"0000000000000000000000000000000000000000000000000000000000000000","file":"payloads/a.bin"}]}]}]}"#,
+        Some(("payloads/a.bin", b"hello")),
+    );
+    assert_eq!(
+        import_loose_saves(&bad_sha, &target, ImportConflictPolicy::FailIfNonEmpty),
+        Err(GameSaveExportError::PayloadChecksumMismatch)
+    );
+
+    // Over-quota rejected before any payload read or target write.
+    let over_quota_bytes = XGAMESAVE_DEFAULT_QUOTA_BYTES + 1;
+    let over_quota_manifest = format!(
+        r#"{{"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[{{"scid":"scid1","xuid":"0x1","containers":[{{"name":"slot1","display_name":"Big","last_modified_unix_secs":0,"blobs":[{{"name":"huge","size_bytes":{over_quota_bytes},"file":"payloads/a.bin"}}]}}]}}]}}"#
+    );
+    let over_quota = write_case("over_quota", &over_quota_manifest, None);
+    assert_eq!(
+        import_loose_saves(&over_quota, &target, ImportConflictPolicy::FailIfNonEmpty),
+        Err(GameSaveExportError::ContainerQuotaExceeded)
+    );
+
+    // Partition and total quotas across multiple containers/partitions rejected before disk reads.
+    let half_plus = (XGAMESAVE_DEFAULT_QUOTA_BYTES / 2) + 1024;
+    let partition_over_manifest = format!(
+        r#"{{"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[{{"scid":"scid1","xuid":"0x1","containers":[{{"name":"c1","display_name":"C1","last_modified_unix_secs":0,"blobs":[{{"name":"b1","size_bytes":{half_plus},"file":"payloads/b1.bin"}}]}},{{"name":"c2","display_name":"C2","last_modified_unix_secs":0,"blobs":[{{"name":"b2","size_bytes":{half_plus},"file":"payloads/b2.bin"}}]}}]}}]}}"#
+    );
+    let partition_over = write_case("partition_over", &partition_over_manifest, None);
+    assert_eq!(
+        import_loose_saves(
+            &partition_over,
+            &target,
+            ImportConflictPolicy::FailIfNonEmpty
+        ),
+        Err(GameSaveExportError::PartitionQuotaExceeded)
+    );
+
+    let total_over_manifest = format!(
+        r#"{{"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[{{"scid":"scid1","xuid":"0x1","containers":[{{"name":"c1","display_name":"C1","last_modified_unix_secs":0,"blobs":[{{"name":"b1","size_bytes":{half_plus},"file":"payloads/b1.bin"}}]}}]}},{{"scid":"scid2","xuid":"0x2","containers":[{{"name":"c2","display_name":"C2","last_modified_unix_secs":0,"blobs":[{{"name":"b2","size_bytes":{half_plus},"file":"payloads/b2.bin"}}]}}]}}]}}"#
+    );
+    let total_over = write_case("total_over", &total_over_manifest, None);
+    assert_eq!(
+        import_loose_saves(&total_over, &target, ImportConflictPolicy::FailIfNonEmpty),
+        Err(GameSaveExportError::TotalQuotaExceeded)
+    );
+
+    // Confirm none of the rejected imports created or touched the target directory.
+    assert!(!target.exists());
+
+    // Privacy check: error display strings never contain host temp path components.
+    let marker_str = work.path().to_string_lossy();
+    let sample_err = import_loose_saves(
+        &bad_payload_path,
+        &target,
+        ImportConflictPolicy::FailIfNonEmpty,
+    )
+    .unwrap_err();
+    let msg = format!("{sample_err} | {sample_err:?}");
+    assert!(!msg.contains(marker_str.as_ref()));
+    assert!(!msg.contains("loose-rejections"));
+}

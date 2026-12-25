@@ -5,6 +5,8 @@
 //! atomically persisted using hashed ASCII filenames and a versioned binary format
 //! that never embeds raw guest names in host paths.
 
+mod browse;
+mod export;
 mod ffi;
 mod persistence;
 mod provider_vtbl;
@@ -13,6 +15,16 @@ mod types;
 
 #[cfg(test)]
 mod tests;
+
+pub use self::browse::{
+    GameSaveBlobSummary, GameSaveBrowseError, GameSaveContainerSummary, GameSaveInventory,
+    GameSavePartitionSummary, browse_gamesave_root, clear_gamesave_root, delete_gamesave_container,
+};
+pub use self::export::{
+    GameSaveExportError, ImportConflictPolicy, LOOSE_EXPORT_FORMAT, LOOSE_EXPORT_MANIFEST_FILENAME,
+    LOOSE_EXPORT_SCHEMA_VERSION, LooseExportSummary, LooseImportSummary, export_loose_saves,
+    import_loose_saves,
+};
 
 pub use self::ffi::{
     win64_xgame_save_close_container, win64_xgame_save_close_provider,

@@ -27,6 +27,7 @@ mod overlay;
 mod perf_hud;
 mod pipeline_cache;
 mod runtime;
+mod save_slots;
 mod save_storage;
 mod smoke;
 mod theme;
