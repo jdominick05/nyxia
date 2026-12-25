@@ -71,8 +71,9 @@ use gantry_host_api::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
+use std::mem::align_of;
 #[cfg(test)]
-use std::mem::{align_of, size_of};
+use std::mem::size_of;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -151,6 +152,40 @@ fn is_active_cmdlist(this: *const c_void) -> bool {
         .read()
         .unwrap_or_else(|p| p.into_inner())
         .contains(&key)
+}
+
+/// Validate a non-null, naturally aligned guest scalar pointer and copy one `T` value.
+///
+/// Returns `None` without dereferencing when `ptr` is null or not aligned for `T`.
+///
+/// # Safety
+///
+/// When `ptr` is non-null and aligned for `T`, the caller must guarantee that `ptr` points to
+/// one initialized, readable `T` value.
+pub(super) unsafe fn ffi_read_aligned<T: Copy>(ptr: *const T) -> Option<T> {
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(align_of::<T>()) {
+        return None;
+    }
+    // SAFETY: Non-null and natural alignment of `T` were checked above; caller guarantees
+    // readable initialized storage for one `T`.
+    Some(unsafe { std::ptr::read(ptr) })
+}
+
+/// Validate an optional guest scalar pointer (`NULL` -> `Some(None)`, aligned non-null ->
+/// `Some(Some(value))`, misaligned non-null -> `None`).
+///
+/// Returns `None` without dereferencing when `ptr` is non-null and misaligned for `T`.
+///
+/// # Safety
+///
+/// When `ptr` is non-null and aligned for `T`, the caller must guarantee that `ptr` points to
+/// one initialized, readable `T` value.
+pub(super) unsafe fn ffi_read_opt_aligned<T: Copy>(ptr: *const T) -> Option<Option<T>> {
+    if ptr.is_null() {
+        return Some(None);
+    }
+    // SAFETY: Caller guarantees readable initialized `T` when non-null and aligned.
+    unsafe { ffi_read_aligned(ptr) }.map(Some)
 }
 
 /// Replay `ops` onto the fresh one-shot host command list `id` (`begin` .. `end`).

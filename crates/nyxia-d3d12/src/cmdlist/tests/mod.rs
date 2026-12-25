@@ -1,4 +1,5 @@
 mod indirect_tests;
+mod pointer_validation_tests;
 mod uma_sparse_tests;
 mod xbox_slots_tests;
 
