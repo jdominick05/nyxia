@@ -590,6 +590,47 @@ impl LaunchSession {
         }
     }
 
+    /// Return `true` when the attached [`NativeSwapchainPresenter`] has an initialized GPU
+    /// overlay compositor ready to alpha-blend non-interactive HUD/pill layers directly onto the
+    /// swapchain.
+    #[must_use]
+    pub fn overlay_compositor_ready(&self) -> bool {
+        self.native_presenter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|presenter| presenter.overlay_compositor_ready())
+    }
+
+    /// Push CPU-rasterized straight-alpha RGBA8 overlay layers to the attached
+    /// [`NativeSwapchainPresenter`], if any. Non-blocking.
+    pub fn set_overlay_layers(&self, layers: Vec<nyxia_d3d12::NativeOverlayLayer>) {
+        if let Some(weak) = self
+            .native_presenter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            && let Some(presenter) = weak.upgrade()
+        {
+            presenter.set_overlay_layers(layers);
+        }
+    }
+
+    /// Return the current physical `(width, height)` extent of the attached native swapchain,
+    /// if any and non-empty.
+    #[must_use]
+    pub fn native_swapchain_extent(&self) -> Option<(u32, u32)> {
+        let info = self
+            .native_presenter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)?
+            .info();
+        (info.width > 0 && info.height > 0).then_some((info.width, info.height))
+    }
+
     /// Return the reason why native swapchain presentation fell back to readback, if any.
     #[must_use]
     pub fn native_present_fallback(&self) -> Option<NativePresentStatus> {

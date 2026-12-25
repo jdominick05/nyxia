@@ -20,15 +20,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::command::{
-    Barrier, ColorAttachment, CommandListKind, DescriptorTable, DrawArgs, LoadOp, RenderPassDesc,
-    ScissorRect, StoreOp, SubmitDesc, TextureCopy, TextureSubresource, Viewport,
+    Barrier, BufferTextureCopy, ColorAttachment, CommandListKind, DescriptorTable, DrawArgs,
+    Extent3, LoadOp, RenderPassDesc, ScissorRect, StoreOp, SubmitDesc, TextureCopy,
+    TextureSubresource, Viewport,
 };
 use gantry_host_api::descriptor::{
     AddressMode, BorderColor, Descriptor, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
     Filter, SamplerDesc,
 };
 use gantry_host_api::pipeline::{
-    CullMode, DepthState, FillMode, FrontFace, GraphicsPipelineDesc, PrimitiveTopology,
+    BlendState, CullMode, DepthState, FillMode, FrontFace, GraphicsPipelineDesc, PrimitiveTopology,
     RasterState, RenderTargetState, RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc,
     ShaderStage, StaticSampler, TableRange,
 };
@@ -61,6 +62,40 @@ const MAX_CACHED_SRC_VIEWS: usize = 8;
 
 /// Clear color for swapchain render passes (pure opaque black for letterbox bars).
 const BLACK_CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+/// Maximum number of simultaneous GPU-composited overlay layers (e.g. F3 HUD + compilation pill).
+pub const MAX_NATIVE_OVERLAY_LAYERS: usize = 2;
+
+/// Number of SRV descriptor slots reserved for grow-only overlay textures so texture growth can
+/// retire previous textures/views/slots asynchronously without calling `wait_idle()`.
+const OVERLAY_SRV_HEAP_SLOTS: u32 = 16;
+
+/// Byte alignment between packed overlay layers inside a shared upload staging buffer.
+const OVERLAY_UPLOAD_ALIGN: u64 = 256;
+
+/// Minimum allocation size for a per-ring-slot overlay upload staging buffer (256 KiB).
+const OVERLAY_UPLOAD_MIN_BYTES: u64 = 256 * 1024;
+
+/// Maximum overlay texture / viewport coordinate magnitude accepted before clamping/skipping.
+const MAX_OVERLAY_DIM: u32 = 16_384;
+
+/// CPU-rasterized straight-alpha RGBA8 overlay subrect composited directly onto the native Vulkan
+/// swapchain by [`NativeSwapchainPresenter`].
+#[derive(Clone, Debug)]
+pub struct NativeOverlayLayer {
+    /// Horizontal offset in swapchain physical pixels (left edge).
+    pub x: i32,
+    /// Vertical offset in swapchain physical pixels (top edge).
+    pub y: i32,
+    /// Active pixel width of `rgba8`.
+    pub width: u32,
+    /// Active pixel height of `rgba8`.
+    pub height: u32,
+    /// Tightly packed straight-alpha RGBA8 pixel buffer (`width * height * 4` bytes).
+    pub rgba8: Arc<[u8]>,
+    /// Monotonic content generation; GPU upload is skipped whenever unchanged for a slot.
+    pub generation: u64,
+}
 
 /// Map an sRGB colour format to its same-channel-order linear UNORM counterpart so raw encoded
 /// bytes are copied/sampled without hardware sRGB-to-linear decode when presenting into a
@@ -195,6 +230,66 @@ pub fn compute_letterbox_viewport(
         min_depth: 0.0,
         max_depth: 1.0,
     })
+}
+
+/// Compute the 1:1 texel-to-pixel `(Viewport, ScissorRect)` pair for drawing an overlay subrect
+/// uploaded at `(0, 0)..(layer_w, layer_h)` inside a grow-only `(tex_w, tex_h)` texture onto a
+/// `(dst_w, dst_h)` swapchain image.
+///
+/// The viewport spans `(x, y, tex_w, tex_h)` so the fullscreen triangle's `[0, 1]^2` UVs map 1:1
+/// onto texel centers of the backing texture, while the scissor clips strictly to the intersection
+/// of `[x, x + layer_w) x [y, y + layer_h)` with `[0, dst_w) x [0, dst_h)`. Returns `None` when
+/// empty, completely off-screen, or out of safe viewport bounds.
+#[allow(clippy::too_many_arguments)]
+fn compute_overlay_draw_rects(
+    x: i32,
+    y: i32,
+    layer_w: u32,
+    layer_h: u32,
+    tex_w: u32,
+    tex_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<(Viewport, ScissorRect)> {
+    if layer_w == 0
+        || layer_h == 0
+        || tex_w == 0
+        || tex_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || tex_w < layer_w
+        || tex_h < layer_h
+        || tex_w > MAX_OVERLAY_DIM
+        || tex_h > MAX_OVERLAY_DIM
+    {
+        return None;
+    }
+    let max_coord = MAX_OVERLAY_DIM as i32;
+    if x < -max_coord || y < -max_coord || x > max_coord || y > max_coord {
+        return None;
+    }
+    let x0 = i64::from(x).clamp(0, i64::from(dst_w));
+    let y0 = i64::from(y).clamp(0, i64::from(dst_h));
+    let x1 = (i64::from(x) + i64::from(layer_w)).clamp(0, i64::from(dst_w));
+    let y1 = (i64::from(y) + i64::from(layer_h)).clamp(0, i64::from(dst_h));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let viewport = Viewport {
+        x: x as f32,
+        y: y as f32,
+        width: tex_w as f32,
+        height: tex_h as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = ScissorRect {
+        x: x0 as i32,
+        y: y0 as i32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+    };
+    Some((viewport, scissor))
 }
 
 /// Convert a letterbox [`Viewport`] into an integer [`ScissorRect`] clamped inside `(dst_w, dst_h)`.
@@ -860,6 +955,21 @@ impl PresenterCmdRing {
         }
     }
 
+    fn in_flight_fences(&self, host: &Arc<dyn HostGpu>) -> Vec<(FenceId, u64)> {
+        let mut fences = Vec::with_capacity(self.slots.len() + self.overflow.len());
+        for slot in &self.slots {
+            if !slot.is_retired(host) {
+                fences.push((slot.fence, slot.submit_value));
+            }
+        }
+        for slot in &self.overflow {
+            if !slot.is_overflow_reapable(host) {
+                fences.push((slot.fence, slot.submit_value));
+            }
+        }
+        fences
+    }
+
     fn destroy_all(&mut self, host: &Arc<dyn HostGpu>) {
         for s in self.overflow.drain(..) {
             s.destroy(host);
@@ -1019,6 +1129,253 @@ impl TimestampQueryRing {
     }
 }
 
+/// GPU-resident grow-only RGBA8 texture backing one active overlay slot.
+struct OverlaySlotGpu {
+    texture: TextureId,
+    view: TextureViewId,
+    tex_w: u32,
+    tex_h: u32,
+    heap_slot: u32,
+    state: ResourceState,
+    has_uploaded: bool,
+    uploaded_generation: u64,
+    uploaded_width: u32,
+    uploaded_height: u32,
+}
+
+/// Reusable grow-only `MemoryClass::Upload` staging buffer owned by one cmd-ring slot.
+struct OverlayUploadBuf {
+    buffer: BufferId,
+    capacity: u64,
+}
+
+/// Overlay texture/view/SRV-slot or upload buffer awaiting GPU fence retirement before destruction.
+struct RetiredOverlayResource {
+    texture: Option<TextureId>,
+    view: Option<TextureViewId>,
+    heap_slot: Option<u32>,
+    buffer: Option<BufferId>,
+    wait_fences: Vec<(FenceId, u64)>,
+}
+
+impl RetiredOverlayResource {
+    fn is_reapable(&self, host: &Arc<dyn HostGpu>) -> bool {
+        self.wait_fences.iter().all(|&(fence, val)| {
+            val == 0
+                || match host.fence_value(fence) {
+                    Ok(v) => v >= val,
+                    Err(GpuError::InvalidHandle | GpuError::DeviceLost) => true,
+                    Err(_) => false,
+                }
+        })
+    }
+
+    fn destroy(self, host: &Arc<dyn HostGpu>, free_slots: &mut Vec<u32>) {
+        if let Some(view) = self.view {
+            host.destroy_texture_view(view);
+        }
+        if let Some(tex) = self.texture {
+            host.destroy_texture(tex);
+        }
+        if let Some(buf) = self.buffer {
+            host.destroy_buffer(buf);
+        }
+        if let Some(slot) = self.heap_slot {
+            free_slots.push(slot);
+        }
+    }
+}
+
+/// Alpha-blended fullscreen-triangle overlay compositor state owned by [`NativeSwapchainPresenter`].
+struct OverlayCompositorState {
+    root_sig: RootSignatureId,
+    pipeline: GraphicsPipelineId,
+    pipeline_format: Format,
+    srv_heap: DescriptorHeapId,
+    free_slots: Vec<u32>,
+    slots: [Option<OverlaySlotGpu>; MAX_NATIVE_OVERLAY_LAYERS],
+    ring_upload_bufs: [Option<OverlayUploadBuf>; PRESENTER_CMD_RING_SLOTS],
+    retired: Vec<RetiredOverlayResource>,
+}
+
+impl OverlayCompositorState {
+    fn try_new(host: &Arc<dyn HostGpu>, dst_format: Format) -> GpuResult<Self> {
+        let srv_heap = host.create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            OVERLAY_SRV_HEAP_SLOTS,
+        ))?;
+
+        let ranges = [TableRange::new(DescriptorKind::ShaderResourceView, 1)];
+        let params = [RootParameter::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: &ranges,
+        }];
+        let static_samplers = [StaticSampler {
+            shader_register: 0,
+            register_space: 0,
+            desc: SamplerDesc {
+                filter: Filter::Nearest,
+                mip_filter: Filter::Nearest,
+                address_u: AddressMode::Clamp,
+                address_v: AddressMode::Clamp,
+                address_w: AddressMode::Clamp,
+                mip_lod_bias: 0.0,
+                max_anisotropy: 1,
+                compare: None,
+                min_lod: 0.0,
+                max_lod: 0.0,
+                border_color: BorderColor::TransparentBlack,
+            },
+        }];
+        let root_sig = match host.create_root_signature(
+            &RootSignatureDesc::new(&params).with_static_samplers(&static_samplers),
+        ) {
+            Ok(rs) => rs,
+            Err(err) => {
+                host.destroy_descriptor_heap(srv_heap);
+                return Err(err);
+            }
+        };
+
+        let vs_words = blit_vertex_spirv();
+        let ps_words = blit_fragment_spirv();
+        let rts = [RenderTargetState::new(dst_format).with_blend(BlendState::alpha())];
+        let pso_desc = GraphicsPipelineDesc {
+            root_signature: root_sig,
+            vertex: ShaderDesc {
+                stage: ShaderStage::Vertex,
+                code: ShaderCode::Spirv(&vs_words),
+                entry_point: "main",
+            },
+            fragment: ShaderDesc {
+                stage: ShaderStage::Fragment,
+                code: ShaderCode::Spirv(&ps_words),
+                entry_point: "main",
+            },
+            vertices: &[],
+            topology: PrimitiveTopology::TriangleList,
+            render_targets: &rts,
+            depth_format: None,
+            depth: DepthState::disabled(),
+            raster: RasterState {
+                fill: FillMode::Solid,
+                cull: CullMode::None,
+                front_face: FrontFace::Clockwise,
+                depth_clip: false,
+                conservative_raster: Default::default(),
+            },
+            sample_count: 1,
+        };
+        let pipeline = match host.create_graphics_pipeline(&pso_desc) {
+            Ok(p) => p,
+            Err(err) => {
+                host.destroy_root_signature(root_sig);
+                host.destroy_descriptor_heap(srv_heap);
+                return Err(err);
+            }
+        };
+
+        let free_slots = (0..OVERLAY_SRV_HEAP_SLOTS).rev().collect();
+        Ok(Self {
+            root_sig,
+            pipeline,
+            pipeline_format: dst_format,
+            srv_heap,
+            free_slots,
+            slots: std::array::from_fn(|_| None),
+            ring_upload_bufs: std::array::from_fn(|_| None),
+            retired: Vec::new(),
+        })
+    }
+
+    fn reap_retired(&mut self, host: &Arc<dyn HostGpu>) {
+        let mut i = 0;
+        while i < self.retired.len() {
+            if self.retired[i].is_reapable(host) {
+                let entry = self.retired.swap_remove(i);
+                entry.destroy(host, &mut self.free_slots);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn force_reap_all_after_idle(&mut self, host: &Arc<dyn HostGpu>) {
+        for entry in self.retired.drain(..) {
+            entry.destroy(host, &mut self.free_slots);
+        }
+    }
+
+    fn alloc_srv_slot(&mut self, host: &Arc<dyn HostGpu>) -> GpuResult<u32> {
+        self.reap_retired(host);
+        if let Some(slot) = self.free_slots.pop() {
+            return Ok(slot);
+        }
+        // Only reached if OVERLAY_SRV_HEAP_SLOTS growths happened before any frame retired.
+        let _ = host.wait_idle();
+        self.force_reap_all_after_idle(host);
+        self.free_slots.pop().ok_or(GpuError::OutOfMemory)
+    }
+
+    fn retire_resource(&mut self, host: &Arc<dyn HostGpu>, entry: RetiredOverlayResource) {
+        if entry.is_reapable(host) {
+            entry.destroy(host, &mut self.free_slots);
+        } else {
+            self.retired.push(entry);
+        }
+    }
+
+    fn destroy(mut self, host: &Arc<dyn HostGpu>) {
+        self.force_reap_all_after_idle(host);
+        for slot in &mut self.slots {
+            if let Some(s) = slot.take() {
+                host.destroy_texture_view(s.view);
+                host.destroy_texture(s.texture);
+            }
+        }
+        for buf in &mut self.ring_upload_bufs {
+            if let Some(b) = buf.take() {
+                host.destroy_buffer(b.buffer);
+            }
+        }
+        host.destroy_graphics_pipeline(self.pipeline);
+        host.destroy_root_signature(self.root_sig);
+        host.destroy_descriptor_heap(self.srv_heap);
+    }
+}
+
+struct PreparedOverlayUpload {
+    slot_index: usize,
+    texture: TextureId,
+    state_before: ResourceState,
+    copy: BufferTextureCopy,
+    generation: u64,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedOverlayDraw {
+    srv_slot: u32,
+    viewport: Viewport,
+    scissor: ScissorRect,
+}
+
+struct PreparedOverlayFrame {
+    pipeline: GraphicsPipelineId,
+    srv_heap: DescriptorHeapId,
+    uploads: Vec<PreparedOverlayUpload>,
+    draws: Vec<PreparedOverlayDraw>,
+    overflow_upload_buf: Option<BufferId>,
+}
+
+fn align_up_u64(val: u64, align: u64) -> Option<u64> {
+    debug_assert!(align.is_power_of_two());
+    let mask = align - 1;
+    val.checked_add(mask).map(|v| v & !mask)
+}
+
 struct PresenterInner {
     swapchain: SwapchainId,
     info: SwapchainInfo,
@@ -1027,6 +1384,7 @@ struct PresenterInner {
     timestamps: Option<TimestampQueryRing>,
     swapchain_views: Vec<(TextureId, TextureViewId)>,
     blit: Option<BlitPipelineState>,
+    overlay: Option<OverlayCompositorState>,
     needs_resize: bool,
 }
 
@@ -1038,6 +1396,8 @@ struct PresenterInner {
 pub struct NativeSwapchainPresenter {
     host: Arc<dyn HostGpu>,
     inner: Mutex<PresenterInner>,
+    overlay_staging: Mutex<Vec<NativeOverlayLayer>>,
+    overlay_compositor_ready: AtomicBool,
     resize_pending: AtomicBool,
     pending_extent: AtomicU64,
     last_gpu_frame_ms_bits: AtomicU32,
@@ -1088,6 +1448,8 @@ impl NativeSwapchainPresenter {
             }
         };
         let timestamps = TimestampQueryRing::try_new(&host);
+        let overlay = OverlayCompositorState::try_new(&host, info.format).ok();
+        let overlay_ready = overlay.is_some();
 
         Ok(Self {
             host,
@@ -1099,12 +1461,38 @@ impl NativeSwapchainPresenter {
                 timestamps,
                 swapchain_views: Vec::new(),
                 blit: None,
+                overlay,
                 needs_resize: false,
             }),
+            overlay_staging: Mutex::new(Vec::new()),
+            overlay_compositor_ready: AtomicBool::new(overlay_ready),
             resize_pending: AtomicBool::new(false),
             pending_extent: AtomicU64::new(0),
             last_gpu_frame_ms_bits: AtomicU32::new(NO_GPU_FRAME_MS_BITS),
         })
+    }
+
+    /// Return `true` when the GPU overlay compositor pipeline is initialized and ready to blend
+    /// non-interactive overlay layers directly onto presented swapchain frames.
+    ///
+    /// Lock-free and non-blocking; clears automatically to `false` on any overlay pipeline or
+    /// upload error so the UI gate falls back cleanly to egui readback.
+    #[must_use]
+    pub fn overlay_compositor_ready(&self) -> bool {
+        self.overlay_compositor_ready.load(Ordering::Acquire)
+    }
+
+    /// Replace the active GPU-composited overlay layers (up to [`MAX_NATIVE_OVERLAY_LAYERS`]).
+    ///
+    /// Non-blocking: never contends with `present_texture` on the swapchain mutex, and pixel
+    /// uploads occur on the GPU only when a layer's `generation` changes.
+    pub fn set_overlay_layers(&self, mut layers: Vec<NativeOverlayLayer>) {
+        layers.truncate(MAX_NATIVE_OVERLAY_LAYERS);
+        let mut staging = self
+            .overlay_staging
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *staging = layers;
     }
 
     /// Return the latest asynchronously measured GPU presentation pass duration in milliseconds,
@@ -1265,6 +1653,17 @@ impl NativeSwapchainPresenter {
             && src_desc.usage.copy_source
             && dst_desc.usage.copy_dest;
 
+        // Reap any retired overlay textures/views/buffers whose fences have completed.
+        if let Some(ref mut overlay) = inner.overlay {
+            overlay.reap_retired(&self.host);
+        }
+
+        let overlay_layers = self
+            .overlay_staging
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
         let acquired_slot = match inner.cmd_ring.acquire(&self.host) {
             Ok(slot) => slot,
             Err(err) => {
@@ -1282,25 +1681,64 @@ impl NativeSwapchainPresenter {
         let fence = acquired_slot.fence();
         let signal_value = acquired_slot.signal_value();
 
+        let mut prepared_overlays = self.prepare_overlays(
+            &mut inner,
+            &overlay_layers,
+            ring_index,
+            dst_w,
+            dst_h,
+            dst_fmt,
+        );
+
         let record_result = if use_direct_copy {
-            self.record_and_submit_direct_copy(
+            let direct_dst_view = if prepared_overlays.is_some() {
+                match self.get_or_create_swapchain_view(&mut inner, acquired.texture, dst_fmt) {
+                    Ok(view) => Some(view),
+                    Err(_) => {
+                        self.discard_prepared_overlays(prepared_overlays.take());
+                        self.overlay_compositor_ready
+                            .store(false, Ordering::Release);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            match self.record_direct_copy(
                 cmd_list,
-                fence,
-                signal_value,
                 ts_slot,
                 src_tex,
                 src_w,
                 src_h,
                 src_state,
                 acquired.texture,
-            )
+                direct_dst_view,
+                prepared_overlays.as_ref(),
+            ) {
+                Ok(()) => Ok(()),
+                Err(RecordError::Overlay(_)) => {
+                    let _ = self.host.reset_command_list(cmd_list);
+                    self.discard_prepared_overlays(prepared_overlays.take());
+                    self.overlay_compositor_ready
+                        .store(false, Ordering::Release);
+                    self.record_direct_copy(
+                        cmd_list,
+                        ts_slot,
+                        src_tex,
+                        src_w,
+                        src_h,
+                        src_state,
+                        acquired.texture,
+                        None,
+                        None,
+                    )
+                    .map_err(RecordError::into_gpu_error)
+                }
+                Err(RecordError::Guest(err)) => Err(err),
+            }
         } else {
-            self.record_and_submit_blit(
+            let prepared_blit = match self.prepare_blit(
                 &mut inner,
-                cmd_list,
-                fence,
-                signal_value,
-                ts_slot,
                 src_tex,
                 src_w,
                 src_h,
@@ -1311,17 +1749,63 @@ impl NativeSwapchainPresenter {
                 dst_w,
                 dst_h,
                 dst_fmt,
-            )
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    self.discard_prepared_overlays(prepared_overlays.take());
+                    inner.cmd_ring.abort(&self.host, acquired_slot);
+                    inner.needs_resize = true;
+                    return Err(err);
+                }
+            };
+            match self.record_blit(
+                cmd_list,
+                ts_slot,
+                &prepared_blit,
+                prepared_overlays.as_ref(),
+            ) {
+                Ok(()) => Ok(()),
+                Err(RecordError::Overlay(_)) => {
+                    let _ = self.host.reset_command_list(cmd_list);
+                    self.discard_prepared_overlays(prepared_overlays.take());
+                    self.overlay_compositor_ready
+                        .store(false, Ordering::Release);
+                    self.record_blit(cmd_list, ts_slot, &prepared_blit, None)
+                        .map_err(RecordError::into_gpu_error)
+                }
+                Err(RecordError::Guest(err)) => Err(err),
+            }
         };
 
         if let Err(err) = record_result {
+            self.discard_prepared_overlays(prepared_overlays.take());
             inner.cmd_ring.abort(&self.host, acquired_slot);
             inner.needs_resize = true;
             return Err(err);
         }
+
+        if let Err(err) = self
+            .host
+            .submit(&SubmitDesc::new(&[cmd_list]).signalling(fence, signal_value))
+        {
+            self.discard_prepared_overlays(prepared_overlays.take());
+            inner.cmd_ring.abort(&self.host, acquired_slot);
+            inner.needs_resize = true;
+            return Err(err);
+        }
+
         inner.cmd_ring.commit(acquired_slot);
         if let (Some(idx), Some(ts)) = (ring_index, inner.timestamps.as_mut()) {
             ts.mark_submitted(idx);
+        }
+        if let Some(prepared) = prepared_overlays {
+            self.commit_prepared_overlays(&mut inner, prepared, fence, signal_value);
+        }
+        if !use_direct_copy
+            && let Some(ref mut blit) = inner.blit
+            && let Some(ref mut st) = blit.staging
+        {
+            st.state = ResourceState::ShaderResource;
         }
 
         let present_res = match self.host.present(inner.swapchain, acquired) {
@@ -1379,6 +1863,9 @@ impl NativeSwapchainPresenter {
     fn resize_locked(&self, inner: &mut PresenterInner, width: u32, height: u32) -> GpuResult<()> {
         let _ = self.host.wait_idle();
         self.harvest_completed_timestamps(inner);
+        if let Some(ref mut overlay) = inner.overlay {
+            overlay.force_reap_all_after_idle(&self.host);
+        }
         self.clear_swapchain_views(inner);
         let new_info = self.host.resize_swapchain(inner.swapchain, width, height)?;
         let format_changed = new_info.format != inner.info.format;
@@ -1391,6 +1878,14 @@ impl NativeSwapchainPresenter {
             if let Some(blit) = inner.blit.take() {
                 blit.destroy(&self.host);
             }
+            if let Some(old_overlay) = inner.overlay.take() {
+                old_overlay.destroy(&self.host);
+            }
+            let new_overlay = OverlayCompositorState::try_new(&self.host, new_info.format).ok();
+            let ready = new_overlay.is_some();
+            inner.overlay = new_overlay;
+            self.overlay_compositor_ready
+                .store(ready, Ordering::Release);
         }
         Ok(())
     }
@@ -1417,21 +1912,427 @@ impl NativeSwapchainPresenter {
         Ok(view)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_and_submit_direct_copy(
+    fn discard_prepared_overlays(&self, prepared: Option<PreparedOverlayFrame>) {
+        if let Some(p) = prepared
+            && let Some(buf) = p.overflow_upload_buf
+        {
+            self.host.destroy_buffer(buf);
+        }
+    }
+
+    fn commit_prepared_overlays(
         &self,
-        cmd: CommandListId,
+        inner: &mut PresenterInner,
+        prepared: PreparedOverlayFrame,
         fence: FenceId,
         signal_value: u64,
+    ) {
+        let Some(ref mut overlay) = inner.overlay else {
+            if let Some(buf) = prepared.overflow_upload_buf {
+                self.host.destroy_buffer(buf);
+            }
+            return;
+        };
+        for upload in prepared.uploads {
+            if let Some(Some(slot)) = overlay.slots.get_mut(upload.slot_index) {
+                slot.state = ResourceState::ShaderResource;
+                slot.has_uploaded = true;
+                slot.uploaded_generation = upload.generation;
+                slot.uploaded_width = upload.width;
+                slot.uploaded_height = upload.height;
+            }
+        }
+        if let Some(buf) = prepared.overflow_upload_buf {
+            overlay.retire_resource(
+                &self.host,
+                RetiredOverlayResource {
+                    texture: None,
+                    view: None,
+                    heap_slot: None,
+                    buffer: Some(buf),
+                    wait_fences: vec![(fence, signal_value)],
+                },
+            );
+        }
+    }
+
+    fn prepare_overlays(
+        &self,
+        inner: &mut PresenterInner,
+        layers: &[NativeOverlayLayer],
+        ring_index: Option<usize>,
+        dst_w: u32,
+        dst_h: u32,
+        dst_fmt: Format,
+    ) -> Option<PreparedOverlayFrame> {
+        if layers.is_empty() || !self.overlay_compositor_ready.load(Ordering::Acquire) {
+            return None;
+        }
+        let in_flight_fences = inner.cmd_ring.in_flight_fences(&self.host);
+        match self.try_prepare_overlays(
+            inner,
+            layers,
+            ring_index,
+            dst_w,
+            dst_h,
+            dst_fmt,
+            &in_flight_fences,
+        ) {
+            Ok(frame) => frame,
+            Err(_) => {
+                self.overlay_compositor_ready
+                    .store(false, Ordering::Release);
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_prepare_overlays(
+        &self,
+        inner: &mut PresenterInner,
+        layers: &[NativeOverlayLayer],
+        ring_index: Option<usize>,
+        dst_w: u32,
+        dst_h: u32,
+        dst_fmt: Format,
+        in_flight_fences: &[(FenceId, u64)],
+    ) -> GpuResult<Option<PreparedOverlayFrame>> {
+        if inner
+            .overlay
+            .as_ref()
+            .is_none_or(|ov| ov.pipeline_format != dst_fmt)
+        {
+            if let Some(old) = inner.overlay.take() {
+                let _ = self.host.wait_idle();
+                old.destroy(&self.host);
+            }
+            inner.overlay = Some(OverlayCompositorState::try_new(&self.host, dst_fmt)?);
+        }
+        let overlay = inner
+            .overlay
+            .as_mut()
+            .ok_or(GpuError::InvalidArgument("overlay compositor unavailable"))?;
+
+        let mut active_indices: Vec<(usize, &NativeOverlayLayer)> =
+            Vec::with_capacity(MAX_NATIVE_OVERLAY_LAYERS);
+        for (slot_idx, layer) in layers.iter().take(MAX_NATIVE_OVERLAY_LAYERS).enumerate() {
+            let expected_len = (layer.width as usize)
+                .checked_mul(layer.height as usize)
+                .and_then(|px| px.checked_mul(4));
+            let Some(expected_len) = expected_len else {
+                continue;
+            };
+            if layer.width == 0 || layer.height == 0 || layer.rgba8.len() != expected_len {
+                continue;
+            }
+            let (cur_w, cur_h) = overlay.slots[slot_idx]
+                .as_ref()
+                .map_or((0, 0), |s| (s.tex_w, s.tex_h));
+            let target_w = cur_w.max(layer.width);
+            let target_h = cur_h.max(layer.height);
+            if compute_overlay_draw_rects(
+                layer.x,
+                layer.y,
+                layer.width,
+                layer.height,
+                target_w,
+                target_h,
+                dst_w,
+                dst_h,
+            )
+            .is_none()
+            {
+                continue;
+            }
+            active_indices.push((slot_idx, layer));
+        }
+        if active_indices.is_empty() {
+            return Ok(None);
+        }
+
+        // First pass: ensure grow-only backing textures exist for each active slot and compute
+        // dirty upload byte layout.
+        let mut dirty_entries: Vec<(usize, &NativeOverlayLayer, u64)> =
+            Vec::with_capacity(active_indices.len());
+        let mut total_upload_bytes: u64 = 0;
+
+        for &(slot_idx, layer) in &active_indices {
+            let needs_grow = overlay.slots[slot_idx]
+                .as_ref()
+                .is_none_or(|s| s.tex_w < layer.width || s.tex_h < layer.height);
+            if needs_grow {
+                let (prev_w, prev_h) = overlay.slots[slot_idx]
+                    .as_ref()
+                    .map_or((0, 0), |s| (s.tex_w, s.tex_h));
+                let new_w = prev_w.max(layer.width);
+                let new_h = prev_h.max(layer.height);
+                let tex_desc = TextureDesc::texture_2d(
+                    new_w,
+                    new_h,
+                    Format::R8G8B8A8Unorm,
+                    TextureUsage {
+                        sampled: true,
+                        copy_dest: true,
+                        ..TextureUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Device)
+                .starting_in(ResourceState::Undefined);
+                let texture = self.host.create_texture(&tex_desc)?;
+                let view = match self.host.create_texture_view(&TextureViewDesc::level_zero(
+                    texture,
+                    Format::R8G8B8A8Unorm,
+                )) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.host.destroy_texture(texture);
+                        return Err(err);
+                    }
+                };
+                let heap_slot = match overlay.alloc_srv_slot(&self.host) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.host.destroy_texture_view(view);
+                        self.host.destroy_texture(texture);
+                        return Err(err);
+                    }
+                };
+                if let Err(err) = self.host.write_descriptors(
+                    overlay.srv_heap,
+                    heap_slot,
+                    &[Descriptor::Texture(view)],
+                ) {
+                    overlay.free_slots.push(heap_slot);
+                    self.host.destroy_texture_view(view);
+                    self.host.destroy_texture(texture);
+                    return Err(err);
+                }
+                self.host.descriptors_written(DescriptorRange {
+                    heap: overlay.srv_heap,
+                    first: heap_slot,
+                    count: 1,
+                });
+
+                if let Some(old) = overlay.slots[slot_idx].take() {
+                    overlay.retire_resource(
+                        &self.host,
+                        RetiredOverlayResource {
+                            texture: Some(old.texture),
+                            view: Some(old.view),
+                            heap_slot: Some(old.heap_slot),
+                            buffer: None,
+                            wait_fences: in_flight_fences.to_vec(),
+                        },
+                    );
+                }
+                overlay.slots[slot_idx] = Some(OverlaySlotGpu {
+                    texture,
+                    view,
+                    tex_w: new_w,
+                    tex_h: new_h,
+                    heap_slot,
+                    state: ResourceState::Undefined,
+                    has_uploaded: false,
+                    uploaded_generation: 0,
+                    uploaded_width: 0,
+                    uploaded_height: 0,
+                });
+            }
+
+            let slot = overlay.slots[slot_idx]
+                .as_ref()
+                .expect("overlay slot created above");
+            let needs_upload = !slot.has_uploaded
+                || slot.uploaded_generation != layer.generation
+                || slot.uploaded_width != layer.width
+                || slot.uploaded_height != layer.height;
+            if needs_upload {
+                let offset = align_up_u64(total_upload_bytes, OVERLAY_UPLOAD_ALIGN)
+                    .ok_or(GpuError::OutOfRange)?;
+                let byte_len = layer.rgba8.len() as u64;
+                total_upload_bytes = offset.checked_add(byte_len).ok_or(GpuError::OutOfRange)?;
+                dirty_entries.push((slot_idx, layer, offset));
+            }
+        }
+
+        let mut uploads = Vec::with_capacity(dirty_entries.len());
+        let mut overflow_upload_buf = None;
+        if !dirty_entries.is_empty() {
+            let upload_buf = if let Some(idx) = ring_index {
+                let needs_buf = overlay.ring_upload_bufs[idx]
+                    .as_ref()
+                    .is_none_or(|b| b.capacity < total_upload_bytes);
+                if needs_buf {
+                    let alloc_bytes = total_upload_bytes
+                        .checked_next_power_of_two()
+                        .unwrap_or(total_upload_bytes)
+                        .max(OVERLAY_UPLOAD_MIN_BYTES);
+                    let desc = BufferDesc::new(
+                        alloc_bytes,
+                        BufferUsage {
+                            copy_source: true,
+                            ..BufferUsage::NONE
+                        },
+                    )
+                    .in_memory(MemoryClass::Upload);
+                    let buffer = self.host.create_buffer(&desc)?;
+                    if let Some(old) = overlay.ring_upload_bufs[idx].replace(OverlayUploadBuf {
+                        buffer,
+                        capacity: alloc_bytes,
+                    }) {
+                        // Ring slot `idx` just retired before acquisition, so `old.buffer` is
+                        // idle on the GPU.
+                        self.host.destroy_buffer(old.buffer);
+                    }
+                }
+                overlay.ring_upload_bufs[idx]
+                    .as_ref()
+                    .expect("ring upload buffer initialized")
+                    .buffer
+            } else {
+                let alloc_bytes = total_upload_bytes.max(4096);
+                let desc = BufferDesc::new(
+                    alloc_bytes,
+                    BufferUsage {
+                        copy_source: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload);
+                let buffer = self.host.create_buffer(&desc)?;
+                overflow_upload_buf = Some(buffer);
+                buffer
+            };
+
+            let map_res = self.host.map_buffer(upload_buf, 0, total_upload_bytes);
+            let mut mapped = match map_res {
+                Ok(m) => m,
+                Err(err) => {
+                    if let Some(buf) = overflow_upload_buf.take() {
+                        self.host.destroy_buffer(buf);
+                    }
+                    return Err(err);
+                }
+            };
+            let mut write_err = None;
+            for &(slot_idx, layer, offset) in &dirty_entries {
+                if let Err(err) = mapped.write(offset, &layer.rgba8) {
+                    write_err = Some(err);
+                    break;
+                }
+                let slot = overlay.slots[slot_idx]
+                    .as_ref()
+                    .expect("overlay slot present");
+                let row_pitch = layer.width.saturating_mul(4);
+                let slice_pitch = row_pitch.saturating_mul(layer.height);
+                uploads.push(PreparedOverlayUpload {
+                    slot_index: slot_idx,
+                    texture: slot.texture,
+                    state_before: slot.state,
+                    copy: BufferTextureCopy {
+                        buffer: upload_buf,
+                        buffer_offset: offset,
+                        row_pitch,
+                        slice_pitch,
+                        texture: TextureSubresource::whole(slot.texture, TextureAspect::Color),
+                        extent: Extent3::texture_2d(layer.width, layer.height),
+                    },
+                    generation: layer.generation,
+                    width: layer.width,
+                    height: layer.height,
+                });
+            }
+            self.host.unmap_buffer(mapped);
+            if let Some(err) = write_err {
+                if let Some(buf) = overflow_upload_buf.take() {
+                    self.host.destroy_buffer(buf);
+                }
+                return Err(err);
+            }
+        }
+
+        let mut draws = Vec::with_capacity(active_indices.len());
+        for &(slot_idx, layer) in &active_indices {
+            let slot = overlay.slots[slot_idx]
+                .as_ref()
+                .expect("overlay slot present");
+            if let Some((viewport, scissor)) = compute_overlay_draw_rects(
+                layer.x,
+                layer.y,
+                layer.width,
+                layer.height,
+                slot.tex_w,
+                slot.tex_h,
+                dst_w,
+                dst_h,
+            ) {
+                draws.push(PreparedOverlayDraw {
+                    srv_slot: slot.heap_slot,
+                    viewport,
+                    scissor,
+                });
+            }
+        }
+        if draws.is_empty() {
+            if let Some(buf) = overflow_upload_buf.take() {
+                self.host.destroy_buffer(buf);
+            }
+            return Ok(None);
+        }
+
+        Ok(Some(PreparedOverlayFrame {
+            pipeline: overlay.pipeline,
+            srv_heap: overlay.srv_heap,
+            uploads,
+            draws,
+            overflow_upload_buf,
+        }))
+    }
+
+    fn record_overlay_draws(
+        &self,
+        cmd: CommandListId,
+        overlays: &PreparedOverlayFrame,
+    ) -> GpuResult<()> {
+        self.host.bind_graphics_pipeline(cmd, overlays.pipeline)?;
+        for draw in &overlays.draws {
+            let srv_ranges = [DescriptorRange {
+                heap: overlays.srv_heap,
+                first: draw.srv_slot,
+                count: 1,
+            }];
+            self.host
+                .set_descriptor_table(cmd, DescriptorTable::new(0, &srv_ranges))?;
+            self.host.set_viewports(cmd, &[draw.viewport])?;
+            self.host.set_scissors(cmd, &[draw.scissor])?;
+            self.host.draw(cmd, DrawArgs::new(3))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_direct_copy(
+        &self,
+        cmd: CommandListId,
         ts_slot: Option<TimestampRecordSlot>,
         src_tex: TextureId,
         width: u32,
         height: u32,
         src_state: ResourceState,
         dst_tex: TextureId,
-    ) -> GpuResult<()> {
+        dst_view: Option<TextureViewId>,
+        overlays: Option<&PreparedOverlayFrame>,
+    ) -> Result<(), RecordError> {
         let whole = SubresourceRange::whole(TextureAspect::Color, 1, 1);
-        let mut pre = Vec::with_capacity(2);
+        let active_overlays = overlays.filter(|ov| !ov.draws.is_empty() && dst_view.is_some());
+        let restore_state = if src_state == ResourceState::Undefined {
+            ResourceState::Common
+        } else {
+            src_state
+        };
+
+        let mut pre = Vec::with_capacity(2 + MAX_NATIVE_OVERLAY_LAYERS);
         if src_state != ResourceState::CopySource {
             pre.push(Barrier::texture(
                 src_tex,
@@ -1446,64 +2347,154 @@ impl NativeSwapchainPresenter {
             ResourceState::Present,
             ResourceState::CopyDest,
         ));
-
-        let restore_state = if src_state == ResourceState::Undefined {
-            ResourceState::Common
-        } else {
-            src_state
-        };
-        let mut post = Vec::with_capacity(3);
-        if src_state != ResourceState::CopySource {
-            post.push(Barrier::texture(
-                src_tex,
-                whole,
-                ResourceState::CopySource,
-                restore_state,
-            ));
-        }
-        post.push(Barrier::texture(
-            dst_tex,
-            whole,
-            ResourceState::CopyDest,
-            ResourceState::Present,
-        ));
-        if let Some(ts) = ts_slot {
-            post.push(Barrier::buffer(
-                ts.readback_buf,
-                ts.buf_before,
-                ResourceState::CopyDest,
-            ));
+        if let Some(ov) = active_overlays {
+            for up in &ov.uploads {
+                pre.push(Barrier::texture(
+                    up.texture,
+                    whole,
+                    up.state_before,
+                    ResourceState::CopyDest,
+                ));
+            }
         }
 
         let copy = TextureCopy {
             src: TextureSubresource::whole(src_tex, TextureAspect::Color),
             dst: TextureSubresource::whole(dst_tex, TextureAspect::Color),
-            extent: gantry_host_api::command::Extent3::texture_2d(width, height),
+            extent: Extent3::texture_2d(width, height),
         };
 
-        self.host.begin_command_list(cmd)?;
-        if let Some(ts) = ts_slot {
-            self.host.reset_queries(
-                cmd,
-                QueryRange::new(ts.heap, ts.first_query, TIMESTAMP_QUERIES_PER_SLOT),
-            )?;
-            self.host.write_timestamp(cmd, ts.heap, ts.first_query)?;
-        }
-        self.host.barriers(cmd, &pre)?;
-        self.host.copy_texture(cmd, &copy)?;
-        self.host.barriers(cmd, &post)?;
+        self.host
+            .begin_command_list(cmd)
+            .map_err(RecordError::Guest)?;
         if let Some(ts) = ts_slot {
             self.host
-                .write_timestamp(cmd, ts.heap, ts.first_query + 1)?;
-            self.host.resolve_queries(
-                cmd,
-                QueryRange::new(ts.heap, ts.first_query, TIMESTAMP_QUERIES_PER_SLOT),
-                ts.dst_addr,
-            )?;
+                .reset_queries(
+                    cmd,
+                    QueryRange::new(ts.heap, ts.first_query, TIMESTAMP_QUERIES_PER_SLOT),
+                )
+                .map_err(RecordError::Guest)?;
+            self.host
+                .write_timestamp(cmd, ts.heap, ts.first_query)
+                .map_err(RecordError::Guest)?;
         }
-        self.host.end_command_list(cmd)?;
         self.host
-            .submit(&SubmitDesc::new(&[cmd]).signalling(fence, signal_value))?;
+            .barriers(cmd, &pre)
+            .map_err(if active_overlays.is_some() {
+                RecordError::Overlay
+            } else {
+                RecordError::Guest
+            })?;
+        self.host
+            .copy_texture(cmd, &copy)
+            .map_err(RecordError::Guest)?;
+
+        if let (Some(ov), Some(view)) = (active_overlays, dst_view) {
+            for up in &ov.uploads {
+                self.host
+                    .copy_buffer_to_texture(cmd, &up.copy)
+                    .map_err(RecordError::Overlay)?;
+            }
+            let mut mid = Vec::with_capacity(2 + MAX_NATIVE_OVERLAY_LAYERS);
+            if src_state != ResourceState::CopySource {
+                mid.push(Barrier::texture(
+                    src_tex,
+                    whole,
+                    ResourceState::CopySource,
+                    restore_state,
+                ));
+            }
+            mid.push(Barrier::texture(
+                dst_tex,
+                whole,
+                ResourceState::CopyDest,
+                ResourceState::RenderTarget,
+            ));
+            for up in &ov.uploads {
+                mid.push(Barrier::texture(
+                    up.texture,
+                    whole,
+                    ResourceState::CopyDest,
+                    ResourceState::ShaderResource,
+                ));
+            }
+            self.host
+                .barriers(cmd, &mid)
+                .map_err(RecordError::Overlay)?;
+
+            let colors = [ColorAttachment::load(view)];
+            let pass = RenderPassDesc {
+                colors: &colors,
+                depth: None,
+                area: None,
+            };
+            self.host
+                .begin_render_pass(cmd, &pass)
+                .map_err(RecordError::Overlay)?;
+            self.record_overlay_draws(cmd, ov)
+                .map_err(RecordError::Overlay)?;
+            self.host
+                .end_render_pass(cmd)
+                .map_err(RecordError::Overlay)?;
+
+            let mut post = Vec::with_capacity(2);
+            post.push(Barrier::texture(
+                dst_tex,
+                whole,
+                ResourceState::RenderTarget,
+                ResourceState::Present,
+            ));
+            if let Some(ts) = ts_slot {
+                post.push(Barrier::buffer(
+                    ts.readback_buf,
+                    ts.buf_before,
+                    ResourceState::CopyDest,
+                ));
+            }
+            self.host
+                .barriers(cmd, &post)
+                .map_err(RecordError::Overlay)?;
+        } else {
+            let mut post = Vec::with_capacity(3);
+            if src_state != ResourceState::CopySource {
+                post.push(Barrier::texture(
+                    src_tex,
+                    whole,
+                    ResourceState::CopySource,
+                    restore_state,
+                ));
+            }
+            post.push(Barrier::texture(
+                dst_tex,
+                whole,
+                ResourceState::CopyDest,
+                ResourceState::Present,
+            ));
+            if let Some(ts) = ts_slot {
+                post.push(Barrier::buffer(
+                    ts.readback_buf,
+                    ts.buf_before,
+                    ResourceState::CopyDest,
+                ));
+            }
+            self.host.barriers(cmd, &post).map_err(RecordError::Guest)?;
+        }
+
+        if let Some(ts) = ts_slot {
+            self.host
+                .write_timestamp(cmd, ts.heap, ts.first_query + 1)
+                .map_err(RecordError::Guest)?;
+            self.host
+                .resolve_queries(
+                    cmd,
+                    QueryRange::new(ts.heap, ts.first_query, TIMESTAMP_QUERIES_PER_SLOT),
+                    ts.dst_addr,
+                )
+                .map_err(RecordError::Guest)?;
+        }
+        self.host
+            .end_command_list(cmd)
+            .map_err(RecordError::Guest)?;
         Ok(())
     }
 
@@ -1739,13 +2730,9 @@ impl NativeSwapchainPresenter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_and_submit_blit(
+    fn prepare_blit(
         &self,
         inner: &mut PresenterInner,
-        cmd: CommandListId,
-        fence: FenceId,
-        signal_value: u64,
-        ts_slot: Option<TimestampRecordSlot>,
         src_tex: TextureId,
         src_w: u32,
         src_h: u32,
@@ -1756,7 +2743,7 @@ impl NativeSwapchainPresenter {
         dst_w: u32,
         dst_h: u32,
         dst_fmt: Format,
-    ) -> GpuResult<()> {
+    ) -> GpuResult<PreparedBlit> {
         let viewport = compute_letterbox_viewport(src_w, src_h, dst_w, dst_h)
             .ok_or(GpuError::InvalidArgument("zero blit viewport extent"))?;
         let scissor = scissor_for_viewport(viewport, dst_w, dst_h);
@@ -1805,29 +2792,59 @@ impl NativeSwapchainPresenter {
             }
         };
 
+        Ok(PreparedBlit {
+            viewport,
+            scissor,
+            dst_tex,
+            dst_view,
+            src_tex,
+            src_w,
+            src_h,
+            src_state,
+            srv_heap,
+            pipeline,
+            srv_slot,
+            staging_info,
+        })
+    }
+
+    fn record_blit(
+        &self,
+        cmd: CommandListId,
+        ts_slot: Option<TimestampRecordSlot>,
+        blit: &PreparedBlit,
+        overlays: Option<&PreparedOverlayFrame>,
+    ) -> Result<(), RecordError> {
         let whole = SubresourceRange::whole(TextureAspect::Color, 1, 1);
-        let restore_src = if src_state == ResourceState::Undefined {
+        let active_overlays = overlays.filter(|ov| !ov.draws.is_empty());
+        let restore_src = if blit.src_state == ResourceState::Undefined {
             ResourceState::Common
         } else {
-            src_state
+            blit.src_state
         };
 
-        self.host.begin_command_list(cmd)?;
+        self.host
+            .begin_command_list(cmd)
+            .map_err(RecordError::Guest)?;
         if let Some(ts) = ts_slot {
-            self.host.reset_queries(
-                cmd,
-                QueryRange::new(ts.heap, ts.first_query, TIMESTAMP_QUERIES_PER_SLOT),
-            )?;
-            self.host.write_timestamp(cmd, ts.heap, ts.first_query)?;
+            self.host
+                .reset_queries(
+                    cmd,
+                    QueryRange::new(ts.heap, ts.first_query, TIMESTAMP_QUERIES_PER_SLOT),
+                )
+                .map_err(RecordError::Guest)?;
+            self.host
+                .write_timestamp(cmd, ts.heap, ts.first_query)
+                .map_err(RecordError::Guest)?;
         }
 
-        if let Some((st_tex, st_state)) = staging_info {
-            let mut pre = Vec::with_capacity(3);
-            if src_state != ResourceState::CopySource {
+        if let Some((st_tex, st_state)) = blit.staging_info {
+            let mut pre = Vec::with_capacity(3 + MAX_NATIVE_OVERLAY_LAYERS);
+            if blit.src_state != ResourceState::CopySource {
                 pre.push(Barrier::texture(
-                    src_tex,
+                    blit.src_tex,
                     whole,
-                    src_state,
+                    blit.src_state,
                     ResourceState::CopySource,
                 ));
             }
@@ -1838,57 +2855,137 @@ impl NativeSwapchainPresenter {
                 ResourceState::CopyDest,
             ));
             pre.push(Barrier::texture(
-                dst_tex,
+                blit.dst_tex,
                 whole,
                 ResourceState::Present,
                 ResourceState::RenderTarget,
             ));
-            self.host.barriers(cmd, &pre)?;
+            if let Some(ov) = active_overlays {
+                for up in &ov.uploads {
+                    pre.push(Barrier::texture(
+                        up.texture,
+                        whole,
+                        up.state_before,
+                        ResourceState::CopyDest,
+                    ));
+                }
+            }
+            self.host
+                .barriers(cmd, &pre)
+                .map_err(if active_overlays.is_some() {
+                    RecordError::Overlay
+                } else {
+                    RecordError::Guest
+                })?;
 
             let copy = TextureCopy {
-                src: TextureSubresource::whole(src_tex, TextureAspect::Color),
+                src: TextureSubresource::whole(blit.src_tex, TextureAspect::Color),
                 dst: TextureSubresource::whole(st_tex, TextureAspect::Color),
-                extent: gantry_host_api::command::Extent3::texture_2d(src_w, src_h),
+                extent: Extent3::texture_2d(blit.src_w, blit.src_h),
             };
-            self.host.copy_texture(cmd, &copy)?;
+            self.host
+                .copy_texture(cmd, &copy)
+                .map_err(RecordError::Guest)?;
 
-            let mut mid = Vec::with_capacity(2);
+            if let Some(ov) = active_overlays {
+                for up in &ov.uploads {
+                    self.host
+                        .copy_buffer_to_texture(cmd, &up.copy)
+                        .map_err(RecordError::Overlay)?;
+                }
+            }
+
+            let mut mid = Vec::with_capacity(2 + MAX_NATIVE_OVERLAY_LAYERS);
             mid.push(Barrier::texture(
                 st_tex,
                 whole,
                 ResourceState::CopyDest,
                 ResourceState::ShaderResource,
             ));
-            if src_state != ResourceState::CopySource {
+            if blit.src_state != ResourceState::CopySource {
                 mid.push(Barrier::texture(
-                    src_tex,
+                    blit.src_tex,
                     whole,
                     ResourceState::CopySource,
                     restore_src,
                 ));
             }
-            self.host.barriers(cmd, &mid)?;
+            if let Some(ov) = active_overlays {
+                for up in &ov.uploads {
+                    mid.push(Barrier::texture(
+                        up.texture,
+                        whole,
+                        ResourceState::CopyDest,
+                        ResourceState::ShaderResource,
+                    ));
+                }
+            }
+            self.host
+                .barriers(cmd, &mid)
+                .map_err(if active_overlays.is_some() {
+                    RecordError::Overlay
+                } else {
+                    RecordError::Guest
+                })?;
         } else {
-            let mut pre = Vec::with_capacity(2);
-            if src_state != ResourceState::ShaderResource {
+            let mut pre = Vec::with_capacity(2 + MAX_NATIVE_OVERLAY_LAYERS);
+            if blit.src_state != ResourceState::ShaderResource {
                 pre.push(Barrier::texture(
-                    src_tex,
+                    blit.src_tex,
                     whole,
-                    src_state,
+                    blit.src_state,
                     ResourceState::ShaderResource,
                 ));
             }
             pre.push(Barrier::texture(
-                dst_tex,
+                blit.dst_tex,
                 whole,
                 ResourceState::Present,
                 ResourceState::RenderTarget,
             ));
-            self.host.barriers(cmd, &pre)?;
+            if let Some(ov) = active_overlays {
+                for up in &ov.uploads {
+                    pre.push(Barrier::texture(
+                        up.texture,
+                        whole,
+                        up.state_before,
+                        ResourceState::CopyDest,
+                    ));
+                }
+            }
+            self.host
+                .barriers(cmd, &pre)
+                .map_err(if active_overlays.is_some() {
+                    RecordError::Overlay
+                } else {
+                    RecordError::Guest
+                })?;
+
+            if let Some(ov) = active_overlays
+                && !ov.uploads.is_empty()
+            {
+                for up in &ov.uploads {
+                    self.host
+                        .copy_buffer_to_texture(cmd, &up.copy)
+                        .map_err(RecordError::Overlay)?;
+                }
+                let mut mid = Vec::with_capacity(ov.uploads.len());
+                for up in &ov.uploads {
+                    mid.push(Barrier::texture(
+                        up.texture,
+                        whole,
+                        ResourceState::CopyDest,
+                        ResourceState::ShaderResource,
+                    ));
+                }
+                self.host
+                    .barriers(cmd, &mid)
+                    .map_err(RecordError::Overlay)?;
+            }
         }
 
         let colors = [ColorAttachment {
-            view: dst_view,
+            view: blit.dst_view,
             load: LoadOp::Clear,
             store: StoreOp::Store,
             clear: BLACK_CLEAR,
@@ -1898,31 +2995,46 @@ impl NativeSwapchainPresenter {
             depth: None,
             area: None,
         };
-        self.host.begin_render_pass(cmd, &pass)?;
-        self.host.bind_graphics_pipeline(cmd, pipeline)?;
+        self.host
+            .begin_render_pass(cmd, &pass)
+            .map_err(RecordError::Guest)?;
+        self.host
+            .bind_graphics_pipeline(cmd, blit.pipeline)
+            .map_err(RecordError::Guest)?;
         let srv_ranges = [DescriptorRange {
-            heap: srv_heap,
-            first: srv_slot,
+            heap: blit.srv_heap,
+            first: blit.srv_slot,
             count: 1,
         }];
         self.host
-            .set_descriptor_table(cmd, DescriptorTable::new(0, &srv_ranges))?;
-        self.host.set_viewports(cmd, &[viewport])?;
-        self.host.set_scissors(cmd, &[scissor])?;
-        self.host.draw(cmd, DrawArgs::new(3))?;
-        self.host.end_render_pass(cmd)?;
+            .set_descriptor_table(cmd, DescriptorTable::new(0, &srv_ranges))
+            .map_err(RecordError::Guest)?;
+        self.host
+            .set_viewports(cmd, &[blit.viewport])
+            .map_err(RecordError::Guest)?;
+        self.host
+            .set_scissors(cmd, &[blit.scissor])
+            .map_err(RecordError::Guest)?;
+        self.host
+            .draw(cmd, DrawArgs::new(3))
+            .map_err(RecordError::Guest)?;
+        if let Some(ov) = active_overlays {
+            self.record_overlay_draws(cmd, ov)
+                .map_err(RecordError::Overlay)?;
+        }
+        self.host.end_render_pass(cmd).map_err(RecordError::Guest)?;
 
         let mut post = Vec::with_capacity(3);
-        if staging_info.is_none() && src_state != ResourceState::ShaderResource {
+        if blit.staging_info.is_none() && blit.src_state != ResourceState::ShaderResource {
             post.push(Barrier::texture(
-                src_tex,
+                blit.src_tex,
                 whole,
                 ResourceState::ShaderResource,
                 restore_src,
             ));
         }
         post.push(Barrier::texture(
-            dst_tex,
+            blit.dst_tex,
             whole,
             ResourceState::RenderTarget,
             ResourceState::Present,
@@ -1934,27 +3046,52 @@ impl NativeSwapchainPresenter {
                 ResourceState::CopyDest,
             ));
         }
-        self.host.barriers(cmd, &post)?;
+        self.host.barriers(cmd, &post).map_err(RecordError::Guest)?;
         if let Some(ts) = ts_slot {
             self.host
-                .write_timestamp(cmd, ts.heap, ts.first_query + 1)?;
-            self.host.resolve_queries(
-                cmd,
-                QueryRange::new(ts.heap, ts.first_query, TIMESTAMP_QUERIES_PER_SLOT),
-                ts.dst_addr,
-            )?;
+                .write_timestamp(cmd, ts.heap, ts.first_query + 1)
+                .map_err(RecordError::Guest)?;
+            self.host
+                .resolve_queries(
+                    cmd,
+                    QueryRange::new(ts.heap, ts.first_query, TIMESTAMP_QUERIES_PER_SLOT),
+                    ts.dst_addr,
+                )
+                .map_err(RecordError::Guest)?;
         }
-        self.host.end_command_list(cmd)?;
         self.host
-            .submit(&SubmitDesc::new(&[cmd]).signalling(fence, signal_value))?;
-
-        if let Some(ref mut blit) = inner.blit {
-            if let Some(ref mut st) = blit.staging {
-                st.state = ResourceState::ShaderResource;
-            }
-        }
+            .end_command_list(cmd)
+            .map_err(RecordError::Guest)?;
         Ok(())
     }
+}
+
+enum RecordError {
+    Guest(GpuError),
+    Overlay(GpuError),
+}
+
+impl RecordError {
+    fn into_gpu_error(self) -> GpuError {
+        match self {
+            Self::Guest(e) | Self::Overlay(e) => e,
+        }
+    }
+}
+
+struct PreparedBlit {
+    viewport: Viewport,
+    scissor: ScissorRect,
+    dst_tex: TextureId,
+    dst_view: TextureViewId,
+    src_tex: TextureId,
+    src_w: u32,
+    src_h: u32,
+    src_state: ResourceState,
+    srv_heap: DescriptorHeapId,
+    pipeline: GraphicsPipelineId,
+    srv_slot: u32,
+    staging_info: Option<(TextureId, ResourceState)>,
 }
 
 impl Drop for NativeSwapchainPresenter {
@@ -1964,6 +3101,9 @@ impl Drop for NativeSwapchainPresenter {
         };
         let _ = self.host.wait_idle();
         self.clear_swapchain_views(&mut inner);
+        if let Some(overlay) = inner.overlay.take() {
+            overlay.destroy(&self.host);
+        }
         if let Some(blit) = inner.blit.take() {
             blit.destroy(&self.host);
         }
@@ -2015,6 +3155,7 @@ mod tests {
         wait_fence_calls: AtomicU32,
         wait_idle_calls: AtomicU32,
         copy_texture_calls: AtomicU32,
+        copy_buffer_to_texture_calls: AtomicU32,
         draw_calls: AtomicU32,
         acquire_calls: AtomicU32,
         present_calls: AtomicU32,
@@ -2042,9 +3183,16 @@ mod tests {
         fail_next_view_create: AtomicBool,
         fail_create_query_heap: AtomicBool,
         fail_create_buffer: AtomicBool,
+        fail_create_graphics_pipeline: AtomicBool,
+        fail_copy_buffer_to_texture: AtomicBool,
         reject_srgb_reinterpret_view: AtomicBool,
         created_view_formats: Mutex<Vec<Format>>,
         created_texture_formats: Mutex<Vec<Format>>,
+        recorded_barriers: Mutex<Vec<(TextureId, ResourceState, ResourceState)>>,
+        recorded_render_pass_loads: Mutex<Vec<LoadOp>>,
+        recorded_blend_states: Mutex<Vec<BlendState>>,
+        recorded_viewports: Mutex<Vec<Viewport>>,
+        recorded_scissors: Mutex<Vec<ScissorRect>>,
     }
 
     struct StubSwapchain {
@@ -2100,6 +3248,7 @@ mod tests {
                 wait_fence_calls: AtomicU32::new(0),
                 wait_idle_calls: AtomicU32::new(0),
                 copy_texture_calls: AtomicU32::new(0),
+                copy_buffer_to_texture_calls: AtomicU32::new(0),
                 draw_calls: AtomicU32::new(0),
                 acquire_calls: AtomicU32::new(0),
                 present_calls: AtomicU32::new(0),
@@ -2127,9 +3276,16 @@ mod tests {
                 fail_next_view_create: AtomicBool::new(false),
                 fail_create_query_heap: AtomicBool::new(false),
                 fail_create_buffer: AtomicBool::new(false),
+                fail_create_graphics_pipeline: AtomicBool::new(false),
+                fail_copy_buffer_to_texture: AtomicBool::new(false),
                 reject_srgb_reinterpret_view: AtomicBool::new(false),
                 created_view_formats: Mutex::new(Vec::new()),
                 created_texture_formats: Mutex::new(Vec::new()),
+                recorded_barriers: Mutex::new(Vec::new()),
+                recorded_render_pass_loads: Mutex::new(Vec::new()),
+                recorded_blend_states: Mutex::new(Vec::new()),
+                recorded_viewports: Mutex::new(Vec::new()),
+                recorded_scissors: Mutex::new(Vec::new()),
             })
         }
 
@@ -2302,8 +3458,17 @@ mod tests {
             &self,
             desc: &GraphicsPipelineDesc<'_>,
         ) -> GpuResult<GraphicsPipelineId> {
+            if self.fail_create_graphics_pipeline.load(Ordering::Acquire) {
+                return Err(GpuError::Unsupported("injected graphics pipeline failure"));
+            }
             let id = self.mock.create_graphics_pipeline(desc)?;
             self.live_pipelines.fetch_add(1, Ordering::AcqRel);
+            if let Some(rt) = desc.render_targets.first() {
+                self.recorded_blend_states
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(rt.blend);
+            }
             Ok(id)
         }
         fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
@@ -2348,6 +3513,19 @@ mod tests {
             self.mock.reset_command_list(list)
         }
         fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            {
+                let mut rec = self
+                    .recorded_barriers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                for b in barriers {
+                    if let gantry_host_api::command::BarrierTarget::Texture { texture, .. } =
+                        b.target
+                    {
+                        rec.push((texture, b.before, b.after));
+                    }
+                }
+            }
             self.mock.barriers(list, barriers)
         }
         fn copy_buffer(
@@ -2366,6 +3544,11 @@ mod tests {
             list: CommandListId,
             copy: &gantry_host_api::command::BufferTextureCopy,
         ) -> GpuResult<()> {
+            if self.fail_copy_buffer_to_texture.load(Ordering::Acquire) {
+                return Err(GpuError::OutOfMemory);
+            }
+            self.copy_buffer_to_texture_calls
+                .fetch_add(1, Ordering::AcqRel);
             self.mock.copy_buffer_to_texture(list, copy)
         }
         fn copy_texture_to_buffer(
@@ -2397,6 +3580,12 @@ mod tests {
             list: CommandListId,
             desc: &RenderPassDesc<'_>,
         ) -> GpuResult<()> {
+            if let Some(c) = desc.colors.first() {
+                self.recorded_render_pass_loads
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(c.load);
+            }
             self.state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -2413,9 +3602,17 @@ mod tests {
             self.mock.end_render_pass(list)
         }
         fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.recorded_viewports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend_from_slice(viewports);
             self.mock.set_viewports(list, viewports)
         }
         fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.recorded_scissors
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend_from_slice(scissors);
             self.mock.set_scissors(list, scissors)
         }
         fn bind_graphics_pipeline(
@@ -4064,5 +5261,695 @@ mod tests {
         assert_eq!(host.live_cmd_lists.load(Ordering::Acquire), 0);
         assert_eq!(host.live_fences.load(Ordering::Acquire), 0);
         assert_eq!(host.live_swapchains.load(Ordering::Acquire), 0);
+    }
+
+    fn make_overlay_layer(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        rgba: [u8; 4],
+        generation: u64,
+    ) -> NativeOverlayLayer {
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            pixels.extend_from_slice(&rgba);
+        }
+        NativeOverlayLayer {
+            x,
+            y,
+            width,
+            height,
+            rgba8: Arc::from(pixels),
+            generation,
+        }
+    }
+
+    #[test]
+    fn overlay_uploads_only_on_generation_change_and_direct_copy_uses_load_pass() {
+        let host = StubSwapchainHost::new(true);
+        let presenter = NativeSwapchainPresenter::new(
+            host.clone(),
+            SurfaceTarget::win32(0x1000, 0x2000),
+            1280,
+            720,
+            PresentMode::Fifo,
+        )
+        .expect("create presenter");
+        assert!(presenter.overlay_compositor_ready());
+        assert_eq!(
+            host.recorded_blend_states.lock().unwrap().as_slice(),
+            &[BlendState::alpha()]
+        );
+
+        let src_copy = make_src_tex(&host, 1280, 720, Format::B8G8R8A8Unorm, true);
+
+        // Frame 0: no overlays -> pure direct-copy fast path (zero render pass, zero uploads).
+        presenter
+            .present_texture(
+                src_copy,
+                1280,
+                720,
+                Format::B8G8R8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("frame 0 no overlays");
+        assert_eq!(host.copy_texture_calls.load(Ordering::Acquire), 1);
+        assert_eq!(host.copy_buffer_to_texture_calls.load(Ordering::Acquire), 0);
+        assert_eq!(host.draw_calls.load(Ordering::Acquire), 0);
+        assert!(host.recorded_render_pass_loads.lock().unwrap().is_empty());
+
+        // Frame 1: set 2 overlay layers (HUD + pill) -> uploads both, direct-copy transitions
+        // CopyDest -> RenderTarget -> LoadOp::Load -> Present with 2 draws.
+        host.recorded_barriers.lock().unwrap().clear();
+        host.recorded_render_pass_loads.lock().unwrap().clear();
+        host.recorded_viewports.lock().unwrap().clear();
+        host.recorded_scissors.lock().unwrap().clear();
+
+        let hud = make_overlay_layer(12, 12, 160, 40, [16, 185, 129, 200], 1);
+        let pill = make_overlay_layer(16, 640, 240, 64, [12, 16, 22, 208], 10);
+        presenter.set_overlay_layers(vec![hud.clone(), pill.clone()]);
+
+        presenter
+            .present_texture(
+                src_copy,
+                1280,
+                720,
+                Format::B8G8R8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("frame 1 direct copy + 2 overlays");
+        assert_eq!(host.copy_texture_calls.load(Ordering::Acquire), 2);
+        assert_eq!(host.copy_buffer_to_texture_calls.load(Ordering::Acquire), 2);
+        assert_eq!(host.draw_calls.load(Ordering::Acquire), 2);
+        assert_eq!(host.map_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            host.recorded_render_pass_loads.lock().unwrap().as_slice(),
+            &[LoadOp::Load]
+        );
+        {
+            let barriers = host.recorded_barriers.lock().unwrap();
+            assert!(
+                barriers
+                    .iter()
+                    .any(|&(_, b, a)| b == ResourceState::CopyDest
+                        && a == ResourceState::RenderTarget),
+                "direct copy with overlays must transition swapchain CopyDest -> RenderTarget"
+            );
+            assert!(
+                barriers
+                    .iter()
+                    .any(|&(_, b, a)| b == ResourceState::RenderTarget
+                        && a == ResourceState::Present),
+                "direct copy with overlays must transition swapchain RenderTarget -> Present"
+            );
+        }
+        {
+            let scissors = host.recorded_scissors.lock().unwrap();
+            assert_eq!(
+                scissors.as_slice(),
+                &[
+                    ScissorRect {
+                        x: 12,
+                        y: 12,
+                        width: 160,
+                        height: 40
+                    },
+                    ScissorRect {
+                        x: 16,
+                        y: 640,
+                        width: 240,
+                        height: 64
+                    },
+                ]
+            );
+        }
+
+        // Frame 2: unchanged generations -> ZERO new map/copy_buffer_to_texture, still draws both.
+        presenter
+            .present_texture(
+                src_copy,
+                1280,
+                720,
+                Format::B8G8R8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("frame 2 unchanged generations");
+        assert_eq!(host.copy_buffer_to_texture_calls.load(Ordering::Acquire), 2);
+        assert_eq!(host.map_calls.load(Ordering::Acquire), 1);
+        assert_eq!(host.draw_calls.load(Ordering::Acquire), 4);
+
+        // Frame 3: bump only slot 1's generation -> only 1 buffer-to-texture upload.
+        let pill_gen11 = make_overlay_layer(16, 640, 240, 64, [12, 16, 22, 150], 11);
+        presenter.set_overlay_layers(vec![hud.clone(), pill_gen11]);
+        presenter
+            .present_texture(
+                src_copy,
+                1280,
+                720,
+                Format::B8G8R8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("frame 3 single dirty layer");
+        assert_eq!(host.copy_buffer_to_texture_calls.load(Ordering::Acquire), 3);
+        assert_eq!(host.draw_calls.load(Ordering::Acquire), 6);
+
+        // Frame 4: blit path (mismatched size) with 1 overlay -> draws guest + overlay in same Clear pass.
+        host.recorded_render_pass_loads.lock().unwrap().clear();
+        presenter.set_overlay_layers(vec![hud]);
+        let src_blit = make_src_tex(&host, 1920, 1080, Format::R8G8B8A8Unorm, true);
+        presenter
+            .present_texture(
+                src_blit,
+                1920,
+                1080,
+                Format::R8G8B8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("frame 4 blit + overlay");
+        // Slot 0 generation stayed 1 -> zero new uploads; 1 guest draw + 1 overlay draw = +2 draws.
+        assert_eq!(host.copy_buffer_to_texture_calls.load(Ordering::Acquire), 3);
+        assert_eq!(host.draw_calls.load(Ordering::Acquire), 8);
+        assert_eq!(
+            host.recorded_render_pass_loads.lock().unwrap().as_slice(),
+            &[LoadOp::Clear]
+        );
+
+        // Frame 5: clear overlays -> direct copy returns to zero-renderpass fast path.
+        host.recorded_render_pass_loads.lock().unwrap().clear();
+        presenter.set_overlay_layers(Vec::new());
+        presenter
+            .present_texture(
+                src_copy,
+                1280,
+                720,
+                Format::B8G8R8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("frame 5 overlays cleared");
+        assert!(host.recorded_render_pass_loads.lock().unwrap().is_empty());
+        assert_eq!(host.draw_calls.load(Ordering::Acquire), 8);
+
+        assert_eq!(host.wait_idle_calls.load(Ordering::Acquire), 0);
+        host.destroy_texture(src_copy);
+        host.destroy_texture(src_blit);
+        drop(presenter);
+        assert_eq!(host.live_textures.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_views.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_buffers.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_pipelines.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_root_sigs.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_heaps.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn overlay_texture_growth_retires_via_fence_without_wait_idle_and_cleans_up_on_drop() {
+        let host = StubSwapchainHost::new(true);
+        *host.manual_fences.lock().unwrap() = Some(HashMap::new());
+        let presenter = NativeSwapchainPresenter::new(
+            host.clone(),
+            SurfaceTarget::win32(0x1000, 0x2000),
+            1280,
+            720,
+            PresentMode::Fifo,
+        )
+        .expect("create presenter");
+        let src = make_src_tex(&host, 1280, 720, Format::B8G8R8A8Unorm, true);
+
+        // Frame 0: small HUD (160x40), fence kept unretired.
+        presenter.set_overlay_layers(vec![make_overlay_layer(
+            12,
+            12,
+            160,
+            40,
+            [255, 255, 255, 220],
+            1,
+        )]);
+        presenter
+            .present_texture(src, 1280, 720, Format::B8G8R8A8Unorm, ResourceState::Common)
+            .expect("frame 0 small hud");
+        let tex_after_small = host.live_textures.load(Ordering::Acquire);
+
+        // Frame 1: grow HUD to Developer tier (360x320) while Frame 0 is still in flight ->
+        // retires old texture without calling wait_idle()!
+        presenter.set_overlay_layers(vec![make_overlay_layer(
+            12,
+            12,
+            360,
+            320,
+            [255, 255, 255, 220],
+            2,
+        )]);
+        presenter
+            .present_texture(src, 1280, 720, Format::B8G8R8A8Unorm, ResourceState::Common)
+            .expect("frame 1 grown hud");
+        assert_eq!(host.wait_idle_calls.load(Ordering::Acquire), 0);
+        assert_eq!(
+            host.live_textures.load(Ordering::Acquire),
+            tex_after_small + 1,
+            "old overlay texture must remain live while frame 0 fence is in flight"
+        );
+
+        // Frame 2: shrink back to Minimal (160x40) -> grow-only reuses 360x320 texture, zero new tex!
+        presenter.set_overlay_layers(vec![make_overlay_layer(
+            12,
+            12,
+            160,
+            40,
+            [255, 255, 255, 220],
+            3,
+        )]);
+        presenter
+            .present_texture(src, 1280, 720, Format::B8G8R8A8Unorm, ResourceState::Common)
+            .expect("frame 2 shrunk hud reuses grow-only texture");
+        assert_eq!(
+            host.live_textures.load(Ordering::Acquire),
+            tex_after_small + 1
+        );
+
+        // Complete frame 0's fence -> next present reaps retired old overlay texture with zero wait_idle.
+        let sig0 = host.state.lock().unwrap().submitted_signals[0];
+        host.manual_fences
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .insert(sig0.0, sig0.1);
+        presenter
+            .present_texture(src, 1280, 720, Format::B8G8R8A8Unorm, ResourceState::Common)
+            .expect("frame 3 reaps retired overlay texture");
+        assert_eq!(host.wait_idle_calls.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_textures.load(Ordering::Acquire), tex_after_small);
+
+        host.destroy_texture(src);
+        drop(presenter);
+        assert_eq!(host.live_textures.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_views.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_buffers.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_pipelines.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_root_sigs.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_heaps.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn overlay_fails_closed_on_pipeline_or_upload_error_without_failing_present() {
+        // 1) Pipeline creation failure at presenter init -> presenter succeeds, ready == false,
+        //    present succeeds cleanly with zero overlay draws and zero leaks.
+        let host = StubSwapchainHost::new(true);
+        host.fail_create_graphics_pipeline
+            .store(true, Ordering::Release);
+        let presenter = NativeSwapchainPresenter::new(
+            host.clone(),
+            SurfaceTarget::win32(0x1000, 0x2000),
+            1280,
+            720,
+            PresentMode::Fifo,
+        )
+        .expect("presenter succeeds even when overlay pipeline fails");
+        assert!(!presenter.overlay_compositor_ready());
+        assert_eq!(host.live_pipelines.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_root_sigs.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_heaps.load(Ordering::Acquire), 0);
+
+        let src = make_src_tex(&host, 1280, 720, Format::B8G8R8A8Unorm, true);
+        presenter.set_overlay_layers(vec![make_overlay_layer(
+            12,
+            12,
+            120,
+            32,
+            [255, 0, 0, 255],
+            1,
+        )]);
+        presenter
+            .present_texture(src, 1280, 720, Format::B8G8R8A8Unorm, ResourceState::Common)
+            .expect("guest present succeeds with overlay skipped");
+        assert_eq!(host.copy_texture_calls.load(Ordering::Acquire), 1);
+        assert_eq!(host.draw_calls.load(Ordering::Acquire), 0);
+        host.destroy_texture(src);
+        drop(presenter);
+
+        // 2) Upload buffer creation failure -> clears overlay_compositor_ready, skips overlay,
+        //    guest present still succeeds.
+        let host2 = StubSwapchainHost::new(true);
+        let presenter2 = NativeSwapchainPresenter::new(
+            host2.clone(),
+            SurfaceTarget::win32(0x1000, 0x2000),
+            1280,
+            720,
+            PresentMode::Fifo,
+        )
+        .expect("create presenter2");
+        assert!(presenter2.overlay_compositor_ready());
+        host2.fail_create_buffer.store(true, Ordering::Release);
+        let src2 = make_src_tex(&host2, 1280, 720, Format::B8G8R8A8Unorm, true);
+        presenter2.set_overlay_layers(vec![make_overlay_layer(
+            12,
+            12,
+            120,
+            32,
+            [255, 0, 0, 255],
+            1,
+        )]);
+        presenter2
+            .present_texture(
+                src2,
+                1280,
+                720,
+                Format::B8G8R8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("guest present succeeds despite overlay buffer allocation error");
+        assert!(!presenter2.overlay_compositor_ready());
+        assert_eq!(host2.copy_texture_calls.load(Ordering::Acquire), 1);
+        assert_eq!(host2.draw_calls.load(Ordering::Acquire), 0);
+        host2.destroy_texture(src2);
+        drop(presenter2);
+        assert_eq!(host2.live_textures.load(Ordering::Acquire), 0);
+        assert_eq!(host2.live_views.load(Ordering::Acquire), 0);
+        assert_eq!(host2.live_buffers.load(Ordering::Acquire), 0);
+
+        // 3) copy_buffer_to_texture recording error -> resets cmd list, clears ready flag, retries
+        //    guest direct copy cleanly without failing present_texture.
+        let host3 = StubSwapchainHost::new(true);
+        let presenter3 = NativeSwapchainPresenter::new(
+            host3.clone(),
+            SurfaceTarget::win32(0x1000, 0x2000),
+            1280,
+            720,
+            PresentMode::Fifo,
+        )
+        .expect("create presenter3");
+        assert!(presenter3.overlay_compositor_ready());
+        host3
+            .fail_copy_buffer_to_texture
+            .store(true, Ordering::Release);
+        let src3 = make_src_tex(&host3, 1280, 720, Format::B8G8R8A8Unorm, true);
+        presenter3.set_overlay_layers(vec![make_overlay_layer(
+            12,
+            12,
+            120,
+            32,
+            [0, 255, 0, 255],
+            1,
+        )]);
+        presenter3
+            .present_texture(
+                src3,
+                1280,
+                720,
+                Format::B8G8R8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("guest present retries cleanly without overlays on copy error");
+        assert!(!presenter3.overlay_compositor_ready());
+        assert_eq!(host3.draw_calls.load(Ordering::Acquire), 0);
+        host3.destroy_texture(src3);
+        drop(presenter3);
+        assert_eq!(host3.live_textures.load(Ordering::Acquire), 0);
+        assert_eq!(host3.live_views.load(Ordering::Acquire), 0);
+        assert_eq!(host3.live_buffers.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn vk_overlay_compositor_blends_straight_alpha_with_zero_validation_errors() {
+        use gantry_host::context::{Context, validation_errors};
+        use gantry_host::vkhost::VkHost;
+
+        let Ok(ctx) = Context::new(true, None, None) else {
+            return;
+        };
+        let Ok(vk_host) = VkHost::new(ctx) else {
+            return;
+        };
+        let host: Arc<dyn HostGpu> = Arc::new(vk_host);
+        let val_before = validation_errors();
+
+        let dst_w = 64u32;
+        let dst_h = 64u32;
+        let mut overlay = OverlayCompositorState::try_new(&host, Format::B8G8R8A8Unorm)
+            .expect("create live Vulkan overlay compositor");
+
+        // Destination BGRA8 target cleared to opaque blue (B=200, G=100, R=40, A=255).
+        let dst_tex = host
+            .create_texture(
+                &TextureDesc::texture_2d(
+                    dst_w,
+                    dst_h,
+                    Format::B8G8R8A8Unorm,
+                    TextureUsage {
+                        render_target: true,
+                        copy_source: true,
+                        copy_dest: true,
+                        ..TextureUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Device)
+                .starting_in(ResourceState::Undefined),
+            )
+            .expect("create dst tex");
+        let dst_view = host
+            .create_texture_view(&TextureViewDesc::level_zero(dst_tex, Format::B8G8R8A8Unorm))
+            .expect("create dst view");
+
+        // Grow-only RGBA8 overlay texture (32x32) with a 16x16 active subrect uploaded at (0,0).
+        let ov_tex = host
+            .create_texture(
+                &TextureDesc::texture_2d(
+                    32,
+                    32,
+                    Format::R8G8B8A8Unorm,
+                    TextureUsage {
+                        sampled: true,
+                        copy_dest: true,
+                        ..TextureUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Device)
+                .starting_in(ResourceState::Undefined),
+            )
+            .expect("create ov tex");
+        let ov_view = host
+            .create_texture_view(&TextureViewDesc::level_zero(ov_tex, Format::R8G8B8A8Unorm))
+            .expect("create ov view");
+        let heap_slot = overlay.alloc_srv_slot(&host).expect("alloc srv slot");
+        host.write_descriptors(overlay.srv_heap, heap_slot, &[Descriptor::Texture(ov_view)])
+            .expect("write ov srv");
+        host.descriptors_written(DescriptorRange {
+            heap: overlay.srv_heap,
+            first: heap_slot,
+            count: 1,
+        });
+
+        // Straight-alpha RGBA8 overlay: R=240, G=20, B=0, A=128 (~50% red).
+        let layer_w = 16u32;
+        let layer_h = 16u32;
+        let layer_bytes = (layer_w * layer_h * 4) as u64;
+        let upload_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    layer_bytes,
+                    BufferUsage {
+                        copy_source: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("create upload buf");
+        {
+            let mut pixels = Vec::with_capacity(layer_bytes as usize);
+            for _ in 0..(layer_w * layer_h) {
+                pixels.extend_from_slice(&[240, 20, 0, 128]);
+            }
+            let mut mapped = host
+                .map_buffer(upload_buf, 0, layer_bytes)
+                .expect("map upload");
+            mapped.write(0, &pixels).expect("write upload");
+            host.unmap_buffer(mapped);
+        }
+
+        let rb_bytes = (dst_w * dst_h * 4) as u64;
+        let rb_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    rb_bytes,
+                    BufferUsage {
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Readback),
+            )
+            .expect("create readback buf");
+
+        let cmd = host
+            .create_command_list(CommandListKind::Graphics)
+            .expect("create cmd");
+        let fence = host.create_fence(0).expect("create fence");
+        let whole = SubresourceRange::whole(TextureAspect::Color, 1, 1);
+        let (vp, sc) = compute_overlay_draw_rects(8, 8, layer_w, layer_h, 32, 32, dst_w, dst_h)
+            .expect("overlay rects");
+
+        host.begin_command_list(cmd).expect("begin");
+        host.barriers(
+            cmd,
+            &[
+                Barrier::texture(
+                    dst_tex,
+                    whole,
+                    ResourceState::Undefined,
+                    ResourceState::RenderTarget,
+                ),
+                Barrier::texture(
+                    ov_tex,
+                    whole,
+                    ResourceState::Undefined,
+                    ResourceState::CopyDest,
+                ),
+            ],
+        )
+        .expect("pre barriers");
+        host.copy_buffer_to_texture(
+            cmd,
+            &BufferTextureCopy {
+                buffer: upload_buf,
+                buffer_offset: 0,
+                row_pitch: layer_w * 4,
+                slice_pitch: layer_w * layer_h * 4,
+                texture: TextureSubresource::whole(ov_tex, TextureAspect::Color),
+                extent: Extent3::texture_2d(layer_w, layer_h),
+            },
+        )
+        .expect("upload ov");
+        host.barriers(
+            cmd,
+            &[Barrier::texture(
+                ov_tex,
+                whole,
+                ResourceState::CopyDest,
+                ResourceState::ShaderResource,
+            )],
+        )
+        .expect("ov shader barrier");
+
+        // Pass 1: clear dst to opaque (R=40/255, G=100/255, B=200/255, A=1).
+        let clear_colors = [ColorAttachment::clear(
+            dst_view,
+            [40.0 / 255.0, 100.0 / 255.0, 200.0 / 255.0, 1.0],
+        )];
+        host.begin_render_pass(
+            cmd,
+            &RenderPassDesc {
+                colors: &clear_colors,
+                depth: None,
+                area: None,
+            },
+        )
+        .expect("begin clear");
+        host.end_render_pass(cmd).expect("end clear");
+
+        // Pass 2: LoadOp::Load + straight-alpha overlay draw at (8..24, 8..24).
+        let load_colors = [ColorAttachment::load(dst_view)];
+        host.begin_render_pass(
+            cmd,
+            &RenderPassDesc {
+                colors: &load_colors,
+                depth: None,
+                area: None,
+            },
+        )
+        .expect("begin overlay load pass");
+        host.bind_graphics_pipeline(cmd, overlay.pipeline)
+            .expect("bind ov");
+        let srv_ranges = [DescriptorRange {
+            heap: overlay.srv_heap,
+            first: heap_slot,
+            count: 1,
+        }];
+        host.set_descriptor_table(cmd, DescriptorTable::new(0, &srv_ranges))
+            .expect("set ov table");
+        host.set_viewports(cmd, &[vp]).expect("set vp");
+        host.set_scissors(cmd, &[sc]).expect("set sc");
+        host.draw(cmd, DrawArgs::new(3)).expect("draw ov");
+        host.end_render_pass(cmd).expect("end ov pass");
+
+        host.barriers(
+            cmd,
+            &[Barrier::texture(
+                dst_tex,
+                whole,
+                ResourceState::RenderTarget,
+                ResourceState::CopySource,
+            )],
+        )
+        .expect("to copy src");
+        host.copy_texture_to_buffer(
+            cmd,
+            &BufferTextureCopy {
+                buffer: rb_buf,
+                buffer_offset: 0,
+                row_pitch: dst_w * 4,
+                slice_pitch: dst_w * dst_h * 4,
+                texture: TextureSubresource::whole(dst_tex, TextureAspect::Color),
+                extent: Extent3::texture_2d(dst_w, dst_h),
+            },
+        )
+        .expect("readback copy");
+        host.end_command_list(cmd).expect("end");
+        host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, 1))
+            .expect("submit");
+        host.wait_fence(fence, 1, Some(5_000_000_000))
+            .expect("wait fence");
+
+        let mut out = vec![0u8; rb_bytes as usize];
+        {
+            let mut mapped = host.map_buffer(rb_buf, 0, rb_bytes).expect("map rb");
+            mapped.read(0, &mut out).expect("read rb");
+            host.unmap_buffer(mapped);
+        }
+
+        // BGRA8 pixel outside overlay (2, 2): untouched clear color [B=200, G=100, R=40].
+        let off_idx = ((2 * dst_w + 2) * 4) as usize;
+        assert!((out[off_idx] as i32 - 200).abs() <= 1);
+        assert!((out[off_idx + 1] as i32 - 100).abs() <= 1);
+        assert!((out[off_idx + 2] as i32 - 40).abs() <= 1);
+
+        // BGRA8 pixel inside overlay (12, 12): straight-alpha blend with a = 128/255:
+        // R ≈ 240*(128/255) + 40*(127/255) ≈ 140
+        // G ≈  20*(128/255) + 100*(127/255) ≈ 60
+        // B ≈   0*(128/255) + 200*(127/255) ≈ 100
+        let in_idx = ((12 * dst_w + 12) * 4) as usize;
+        assert!(
+            (out[in_idx] as i32 - 100).abs() <= 2,
+            "blended B expected ~100, got {}",
+            out[in_idx]
+        );
+        assert!(
+            (out[in_idx + 1] as i32 - 60).abs() <= 2,
+            "blended G expected ~60, got {}",
+            out[in_idx + 1]
+        );
+        assert!(
+            (out[in_idx + 2] as i32 - 140).abs() <= 2,
+            "blended R expected ~140, got {}",
+            out[in_idx + 2]
+        );
+
+        let _ = host.wait_idle();
+        host.destroy_fence(fence);
+        host.destroy_command_list(cmd);
+        host.destroy_buffer(rb_buf);
+        host.destroy_buffer(upload_buf);
+        host.destroy_texture_view(ov_view);
+        host.destroy_texture(ov_tex);
+        host.destroy_texture_view(dst_view);
+        host.destroy_texture(dst_tex);
+        overlay.destroy(&host);
+
+        assert_eq!(
+            validation_errors(),
+            val_before,
+            "live Vulkan overlay compositor produced validation errors"
+        );
     }
 }
