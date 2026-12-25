@@ -73,15 +73,19 @@ pub use vtable::{
 };
 pub(crate) use vtable::{
     new_guest_va_sync_buffer_inner, new_guest_va_sync_buffer_inner_with_drop_hook,
-    new_reserved_resource_with_reaper_and_drop_hook, new_resource_with_aliased_host_import,
-    new_resource_with_drop_hook, new_resource_with_dual_depth_uav_and_reaper,
-    new_resource_with_evictable_external_host_import,
+    new_reserved_resource_with_reaper_and_drop_hook,
+    new_resource_with_aliased_host_import_and_drop_hook, new_resource_with_drop_hook,
+    new_resource_with_dual_depth_uav_and_reaper, new_resource_with_evictable_external_host_import,
     new_resource_with_external_host_import_and_drop_hook,
-    new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
-    new_resource_with_reaper, new_resource_with_xbox_texture_backing_and_reaper,
+    new_resource_with_guest_allocation_and_xbox_texture_backing,
+    new_resource_with_guest_va_sync_and_drop_hook, new_resource_with_reaper,
+    new_resource_with_xbox_texture_backing_and_reaper,
 };
 #[cfg(test)]
-pub(crate) use vtable::{new_resource_with_dual_depth_uav, new_resource_with_xbox_texture_backing};
+pub(crate) use vtable::{
+    new_resource_with_aliased_host_import, new_resource_with_dual_depth_uav,
+    new_resource_with_guest_va_sync, new_resource_with_xbox_texture_backing,
+};
 #[allow(unused_imports)]
 pub(crate) use xbox_texture::{
     BATCH_STAGING_CHUNK_BYTES, MAX_POOLED_STAGING_BUFFERS, MAX_POOLED_STAGING_BYTES,

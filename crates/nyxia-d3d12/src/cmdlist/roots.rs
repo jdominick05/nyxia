@@ -625,7 +625,9 @@ impl RootDescriptorKind {
 ///
 /// Missing/out-of-range parameters, non-descriptor roots (`Constants`/`Table`/heap roots), and
 /// cross-kind descriptor setters return before any recording-state mutation or host call
-/// (whole-call no-op). Matching calls keep the existing size mapping and replay semantics.
+/// (whole-call no-op). When a live placed buffer covers `gpu_va`, the stored span is clamped to
+/// that placed buffer's remaining logical bytes (`logical_size - offset`); otherwise the
+/// underlying slab or buffer remainder is preserved.
 fn record_root_descriptor(
     obj: &ID3D12GraphicsCommandList,
     is_compute: bool,
@@ -634,11 +636,12 @@ fn record_root_descriptor(
     kind: RootDescriptorKind,
 ) {
     const ROOT_DESC_MIN_SPAN: u64 = 256;
-    let translated_covering = obj.state.buffer_addrs.resolve_host_address_covering(
-        &*obj.state.host,
-        gpu_va,
-        ROOT_DESC_MIN_SPAN,
-    );
+    let placed_rem = obj.state.buffer_addrs.resolve_placed_remaining(gpu_va);
+    let min_span = placed_rem.map_or(ROOT_DESC_MIN_SPAN, |r| ROOT_DESC_MIN_SPAN.min(r).max(1));
+    let translated_covering =
+        obj.state
+            .buffer_addrs
+            .resolve_host_address_covering(&*obj.state.host, gpu_va, min_span);
     let mut rec = obj
         .state
         .recording
@@ -656,13 +659,12 @@ fn record_root_descriptor(
         return;
     }
     let (addr, size) = if let Some((host_addr, rem)) = translated_covering {
-        (host_addr, rem)
+        let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
+        (host_addr, bounded)
     } else if obj.state.is_xbox {
         drop(rec);
         let fallback = match obj.state.uma_importer.as_ref() {
-            Some(importer) => {
-                importer.resolve_or_auto_import_host_address(gpu_va, ROOT_DESC_MIN_SPAN)
-            }
+            Some(importer) => importer.resolve_or_auto_import_host_address(gpu_va, min_span),
             None => obj
                 .state
                 .buffer_addrs
@@ -676,10 +678,15 @@ fn record_root_descriptor(
         let (host_addr, rem) = match fallback {
             Ok(res) => res,
             Err(reason) => {
-                trace_va_translate_miss_with_span("SetRootDescriptor", reason, ROOT_DESC_MIN_SPAN);
+                trace_va_translate_miss_with_span("SetRootDescriptor", reason, min_span);
                 return;
             }
         };
+        let bounded = obj
+            .state
+            .buffer_addrs
+            .resolve_placed_remaining(gpu_va)
+            .map_or(rem, |logical_rem| rem.min(logical_rem));
         rec = obj
             .state
             .recording
@@ -697,14 +704,17 @@ fn record_root_descriptor(
         if !kind.matches(meta) {
             return;
         }
-        phase.descriptors.insert(param_index, (host_addr, rem));
+        phase.descriptors.insert(param_index, (host_addr, bounded));
         phase.dirty = true;
         return;
     } else {
-        obj.state
+        let (host_addr, rem) = obj
+            .state
             .buffer_addrs
             .resolve_host_address(&*obj.state.host, gpu_va)
-            .unwrap_or((gpu_va, ROOT_DESC_MIN_SPAN))
+            .unwrap_or((gpu_va, ROOT_DESC_MIN_SPAN));
+        let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
+        (host_addr, bounded)
     };
     phase.descriptors.insert(param_index, (addr, size));
     phase.dirty = true;

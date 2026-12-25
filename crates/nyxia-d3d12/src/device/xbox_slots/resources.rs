@@ -5,10 +5,11 @@ use crate::exports::BackingAlias;
 use crate::resource::{
     DualDepthUavState, ExternalHostImportBacking, GuestVaSync, ResourceHandle,
     XboxTextureGuestBacking, compute_xbox_texture_layout, is_committed_readable_guest_range,
-    new_resource, new_resource_with_aliased_host_import, new_resource_with_drop_hook,
+    new_resource_with_aliased_host_import_and_drop_hook, new_resource_with_drop_hook,
     new_resource_with_dual_depth_uav_and_reaper, new_resource_with_evictable_external_host_import,
     new_resource_with_external_host_import_and_drop_hook,
-    new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
+    new_resource_with_guest_allocation_and_xbox_texture_backing,
+    new_resource_with_guest_va_sync_and_drop_hook,
     new_resource_with_xbox_texture_backing_and_reaper, range_touches_physical_allocation,
 };
 use crate::trace::{
@@ -179,6 +180,27 @@ pub(in crate::device) fn xbox_slot133_dual_depth_uav_desc(
     Some(Ok(GantryResourceDesc::Texture(tex_desc, depth_format)))
 }
 
+/// Register a placed buffer's logical `(resource_location, logical_size)` extent in `buffer_addrs`
+/// and return an `on_drop` cleanup hook removing that extent (and `owned_buf_id`, if this resource
+/// owns a dedicated host buffer entry in `buffer_addrs`).
+fn register_placed_buffer_drop_hook(
+    buffer_addrs: &Arc<crate::cmdlist::BufferAddressRegistry>,
+    resource_location: u64,
+    logical_size: u64,
+    owned_buf_id: Option<gantry_host_api::BufferId>,
+) -> Box<dyn FnOnce() + Send + Sync> {
+    let token = buffer_addrs.insert_placed_extent(resource_location, logical_size);
+    let buffer_addrs = Arc::clone(buffer_addrs);
+    Box::new(move || {
+        if let Some(buf_id) = owned_buf_id {
+            buffer_addrs.remove_by_id(buf_id);
+        }
+        if let Some(token) = token {
+            buffer_addrs.remove_placed_extent(token);
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::device) fn compute_placed_buffer_import_size(
     resource_location: u64,
@@ -330,7 +352,13 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     // slab_buf_id)` entry (keyed by `backing_va` for aliased ranges), and
                     // `BufferAddressRegistry` translates `dest_va -> backing_va` automatically.
                     trace.backing = "buffer-uma-alias";
-                    new_resource_with_aliased_host_import(
+                    let on_drop = register_placed_buffer_drop_hook(
+                        &dev.state.buffer_addrs,
+                        resource_location,
+                        rd.width,
+                        None,
+                    );
+                    new_resource_with_aliased_host_import_and_drop_hook(
                         Arc::clone(&dev.state.host),
                         ResourceHandle::Buffer(slab_buf_id),
                         slab_offset,
@@ -342,6 +370,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         &dev.state.upload_tracker,
                         slab_va as usize,
                         Arc::clone(&dev.state.uma_importer) as Arc<dyn std::any::Any + Send + Sync>,
+                        Some(on_drop),
                     )
                 } else {
                     let candidate_import_size = (!is_non_contiguous_alias)
@@ -492,11 +521,12 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         trace.backing = "buffer-imported";
                         match imported {
                             PlacedExternalImport::Direct(buf_id, pin, range_guard) => {
-                                let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
-                                let on_drop: Box<dyn FnOnce() + Send + Sync> =
-                                    Box::new(move || {
-                                        buffer_addrs.remove_by_id(buf_id);
-                                    });
+                                let on_drop = register_placed_buffer_drop_hook(
+                                    &dev.state.buffer_addrs,
+                                    resource_location,
+                                    rd.width,
+                                    Some(buf_id),
+                                );
                                 new_resource_with_external_host_import_and_drop_hook(
                                     Arc::clone(&dev.state.host),
                                     ResourceHandle::Buffer(buf_id),
@@ -513,11 +543,12 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                 )
                             }
                             PlacedExternalImport::Evictable(buf_id, evictable) => {
-                                let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
-                                let on_drop: Box<dyn FnOnce() + Send + Sync> =
-                                    Box::new(move || {
-                                        buffer_addrs.remove_by_id(buf_id);
-                                    });
+                                let on_drop = register_placed_buffer_drop_hook(
+                                    &dev.state.buffer_addrs,
+                                    resource_location,
+                                    rd.width,
+                                    Some(buf_id),
+                                );
                                 new_resource_with_evictable_external_host_import(
                                     Arc::clone(&dev.state.host),
                                     ResourceHandle::Buffer(buf_id),
@@ -544,7 +575,13 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         // Unaligned or overlapping static `MEM_PHYSICAL` placed buffer: coalesce
                         // onto a bounded zero-copy slab instead of falling back to `GuestVaSync`.
                         trace.backing = "buffer-uma-alias";
-                        new_resource_with_aliased_host_import(
+                        let on_drop = register_placed_buffer_drop_hook(
+                            &dev.state.buffer_addrs,
+                            resource_location,
+                            rd.width,
+                            None,
+                        );
+                        new_resource_with_aliased_host_import_and_drop_hook(
                             Arc::clone(&dev.state.host),
                             ResourceHandle::Buffer(slab_buf_id),
                             slab_offset,
@@ -557,6 +594,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                             slab_va as usize,
                             Arc::clone(&dev.state.uma_importer)
                                 as Arc<dyn std::any::Any + Send + Sync>,
+                            Some(on_drop),
                         )
                     } else {
                         let buf_id = match dev.state.host.create_buffer(&upload_buf_desc) {
@@ -676,7 +714,13 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                 transient_pinner,
                             ),
                         };
-                        new_resource_with_guest_va_sync(
+                        let on_drop = register_placed_buffer_drop_hook(
+                            &dev.state.buffer_addrs,
+                            resource_location,
+                            rd.width,
+                            Some(buf_id),
+                        );
+                        new_resource_with_guest_va_sync_and_drop_hook(
                             Arc::clone(&dev.state.host),
                             ResourceHandle::Buffer(buf_id),
                             rd,
@@ -686,6 +730,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                             resource_location,
                             &dev.state.upload_tracker,
                             guest_va_sync,
+                            Some(on_drop),
                         )
                     }
                 }
@@ -706,7 +751,13 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     .buffer_addrs
                     .insert(resource_location, rd.width, buf_id);
                 trace.backing = "buffer";
-                new_resource(
+                let on_drop = register_placed_buffer_drop_hook(
+                    &dev.state.buffer_addrs,
+                    resource_location,
+                    rd.width,
+                    Some(buf_id),
+                );
+                new_resource_with_drop_hook(
                     Arc::clone(&dev.state.host),
                     ResourceHandle::Buffer(buf_id),
                     rd,
@@ -715,6 +766,8 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     MemoryClass::Device,
                     resource_location,
                     &dev.state.upload_tracker,
+                    on_drop,
+                    Arc::clone(&dev.state.deferred_texture_reaper),
                 )
             }
         }

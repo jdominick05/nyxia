@@ -649,6 +649,7 @@ pub(crate) fn new_resource_with_evictable_external_host_import(
 /// The resource does not register with `UploadTracker` (coherent zero-copy memory), reports
 /// `host_import_addr` directly from `Map`/`Unmap`, and never destroys the shared host `BufferId`
 /// on drop. `owner` is retained so the slab owner strictly outlives this resource.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_resource_with_aliased_host_import(
     host: Arc<dyn HostGpu>,
@@ -662,6 +663,39 @@ pub(crate) fn new_resource_with_aliased_host_import(
     upload_tracker: &UploadTracker,
     host_import_addr: usize,
     owner: Arc<dyn std::any::Any + Send + Sync>,
+) -> ComPtr<ID3D12Resource> {
+    new_resource_with_aliased_host_import_and_drop_hook(
+        host,
+        handle,
+        host_buffer_offset,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        host_import_addr,
+        owner,
+        None,
+    )
+}
+
+/// Create an `ID3D12Resource` COM object aliasing a subrange of a shared host-imported buffer
+/// with an optional drop hook invoked before dropping the retained slab owner.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_resource_with_aliased_host_import_and_drop_hook(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    host_buffer_offset: u64,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    host_import_addr: usize,
+    owner: Arc<dyn std::any::Any + Send + Sync>,
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 ) -> ComPtr<ID3D12Resource> {
     new_resource_inner(
         host,
@@ -684,7 +718,7 @@ pub(crate) fn new_resource_with_aliased_host_import(
         None,
         None,
         None,
-        None,
+        on_drop,
         Arc::new(DeferredTextureReaper::new_detached()),
     )
 }
@@ -779,6 +813,7 @@ pub(crate) fn new_guest_va_sync_buffer_inner_with_drop_hook(
 
 /// Create an `ID3D12Resource` COM object backed by a host `Upload` buffer synchronized from a
 /// guest virtual-memory range on submit.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_resource_with_guest_va_sync(
     host: Arc<dyn HostGpu>,
@@ -790,6 +825,35 @@ pub(crate) fn new_resource_with_guest_va_sync(
     gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
     upload_tracker: &UploadTracker,
     guest_va_sync: GuestVaSync,
+) -> ComPtr<ID3D12Resource> {
+    new_resource_with_guest_va_sync_and_drop_hook(
+        host,
+        handle,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        guest_va_sync,
+        None,
+    )
+}
+
+/// Create an `ID3D12Resource` COM object backed by a host `Upload` buffer synchronized from a
+/// guest virtual-memory range on submit, with an optional drop hook invoked before host teardown.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_resource_with_guest_va_sync_and_drop_hook(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    guest_va_sync: GuestVaSync,
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 ) -> ComPtr<ID3D12Resource> {
     new_resource_inner(
         host,
@@ -812,7 +876,7 @@ pub(crate) fn new_resource_with_guest_va_sync(
         Some(guest_va_sync),
         None,
         None,
-        None,
+        on_drop,
         Arc::new(DeferredTextureReaper::new_detached()),
     )
 }

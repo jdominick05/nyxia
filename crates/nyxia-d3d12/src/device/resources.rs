@@ -1333,9 +1333,13 @@ pub(super) unsafe extern "win64" fn dev_create_placed_resource(
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
             dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
+            let placed_extent_token = dev.state.buffer_addrs.insert_placed_extent(addr, rd.width);
             let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
             let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
                 buffer_addrs.remove_by_id(buf_id);
+                if let Some(token) = placed_extent_token {
+                    buffer_addrs.remove_placed_extent(token);
+                }
             });
             (
                 ResourceHandle::Buffer(buf_id),
@@ -2024,9 +2028,13 @@ unsafe fn create_placed_resource_public_inner(
                 }
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+            let placed_extent_token = dev.state.buffer_addrs.insert_placed_extent(addr, rd.width);
             let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
             let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
                 buffer_addrs.remove_by_id(buf_id);
+                if let Some(token) = placed_extent_token {
+                    buffer_addrs.remove_placed_extent(token);
+                }
             });
             (
                 ResourceHandle::Buffer(buf_id),
