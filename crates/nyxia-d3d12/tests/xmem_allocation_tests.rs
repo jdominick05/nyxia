@@ -955,13 +955,14 @@ fn call_slot127(
     layout: D3D12_BARRIER_LAYOUT,
     riid: Option<&GUID>,
 ) -> (HRESULT, *mut c_void) {
+    let desc1 = desc_to_desc1(desc);
     let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
     let hr = unsafe {
         slot127_fn(dev_ptr)(
             dev_ptr,
             hp as *const D3D12_HEAP_PROPERTIES as usize,
             heap_flags as usize,
-            desc as *const D3D12_RESOURCE_DESC as usize,
+            &desc1 as *const nyxia_d3d12::types::D3D12_RESOURCE_DESC1 as usize,
             layout as usize,
             0,
             0,
@@ -1318,13 +1319,14 @@ fn check_both_origins_invalid_and_probe_do_not_allocate() {
 
         if xbox {
             // Capability probe (ppvResource == null) returns S_FALSE without allocator/host work.
+            let desc1 = desc_to_desc1(&desc);
             let layout = D3D12_BARRIER_LAYOUT_UNDEFINED;
             let hr = unsafe {
                 slot127_fn(dev_ptr)(
                     dev_ptr,
                     &hp as *const D3D12_HEAP_PROPERTIES as usize,
                     D3D12_HEAP_FLAG_NONE as usize,
-                    &desc as *const D3D12_RESOURCE_DESC as usize,
+                    &desc1 as *const nyxia_d3d12::types::D3D12_RESOURCE_DESC1 as usize,
                     layout as usize,
                     0,
                     0,

@@ -4636,7 +4636,7 @@ fn create_resource_failure_diagnostics_capture_all_entry_points() {
                 xbox_this,
                 &hp as *const D3D12_HEAP_PROPERTIES as usize,
                 D3D12_HEAP_FLAG_NONE as usize,
-                &buf_desc as *const D3D12_RESOURCE_DESC as usize,
+                &buf_desc1 as *const D3D12_RESOURCE_DESC1 as usize,
                 D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
                 0,
                 0,
