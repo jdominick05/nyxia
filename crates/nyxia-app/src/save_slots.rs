@@ -1,12 +1,23 @@
 #![allow(dead_code)]
 //! Effective save storage root resolution and named save slot path/CRUD helpers.
 //!
-//! Each save slot maps to an isolated directory layout under the resolved root:
-//! - `<effective_root>/<slot_id>/gamesave` (`XGameSave` `NXGSAVE1` containers)
-//! - `<effective_root>/<slot_id>/console` (writable console drives `settings:`, `p:`/`pls:`, `t:`)
+//! Layout preserving backwards compatibility with `#645` flat installs:
+//! - Default slot (`"default"`): maps directly onto the flat root so existing
+//!   `#645` saves remain intact on upgrade:
+//!   - `<effective_root>/gamesave` (`XGameSave` `NXGSAVE1` containers)
+//!   - `<effective_root>/console` (writable console drives `settings:`, `p:`/`pls:`, `t:`)
+//! - Non-default custom slots (`slot_id != "default"`): isolated under `slots/` so
+//!   even slot IDs like `"gamesave"` or `"console"` can never collide with the
+//!   default slot:
+//!   - `<effective_root>/slots/<slot_id>/gamesave`
+//!   - `<effective_root>/slots/<slot_id>/console`
 //!
 //! Renaming a slot mutates only its display label, never its immutable `id` or
 //! on-disk directory path.
+//!
+//! Note: Part 1 of #646 introduces this core resolution and slot CRUD module;
+//! Part 2 wires [`resolve_active_slot_paths`] into the Settings/Save Manager UI
+//! and launcher/CLI/boot-probe launch paths.
 
 use std::fmt;
 use std::fs;
@@ -14,13 +25,15 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    GameSaveConfig, MAX_SAVE_SLOT_ID_LEN, SaveSlotEntry, is_valid_save_slot_id,
-    sanitize_save_slot_label,
+    DEFAULT_SAVE_SLOT_ID, GameSaveConfig, MAX_SAVE_SLOT_ID_LEN, SaveSlotEntry,
+    is_valid_save_slot_id, sanitize_save_slot_label,
 };
 use crate::save_storage::{console_storage_dir, gamesave_storage_dir};
 
 /// Maximum number of save slots permitted in a single configuration.
 pub const MAX_SAVE_SLOTS: usize = 128;
+
+const CUSTOM_SLOTS_DIR_NAME: &str = "slots";
 
 /// Provenance of the effective save storage root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +80,7 @@ impl SaveRootSource {
 pub enum EffectiveSaveLocation {
     /// Disk-backed persistence rooted at `root`.
     Persistent {
-        /// Top-level save root containing `<slot_id>/` subdirectories.
+        /// Top-level save root backing the flat `"default"` slot and `slots/<slot_id>/`.
         root: PathBuf,
         /// Provenance explaining how `root` was chosen.
         source: SaveRootSource,
@@ -115,11 +128,11 @@ impl EffectiveSaveLocation {
 pub struct SaveSlotPaths {
     /// Immutable slot identifier (`[a-z0-9_-]{1,32}`).
     pub slot_id: String,
-    /// Slot directory (`<effective_root>/<slot_id>`).
+    /// Slot root directory (`<effective_root>` for `"default"`, or `<effective_root>/slots/<slot_id>`).
     pub slot_dir: PathBuf,
-    /// `XGameSave` container directory (`<effective_root>/<slot_id>/gamesave`).
+    /// `XGameSave` container directory (`<slot_dir>/gamesave`).
     pub gamesave_dir: PathBuf,
-    /// Writable console drives directory (`<effective_root>/<slot_id>/console`).
+    /// Writable console drives directory (`<slot_dir>/console`).
     pub console_dir: PathBuf,
 }
 
@@ -132,13 +145,17 @@ pub enum SaveSlotError {
     EmptySlotLabel,
     /// No slot with the specified ID exists in the configuration.
     SlotNotFound,
+    /// Refused to delete the built-in `"default"` slot.
+    CannotDeleteDefaultSlot,
     /// Refused to delete the currently active save slot.
     CannotDeleteActiveSlot,
     /// Refused to delete the last remaining save slot.
     CannotDeleteLastSlot,
     /// Maximum configured slot count ([`MAX_SAVE_SLOTS`]) reached.
     SlotLimitReached,
-    /// Refused to traverse a symlink or out-of-root directory while deleting slot data.
+    /// Source and destination slot IDs were identical or destination was already occupied.
+    DestinationOccupied,
+    /// Refused to traverse a symlink or out-of-root directory while touching slot data.
     PathUnsafe,
     /// Underlying filesystem error (reported by static op label and [`ErrorKind`] only).
     Io { op: &'static str, kind: ErrorKind },
@@ -150,11 +167,15 @@ impl fmt::Display for SaveSlotError {
             Self::InvalidSlotId => write!(f, "invalid save slot identifier"),
             Self::EmptySlotLabel => write!(f, "save slot label must not be empty"),
             Self::SlotNotFound => write!(f, "save slot not found"),
+            Self::CannotDeleteDefaultSlot => write!(f, "cannot delete the default save slot"),
             Self::CannotDeleteActiveSlot => {
                 write!(f, "cannot delete the currently active save slot")
             }
             Self::CannotDeleteLastSlot => write!(f, "cannot delete the last remaining save slot"),
             Self::SlotLimitReached => write!(f, "maximum number of save slots reached"),
+            Self::DestinationOccupied => {
+                write!(f, "destination save slot already exists or matches source")
+            }
             Self::PathUnsafe => write!(f, "refused unsafe or out-of-root save slot path"),
             Self::Io { op, kind } => write!(f, "save slot {op} failed ({kind:?})"),
         }
@@ -238,8 +259,12 @@ pub fn resolve_effective_save_root(
     }
 }
 
-/// Resolve the isolated host directories (`<effective_root>/<slot_id>/gamesave`
-/// and `<effective_root>/<slot_id>/console`) for `slot_id`.
+/// Resolve the isolated host directories for `slot_id`:
+///
+/// - `"default"` maps directly onto `<effective_root>/gamesave` and
+///   `<effective_root>/console` to preserve existing `#645` installs.
+/// - Non-default custom slots map onto `<effective_root>/slots/<slot_id>/gamesave`
+///   and `<effective_root>/slots/<slot_id>/console`.
 pub fn resolve_slot_paths(
     effective_root: &Path,
     slot_id: &str,
@@ -247,7 +272,11 @@ pub fn resolve_slot_paths(
     if !is_valid_save_slot_id(slot_id) {
         return Err(SaveSlotError::InvalidSlotId);
     }
-    let slot_dir = effective_root.join(slot_id);
+    let slot_dir = if slot_id == DEFAULT_SAVE_SLOT_ID {
+        effective_root.to_path_buf()
+    } else {
+        effective_root.join(CUSTOM_SLOTS_DIR_NAME).join(slot_id)
+    };
     let gamesave_dir = gamesave_storage_dir(&slot_dir);
     let console_dir = console_storage_dir(&slot_dir);
     Ok(SaveSlotPaths {
@@ -272,6 +301,8 @@ pub fn resolve_active_slot_paths(
         && is_valid_save_slot_id(&config.active_slot_id)
     {
         config.active_slot_id.as_str()
+    } else if config.slots.iter().any(|s| s.id == DEFAULT_SAVE_SLOT_ID) {
+        DEFAULT_SAVE_SLOT_ID
     } else if let Some(first_valid) = config
         .slots
         .iter()
@@ -280,7 +311,7 @@ pub fn resolve_active_slot_paths(
     {
         first_valid
     } else {
-        crate::config::DEFAULT_SAVE_SLOT_ID
+        DEFAULT_SAVE_SLOT_ID
     };
     resolve_slot_paths(root, active_id).map(Some)
 }
@@ -343,15 +374,118 @@ pub fn select_active_save_slot(
     Ok(())
 }
 
-/// Delete a non-active save slot from `config`.
+/// Duplicate an existing save slot into a newly created custom slot.
 ///
-/// Refuses to delete the currently active slot or the last remaining slot.
+/// When `effective_root` is `Some(root)`, copies ONLY the source slot's
+/// `gamesave/` and `console/` subdirectories into the new slot under
+/// `<root>/slots/<new_id>/` (never recursing into `<root>/slots/` when
+/// duplicating `"default"`). Rolls back the config entry if the copy fails.
+pub fn duplicate_save_slot(
+    config: &mut GameSaveConfig,
+    effective_root: Option<&Path>,
+    src_slot_id: &str,
+    new_label: &str,
+) -> Result<SaveSlotEntry, SaveSlotError> {
+    if !is_valid_save_slot_id(src_slot_id) {
+        return Err(SaveSlotError::InvalidSlotId);
+    }
+    if !config.slots.iter().any(|s| s.id == src_slot_id) {
+        return Err(SaveSlotError::SlotNotFound);
+    }
+    let entry = create_save_slot(config, new_label)?;
+    if let Some(root) = effective_root
+        && let Err(err) = duplicate_save_slot_data(root, src_slot_id, &entry.id)
+    {
+        config.slots.retain(|s| s.id != entry.id);
+        return Err(err);
+    }
+    Ok(entry)
+}
+
+/// Copy ONLY `gamesave/` and `console/` subdirectories from `src_slot_id` into
+/// a fresh custom slot `dst_slot_id` under `<effective_root>/slots/<dst_slot_id>/`.
+///
+/// Refuses symlinks, refuses overwriting an existing non-empty destination slot,
+/// and never recurses into `<effective_root>/slots/` when duplicating `"default"`.
+pub fn duplicate_save_slot_data(
+    effective_root: &Path,
+    src_slot_id: &str,
+    dst_slot_id: &str,
+) -> Result<SaveSlotPaths, SaveSlotError> {
+    if !is_valid_save_slot_id(src_slot_id) || !is_valid_save_slot_id(dst_slot_id) {
+        return Err(SaveSlotError::InvalidSlotId);
+    }
+    if src_slot_id == dst_slot_id || dst_slot_id == DEFAULT_SAVE_SLOT_ID {
+        return Err(SaveSlotError::DestinationOccupied);
+    }
+    let src_paths = resolve_slot_paths(effective_root, src_slot_id)?;
+    let dst_paths = resolve_slot_paths(effective_root, dst_slot_id)?;
+
+    match fs::symlink_metadata(&dst_paths.slot_dir) {
+        Ok(_) => return Err(SaveSlotError::DestinationOccupied),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(SaveSlotError::Io {
+                op: "stat_dst_slot",
+                kind: err.kind(),
+            });
+        }
+    }
+
+    let copy_result = (|| -> Result<(), SaveSlotError> {
+        let mut created_dst = false;
+        for (src_sub, dst_sub) in [
+            (&src_paths.gamesave_dir, &dst_paths.gamesave_dir),
+            (&src_paths.console_dir, &dst_paths.console_dir),
+        ] {
+            match fs::symlink_metadata(src_sub) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(SaveSlotError::PathUnsafe);
+                    }
+                    if !created_dst {
+                        fs::create_dir_all(&dst_paths.slot_dir).map_err(|err| {
+                            SaveSlotError::Io {
+                                op: "create_dst_slot",
+                                kind: err.kind(),
+                            }
+                        })?;
+                        created_dst = true;
+                    }
+                    copy_dir_no_symlinks(src_sub, dst_sub)?;
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(SaveSlotError::Io {
+                        op: "stat_src_subdir",
+                        kind: err.kind(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = copy_result {
+        let _ = fs::remove_dir_all(&dst_paths.slot_dir);
+        return Err(err);
+    }
+    Ok(dst_paths)
+}
+
+/// Delete a non-active, non-default save slot from `config`.
+///
+/// Refuses to delete `"default"`, the currently active slot, or the last
+/// remaining slot.
 pub fn delete_save_slot(
     config: &mut GameSaveConfig,
     slot_id: &str,
 ) -> Result<SaveSlotEntry, SaveSlotError> {
     if !is_valid_save_slot_id(slot_id) {
         return Err(SaveSlotError::InvalidSlotId);
+    }
+    if slot_id == DEFAULT_SAVE_SLOT_ID {
+        return Err(SaveSlotError::CannotDeleteDefaultSlot);
     }
     let Some(idx) = config.slots.iter().position(|s| s.id == slot_id) else {
         return Err(SaveSlotError::SlotNotFound);
@@ -365,14 +499,19 @@ pub fn delete_save_slot(
     Ok(config.slots.remove(idx))
 }
 
-/// Safely delete a save slot's on-disk directory (`<effective_root>/<slot_id>`)
-/// after canonicalized containment checks and symlink rejection.
+/// Safely delete a non-default custom save slot's on-disk directory
+/// (`<effective_root>/slots/<slot_id>`) after canonicalized containment checks
+/// and symlink rejection.
 ///
-/// Returns `Ok(true)` if the slot directory existed and was removed, or
-/// `Ok(false)` if neither the root nor the slot directory existed.
+/// Refuses `"default"` so the flat root and sibling `slots/` tree can never be
+/// removed via slot deletion. Returns `Ok(true)` if the slot directory existed
+/// and was removed, or `Ok(false)` if it did not exist.
 pub fn delete_save_slot_data(effective_root: &Path, slot_id: &str) -> Result<bool, SaveSlotError> {
     if !is_valid_save_slot_id(slot_id) {
         return Err(SaveSlotError::InvalidSlotId);
+    }
+    if slot_id == DEFAULT_SAVE_SLOT_ID {
+        return Err(SaveSlotError::CannotDeleteDefaultSlot);
     }
     let root_meta = match fs::metadata(effective_root) {
         Ok(m) => m,
@@ -392,7 +531,29 @@ pub fn delete_save_slot_data(effective_root: &Path, slot_id: &str) -> Result<boo
         kind: err.kind(),
     })?;
 
-    let slot_dir = canonical_root.join(slot_id);
+    let slots_dir = canonical_root.join(CUSTOM_SLOTS_DIR_NAME);
+    let slots_meta = match fs::symlink_metadata(&slots_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(SaveSlotError::Io {
+                op: "stat_slots_dir",
+                kind: err.kind(),
+            });
+        }
+    };
+    if slots_meta.file_type().is_symlink() || !slots_meta.is_dir() {
+        return Err(SaveSlotError::PathUnsafe);
+    }
+    let canonical_slots = fs::canonicalize(&slots_dir).map_err(|err| SaveSlotError::Io {
+        op: "canonicalize_slots_dir",
+        kind: err.kind(),
+    })?;
+    if !canonical_slots.starts_with(&canonical_root) || canonical_slots == canonical_root {
+        return Err(SaveSlotError::PathUnsafe);
+    }
+
+    let slot_dir = canonical_slots.join(slot_id);
     let slot_meta = match fs::symlink_metadata(&slot_dir) {
         Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
@@ -410,7 +571,7 @@ pub fn delete_save_slot_data(effective_root: &Path, slot_id: &str) -> Result<boo
         op: "canonicalize_slot",
         kind: err.kind(),
     })?;
-    if !canonical_slot.starts_with(&canonical_root) || canonical_slot == canonical_root {
+    if !canonical_slot.starts_with(&canonical_slots) || canonical_slot == canonical_slots {
         return Err(SaveSlotError::PathUnsafe);
     }
 
@@ -420,6 +581,43 @@ pub fn delete_save_slot_data(effective_root: &Path, slot_id: &str) -> Result<boo
         kind: err.kind(),
     })?;
     Ok(true)
+}
+
+fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<(), SaveSlotError> {
+    fs::create_dir_all(dst).map_err(|err| SaveSlotError::Io {
+        op: "create_copy_dir",
+        kind: err.kind(),
+    })?;
+    let rd = fs::read_dir(src).map_err(|err| SaveSlotError::Io {
+        op: "read_copy_src",
+        kind: err.kind(),
+    })?;
+    for item in rd {
+        let entry = item.map_err(|err| SaveSlotError::Io {
+            op: "read_copy_entry",
+            kind: err.kind(),
+        })?;
+        let ft = entry.file_type().map_err(|err| SaveSlotError::Io {
+            op: "stat_copy_entry",
+            kind: err.kind(),
+        })?;
+        if ft.is_symlink() {
+            return Err(SaveSlotError::PathUnsafe);
+        }
+        let child_src = entry.path();
+        let child_dst = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_dir_no_symlinks(&child_src, &child_dst)?;
+        } else if ft.is_file() {
+            fs::copy(&child_src, &child_dst).map_err(|err| SaveSlotError::Io {
+                op: "copy_slot_file",
+                kind: err.kind(),
+            })?;
+        } else {
+            return Err(SaveSlotError::PathUnsafe);
+        }
+    }
+    Ok(())
 }
 
 fn verify_subtree_no_symlinks(dir: &Path) -> Result<(), SaveSlotError> {
@@ -485,7 +683,10 @@ fn slugify_slot_label(label: &str) -> String {
 
 fn generate_unique_slot_id(config: &GameSaveConfig, label: &str) -> Result<String, SaveSlotError> {
     let base = slugify_slot_label(label);
-    if is_valid_save_slot_id(&base) && !config.slots.iter().any(|s| s.id == base) {
+    if is_valid_save_slot_id(&base)
+        && base != DEFAULT_SAVE_SLOT_ID
+        && !config.slots.iter().any(|s| s.id == base)
+    {
         return Ok(base);
     }
     for n in 2..=9999u32 {
@@ -497,7 +698,10 @@ fn generate_unique_slot_id(config: &GameSaveConfig, label: &str) -> Result<Strin
         } else {
             format!("{prefix}{suffix}")
         };
-        if is_valid_save_slot_id(&candidate) && !config.slots.iter().any(|s| s.id == candidate) {
+        if is_valid_save_slot_id(&candidate)
+            && candidate != DEFAULT_SAVE_SLOT_ID
+            && !config.slots.iter().any(|s| s.id == candidate)
+        {
             return Ok(candidate);
         }
     }
@@ -651,13 +855,33 @@ mod tests {
     }
 
     #[test]
-    fn slot_directory_mapping_matches_gamesave_and_console_layout() {
+    fn slot_directory_mapping_preserves_flat_default_and_isolates_custom_slots() {
         let root = Path::new("saves-root");
-        let paths = resolve_slot_paths(root, "slot-1").expect("valid slot paths");
-        assert_eq!(paths.slot_id, "slot-1");
-        assert_eq!(paths.slot_dir, root.join("slot-1"));
-        assert_eq!(paths.gamesave_dir, root.join("slot-1").join("gamesave"));
-        assert_eq!(paths.console_dir, root.join("slot-1").join("console"));
+
+        // Default slot maps directly onto legacy #645 flat layout.
+        let def_paths = resolve_slot_paths(root, DEFAULT_SAVE_SLOT_ID).expect("default paths");
+        assert_eq!(def_paths.slot_id, "default");
+        assert_eq!(def_paths.slot_dir, root);
+        assert_eq!(def_paths.gamesave_dir, root.join("gamesave"));
+        assert_eq!(def_paths.console_dir, root.join("console"));
+
+        // Custom slots live under <root>/slots/<slot_id>/ so even "gamesave" or "console"
+        // cannot collide with the default slot's directories.
+        for custom_id in ["slot-1", "gamesave", "console", "slots"] {
+            let paths = resolve_slot_paths(root, custom_id).expect("custom slot paths");
+            assert_eq!(paths.slot_id, custom_id);
+            assert_eq!(paths.slot_dir, root.join("slots").join(custom_id));
+            assert_eq!(
+                paths.gamesave_dir,
+                root.join("slots").join(custom_id).join("gamesave")
+            );
+            assert_eq!(
+                paths.console_dir,
+                root.join("slots").join(custom_id).join("console")
+            );
+            assert_ne!(paths.gamesave_dir, def_paths.gamesave_dir);
+            assert_ne!(paths.console_dir, def_paths.console_dir);
+        }
 
         // Reject traversal, uppercase, empty, overlength, and reserved device names.
         for bad in [
@@ -678,7 +902,101 @@ mod tests {
     }
 
     #[test]
-    fn slot_crud_create_rename_preserves_id_and_paths_and_protects_active_slot() {
+    fn upgrade_from_legacy_flat_root_preserves_saves_and_duplicate_skips_slots_dir() {
+        let temp = TempRoot::new("upgrade-flat");
+        let root = temp.path();
+
+        // Seed a legacy #645 flat install (<root>/gamesave + <root>/console) using a valid
+        // loose import so real NXGSAVE1 container files exist on disk.
+        let seed_export = temp.path().join("_seed_loose");
+        fs::create_dir_all(seed_export.join("payloads")).unwrap();
+        fs::write(
+            seed_export.join("payloads").join("save.bin"),
+            b"legacy-save",
+        )
+        .unwrap();
+        fs::write(
+            seed_export.join(nyxia_hle::LOOSE_EXPORT_MANIFEST_FILENAME),
+            r#"{
+                "schema_version": 1,
+                "format": "nyxia-loose-gamesave",
+                "partitions": [{
+                    "scid": "00000000-0000-0000-0000-000000000645",
+                    "xuid": "0x0009000000000001",
+                    "containers": [{
+                        "name": "main",
+                        "display_name": "Legacy 645 Save",
+                        "last_modified_unix_secs": 1700000000,
+                        "blobs": [{
+                            "name": "data",
+                            "size_bytes": 11,
+                            "file": "payloads/save.bin"
+                        }]
+                    }]
+                }]
+            }"#,
+        )
+        .unwrap();
+        nyxia_hle::import_loose_saves(
+            &seed_export,
+            &root.join("gamesave"),
+            nyxia_hle::ImportConflictPolicy::FailIfNonEmpty,
+        )
+        .expect("seed legacy flat gamesave");
+        fs::remove_dir_all(&seed_export).unwrap();
+
+        fs::create_dir_all(root.join("console")).unwrap();
+        fs::write(
+            root.join("console").join("settings.dat"),
+            b"legacy-settings",
+        )
+        .unwrap();
+
+        // Also place an unrelated custom slot under <root>/slots/other/.
+        let other_dir = root.join("slots").join("other").join("console");
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::write(other_dir.join("other.dat"), b"do-not-copy").unwrap();
+
+        // Upgrading user opens default config: active slot resolves directly onto legacy flat dirs.
+        let mut cfg = GameSaveConfig::default();
+        let loc = resolve_effective_save_root(None, None, &cfg, root);
+        let active = resolve_active_slot_paths(&loc, &cfg)
+            .expect("resolve active")
+            .expect("persistent");
+        assert_eq!(active.slot_id, "default");
+        assert_eq!(active.gamesave_dir, root.join("gamesave"));
+        assert_eq!(active.console_dir, root.join("console"));
+
+        let inv = nyxia_hle::browse_gamesave_root(&active.gamesave_dir).expect("browse legacy");
+        assert_eq!(inv.total_containers(), 1);
+        assert_eq!(
+            inv.partitions[0].containers[0].display_name,
+            "Legacy 645 Save"
+        );
+        assert_eq!(
+            fs::read(active.console_dir.join("settings.dat")).unwrap(),
+            b"legacy-settings"
+        );
+
+        // Duplicate "default" -> custom slot: copies ONLY gamesave/ and console/, NOT slots/!
+        let dup = duplicate_save_slot(&mut cfg, Some(root), DEFAULT_SAVE_SLOT_ID, "Checkpoint 1")
+            .expect("duplicate default slot");
+        assert_eq!(dup.id, "checkpoint-1");
+        let dup_paths = resolve_slot_paths(root, &dup.id).unwrap();
+        assert_eq!(dup_paths.slot_dir, root.join("slots").join("checkpoint-1"));
+        assert!(!dup_paths.slot_dir.join("slots").exists());
+
+        let dup_inv =
+            nyxia_hle::browse_gamesave_root(&dup_paths.gamesave_dir).expect("browse duplicated");
+        assert_eq!(dup_inv, inv);
+        assert_eq!(
+            fs::read(dup_paths.console_dir.join("settings.dat")).unwrap(),
+            b"legacy-settings"
+        );
+    }
+
+    #[test]
+    fn slot_crud_create_rename_preserves_id_and_paths_and_protects_default_and_active_slot() {
         let root = Path::new("saves-root");
         let mut cfg = GameSaveConfig::default();
 
@@ -728,10 +1046,14 @@ mod tests {
             .expect("persistent");
         assert_eq!(active_paths, paths_before);
 
-        // Cannot delete active slot; can delete non-active slots.
+        // Cannot delete active slot or "default"; can delete non-active custom slots.
         assert_eq!(
             delete_save_slot(&mut cfg, &s1.id),
             Err(SaveSlotError::CannotDeleteActiveSlot)
+        );
+        assert_eq!(
+            delete_save_slot(&mut cfg, DEFAULT_SAVE_SLOT_ID),
+            Err(SaveSlotError::CannotDeleteDefaultSlot)
         );
         let deleted = delete_save_slot(&mut cfg, &s2.id).expect("delete s2");
         assert_eq!(deleted.id, s2.id);
@@ -739,31 +1061,31 @@ mod tests {
             delete_save_slot(&mut cfg, &s2.id),
             Err(SaveSlotError::SlotNotFound)
         );
-
-        // Deleting remaining non-active slots leaves 1 slot, which cannot be deleted.
         let _ = delete_save_slot(&mut cfg, &s3.id).expect("delete s3");
-        let _ = delete_save_slot(&mut cfg, "default").expect("delete default");
-        assert_eq!(cfg.slots.len(), 1);
-        assert_eq!(
-            delete_save_slot(&mut cfg, &s1.id),
-            Err(SaveSlotError::CannotDeleteLastSlot)
-        );
     }
 
     #[test]
-    fn delete_save_slot_data_removes_only_target_slot_directory() {
+    fn delete_save_slot_data_refuses_default_and_removes_only_target_custom_slot() {
         let temp = TempRoot::new("delete-data");
-        let slot_a = resolve_slot_paths(temp.path(), "default").unwrap();
+        let slot_def = resolve_slot_paths(temp.path(), DEFAULT_SAVE_SLOT_ID).unwrap();
         let slot_b = resolve_slot_paths(temp.path(), "slot-2").unwrap();
-        fs::create_dir_all(&slot_a.gamesave_dir).unwrap();
-        fs::create_dir_all(&slot_a.console_dir).unwrap();
+        fs::create_dir_all(&slot_def.gamesave_dir).unwrap();
+        fs::create_dir_all(&slot_def.console_dir).unwrap();
         fs::create_dir_all(&slot_b.gamesave_dir).unwrap();
-        fs::write(slot_a.console_dir.join("settings.dat"), b"keep").unwrap();
+        fs::write(slot_def.console_dir.join("settings.dat"), b"keep").unwrap();
         fs::write(slot_b.gamesave_dir.join("dummy.gs"), b"remove").unwrap();
 
+        // Refuses to delete "default".
+        assert_eq!(
+            delete_save_slot_data(temp.path(), DEFAULT_SAVE_SLOT_ID),
+            Err(SaveSlotError::CannotDeleteDefaultSlot)
+        );
+        assert!(slot_def.console_dir.join("settings.dat").exists());
+
+        // Removes only <root>/slots/slot-2, leaving flat default intact.
         assert_eq!(delete_save_slot_data(temp.path(), "slot-2"), Ok(true));
         assert!(!slot_b.slot_dir.exists());
-        assert!(slot_a.console_dir.join("settings.dat").exists());
+        assert!(slot_def.console_dir.join("settings.dat").exists());
 
         // Missing slot returns Ok(false).
         assert_eq!(delete_save_slot_data(temp.path(), "slot-2"), Ok(false));

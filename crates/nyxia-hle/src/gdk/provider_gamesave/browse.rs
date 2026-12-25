@@ -102,16 +102,19 @@ pub struct GameSavePartitionSummary {
 }
 
 /// Aggregated read-only inventory of a persisted `XGameSave` directory root.
+///
+/// Storage quotas in `XGameSave` are enforced per `(SCID, XUID)` partition
+/// ([`GameSavePartitionSummary::remaining_quota_bytes`]), not summed across
+/// titles. [`Self::partition_quota_bytes`] records that per-partition limit
+/// alongside total [`Self::used_bytes`] across all discovered partitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameSaveInventory {
     /// Deterministically sorted partitions keyed by `(scid, xuid)`.
     pub partitions: Vec<GameSavePartitionSummary>,
     /// Total blob payload bytes used across all discovered valid partitions.
     pub used_bytes: u64,
-    /// Default storage quota in bytes ([`XGAMESAVE_DEFAULT_QUOTA_BYTES`]).
-    pub quota_bytes: u64,
-    /// Remaining storage quota in bytes (`quota_bytes.saturating_sub(used_bytes)`).
-    pub remaining_quota_bytes: u64,
+    /// Per-partition storage quota in bytes ([`XGAMESAVE_DEFAULT_QUOTA_BYTES`]).
+    pub partition_quota_bytes: u64,
     /// Total count of corrupt, unreadable, symlinked, or misplaced save files skipped.
     pub skipped_files: usize,
 }
@@ -374,8 +377,7 @@ pub fn browse_gamesave_root(root: &Path) -> Result<GameSaveInventory, GameSaveBr
     Ok(GameSaveInventory {
         partitions,
         used_bytes: total_used,
-        quota_bytes: XGAMESAVE_DEFAULT_QUOTA_BYTES,
-        remaining_quota_bytes: XGAMESAVE_DEFAULT_QUOTA_BYTES.saturating_sub(total_used),
+        partition_quota_bytes: XGAMESAVE_DEFAULT_QUOTA_BYTES,
         skipped_files: scanned.skipped_files,
     })
 }

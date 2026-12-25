@@ -892,14 +892,13 @@ fn browse_gamesave_root_empty_missing_populated_and_corrupt_files() {
     let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let base = TestDir::new("browse-root");
 
-    // 1. Missing root returns empty inventory with full quota.
+    // 1. Missing root returns empty inventory with full per-partition quota.
     let missing = base.path().join("does-not-exist");
     let inv_missing = browse_gamesave_root(&missing).expect("missing root ok");
     assert!(inv_missing.is_empty());
     assert_eq!(inv_missing.used_bytes, 0);
-    assert_eq!(inv_missing.quota_bytes, XGAMESAVE_DEFAULT_QUOTA_BYTES);
     assert_eq!(
-        inv_missing.remaining_quota_bytes,
+        inv_missing.partition_quota_bytes,
         XGAMESAVE_DEFAULT_QUOTA_BYTES
     );
     assert_eq!(inv_missing.skipped_files, 0);
@@ -972,10 +971,7 @@ fn browse_gamesave_root_empty_missing_populated_and_corrupt_files() {
     assert_eq!(inv.total_blobs(), 5);
     // 4 + 64 + 3 + 4 + 3 = 78 bytes
     assert_eq!(inv.used_bytes, 78);
-    assert_eq!(
-        inv.remaining_quota_bytes,
-        XGAMESAVE_DEFAULT_QUOTA_BYTES - 78
-    );
+    assert_eq!(inv.partition_quota_bytes, XGAMESAVE_DEFAULT_QUOTA_BYTES);
     // 1 corrupt .gs inside partition A + 1 misplaced stray.gs in root.
     assert_eq!(inv.skipped_files, 2);
 
@@ -1089,7 +1085,11 @@ fn loose_export_and_import_roundtrip_preserves_metadata_and_bytes() {
                 p1,
                 "profile/slot_1",
                 Some("Run #1 \"Quoted\" — Café"),
-                &[("bin/data.sav", &binary_blob), ("meta", b"ok")],
+                &[
+                    ("bin/data.sav", &binary_blob),
+                    ("meta", b"ok"),
+                    (r"nested\..\slot_0.sav", b"backslash-and-dots"),
+                ],
                 &[],
             ),
             S_OK
@@ -1122,8 +1122,8 @@ fn loose_export_and_import_roundtrip_preserves_metadata_and_bytes() {
     assert_eq!(exported.schema_version, LOOSE_EXPORT_SCHEMA_VERSION);
     assert_eq!(exported.partition_count, 2);
     assert_eq!(exported.container_count, 5);
-    assert_eq!(exported.blob_count, 5);
-    assert_eq!(exported.total_bytes, 256 + 2 + 2 + 2 + 5);
+    assert_eq!(exported.blob_count, 6);
+    assert_eq!(exported.total_bytes, 256 + 2 + 18 + 2 + 2 + 5);
     assert_eq!(exported.skipped_files, 0);
     assert!(export_dir.join(LOOSE_EXPORT_MANIFEST_FILENAME).is_file());
 
@@ -1138,7 +1138,7 @@ fn loose_export_and_import_roundtrip_preserves_metadata_and_bytes() {
         .expect("import loose saves");
     assert_eq!(imported.partition_count, 2);
     assert_eq!(imported.container_count, 5);
-    assert_eq!(imported.blob_count, 5);
+    assert_eq!(imported.blob_count, 6);
     assert_eq!(imported.total_bytes, exported.total_bytes);
     assert!(!imported.backup_created);
     assert_eq!(imported.backup_dir_name, None);
@@ -1147,7 +1147,7 @@ fn loose_export_and_import_roundtrip_preserves_metadata_and_bytes() {
     let after_inv = browse_gamesave_root(&dst_root).expect("browse imported");
     assert_eq!(after_inv, before_inv);
 
-    // Verify real XGameSaveProvider reads back exact blob bytes from imported store.
+    // Verify real XGameSaveProvider reads back exact blob bytes including backslash/dot-dot blob names.
     {
         let _g = enter_gamesave_root(Some(dst_root.clone()));
         let (u1, p1) = open_provider(xuid1, scid1);
@@ -1156,6 +1156,10 @@ fn loose_export_and_import_roundtrip_preserves_metadata_and_bytes() {
             Ok(binary_blob)
         );
         assert_eq!(read_blob(p1, "profile/slot_1", "meta"), Ok(b"ok".to_vec()));
+        assert_eq!(
+            read_blob(p1, "profile/slot_1", r"nested\..\slot_0.sav"),
+            Ok(b"backslash-and-dots".to_vec())
+        );
         assert_eq!(read_blob(p1, "Save", "v"), Ok(b"UP".to_vec()));
         assert_eq!(read_blob(p1, "save", "v"), Ok(b"lo".to_vec()));
         close_provider_and_user(u1, p1);
@@ -1312,15 +1316,28 @@ fn loose_import_rejects_malformed_traversal_checksum_and_over_quota() {
         Err(GameSaveExportError::InvalidContainerName)
     );
 
-    // Blob name path traversal rejected.
-    let bad_blob_name = write_case(
-        "bad_blob_name",
-        r#"{"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[{"scid":"scid1","xuid":"0x1","containers":[{"name":"slot1","display_name":"S","last_modified_unix_secs":0,"blobs":[{"name":"../secret","size_bytes":2,"file":"payloads/a.bin"}]}]}]}"#,
+    // Empty and NUL-containing blob names are rejected.
+    let empty_blob_name = write_case(
+        "empty_blob_name",
+        r#"{"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[{"scid":"scid1","xuid":"0x1","containers":[{"name":"slot1","display_name":"S","last_modified_unix_secs":0,"blobs":[{"name":"","size_bytes":2,"file":"payloads/a.bin"}]}]}]}"#,
         Some(("payloads/a.bin", b"hi")),
     );
     assert_eq!(
         import_loose_saves(
-            &bad_blob_name,
+            &empty_blob_name,
+            &target,
+            ImportConflictPolicy::FailIfNonEmpty
+        ),
+        Err(GameSaveExportError::InvalidBlobName)
+    );
+    let nul_blob_name = write_case(
+        "nul_blob_name",
+        r#"{"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[{"scid":"scid1","xuid":"0x1","containers":[{"name":"slot1","display_name":"S","last_modified_unix_secs":0,"blobs":[{"name":"bad\u0000name","size_bytes":2,"file":"payloads/a.bin"}]}]}]}"#,
+        Some(("payloads/a.bin", b"hi")),
+    );
+    assert_eq!(
+        import_loose_saves(
+            &nul_blob_name,
             &target,
             ImportConflictPolicy::FailIfNonEmpty
         ),
@@ -1376,7 +1393,7 @@ fn loose_import_rejects_malformed_traversal_checksum_and_over_quota() {
         Err(GameSaveExportError::ContainerQuotaExceeded)
     );
 
-    // Partition and total quotas across multiple containers/partitions rejected before disk reads.
+    // Single-partition quota across multiple containers is rejected before any disk reads.
     let half_plus = (XGAMESAVE_DEFAULT_QUOTA_BYTES / 2) + 1024;
     let partition_over_manifest = format!(
         r#"{{"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[{{"scid":"scid1","xuid":"0x1","containers":[{{"name":"c1","display_name":"C1","last_modified_unix_secs":0,"blobs":[{{"name":"b1","size_bytes":{half_plus},"file":"payloads/b1.bin"}}]}},{{"name":"c2","display_name":"C2","last_modified_unix_secs":0,"blobs":[{{"name":"b2","size_bytes":{half_plus},"file":"payloads/b2.bin"}}]}}]}}]}}"#
@@ -1389,15 +1406,6 @@ fn loose_import_rejects_malformed_traversal_checksum_and_over_quota() {
             ImportConflictPolicy::FailIfNonEmpty
         ),
         Err(GameSaveExportError::PartitionQuotaExceeded)
-    );
-
-    let total_over_manifest = format!(
-        r#"{{"schema_version":1,"format":"nyxia-loose-gamesave","partitions":[{{"scid":"scid1","xuid":"0x1","containers":[{{"name":"c1","display_name":"C1","last_modified_unix_secs":0,"blobs":[{{"name":"b1","size_bytes":{half_plus},"file":"payloads/b1.bin"}}]}}]}},{{"scid":"scid2","xuid":"0x2","containers":[{{"name":"c2","display_name":"C2","last_modified_unix_secs":0,"blobs":[{{"name":"b2","size_bytes":{half_plus},"file":"payloads/b2.bin"}}]}}]}}]}}"#
-    );
-    let total_over = write_case("total_over", &total_over_manifest, None);
-    assert_eq!(
-        import_loose_saves(&total_over, &target, ImportConflictPolicy::FailIfNonEmpty),
-        Err(GameSaveExportError::TotalQuotaExceeded)
     );
 
     // Confirm none of the rejected imports created or touched the target directory.
@@ -1414,4 +1422,89 @@ fn loose_import_rejects_malformed_traversal_checksum_and_over_quota() {
     let msg = format!("{sample_err} | {sample_err:?}");
     assert!(!msg.contains(marker_str.as_ref()));
     assert!(!msg.contains("loose-rejections"));
+}
+
+#[test]
+fn loose_import_enforces_quota_per_partition_allowing_multi_partition_sum_above_single_quota() {
+    let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let work = TestDir::new("loose-per-partition-quota");
+    let src_root = work.path().join("src_gamesave");
+    let export_dir = work.path().join("exported");
+    let dst_root = work.path().join("dst_gamesave");
+    let test_quota = 64u64;
+
+    // Two distinct partitions each holding 50 bytes (<= 64 per partition, sum = 100 > 64).
+    let scid_a = "00000000-0000-0000-0000-00000000a001";
+    let scid_b = "00000000-0000-0000-0000-00000000b002";
+    let xuid = 0x0009_0000_0000_0055u64;
+    let payload_a = vec![0x11u8; 50];
+    let payload_b = vec![0x22u8; 50];
+
+    {
+        let _g = enter_gamesave_root(Some(src_root.clone()));
+        let (u1, p1) = open_provider(xuid, scid_a);
+        assert_eq!(
+            write_container_update(p1, "slot_a", Some("Title A"), &[("a", &payload_a)], &[]),
+            S_OK
+        );
+        close_provider_and_user(u1, p1);
+
+        let (u2, p2) = open_provider(xuid, scid_b);
+        assert_eq!(
+            write_container_update(p2, "slot_b", Some("Title B"), &[("b", &payload_b)], &[]),
+            S_OK
+        );
+        close_provider_and_user(u2, p2);
+    }
+
+    let exported = export_loose_saves(&src_root, &export_dir).expect("export multi-partition");
+    assert_eq!(exported.partition_count, 2);
+    assert_eq!(exported.total_bytes, 100);
+
+    // Multi-partition import succeeds under per-partition quota = 64 even though total = 100 > 64.
+    let imported = super::export::import_loose_saves_with_quota(
+        &export_dir,
+        &dst_root,
+        ImportConflictPolicy::FailIfNonEmpty,
+        test_quota,
+    )
+    .expect("multi-partition import must enforce quota per partition");
+    assert_eq!(imported.partition_count, 2);
+    assert_eq!(imported.container_count, 2);
+    assert_eq!(imported.total_bytes, 100);
+
+    let inv = browse_gamesave_root(&dst_root).expect("browse imported multi-partition");
+    assert_eq!(inv.partitions.len(), 2);
+    assert_eq!(inv.used_bytes, 100);
+    assert_eq!(inv.partitions[0].used_bytes, 50);
+    assert_eq!(inv.partitions[1].used_bytes, 50);
+
+    // Single partition holding two 40-byte containers (sum = 80 > 64) must still fail closed.
+    let single_over_src = work.path().join("single_over_src");
+    let single_over_exp = work.path().join("single_over_exp");
+    let single_over_dst = work.path().join("single_over_dst");
+    {
+        let _g = enter_gamesave_root(Some(single_over_src.clone()));
+        let (u, p) = open_provider(xuid, scid_a);
+        assert_eq!(
+            write_container_update(p, "c1", Some("C1"), &[("b1", &[0xAA; 40])], &[]),
+            S_OK
+        );
+        assert_eq!(
+            write_container_update(p, "c2", Some("C2"), &[("b2", &[0xBB; 40])], &[]),
+            S_OK
+        );
+        close_provider_and_user(u, p);
+    }
+    export_loose_saves(&single_over_src, &single_over_exp).expect("export single over");
+    assert_eq!(
+        super::export::import_loose_saves_with_quota(
+            &single_over_exp,
+            &single_over_dst,
+            ImportConflictPolicy::FailIfNonEmpty,
+            test_quota,
+        ),
+        Err(GameSaveExportError::PartitionQuotaExceeded)
+    );
+    assert!(!single_over_dst.exists());
 }

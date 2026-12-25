@@ -118,7 +118,7 @@ pub enum GameSaveExportError {
     /// A container display name exceeded bounds or contained NUL bytes.
     #[error("invalid container display name in loose save manifest")]
     InvalidDisplayName,
-    /// A blob name was empty, overlength, or contained unsafe path sequences.
+    /// A blob name was empty, overlength, or contained embedded NUL bytes.
     #[error("invalid blob name in loose save manifest")]
     InvalidBlobName,
     /// The manifest contained duplicate `(scid, xuid)` partition entries.
@@ -151,9 +151,6 @@ pub enum GameSaveExportError {
     /// A partition exceeded [`XGAMESAVE_DEFAULT_QUOTA_BYTES`].
     #[error("imported partition exceeds XGameSave storage quota")]
     PartitionQuotaExceeded,
-    /// Total imported save data exceeded [`XGAMESAVE_DEFAULT_QUOTA_BYTES`].
-    #[error("total imported saves exceed XGameSave storage quota")]
-    TotalQuotaExceeded,
     /// Internal `NXGSAVE1` serialization or atomic staging failed.
     #[error("failed to serialize or stage imported container ({reason})")]
     SerializationFailed {
@@ -323,8 +320,10 @@ fn write_loose_export_contents(
 /// `target_gamesave_root`.
 ///
 /// Validates the manifest schema, container and blob names, relative payload
-/// paths, checksums, and per-container/per-partition/total quotas completely
-/// before staging and atomically committing `NXGSAVE1` files.
+/// paths, checksums, and per-container/per-partition quotas
+/// ([`XGAMESAVE_DEFAULT_QUOTA_BYTES`] per `(SCID, XUID)` partition) before
+/// streaming validated `NXGSAVE1` container files into a sibling staging
+/// directory and committing atomically.
 ///
 /// When `target_gamesave_root` is already non-empty, `policy` controls whether
 /// the import fails closed ([`ImportConflictPolicy::FailIfNonEmpty`]) or moves
@@ -334,6 +333,20 @@ pub fn import_loose_saves(
     source_dir: &Path,
     target_gamesave_root: &Path,
     policy: ImportConflictPolicy,
+) -> Result<LooseImportSummary, GameSaveExportError> {
+    import_loose_saves_with_quota(
+        source_dir,
+        target_gamesave_root,
+        policy,
+        XGAMESAVE_DEFAULT_QUOTA_BYTES,
+    )
+}
+
+pub(super) fn import_loose_saves_with_quota(
+    source_dir: &Path,
+    target_gamesave_root: &Path,
+    policy: ImportConflictPolicy,
+    partition_quota_bytes: u64,
 ) -> Result<LooseImportSummary, GameSaveExportError> {
     let source_meta = fs::metadata(source_dir).map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
@@ -381,10 +394,9 @@ pub fn import_loose_saves(
     })?;
     let partitions = parse_manifest_json(manifest_text)?;
 
-    // Pass 1: validate all metadata, names, relative paths, and per-container/per-partition/total
-    // quotas BEFORE opening or reading any payload file from disk.
+    // Pass 1: validate all metadata, names, relative payload paths, and per-container /
+    // per-partition quotas BEFORE opening any payload file or creating staging directories.
     let mut seen_partitions: BTreeSet<(String, u64)> = BTreeSet::new();
-    let mut declared_total_bytes = 0u64;
     for part in &partitions {
         if part.scid.is_empty()
             || part.scid.len() > MAX_SCID_LEN
@@ -415,7 +427,7 @@ pub fn import_loose_saves(
             let mut seen_blobs: BTreeSet<&str> = BTreeSet::new();
             let mut container_bytes = 0u64;
             for blob in &container.blobs {
-                if !is_safe_blob_name(&blob.name) {
+                if !is_valid_blob_name(&blob.name) {
                     return Err(GameSaveExportError::InvalidBlobName);
                 }
                 if !seen_blobs.insert(blob.name.as_str()) {
@@ -427,100 +439,21 @@ pub fn import_loose_saves(
                 container_bytes = container_bytes
                     .checked_add(blob.size_bytes)
                     .ok_or(GameSaveExportError::ContainerQuotaExceeded)?;
-                if container_bytes > XGAMESAVE_DEFAULT_QUOTA_BYTES {
+                if container_bytes > partition_quota_bytes {
                     return Err(GameSaveExportError::ContainerQuotaExceeded);
                 }
                 partition_bytes = partition_bytes
                     .checked_add(blob.size_bytes)
                     .ok_or(GameSaveExportError::PartitionQuotaExceeded)?;
-                if partition_bytes > XGAMESAVE_DEFAULT_QUOTA_BYTES {
+                if partition_bytes > partition_quota_bytes {
                     return Err(GameSaveExportError::PartitionQuotaExceeded);
-                }
-                declared_total_bytes = declared_total_bytes
-                    .checked_add(blob.size_bytes)
-                    .ok_or(GameSaveExportError::TotalQuotaExceeded)?;
-                if declared_total_bytes > XGAMESAVE_DEFAULT_QUOTA_BYTES {
-                    return Err(GameSaveExportError::TotalQuotaExceeded);
                 }
                 let _ = resolve_safe_payload_path(&canonical_source, &blob.file)?;
             }
         }
     }
 
-    // Pass 2: read and verify payload files (containment, size, SHA-256) and serialize containers.
-    let mut staged_files: Vec<(SaveKey, String, Vec<u8>)> = Vec::new();
-    let mut total_bytes = 0u64;
-    let mut total_containers = 0usize;
-    let mut total_blobs = 0usize;
-
-    for part in &partitions {
-        let key = SaveKey {
-            scid: part.scid.clone(),
-            xuid: part.xuid,
-        };
-        for container in &part.containers {
-            let mut blobs = BTreeMap::new();
-            for blob in &container.blobs {
-                let payload_path = resolve_safe_payload_path(&canonical_source, &blob.file)?;
-                let payload_meta = fs::symlink_metadata(&payload_path).map_err(|err| {
-                    if err.kind() == ErrorKind::NotFound {
-                        GameSaveExportError::MissingPayloadFile
-                    } else {
-                        GameSaveExportError::Io {
-                            op: "stat_payload",
-                            kind: err.kind(),
-                        }
-                    }
-                })?;
-                if payload_meta.file_type().is_symlink() {
-                    return Err(GameSaveExportError::UnsafePayloadPath);
-                }
-                if !payload_meta.is_file() {
-                    return Err(GameSaveExportError::MissingPayloadFile);
-                }
-                let canonical_payload =
-                    fs::canonicalize(&payload_path).map_err(|err| GameSaveExportError::Io {
-                        op: "canonicalize_payload",
-                        kind: err.kind(),
-                    })?;
-                if !canonical_payload.starts_with(&canonical_source) {
-                    return Err(GameSaveExportError::UnsafePayloadPath);
-                }
-                if payload_meta.len() != blob.size_bytes {
-                    return Err(GameSaveExportError::PayloadSizeMismatch);
-                }
-
-                let data = fs::read(&canonical_payload).map_err(|err| GameSaveExportError::Io {
-                    op: "read_payload",
-                    kind: err.kind(),
-                })?;
-                if data.len() as u64 != blob.size_bytes {
-                    return Err(GameSaveExportError::PayloadSizeMismatch);
-                }
-                if let Some(expected_sha) = &blob.sha256 {
-                    let actual_sha = hex_prefix_lower(&sha256(&data), 32);
-                    if actual_sha != *expected_sha {
-                        return Err(GameSaveExportError::PayloadChecksumMismatch);
-                    }
-                }
-                total_bytes = total_bytes.saturating_add(blob.size_bytes);
-                blobs.insert(blob.name.clone(), data);
-                total_blobs = total_blobs.saturating_add(1);
-            }
-
-            let entry = ContainerEntry {
-                display_name: container.display_name.clone(),
-                blobs,
-                last_modified_time: container.last_modified_unix_secs,
-            };
-            let serialized = serialize_container_file(&key, &container.name, &entry)
-                .map_err(|reason| GameSaveExportError::SerializationFailed { reason })?;
-            staged_files.push((key.clone(), container.name.clone(), serialized));
-            total_containers = total_containers.saturating_add(1);
-        }
-    }
-
-    // Validate target root & conflict policy before committing.
+    // Validate target root & conflict policy before staging anything on disk.
     let target_name = target_gamesave_root
         .file_name()
         .and_then(|n| n.to_str())
@@ -556,22 +489,39 @@ pub fn import_loose_saves(
         return Err(GameSaveExportError::TargetNonEmpty);
     }
 
-    fs::create_dir_all(target_parent).map_err(|err| GameSaveExportError::Io {
-        op: "create_target_parent",
-        kind: err.kind(),
-    })?;
-
-    // Stage all serialized NXGSAVE1 container files in a sibling temp directory first.
-    let staging_dir = create_unique_staging_dir(target_parent, target_name)?;
-    for (key, cname, bytes) in &staged_files {
-        let dest = container_file_path(&staging_dir, key, cname);
-        if let Err(reason) = write_container_file_atomic(&dest, bytes) {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(GameSaveExportError::SerializationFailed { reason });
-        }
+    let parent_existed = fs::metadata(target_parent).is_ok();
+    if !parent_existed {
+        fs::create_dir_all(target_parent).map_err(|err| GameSaveExportError::Io {
+            op: "create_target_parent",
+            kind: err.kind(),
+        })?;
     }
 
-    // Swap staged directory into place, backing up existing non-empty target if configured.
+    // Pass 2: stream each validated container directly into a sibling staging directory so RAM
+    // stays bounded to one container at a time regardless of total multi-title backup size.
+    let staging_dir = match create_unique_staging_dir(target_parent, target_name) {
+        Ok(dir) => dir,
+        Err(err) => {
+            if !parent_existed {
+                let _ = fs::remove_dir(target_parent);
+            }
+            return Err(err);
+        }
+    };
+
+    let stage_result = stream_containers_to_staging(&canonical_source, &staging_dir, &partitions);
+    let (total_containers, total_blobs, total_bytes) = match stage_result {
+        Ok(totals) => totals,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            if !parent_existed {
+                let _ = fs::remove_dir(target_parent);
+            }
+            return Err(err);
+        }
+    };
+
+    // Pass 3: swap staged directory into place, backing up existing non-empty target if configured.
     let mut backup_path: Option<(PathBuf, String)> = None;
     match target_state {
         TargetState::Missing => {}
@@ -622,6 +572,87 @@ pub fn import_loose_saves(
         backup_created: backup_path.is_some(),
         backup_dir_name: backup_path.map(|(_, name)| name),
     })
+}
+
+fn stream_containers_to_staging(
+    canonical_source: &Path,
+    staging_dir: &Path,
+    partitions: &[ManifestPartition],
+) -> Result<(usize, usize, u64), GameSaveExportError> {
+    let mut total_containers = 0usize;
+    let mut total_blobs = 0usize;
+    let mut total_bytes = 0u64;
+
+    for part in partitions {
+        let key = SaveKey {
+            scid: part.scid.clone(),
+            xuid: part.xuid,
+        };
+        for container in &part.containers {
+            let mut blobs = BTreeMap::new();
+            for blob in &container.blobs {
+                let payload_path = resolve_safe_payload_path(canonical_source, &blob.file)?;
+                let payload_meta = fs::symlink_metadata(&payload_path).map_err(|err| {
+                    if err.kind() == ErrorKind::NotFound {
+                        GameSaveExportError::MissingPayloadFile
+                    } else {
+                        GameSaveExportError::Io {
+                            op: "stat_payload",
+                            kind: err.kind(),
+                        }
+                    }
+                })?;
+                if payload_meta.file_type().is_symlink() {
+                    return Err(GameSaveExportError::UnsafePayloadPath);
+                }
+                if !payload_meta.is_file() {
+                    return Err(GameSaveExportError::MissingPayloadFile);
+                }
+                let canonical_payload =
+                    fs::canonicalize(&payload_path).map_err(|err| GameSaveExportError::Io {
+                        op: "canonicalize_payload",
+                        kind: err.kind(),
+                    })?;
+                if !canonical_payload.starts_with(canonical_source) {
+                    return Err(GameSaveExportError::UnsafePayloadPath);
+                }
+                if payload_meta.len() != blob.size_bytes {
+                    return Err(GameSaveExportError::PayloadSizeMismatch);
+                }
+
+                let data = fs::read(&canonical_payload).map_err(|err| GameSaveExportError::Io {
+                    op: "read_payload",
+                    kind: err.kind(),
+                })?;
+                if data.len() as u64 != blob.size_bytes {
+                    return Err(GameSaveExportError::PayloadSizeMismatch);
+                }
+                if let Some(expected_sha) = &blob.sha256 {
+                    let actual_sha = hex_prefix_lower(&sha256(&data), 32);
+                    if actual_sha != *expected_sha {
+                        return Err(GameSaveExportError::PayloadChecksumMismatch);
+                    }
+                }
+                total_bytes = total_bytes.saturating_add(blob.size_bytes);
+                blobs.insert(blob.name.clone(), data);
+                total_blobs = total_blobs.saturating_add(1);
+            }
+
+            let entry = ContainerEntry {
+                display_name: container.display_name.clone(),
+                blobs,
+                last_modified_time: container.last_modified_unix_secs,
+            };
+            let serialized = serialize_container_file(&key, &container.name, &entry)
+                .map_err(|reason| GameSaveExportError::SerializationFailed { reason })?;
+            let dest = container_file_path(staging_dir, &key, &container.name);
+            write_container_file_atomic(&dest, &serialized)
+                .map_err(|reason| GameSaveExportError::SerializationFailed { reason })?;
+            total_containers = total_containers.saturating_add(1);
+        }
+    }
+
+    Ok((total_containers, total_blobs, total_bytes))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -752,23 +783,14 @@ fn sanitize_payload_stem(blob_name: &str) -> String {
     }
 }
 
-fn is_safe_blob_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > MAX_BLOB_NAME_LEN {
-        return false;
-    }
-    if name.as_bytes().contains(&0) || name.contains('\\') || name.starts_with('/') {
-        return false;
-    }
-    // Reject drive-letter prefixes such as "C:..." or path traversal segments ("..").
-    if name.len() >= 2 && name.as_bytes()[0].is_ascii_alphabetic() && name.as_bytes()[1] == b':' {
-        return false;
-    }
-    for segment in name.split('/') {
-        if segment == ".." {
-            return false;
-        }
-    }
-    true
+/// Validate a guest blob name matching `XGameSave` provider rules (`persistence.rs`):
+/// non-empty UTF-8, bounded to [`MAX_BLOB_NAME_LEN`], and free of embedded NUL bytes.
+///
+/// Guest blob names are stored strictly as binary metadata inside `NXGSAVE1` containers
+/// and never become host filesystem paths (payload file paths are validated separately
+/// by [`resolve_safe_payload_path`]).
+fn is_valid_blob_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_BLOB_NAME_LEN && !name.as_bytes().contains(&0)
 }
 
 fn resolve_safe_payload_path(
@@ -1174,20 +1196,39 @@ impl<'a> JsonParser<'a> {
                         reason: "unescaped_control_char",
                     });
                 }
+                0x20..=0x7F => {
+                    out.push(b as char);
+                    self.pos += 1;
+                }
                 _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| {
+                    let seq_len = match b {
+                        0xC2..=0xDF => 2,
+                        0xE0..=0xEF => 3,
+                        0xF0..=0xF4 => 4,
+                        _ => {
+                            return Err(GameSaveExportError::MalformedManifest {
+                                reason: "invalid_utf8",
+                            });
+                        }
+                    };
+                    let slice = self.bytes.get(self.pos..self.pos + seq_len).ok_or(
+                        GameSaveExportError::MalformedManifest {
+                            reason: "invalid_utf8",
+                        },
+                    )?;
+                    let s = std::str::from_utf8(slice).map_err(|_| {
                         GameSaveExportError::MalformedManifest {
                             reason: "invalid_utf8",
                         }
                     })?;
-                    let ch = rest
+                    let ch = s
                         .chars()
                         .next()
                         .ok_or(GameSaveExportError::MalformedManifest {
-                            reason: "unterminated_string",
+                            reason: "invalid_utf8",
                         })?;
                     out.push(ch);
-                    self.pos += ch.len_utf8();
+                    self.pos += seq_len;
                 }
             }
         }
