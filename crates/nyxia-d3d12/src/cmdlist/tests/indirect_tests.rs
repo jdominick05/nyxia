@@ -4160,7 +4160,7 @@ fn xbox_execute_indirect_unrooted_bda_guard_compute_graphics_and_desktop_unaffec
         ComputeSpirvMeta {
             workgroup_size: [64, 1, 1],
             uses_unrooted_bda: true,
-            uses_unbounded_psb_bitcast: false,
+            ..ComputeSpirvMeta::default()
         },
     );
     let rooted_cs_pso = make_mock_compute_pso(&host, rs_id);
@@ -4659,6 +4659,8 @@ fn xbox_indirect_skips_unbounded_psb_bitcast_with_distinct_counter_and_passes_de
         ComputeSpirvMeta {
             workgroup_size: [64, 1, 1],
             uses_unrooted_bda: false,
+            uses_unguarded_psb_bitcast: true,
+            uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: true,
         },
     );
@@ -4938,7 +4940,7 @@ fn multi_arg_execute_indirect_records_local_skip_events() {
         ComputeSpirvMeta {
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: true,
-            uses_unbounded_psb_bitcast: false,
+            ..ComputeSpirvMeta::default()
         },
     );
     let unavail_cs = new_unavailable_pipeline(
@@ -5072,6 +5074,8 @@ fn multi_arg_execute_indirect_records_local_skip_events() {
                 _ => None,
             };
             rec.compute_pso_uses_unrooted_bda = true;
+            rec.compute_pso_uses_unguarded_psb_bitcast = false;
+            rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
             rec.compute_pso_uses_unbounded_psb_bitcast = false;
         }
         unsafe {
@@ -5090,6 +5094,8 @@ fn multi_arg_execute_indirect_records_local_skip_events() {
         {
             let mut rec = cl.state.recording.lock().unwrap();
             rec.compute_pso_uses_unrooted_bda = false;
+            rec.compute_pso_uses_unguarded_psb_bitcast = true;
+            rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
             rec.compute_pso_uses_unbounded_psb_bitcast = true;
         }
         unsafe {
@@ -5132,6 +5138,8 @@ fn multi_arg_execute_indirect_records_local_skip_events() {
                 rec.graphics_pso = Some(BoundGraphicsPso::Vertex(Arc::clone(tmpl)));
             }
             rec.graphics_pso_uses_unrooted_bda = true;
+            rec.graphics_pso_uses_unguarded_psb_bitcast = false;
+            rec.graphics_pso_uses_guarded_mutating_psb_bitcast = false;
             rec.graphics_pso_uses_unbounded_psb_bitcast = false;
         }
         unsafe {
@@ -5150,6 +5158,8 @@ fn multi_arg_execute_indirect_records_local_skip_events() {
         {
             let mut rec = cl.state.recording.lock().unwrap();
             rec.graphics_pso_uses_unrooted_bda = false;
+            rec.graphics_pso_uses_unguarded_psb_bitcast = true;
+            rec.graphics_pso_uses_guarded_mutating_psb_bitcast = false;
             rec.graphics_pso_uses_unbounded_psb_bitcast = true;
         }
         unsafe {

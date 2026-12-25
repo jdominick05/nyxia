@@ -307,7 +307,7 @@ fn execute_single_arg_graphics(
         }
         return;
     }
-    if obj.state.is_xbox && rec.graphics_pso_uses_unbounded_psb_bitcast {
+    if let Some(reason) = rec.xbox_graphics_psb_bitcast_skip_reason() {
         let op = match terminal {
             IndirectArgumentDesc::Draw => "indirect_draw",
             IndirectArgumentDesc::DrawIndexed => "indirect_draw_indexed",
@@ -329,11 +329,7 @@ fn execute_single_arg_graphics(
             let ord = rec.bound_graphics_variant.and_then(|id| {
                 crate::frame_inspect::lookup_graphics_pso_ordinal(&obj.state.host, id)
             });
-            rec.record_frame_inspect_skip(
-                "unbounded_psb_bitcast_draws",
-                ord,
-                "unbounded_psb_bitcast",
-            );
+            rec.record_frame_inspect_skip("unbounded_psb_bitcast_draws", ord, reason);
         }
         return;
     }
@@ -536,7 +532,7 @@ fn execute_single_arg_dispatch(
         }
         return;
     }
-    if obj.state.is_xbox && rec.compute_pso_uses_unbounded_psb_bitcast {
+    if let Some(reason) = rec.xbox_compute_psb_bitcast_skip_reason() {
         record_unbounded_psb_bitcast_dispatch_skipped();
         trace_unbounded_psb_bitcast_dispatch_skipped(
             max_command_count,
@@ -549,11 +545,7 @@ fn execute_single_arg_dispatch(
             let ord = rec.compute_pso.as_ref().and_then(|p| {
                 crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
             });
-            rec.record_frame_inspect_skip(
-                "unbounded_psb_bitcast_dispatches",
-                ord,
-                "unbounded_psb_bitcast",
-            );
+            rec.record_frame_inspect_skip("unbounded_psb_bitcast_dispatches", ord, reason);
         }
         return;
     }
@@ -786,6 +778,19 @@ fn execute_multi_arg_cpu_expanded(
         return;
     }
 
+    // When a multi-arg signature updates root descriptors per command, guarded-mutating PSB
+    // pipelines defer the unclamped-UMA check to each expanded command (after its indirect root
+    // descriptors are bound via `cmd_set_*_root_*_view`). Unguarded PSB bitcasts and signatures
+    // that do not alter root descriptors still fail closed upfront before mutating any state.
+    let sig_updates_root_descriptors = arguments.iter().any(|arg| {
+        matches!(
+            arg,
+            IndirectArgumentDesc::ConstantBufferView { .. }
+                | IndirectArgumentDesc::ShaderResourceView { .. }
+                | IndirectArgumentDesc::UnorderedAccessView { .. }
+        )
+    });
+
     // Validate open command list and bound pipeline before mutating any VB/IB/root state.
     let had_err_before = {
         let mut rec = obj
@@ -837,7 +842,9 @@ fn execute_multi_arg_cpu_expanded(
                 }
                 return;
             }
-            if obj.state.is_xbox && rec.compute_pso_uses_unbounded_psb_bitcast {
+            if let Some(reason) = rec.xbox_compute_psb_bitcast_skip_reason()
+                && (rec.compute_pso_uses_unguarded_psb_bitcast || !sig_updates_root_descriptors)
+            {
                 record_unbounded_psb_bitcast_dispatch_skipped();
                 trace_unbounded_psb_bitcast_dispatch_skipped(
                     max_command_count,
@@ -850,11 +857,7 @@ fn execute_multi_arg_cpu_expanded(
                     let ord = rec.compute_pso.as_ref().and_then(|p| {
                         crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
                     });
-                    rec.record_frame_inspect_skip(
-                        "unbounded_psb_bitcast_dispatches",
-                        ord,
-                        "unbounded_psb_bitcast",
-                    );
+                    rec.record_frame_inspect_skip("unbounded_psb_bitcast_dispatches", ord, reason);
                 }
                 return;
             }
@@ -918,7 +921,9 @@ fn execute_multi_arg_cpu_expanded(
                 }
                 return;
             }
-            if obj.state.is_xbox && rec.graphics_pso_uses_unbounded_psb_bitcast {
+            if let Some(reason) = rec.xbox_graphics_psb_bitcast_skip_reason()
+                && (rec.graphics_pso_uses_unguarded_psb_bitcast || !sig_updates_root_descriptors)
+            {
                 let op = match terminal {
                     IndirectArgumentDesc::Draw => "indirect_draw",
                     IndirectArgumentDesc::DrawIndexed => "indirect_draw_indexed",
@@ -940,11 +945,7 @@ fn execute_multi_arg_cpu_expanded(
                     let ord = rec.bound_graphics_variant.and_then(|id| {
                         crate::frame_inspect::lookup_graphics_pso_ordinal(&obj.state.host, id)
                     });
-                    rec.record_frame_inspect_skip(
-                        "unbounded_psb_bitcast_draws",
-                        ord,
-                        "unbounded_psb_bitcast",
-                    );
+                    rec.record_frame_inspect_skip("unbounded_psb_bitcast_draws", ord, reason);
                 }
                 return;
             }
@@ -1301,6 +1302,32 @@ fn execute_multi_arg_cpu_expanded(
                         .recording
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
+                    if let Some(reason) = rec.xbox_graphics_psb_bitcast_skip_reason() {
+                        crate::trace::record_mesh_draw_skipped();
+                        record_unbounded_psb_bitcast_draw_skipped();
+                        trace_unbounded_psb_bitcast_draw_skipped(
+                            "indirect_dispatch_mesh",
+                            1,
+                            0,
+                            u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
+                            u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
+                        );
+                        if crate::frame_inspect::is_capturing() {
+                            let ord = rec.bound_graphics_variant.and_then(|id| {
+                                crate::frame_inspect::lookup_graphics_pso_ordinal(
+                                    &obj.state.host,
+                                    id,
+                                )
+                            });
+                            rec.record_frame_inspect_skip(
+                                "unbounded_psb_bitcast_draws",
+                                ord,
+                                reason,
+                            );
+                        }
+                        cursor += 12;
+                        continue;
+                    }
                     let Some(cmd) = rec.ensure_pass_open(host) else {
                         crate::trace::record_mesh_draw_skipped();
                         reject_indirect(

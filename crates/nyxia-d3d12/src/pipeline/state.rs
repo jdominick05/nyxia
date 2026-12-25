@@ -48,9 +48,28 @@ pub struct PipelineState {
     /// Whether the pipeline (compute, vertex, or fragment stage) converts unrooted addresses to
     /// `PhysicalStorageBuffer` (`5349`).
     pub(crate) uses_unrooted_bda: bool,
-    /// Whether the pipeline (compute, vertex, or fragment stage) executes `OpBitcast` from a
-    /// non-`PhysicalStorageBuffer` value directly to a `PhysicalStorageBuffer` (`5349`) pointer.
+    /// Whether the pipeline has an unguarded / untracked / non-converged non-PSB -> PSB bitcast.
+    pub(crate) uses_unguarded_psb_bitcast: bool,
+    /// Whether `!uses_unguarded_psb_bitcast` and a `#715`-guarded PSB bitcast reaches a proven
+    /// mutating memory op (`OpStore` dest, `OpCopyMemory*` dest, or mutating `OpAtomic*`).
+    pub(crate) uses_guarded_mutating_psb_bitcast: bool,
+    /// Legacy union (`uses_unguarded_psb_bitcast || uses_guarded_mutating_psb_bitcast`).
     pub(crate) uses_unbounded_psb_bitcast: bool,
+}
+
+/// Normalize caller-supplied PSB bitcast flags so a legacy caller setting only
+/// `uses_unbounded_psb_bitcast = true` fails closed as `uses_unguarded_psb_bitcast = true` and
+/// `uses_unguarded_psb_bitcast` always dominates `uses_guarded_mutating_psb_bitcast`.
+#[inline]
+const fn normalize_psb_bitcast_flags(
+    unguarded: bool,
+    guarded_mutating: bool,
+    unbounded: bool,
+) -> (bool, bool, bool) {
+    let eff_unguarded = unguarded || (unbounded && !guarded_mutating);
+    let eff_guarded_mutating = !eff_unguarded && guarded_mutating;
+    let eff_unbounded = eff_unguarded || eff_guarded_mutating;
+    (eff_unguarded, eff_guarded_mutating, eff_unbounded)
 }
 
 impl PipelineState {
@@ -72,33 +91,39 @@ impl PipelineState {
         ComputeSpirvMeta {
             workgroup_size: self.workgroup_size,
             uses_unrooted_bda: self.uses_unrooted_bda,
+            uses_unguarded_psb_bitcast: self.uses_unguarded_psb_bitcast,
+            uses_guarded_mutating_psb_bitcast: self.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: self.uses_unbounded_psb_bitcast,
         }
     }
 
-    /// BDA/PSB guard flags `(uses_unrooted_bda, uses_unbounded_psb_bitcast)` to apply when this
-    /// graphics-family PSO is bound.
+    /// BDA/PSB guard flags to apply when this graphics-family PSO is bound.
     ///
     /// A graphics or mesh template that translated its own shaders (eagerly, or lazily on
     /// Xbox-origin devices, #783) is the source of truth, so a deferred PSO can never bind with
     /// the construction-time `false` placeholders. Other kinds, and templates wrapping caller
     /// supplied words, use the flags scanned into this COM object.
     #[must_use]
-    pub(crate) fn graphics_guard_flags(&self) -> (bool, bool) {
+    pub(crate) fn graphics_guard_flags(&self) -> GraphicsSpirvMeta {
         match &self.kind {
             PipelineKind::Graphics(template) => {
                 if let Some(meta) = template.resolved_meta() {
-                    return (meta.uses_unrooted_bda, meta.uses_unbounded_psb_bitcast);
+                    return meta;
                 }
             }
             PipelineKind::Mesh(template) => {
                 if let Some(meta) = template.resolved_meta() {
-                    return (meta.uses_unrooted_bda, meta.uses_unbounded_psb_bitcast);
+                    return meta;
                 }
             }
             _ => {}
         }
-        (self.uses_unrooted_bda, self.uses_unbounded_psb_bitcast)
+        GraphicsSpirvMeta {
+            uses_unrooted_bda: self.uses_unrooted_bda,
+            uses_unguarded_psb_bitcast: self.uses_unguarded_psb_bitcast,
+            uses_guarded_mutating_psb_bitcast: self.uses_guarded_mutating_psb_bitcast,
+            uses_unbounded_psb_bitcast: self.uses_unbounded_psb_bitcast,
+        }
     }
 }
 
@@ -159,6 +184,12 @@ pub fn new_compute_pipeline_with_meta(
     id: ComputePipelineId,
     meta: ComputeSpirvMeta,
 ) -> ComPtr<ID3D12PipelineState> {
+    let (uses_unguarded_psb_bitcast, uses_guarded_mutating_psb_bitcast, uses_unbounded_psb_bitcast) =
+        normalize_psb_bitcast_flags(
+            meta.uses_unguarded_psb_bitcast,
+            meta.uses_guarded_mutating_psb_bitcast,
+            meta.uses_unbounded_psb_bitcast,
+        );
     let owned_compute = Arc::new(OwnedComputePipeline::new_detached(Arc::clone(&host), id));
     ComObject::new(
         &PSO_VTBL,
@@ -173,7 +204,9 @@ pub fn new_compute_pipeline_with_meta(
             root_params: None,
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
             uses_unrooted_bda: meta.uses_unrooted_bda,
-            uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
+            uses_unguarded_psb_bitcast,
+            uses_guarded_mutating_psb_bitcast,
+            uses_unbounded_psb_bitcast,
         },
     )
 }
@@ -250,6 +283,12 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
     root_params: Vec<RootParamMeta>,
     meta: ComputeSpirvMeta,
 ) -> ComPtr<ID3D12PipelineState> {
+    let (uses_unguarded_psb_bitcast, uses_guarded_mutating_psb_bitcast, uses_unbounded_psb_bitcast) =
+        normalize_psb_bitcast_flags(
+            meta.uses_unguarded_psb_bitcast,
+            meta.uses_guarded_mutating_psb_bitcast,
+            meta.uses_unbounded_psb_bitcast,
+        );
     let owned_root_signature = template.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
@@ -261,7 +300,9 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             root_params: Some(Arc::new(root_params)),
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
             uses_unrooted_bda: meta.uses_unrooted_bda,
-            uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
+            uses_unguarded_psb_bitcast,
+            uses_guarded_mutating_psb_bitcast,
+            uses_unbounded_psb_bitcast,
         },
     )
 }
@@ -292,6 +333,8 @@ pub fn new_graphics_pipeline(
             root_params: None,
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
+            uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
         },
     )
@@ -341,6 +384,8 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
             root_params: Some(Arc::new(root_params)),
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
+            uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
         },
     )
@@ -401,8 +446,12 @@ fn new_mesh_pipeline_with_flags(
     meta: GraphicsSpirvMeta,
     root_params: Vec<RootParamMeta>,
 ) -> ComPtr<ID3D12PipelineState> {
-    let uses_unrooted_bda = meta.uses_unrooted_bda;
-    let uses_unbounded_psb_bitcast = meta.uses_unbounded_psb_bitcast;
+    let (uses_unguarded_psb_bitcast, uses_guarded_mutating_psb_bitcast, uses_unbounded_psb_bitcast) =
+        normalize_psb_bitcast_flags(
+            meta.uses_unguarded_psb_bitcast,
+            meta.uses_guarded_mutating_psb_bitcast,
+            meta.uses_unbounded_psb_bitcast,
+        );
     let owned_root_signature = mesh.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
@@ -413,7 +462,9 @@ fn new_mesh_pipeline_with_flags(
             owned_root_signature,
             root_params: Some(Arc::new(root_params)),
             workgroup_size: [1, 1, 1],
-            uses_unrooted_bda,
+            uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_unguarded_psb_bitcast,
+            uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast,
         },
     )
@@ -434,6 +485,8 @@ pub fn new_unavailable_pipeline(
             root_params: None,
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: false,
+            uses_unguarded_psb_bitcast: false,
+            uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
         },
     )

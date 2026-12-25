@@ -1419,8 +1419,7 @@ fn xbox_slot_80_dispatch_x_flag_matrix_div_ceil_zero_axes_no_pso_and_replay() {
         cs_id,
         ComputeSpirvMeta {
             workgroup_size: [64, 8, 4],
-            uses_unrooted_bda: false,
-            uses_unbounded_psb_bitcast: false,
+            ..ComputeSpirvMeta::default()
         },
     );
 
@@ -1611,7 +1610,7 @@ fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
         ComputeSpirvMeta {
             workgroup_size: [64, 1, 1],
             uses_unrooted_bda: true,
-            uses_unbounded_psb_bitcast: false,
+            ..ComputeSpirvMeta::default()
         },
     );
     let non_bda_cs_id = dyn_host
@@ -1629,8 +1628,7 @@ fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
         non_bda_cs_id,
         ComputeSpirvMeta {
             workgroup_size: [64, 1, 1],
-            uses_unrooted_bda: false,
-            uses_unbounded_psb_bitcast: false,
+            ..ComputeSpirvMeta::default()
         },
     );
 
@@ -2256,6 +2254,8 @@ fn xbox_unbounded_psb_bitcast_guard_skips_xbox_and_preserves_desktop() {
         ComputeSpirvMeta {
             workgroup_size: [64, 1, 1],
             uses_unrooted_bda: false,
+            uses_unguarded_psb_bitcast: true,
+            uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: true,
         },
     );

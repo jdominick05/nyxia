@@ -638,10 +638,10 @@ fn record_root_descriptor(
     const ROOT_DESC_MIN_SPAN: u64 = 256;
     let placed_rem = obj.state.buffer_addrs.resolve_placed_remaining(gpu_va);
     let min_span = placed_rem.map_or(ROOT_DESC_MIN_SPAN, |r| ROOT_DESC_MIN_SPAN.min(r).max(1));
-    let translated_covering =
-        obj.state
-            .buffer_addrs
-            .resolve_host_address_covering(&*obj.state.host, gpu_va, min_span);
+    let translated_covering = obj
+        .state
+        .buffer_addrs
+        .resolve_host_address_covering_with_provenance(&*obj.state.host, gpu_va, min_span);
     let mut rec = obj
         .state
         .recording
@@ -658,66 +658,65 @@ fn record_root_descriptor(
     if !kind.matches(meta) {
         return;
     }
-    let (addr, size) = if let Some((host_addr, rem)) = translated_covering {
-        let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
-        (host_addr, bounded)
-    } else if obj.state.is_xbox {
-        drop(rec);
-        let fallback = match obj.state.uma_importer.as_ref() {
-            Some(importer) => importer.resolve_or_auto_import_host_address(gpu_va, min_span),
-            None => obj
+    let (addr, size, is_unclamped_uma) =
+        if let Some((host_addr, rem, is_uma_slab)) = translated_covering {
+            let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
+            (host_addr, bounded, is_uma_slab && placed_rem.is_none())
+        } else if obj.state.is_xbox {
+            drop(rec);
+            let fallback = match obj.state.uma_importer.as_ref() {
+                Some(importer) => {
+                    importer.resolve_or_auto_import_host_address_with_provenance(gpu_va, min_span)
+                }
+                None => obj
+                    .state
+                    .buffer_addrs
+                    .resolve_host_address_with_provenance(&*obj.state.host, gpu_va)
+                    .ok_or(if gpu_va == 0 {
+                        "zero_va"
+                    } else {
+                        "unmapped_va"
+                    }),
+            };
+            let (host_addr, rem, is_uma_slab) = match fallback {
+                Ok(res) => res,
+                Err(reason) => {
+                    trace_va_translate_miss_with_span("SetRootDescriptor", reason, min_span);
+                    return;
+                }
+            };
+            let placed_rem_after = obj.state.buffer_addrs.resolve_placed_remaining(gpu_va);
+            let bounded = placed_rem_after.map_or(rem, |logical_rem| rem.min(logical_rem));
+            let is_unclamped_uma = is_uma_slab && placed_rem_after.is_none();
+            rec = obj
                 .state
-                .buffer_addrs
-                .resolve_host_address(&*obj.state.host, gpu_va)
-                .ok_or(if gpu_va == 0 {
-                    "zero_va"
-                } else {
-                    "unmapped_va"
-                }),
-        };
-        let (host_addr, rem) = match fallback {
-            Ok(res) => res,
-            Err(reason) => {
-                trace_va_translate_miss_with_span("SetRootDescriptor", reason, min_span);
+                .recording
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let phase = if is_compute {
+                &mut rec.compute_root
+            } else {
+                &mut rec.graphics_root
+            };
+            // Re-validate after releasing and reacquiring `rec` in case roots changed concurrently.
+            let Some(meta) = phase.params.get(param_index as usize) else {
+                return;
+            };
+            if !kind.matches(meta) {
                 return;
             }
-        };
-        let bounded = obj
-            .state
-            .buffer_addrs
-            .resolve_placed_remaining(gpu_va)
-            .map_or(rem, |logical_rem| rem.min(logical_rem));
-        rec = obj
-            .state
-            .recording
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let phase = if is_compute {
-            &mut rec.compute_root
+            phase.set_descriptor(param_index, host_addr, bounded, is_unclamped_uma);
+            return;
         } else {
-            &mut rec.graphics_root
+            let (host_addr, rem, is_uma_slab) = obj
+                .state
+                .buffer_addrs
+                .resolve_host_address_with_provenance(&*obj.state.host, gpu_va)
+                .unwrap_or((gpu_va, ROOT_DESC_MIN_SPAN, false));
+            let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
+            (host_addr, bounded, is_uma_slab && placed_rem.is_none())
         };
-        // Re-validate after releasing and reacquiring `rec` in case roots changed concurrently.
-        let Some(meta) = phase.params.get(param_index as usize) else {
-            return;
-        };
-        if !kind.matches(meta) {
-            return;
-        }
-        phase.descriptors.insert(param_index, (host_addr, bounded));
-        phase.dirty = true;
-        return;
-    } else {
-        let (host_addr, rem) = obj
-            .state
-            .buffer_addrs
-            .resolve_host_address(&*obj.state.host, gpu_va)
-            .unwrap_or((gpu_va, ROOT_DESC_MIN_SPAN));
-        let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
-        (host_addr, bounded)
-    };
-    phase.descriptors.insert(param_index, (addr, size));
-    phase.dirty = true;
+    phase.set_descriptor(param_index, addr, size, is_unclamped_uma);
 }
 
 nyxia_guest_fn! {

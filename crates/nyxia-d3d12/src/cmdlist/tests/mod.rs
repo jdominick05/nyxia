@@ -848,9 +848,13 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         compute_pso: None,
         compute_workgroup_size: [1, 1, 1],
         compute_pso_uses_unrooted_bda: false,
+        compute_pso_uses_unguarded_psb_bitcast: false,
+        compute_pso_uses_guarded_mutating_psb_bitcast: false,
         compute_pso_uses_unbounded_psb_bitcast: false,
         graphics_pso: None,
         graphics_pso_uses_unrooted_bda: false,
+        graphics_pso_uses_unguarded_psb_bitcast: false,
+        graphics_pso_uses_guarded_mutating_psb_bitcast: false,
         graphics_pso_uses_unbounded_psb_bitcast: false,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
@@ -9786,7 +9790,10 @@ fn xbox_deferred_mesh_bda_and_psb_guards_use_resolved_metadata() {
     // The COM objects carry only construction-time placeholders for a deferred PSO ...
     for pso in [&clean, &bda_ps, &bda_ms] {
         assert!(!pso.state.uses_unrooted_bda && !pso.state.uses_unbounded_psb_bitcast);
-        assert_eq!(pso.state.graphics_guard_flags(), (false, false));
+        assert_eq!(
+            pso.state.graphics_guard_flags(),
+            crate::pipeline::GraphicsSpirvMeta::default()
+        );
     }
     let cl = new_origin_test_list(
         &host_dyn,
@@ -9798,6 +9805,8 @@ fn xbox_deferred_mesh_bda_and_psb_guards_use_resolved_metadata() {
         let rec = cl.state.recording.lock().unwrap();
         assert!(matches!(rec.graphics_pso, Some(BoundGraphicsPso::Mesh(_))));
         assert!(!rec.graphics_pso_uses_unrooted_bda);
+        assert!(!rec.graphics_pso_uses_unguarded_psb_bitcast);
+        assert!(!rec.graphics_pso_uses_guarded_mutating_psb_bitcast);
         assert!(!rec.graphics_pso_uses_unbounded_psb_bitcast);
     }
     // ... but binding resolves the real flags atomically with the host pipeline, so the
@@ -9807,14 +9816,26 @@ fn xbox_deferred_mesh_bda_and_psb_guards_use_resolved_metadata() {
         let rec = cl.state.recording.lock().unwrap();
         assert!(matches!(rec.graphics_pso, Some(BoundGraphicsPso::Mesh(_))));
         assert!(rec.graphics_pso_uses_unrooted_bda);
+        assert!(rec.graphics_pso_uses_unguarded_psb_bitcast);
+        assert!(!rec.graphics_pso_uses_guarded_mutating_psb_bitcast);
         assert!(rec.graphics_pso_uses_unbounded_psb_bitcast);
-        assert_eq!(pso.state.graphics_guard_flags(), (true, true));
+        assert_eq!(
+            pso.state.graphics_guard_flags(),
+            crate::pipeline::GraphicsSpirvMeta {
+                uses_unrooted_bda: true,
+                uses_unguarded_psb_bitcast: true,
+                uses_guarded_mutating_psb_bitcast: false,
+                uses_unbounded_psb_bitcast: true,
+            }
+        );
     }
     // Rebinding the clean PSO clears them again (no stale flags from the previous binding).
     unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), clean.as_void_ptr()) };
     {
         let rec = cl.state.recording.lock().unwrap();
         assert!(!rec.graphics_pso_uses_unrooted_bda);
+        assert!(!rec.graphics_pso_uses_unguarded_psb_bitcast);
+        assert!(!rec.graphics_pso_uses_guarded_mutating_psb_bitcast);
         assert!(!rec.graphics_pso_uses_unbounded_psb_bitcast);
     }
     assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
@@ -10136,7 +10157,10 @@ fn xbox_deferred_graphics_bda_and_psb_guards_use_resolved_metadata() {
     let bda_vs = pending_graphics_pso(&host_dyn, &cache, rs_id, &bda, Some(&clean_spv), 0);
     for pso in [&clean, &bda_ps, &bda_vs] {
         assert!(!pso.state.uses_unrooted_bda && !pso.state.uses_unbounded_psb_bitcast);
-        assert_eq!(pso.state.graphics_guard_flags(), (false, false));
+        assert_eq!(
+            pso.state.graphics_guard_flags(),
+            crate::pipeline::GraphicsSpirvMeta::default()
+        );
     }
     let cl = new_origin_test_list(
         &host_dyn,
@@ -10151,6 +10175,8 @@ fn xbox_deferred_graphics_bda_and_psb_guards_use_resolved_metadata() {
             Some(BoundGraphicsPso::Vertex(_))
         ));
         assert!(!rec.graphics_pso_uses_unrooted_bda);
+        assert!(!rec.graphics_pso_uses_unguarded_psb_bitcast);
+        assert!(!rec.graphics_pso_uses_guarded_mutating_psb_bitcast);
         assert!(!rec.graphics_pso_uses_unbounded_psb_bitcast);
     }
     for pso in [&bda_ps, &bda_vs] {
@@ -10161,13 +10187,25 @@ fn xbox_deferred_graphics_bda_and_psb_guards_use_resolved_metadata() {
             Some(BoundGraphicsPso::Vertex(_))
         ));
         assert!(rec.graphics_pso_uses_unrooted_bda);
+        assert!(rec.graphics_pso_uses_unguarded_psb_bitcast);
+        assert!(!rec.graphics_pso_uses_guarded_mutating_psb_bitcast);
         assert!(rec.graphics_pso_uses_unbounded_psb_bitcast);
-        assert_eq!(pso.state.graphics_guard_flags(), (true, true));
+        assert_eq!(
+            pso.state.graphics_guard_flags(),
+            crate::pipeline::GraphicsSpirvMeta {
+                uses_unrooted_bda: true,
+                uses_unguarded_psb_bitcast: true,
+                uses_guarded_mutating_psb_bitcast: false,
+                uses_unbounded_psb_bitcast: true,
+            }
+        );
     }
     unsafe { cmd_set_pipeline_state(cl.as_void_ptr(), clean.as_void_ptr()) };
     {
         let rec = cl.state.recording.lock().unwrap();
         assert!(!rec.graphics_pso_uses_unrooted_bda);
+        assert!(!rec.graphics_pso_uses_unguarded_psb_bitcast);
+        assert!(!rec.graphics_pso_uses_guarded_mutating_psb_bitcast);
         assert!(!rec.graphics_pso_uses_unbounded_psb_bitcast);
     }
     assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
