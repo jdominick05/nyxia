@@ -31,8 +31,8 @@ const GAMESAVE_FILE_MAGIC: [u8; 8] = *b"NXGSAVE1";
 const GAMESAVE_FILE_VERSION: u32 = 1;
 const GAMESAVE_HEADER_LEN: usize = 24;
 const GAMESAVE_BODY_FIXED_LEN: usize = 32; // scid_len(4)+xuid(8)+cname_len(4)+dname_len(4)+mtime(8)+blob_count(4)
-const GAMESAVE_MAX_CONTAINER_BLOBS: usize = 65_536;
-const GAMESAVE_KEY_HEX_BYTES: usize = 16; // 32 lowercase ASCII hex chars (128-bit)
+pub(super) const GAMESAVE_MAX_CONTAINER_BLOBS: usize = 65_536;
+pub(super) const GAMESAVE_KEY_HEX_BYTES: usize = 16; // 32 lowercase ASCII hex chars (128-bit)
 const GAMESAVE_MAX_TEMP_ATTEMPTS: usize = 64;
 const GAMESAVE_MAX_BODY_LEN: u64 = (GAMESAVE_BODY_FIXED_LEN as u64)
     + (MAX_SCID_LEN as u64)
@@ -233,7 +233,7 @@ pub(super) fn crc32_ieee(data: &[u8]) -> u32 {
     !crc32_ieee_update(!0u32, data)
 }
 
-fn partition_key_hex(key: &SaveKey) -> String {
+pub(super) fn partition_key_hex(key: &SaveKey) -> String {
     let mut input = Vec::with_capacity(32 + key.scid.len() + 16);
     input.extend_from_slice(b"nyxia-xgamesave-partition-v1\0");
     input.extend_from_slice(&(key.scid.len() as u64).to_le_bytes());
@@ -242,7 +242,7 @@ fn partition_key_hex(key: &SaveKey) -> String {
     hex_prefix_lower(&sha256(&input), GAMESAVE_KEY_HEX_BYTES)
 }
 
-fn container_key_hex(key: &SaveKey, container_name: &str) -> String {
+pub(super) fn container_key_hex(key: &SaveKey, container_name: &str) -> String {
     let mut input = Vec::with_capacity(48 + key.scid.len() + container_name.len());
     input.extend_from_slice(b"nyxia-xgamesave-container-v1\0");
     input.extend_from_slice(&(key.scid.len() as u64).to_le_bytes());
@@ -366,10 +366,10 @@ fn read_utf8_field(buf: &[u8], pos: &mut usize, len: usize) -> Result<String, &'
     Ok(s.to_owned())
 }
 
-pub(super) fn parse_container_file(
+fn parse_container_file_inner(
     path: &Path,
-    expected_key: &SaveKey,
-) -> Result<(String, ContainerEntry), &'static str> {
+    expected_key: Option<&SaveKey>,
+) -> Result<(SaveKey, String, ContainerEntry), &'static str> {
     let mut file = fs::File::open(path).map_err(|_| "io_error")?;
     let file_len = file.metadata().map_err(|_| "io_error")?.len();
     if file_len < GAMESAVE_HEADER_LEN as u64 {
@@ -427,7 +427,9 @@ pub(super) fn parse_container_file(
     let container_name = read_utf8_field(&body, &mut pos, container_name_len)?;
     let display_name = read_utf8_field(&body, &mut pos, display_name_len)?;
 
-    if scid != expected_key.scid || xuid != expected_key.xuid {
+    if let Some(expected) = expected_key
+        && (scid != expected.scid || xuid != expected.xuid)
+    {
         return Err("identity_mismatch");
     }
     if !is_valid_container_name(&container_name) {
@@ -462,6 +464,7 @@ pub(super) fn parse_container_file(
     }
 
     Ok((
+        SaveKey { scid, xuid },
         container_name,
         ContainerEntry {
             display_name,
@@ -471,9 +474,23 @@ pub(super) fn parse_container_file(
     ))
 }
 
+pub(super) fn parse_container_file(
+    path: &Path,
+    expected_key: &SaveKey,
+) -> Result<(String, ContainerEntry), &'static str> {
+    let (_key, container_name, entry) = parse_container_file_inner(path, Some(expected_key))?;
+    Ok((container_name, entry))
+}
+
+pub(super) fn parse_any_container_file(
+    path: &Path,
+) -> Result<(SaveKey, String, ContainerEntry), &'static str> {
+    parse_container_file_inner(path, None)
+}
+
 /// Stream-verify a container file's magic, version, length, CRC-32, and identity
 /// header without allocating or cloning blob payloads.
-fn parse_container_header_identity(
+pub(super) fn parse_container_header_identity(
     path: &Path,
     expected_key: &SaveKey,
 ) -> Result<String, &'static str> {
@@ -644,7 +661,7 @@ pub(super) fn load_partition_from_disk(root: &Path, key: &SaveKey) -> StoreParti
     partition
 }
 
-fn write_container_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+pub(super) fn write_container_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     #[cfg(test)]
     if FAIL_NEXT_PERSIST.swap(false, Ordering::SeqCst) {
         return Err("injected_write_failure");
@@ -749,7 +766,7 @@ pub(super) struct BlobSnapshot {
     size: u32,
 }
 
-fn unix_timestamp_secs() -> i64 {
+pub(super) fn unix_timestamp_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs().min(i64::MAX as u64) as i64)
@@ -760,7 +777,7 @@ fn unix_timestamp_secs() -> i64 {
 /// - Optional path portion up to the final `/`: only `A-Z`, `a-z`, `0-9`, `_`, `/`.
 /// - Final file name portion: non-empty, only `A-Z`, `a-z`, `0-9`, `_`, `.`, `-`,
 ///   must not end with `.`, and must not contain `..`.
-fn is_valid_container_name(name: &str) -> bool {
+pub(super) fn is_valid_container_name(name: &str) -> bool {
     if name.is_empty() || name.len() > XGAMESAVE_MAX_CONTAINER_NAME_LEN {
         return false;
     }

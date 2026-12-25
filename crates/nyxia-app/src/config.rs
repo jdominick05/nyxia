@@ -77,6 +77,192 @@ impl UserProfileConfig {
     }
 }
 
+/// Default immutable save slot identifier.
+pub const DEFAULT_SAVE_SLOT_ID: &str = "default";
+/// Default human-readable save slot label.
+pub const DEFAULT_SAVE_SLOT_LABEL: &str = "Default";
+/// Maximum byte length of a save slot identifier (`[a-z0-9_-]{1,32}`).
+pub const MAX_SAVE_SLOT_ID_LEN: usize = 32;
+/// Maximum byte length of a save slot display label.
+pub const MAX_SAVE_SLOT_LABEL_LEN: usize = 64;
+
+fn default_save_slot_id() -> String {
+    DEFAULT_SAVE_SLOT_ID.to_string()
+}
+
+fn default_save_slots() -> Vec<SaveSlotEntry> {
+    vec![SaveSlotEntry::default_slot()]
+}
+
+/// Returns `true` when `id` is a valid immutable save slot identifier:
+/// lowercase ASCII `[a-z0-9_-]{1,32}` and not a reserved Windows device name.
+#[must_use]
+pub fn is_valid_save_slot_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > MAX_SAVE_SLOT_ID_LEN {
+        return false;
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return false;
+    }
+    !matches!(
+        id,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+/// Sanitize a user-provided save slot display label (trimmed, single-line,
+/// bounded to [`MAX_SAVE_SLOT_LABEL_LEN`] bytes on a UTF-8 char boundary).
+#[must_use]
+pub fn sanitize_save_slot_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.len() <= MAX_SAVE_SLOT_LABEL_LEN {
+        return cleaned;
+    }
+    let mut end = MAX_SAVE_SLOT_LABEL_LEN;
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    cleaned[..end].trim_end().to_string()
+}
+
+/// Named save slot entry with an immutable directory ID and editable display label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveSlotEntry {
+    /// Immutable lowercase ASCII directory identifier (`[a-z0-9_-]{1,32}`).
+    pub id: String,
+    /// Editable human-readable label displayed in the launcher UI.
+    pub label: String,
+}
+
+/// Alias for [`SaveSlotEntry`] matching config naming conventions.
+#[allow(dead_code)]
+pub type SaveSlotConfig = SaveSlotEntry;
+
+impl SaveSlotEntry {
+    /// Construct the built-in default save slot (`"default"` / `"Default"`).
+    #[must_use]
+    pub fn default_slot() -> Self {
+        Self {
+            id: DEFAULT_SAVE_SLOT_ID.to_string(),
+            label: DEFAULT_SAVE_SLOT_LABEL.to_string(),
+        }
+    }
+}
+
+/// Persistent game save storage and named save slot configuration in `nyxia-config.json`.
+///
+/// Part 1 of #646 defines this portable schema and the slot resolution helpers in
+/// `crate::save_slots`; Part 2 wires `resolve_active_slot_paths` into the GUI
+/// Settings/Save Manager views and runtime/CLI/boot-probe launch paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameSaveConfig {
+    /// Enable persistent host save storage (`XGameSave` + writable console drives).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional custom save storage root directory (overridden by `--save-dir` and `NYXIA_SAVE_DIR`).
+    pub custom_root: Option<PathBuf>,
+    /// Configured save slots (normalized to valid, unique IDs; never empty).
+    #[serde(default = "default_save_slots")]
+    pub slots: Vec<SaveSlotEntry>,
+    /// Active save slot ID used on launch (normalized to an existing slot ID).
+    #[serde(default = "default_save_slot_id")]
+    pub active_slot_id: String,
+}
+
+impl Default for GameSaveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            custom_root: None,
+            slots: default_save_slots(),
+            active_slot_id: default_save_slot_id(),
+        }
+    }
+}
+
+impl GameSaveConfig {
+    /// Normalize custom root, slot list, labels, and active slot selection.
+    pub fn normalize(&mut self) {
+        self.custom_root = self.custom_root.take().and_then(|path| {
+            if path.as_os_str().is_empty() {
+                return None;
+            }
+            if let Some(s) = path.to_str() {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                }
+            } else {
+                Some(path)
+            }
+        });
+
+        let mut seen = std::collections::BTreeSet::new();
+        let mut normalized_slots = Vec::with_capacity(self.slots.len());
+        for slot in self.slots.drain(..) {
+            if !is_valid_save_slot_id(&slot.id) || !seen.insert(slot.id.clone()) {
+                continue;
+            }
+            let mut label = sanitize_save_slot_label(&slot.label);
+            if label.is_empty() {
+                label = if slot.id == DEFAULT_SAVE_SLOT_ID {
+                    DEFAULT_SAVE_SLOT_LABEL.to_string()
+                } else {
+                    slot.id.clone()
+                };
+            }
+            normalized_slots.push(SaveSlotEntry { id: slot.id, label });
+        }
+        if normalized_slots.is_empty() {
+            normalized_slots.push(SaveSlotEntry::default_slot());
+        }
+        self.slots = normalized_slots;
+
+        let trimmed_active = self.active_slot_id.trim();
+        if self.slots.iter().any(|s| s.id == trimmed_active) {
+            if self.active_slot_id != trimmed_active {
+                self.active_slot_id = trimmed_active.to_string();
+            }
+        } else if self.slots.iter().any(|s| s.id == DEFAULT_SAVE_SLOT_ID) {
+            self.active_slot_id = DEFAULT_SAVE_SLOT_ID.to_string();
+        } else {
+            self.active_slot_id = self.slots[0].id.clone();
+        }
+    }
+}
+
 /// Configurable shortcut to release mouse capture inside the game window.
 ///
 /// Note: `Shift+Tab` always opens the overlay and releases mouse capture regardless of this setting.
@@ -275,6 +461,9 @@ pub struct NyxiaConfig {
     /// Configurable offline Xbox/GDK local user profile.
     #[serde(default)]
     pub user_profile: UserProfileConfig,
+    /// Persistent game save storage root and named save slot configuration.
+    #[serde(default)]
+    pub game_saves: GameSaveConfig,
 }
 
 impl Default for NyxiaConfig {
@@ -304,6 +493,7 @@ impl Default for NyxiaConfig {
             dismissed_update_tag: None,
             game_window: GameWindowConfig::default(),
             user_profile: UserProfileConfig::default(),
+            game_saves: GameSaveConfig::default(),
         }
     }
 }
@@ -331,6 +521,7 @@ impl NyxiaConfig {
             .filter(|tag| !tag.is_empty());
         self.game_window.normalize();
         self.user_profile.normalize();
+        self.game_saves.normalize();
     }
 }
 
@@ -509,6 +700,18 @@ mod tests {
                 gamertag: "Custom Tag".to_string(),
                 xuid: 0x0009_0000_0000_0042,
             },
+            game_saves: GameSaveConfig {
+                enabled: false,
+                custom_root: Some(PathBuf::from("./saves-custom")),
+                slots: vec![
+                    SaveSlotEntry::default_slot(),
+                    SaveSlotEntry {
+                        id: "slot-1".to_string(),
+                        label: "Challenge Run".to_string(),
+                    },
+                ],
+                active_slot_id: "slot-1".to_string(),
+            },
         };
         save_config(&path, &cfg).expect("save config");
         let (loaded, status) = load_config(&path);
@@ -675,5 +878,82 @@ mod tests {
         assert!(long.user_profile.gamertag.len() <= nyxia_hle::MAX_USER_GAMERTAG_BYTES);
         assert_eq!(long.user_profile.gamertag.len() % 2, 0);
         assert_eq!(long.user_profile.xuid, 123);
+    }
+
+    #[test]
+    fn game_save_config_defaults_and_legacy_json_loading() {
+        let def = GameSaveConfig::default();
+        assert!(def.enabled);
+        assert_eq!(def.custom_root, None);
+        assert_eq!(def.slots, vec![SaveSlotEntry::default_slot()]);
+        assert_eq!(def.active_slot_id, DEFAULT_SAVE_SLOT_ID);
+
+        // Legacy config JSON without `game_saves` defaults cleanly.
+        let legacy: NyxiaConfig =
+            serde_json::from_str(r#"{"version":1}"#).expect("parse legacy config");
+        assert_eq!(legacy.game_saves, GameSaveConfig::default());
+    }
+
+    #[test]
+    fn game_save_config_normalizes_invalid_slots_empty_list_and_unknown_active_slot() {
+        // Empty slots + unknown active slot + blank custom_root -> re-seeded with default.
+        let mut empty: NyxiaConfig = serde_json::from_str(
+            r#"{"game_saves":{"enabled":true,"custom_root":"   ","slots":[],"active_slot_id":"ghost"}}"#,
+        )
+        .expect("parse empty slots");
+        empty.normalize();
+        assert_eq!(empty.game_saves.custom_root, None);
+        assert_eq!(empty.game_saves.slots, vec![SaveSlotEntry::default_slot()]);
+        assert_eq!(empty.game_saves.active_slot_id, DEFAULT_SAVE_SLOT_ID);
+
+        // Invalid IDs (uppercase, traversal, overlength, reserved device names, duplicates) filtered out.
+        let overlong = "a".repeat(MAX_SAVE_SLOT_ID_LEN + 1);
+        let raw = format!(
+            r#"{{
+                "game_saves": {{
+                    "enabled": true,
+                    "custom_root": "  ./my-saves  ",
+                    "slots": [
+                        {{"id": "../bad", "label": "Traversal"}},
+                        {{"id": "UPPER", "label": "Upper"}},
+                        {{"id": "con", "label": "Reserved"}},
+                        {{"id": "{overlong}", "label": "Too Long"}},
+                        {{"id": "slot_1", "label": "  First Run\n "}},
+                        {{"id": "slot_1", "label": "Duplicate Ignored"}},
+                        {{"id": "slot-2", "label": "   "}}
+                    ],
+                    "active_slot_id": "missing_slot"
+                }}
+            }}"#
+        );
+        let mut cfg: NyxiaConfig = serde_json::from_str(&raw).expect("parse mixed slots");
+        cfg.normalize();
+        assert_eq!(
+            cfg.game_saves.custom_root,
+            Some(PathBuf::from("./my-saves"))
+        );
+        assert_eq!(
+            cfg.game_saves.slots,
+            vec![
+                SaveSlotEntry {
+                    id: "slot_1".to_string(),
+                    label: "First Run".to_string(),
+                },
+                SaveSlotEntry {
+                    id: "slot-2".to_string(),
+                    label: "slot-2".to_string(),
+                },
+            ]
+        );
+        // Unknown active slot falls back to first valid slot when "default" is absent.
+        assert_eq!(cfg.game_saves.active_slot_id, "slot_1");
+
+        // When "default" is present and active_slot_id is unknown, falls back to "default".
+        let mut with_default: NyxiaConfig = serde_json::from_str(
+            r#"{"game_saves":{"slots":[{"id":"alpha","label":"Alpha"},{"id":"default","label":"Default"}],"active_slot_id":"nope"}}"#,
+        )
+        .expect("parse with default");
+        with_default.normalize();
+        assert_eq!(with_default.game_saves.active_slot_id, DEFAULT_SAVE_SLOT_ID);
     }
 }

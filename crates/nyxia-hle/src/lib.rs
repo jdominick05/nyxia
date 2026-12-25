@@ -56,9 +56,14 @@ pub use gamecore::{
     xmem_alloc_through_title_hooks, xmem_free_guest,
 };
 pub use gdk::{
-    DEFAULT_USER_GAMERTAG, DEFAULT_USER_LOCAL_ID, DEFAULT_USER_XUID, GameSaveRootGuard,
-    LocalUserProfile, MAX_USER_GAMERTAG_BYTES, enter_gamesave_root, local_user_profile,
-    register_gdk_exports, sanitize_user_gamertag, set_local_user_profile,
+    DEFAULT_USER_GAMERTAG, DEFAULT_USER_LOCAL_ID, DEFAULT_USER_XUID, GameSaveBlobSummary,
+    GameSaveBrowseError, GameSaveContainerSummary, GameSaveExportError, GameSaveInventory,
+    GameSavePartitionSummary, GameSaveRootGuard, ImportConflictPolicy, LOOSE_EXPORT_FORMAT,
+    LOOSE_EXPORT_MANIFEST_FILENAME, LOOSE_EXPORT_SCHEMA_VERSION, LocalUserProfile,
+    LooseExportSummary, LooseImportSummary, MAX_USER_GAMERTAG_BYTES, XGAMESAVE_DEFAULT_QUOTA_BYTES,
+    browse_gamesave_root, clear_gamesave_root, delete_gamesave_container, enter_gamesave_root,
+    export_loose_saves, import_loose_saves, local_user_profile, register_gdk_exports,
+    sanitize_user_gamertag, set_local_user_profile,
 };
 pub use handles::{
     FileHandleState, HandleObject, HandleTable, HleHandle, INVALID_HANDLE_VALUE, ThreadHandleState,
