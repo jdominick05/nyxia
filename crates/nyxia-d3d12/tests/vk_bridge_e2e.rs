@@ -12147,3 +12147,791 @@ fn vk_bridge_va_table_gpu_lookup_and_sentinels_e2e_zero_validation_errors() {
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+/// Build a clean-room DXIL compute shader exercising `#934` VA->BDA translation over
+/// second-order guest pointers read from root UAV `u0`:
+/// - `global_load_dword`, `s_load_dword`, straddling `global_load_dwordx4`
+/// - `global_store_dword`, straddling `global_store_dwordx4`
+/// - `global_atomic_add`, `global_atomic_fmax` (CAS loop)
+/// - unmapped OOB store -> unmapped OOB load / atomic_add / atomic_fmax (proving atomics skip
+///   and return 0 rather than touching `sink_sentinel`), straddling `end-2` atomic, and null-VA load.
+fn build_dxil_va_translate_e2e_dxbc() -> Vec<u8> {
+    let mut bw = DxilBitWriter::new();
+    bw.enter_subblock(8, 4);
+
+    // TYPE_BLOCK_ID (17)
+    bw.enter_subblock(17, 4);
+    bw.unabbrev(2, &[]); // 0: void
+    bw.unabbrev(7, &[1]); // 1: i1
+    bw.unabbrev(7, &[8]); // 2: i8
+    bw.unabbrev(7, &[32]); // 3: i32
+    bw.unabbrev(7, &[64]); // 4: i64
+    bw.unabbrev(3, &[]); // 5: f32
+    bw.unabbrev(6, &[]); // 6: handle (opaque)
+    bw.unabbrev(18, &[0, 4, 4, 4, 4, 3]); // 7: {i64,i64,i64,i64,i32} (rawBufferLoad.i64)
+    bw.unabbrev(18, &[0, 3, 3, 3, 3]); // 8: {i32,i32,i32,i32} (dwordx4)
+    bw.unabbrev(21, &[0, 0]); // 9: void()
+    bw.unabbrev(21, &[0, 6, 3, 2, 3, 3, 1]); // 10: createHandle
+    bw.unabbrev(21, &[0, 7, 3, 6, 3, 3, 2, 3]); // 11: rawBufferLoad.i64
+    bw.unabbrev(21, &[0, 0, 3, 6, 3, 3, 3, 3, 3, 3, 2, 3]); // 12: rawBufferStore.i32
+    bw.unabbrev(21, &[0, 3, 3, 4, 3, 3]); // 13: global_load_dword / s_load_dword
+    bw.unabbrev(21, &[0, 8, 3, 4, 3, 3]); // 14: global_load_dwordx4
+    bw.unabbrev(21, &[0, 0, 3, 4, 3, 3, 3]); // 15: global_store_dword
+    bw.unabbrev(21, &[0, 0, 3, 4, 8, 3, 3]); // 16: global_store_dwordx4
+    bw.unabbrev(21, &[0, 3, 3, 4, 3]); // 17: global_atomic_add
+    bw.unabbrev(21, &[0, 5, 3, 4, 5]); // 18: global_atomic_fmax
+    bw.end_block();
+
+    // Functions (val IDs 0..=9)
+    bw.unabbrev(8, &[9, 0, 0, 0]); // 0: main
+    bw.unabbrev(8, &[10, 0, 1, 0]); // 1: dx.op.createHandle
+    bw.unabbrev(8, &[11, 0, 1, 0]); // 2: dx.op.rawBufferLoad.i64
+    bw.unabbrev(8, &[12, 0, 1, 0]); // 3: dx.op.rawBufferStore.i32
+    bw.unabbrev(8, &[13, 0, 1, 0]); // 4: xbox.global_load_dword_with_cache
+    bw.unabbrev(8, &[14, 0, 1, 0]); // 5: xbox.global_load_dwordx4_with_cache
+    bw.unabbrev(8, &[13, 0, 1, 0]); // 6: xbox.s_load_dword_with_cache
+    bw.unabbrev(8, &[15, 0, 1, 0]); // 7: xbox.global_store_dword_with_cache
+    bw.unabbrev(8, &[16, 0, 1, 0]); // 8: xbox.global_store_dwordx4_with_cache
+    bw.unabbrev(8, &[17, 0, 1, 0]); // 9: xbox.global_atomic_add
+    bw.unabbrev(8, &[18, 0, 1, 0]); // 10: xbox.global_atomic_fmax
+
+    // Global constants (val IDs 11..)
+    bw.enter_subblock(11, 4);
+    bw.unabbrev(1, &[3]); // i32
+    bw.unabbrev(4, &[dxil_sign_rot(0)]); // 11: 0
+    bw.unabbrev(4, &[dxil_sign_rot(1)]); // 12: 1
+    bw.unabbrev(4, &[dxil_sign_rot(4)]); // 13: 4
+    bw.unabbrev(4, &[dxil_sign_rot(11)]); // 14: 11 (RawBuffer)
+    bw.unabbrev(4, &[dxil_sign_rot(0xBEEF_0001u32 as i32 as i64)]); // 15
+    bw.unabbrev(4, &[dxil_sign_rot(0xBEEF_0002u32 as i32 as i64)]); // 16
+    bw.unabbrev(4, &[dxil_sign_rot(0xBEEF_0003u32 as i32 as i64)]); // 17
+    bw.unabbrev(4, &[dxil_sign_rot(0xBEEF_0004u32 as i32 as i64)]); // 18
+    bw.unabbrev(1, &[8]); // {i32,i32,i32,i32}
+    bw.unabbrev(7, &[15, 16, 17, 18]); // 19: aggregate storex4 payload
+    bw.end_block();
+
+    // VALUE_SYMTAB_BLOCK (14)
+    bw.enter_subblock(14, 4);
+    bw.unabbrev_str(1, &[0], "main");
+    bw.unabbrev_str(1, &[1], "dx.op.createHandle");
+    bw.unabbrev_str(1, &[2], "dx.op.rawBufferLoad.i64");
+    bw.unabbrev_str(1, &[3], "dx.op.rawBufferStore.i32");
+    bw.unabbrev_str(1, &[4], "xbox.global_load_dword_with_cache");
+    bw.unabbrev_str(1, &[5], "xbox.global_load_dwordx4_with_cache");
+    bw.unabbrev_str(1, &[6], "xbox.s_load_dword_with_cache");
+    bw.unabbrev_str(1, &[7], "xbox.global_store_dword_with_cache");
+    bw.unabbrev_str(1, &[8], "xbox.global_store_dwordx4_with_cache");
+    bw.unabbrev_str(1, &[9], "xbox.global_atomic_add");
+    bw.unabbrev_str(1, &[10], "xbox.global_atomic_fmax");
+    bw.end_block();
+
+    // METADATA_BLOCK (15)
+    bw.enter_subblock(15, 4);
+    bw.unabbrev_str(1, &[], "main"); // md 0
+    bw.unabbrev(2, &[3, 13]); // md 1: 4 (numThreads tag)
+    bw.unabbrev(2, &[3, 12]); // md 2: 1
+    bw.unabbrev(3, &[3, 3, 3]); // md 3: [1, 1, 1]
+    bw.unabbrev(3, &[2, 4]); // md 4: props
+    bw.unabbrev(2, &[9, 0]); // md 5: fn main
+    bw.unabbrev(3, &[6, 1, 0, 0, 5]); // md 6: entryPoint
+    bw.unabbrev_str(4, &[], "dx.entryPoints");
+    bw.unabbrev(10, &[6]);
+    bw.unabbrev_str(1, &[], "u0"); // md 7
+    bw.unabbrev(2, &[3, 11]); // md 8: 0
+    bw.unabbrev(2, &[3, 14]); // md 9: 11 (RawBuffer)
+    bw.unabbrev(3, &[9, 0, 8, 9, 9, 3, 10, 0, 0]); // md 10: uav desc
+    bw.unabbrev(3, &[11]); // md 11: uav list
+    bw.unabbrev(3, &[0, 12, 0, 0]); // md 12: dx.resources
+    bw.unabbrev_str(4, &[], "dx.resources");
+    bw.unabbrev(10, &[12]);
+    bw.end_block();
+
+    // FUNCTION_BLOCK (12) for `main`
+    bw.enter_subblock(12, 4);
+    bw.unabbrev(1, &[1]); // 1 block
+    let mut nv = 20usize;
+    let mut local_consts: Vec<(usize, u64, u64)> = Vec::new(); // (ty, rec_code, val)
+    let mut add_lc_i32 = |v: i64, nv: &mut usize| -> usize {
+        let id = *nv;
+        *nv += 1;
+        local_consts.push((3, 4, dxil_sign_rot(v)));
+        id
+    };
+    let c0 = add_lc_i32(0, &mut nv);
+    let c4 = add_lc_i32(4, &mut nv);
+    let c8 = add_lc_i32(8, &mut nv);
+    let c32 = add_lc_i32(32, &mut nv);
+    let c42 = add_lc_i32(42, &mut nv);
+    let c57 = add_lc_i32(57, &mut nv);
+    let c64 = add_lc_i32(64, &mut nv);
+    let c77 = add_lc_i32(77, &mut nv);
+    let c99 = add_lc_i32(99, &mut nv);
+    let c128 = add_lc_i32(128, &mut nv);
+    let c132 = add_lc_i32(132, &mut nv);
+    let c136 = add_lc_i32(136, &mut nv);
+    let c139 = add_lc_i32(139, &mut nv);
+    let c140 = add_lc_i32(140, &mut nv);
+    let c144 = add_lc_i32(144, &mut nv);
+    let c148 = add_lc_i32(148, &mut nv);
+    let c152 = add_lc_i32(152, &mut nv);
+    let c156 = add_lc_i32(156, &mut nv);
+    let c160 = add_lc_i32(160, &mut nv);
+    let c164 = add_lc_i32(164, &mut nv);
+    let c168 = add_lc_i32(168, &mut nv);
+    let c172 = add_lc_i32(172, &mut nv);
+    let c176 = add_lc_i32(176, &mut nv);
+    let c_cafe = add_lc_i32(0xCAFE_1337u32 as i32 as i64, &mut nv);
+    let c_poison = add_lc_i32(0x7F7F_0000u32 as i32 as i64, &mut nv);
+    let c_undef32 = {
+        let id = nv;
+        nv += 1;
+        local_consts.push((3, 3, 0));
+        id
+    };
+    let c_i8_1 = {
+        let id = nv;
+        nv += 1;
+        local_consts.push((2, 4, dxil_sign_rot(1)));
+        id
+    };
+    let c_i8_f = {
+        let id = nv;
+        nv += 1;
+        local_consts.push((2, 4, dxil_sign_rot(0xF)));
+        id
+    };
+    let c_i1_0 = {
+        let id = nv;
+        nv += 1;
+        local_consts.push((1, 4, dxil_sign_rot(0)));
+        id
+    };
+    let cf_425 = {
+        let id = nv;
+        nv += 1;
+        local_consts.push((5, 6, u64::from(4.25f32.to_bits())));
+        id
+    };
+    let cf_100 = {
+        let id = nv;
+        nv += 1;
+        local_consts.push((5, 6, u64::from(1.0f32.to_bits())));
+        id
+    };
+
+    bw.enter_subblock(11, 4);
+    let mut cur_ty = usize::MAX;
+    for (ty, code, val) in local_consts {
+        if ty != cur_ty {
+            bw.unabbrev(1, &[ty as u64]);
+            cur_ty = ty;
+        }
+        if code == 3 {
+            bw.unabbrev(3, &[]);
+        } else {
+            bw.unabbrev(code, &[val]);
+        }
+    }
+    bw.end_block();
+
+    let call = |bw: &mut DxilBitWriter,
+                nv: &mut usize,
+                callee: usize,
+                args: &[usize],
+                has_res: bool|
+     -> usize {
+        let mut ops = vec![0u64, 0, (*nv - callee) as u64];
+        for &a in args {
+            ops.push((*nv - a) as u64);
+        }
+        bw.unabbrev(34, &ops);
+        if has_res {
+            let id = *nv;
+            *nv += 1;
+            id
+        } else {
+            0
+        }
+    };
+    let extract = |bw: &mut DxilBitWriter, nv: &mut usize, agg: usize, idx: u64| -> usize {
+        bw.unabbrev(26, &[(*nv - agg) as u64, idx]);
+        let id = *nv;
+        *nv += 1;
+        id
+    };
+    let bitcast_f2i = |bw: &mut DxilBitWriter, nv: &mut usize, v: usize| -> usize {
+        bw.unabbrev(3, &[(*nv - v) as u64, 3, 11]); // CAST_BITCAST to i32 (ty 3)
+        let id = *nv;
+        *nv += 1;
+        id
+    };
+
+    let h = call(&mut bw, &mut nv, 1, &[c57, c_i8_1, c0, c0, c_i1_0], true);
+    // Load second-order guest VAs from ctrl_buf[0..72]:
+    // batch0 [0..32]: va0, va1, va2, va3
+    let b0 = call(
+        &mut bw,
+        &mut nv,
+        2,
+        &[c139, h, c0, c_undef32, c_i8_f, c8],
+        true,
+    );
+    let va0 = extract(&mut bw, &mut nv, b0, 0);
+    let va1 = extract(&mut bw, &mut nv, b0, 1);
+    let va2 = extract(&mut bw, &mut nv, b0, 2);
+    let va3 = extract(&mut bw, &mut nv, b0, 3);
+    // batch1 [32..64]: va4, va5, va6, va7
+    let b1 = call(
+        &mut bw,
+        &mut nv,
+        2,
+        &[c139, h, c32, c_undef32, c_i8_f, c8],
+        true,
+    );
+    let va4 = extract(&mut bw, &mut nv, b1, 0);
+    let va5 = extract(&mut bw, &mut nv, b1, 1);
+    let va6 = extract(&mut bw, &mut nv, b1, 2);
+    let va7 = extract(&mut bw, &mut nv, b1, 3);
+    // batch2 [64..72]: va8 (null VA)
+    let b2 = call(
+        &mut bw,
+        &mut nv,
+        2,
+        &[c139, h, c64, c_undef32, c_i8_1, c8],
+        true,
+    );
+    let va8 = extract(&mut bw, &mut nv, b2, 0);
+
+    // 1. Mapped loads: global_load_dword(va0), s_load_dword(va1)
+    let out0 = call(&mut bw, &mut nv, 4, &[c0, va0, c0, c0], true);
+    let out1 = call(&mut bw, &mut nv, 6, &[c0, va1, c0, c0], true);
+    // 2. Mapped atomics: global_atomic_add(va2, 42), global_atomic_fmax(va3, 4.25)
+    let out2 = call(&mut bw, &mut nv, 9, &[c0, va2, c42], true);
+    let out3_f = call(&mut bw, &mut nv, 10, &[c0, va3, cf_425], true);
+    let out3 = bitcast_f2i(&mut bw, &mut nv, out3_f);
+    // 3. Straddling load dwordx4 at end - 8 (va5): 2 in-bounds + 2 OOB zero_sentinel
+    let strad_ld = call(&mut bw, &mut nv, 5, &[c0, va5, c0, c0], true);
+    let out4 = extract(&mut bw, &mut nv, strad_ld, 0);
+    let out5 = extract(&mut bw, &mut nv, strad_ld, 1);
+    let out6 = extract(&mut bw, &mut nv, strad_ld, 2);
+    let out7 = extract(&mut bw, &mut nv, strad_ld, 3);
+    // 4. Mapped store + straddling store dwordx4 at end - 8 (va5)
+    call(&mut bw, &mut nv, 7, &[c0, va4, c_cafe, c0, c0], false);
+    call(&mut bw, &mut nv, 8, &[c0, va5, 19, c0, c0], false);
+    // 5. OOB unmapped store (writes 0x7F7F_0000 to sink_sentinel at va6 & 0xFFF0), followed by
+    //    OOB load + OOB atomic_add + OOB atomic_fmax at the EXACT SAME unmapped VA (va6)!
+    //    Loads must read 0 from zero_sentinel; atomics must SKIP and return 0 (never 0x7F7F_0000)!
+    call(&mut bw, &mut nv, 7, &[c0, va6, c_poison, c0, c0], false);
+    let out8 = call(&mut bw, &mut nv, 4, &[c0, va6, c0, c0], true);
+    let out9 = call(&mut bw, &mut nv, 9, &[c0, va6, c99], true);
+    let out10_f = call(&mut bw, &mut nv, 10, &[c0, va6, cf_100], true);
+    let out10 = bitcast_f2i(&mut bw, &mut nv, out10_f);
+    // 6. Straddling OOB atomic_add at end - 2 (va7, only 2B remaining < 4B) -> skip & return 0!
+    let out11 = call(&mut bw, &mut nv, 9, &[c0, va7, c77], true);
+    // 7. Null VA load (va8 == 0) -> return 0!
+    let out12 = call(&mut bw, &mut nv, 4, &[c0, va8, c0, c0], true);
+
+    // Store all 13 observed outputs into ctrl_buf[128..180].
+    let outputs = [
+        (c128, out0),
+        (c132, out1),
+        (c136, out2),
+        (c140, out3),
+        (c144, out4),
+        (c148, out5),
+        (c152, out6),
+        (c156, out7),
+        (c160, out8),
+        (c164, out9),
+        (c168, out10),
+        (c172, out11),
+        (c176, out12),
+    ];
+    for (off_c, val_id) in outputs {
+        call(
+            &mut bw,
+            &mut nv,
+            3,
+            &[
+                c140, h, off_c, c_undef32, val_id, c_undef32, c_undef32, c_undef32, c_i8_1, c4,
+            ],
+            false,
+        );
+    }
+    bw.unabbrev(10, &[]); // ret void
+    bw.end_block();
+    bw.end_block();
+
+    let dxil = build_dxil_program_chunk(5, &bw.finish());
+    build_dxbc_blob(&[(b"DXIL", &dxil)])
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn dxil_va_translate_second_order_and_oob_safety_e2e() {
+    use nyxia_d3d12::cmdlist::VA_SENTINEL_ALLOC_BYTES;
+    use nyxia_d3d12::com::IID_ID3D12DEVICE;
+    use nyxia_d3d12::{
+        D3D12RuntimeContext, FrameSink, ID3D12Device, win64_d3d12_xbox_create_device,
+    };
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+
+    let rt_ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
+    let _rt_guard = rt_ctx.enter();
+
+    let mut riid_bytes = [0u8; 16];
+    riid_bytes[0..4].copy_from_slice(&IID_ID3D12DEVICE.data1.to_le_bytes());
+    riid_bytes[4..6].copy_from_slice(&IID_ID3D12DEVICE.data2.to_le_bytes());
+    riid_bytes[6..8].copy_from_slice(&IID_ID3D12DEVICE.data3.to_le_bytes());
+    riid_bytes[8..16].copy_from_slice(&IID_ID3D12DEVICE.data4);
+
+    let dxbc = build_dxil_va_translate_e2e_dxbc();
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let nyrs = rs.encode();
+
+    const CTRL_BYTES: u64 = 256;
+    const TARGET_BYTES: u64 = 64;
+    const SYNTH_GUEST_VA: u64 = 0x7_0000_1000;
+
+    unsafe {
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &riid_bytes,
+                &mut dev_ptr,
+            ),
+            S_OK
+        );
+        let dev = &*(dev_ptr as *const ID3D12Device);
+        let dvt = &*dev.vtbl;
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dev_ptr, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dev_ptr,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dev_ptr,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr,
+            ),
+            S_OK
+        );
+
+        let upload_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+
+        let mut ctrl_up: *mut c_void = std::ptr::null_mut();
+        let mut ctrl_uav: *mut c_void = std::ptr::null_mut();
+        let mut ctrl_rb: *mut c_void = std::ptr::null_mut();
+        let mut target_up: *mut c_void = std::ptr::null_mut();
+        let mut target_uav: *mut c_void = std::ptr::null_mut();
+        let mut target_rb: *mut c_void = std::ptr::null_mut();
+
+        for (out, hp, bytes, flags, state) in [
+            (
+                &mut ctrl_up,
+                &upload_hp,
+                CTRL_BYTES,
+                0,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            ),
+            (
+                &mut ctrl_uav,
+                &default_hp,
+                CTRL_BYTES,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            (
+                &mut ctrl_rb,
+                &readback_hp,
+                CTRL_BYTES,
+                0,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            (
+                &mut target_up,
+                &upload_hp,
+                TARGET_BYTES,
+                0,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            ),
+            (
+                &mut target_uav,
+                &default_hp,
+                TARGET_BYTES,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            (
+                &mut target_rb,
+                &readback_hp,
+                TARGET_BYTES,
+                0,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+        ] {
+            assert_eq!(
+                (dvt.create_committed_resource)(
+                    dev_ptr,
+                    hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC::buffer(bytes, flags),
+                    state,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    out,
+                ),
+                S_OK
+            );
+        }
+
+        let ctrl_res = &*(ctrl_uav as *const nyxia_d3d12::resource::ID3D12Resource);
+        let target_res = &*(target_uav as *const nyxia_d3d12::resource::ID3D12Resource);
+        let ctrl_va = ((*ctrl_res.vtbl).get_gpu_virtual_address)(ctrl_uav);
+        let target_host_bda = ((*target_res.vtbl).get_gpu_virtual_address)(target_uav);
+        assert_ne!(
+            target_host_bda, SYNTH_GUEST_VA,
+            "synthetic guest VA must differ from real host BDA to prove GPU VA translation"
+        );
+        // Register the distinct synthetic guest VA alias (`0x7_0000_1000`) -> `target_uav`'s
+        // real Vulkan host BDA so the shader MUST translate via `#933`'s `VaTable`.
+        let target_buf_id = match target_res.state.inner.handle {
+            nyxia_d3d12::resource::ResourceHandle::Buffer(id) => id,
+            _ => panic!("expected buffer resource"),
+        };
+        dev.state
+            .buffer_addrs
+            .insert(SYNTH_GUEST_VA, TARGET_BYTES, target_buf_id);
+
+        // Populate initial `target_buf` dwords.
+        let mut target_init = [0u32; (TARGET_BYTES / 4) as usize];
+        target_init[0] = 0x1122_3344;
+        target_init[1] = 0x5566_7788;
+        target_init[2] = 100;
+        target_init[3] = 1.5f32.to_bits();
+        target_init[14] = 0xAAAA_0001;
+        target_init[15] = 0xAAAA_0002;
+        {
+            let vt = &*(*(target_up as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.map)(target_up, 0, std::ptr::null(), &mut mapped), S_OK);
+            std::ptr::copy_nonoverlapping(
+                target_init.as_ptr() as *const u8,
+                mapped as *mut u8,
+                TARGET_BYTES as usize,
+            );
+            (vt.unmap)(target_up, 0, std::ptr::null());
+        }
+
+        // Populate `ctrl_buf` second-order guest VAs.
+        let mut ctrl_init = [0u64; (CTRL_BYTES / 8) as usize];
+        ctrl_init[0] = SYNTH_GUEST_VA; // +0: global_load_dword
+        ctrl_init[1] = SYNTH_GUEST_VA + 4; // +4: s_load_dword
+        ctrl_init[2] = SYNTH_GUEST_VA + 8; // +8: global_atomic_add
+        ctrl_init[3] = SYNTH_GUEST_VA + 12; // +12: global_atomic_fmax (CAS)
+        ctrl_init[4] = SYNTH_GUEST_VA + 16; // +16: global_store_dword
+        ctrl_init[5] = SYNTH_GUEST_VA + TARGET_BYTES - 8; // end - 8: straddling dwordx4 load & store
+        ctrl_init[6] = 0xDEAD_0000_5670; // unmapped OOB store + load + atomics
+        ctrl_init[7] = SYNTH_GUEST_VA + TARGET_BYTES - 2; // end - 2: straddling 4B atomic -> skip!
+        ctrl_init[8] = 0; // null VA load -> 0
+        {
+            let vt = &*(*(ctrl_up as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.map)(ctrl_up, 0, std::ptr::null(), &mut mapped), S_OK);
+            std::ptr::copy_nonoverlapping(
+                ctrl_init.as_ptr() as *const u8,
+                mapped as *mut u8,
+                CTRL_BYTES as usize,
+            );
+            (vt.unmap)(ctrl_up, 0, std::ptr::null());
+        }
+
+        // Create root signature & Xbox deferred DXIL compute PSO (auto-translated + augmented).
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dev_ptr,
+                0,
+                nyrs.as_ptr() as *const c_void,
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            ),
+            S_OK
+        );
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: dxbc.as_ptr() as *const c_void,
+                byte_length: dxbc.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dev_ptr,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            ),
+            S_OK
+        );
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        let xvt =
+            &*(cl_vt as *const _ as *const nyxia_d3d12::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+
+        let b_up = [
+            D3D12_RESOURCE_BARRIER::transition(
+                ctrl_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                target_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+        ];
+        (xvt.resource_barrier)(cl_ptr, 2, b_up.as_ptr());
+        (xvt.copy_buffer_region)(cl_ptr, ctrl_uav, 0, ctrl_up, 0, CTRL_BYTES);
+        (xvt.copy_buffer_region)(cl_ptr, target_uav, 0, target_up, 0, TARGET_BYTES);
+        let b_uav = [
+            D3D12_RESOURCE_BARRIER::transition(
+                ctrl_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                target_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+        ];
+        (xvt.resource_barrier)(cl_ptr, 2, b_uav.as_ptr());
+
+        (xvt.set_pipeline_state)(cl_ptr, pso_ptr);
+        (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 0, ctrl_va);
+        (xvt.dispatch)(cl_ptr, 1, 1, 1);
+
+        let b_rb = [
+            D3D12_RESOURCE_BARRIER::transition(
+                ctrl_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                target_uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ),
+        ];
+        (xvt.resource_barrier)(cl_ptr, 2, b_rb.as_ptr());
+        (xvt.copy_buffer_region)(cl_ptr, ctrl_rb, 0, ctrl_uav, 0, CTRL_BYTES);
+        (xvt.copy_buffer_region)(cl_ptr, target_rb, 0, target_uav, 0, TARGET_BYTES);
+        assert_eq!((xvt.close)(cl_ptr), S_OK);
+
+        // Strict #933 P1 contract: VA table is NOT published before ExecuteCommandLists!
+        assert!(dev.state.va_table.current_va_table_binding().is_none());
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        let va_binding = dev
+            .state
+            .va_table
+            .current_va_table_binding()
+            .expect("VA table published after ExecuteCommandLists");
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+        let _ = host.wait_idle();
+
+        // Read back `ctrl_rb` outputs [128..180] and `target_rb` [0..64].
+        let mut ctrl_out = [0u32; (CTRL_BYTES / 4) as usize];
+        {
+            let vt = &*(*(ctrl_rb as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.map)(ctrl_rb, 0, std::ptr::null(), &mut mapped), S_OK);
+            std::ptr::copy_nonoverlapping(
+                mapped as *const u8,
+                ctrl_out.as_mut_ptr() as *mut u8,
+                CTRL_BYTES as usize,
+            );
+            (vt.unmap)(ctrl_rb, 0, std::ptr::null());
+        }
+        let mut target_out = [0u32; (TARGET_BYTES / 4) as usize];
+        {
+            let vt = &*(*(target_rb as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.map)(target_rb, 0, std::ptr::null(), &mut mapped), S_OK);
+            std::ptr::copy_nonoverlapping(
+                mapped as *const u8,
+                target_out.as_mut_ptr() as *mut u8,
+                TARGET_BYTES as usize,
+            );
+            (vt.unmap)(target_rb, 0, std::ptr::null());
+        }
+
+        // Verify second-order translated loads, atomics (incl. CAS), straddling dwordx4, and OOB safety!
+        let o = &ctrl_out[32..45];
+        assert_eq!(
+            o[0], 0x1122_3344,
+            "second-order global_load_dword via synthetic VA"
+        );
+        assert_eq!(
+            o[1], 0x5566_7788,
+            "second-order s_load_dword via synthetic VA"
+        );
+        assert_eq!(o[2], 100, "second-order global_atomic_add old value");
+        assert_eq!(
+            o[3],
+            1.5f32.to_bits(),
+            "second-order global_atomic_fmax CAS old value"
+        );
+        assert_eq!(
+            o[4], 0xAAAA_0001,
+            "straddling dwordx4 load lane 0 (in-bounds)"
+        );
+        assert_eq!(
+            o[5], 0xAAAA_0002,
+            "straddling dwordx4 load lane 1 (in-bounds)"
+        );
+        assert_eq!(
+            o[6], 0,
+            "straddling dwordx4 load lane 2 (OOB -> zero_sentinel)"
+        );
+        assert_eq!(
+            o[7], 0,
+            "straddling dwordx4 load lane 3 (OOB -> zero_sentinel)"
+        );
+        assert_eq!(o[8], 0, "unmapped OOB global_load_dword must return 0");
+        assert_eq!(
+            o[9], 0,
+            "unmapped OOB global_atomic_add must skip and return 0 (never sink garbage!)"
+        );
+        assert_eq!(
+            o[10], 0,
+            "unmapped OOB global_atomic_fmax CAS must skip and return 0.0 (never sink garbage!)"
+        );
+        assert_eq!(
+            o[11], 0,
+            "straddling end-2 OOB global_atomic_add must skip and return 0"
+        );
+        assert_eq!(o[12], 0, "null-VA global_load_dword must return 0");
+
+        // Verify target buffer mutations landed cleanly and straddling end-2 atomic touched nothing!
+        assert_eq!(target_out[2], 142, "global_atomic_add updated target[2]");
+        assert_eq!(
+            target_out[3],
+            4.25f32.to_bits(),
+            "global_atomic_fmax CAS updated target[3]"
+        );
+        assert_eq!(
+            target_out[4], 0xCAFE_1337,
+            "global_store_dword updated target[4]"
+        );
+        assert_eq!(
+            target_out[14], 0xBEEF_0001,
+            "straddling dwordx4 store lane 0"
+        );
+        assert_eq!(
+            target_out[15], 0xBEEF_0002,
+            "straddling dwordx4 store lane 1 untouched by straddling end-2 atomic"
+        );
+
+        // Verify dedicated read-only zero_sentinel remained 100% zero across all 68 KiB!
+        {
+            let mut zeros = vec![0xFFu8; VA_SENTINEL_ALLOC_BYTES as usize];
+            let mut mapped = host
+                .map_buffer(va_binding.zero_sentinel_buffer, 0, VA_SENTINEL_ALLOC_BYTES)
+                .expect("map zero sentinel");
+            mapped.read(0, &mut zeros).expect("read zero sentinel");
+            host.unmap_buffer(mapped);
+            assert!(
+                zeros.iter().all(|&b| b == 0),
+                "zero_sentinel was polluted by OOB stores or atomics!"
+            );
+        }
+
+        // Remove synthetic alias before releasing resources & device.
+        dev.state.buffer_addrs.remove_by_id(target_buf_id);
+        for ptr in [
+            pso_ptr, rs_ptr, target_rb, target_uav, target_up, ctrl_rb, ctrl_uav, ctrl_up,
+            fence_ptr, cl_ptr, alloc_ptr, queue_ptr, dev_ptr,
+        ] {
+            com_release(ptr);
+        }
+    }
+
+    let _ = host.wait_idle();
+    drop(_rt_guard);
+    drop(rt_ctx);
+    drop(host);
+
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "dxil_va_translate_second_order_and_oob_safety_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}

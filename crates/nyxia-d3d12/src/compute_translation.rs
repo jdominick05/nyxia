@@ -54,7 +54,8 @@ pub(crate) type InlineSamplerRootSigCache =
     Mutex<HashMap<(Vec<u8>, Vec<InlineStaticSampler>), Arc<OwnedRootSignature>>>;
 
 /// Resolve the base `RootSignatureId` or a cached augmented [`OwnedRootSignature`] when a compiled
-/// shader carries inline constant `SQ_IMG_SAMP` descriptors.
+/// shader carries inline constant `SQ_IMG_SAMP` descriptors (or requires an appended private
+/// `#934` VA-table root parameter).
 pub(crate) fn get_or_create_augmented_root_signature_in(
     host: &Arc<dyn HostGpu>,
     reaper: &Arc<DeferredHostHandleReaper>,
@@ -63,7 +64,30 @@ pub(crate) fn get_or_create_augmented_root_signature_in(
     rs_meta: &NyrsRootSignature,
     inline_samplers: &[InlineStaticSampler],
 ) -> GpuResult<(RootSignatureId, Option<Arc<OwnedRootSignature>>)> {
-    if inline_samplers.is_empty() {
+    get_or_create_augmented_root_signature_with_force_in(
+        host,
+        reaper,
+        cache,
+        base_id,
+        rs_meta,
+        inline_samplers,
+        false,
+    )
+}
+
+/// Same as [`get_or_create_augmented_root_signature_in`], with `force_augment = true` when
+/// `rs_meta` has already been augmented (e.g. with the appended `#934` VA-table root parameter)
+/// and therefore differs from `base_id` even when `inline_samplers` is empty.
+fn get_or_create_augmented_root_signature_with_force_in(
+    host: &Arc<dyn HostGpu>,
+    reaper: &Arc<DeferredHostHandleReaper>,
+    cache: &InlineSamplerRootSigCache,
+    base_id: RootSignatureId,
+    rs_meta: &NyrsRootSignature,
+    inline_samplers: &[InlineStaticSampler],
+    force_augment: bool,
+) -> GpuResult<(RootSignatureId, Option<Arc<OwnedRootSignature>>)> {
+    if inline_samplers.is_empty() && !force_augment {
         return Ok((base_id, None));
     }
     let key = (rs_meta.encode(), inline_samplers.to_vec());
@@ -216,29 +240,38 @@ pub(crate) fn translate_compute(
         return Err(GpuError::Unsupported(COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR));
     }
     translate_timer.stop();
-    let (effective_root_signature, augmented_rs) = match get_or_create_augmented_root_signature_in(
-        &ctx.host,
-        &ctx.reaper,
-        &ctx.inline_sampler_root_sigs,
-        base_root_signature,
-        &pending.rs_meta,
-        &compiled.inline_static_samplers,
-    ) {
-        Ok(resolved) => resolved,
-        Err(err) => {
-            emit_diag(
-                ordinal,
-                started,
-                compiled.cache_hit,
-                PsoFailureCategory::HostPipelineError,
-                classify_host_pipeline_error(&err),
-            );
-            return Err(err);
-        }
-    };
-    let owned_root_signature = augmented_rs.or_else(|| base_owner.cloned());
     let meta =
         parse_compute_spirv_meta_with_roots(&compiled.words, Some(&pending.rs_meta.parameters));
+    let (va_rs_meta, force_augment) = if meta.uses_va_translated_bda {
+        let (aug, _va_param) = pending.rs_meta.with_appended_va_table_param();
+        (Some(aug), true)
+    } else {
+        (None, false)
+    };
+    let effective_rs_meta = va_rs_meta.as_ref().unwrap_or(&pending.rs_meta);
+    let (effective_root_signature, augmented_rs) =
+        match get_or_create_augmented_root_signature_with_force_in(
+            &ctx.host,
+            &ctx.reaper,
+            &ctx.inline_sampler_root_sigs,
+            base_root_signature,
+            effective_rs_meta,
+            &compiled.inline_static_samplers,
+            force_augment,
+        ) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                emit_diag(
+                    ordinal,
+                    started,
+                    compiled.cache_hit,
+                    PsoFailureCategory::HostPipelineError,
+                    classify_host_pipeline_error(&err),
+                );
+                return Err(err);
+            }
+        };
+    let owned_root_signature = augmented_rs.or_else(|| base_owner.cloned());
     Ok(ResolvedCompute {
         root_signature: effective_root_signature,
         owned_root_signature,

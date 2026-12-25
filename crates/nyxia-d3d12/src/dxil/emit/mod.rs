@@ -22,6 +22,7 @@ mod dxop_wave_math;
 mod helpers;
 mod memory;
 mod setup;
+mod va_translate;
 
 #[cfg(test)]
 pub(super) use descriptors::{build_root_block, populate_root_table_push_sources};
@@ -96,6 +97,10 @@ pub(super) struct DxilEmitter<'a, 'b> {
     pub(super) ptr_pc_v4u32: u32,
     pub(super) ptr_pc_u32: Option<u32>,
     pub(super) var_pc: u32,
+    pub(super) va_helper: Option<va_translate::VaTranslateHelperInfo>,
+    pub(super) va_helper_words: Vec<u32>,
+    pub(super) va_callsite_words: usize,
+    pub(super) va_pass_started: Option<std::time::Instant>,
 
     pub(super) main_fn: u32,
     pub(super) exec_model: u32,

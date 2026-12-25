@@ -143,6 +143,7 @@ pub(super) unsafe extern "win64" fn cmd_set_compute_root_signature(this: *mut c_
     rec.compute_root.clear();
     rec.compute_root.bound = true;
     rec.compute_root.params = rs.state.parameters.clone();
+    rec.bound_va_table_state = None;
     crate::trace::trace_cmdlist_set_root_signature("SetComputeRootSignature", param_count);
 }
 }

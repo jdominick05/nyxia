@@ -4700,6 +4700,7 @@ fn xbox_indirect_skips_unbounded_psb_bitcast_with_distinct_counter_and_passes_de
             uses_unguarded_psb_bitcast: true,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: true,
+            ..ComputeSpirvMeta::default()
         },
     );
     let bitcast_gfx_pso = new_graphics_pipeline(

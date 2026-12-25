@@ -48,6 +48,12 @@ pub struct PipelineState {
     /// Whether the pipeline (compute, vertex, or fragment stage) converts unrooted addresses to
     /// `PhysicalStorageBuffer` (`5349`).
     pub(crate) uses_unrooted_bda: bool,
+    /// Whether this compute pipeline is structurally proven guarded by the `#934` DXIL VA->BDA
+    /// translation helper and requires host VA-table synchronization and root-constant binding.
+    pub(crate) uses_va_translated_bda: bool,
+    /// Private appended root-parameter index carrying the 8-dword `VaTableHeader` push constants
+    /// when `uses_va_translated_bda` is `true`.
+    pub(crate) va_table_root_param: Option<u32>,
     /// Whether the pipeline has an unguarded / untracked / non-converged non-PSB -> PSB bitcast.
     pub(crate) uses_unguarded_psb_bitcast: bool,
     /// Whether `!uses_unguarded_psb_bitcast` and a `#715`-guarded PSB bitcast reaches a proven
@@ -91,6 +97,8 @@ impl PipelineState {
         ComputeSpirvMeta {
             workgroup_size: self.workgroup_size,
             uses_unrooted_bda: self.uses_unrooted_bda,
+            uses_va_translated_bda: self.uses_va_translated_bda,
+            va_table_root_param: self.va_table_root_param,
             uses_unguarded_psb_bitcast: self.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: self.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: self.uses_unbounded_psb_bitcast,
@@ -204,6 +212,8 @@ pub fn new_compute_pipeline_with_meta(
             root_params: None,
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_va_translated_bda: meta.uses_va_translated_bda,
+            va_table_root_param: meta.va_table_root_param,
             uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast,
@@ -300,6 +310,8 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             root_params: Some(Arc::new(root_params)),
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_va_translated_bda: meta.uses_va_translated_bda,
+            va_table_root_param: meta.va_table_root_param,
             uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast,
@@ -333,6 +345,8 @@ pub fn new_graphics_pipeline(
             root_params: None,
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_va_translated_bda: false,
+            va_table_root_param: None,
             uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
@@ -384,6 +398,8 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
             root_params: Some(Arc::new(root_params)),
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_va_translated_bda: false,
+            va_table_root_param: None,
             uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
@@ -463,6 +479,8 @@ fn new_mesh_pipeline_with_flags(
             root_params: Some(Arc::new(root_params)),
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_va_translated_bda: false,
+            va_table_root_param: None,
             uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast,
@@ -485,6 +503,8 @@ pub fn new_unavailable_pipeline(
             root_params: None,
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: false,
+            uses_va_translated_bda: false,
+            va_table_root_param: None,
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,

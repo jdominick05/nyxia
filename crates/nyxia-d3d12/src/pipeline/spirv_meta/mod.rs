@@ -5,6 +5,7 @@ mod entry;
 mod parse;
 mod provenance;
 mod psb_analysis;
+mod va_table_guard;
 
 pub use entry::{
     ComputeSpirvMeta, GraphicsSpirvMeta, parse_compute_spirv_meta,

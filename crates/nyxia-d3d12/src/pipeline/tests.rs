@@ -1012,6 +1012,7 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
+            ..ComputeSpirvMeta::default()
         }
     );
 
@@ -1030,6 +1031,7 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
+            ..ComputeSpirvMeta::default()
         }
     );
 
@@ -1078,6 +1080,7 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
+            ..ComputeSpirvMeta::default()
         }
     );
 
@@ -1129,6 +1132,7 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
+            ..ComputeSpirvMeta::default()
         }
     );
 
@@ -1163,6 +1167,7 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
             uses_unguarded_psb_bitcast: true,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: true,
+            ..ComputeSpirvMeta::default()
         }
     );
 
@@ -1272,6 +1277,7 @@ fn parse_compute_spirv_meta_handles_local_size_id_and_fallbacks() {
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
+            ..ComputeSpirvMeta::default()
         }
     );
 
@@ -2988,6 +2994,7 @@ fn guarded_psb_bitcast_read_only_gate_rejects_writes_and_untracked_sinks() {
         let meta = parse_compute_spirv_meta(&spv);
         SpirvPsbFlags {
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_va_translated_bda: meta.uses_va_translated_bda,
             uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,

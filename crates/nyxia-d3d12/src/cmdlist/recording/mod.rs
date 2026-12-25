@@ -87,6 +87,9 @@ pub(crate) enum ReplayOp {
         parameter: u32,
         data: Vec<u32>,
     },
+    SetVaTableRootConstants {
+        parameter: u32,
+    },
     SetRootDescriptor(RootDescriptor),
     SetDescriptorTable {
         parameter: u32,
@@ -136,7 +139,9 @@ impl ReplayOp {
             ReplayOp::BindGraphicsPipeline(_) | ReplayOp::BindComputePipeline(_) => {
                 "SetPipelineState"
             }
-            ReplayOp::SetRootConstants { .. } => "SetRootConstants",
+            ReplayOp::SetRootConstants { .. } | ReplayOp::SetVaTableRootConstants { .. } => {
+                "SetRootConstants"
+            }
             ReplayOp::SetRootDescriptor(_) => "SetRootDescriptor",
             ReplayOp::SetDescriptorTable { .. } => "SetDescriptorTable",
             ReplayOp::SetViewports(_) => "RSSetViewports",
@@ -207,6 +212,7 @@ impl ReplayOp {
             ReplayOp::SetRootConstants { parameter, data } => {
                 host.set_root_constants(cmd, RootConstants::new(*parameter, data))
             }
+            ReplayOp::SetVaTableRootConstants { .. } => Err(GpuError::InvalidHandle),
             ReplayOp::SetRootDescriptor(desc) => host.set_root_descriptor(cmd, *desc),
             ReplayOp::SetDescriptorTable { parameter, ranges } => {
                 host.set_descriptor_table(cmd, DescriptorTable::new(*parameter, ranges))
@@ -1000,6 +1006,24 @@ pub(super) struct Recording {
     pub(super) compute_workgroup_size: [u32; 3],
     /// Whether `compute_pso`'s `"main"` entry converts unrooted addresses to `PhysicalStorageBuffer`.
     pub(super) compute_pso_uses_unrooted_bda: bool,
+    /// Whether `compute_pso` is structurally proven guarded by the `#934` DXIL VA->BDA translation
+    /// helper and requires host VA-table synchronization + private root-constant binding.
+    pub(super) compute_pso_uses_va_translated_bda: bool,
+    /// Appended private root-parameter index carrying the 8-dword `VaTableHeader` push-constant
+    /// payload when `compute_pso_uses_va_translated_bda` is `true`.
+    pub(super) compute_pso_va_table_root_param: Option<u32>,
+    /// Submission-gated device-local VA->BDA table uploads recorded into this command list.
+    ///
+    /// Committed strictly after `HostGpu::submit` succeeds; dropped (retiring unsubmitted buffers
+    /// without publishing) on `Reset` or `Drop`.
+    pub(super) pending_va_table_uploads: Vec<super::va_table::VaTableUpload>,
+    /// Last VA->BDA table binding synchronized during this recording, reused across multiple
+    /// dispatches within the same open list while `BufferAddressRegistry::mutation_generation()`
+    /// is unchanged.
+    pub(super) last_va_table_binding: Option<super::va_table::VaTableBinding>,
+    /// `(segment_cmd_id, va_table_root_param, table_version)` last pushed via `set_root_constants`
+    /// so redundant pushes on the same segment and version are skipped.
+    pub(super) bound_va_table_state: Option<(CommandListId, u32, u64)>,
     /// Whether `compute_pso` has an unguarded / untracked / non-converged non-PSB -> PSB bitcast.
     pub(super) compute_pso_uses_unguarded_psb_bitcast: bool,
     /// Whether `!compute_pso_uses_unguarded_psb_bitcast` and a `#715`-guarded PSB bitcast reaches

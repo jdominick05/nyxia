@@ -593,6 +593,7 @@ fn xbox_guarded_mutating_psb_bitcast_gate_matrix_and_provenance_reset() {
         uses_unguarded_psb_bitcast: false,
         uses_guarded_mutating_psb_bitcast: true,
         uses_unbounded_psb_bitcast: true,
+        ..ComputeSpirvMeta::default()
     });
     let unguarded_pso = mk_cs(ComputeSpirvMeta {
         workgroup_size: [64, 1, 1],
@@ -600,6 +601,7 @@ fn xbox_guarded_mutating_psb_bitcast_gate_matrix_and_provenance_reset() {
         uses_unguarded_psb_bitcast: true,
         uses_guarded_mutating_psb_bitcast: false,
         uses_unbounded_psb_bitcast: true,
+        ..ComputeSpirvMeta::default()
     });
 
     // Backing buffers:

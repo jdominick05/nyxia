@@ -35,6 +35,8 @@ impl SpirvFuncInst {
 
 pub(super) struct SpirvFunc {
     pub(super) id: u32,
+    pub(super) return_type: u32,
+    pub(super) func_control: u32,
     /// `(type_id, param_id)` pairs from `OpFunctionParameter`.
     pub(super) params: Vec<(u32, u32)>,
     pub(super) insts: Vec<SpirvFuncInst>,
@@ -44,6 +46,7 @@ pub(super) struct ParsedSpirvModule {
     pub(super) main_entries: Vec<(u32, u32)>, // (exec_model, entry_id)
     pub(super) local_sizes: Vec<(u32, [u32; 3])>,
     pub(super) local_size_ids: Vec<(u32, [u32; 3])>,
+    pub(super) bool_types: std::collections::HashSet<u32>,
     pub(super) int32_types: HashMap<u32, u32>,
     pub(super) float32_types: std::collections::HashSet<u32>,
     pub(super) vec_types: HashMap<u32, (u32, u32)>,
@@ -54,6 +57,8 @@ pub(super) struct ParsedSpirvModule {
     pub(super) const_u32_words: HashMap<u32, (u32, u32)>,
     pub(super) const_ids: std::collections::HashSet<u32>,
     pub(super) const_zero_ids: std::collections::HashSet<u32>,
+    pub(super) const_true_ids: std::collections::HashSet<u32>,
+    pub(super) const_false_ids: std::collections::HashSet<u32>,
     pub(super) undef_ids: std::collections::HashSet<u32>,
     pub(super) funcs: Vec<SpirvFunc>,
 }
@@ -64,6 +69,7 @@ pub(super) fn parse_spirv_module_for_meta(words: &[u32]) -> Option<ParsedSpirvMo
     const OP_UNDEF: u32 = 1;
     const OP_ENTRY_POINT: u32 = 15;
     const OP_EXECUTION_MODE: u32 = 16;
+    const OP_TYPE_BOOL: u32 = 20;
     const OP_TYPE_INT: u32 = 21;
     const OP_TYPE_FLOAT: u32 = 22;
     const OP_TYPE_VECTOR: u32 = 23;
@@ -98,6 +104,7 @@ pub(super) fn parse_spirv_module_for_meta(words: &[u32]) -> Option<ParsedSpirvMo
     let mut main_entries: Vec<(u32, u32)> = Vec::new();
     let mut local_sizes: Vec<(u32, [u32; 3])> = Vec::new();
     let mut local_size_ids: Vec<(u32, [u32; 3])> = Vec::new();
+    let mut bool_types: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut int32_types: HashMap<u32, u32> = HashMap::new();
     let mut float32_types: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut vec_types: HashMap<u32, (u32, u32)> = HashMap::new();
@@ -108,6 +115,8 @@ pub(super) fn parse_spirv_module_for_meta(words: &[u32]) -> Option<ParsedSpirvMo
     let mut const_u32_words: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut const_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut const_zero_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut const_true_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut const_false_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut undef_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut funcs: Vec<SpirvFunc> = Vec::new();
     let mut cur_func: Option<SpirvFunc> = None;
@@ -129,6 +138,8 @@ pub(super) fn parse_spirv_module_for_meta(words: &[u32]) -> Option<ParsedSpirvMo
             in_functions = true;
             cur_func = Some(SpirvFunc {
                 id: ops[1],
+                return_type: ops[0],
+                func_control: ops[2],
                 params: Vec::new(),
                 insts: Vec::new(),
             });
@@ -179,6 +190,11 @@ pub(super) fn parse_spirv_module_for_meta(words: &[u32]) -> Option<ParsedSpirvMo
                             return None;
                         }
                         local_size_ids.push((ops[0], [ops[2], ops[3], ops[4]]));
+                    }
+                }
+                OP_TYPE_BOOL => {
+                    if ops.len() == 1 {
+                        bool_types.insert(ops[0]);
                     }
                 }
                 OP_TYPE_INT => {
@@ -247,9 +263,19 @@ pub(super) fn parse_spirv_module_for_meta(words: &[u32]) -> Option<ParsedSpirvMo
                         const_zero_ids.insert(ops[1]);
                     }
                 }
-                OP_CONSTANT_TRUE
-                | OP_CONSTANT_FALSE
-                | OP_SPEC_CONSTANT_TRUE
+                OP_CONSTANT_TRUE => {
+                    if ops.len() >= 2 {
+                        const_ids.insert(ops[1]);
+                        const_true_ids.insert(ops[1]);
+                    }
+                }
+                OP_CONSTANT_FALSE => {
+                    if ops.len() >= 2 {
+                        const_ids.insert(ops[1]);
+                        const_false_ids.insert(ops[1]);
+                    }
+                }
+                OP_SPEC_CONSTANT_TRUE
                 | OP_SPEC_CONSTANT_FALSE
                 | OP_SPEC_CONSTANT
                 | OP_SPEC_CONSTANT_COMPOSITE
@@ -281,6 +307,7 @@ pub(super) fn parse_spirv_module_for_meta(words: &[u32]) -> Option<ParsedSpirvMo
         main_entries,
         local_sizes,
         local_size_ids,
+        bool_types,
         int32_types,
         float32_types,
         vec_types,
@@ -291,6 +318,8 @@ pub(super) fn parse_spirv_module_for_meta(words: &[u32]) -> Option<ParsedSpirvMo
         const_u32_words,
         const_ids,
         const_zero_ids,
+        const_true_ids,
+        const_false_ids,
         undef_ids,
         funcs,
     })

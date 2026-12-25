@@ -52,11 +52,12 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                         ));
                     }
                     let v_u = self.coerce_scalar(val_id, val_s, SpirvScalarTy::U32)?;
+                    let (host_bda, _) = self.translate_guest_va_for_access(addr_uvec2, 4, true);
                     let ptr = self.b.alloc();
                     SpvBuilder::emit(
                         &mut self.b.body,
                         OP_BITCAST,
-                        &[self.ptr_psb_u32, ptr, addr_uvec2],
+                        &[self.ptr_psb_u32, ptr, host_bda],
                     );
                     SpvBuilder::emit(
                         &mut self.b.body,
@@ -93,11 +94,12 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                             let off = self.get_u32_const((i * 4) as u32);
                             self.add_u64_offset(addr_uvec2, off)
                         };
+                        let (host_bda, _) = self.translate_guest_va_for_access(elem_addr, 4, true);
                         let ptr = self.b.alloc();
                         SpvBuilder::emit(
                             &mut self.b.body,
                             OP_BITCAST,
-                            &[self.ptr_psb_u32, ptr, elem_addr],
+                            &[self.ptr_psb_u32, ptr, host_bda],
                         );
                         SpvBuilder::emit(
                             &mut self.b.body,
@@ -137,11 +139,12 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     let off = self.get_u32_const((k * 4) as u32);
                     self.add_u64_offset(addr_uvec2, off)
                 };
+                let (host_bda, _) = self.translate_guest_va_for_access(elem_addr, 4, false);
                 let ptr = self.b.alloc();
                 SpvBuilder::emit(
                     &mut self.b.body,
                     OP_BITCAST,
-                    &[self.ptr_psb_u32, ptr, elem_addr],
+                    &[self.ptr_psb_u32, ptr, host_bda],
                 );
                 let w_u32 = self.b.alloc();
                 SpvBuilder::emit(

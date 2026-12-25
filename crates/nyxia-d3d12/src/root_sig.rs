@@ -563,6 +563,52 @@ impl NyrsRootSignature {
             .collect()
     }
 
+    /// Pick a `register_space` unused by any existing CBV/Constants root parameter or CBV
+    /// descriptor table.
+    pub(crate) fn pick_synthetic_va_table_cbv_space(&self) -> u32 {
+        let mut used_spaces = HashSet::new();
+        for p in &self.parameters {
+            match p {
+                RootParamMeta::Constants { register_space, .. }
+                | RootParamMeta::Cbv { register_space, .. } => {
+                    used_spaces.insert(*register_space);
+                }
+                RootParamMeta::Table {
+                    register_space,
+                    ranges,
+                    ..
+                } if ranges
+                    .iter()
+                    .any(|r| r.kind == DescriptorKind::ConstantBufferView) =>
+                {
+                    used_spaces.insert(*register_space);
+                }
+                _ => {}
+            }
+        }
+        let mut space = u32::MAX;
+        while used_spaces.contains(&space) {
+            space = space.wrapping_sub(1);
+        }
+        space
+    }
+
+    /// Return a copy of this root signature with the private 8-dword `#934` VA-table header
+    /// `Constants` root parameter appended strictly after every guest parameter (zero collision
+    /// with guest register spaces), together with the appended parameter index.
+    #[must_use]
+    pub(crate) fn with_appended_va_table_param(&self) -> (Self, u32) {
+        let mut augmented = self.clone();
+        let param_idx = augmented.parameters.len() as u32;
+        let space = self.pick_synthetic_va_table_cbv_space();
+        augmented.parameters.push(RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: space,
+            dword_count: crate::cmdlist::va_table::VA_TABLE_SHADER_BINDING_DWORDS,
+        });
+        (augmented, param_idx)
+    }
+
     /// Pick a `register_space` unused by any existing static sampler or sampler table.
     fn pick_synthetic_sampler_space(&self) -> u32 {
         let mut used_spaces = HashSet::new();

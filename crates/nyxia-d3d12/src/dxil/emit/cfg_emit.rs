@@ -393,7 +393,9 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
     }
 
     pub(super) fn assemble_module(mut self, synth_phis: &[Vec<u32>]) -> Vec<u32> {
-        self.b.body = std::mem::take(&mut self.fn_header);
+        let mut combined_body = std::mem::take(&mut self.va_helper_words);
+        combined_body.extend_from_slice(&self.fn_header);
+        self.b.body = combined_body;
         for (pos, &bb) in self.cfg.rpo.iter().enumerate() {
             SpvBuilder::emit(&mut self.b.body, OP_LABEL, &[self.bb_lbls[bb]]);
             if pos == 0 {
@@ -428,6 +430,32 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
             "main",
             &self.iface_vars,
         );
+
+        if let (Some(helper), Some(started)) = (self.va_helper, self.va_pass_started) {
+            // Count every `OpFunctionCall` targeting the VA helper across `main` (covering both
+            // `DxilEmitter::translate_guest_va_for_access` and `dxil_console_mem` call sites).
+            let mut va_calls = 0usize;
+            let mut wi = helper.helper_words_len;
+            while wi < self.b.body.len() {
+                let head = self.b.body[wi];
+                let wc = (head >> 16) as usize;
+                let op = head & 0xFFFF;
+                if wc == 0 || wi + wc > self.b.body.len() {
+                    break;
+                }
+                if op == u32::from(OP_FUNCTION_CALL)
+                    && wc >= 4
+                    && self.b.body[wi + 3] == helper.fn_id
+                {
+                    va_calls += 1;
+                }
+                wi += wc;
+            }
+            let callsite_words = va_calls.saturating_mul(17).max(self.va_callsite_words);
+            let word_delta = (helper.helper_words_len + callsite_words) as u64;
+            let compile_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            crate::trace::record_dxil_va_pass_metrics(word_delta, compile_us);
+        }
 
         let _ = (OP_F_NEGATE, self.ptr_in_f32);
         self.b.finish(self.use_psb64)

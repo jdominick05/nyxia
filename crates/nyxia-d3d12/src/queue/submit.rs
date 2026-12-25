@@ -239,6 +239,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         &ID3D12GraphicsCommandList,
         Vec<gantry_host_api::CommandListId>,
     )> = Vec::new();
+    let mut pending_replay_va_uploads: Vec<crate::cmdlist::VaTableUpload> = Vec::new();
     let mut any_resubmitted = false;
     // Frame-inspector pass-boundary sample groups per validated list (aligned with
     // `validated_lists`); any group still pending when this function returns without having been
@@ -281,8 +282,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         any_resubmitted |= needs_resubmit_replay;
         validated_lists.push(cl);
         if needs_replay {
-            match cl.state.materialize_replay_segments_for_submit() {
-                Ok((replay_ids, boundary_group)) => {
+            match cl.state.materialize_replay_segments_for_submit_with_va() {
+                Ok((replay_ids, boundary_group, replay_va_uploads)) => {
+                    pending_replay_va_uploads.extend(replay_va_uploads);
                     boundary_groups.push(boundary_group);
                     if let Some(group) = boundary_group {
                         boundary_guard.push(group);
@@ -390,10 +392,15 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             .map(|cl| cl.state.has_scratch_buffers())
             .collect();
         let any_scratch = has_scratch_flags.iter().copied().any(|b| b);
+        let any_va_uploads = !pending_replay_va_uploads.is_empty()
+            || validated_lists
+                .iter()
+                .any(|cl| cl.state.has_pending_va_table_uploads());
         let needs_worker = !pending_bop_writes.is_empty()
             || !pending_uma_copies.is_empty()
             || !pending_query_resolves.is_empty();
         let needs_timeline = any_scratch
+            || any_va_uploads
             || needs_worker
             || !pending_rbs.is_empty()
             || obj.state.upload_tracker.has_device_timeline();
@@ -504,6 +511,15 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         cl.state
                             .transition_recording_epoch_to_submitted(&tl.reaper, ticket);
                     }
+                    // Publish any device-local VA->BDA table uploads strictly AFTER
+                    // `HostGpu::submit` succeeds and the submission ticket is recorded (`#933`
+                    // / `#934`).
+                    for cl in &validated_lists {
+                        cl.state.commit_pending_va_table_uploads();
+                    }
+                    for upload in pending_replay_va_uploads {
+                        upload.commit_after_submit();
+                    }
                     for (list_idx, (cl, has_scratch)) in validated_lists
                         .iter()
                         .zip(has_scratch_flags.iter().copied())
@@ -604,6 +620,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 // accepted by the host, in batch order, so unsubmitted/reset/failed command lists
                 // never corrupt the state observed by `Unmap` or `flush_all_mapped`.
                 for (list_idx, cl) in validated_lists.iter().enumerate() {
+                    cl.state.commit_pending_va_table_uploads();
                     cl.state.apply_xbox_texture_state_transitions();
                     cl.state.apply_texture_state_transitions();
                     if crate::frame_inspect::is_capturing() {
