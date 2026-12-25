@@ -64,6 +64,7 @@ fn effective_guest_thread_stack_size_enforces_minimum_floor() {
 
 #[test]
 fn small_requested_guest_stack_survives_dstorage_zlib_submit() {
+    let _tlock = crate::dstorage::lock_and_reset_telemetry_for_test();
     use std::io::Write;
 
     let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 37) ^ (i >> 2)) as u8).collect();
@@ -150,7 +151,14 @@ fn small_requested_guest_stack_survives_dstorage_zlib_submit() {
                     (q_vtbl.enqueue_request)(queue_ptr, &req);
                     (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 0);
                     (q_vtbl.submit)(queue_ptr);
-                    assert!((st_vtbl.is_complete)(status_ptr, 0));
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while !(st_vtbl.is_complete)(status_ptr, 0) {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "timed out waiting for DirectStorage status slot 0"
+                        );
+                        std::thread::yield_now();
+                    }
                     assert_eq!((st_vtbl.get_hresult)(status_ptr, 0), S_OK);
                     assert_eq!(dst, payload);
 

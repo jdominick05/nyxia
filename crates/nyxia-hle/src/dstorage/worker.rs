@@ -13,7 +13,7 @@ use super::abi::{
 };
 use super::execute::{DStorageScratch, execute_request, execute_request_xbox, with_thread_scratch};
 use super::queue::{
-    DStorageQueueObject, DStorageRequestResult, QueuedRequestXbox, record_request_failure,
+    DStorageRequestResult, FileRefGuard, QueueErrorState, QueuedRequestXbox, record_request_failure,
 };
 use super::telemetry::{record_bcpack_outcome, record_submit_segment_duration};
 
@@ -21,17 +21,21 @@ use super::telemetry::{record_bcpack_outcome, record_submit_segment_duration};
 pub(super) const MAX_SUBMIT_WORKERS: usize = 12;
 
 pub(super) enum SegmentRequest {
-    Windows(DStorageRequest),
+    Windows {
+        req: DStorageRequest,
+        _file_ref: Option<FileRefGuard>,
+    },
     Xbox(QueuedRequestXbox),
 }
 
-// SAFETY: `queue_submit` blocks on per-wave completion before returning, so COM
-// file objects and any untracked host test buffers outlive worker execution.
-// Dependency-wave partitioning guarantees no two requests executing concurrently
-// in the same wave write overlapping destinations or race read/write memory
-// spans, and each worker pins tracked guest virtual ranges via
-// `KernelContext::pin_virtual_range_writable` / `pin_virtual_range` across its
-// slice accesses while entering the submitting `KernelContext`.
+// SAFETY: Every COM file object referenced by `SegmentRequest` holds an `AddRef`
+// via `FileRefGuard` (released after execution completes), and `Queue::Close` /
+// `Queue::Release` drain and join all in-flight batches before destroying queue
+// state. Dependency-wave partitioning guarantees no two requests executing
+// concurrently in the same wave write overlapping virtual/physical destinations
+// or race read/write memory spans, and each worker pins tracked guest virtual
+// ranges via `KernelContext::pin_virtual_range_writable` / `pin_virtual_range`
+// across its slice accesses while entering the submitting `KernelContext`.
 unsafe impl Send for SegmentRequest {}
 
 pub(super) enum SegmentOutcome {
@@ -52,10 +56,14 @@ unsafe impl Send for SegmentOutcome {}
 
 fn execute_segment_request(req: SegmentRequest, scratch: &mut DStorageScratch) -> SegmentOutcome {
     match req {
-        SegmentRequest::Windows(req) => SegmentOutcome::Windows {
-            hr: execute_request(&req),
-            cancellation_tag: req.cancellation_tag,
-        },
+        SegmentRequest::Windows { req, _file_ref } => {
+            let hr = execute_request(&req);
+            drop(_file_ref);
+            SegmentOutcome::Windows {
+                hr,
+                cancellation_tag: req.cancellation_tag,
+            }
+        }
         SegmentRequest::Xbox(mut req) => {
             let res = execute_request_xbox(&mut req, scratch);
             SegmentOutcome::Xbox { req, res }
@@ -64,7 +72,7 @@ fn execute_segment_request(req: SegmentRequest, scratch: &mut DStorageScratch) -
 }
 
 pub(super) fn apply_segment_outcome(
-    obj: &DStorageQueueObject,
+    error_state: &Mutex<QueueErrorState>,
     this_addr: usize,
     ok_count: &mut usize,
     fail_count: &mut usize,
@@ -87,7 +95,7 @@ pub(super) fn apply_segment_outcome(
                 if *batch_hr == S_OK {
                     *batch_hr = hr;
                 }
-                record_request_failure(obj, hr, cancellation_tag);
+                record_request_failure(error_state, hr, cancellation_tag);
             }
         }
         SegmentOutcome::Xbox { req, res } => {
@@ -177,23 +185,28 @@ pub(super) fn apply_segment_outcome(
                     msg.push(')');
                     crate::trace::record_hle_call(msg);
                 }
-                record_request_failure(obj, res.hr, req.req.cancellation_tag);
+                record_request_failure(error_state, res.hr, req.req.cancellation_tag);
             }
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum AccessSpan {
     /// No guest virtual/physical memory accessed by this side of the request.
     None,
     /// Virtual byte span `[start, end)` (`start < end`).
     Virtual(usize, usize),
-    /// Conservatively conflicts with any conflicting access (physical pages or address overflow).
+    /// Sorted, deduplicated non-empty set of non-zero 64 KiB physical page numbers (PFNs).
+    /// Disjoint PFN sets may execute concurrently with each other and with `None`, but conflict
+    /// conservatively with any `Virtual` span (which may alias a PFN) and with `Conservative`.
+    Physical(Vec<u64>),
+    /// Conservatively conflicts with any conflicting access (zero/unvalidated physical pages
+    /// or address overflow).
     Conservative,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RequestAccess {
     dst: AccessSpan,
     src: AccessSpan,
@@ -209,17 +222,57 @@ fn virtual_span(ptr: usize, len: usize) -> AccessSpan {
     }
 }
 
-fn spans_overlap(a: AccessSpan, b: AccessSpan) -> bool {
+fn physical_span(pages: Option<&[u64]>, page_offset: usize, io_len: usize) -> AccessSpan {
+    if io_len == 0 {
+        return AccessSpan::None;
+    }
+    let Some(pfns) = pages else {
+        return AccessSpan::Conservative;
+    };
+    let Some(end_off) = page_offset.checked_add(io_len) else {
+        return AccessSpan::Conservative;
+    };
+    let start_page = page_offset / XMEM_PAGE_SIZE_DEFAULT;
+    let end_page = end_off.div_ceil(XMEM_PAGE_SIZE_DEFAULT);
+    if start_page >= end_page || end_page > pfns.len() {
+        return AccessSpan::Conservative;
+    }
+    let touched = &pfns[start_page..end_page];
+    if touched.iter().any(|&p| p == 0) {
+        return AccessSpan::Conservative;
+    }
+    let mut sorted = touched.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    AccessSpan::Physical(sorted)
+}
+
+fn sorted_slices_intersect(a: &[u64], b: &[u64]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    false
+}
+
+fn spans_overlap(a: &AccessSpan, b: &AccessSpan) -> bool {
     match (a, b) {
         (AccessSpan::None, _) | (_, AccessSpan::None) => false,
         (AccessSpan::Conservative, _) | (_, AccessSpan::Conservative) => true,
         (AccessSpan::Virtual(a0, a1), AccessSpan::Virtual(b0, b1)) => a0 < b1 && b0 < a1,
+        (AccessSpan::Physical(_), AccessSpan::Virtual(_, _))
+        | (AccessSpan::Virtual(_, _), AccessSpan::Physical(_)) => true,
+        (AccessSpan::Physical(pa), AccessSpan::Physical(pb)) => sorted_slices_intersect(pa, pb),
     }
 }
 
 fn request_access(req: &SegmentRequest) -> RequestAccess {
     match req {
-        SegmentRequest::Windows(r) => {
+        SegmentRequest::Windows { req: r, .. } => {
             if r.options.compression_format() != 0
                 || r.options.destination_type() != DSTORAGE_REQUEST_DESTINATION_MEMORY
             {
@@ -253,19 +306,38 @@ fn request_access(req: &SegmentRequest) -> RequestAccess {
             }
             let r = &queued.req;
             let opts = r.options;
+            let dst_len = r.destination_size as usize;
+            let src_len = r.source_size as usize;
+            let dst_io_len = if opts.zlib_decompress() || opts.bcpack_mode() != 0 {
+                dst_len
+            } else {
+                src_len.min(dst_len)
+            };
             let dst_span = if opts.destination_is_physical_pages() {
-                AccessSpan::Conservative
+                if !queued.pages_refreshed {
+                    AccessSpan::Conservative
+                } else {
+                    physical_span(
+                        queued.dst_pages.as_deref(),
+                        queued.dst_page_offset,
+                        dst_io_len,
+                    )
+                }
             } else {
                 // SAFETY: `destination.destination` is active when `!destination_is_physical_pages()`.
                 let dst_ptr = unsafe { r.destination.destination };
-                virtual_span(dst_ptr as usize, r.destination_size as usize)
+                virtual_span(dst_ptr as usize, dst_len)
             };
             let src_span = if opts.source_is_physical_pages() {
-                AccessSpan::Conservative
+                if !queued.pages_refreshed {
+                    AccessSpan::Conservative
+                } else {
+                    physical_span(queued.src_pages.as_deref(), queued.src_page_offset, src_len)
+                }
             } else if opts.source_type() == 1 {
                 // SAFETY: `source.source` is active when `source_type == 1 && !source_is_physical_pages()`.
                 let src_ptr = unsafe { r.source.source };
-                virtual_span(src_ptr as usize, r.source_size as usize)
+                virtual_span(src_ptr as usize, src_len)
             } else {
                 AccessSpan::None
             };
@@ -277,16 +349,16 @@ fn request_access(req: &SegmentRequest) -> RequestAccess {
     }
 }
 
-fn requests_conflict(prior: RequestAccess, curr: RequestAccess) -> bool {
-    // Physical-page destinations (and overflowing destinations) conflict conservatively with
-    // every other request so they are serialized in submission order.
+fn requests_conflict(prior: &RequestAccess, curr: &RequestAccess) -> bool {
+    // Unvalidated physical-page destinations (and overflowing destinations) conflict
+    // conservatively with every other request so they are serialized in submission order.
     if matches!(prior.dst, AccessSpan::Conservative) || matches!(curr.dst, AccessSpan::Conservative)
     {
         return true;
     }
-    spans_overlap(prior.dst, curr.dst)
-        || spans_overlap(prior.dst, curr.src)
-        || spans_overlap(prior.src, curr.dst)
+    spans_overlap(&prior.dst, &curr.dst)
+        || spans_overlap(&prior.dst, &curr.src)
+        || spans_overlap(&prior.src, &curr.dst)
 }
 
 /// Partition a segment of requests into conflict-free dependency waves.
@@ -308,7 +380,7 @@ pub(super) fn partition_into_waves(
     for i in 0..n {
         let mut w = 0usize;
         for j in 0..i {
-            if requests_conflict(accesses[j], accesses[i]) {
+            if requests_conflict(&accesses[j], &accesses[i]) {
                 w = w.max(wave_of[j] + 1);
             }
         }

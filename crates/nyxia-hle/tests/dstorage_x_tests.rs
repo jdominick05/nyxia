@@ -153,6 +153,18 @@ fn enter_temp_kernel(temp: &TempDir) -> (Arc<KernelContext>, nyxia_hle::KernelGu
     (ctx, guard)
 }
 
+fn wait_status_complete(st_vtbl: &IDStorageStatusArrayVtbl, status_ptr: *mut c_void, index: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // SAFETY: `status_ptr` is a live `IDStorageStatusArray*` matching `st_vtbl`.
+    while !unsafe { (st_vtbl.is_complete)(status_ptr, index) } {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for DirectStorage status slot {index}"
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn dstorage_x_struct_layouts_and_vtbl_slots_match_headers() {
     // DStorageQueueDesc (Windows dstorage.h, 32 bytes)
@@ -924,7 +936,7 @@ fn dstorage_xbox_get_error_event_signals_on_failure_and_resets_on_retrieve() {
     }
 
     // Event is now signalled (WAIT_OBJECT_0).
-    assert_eq!(ctx.wait_for_single_object(ev as u64, 0), WAIT_OBJECT_0);
+    assert_eq!(ctx.wait_for_single_object(ev as u64, 5000), WAIT_OBJECT_0);
 
     // RetrieveErrorRecord reports the failure and resets the error event.
     let mut err_rec = DStorageErrorRecord::default();
@@ -970,7 +982,8 @@ fn dstorage_xbox_get_error_event_presignals_pending_error_and_handles_close() {
     let queue = unsafe { &*(queue_ptr as *const ComObject<IDStorageQueueX2Vtbl>) };
     let q_vtbl = unsafe { &*queue.lp_vtbl };
 
-    // Submit a failing request BEFORE calling GetErrorEvent().
+    // Submit a failing request BEFORE calling GetErrorEvent(), synchronizing via an event barrier.
+    let done_ev = ctx.create_event(true, false);
     let mut dst_buf = [0u8; 8];
     let bad_req = DStorageRequestXbox {
         options: DStorageRequestOptionsXbox::new(1, false, 1, 0, false, false),
@@ -988,8 +1001,11 @@ fn dstorage_xbox_get_error_event_presignals_pending_error_and_handles_close() {
     };
     unsafe {
         (q_vtbl.enqueue_request)(queue_ptr, &bad_req);
+        (q_vtbl.enqueue_set_event)(queue_ptr, done_ev as usize as *mut c_void);
         (q_vtbl.submit)(queue_ptr);
     }
+    assert_eq!(ctx.wait_for_single_object(done_ev, 5000), WAIT_OBJECT_0);
+    assert!(ctx.close_handle(done_ev).is_ok());
 
     // Returned event must ALREADY be signalled (WAIT_OBJECT_0).
     let ev1 = unsafe { (q_vtbl.get_error_event)(queue_ptr) };
@@ -1013,7 +1029,7 @@ fn dstorage_xbox_get_error_event_presignals_pending_error_and_handles_close() {
         (q_vtbl.enqueue_request)(queue_ptr, &bad_req);
         (q_vtbl.submit)(queue_ptr);
     }
-    assert_eq!(ctx.wait_for_single_object(ev2 as u64, 0), WAIT_OBJECT_0);
+    assert_eq!(ctx.wait_for_single_object(ev2 as u64, 5000), WAIT_OBJECT_0);
 
     assert!(ctx.close_handle(ev2 as u64).is_ok());
     unsafe {
@@ -1254,6 +1270,7 @@ fn dstorage_xbox_file_and_memory_raw_and_zlib_end_to_end() {
         (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 5);
         (q_vtbl.submit)(queue_ptr);
     }
+    wait_status_complete(st_vtbl, status_ptr, 5);
 
     assert_eq!(dst_file_raw, payload);
     assert_eq!(dst_mem_raw, payload);
@@ -1409,6 +1426,7 @@ fn dstorage_xbox_corrupt_zlib_and_unsupported_flags_and_cancel() {
     unsafe {
         (q_vtbl.submit)(queue_ptr);
     }
+    wait_status_complete(st_vtbl, status_ptr, (4 + unsupported_opts.len() - 1) as u32);
 
     for (i, (_, _, _, _, expected_hr)) in cases.iter().enumerate() {
         unsafe {
@@ -1467,9 +1485,11 @@ fn dstorage_xbox_corrupt_zlib_and_unsupported_flags_and_cancel() {
     unsafe {
         (q_vtbl.enqueue_request)(queue_ptr, &keep_req);
         (q_vtbl.enqueue_request)(queue_ptr, &drop_req);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 0);
         (q_vtbl.cancel_requests_with_tag)(queue_ptr, 0xFFFF_0000, 0xDEAD_0000);
         (q_vtbl.submit)(queue_ptr);
     }
+    wait_status_complete(st_vtbl, status_ptr, 0);
     assert_eq!(keep_dst, keep_src);
     assert_eq!(drop_dst, [0u8; 4]);
 
@@ -1742,6 +1762,7 @@ fn dstorage_xbox_physical_pages_raw_zlib_and_errors() {
         (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 3);
         (q_vtbl.submit)(queue_ptr);
     }
+    wait_status_complete(st_vtbl, status_ptr, 3);
 
     for idx in 0..4 {
         unsafe {
@@ -1909,6 +1930,7 @@ fn dstorage_xbox_physical_pages_raw_zlib_and_errors() {
         (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 9);
         (q_vtbl.submit)(queue_ptr);
     }
+    wait_status_complete(st_vtbl, status_ptr, 9);
 
     assert_eq!(mem_from_phys_raw, payload);
     assert_eq!(mem_from_phys_zlib, payload);
@@ -1959,7 +1981,7 @@ fn dstorage_xbox_request_failed_trace_and_separate_bcpack_budget() {
 
     let _lock = TRACE_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new("xs-fail-trace");
-    let (_ctx, _guard) = enter_temp_kernel(&temp);
+    let (ctx, _guard) = enter_temp_kernel(&temp);
 
     let mut exports = nyxia_hle::ExportRegistry::new();
     register_gamecore_exports(&mut exports);
@@ -2066,13 +2088,17 @@ fn dstorage_xbox_request_failed_trace_and_separate_bcpack_budget() {
     // 1. Tracing disabled emits zero RequestFailed lines and consumes no budget.
     {
         let _tg = TraceGuard::new(false);
+        let done_ev = ctx.create_event(true, false);
         unsafe {
             for _ in 0..(HLE_DSTORAGE_BCPACK_TRACE_LIMIT + 4) {
                 (q_vtbl.enqueue_request)(queue_ptr, &bcpack_req);
             }
             (q_vtbl.enqueue_request)(queue_ptr, &bad_pfn_req);
+            (q_vtbl.enqueue_set_event)(queue_ptr, done_ev as usize as *mut c_void);
             (q_vtbl.submit)(queue_ptr);
         }
+        assert_eq!(ctx.wait_for_single_object(done_ev, 5000), WAIT_OBJECT_0);
+        assert!(ctx.close_handle(done_ev).is_ok());
         assert!(recent_hle_calls(256).is_empty());
         let mut err_rec = DStorageErrorRecord::default();
         unsafe {
@@ -2088,14 +2114,18 @@ fn dstorage_xbox_request_failed_trace_and_separate_bcpack_budget() {
     // 2. Exhausting BCPack trace budget must not starve non-BCPack failure traces.
     {
         let _tg = TraceGuard::new(true);
+        let done_ev = ctx.create_event(true, false);
         unsafe {
             for _ in 0..(HLE_DSTORAGE_BCPACK_TRACE_LIMIT + 4) {
                 (q_vtbl.enqueue_request)(queue_ptr, &bcpack_req);
             }
             (q_vtbl.enqueue_request)(queue_ptr, &bad_pfn_req);
             (q_vtbl.enqueue_request)(queue_ptr, &bad_src_pfn_req);
+            (q_vtbl.enqueue_set_event)(queue_ptr, done_ev as usize as *mut c_void);
             (q_vtbl.submit)(queue_ptr);
         }
+        assert_eq!(ctx.wait_for_single_object(done_ev, 5000), WAIT_OBJECT_0);
+        assert!(ctx.close_handle(done_ev).is_ok());
         let entries = recent_hle_calls(256);
         let bcpack_lines: Vec<&String> = entries
             .iter()
@@ -2425,6 +2455,7 @@ fn dstorage_xbox_deferred_page_array_reread_at_submit() {
         unsafe {
             (q_vtbl.submit)(queue_ptr);
         }
+        wait_status_complete(st_vtbl, status_ptr, 5);
 
         let entries = recent_hle_calls(64);
         let fail_lines: Vec<&String> = entries
