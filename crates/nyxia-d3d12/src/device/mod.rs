@@ -874,9 +874,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         Arc::clone(&deferred_buffer_reaper),
     ));
     let rt_control = Arc::new(crate::rt_control::RtControlState::from_env());
-    let rt_timestamps = Arc::new(crate::rt_control::RtTimestampCollector::new(Arc::clone(
-        &host,
-    )));
+    let rt_timestamps = crate::rt_control::RtTimestampCollector::new(Arc::clone(&host));
     let dev = ComObject::new(
         vtbl,
         DeviceState {

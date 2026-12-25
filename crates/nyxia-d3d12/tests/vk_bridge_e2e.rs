@@ -15956,6 +15956,7 @@ fn vk_bridge_rt_stage_gate_and_timestamps_e2e() {
         );
 
         // Round 4 — Stage All + timestamps enabled: BOTH run and harvest valid GPU timestamps!
+        nyxia_d3d12::begin_rt_timestamps_session();
         let (ctrl_r4, blas_r4, skipped_r4) = run_round(
             4,
             RtControlConfig {
@@ -15989,9 +15990,19 @@ fn vk_bridge_rt_stage_gate_and_timestamps_e2e() {
         assert_eq!(diag57[2], 0x0301, "lane 57 occluded Tri 2 hit");
         assert_eq!(diag59, [u32::MAX; 4], "lane 59 unmapped VA safety");
 
-        // Harvest completed RT timestamps strictly non-blockingly (fence already retired above!).
+        // Harvest completed RT timestamps strictly non-blockingly via the global live-collector
+        // registry FIRST (proving the sole/final batch is harvested with zero extra submits!).
+        let global_ts = nyxia_d3d12::snapshot_global_rt_timestamps();
         let ts = dev.state.rt_timestamps_snapshot();
         if host_timestamps_supported {
+            assert_eq!(
+                global_ts.builder_dispatches, ts.builder_dispatches,
+                "global live-collector harvest must match device snapshot for sole/final batch"
+            );
+            assert_eq!(
+                global_ts.traversal_dispatches, ts.traversal_dispatches,
+                "global live-collector harvest must match device snapshot for sole/final batch"
+            );
             assert!(
                 dev.state.rt_timestamps.has_allocated_host_resources(),
                 "enabled RT timestamps must allocate ring on supported host"

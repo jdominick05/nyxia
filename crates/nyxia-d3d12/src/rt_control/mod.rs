@@ -14,7 +14,9 @@ pub use config::{
     parse_pso_hex_prefix_list, parse_rt_stage, parse_rt_timestamps_enabled,
     rt_timestamps_env_enabled,
 };
-pub(crate) use timestamps::{AcquiredRtTimestampSlot, RecordedRtTimestamp};
+pub(crate) use timestamps::{
+    AcquiredRtTimestampSlot, RecordedRtTimestamp, RtTimestampCaptureGuard,
+};
 pub use timestamps::{
     DEFAULT_RT_TIMESTAMP_RING_SLOTS, RT_TIMESTAMP_TOP_PSOS_LIMIT, RtTimestampCollector,
     RtTimestampDispatchTag, RtTimestampPsoStats, RtTimestampsSnapshot, begin_rt_timestamps_session,

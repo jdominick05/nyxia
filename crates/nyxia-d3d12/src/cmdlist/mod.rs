@@ -426,6 +426,26 @@ impl CommandListState {
             .is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_rt_timestamp_submitted_without_tickets_for_test(&self, slot_index: u32) {
+        let mut rec = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        rec.recorded_rt_timestamps
+            .push(crate::rt_control::RecordedRtTimestamp {
+                slot_index,
+                tag: None,
+            });
+        rec.submitted_since_reset = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded_rt_timestamps_len_for_test(&self) -> usize {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recorded_rt_timestamps
+            .len()
+    }
+
     /// Transition recorded RT GPU timestamp slots into `InFlight` tied to `(reaper, ticket)`
     /// strictly AFTER `HostGpu::submit` succeeds.
     pub(crate) fn commit_rt_timestamps_for_submit(
@@ -860,8 +880,12 @@ impl Drop for CommandListState {
         };
         if !unsubmitted_rt_ts.is_empty()
             && let Some(collector) = self.rt_timestamps.as_ref()
-            && (!was_submitted || self.host.wait_idle().is_ok())
         {
+            if was_submitted {
+                let _ = self.host.wait_idle();
+            }
+            // Always release slots when the command list drops so ring capacity cannot leak
+            // permanently in `Recording` if `wait_idle()` returned a recoverable error.
             collector.release_unsubmitted_slots(&unsubmitted_rt_ts);
         }
         for seg in segs {
@@ -1441,6 +1465,7 @@ unsafe fn cmd_reset_inner(
             .unwrap_or_else(|p| p.into_inner());
         let has_scratch = !rec.scratch_buffers.is_empty();
         let has_inline = !rec.inline_upload_blocks.is_empty();
+        let has_rt_ts = !rec.recorded_rt_timestamps.is_empty();
         let tickets = if has_inline {
             // Inline upload blocks own host-imported or CPU-backed buffers that cannot be pushed
             // onto `ScratchBufferReaper`'s `Vec<BufferId>`, so confirm completion on all recorded
@@ -1452,7 +1477,7 @@ unsafe fn cmd_reset_inner(
             Vec::new()
         };
         (
-            has_scratch || has_inline,
+            has_scratch || has_inline || has_rt_ts,
             rec.submitted_since_reset && rec.scratch_retire_tickets.is_empty(),
             tickets,
         )
@@ -1508,7 +1533,11 @@ unsafe fn cmd_reset_inner(
                         .iter()
                         .any(|(wr, wt)| Arc::ptr_eq(r, wr) && *wt >= *t)
                 }));
-        if has_unwaited_inline {
+        let has_unwaited_rt_ts = !rec.recorded_rt_timestamps.is_empty()
+            && rec.submitted_since_reset
+            && rec.scratch_retire_tickets.is_empty()
+            && !waited_idle;
+        if has_unwaited_inline || has_unwaited_rt_ts {
             crate::trace::record_cmdlist_reset_error();
             crate::trace::trace_cmdlist_lifecycle_error("Reset", "concurrent_submit_during_reset");
             return E_FAIL;
@@ -1624,8 +1653,9 @@ unsafe fn cmd_reset_inner(
     };
     if !unsubmitted_rt_ts.is_empty()
         && let Some(collector) = obj.state.rt_timestamps.as_ref()
-        && (!submitted_without_tickets || waited_idle || obj.state.host.wait_idle().is_ok())
     {
+        // `has_unwaited_rt_ts` above already verified `!submitted_without_tickets || waited_idle`,
+        // so every drained slot is guaranteed safe to release back into the ring.
         collector.release_unsubmitted_slots(&unsubmitted_rt_ts);
     }
     for block in drained_inline {

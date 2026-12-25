@@ -9,8 +9,8 @@
 //! stalling or faulting.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use gantry_host_api::query::{QueryHeapDesc, QueryKind, QueryRange};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
@@ -202,37 +202,214 @@ impl RtTimestampAccumulator {
     }
 }
 
-static GLOBAL_RT_TIMESTAMPS: OnceLock<Mutex<RtTimestampAccumulator>> = OnceLock::new();
-
-fn global_rt_timestamps() -> &'static Mutex<RtTimestampAccumulator> {
-    GLOBAL_RT_TIMESTAMPS.get_or_init(|| Mutex::new(RtTimestampAccumulator::default()))
+struct GlobalRtTimestampsState {
+    epoch: u64,
+    accum: RtTimestampAccumulator,
+    capture_window: Option<(u64, RtTimestampAccumulator)>,
 }
 
-/// Clear the process-global RT timestamp accumulator at the start of a boot-probe session.
-pub fn begin_rt_timestamps_session() {
-    global_rt_timestamps()
+impl Default for GlobalRtTimestampsState {
+    fn default() -> Self {
+        Self {
+            epoch: 1,
+            accum: RtTimestampAccumulator::default(),
+            capture_window: None,
+        }
+    }
+}
+
+static RT_TIMESTAMP_SESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
+static RT_TIMESTAMP_CAPTURE_WINDOW_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_CAPTURE_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_RT_TIMESTAMPS: OnceLock<Mutex<GlobalRtTimestampsState>> = OnceLock::new();
+static LIVE_RT_COLLECTORS: OnceLock<Mutex<Vec<Weak<RtTimestampCollector>>>> = OnceLock::new();
+
+fn global_rt_timestamps() -> &'static Mutex<GlobalRtTimestampsState> {
+    GLOBAL_RT_TIMESTAMPS.get_or_init(|| Mutex::new(GlobalRtTimestampsState::default()))
+}
+
+fn live_rt_collectors() -> &'static Mutex<Vec<Weak<RtTimestampCollector>>> {
+    LIVE_RT_COLLECTORS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[inline]
+fn current_session_epoch() -> u64 {
+    RT_TIMESTAMP_SESSION_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+fn active_capture_window_id() -> u64 {
+    RT_TIMESTAMP_CAPTURE_WINDOW_ID.load(Ordering::Acquire)
+}
+
+fn register_live_collector(collector: &Arc<RtTimestampCollector>) {
+    let mut reg = live_rt_collectors()
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .reset();
+        .unwrap_or_else(|p| p.into_inner());
+    reg.retain(|w| w.strong_count() > 0);
+    reg.push(Arc::downgrade(collector));
 }
 
-/// Snapshot the process-global RT timestamp accumulator (used by `--probe-summary-json` and
-/// `frame_inspect`).
+/// Harvest all live registered collectors strictly without holding `LIVE_RT_COLLECTORS` across
+/// `collector.harvest_completed()` (preserving lock order `LIVE_RT_COLLECTORS` -> drop ->
+/// `collector.inner` -> `GLOBAL_RT_TIMESTAMPS`).
+fn harvest_all_live_collectors() {
+    let live: Vec<Arc<RtTimestampCollector>> = {
+        let mut reg = live_rt_collectors()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::with_capacity(reg.len());
+        reg.retain(|w| match w.upgrade() {
+            Some(arc) => {
+                out.push(arc);
+                true
+            }
+            None => false,
+        });
+        out
+    };
+    for collector in live {
+        collector.harvest_completed();
+    }
+}
+
+/// Reset the process-global RT timestamp accumulator and advance the session epoch at the start
+/// of a boot-probe or `--launch` session so late harvests from prior sessions cannot leak across
+/// session boundaries.
+pub fn begin_rt_timestamps_session() {
+    let mut global = global_rt_timestamps()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    global.epoch = global.epoch.wrapping_add(1).max(1);
+    RT_TIMESTAMP_SESSION_EPOCH.store(global.epoch, Ordering::Release);
+    global.accum.reset();
+    global.capture_window = None;
+    RT_TIMESTAMP_CAPTURE_WINDOW_ID.store(0, Ordering::Release);
+}
+
+/// Harvest all live registered collectors and return the process-global RT timestamp accumulator
+/// snapshot (used by `--probe-summary-json`).
 #[must_use]
 pub fn snapshot_global_rt_timestamps() -> RtTimestampsSnapshot {
+    harvest_all_live_collectors();
     global_rt_timestamps()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
+        .accum
         .snapshot()
+}
+
+/// Harvest any already-retired batches from prior frames, then open a `frame_inspect` per-capture
+/// RT timestamp window returning its unique window id.
+#[must_use]
+pub(crate) fn begin_rt_timestamps_capture_window() -> u64 {
+    harvest_all_live_collectors();
+    let mut id = NEXT_CAPTURE_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
+    if id == 0 {
+        id = NEXT_CAPTURE_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut global = global_rt_timestamps()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    global.capture_window = Some((id, RtTimestampAccumulator::default()));
+    RT_TIMESTAMP_CAPTURE_WINDOW_ID.store(id, Ordering::Release);
+    id
+}
+
+/// Harvest all live collectors and close the `frame_inspect` capture window `window_id`,
+/// returning the exact per-capture RT timestamp delta.
+#[must_use]
+pub(crate) fn finish_rt_timestamps_capture_window(window_id: u64) -> RtTimestampsSnapshot {
+    harvest_all_live_collectors();
+    let mut global = global_rt_timestamps()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if global
+        .capture_window
+        .as_ref()
+        .is_some_and(|(id, _)| *id == window_id)
+    {
+        let _ = RT_TIMESTAMP_CAPTURE_WINDOW_ID.compare_exchange(
+            window_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        global
+            .capture_window
+            .take()
+            .map(|(_, accum)| accum.snapshot())
+            .unwrap_or_default()
+    } else {
+        RtTimestampsSnapshot::default()
+    }
+}
+
+/// Cancel an active `frame_inspect` capture window if dropped before finalization.
+pub(crate) fn cancel_rt_timestamps_capture_window(window_id: u64) {
+    let mut global = global_rt_timestamps()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if global
+        .capture_window
+        .as_ref()
+        .is_some_and(|(id, _)| *id == window_id)
+    {
+        let _ = RT_TIMESTAMP_CAPTURE_WINDOW_ID.compare_exchange(
+            window_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        global.capture_window = None;
+    }
+}
+
+/// RAII guard for a `frame_inspect` per-capture RT GPU timestamp window (`#937`).
+///
+/// Opens a capture window on creation (harvesting any prior completed batches first), returns
+/// the exact capture delta on [`finish`](Self::finish) (harvesting all live collectors first),
+/// and cancels the window on [`Drop`] if the capture is abandoned before finalization.
+pub(crate) struct RtTimestampCaptureGuard {
+    window_id: Option<u64>,
+}
+
+impl RtTimestampCaptureGuard {
+    #[must_use]
+    pub(crate) fn begin() -> Self {
+        Self {
+            window_id: Some(begin_rt_timestamps_capture_window()),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn finish(mut self) -> RtTimestampsSnapshot {
+        self.window_id
+            .take()
+            .map(finish_rt_timestamps_capture_window)
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for RtTimestampCaptureGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.window_id.take() {
+            cancel_rt_timestamps_capture_window(id);
+        }
+    }
 }
 
 enum SlotState {
     Free,
-    Recording,
+    Recording {
+        session_epoch: u64,
+    },
     InFlight {
         reaper: Arc<ScratchBufferReaper>,
         ticket: u64,
         tag: Option<RtTimestampDispatchTag>,
+        session_epoch: u64,
+        capture_window_id: u64,
     },
     /// Fence failed (e.g. `DeviceLost`): never reuse this slot to avoid GPU hazards.
     Poisoned,
@@ -363,17 +540,24 @@ pub struct RtTimestampCollector {
 
 impl RtTimestampCollector {
     /// Construct a new lazily-allocated collector with the default ring capacity
-    /// ([`DEFAULT_RT_TIMESTAMP_RING_SLOTS`]).
+    /// ([`DEFAULT_RT_TIMESTAMP_RING_SLOTS`]), registered for live harvesting in
+    /// [`snapshot_global_rt_timestamps`].
     #[must_use]
-    pub fn new(host: Arc<dyn HostGpu>) -> Self {
+    pub fn new(host: Arc<dyn HostGpu>) -> Arc<Self> {
         Self::with_capacity(host, DEFAULT_RT_TIMESTAMP_RING_SLOTS, true)
     }
 
     /// Construct a collector with a custom slot capacity (useful for unit tests verifying
-    /// ring rollover and graceful drop-without-stall).
+    /// ring rollover and graceful drop-without-stall). Collectors with `forward_to_global == true`
+    /// are registered in the live collector registry so [`snapshot_global_rt_timestamps`] harvests
+    /// them before returning.
     #[must_use]
-    pub fn with_capacity(host: Arc<dyn HostGpu>, capacity: u32, forward_to_global: bool) -> Self {
-        Self {
+    pub fn with_capacity(
+        host: Arc<dyn HostGpu>,
+        capacity: u32,
+        forward_to_global: bool,
+    ) -> Arc<Self> {
+        let arc = Arc::new(Self {
             host,
             has_pool: AtomicBool::new(false),
             inner: Mutex::new(CollectorInner {
@@ -383,6 +567,25 @@ impl RtTimestampCollector {
                 accum: RtTimestampAccumulator::default(),
                 forward_to_global,
             }),
+        });
+        if forward_to_global {
+            register_live_collector(&arc);
+        }
+        arc
+    }
+
+    fn forward_dropped_to_global(count: u64, session_epoch: u64, capture_window_id: u64) {
+        let mut global = global_rt_timestamps()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if global.epoch == session_epoch {
+            global.accum.record_dropped(count);
+            if capture_window_id != 0
+                && let Some((win_id, cap)) = global.capture_window.as_mut()
+                && *win_id == capture_window_id
+            {
+                cap.record_dropped(count);
+            }
         }
     }
 
@@ -403,15 +606,14 @@ impl RtTimestampCollector {
         if !features.timestamps || features.timestamp_frequency == 0 {
             return None;
         }
+        let session_epoch = current_session_epoch();
+        let capture_window_id = active_capture_window_id();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.pool.is_none() {
             if inner.pool_init_failed {
                 inner.accum.record_dropped(1);
                 if inner.forward_to_global {
-                    global_rt_timestamps()
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .record_dropped(1);
+                    Self::forward_dropped_to_global(1, session_epoch, capture_window_id);
                 }
                 return None;
             }
@@ -424,10 +626,7 @@ impl RtTimestampCollector {
                     inner.pool_init_failed = true;
                     inner.accum.record_dropped(1);
                     if inner.forward_to_global {
-                        global_rt_timestamps()
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .record_dropped(1);
+                        Self::forward_dropped_to_global(1, session_epoch, capture_window_id);
                     }
                     return None;
                 }
@@ -442,7 +641,7 @@ impl RtTimestampCollector {
         for offset in 0..len {
             let idx = (pool.next_cursor + offset) % len;
             if matches!(pool.slots[idx], SlotState::Free) {
-                pool.slots[idx] = SlotState::Recording;
+                pool.slots[idx] = SlotState::Recording { session_epoch };
                 pool.next_cursor = (idx + 1) % len;
                 return Some(pool.slot_acquired(idx as u32));
             }
@@ -451,10 +650,7 @@ impl RtTimestampCollector {
         // Ring is full: gracefully drop this sample without stalling or faulting.
         inner.accum.record_dropped(1);
         if inner.forward_to_global {
-            global_rt_timestamps()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_dropped(1);
+            Self::forward_dropped_to_global(1, session_epoch, capture_window_id);
         }
         None
     }
@@ -468,7 +664,7 @@ impl RtTimestampCollector {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(pool) = inner.pool.as_mut()
             && let Some(slot) = pool.slots.get_mut(slot_index as usize)
-            && matches!(slot, SlotState::Recording)
+            && matches!(slot, SlotState::Recording { .. })
         {
             *slot = SlotState::Free;
         }
@@ -485,7 +681,7 @@ impl RtTimestampCollector {
         };
         for item in recorded {
             if let Some(slot) = pool.slots.get_mut(item.slot_index as usize)
-                && matches!(slot, SlotState::Recording)
+                && matches!(slot, SlotState::Recording { .. })
             {
                 *slot = SlotState::Free;
             }
@@ -498,13 +694,12 @@ impl RtTimestampCollector {
         if count == 0 {
             return;
         }
+        let session_epoch = current_session_epoch();
+        let capture_window_id = active_capture_window_id();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.accum.record_dropped(count);
         if inner.forward_to_global {
-            global_rt_timestamps()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_dropped(count);
+            Self::forward_dropped_to_global(count, session_epoch, capture_window_id);
         }
     }
 
@@ -519,16 +714,24 @@ impl RtTimestampCollector {
         if recorded.is_empty() || !self.has_allocated_host_resources() {
             return;
         }
+        let fallback_epoch = current_session_epoch();
+        let capture_window_id = active_capture_window_id();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(pool) = inner.pool.as_mut() else {
             return;
         };
         for item in recorded {
             if let Some(slot) = pool.slots.get_mut(item.slot_index as usize) {
+                let session_epoch = match *slot {
+                    SlotState::Recording { session_epoch } => session_epoch,
+                    _ => fallback_epoch,
+                };
                 *slot = SlotState::InFlight {
                     reaper: Arc::clone(reaper),
                     ticket,
                     tag: item.tag,
+                    session_epoch,
+                    capture_window_id,
                 };
             }
         }
@@ -585,7 +788,7 @@ impl RtTimestampCollector {
         let Some(pool) = inner.pool.as_mut() else {
             return;
         };
-        let mut harvested: Vec<(RtTimestampDispatchTag, f64)> = Vec::new();
+        let mut harvested: Vec<(RtTimestampDispatchTag, f64, u64, u64)> = Vec::new();
         for idx in 0..pool.slots.len() {
             let status = match &pool.slots[idx] {
                 SlotState::InFlight { reaper, ticket, .. } => {
@@ -602,10 +805,15 @@ impl RtTimestampCollector {
             match status {
                 Ok(true) => {
                     let prev = std::mem::replace(&mut pool.slots[idx], SlotState::Free);
-                    if let SlotState::InFlight { tag: Some(tag), .. } = prev
+                    if let SlotState::InFlight {
+                        tag: Some(tag),
+                        session_epoch,
+                        capture_window_id,
+                        ..
+                    } = prev
                         && let Some(ms) = pool.read_slot_ms(host, idx as u32)
                     {
-                        harvested.push((tag, ms));
+                        harvested.push((tag, ms, session_epoch, capture_window_id));
                     }
                 }
                 Ok(false) => {}
@@ -617,15 +825,25 @@ impl RtTimestampCollector {
         if harvested.is_empty() {
             return;
         }
-        for (tag, ms) in &harvested {
+        for (tag, ms, _, _) in &harvested {
             inner.accum.record_sample(tag, *ms);
         }
         if inner.forward_to_global {
             let mut global = global_rt_timestamps()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            for (tag, ms) in &harvested {
-                global.record_sample(tag, *ms);
+            let current_epoch = global.epoch;
+            for (tag, ms, slot_epoch, slot_window_id) in &harvested {
+                if *slot_epoch != current_epoch {
+                    continue;
+                }
+                global.accum.record_sample(tag, *ms);
+                if *slot_window_id != 0
+                    && let Some((win_id, cap)) = global.capture_window.as_mut()
+                    && *win_id == *slot_window_id
+                {
+                    cap.record_sample(tag, *ms);
+                }
             }
         }
     }

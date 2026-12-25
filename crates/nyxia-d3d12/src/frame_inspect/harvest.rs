@@ -91,6 +91,8 @@ pub(super) struct ActiveCapture {
     pub(super) indirect_captures_total: usize,
     /// Pending GPU-backed indirect draw captures awaiting readback at finalize.
     pub(super) pending_indirect_captures: Vec<PendingIndirectCapture>,
+    /// RAII guard for the per-capture RT GPU timestamp delta window (`#937`).
+    pub(super) rt_timestamps_guard: crate::rt_control::RtTimestampCaptureGuard,
 }
 
 impl ActiveCapture {
@@ -115,6 +117,7 @@ impl ActiveCapture {
             watched_buffer_views: Vec::new(),
             indirect_captures_total: 0,
             pending_indirect_captures: Vec::new(),
+            rt_timestamps_guard: crate::rt_control::RtTimestampCaptureGuard::begin(),
         }
     }
 

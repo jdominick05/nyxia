@@ -88,6 +88,8 @@ impl CliLaunchState {
             }
         }
 
+        nyxia_d3d12::begin_rt_timestamps_session();
+
         Self {
             timeout_ms: req.timeout_ms,
             trace_hle: req.trace_hle,

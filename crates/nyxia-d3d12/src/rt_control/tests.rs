@@ -228,6 +228,7 @@ struct TimestampTestHost {
     readback_addrs: Mutex<HashMap<u64, (BufferId, u64)>>,
     next_delta_ticks: AtomicU64,
     fail_fence_poll: AtomicBool,
+    fail_wait_idle: AtomicBool,
 }
 
 impl TimestampTestHost {
@@ -248,6 +249,7 @@ impl TimestampTestHost {
             readback_addrs: Mutex::new(HashMap::new()),
             next_delta_ticks: AtomicU64::new(1_000_000), // 1.0 ms at 1 GHz
             fail_fence_poll: AtomicBool::new(false),
+            fail_wait_idle: AtomicBool::new(false),
         }
     }
 
@@ -598,6 +600,9 @@ impl HostGpu for TimestampTestHost {
         self.inner.submit(submit)
     }
     fn wait_idle(&self) -> GpuResult<()> {
+        if self.fail_wait_idle.load(Ordering::Acquire) {
+            return Err(GpuError::DeviceLost);
+        }
         self.inner.wait_idle()
     }
     fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
@@ -925,4 +930,223 @@ fn cmdlist_rt_stage_gate_skips_before_flush_and_records_frame_inspect_event() {
 
     // Close stays S_OK (gated skips never latch recording errors).
     assert_eq!(unsafe { (vt.close)(cl.as_void_ptr()) }, S_OK);
+}
+
+#[test]
+fn global_rt_timestamps_harvests_sole_batch_isolates_sessions_and_frame_inspect_delta() {
+    begin_rt_timestamps_session();
+
+    let raw = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let fence = host.create_fence(0).unwrap();
+    let reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&host), fence));
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+
+    // Global-forwarding collector auto-registers in the live collector registry.
+    let collector = RtTimestampCollector::with_capacity(Arc::clone(&host), 4, true);
+
+    // 1. Sole-batch shape: submit ONE RT dispatch, retire its fence, perform NO further submit
+    //    or device-local `collector.snapshot()`, and assert `snapshot_global_rt_timestamps()`
+    //    actively harvests and includes that exact batch!
+    raw.set_next_delta_ticks(3_250_000); // 3.25 ms
+    let s0 = collector.try_acquire_slot().expect("slot 0");
+    host.resolve_queries(
+        cmd,
+        QueryRange::new(s0.heap, s0.begin_query, 2),
+        s0.resolve_dst_addr,
+    )
+    .unwrap();
+    collector.commit_submitted_slots(
+        vec![RecordedRtTimestamp {
+            slot_index: s0.slot_index,
+            tag: Some(RtTimestampDispatchTag {
+                pso_hash: "aaaa111122223333".to_string(),
+                kind: RtPassKind::VaBuilder,
+                dispatch_dims: Some([4, 1, 1]),
+            }),
+        }],
+        &reaper,
+        1,
+    );
+    assert!(snapshot_global_rt_timestamps().is_empty());
+
+    raw.set_fence_value(fence, 1);
+    let sole_snap = snapshot_global_rt_timestamps();
+    assert_eq!(sole_snap.builder_dispatches, 1);
+    assert!((sole_snap.builder_gpu_ms_total - 3.25).abs() < 1e-6);
+    assert!((sole_snap.builder_gpu_ms_max - 3.25).abs() < 1e-6);
+    assert_eq!(sole_snap.traversal_dispatches, 0);
+    assert_eq!(sole_snap.top_psos.len(), 1);
+    assert_eq!(sole_snap.top_psos[0].pso_hash, "aaaa111122223333");
+
+    // 2. Session-reset isolation: submit an in-flight batch in session 1, start session 2,
+    //    then retire the session-1 fence. The late harvest MUST NOT leak into session 2!
+    raw.set_next_delta_ticks(9_000_000); // 9.0 ms (old session)
+    let s1 = collector.try_acquire_slot().expect("slot 1");
+    host.resolve_queries(
+        cmd,
+        QueryRange::new(s1.heap, s1.begin_query, 2),
+        s1.resolve_dst_addr,
+    )
+    .unwrap();
+    collector.commit_submitted_slots(
+        vec![RecordedRtTimestamp {
+            slot_index: s1.slot_index,
+            tag: Some(RtTimestampDispatchTag {
+                pso_hash: "deadbeef00001111".to_string(),
+                kind: RtPassKind::BvhTraversal,
+                dispatch_dims: Some([2, 1, 1]),
+            }),
+        }],
+        &reaper,
+        2,
+    );
+
+    begin_rt_timestamps_session();
+    raw.set_fence_value(fence, 2);
+    let after_reset = snapshot_global_rt_timestamps();
+    assert!(
+        after_reset.is_empty(),
+        "prior-session late harvest must never leak across begin_rt_timestamps_session: {after_reset:?}"
+    );
+
+    // 3. Session 2 baseline + `frame_inspect` per-capture delta (sole-batch shape).
+    raw.set_next_delta_ticks(1_500_000); // 1.5 ms pre-capture builder
+    let s2 = collector.try_acquire_slot().expect("slot 2");
+    host.resolve_queries(
+        cmd,
+        QueryRange::new(s2.heap, s2.begin_query, 2),
+        s2.resolve_dst_addr,
+    )
+    .unwrap();
+    collector.commit_submitted_slots(
+        vec![RecordedRtTimestamp {
+            slot_index: s2.slot_index,
+            tag: Some(RtTimestampDispatchTag {
+                pso_hash: "1111aaaa00000001".to_string(),
+                kind: RtPassKind::VaBuilder,
+                dispatch_dims: Some([1, 1, 1]),
+            }),
+        }],
+        &reaper,
+        3,
+    );
+    raw.set_fence_value(fence, 3);
+
+    // Opening capture window harvests the pre-capture batch (ticket 3) first so it stays
+    // excluded from the capture delta.
+    let capture_guard = RtTimestampCaptureGuard::begin();
+    raw.set_next_delta_ticks(4_750_000); // 4.75 ms inside capture window
+    let s3 = collector.try_acquire_slot().expect("slot 3");
+    host.resolve_queries(
+        cmd,
+        QueryRange::new(s3.heap, s3.begin_query, 2),
+        s3.resolve_dst_addr,
+    )
+    .unwrap();
+    collector.commit_submitted_slots(
+        vec![RecordedRtTimestamp {
+            slot_index: s3.slot_index,
+            tag: Some(RtTimestampDispatchTag {
+                pso_hash: "2222bbbb00000002".to_string(),
+                kind: RtPassKind::BvhTraversal,
+                dispatch_dims: None,
+            }),
+        }],
+        &reaper,
+        4,
+    );
+    // Retire ticket 4 with NO further submit, then finish capture window.
+    raw.set_fence_value(fence, 4);
+    let capture_delta = capture_guard.finish();
+    assert_eq!(capture_delta.builder_dispatches, 0);
+    assert_eq!(capture_delta.traversal_dispatches, 1);
+    assert!((capture_delta.traversal_gpu_ms_total - 4.75).abs() < 1e-6);
+    assert!((capture_delta.traversal_gpu_ms_max - 4.75).abs() < 1e-6);
+    assert_eq!(capture_delta.top_psos.len(), 1);
+    assert_eq!(capture_delta.top_psos[0].pso_hash, "2222bbbb00000002");
+
+    // Global session snapshot contains both ticket 3 (builder) and ticket 4 (traversal).
+    let session_snap = snapshot_global_rt_timestamps();
+    assert_eq!(session_snap.builder_dispatches, 1);
+    assert_eq!(session_snap.traversal_dispatches, 1);
+    assert!((session_snap.builder_gpu_ms_total - 1.5).abs() < 1e-6);
+    assert!((session_snap.traversal_gpu_ms_total - 4.75).abs() < 1e-6);
+
+    collector.destroy_after_quiesce();
+    begin_rt_timestamps_session();
+}
+
+#[test]
+fn cmdlist_reset_and_drop_never_leak_rt_timestamp_slots_on_wait_idle_failure() {
+    use crate::cmdlist::new_command_list_with_reaper_and_timeline;
+    use crate::com::E_FAIL;
+    use crate::host_handle::DeferredHostHandleReaper;
+
+    let raw = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    // 1-slot ring so ANY leaked `Recording` slot immediately exhausts the ring!
+    let collector = RtTimestampCollector::with_capacity(Arc::clone(&host), 1, false);
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig {
+        timestamps_enabled: true,
+        ..Default::default()
+    }));
+
+    let cl = new_command_list_with_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(DeferredHostHandleReaper::new()),
+        None,
+        None,
+        Arc::clone(&rt_control),
+        Some(Arc::clone(&collector)),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    let vt = unsafe { &*cl.vtbl };
+
+    // 1. Simulate a recorded RT timestamp slot on a command list submitted directly without queue
+    //    tickets (`submitted_since_reset = true`, `scratch_retire_tickets` empty).
+    let slot0 = collector.try_acquire_slot().expect("initial slot 0");
+    assert!(collector.try_acquire_slot().is_none());
+    cl.state
+        .inject_rt_timestamp_submitted_without_tickets_for_test(slot0.slot_index);
+
+    // Failing `wait_idle()` during `Reset` MUST fail closed (`E_FAIL`) WITHOUT silently dropping
+    // `recorded_rt_timestamps`!
+    raw.fail_wait_idle.store(true, Ordering::Release);
+    assert_eq!(
+        unsafe { (vt.reset)(cl.as_void_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) },
+        E_FAIL
+    );
+    assert_eq!(cl.state.recorded_rt_timestamps_len_for_test(), 1);
+
+    // Once the host recovers, retrying `Reset` succeeds AND releases slot 0 back into the ring!
+    raw.fail_wait_idle.store(false, Ordering::Release);
+    assert_eq!(
+        unsafe { (vt.reset)(cl.as_void_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    let slot_reused = collector
+        .try_acquire_slot()
+        .expect("slot 0 must be released after Reset recovery");
+    assert_eq!(slot_reused.slot_index, slot0.slot_index);
+
+    // 2. Attach slot 0 again with `submitted_since_reset = true` and drop the command list while
+    //    `wait_idle()` errors: `Drop` must release the slot instead of permanently stranding it
+    //    in `Recording`!
+    cl.state
+        .inject_rt_timestamp_submitted_without_tickets_for_test(slot_reused.slot_index);
+    raw.fail_wait_idle.store(true, Ordering::Release);
+    drop(cl);
+
+    raw.fail_wait_idle.store(false, Ordering::Release);
+    let slot_after_drop = collector
+        .try_acquire_slot()
+        .expect("slot 0 must not leak in Recording across CommandListState::drop");
+    collector.release_unsubmitted_slot(slot_after_drop.slot_index);
+    collector.destroy_after_quiesce();
 }
