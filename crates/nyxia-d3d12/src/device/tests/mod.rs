@@ -4619,13 +4619,14 @@ fn create_resource_failure_diagnostics_capture_all_entry_points() {
         let mut out: *mut c_void = std::ptr::null_mut();
 
         // Slot 127: host_create_buffer_failed with DeviceLost.
+        let buf_desc1 = D3D12_RESOURCE_DESC1::from_prefix(buf_desc);
         *xbox_host.fail_buffer.lock().unwrap() = Some(GpuError::DeviceLost);
         let hr127 = unsafe {
             dev_xbox_create_committed_resource3(
                 xbox_this,
                 &hp as *const D3D12_HEAP_PROPERTIES as usize,
                 D3D12_HEAP_FLAG_NONE as usize,
-                &buf_desc as *const D3D12_RESOURCE_DESC as usize,
+                &buf_desc1 as *const D3D12_RESOURCE_DESC1 as usize,
                 D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
                 0,
                 0,
@@ -4636,6 +4637,33 @@ fn create_resource_failure_diagnostics_capture_all_entry_points() {
             )
         };
         assert_eq!(hr127, E_FAIL);
+
+        // Slot 127: nonzero sampler-feedback tail -> E_NOTIMPL before host call, privacy-safe stage token only.
+        let nonzero_tail_desc1 = D3D12_RESOURCE_DESC1 {
+            sampler_feedback_mip_region: crate::types::D3D12_MIP_REGION {
+                width: 0x1234_5678,
+                height: 0x9abc_def0,
+                depth: 0x1357_2468,
+            },
+            ..buf_desc1
+        };
+        let hr127_tail = unsafe {
+            dev_xbox_create_committed_resource3(
+                xbox_this,
+                &hp as *const D3D12_HEAP_PROPERTIES as usize,
+                D3D12_HEAP_FLAG_NONE as usize,
+                &nonzero_tail_desc1 as *const D3D12_RESOURCE_DESC1 as usize,
+                D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                0,
+                0,
+                0,
+                0,
+                &IID_ID3D12RESOURCE as *const GUID as usize,
+                &mut out as *mut *mut c_void as usize,
+            )
+        };
+        assert_eq!(hr127_tail, E_NOTIMPL);
+        assert!(out.is_null());
 
         // Slot 133: null ResourceLocation -> null_arg, locationPresent=false.
         let hr133_null = unsafe {
@@ -4674,32 +4702,45 @@ fn create_resource_failure_diagnostics_capture_all_entry_points() {
         assert_eq!(hr133_host, E_FAIL);
     });
 
-    assert_eq!(xbox_diags.len(), 3);
+    assert_eq!(xbox_diags.len(), 4);
     assert_eq!(xbox_diags[0].slot, 127);
     assert_eq!(xbox_diags[0].stage, "host_create_buffer_failed");
     assert_eq!(xbox_diags[0].host_error, Some(GpuError::DeviceLost));
 
-    assert_eq!(xbox_diags[1].slot, 133);
-    assert_eq!(xbox_diags[1].stage, "null_arg");
+    assert_eq!(xbox_diags[1].slot, 127);
+    assert_eq!(xbox_diags[1].stage, "sampler_feedback_tail_notimpl");
+    assert_eq!(xbox_diags[1].hr, E_NOTIMPL);
+    let formatted_tail = format_create_resource_failure(&xbox_diags[1]);
+    assert!(
+        formatted_tail.contains("stage=sampler_feedback_tail_notimpl"),
+        "{formatted_tail}"
+    );
+    assert!(!formatted_tail.contains("12345678"), "{formatted_tail}");
+    assert!(!formatted_tail.contains("305419896"), "{formatted_tail}");
+    assert!(!formatted_tail.contains("9abc"), "{formatted_tail}");
+    assert!(!formatted_tail.contains("13572468"), "{formatted_tail}");
+
+    assert_eq!(xbox_diags[2].slot, 133);
+    assert_eq!(xbox_diags[2].stage, "null_arg");
     assert_eq!(
-        xbox_diags[1].heap,
+        xbox_diags[2].heap,
         Some(ResourceHeapDiag::XboxPlacedX {
             memory_class: MemoryClass::Device,
             location_present: false,
         })
     );
 
-    assert_eq!(xbox_diags[2].slot, 133);
-    assert_eq!(xbox_diags[2].stage, "host_create_buffer_failed");
-    assert_eq!(xbox_diags[2].host_error, Some(GpuError::DeviceLost));
+    assert_eq!(xbox_diags[3].slot, 133);
+    assert_eq!(xbox_diags[3].stage, "host_create_buffer_failed");
+    assert_eq!(xbox_diags[3].host_error, Some(GpuError::DeviceLost));
     assert_eq!(
-        xbox_diags[2].heap,
+        xbox_diags[3].heap,
         Some(ResourceHeapDiag::XboxPlacedX {
             memory_class: MemoryClass::Device,
             location_present: true,
         })
     );
-    let formatted_x = format_create_resource_failure(&xbox_diags[2]);
+    let formatted_x = format_create_resource_failure(&xbox_diags[3]);
     assert!(
         formatted_x.contains("locationPresent=true"),
         "{formatted_x}"

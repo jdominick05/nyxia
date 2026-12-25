@@ -549,10 +549,11 @@ pub(super) fn validate_resource_barrier_layout(
 ///
 /// # Safety
 /// `p_desc` must point to readable storage covering byte offsets `0..52` with the public
-/// `D3D12_RESOURCE_DESC` common field layout (a 56-byte prefix descriptor or the common
-/// prefix of a 64-byte `D3D12_RESOURCE_DESC1`). Each field is loaded with `read_unaligned`;
-/// the padding bytes at `4..8` and the trailing bytes at `52..64` (which hold the
-/// `D3D12_RESOURCE_DESC1` sampler-feedback tail) are never read.
+/// `D3D12_RESOURCE_DESC` common field layout (the common prefix of a 64-byte
+/// `D3D12_RESOURCE_DESC1`). Each field is loaded with `read_unaligned`; the padding bytes at
+/// `4..8` and the trailing `D3D12_RESOURCE_DESC1` sampler-feedback tail at `52..64` are not
+/// read by this helper (Xbox slot 127 probes bytes `52..64` separately via
+/// `placement::read_desc1_sampler_feedback_tail`).
 pub(super) unsafe fn read_resource_desc_prefix(
     p_desc: *const D3D12_RESOURCE_DESC,
 ) -> D3D12_RESOURCE_DESC {
@@ -1418,9 +1419,9 @@ enum InitialResourceSpec {
 
 /// Read a full 64-byte public `D3D12_RESOURCE_DESC1` and refuse non-zero sampler-feedback regions.
 ///
-/// Only public slots 69, 70, 76, and 77 call this helper. Xbox slot 127 intentionally keeps
-/// [`read_resource_desc_prefix`] so console callers passing 56-byte descriptors never read bytes
-/// `52..64`.
+/// Public slots 69, 70, 76, and 77 call this helper directly. Xbox slot 127 pairs
+/// [`read_resource_desc_prefix`] with `placement::read_desc1_sampler_feedback_tail` so bytes
+/// `52..64` are validated through the bounded memory probe on Windows x86-64.
 ///
 /// # Safety
 /// `p_desc` must point to readable storage covering the full 64-byte `D3D12_RESOURCE_DESC1`.

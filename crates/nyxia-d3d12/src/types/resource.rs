@@ -341,8 +341,10 @@ pub struct D3D12_MIP_REGION {
 /// `SamplerFeedbackMipRegion` tail at byte offset 52.
 ///
 /// The common field prefix through `flags` occupies bytes `0..52` with the same field
-/// order and offsets as the 56-byte [`D3D12_RESOURCE_DESC`]. Nyxia's Xbox slot-127
-/// handler reads only that prefix and never reads or interprets bytes `52..64`.
+/// order and offsets as the 56-byte [`D3D12_RESOURCE_DESC`]. Both public `ResourceDesc1`
+/// creation slots (69, 70, 76, 77) and Xbox slot 127 validate the 12-byte
+/// `sampler_feedback_mip_region` tail at bytes `52..64` and refuse nonzero fields with
+/// `E_NOTIMPL`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct D3D12_RESOURCE_DESC1 {
@@ -366,11 +368,34 @@ pub struct D3D12_RESOURCE_DESC1 {
     pub layout: D3D12_TEXTURE_LAYOUT,
     /// Resource flags.
     pub flags: D3D12_RESOURCE_FLAGS,
-    /// Sampler-feedback mip region tail (offset 52..64; not consumed by Nyxia).
+    /// Sampler-feedback mip region tail (offset `52..64`; nonzero fields are refused with `E_NOTIMPL`).
     pub sampler_feedback_mip_region: D3D12_MIP_REGION,
 }
 
 impl D3D12_RESOURCE_DESC1 {
+    /// Construct a 64-byte [`D3D12_RESOURCE_DESC1`] from a 56-byte common prefix and a zeroed
+    /// sampler-feedback tail.
+    #[must_use]
+    pub const fn from_prefix(prefix: D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            dimension: prefix.dimension,
+            alignment: prefix.alignment,
+            width: prefix.width,
+            height: prefix.height,
+            depth_or_array_size: prefix.depth_or_array_size,
+            mip_levels: prefix.mip_levels,
+            format: prefix.format,
+            sample_desc: prefix.sample_desc,
+            layout: prefix.layout,
+            flags: prefix.flags,
+            sampler_feedback_mip_region: D3D12_MIP_REGION {
+                width: 0,
+                height: 0,
+                depth: 0,
+            },
+        }
+    }
+
     /// Return the 56-byte common-prefix [`D3D12_RESOURCE_DESC`] (tail excluded).
     #[must_use]
     pub const fn prefix(&self) -> D3D12_RESOURCE_DESC {

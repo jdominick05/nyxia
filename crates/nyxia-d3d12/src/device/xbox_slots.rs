@@ -6,6 +6,10 @@ use crate::com::{
     IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST, IID_ID3D12GRAPHICS_COMMAND_LIST, S_FALSE, S_OK,
 };
 use crate::exports::BackingAlias;
+use crate::placement::{
+    Desc1SamplerFeedbackTail, classify_desc1_sampler_feedback_tail_status,
+    read_desc1_sampler_feedback_tail,
+};
 use crate::queue::new_command_queue_for_device;
 use crate::resource::{
     DualDepthUavState, ExternalHostImportBacking, GuestVaSync, ResourceHandle,
@@ -2806,8 +2810,10 @@ nyxia_guest_fn! {
 /// `[rsp+0x28] = InitialLayout`, `[rsp+0x30] = pOptimizedClearValue`,
 /// `[rsp+0x38] = pProtectedSession`, `[rsp+0x40] = NumCastableFormats`,
 /// `[rsp+0x48] = pCastableFormats`, `[rsp+0x50] = riidResource`,
-/// `[rsp+0x58] = ppvResource`. The descriptor is read only through its common 52-byte
-/// prefix (through `Flags`); the `D3D12_RESOURCE_DESC1` sampler-feedback tail is never read.
+/// `[rsp+0x58] = ppvResource`. The common 52-byte descriptor prefix (through `Flags`) is
+/// copied first, and the 12-byte `D3D12_RESOURCE_DESC1::SamplerFeedbackMipRegion` tail at
+/// bytes `52..64` is read through the bounded memory probe: unreadable tails return
+/// `E_INVALIDARG`, nonzero tails return `E_NOTIMPL`, and zero tails proceed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "win64" fn dev_xbox_create_committed_resource3(
     this: *mut c_void,
@@ -2919,10 +2925,23 @@ unsafe fn xbox_create_committed_resource3_inner(
         props: hp,
         flags: heap_flags,
     });
-    // SAFETY: Non-null guest descriptor pointer; only the common 52-byte prefix is read.
+    // SAFETY: Non-null guest descriptor pointer; the common 52-byte prefix is copied here.
     let rd = unsafe { read_resource_desc_prefix(p_desc) };
     trace.desc = Some(rd);
     diag.desc = Some(rd);
+    // SAFETY: Under the confirmed 64-byte `D3D12_RESOURCE_DESC1` ABI, probe and copy the 12-byte
+    // `SamplerFeedbackMipRegion` tail at bytes `52..64` before validation, capability-probe
+    // acceptance, or any host call.
+    let desc1_tail = unsafe { read_desc1_sampler_feedback_tail(p_desc) };
+    match classify_desc1_sampler_feedback_tail_status(desc1_tail) {
+        Desc1SamplerFeedbackTail::Zero => {}
+        Desc1SamplerFeedbackTail::Unreadable => {
+            return fail_resource_create(&mut diag, "unreadable_desc1_tail", E_INVALIDARG);
+        }
+        Desc1SamplerFeedbackTail::NonZero => {
+            return fail_resource_create(&mut diag, "sampler_feedback_tail_notimpl", E_NOTIMPL);
+        }
+    }
     let memory_class = match validate_committed_heap_properties(&hp) {
         Ok(class) => class,
         Err(hr) => return fail_resource_create(&mut diag, "invalid_heap_properties", hr),

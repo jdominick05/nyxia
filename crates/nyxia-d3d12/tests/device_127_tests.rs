@@ -229,11 +229,11 @@ fn xbox_slot127_handler() -> XboxDeviceExtensionFn {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn call_slot127(
+fn call_slot127_raw(
     dev_ptr: *mut c_void,
     heap_properties: *const D3D12_HEAP_PROPERTIES,
     heap_flags: u32,
-    desc: *const D3D12_RESOURCE_DESC,
+    desc: *const D3D12_RESOURCE_DESC1,
     initial_layout: D3D12_BARRIER_LAYOUT,
     clear: *const c_void,
     protected: *mut c_void,
@@ -261,6 +261,36 @@ fn call_slot127(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn call_slot127(
+    dev_ptr: *mut c_void,
+    heap_properties: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: u32,
+    desc: &D3D12_RESOURCE_DESC,
+    initial_layout: D3D12_BARRIER_LAYOUT,
+    clear: *const c_void,
+    protected: *mut c_void,
+    num_castable: u32,
+    castable: *const DXGI_FORMAT,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let desc1 = D3D12_RESOURCE_DESC1::from_prefix(*desc);
+    call_slot127_raw(
+        dev_ptr,
+        heap_properties,
+        heap_flags,
+        &desc1 as *const D3D12_RESOURCE_DESC1,
+        initial_layout,
+        clear,
+        protected,
+        num_castable,
+        castable,
+        riid,
+        out,
+    )
+}
+
 fn call_default(
     dev_ptr: *mut c_void,
     heap_properties: &D3D12_HEAP_PROPERTIES,
@@ -274,7 +304,7 @@ fn call_default(
         dev_ptr,
         heap_properties as *const D3D12_HEAP_PROPERTIES,
         heap_flags,
-        desc as *const D3D12_RESOURCE_DESC,
+        desc,
         initial_layout,
         std::ptr::null(),
         std::ptr::null_mut(),
@@ -2977,16 +3007,11 @@ fn slot127_console_flags_host_error_mapping_and_qi_cleanup() {
 // Descriptor1 prefix/tail handling
 // ---------------------------------------------------------------------------
 
-#[repr(C, align(8))]
-struct GuardedPrefixDesc {
-    bytes: [u8; 56],
-    guard: [u8; 16],
-}
-
 #[test]
 fn slot127_descriptor1_prefix_and_tail_behavior() {
     let (host, dyn_host) = recording_host();
     with_xbox_device(dyn_host, |dev_ptr, _, _| {
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
         let hp = default_heap_props();
         let desc = plain_texture_desc();
 
@@ -2998,11 +3023,11 @@ fn slot127_descriptor1_prefix_and_tail_behavior() {
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         );
         let mut display_out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
-        let hr = call_slot127(
+        let hr = call_slot127_raw(
             dev_ptr,
             &hp,
             D3D12_HEAP_FLAG_ALLOW_DISPLAY,
-            (&display_desc1 as *const D3D12_RESOURCE_DESC1).cast::<D3D12_RESOURCE_DESC>(),
+            &display_desc1,
             D3D12_BARRIER_LAYOUT_COMMON,
             std::ptr::null(),
             std::ptr::null_mut(),
@@ -3029,82 +3054,213 @@ fn slot127_descriptor1_prefix_and_tail_behavior() {
         assert_eq!(unsafe { com_release(display_out) }, 0);
         assert!(host.destroyed_textures.lock().unwrap().is_empty());
 
-        // 64-byte DESC1 with a nonzero SamplerFeedbackMipRegion tail: prefix-only behavior.
-        let desc1 = D3D12_RESOURCE_DESC1 {
-            sampler_feedback_mip_region: D3D12_MIP_REGION {
-                width: 0x1234_5678,
-                height: 0x9abc_def0,
-                depth: 0x1357_2468,
-            },
-            ..D3D12_RESOURCE_DESC1::texture_2d(
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                64,
-                64,
-                D3D12_RESOURCE_FLAG_NONE,
-            )
-        };
-        let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
-        let hr = call_slot127(
+        // Capability probe with zero tail returns S_FALSE and creates nothing.
+        let probe_zero_hr = call_slot127_raw(
             dev_ptr,
             &hp,
-            D3D12_HEAP_FLAG_NONE,
-            (&desc1 as *const D3D12_RESOURCE_DESC1).cast::<D3D12_RESOURCE_DESC>(),
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            &display_desc1,
             D3D12_BARRIER_LAYOUT_COMMON,
             std::ptr::null(),
             std::ptr::null_mut(),
             0,
             std::ptr::null(),
-            &IID_ID3D12RESOURCE,
-            &mut out,
+            0x1usize as *const GUID,
+            std::ptr::null_mut(),
         );
-        assert_eq!(hr, S_OK);
-        assert!(!out.is_null());
-        assert_eq!(resource_desc(out), desc);
-        assert_eq!(host.created_textures.lock().unwrap().len(), 2);
-        assert_eq!(
-            host.created_textures.lock().unwrap()[1],
-            expected_plain_texture(ResourceState::Common)
-        );
-        assert_eq!(unsafe { com_release(out) }, 0);
-        assert!(host.destroyed_textures.lock().unwrap().is_empty());
+        assert_eq!(probe_zero_hr, S_FALSE);
+        assert_eq!(host.created_textures.lock().unwrap().len(), 1);
+        assert!(host.created_buffers.lock().unwrap().is_empty());
 
+        // 64-byte DESC1 with any nonzero SamplerFeedbackMipRegion field is refused with
+        // E_NOTIMPL on both real creation and capability probe, with zero host calls or
+        // registry mutations, across textures and buffers.
+        let nonzero_regions = [
+            (
+                "width_only",
+                D3D12_MIP_REGION {
+                    width: 4,
+                    height: 0,
+                    depth: 0,
+                },
+            ),
+            (
+                "height_only",
+                D3D12_MIP_REGION {
+                    width: 0,
+                    height: 4,
+                    depth: 0,
+                },
+            ),
+            (
+                "depth_only",
+                D3D12_MIP_REGION {
+                    width: 0,
+                    height: 0,
+                    depth: 1,
+                },
+            ),
+            (
+                "all_nonzero",
+                D3D12_MIP_REGION {
+                    width: 0x1234_5678,
+                    height: 0x9abc_def0,
+                    depth: 0x1357_2468,
+                },
+            ),
+        ];
+        let base_tex_desc1 = D3D12_RESOURCE_DESC1::from_prefix(desc);
+        let base_buf_desc1 = D3D12_RESOURCE_DESC1::from_prefix(valid_buffer_desc());
+        for (label, region) in nonzero_regions {
+            let tex_desc1 = D3D12_RESOURCE_DESC1 {
+                sampler_feedback_mip_region: region,
+                ..base_tex_desc1
+            };
+            let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+            let hr = call_slot127_raw(
+                dev_ptr,
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc1,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut out,
+            );
+            assert_eq!(hr, E_NOTIMPL, "texture {label} must return E_NOTIMPL");
+            assert!(out.is_null(), "texture {label} must zero out pointer");
+
+            // Capability probe with nonzero tail must return E_NOTIMPL, never S_FALSE.
+            let probe_hr = call_slot127_raw(
+                dev_ptr,
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc1,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                0x1usize as *const GUID,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(
+                probe_hr, E_NOTIMPL,
+                "texture probe {label} must return E_NOTIMPL"
+            );
+
+            // Buffer DESC1 with nonzero tail also returns E_NOTIMPL with zero host/VA mutations.
+            let buf_desc1 = D3D12_RESOURCE_DESC1 {
+                sampler_feedback_mip_region: region,
+                ..base_buf_desc1
+            };
+            let mut buf_out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+            let buf_hr = call_slot127_raw(
+                dev_ptr,
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc1,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut buf_out,
+            );
+            assert_eq!(buf_hr, E_NOTIMPL, "buffer {label} must return E_NOTIMPL");
+            assert!(buf_out.is_null(), "buffer {label} must zero out pointer");
+        }
+        assert_eq!(host.created_textures.lock().unwrap().len(), 1);
+        assert!(host.created_buffers.lock().unwrap().is_empty());
+        assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
+        assert!(dev.state.buffer_addrs.resolve(0x1000_0000).is_none());
+
+        // Real DXGI sampler-feedback opaque formats (189 / 190) with a nonzero tail return
+        // E_NOTIMPL (consistent with sampler_feedback_tier == 0 and public slot 76).
+        for feedback_format in [189u32, 190u32] {
+            let feedback_desc1 = D3D12_RESOURCE_DESC1 {
+                sampler_feedback_mip_region: D3D12_MIP_REGION {
+                    width: 4,
+                    height: 4,
+                    depth: 1,
+                },
+                ..D3D12_RESOURCE_DESC1::texture_2d(
+                    feedback_format,
+                    64,
+                    64,
+                    D3D12_RESOURCE_FLAG_NONE,
+                )
+            };
+            let mut fb_out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+            let hr = call_slot127_raw(
+                dev_ptr,
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &feedback_desc1,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut fb_out,
+            );
+            assert_eq!(hr, E_NOTIMPL);
+            assert!(fb_out.is_null());
+        }
+        assert_eq!(host.created_textures.lock().unwrap().len(), 1);
+
+        // Trace line never exposes tail bytes or field names on refusal.
+        let nonzero_desc1 = D3D12_RESOURCE_DESC1 {
+            sampler_feedback_mip_region: D3D12_MIP_REGION {
+                width: 0x1234_5678,
+                height: 0x9abc_def0,
+                depth: 0x1357_2468,
+            },
+            ..base_tex_desc1
+        };
         let trace_line = format_xbox_create_committed_resource3_trace(
             dev_ptr,
             Some(hp),
             D3D12_HEAP_FLAG_NONE,
-            Some(desc1.prefix()),
+            Some(nonzero_desc1.prefix()),
             D3D12_BARRIER_LAYOUT_COMMON,
             false,
             false,
             0,
             None,
             false,
-            "texture",
-            S_OK,
+            "none",
+            E_NOTIMPL,
         );
         assert!(!trace_line.contains("mipRegion"));
         assert!(!trace_line.contains("tail"));
         assert!(!trace_line.contains("305419896"));
+        assert!(!trace_line.contains("9abc"));
+        assert!(trace_line.ends_with("-> hr=0x80004001 (E_NOTIMPL)"));
 
-        // Exact 56-byte D3D12_RESOURCE_DESC prefix placed at the end of a tightly sized
-        // allocation; bytes 52..55 (padding in DESC) and following guard bytes are arbitrary
-        // and must not be read or interpreted.
-        let mut guarded = GuardedPrefixDesc {
-            bytes: [0u8; 56],
-            guard: [0xCCu8; 16],
-        };
-        // SAFETY: Copy the 52-byte common prefix of a valid descriptor into the storage.
-        let prefix_bytes = unsafe {
-            std::slice::from_raw_parts((&desc as *const D3D12_RESOURCE_DESC).cast::<u8>(), 52)
-        };
-        guarded.bytes[..52].copy_from_slice(prefix_bytes);
-        guarded.bytes[52..56].copy_from_slice(&[0xA5, 0x5A, 0xFF, 0x00]);
+        // Misaligned 64-byte DESC1 with zero tail succeeds via unaligned loads.
+        let mut misaligned_zero = [0u8; 80];
+        // SAFETY: Copy the 64-byte zero-tail DESC1 into an unaligned offset within storage.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&base_tex_desc1 as *const D3D12_RESOURCE_DESC1).cast::<u8>(),
+                misaligned_zero.as_mut_ptr().add(1),
+                size_of::<D3D12_RESOURCE_DESC1>(),
+            );
+        }
+        let misaligned_zero_ptr =
+            unsafe { misaligned_zero.as_ptr().add(1) }.cast::<D3D12_RESOURCE_DESC1>();
         let mut out2: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
-        let hr = call_slot127(
+        let hr = call_slot127_raw(
             dev_ptr,
             &hp,
             D3D12_HEAP_FLAG_NONE,
-            guarded.bytes.as_ptr().cast::<D3D12_RESOURCE_DESC>(),
+            misaligned_zero_ptr,
             D3D12_BARRIER_LAYOUT_COMMON,
             std::ptr::null(),
             std::ptr::null_mut(),
@@ -3116,30 +3272,28 @@ fn slot127_descriptor1_prefix_and_tail_behavior() {
         assert_eq!(hr, S_OK);
         assert!(!out2.is_null());
         assert_eq!(resource_desc(out2), desc);
-        assert_eq!(guarded.guard, [0xCCu8; 16]);
-        assert_eq!(guarded.bytes[52..56], [0xA5, 0x5A, 0xFF, 0x00]);
         assert_eq!(unsafe { com_release(out2) }, 0);
-        assert_eq!(host.created_textures.lock().unwrap().len(), 3);
+        assert_eq!(host.created_textures.lock().unwrap().len(), 2);
         assert!(host.destroyed_textures.lock().unwrap().is_empty());
 
-        // Misaligned 64-byte DESC1 is handled with unaligned field loads.
-        let mut misaligned_storage = [0u8; 80];
-        // SAFETY: Copy the 64-byte DESC1 into an unaligned offset within the storage.
+        // Misaligned 64-byte DESC1 with nonzero tail is refused with E_NOTIMPL and zero host calls.
+        let mut misaligned_nonzero = [0u8; 80];
+        // SAFETY: Copy the 64-byte nonzero-tail DESC1 into an unaligned offset within storage.
         unsafe {
             std::ptr::copy_nonoverlapping(
-                (&desc1 as *const D3D12_RESOURCE_DESC1).cast::<u8>(),
-                misaligned_storage.as_mut_ptr().add(1),
+                (&nonzero_desc1 as *const D3D12_RESOURCE_DESC1).cast::<u8>(),
+                misaligned_nonzero.as_mut_ptr().add(1),
                 size_of::<D3D12_RESOURCE_DESC1>(),
             );
         }
-        let misaligned_desc =
-            unsafe { misaligned_storage.as_ptr().add(1) }.cast::<D3D12_RESOURCE_DESC>();
+        let misaligned_nonzero_ptr =
+            unsafe { misaligned_nonzero.as_ptr().add(1) }.cast::<D3D12_RESOURCE_DESC1>();
         let mut out3: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
-        let hr = call_slot127(
+        let hr = call_slot127_raw(
             dev_ptr,
             &hp,
             D3D12_HEAP_FLAG_NONE,
-            misaligned_desc,
+            misaligned_nonzero_ptr,
             D3D12_BARRIER_LAYOUT_COMMON,
             std::ptr::null(),
             std::ptr::null_mut(),
@@ -3148,14 +3302,12 @@ fn slot127_descriptor1_prefix_and_tail_behavior() {
             &IID_ID3D12RESOURCE,
             &mut out3,
         );
-        assert_eq!(hr, S_OK);
-        assert!(!out3.is_null());
-        assert_eq!(resource_desc(out3), desc);
-        assert_eq!(unsafe { com_release(out3) }, 0);
-        assert_eq!(host.created_textures.lock().unwrap().len(), 4);
-        assert!(host.destroyed_textures.lock().unwrap().is_empty());
+        assert_eq!(hr, E_NOTIMPL);
+        assert!(out3.is_null());
+        assert_eq!(host.created_textures.lock().unwrap().len(), 2);
 
-        // Feedback-style / unknown formats are rejected with E_INVALIDARG and no host call.
+        // Prefix regression: unknown / invalid formats and zero width with zero tail still
+        // return E_INVALIDARG with zero host calls.
         for format in [DXGI_FORMAT_UNKNOWN, 0xFFFFu32] {
             let mut bad = plain_texture_desc();
             bad.format = format;
@@ -3170,15 +3322,14 @@ fn slot127_descriptor1_prefix_and_tail_behavior() {
             assert_eq!(hr, E_INVALIDARG);
             assert!(bad_out.is_null());
         }
-        // Nonzero tail does not override an invalid prefix.
-        let mut bad_desc1 = desc1;
-        bad_desc1.width = 0;
+        let mut bad_zero_tail = base_tex_desc1;
+        bad_zero_tail.width = 0;
         let mut bad_out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
-        let hr = call_slot127(
+        let hr = call_slot127_raw(
             dev_ptr,
             &hp,
             D3D12_HEAP_FLAG_NONE,
-            (&bad_desc1 as *const D3D12_RESOURCE_DESC1).cast::<D3D12_RESOURCE_DESC>(),
+            &bad_zero_tail,
             D3D12_BARRIER_LAYOUT_COMMON,
             std::ptr::null(),
             std::ptr::null_mut(),
@@ -3189,11 +3340,235 @@ fn slot127_descriptor1_prefix_and_tail_behavior() {
         );
         assert_eq!(hr, E_INVALIDARG);
         assert!(bad_out.is_null());
-        assert_eq!(host.created_textures.lock().unwrap().len(), 4);
+        assert_eq!(host.created_textures.lock().unwrap().len(), 2);
         assert!(host.destroyed_textures.lock().unwrap().is_empty());
         assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
     });
-    assert_eq!(host.destroyed_textures.lock().unwrap().len(), 4);
+    assert_eq!(host.destroyed_textures.lock().unwrap().len(), 2);
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn slot127_descriptor1_unreadable_tail_returns_invalidarg_without_fault() {
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_GUARD: u32 = 0x100;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(
+            address: *mut c_void,
+            size: usize,
+            allocation_type: u32,
+            protect: u32,
+        ) -> *mut c_void;
+        fn VirtualProtect(
+            address: *mut c_void,
+            size: usize,
+            new_protect: u32,
+            old_protect: *mut u32,
+        ) -> i32;
+        fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
+    }
+
+    struct TwoPageRegion {
+        ptr: *mut c_void,
+    }
+
+    impl TwoPageRegion {
+        fn new() -> Self {
+            // SAFETY: Allocates two private committed RW pages for bounded probe testing.
+            let ptr = unsafe {
+                VirtualAlloc(
+                    std::ptr::null_mut(),
+                    2 * 4096,
+                    MEM_COMMIT_RESERVE,
+                    PAGE_READWRITE,
+                )
+            };
+            assert!(!ptr.is_null(), "VirtualAlloc failed");
+            Self { ptr }
+        }
+
+        fn base(&self) -> usize {
+            self.ptr as usize
+        }
+
+        fn protect_second_page(&self, protect: u32) {
+            let mut old = 0u32;
+            // SAFETY: Second page belongs to this live two-page allocation.
+            let ok = unsafe {
+                VirtualProtect((self.base() + 4096) as *mut c_void, 4096, protect, &mut old)
+            };
+            assert_ne!(ok, 0, "VirtualProtect failed");
+        }
+    }
+
+    impl Drop for TwoPageRegion {
+        fn drop(&mut self) {
+            // SAFETY: Releases the full allocation returned by `VirtualAlloc`.
+            unsafe {
+                let _ = VirtualFree(self.ptr, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    let (host, dyn_host) = recording_host();
+    with_xbox_device(dyn_host, |dev_ptr, _, _| {
+        let hp = default_heap_props();
+        let desc = plain_texture_desc();
+        let desc1 = D3D12_RESOURCE_DESC1::from_prefix(desc);
+
+        // Both 52-byte and 56-byte prefix placements before PAGE_NOACCESS / PAGE_GUARD
+        // return E_INVALIDARG without faulting, for both real creation and capability probe.
+        for protect in [PAGE_NOACCESS, PAGE_READWRITE | PAGE_GUARD] {
+            for prefix_len in [52usize, 56usize] {
+                let region = TwoPageRegion::new();
+                let desc_addr = region.base() + 4096 - prefix_len;
+                // SAFETY: First page is RW; write only the prefix inside page 1.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        (&desc1 as *const D3D12_RESOURCE_DESC1).cast::<u8>(),
+                        desc_addr as *mut u8,
+                        prefix_len,
+                    );
+                }
+                region.protect_second_page(protect);
+
+                let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+                let hr = call_slot127_raw(
+                    dev_ptr,
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    desc_addr as *const D3D12_RESOURCE_DESC1,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut out,
+                );
+                assert_eq!(
+                    hr, E_INVALIDARG,
+                    "protect={protect:#x} prefix_len={prefix_len} create"
+                );
+                assert!(out.is_null());
+
+                let probe_hr = call_slot127_raw(
+                    dev_ptr,
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    desc_addr as *const D3D12_RESOURCE_DESC1,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    0x1usize as *const GUID,
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(
+                    probe_hr, E_INVALIDARG,
+                    "protect={protect:#x} prefix_len={prefix_len} probe"
+                );
+            }
+        }
+        assert!(host.created_textures.lock().unwrap().is_empty());
+        assert!(host.created_buffers.lock().unwrap().is_empty());
+
+        // Straddling two committed readable pages (RW -> RO): zero tail succeeds; nonzero tail
+        // on the second page returns E_NOTIMPL for both create and probe.
+        let region = TwoPageRegion::new();
+        let desc_addr = region.base() + 4096 - 60;
+        // SAFETY: Both pages are RW; bytes 0..60 sit in page 1 and bytes 60..64 (`depth`) in page 2.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&desc1 as *const D3D12_RESOURCE_DESC1).cast::<u8>(),
+                desc_addr as *mut u8,
+                size_of::<D3D12_RESOURCE_DESC1>(),
+            );
+        }
+        region.protect_second_page(PAGE_READONLY);
+
+        let mut ok_out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        let hr = call_slot127_raw(
+            dev_ptr,
+            &hp,
+            D3D12_HEAP_FLAG_NONE,
+            desc_addr as *const D3D12_RESOURCE_DESC1,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            &IID_ID3D12RESOURCE,
+            &mut ok_out,
+        );
+        assert_eq!(hr, S_OK);
+        assert!(!ok_out.is_null());
+        assert_eq!(resource_desc(ok_out), desc);
+        assert_eq!(unsafe { com_release(ok_out) }, 0);
+        assert_eq!(host.created_textures.lock().unwrap().len(), 1);
+
+        let probe_ok = call_slot127_raw(
+            dev_ptr,
+            &hp,
+            D3D12_HEAP_FLAG_NONE,
+            desc_addr as *const D3D12_RESOURCE_DESC1,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            0x1usize as *const GUID,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(probe_ok, S_FALSE);
+
+        // Write nonzero `depth = 4` into page 2 and verify E_NOTIMPL on create and probe.
+        region.protect_second_page(PAGE_READWRITE);
+        // SAFETY: Second page is RW; bytes `0..4` hold `sampler_feedback_mip_region.depth`.
+        unsafe {
+            std::ptr::write_unaligned((region.base() + 4096) as *mut u32, 4);
+        }
+        let mut refused_out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        let hr = call_slot127_raw(
+            dev_ptr,
+            &hp,
+            D3D12_HEAP_FLAG_NONE,
+            desc_addr as *const D3D12_RESOURCE_DESC1,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            &IID_ID3D12RESOURCE,
+            &mut refused_out,
+        );
+        assert_eq!(hr, E_NOTIMPL);
+        assert!(refused_out.is_null());
+
+        let probe_refused = call_slot127_raw(
+            dev_ptr,
+            &hp,
+            D3D12_HEAP_FLAG_NONE,
+            desc_addr as *const D3D12_RESOURCE_DESC1,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            0x1usize as *const GUID,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(probe_refused, E_NOTIMPL);
+        assert_eq!(host.created_textures.lock().unwrap().len(), 1);
+    });
+    assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -3257,12 +3632,12 @@ fn slot127_validation_output_alignment_and_device_defense() {
         // Null pointer gate: both must be non-null before either is read. The other
         // non-null sentinel pointer must never be dereferenced.
         for (heap_ptr, desc_ptr) in [
-            (std::ptr::null(), 0x1usize as *const D3D12_RESOURCE_DESC),
+            (std::ptr::null(), 0x1usize as *const D3D12_RESOURCE_DESC1),
             (0x1usize as *const D3D12_HEAP_PROPERTIES, std::ptr::null()),
             (std::ptr::null(), std::ptr::null()),
         ] {
             let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
-            let hr = call_slot127(
+            let hr = call_slot127_raw(
                 dev_ptr,
                 heap_ptr,
                 D3D12_HEAP_FLAG_ALLOW_DISPLAY,
@@ -4744,14 +5119,14 @@ fn slot127_scalar_words_truncate_to_low_32_bits() {
     let (host, dyn_host) = recording_host();
     with_xbox_device(dyn_host, |dev_ptr, f127, _| {
         let hp = default_heap_props();
-        let desc = valid_display_desc();
+        let desc1 = D3D12_RESOURCE_DESC1::from_prefix(valid_display_desc());
         let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
         let hr = unsafe {
             f127(
                 dev_ptr,
                 (&hp as *const D3D12_HEAP_PROPERTIES) as usize,
                 0xFFFF_FFFF_0000_0008usize,
-                (&desc as *const D3D12_RESOURCE_DESC) as usize,
+                (&desc1 as *const D3D12_RESOURCE_DESC1) as usize,
                 0x1234_5678_0000_0000usize,
                 0,
                 0,
@@ -4983,14 +5358,14 @@ fn slot127_trace_child_mode() {
     let dev_ptr = create_xbox_device_ptr(&ctx);
     let f127 = slot127_fn(dev_ptr);
     let hp = default_heap_props();
-    let desc = valid_display_desc();
+    let desc1 = D3D12_RESOURCE_DESC1::from_prefix(valid_display_desc());
     // One valid capability probe first, then 70 invalid-device calls exercising early refusal.
     let probe_hr = unsafe {
         f127(
             dev_ptr,
             (&hp as *const D3D12_HEAP_PROPERTIES) as usize,
             D3D12_HEAP_FLAG_ALLOW_DISPLAY as usize,
-            (&desc as *const D3D12_RESOURCE_DESC) as usize,
+            (&desc1 as *const D3D12_RESOURCE_DESC1) as usize,
             D3D12_BARRIER_LAYOUT_COMMON as usize,
             0,
             0,

@@ -46,12 +46,13 @@ use nyxia_d3d12::types::{
     D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS,
     D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
     D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_ALLOCATION_INFO,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES,
-    DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
-    d3d12_committed_resource_footprint, d3d12_guest_committed_resource_attributes, dxgi_to_format,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATES, DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC, d3d12_committed_resource_footprint,
+    d3d12_guest_committed_resource_attributes, dxgi_to_format,
 };
 use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
@@ -955,13 +956,14 @@ fn call_slot127(
     layout: D3D12_BARRIER_LAYOUT,
     riid: Option<&GUID>,
 ) -> (HRESULT, *mut c_void) {
+    let desc1 = D3D12_RESOURCE_DESC1::from_prefix(*desc);
     let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
     let hr = unsafe {
         slot127_fn(dev_ptr)(
             dev_ptr,
             hp as *const D3D12_HEAP_PROPERTIES as usize,
             heap_flags as usize,
-            desc as *const D3D12_RESOURCE_DESC as usize,
+            &desc1 as *const D3D12_RESOURCE_DESC1 as usize,
             layout as usize,
             0,
             0,
@@ -1318,13 +1320,14 @@ fn check_both_origins_invalid_and_probe_do_not_allocate() {
 
         if xbox {
             // Capability probe (ppvResource == null) returns S_FALSE without allocator/host work.
+            let desc1 = D3D12_RESOURCE_DESC1::from_prefix(desc);
             let layout = D3D12_BARRIER_LAYOUT_UNDEFINED;
             let hr = unsafe {
                 slot127_fn(dev_ptr)(
                     dev_ptr,
                     &hp as *const D3D12_HEAP_PROPERTIES as usize,
                     D3D12_HEAP_FLAG_NONE as usize,
-                    &desc as *const D3D12_RESOURCE_DESC as usize,
+                    &desc1 as *const D3D12_RESOURCE_DESC1 as usize,
                     layout as usize,
                     0,
                     0,

@@ -9,9 +9,11 @@
 
 use std::mem::{offset_of, size_of};
 
-use crate::com::{E_INVALIDARG, HRESULT};
+use crate::com::{E_INVALIDARG, E_NOTIMPL, HRESULT};
 use crate::heap::{DESCRIPTOR_HANDLE_INCREMENT, MAX_DESCRIPTOR_HEAP_DESCRIPTORS};
-use crate::types::D3D12_DESCRIPTOR_HEAP_DESC;
+use crate::types::{
+    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_MIP_REGION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+};
 
 /// Synthetic 16-byte extended placement pair following the public heap descriptor.
 ///
@@ -35,6 +37,9 @@ pub(crate) struct PlacementBacking {
     pub byte_len: usize,
 }
 
+const DESC1_TAIL_OFFSET: usize = offset_of!(D3D12_RESOURCE_DESC1, sampler_feedback_mip_region);
+const DESC1_TAIL_LEN: usize = size_of::<D3D12_MIP_REGION>();
+
 const _: () = {
     assert!(size_of::<D3D12_DESCRIPTOR_HEAP_DESC>() == 16);
     assert!(offset_of!(D3D12_DESCRIPTOR_HEAP_DESC, ty) == 0);
@@ -44,7 +49,66 @@ const _: () = {
     assert!(size_of::<DescriptorPlacementExtension>() == 16);
     assert!(offset_of!(DescriptorPlacementExtension, address) == 0);
     assert!(offset_of!(DescriptorPlacementExtension, size) == 8);
+    assert!(size_of::<D3D12_MIP_REGION>() == 12);
+    assert!(offset_of!(D3D12_MIP_REGION, width) == 0);
+    assert!(offset_of!(D3D12_MIP_REGION, height) == 4);
+    assert!(offset_of!(D3D12_MIP_REGION, depth) == 8);
+    assert!(size_of::<D3D12_RESOURCE_DESC1>() == 64);
+    assert!(DESC1_TAIL_OFFSET == 52);
+    assert!(DESC1_TAIL_LEN == 12);
+    assert!(DESC1_TAIL_OFFSET + DESC1_TAIL_LEN == size_of::<D3D12_RESOURCE_DESC1>());
 };
+
+/// Classification of the 12-byte `D3D12_RESOURCE_DESC1::SamplerFeedbackMipRegion` tail
+/// at byte offsets `52..64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Desc1SamplerFeedbackTail {
+    /// All three mip-region fields (`width`, `height`, `depth`) are zero.
+    Zero,
+    /// At least one mip-region field is nonzero (unsupported sampler-feedback request).
+    NonZero,
+    /// The tail range `[p_desc + 52, p_desc + 64)` could not be read (ABI violation).
+    Unreadable,
+}
+
+/// Decode the 12 little-endian bytes of `D3D12_MIP_REGION` (`width`, `height`, `depth`).
+#[must_use]
+pub(crate) const fn decode_desc1_sampler_feedback_tail(bytes: [u8; 12]) -> D3D12_MIP_REGION {
+    D3D12_MIP_REGION {
+        width: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        height: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        depth: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+    }
+}
+
+/// Classify an optional copied `D3D12_MIP_REGION` tail into zero, nonzero, or unreadable.
+#[must_use]
+pub(crate) const fn classify_desc1_sampler_feedback_tail_status(
+    tail: Option<D3D12_MIP_REGION>,
+) -> Desc1SamplerFeedbackTail {
+    match tail {
+        None => Desc1SamplerFeedbackTail::Unreadable,
+        Some(region) if region.width == 0 && region.height == 0 && region.depth == 0 => {
+            Desc1SamplerFeedbackTail::Zero
+        }
+        Some(_) => Desc1SamplerFeedbackTail::NonZero,
+    }
+}
+
+/// Classify an optional copied `D3D12_MIP_REGION` tail into its slot-127 `HRESULT` result:
+/// `Ok(())` for all-zero, `Err(E_NOTIMPL)` for any nonzero field, and `Err(E_INVALIDARG)`
+/// when the 12-byte tail could not be read.
+#[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const fn classify_desc1_sampler_feedback_tail(
+    tail: Option<D3D12_MIP_REGION>,
+) -> Result<(), HRESULT> {
+    match classify_desc1_sampler_feedback_tail_status(tail) {
+        Desc1SamplerFeedbackTail::Zero => Ok(()),
+        Desc1SamplerFeedbackTail::NonZero => Err(E_NOTIMPL),
+        Desc1SamplerFeedbackTail::Unreadable => Err(E_INVALIDARG),
+    }
+}
 
 /// Public WinNT `MEM_COMMIT` memory state.
 const MEM_COMMIT: u32 = 0x1000;
@@ -321,6 +385,36 @@ mod platform {
         })
     }
 
+    /// Probe `[addr, addr + N)` through `VirtualQuery` + bounded `ReadProcessMemory` and copy
+    /// the bytes into local stack storage; any overflow, null address, non-committed/non-readable/
+    /// guard region, or short read returns `None`.
+    fn read_readable_bytes<const N: usize>(addr: usize) -> Option<[u8; N]> {
+        if addr == 0 || N == 0 {
+            return None;
+        }
+        if !range_has_access(addr, N, ProbeAccess::Read, query_region) {
+            return None;
+        }
+        let mut bytes = [0u8; N];
+        let mut read = 0usize;
+        // SAFETY: The range walk confirmed all `N` bytes are committed/readable/non-guard.
+        // `ReadProcessMemory` copies into local storage and reports failure/short reads
+        // instead of faulting on a concurrent unmap between query and copy.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                addr as *const c_void,
+                bytes.as_mut_ptr().cast::<c_void>(),
+                N,
+                &mut read,
+            )
+        };
+        if ok == 0 || read != N {
+            return None;
+        }
+        Some(bytes)
+    }
+
     /// Probe `desc + 16` through `VirtualQuery` + bounded `ReadProcessMemory` and decode the
     /// little-endian 16-byte placement extension; any failure returns `None`.
     pub(crate) fn read_placement_extension(
@@ -330,30 +424,28 @@ mod platform {
             return None;
         }
         let ext_addr = (desc as usize).checked_add(size_of::<D3D12_DESCRIPTOR_HEAP_DESC>())?;
-        let ext_len = size_of::<DescriptorPlacementExtension>();
-        if !range_has_access(ext_addr, ext_len, ProbeAccess::Read, query_region) {
-            return None;
-        }
-        let mut bytes = [0u8; 16];
-        let mut read = 0usize;
-        // SAFETY: The range walk confirmed all 16 bytes are committed/readable/non-guard.
-        // `ReadProcessMemory` copies into local storage and reports failure/short reads
-        // instead of faulting on a concurrent unmap between query and copy.
-        let ok = unsafe {
-            ReadProcessMemory(
-                GetCurrentProcess(),
-                ext_addr as *const c_void,
-                bytes.as_mut_ptr().cast::<c_void>(),
-                ext_len,
-                &mut read,
-            )
-        };
-        if ok == 0 || read != ext_len {
-            return None;
-        }
+        let bytes = read_readable_bytes::<16>(ext_addr)?;
         let address = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
         let size = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
         Some(DescriptorPlacementExtension { address, size })
+    }
+
+    /// Probe `p_desc + 52` through `VirtualQuery` + bounded `ReadProcessMemory` and decode the
+    /// 12-byte `D3D12_RESOURCE_DESC1::SamplerFeedbackMipRegion` tail; any failure returns `None`.
+    ///
+    /// # Safety
+    /// On Windows x86-64 this never performs a raw dereference of `p_desc`; the `unsafe`
+    /// qualifier matches the non-Windows fallback signature under the confirmed 64-byte
+    /// `D3D12_RESOURCE_DESC1` contract.
+    pub(crate) unsafe fn read_desc1_sampler_feedback_tail(
+        p_desc: *const D3D12_RESOURCE_DESC,
+    ) -> Option<D3D12_MIP_REGION> {
+        if p_desc.is_null() {
+            return None;
+        }
+        let tail_addr = (p_desc as usize).checked_add(DESC1_TAIL_OFFSET)?;
+        let bytes = read_readable_bytes::<DESC1_TAIL_LEN>(tail_addr)?;
+        Some(decode_desc1_sampler_feedback_tail(bytes))
     }
 
     /// Validate that the entire placement range is committed CPU-writable memory.
@@ -375,13 +467,35 @@ mod platform {
         None
     }
 
+    /// Off Windows x86-64, copy the 12-byte `D3D12_RESOURCE_DESC1::SamplerFeedbackMipRegion`
+    /// tail with checked offset/length arithmetic under the confirmed 64-byte `DESC1` ABI.
+    ///
+    /// # Safety
+    /// When `p_desc` is non-null and `p_desc + 52..64` does not overflow `usize`, `p_desc`
+    /// must point to readable 64-byte `D3D12_RESOURCE_DESC1` storage.
+    pub(crate) unsafe fn read_desc1_sampler_feedback_tail(
+        p_desc: *const D3D12_RESOURCE_DESC,
+    ) -> Option<D3D12_MIP_REGION> {
+        if p_desc.is_null() {
+            return None;
+        }
+        let tail_addr = (p_desc as usize).checked_add(DESC1_TAIL_OFFSET)?;
+        tail_addr.checked_add(DESC1_TAIL_LEN)?;
+        // SAFETY: Caller guarantees `p_desc` points to readable 64-byte `D3D12_RESOURCE_DESC1`
+        // storage under the confirmed `CreateCommittedResource3` ABI on non-Windows targets.
+        let bytes = unsafe { std::ptr::read_unaligned(tail_addr as *const [u8; DESC1_TAIL_LEN]) };
+        Some(decode_desc1_sampler_feedback_tail(bytes))
+    }
+
     /// Off Windows x86-64 explicit placement ranges are never accepted by production code.
     pub(crate) fn validate_placement_range(_address: usize, _byte_len: usize) -> bool {
         false
     }
 }
 
-pub(crate) use platform::{read_placement_extension, validate_placement_range};
+pub(crate) use platform::{
+    read_desc1_sampler_feedback_tail, read_placement_extension, validate_placement_range,
+};
 
 #[cfg(test)]
 mod tests {
@@ -830,6 +944,130 @@ mod tests {
         assert!(last < backing.address + backing.byte_len);
     }
 
+    #[test]
+    fn desc1_sampler_feedback_tail_decode_and_classify_matrix() {
+        assert_eq!(
+            decode_desc1_sampler_feedback_tail([0u8; 12]),
+            D3D12_MIP_REGION {
+                width: 0,
+                height: 0,
+                depth: 0,
+            }
+        );
+        assert_eq!(
+            decode_desc1_sampler_feedback_tail([
+                0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x68, 0x24, 0x57, 0x13,
+            ]),
+            D3D12_MIP_REGION {
+                width: 0x1234_5678,
+                height: 0x9abc_def0,
+                depth: 0x1357_2468,
+            }
+        );
+
+        // Unreadable tail -> ABI violation (`E_INVALIDARG`).
+        assert_eq!(
+            classify_desc1_sampler_feedback_tail_status(None),
+            Desc1SamplerFeedbackTail::Unreadable
+        );
+        assert_eq!(
+            classify_desc1_sampler_feedback_tail(None),
+            Err(E_INVALIDARG)
+        );
+
+        // Zero tail -> accepted (`Ok(())`).
+        let zero = D3D12_MIP_REGION::default();
+        assert_eq!(
+            classify_desc1_sampler_feedback_tail_status(Some(zero)),
+            Desc1SamplerFeedbackTail::Zero
+        );
+        assert_eq!(classify_desc1_sampler_feedback_tail(Some(zero)), Ok(()));
+
+        // Any nonzero field -> unsupported sampler-feedback feature (`E_NOTIMPL`).
+        for region in [
+            D3D12_MIP_REGION {
+                width: 1,
+                height: 0,
+                depth: 0,
+            },
+            D3D12_MIP_REGION {
+                width: 0,
+                height: 1,
+                depth: 0,
+            },
+            D3D12_MIP_REGION {
+                width: 0,
+                height: 0,
+                depth: 1,
+            },
+            D3D12_MIP_REGION {
+                width: 4,
+                height: 4,
+                depth: 1,
+            },
+            D3D12_MIP_REGION {
+                width: u32::MAX,
+                height: u32::MAX,
+                depth: u32::MAX,
+            },
+        ] {
+            assert_eq!(
+                classify_desc1_sampler_feedback_tail_status(Some(region)),
+                Desc1SamplerFeedbackTail::NonZero,
+                "region {region:?}"
+            );
+            assert_eq!(
+                classify_desc1_sampler_feedback_tail(Some(region)),
+                Err(E_NOTIMPL),
+                "region {region:?}"
+            );
+        }
+
+        // Null and overflowing descriptor pointers always return `None`.
+        // SAFETY: Null and overflowing addresses return `None` before any read.
+        unsafe {
+            assert_eq!(read_desc1_sampler_feedback_tail(std::ptr::null()), None);
+            assert_eq!(
+                read_desc1_sampler_feedback_tail((usize::MAX - 51) as *const D3D12_RESOURCE_DESC),
+                None
+            );
+            assert_eq!(
+                read_desc1_sampler_feedback_tail((usize::MAX - 60) as *const D3D12_RESOURCE_DESC),
+                None
+            );
+        }
+
+        // Valid stack DESC1 reads both zero and nonzero tails across platforms.
+        let zero_desc1 = D3D12_RESOURCE_DESC1::buffer(64, 0);
+        let nonzero_desc1 = D3D12_RESOURCE_DESC1 {
+            sampler_feedback_mip_region: D3D12_MIP_REGION {
+                width: 8,
+                height: 16,
+                depth: 2,
+            },
+            ..zero_desc1
+        };
+        // SAFETY: Both pointers refer to live 64-byte `D3D12_RESOURCE_DESC1` stack values.
+        unsafe {
+            assert_eq!(
+                read_desc1_sampler_feedback_tail(
+                    (&zero_desc1 as *const D3D12_RESOURCE_DESC1).cast::<D3D12_RESOURCE_DESC>()
+                ),
+                Some(D3D12_MIP_REGION::default())
+            );
+            assert_eq!(
+                read_desc1_sampler_feedback_tail(
+                    (&nonzero_desc1 as *const D3D12_RESOURCE_DESC1).cast::<D3D12_RESOURCE_DESC>()
+                ),
+                Some(D3D12_MIP_REGION {
+                    width: 8,
+                    height: 16,
+                    depth: 2,
+                })
+            );
+        }
+    }
+
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     #[test]
     fn non_windows_platform_stubs_are_absent_and_false() {
@@ -1045,6 +1283,99 @@ mod tests {
             assert_ne!(ok, 0);
             assert!(validate_placement_range(base, 0x80));
             assert!(!validate_placement_range(base + 4096 - 0x40, 0x80));
+        }
+
+        #[test]
+        fn real_desc1_tail_probe_handles_unreadable_guard_and_straddling_pages() {
+            let zero_desc1 = D3D12_RESOURCE_DESC1::buffer(0x1000, 0);
+            let nonzero_desc1 = D3D12_RESOURCE_DESC1 {
+                sampler_feedback_mip_region: D3D12_MIP_REGION {
+                    width: 4,
+                    height: 8,
+                    depth: 16,
+                },
+                ..zero_desc1
+            };
+
+            // Unreadable or guarded second page: both 52-byte and 56-byte prefix placements
+            // before the page boundary return `None` without faulting.
+            for protect in [PAGE_NOACCESS, PAGE_READWRITE | PAGE_GUARD] {
+                for prefix_len in [52usize, 56usize] {
+                    let region = VirtualRegion::new(2 * 4096);
+                    let base = region.base();
+                    let desc_addr = base + 4096 - prefix_len;
+                    // SAFETY: First page is committed RW; write only the prefix inside page 1.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (&zero_desc1 as *const D3D12_RESOURCE_DESC1).cast::<u8>(),
+                            desc_addr as *mut u8,
+                            prefix_len,
+                        );
+                    }
+                    let mut old = 0u32;
+                    // SAFETY: Second page belongs to the live allocation.
+                    let ok = unsafe {
+                        VirtualProtect((base + 4096) as *mut c_void, 4096, protect, &mut old)
+                    };
+                    assert_ne!(ok, 0);
+                    // SAFETY: Windows probe validates readability without raw dereference.
+                    let tail = unsafe {
+                        read_desc1_sampler_feedback_tail(desc_addr as *const D3D12_RESOURCE_DESC)
+                    };
+                    assert_eq!(
+                        tail, None,
+                        "protect={protect:#x} prefix_len={prefix_len} must return None"
+                    );
+                    assert_eq!(
+                        classify_desc1_sampler_feedback_tail(tail),
+                        Err(E_INVALIDARG)
+                    );
+                }
+            }
+
+            // Straddling across two committed readable pages (RW -> RO) reads accurately.
+            let region = VirtualRegion::new(2 * 4096);
+            let base = region.base();
+            let desc_addr = base + 4096 - 60;
+            // SAFETY: Both pages are committed RW; 64 bytes starting at `page1_end - 60` span
+            // bytes `0..60` in page 1 and bytes `60..64` (`depth`) in page 2.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&nonzero_desc1 as *const D3D12_RESOURCE_DESC1).cast::<u8>(),
+                    desc_addr as *mut u8,
+                    size_of::<D3D12_RESOURCE_DESC1>(),
+                );
+            }
+            let mut old = 0u32;
+            // SAFETY: Second page belongs to the live allocation.
+            let ok = unsafe {
+                VirtualProtect((base + 4096) as *mut c_void, 4096, PAGE_READONLY, &mut old)
+            };
+            assert_ne!(ok, 0);
+            // SAFETY: Both pages are committed and readable.
+            let tail = unsafe {
+                read_desc1_sampler_feedback_tail(desc_addr as *const D3D12_RESOURCE_DESC)
+            };
+            assert_eq!(
+                tail,
+                Some(D3D12_MIP_REGION {
+                    width: 4,
+                    height: 8,
+                    depth: 16,
+                })
+            );
+            assert_eq!(classify_desc1_sampler_feedback_tail(tail), Err(E_NOTIMPL));
+
+            // Released/free address returns `None` without faulting.
+            let freed_addr = {
+                let temp = VirtualRegion::new(4096);
+                temp.base()
+            };
+            // SAFETY: Windows probe checks `VirtualQuery` before `ReadProcessMemory`.
+            let tail = unsafe {
+                read_desc1_sampler_feedback_tail(freed_addr as *const D3D12_RESOURCE_DESC)
+            };
+            assert_eq!(tail, None);
         }
     }
 }
