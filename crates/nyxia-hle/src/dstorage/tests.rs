@@ -4203,3 +4203,64 @@ fn zlib_decompress_reusable_scratch_edge_cases_and_throughput_benchmark() {
         old_dur.as_secs_f64() / new_dur.as_secs_f64().max(1e-9),
     );
 }
+
+#[test]
+fn xbox_async_concurrent_submit_and_close_never_drops_or_hangs() {
+    let _tlock = lock_and_reset_telemetry_for_test();
+    let src = [0xABu8; 64];
+
+    for _ in 0..64 {
+        let queue_ptr = make_test_queue(QueueFlavor::Xbox);
+        let status_ptr = make_test_status_array(1);
+        let mut dst = [0u8; 64];
+        let req = DStorageRequestXbox {
+            options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+            destination: DStorageRequestDestinationXbox {
+                destination: dst.as_mut_ptr() as *mut c_void,
+            },
+            destination_size: 64,
+            source: DStorageRequestSourceXbox {
+                source: src.as_ptr() as *const c_void,
+            },
+            source_size: 64,
+            intermediate_size: 0,
+            cancellation_tag: 0x55,
+            name: std::ptr::null(),
+        };
+        unsafe {
+            queue_enqueue_request_xbox(queue_ptr, &req);
+            queue_enqueue_status(queue_ptr, status_ptr, 0);
+        }
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b_close = Arc::clone(&barrier);
+        let q_addr = queue_ptr as usize;
+        let closer = std::thread::spawn(move || {
+            b_close.wait();
+            // SAFETY: `queue_ptr` stays alive until after both threads finish.
+            unsafe { queue_close(q_addr as *mut c_void) };
+        });
+
+        barrier.wait();
+        // SAFETY: `queue_ptr` is live; races `queue_close` on the sibling thread.
+        unsafe { queue_submit(queue_ptr) };
+        closer.join().unwrap();
+
+        // After both `Submit` and `Close` return, either:
+        // - `Submit` won `submit_lock` -> batch ran to completion (`is_complete == true`, `dst == src`), OR
+        // - `Close` won `submit_lock` -> unsubmitted pending op was cleanly cancelled (`is_complete == false`, `dst == [0; 64]`).
+        // It must NEVER half-execute (`dst == src` with `is_complete == false`, or vice versa).
+        let complete = unsafe { status_is_complete(status_ptr, 0) };
+        if complete {
+            assert_eq!(unsafe { status_get_hresult(status_ptr, 0) }, S_OK);
+            assert_eq!(dst, src);
+        } else {
+            assert_eq!(dst, [0u8; 64]);
+        }
+
+        unsafe {
+            assert_eq!(queue_release(queue_ptr), 0);
+            assert_eq!(status_release(status_ptr), 0);
+        }
+    }
+}

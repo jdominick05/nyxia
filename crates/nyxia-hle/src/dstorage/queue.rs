@@ -505,15 +505,18 @@ impl DStorageQueueObject {
         }
     }
 
-    fn submit_batch_async(&self, batch: SubmittedBatch) {
+    /// Push `batch` onto the per-queue FIFO background worker.
+    ///
+    /// Returns `Some(batch)` only when thread spawning failed on an open queue so the caller
+    /// can execute it inline after releasing `submit_lock`.
+    fn submit_batch_async(&self, batch: SubmittedBatch) -> Option<SubmittedBatch> {
         if !self.ensure_async_worker_started() {
             if self.closed.load(Ordering::Acquire) {
                 drop(batch);
-            } else {
-                // Thread spawn failed (OS resource exhaustion): execute inline as fallback.
-                execute_submitted_batch(batch, &self.error_state);
+                return None;
             }
-            return;
+            // Thread spawn failed (OS resource exhaustion): caller executes inline as fallback.
+            return Some(batch);
         }
         let rejected = {
             let mut state = self
@@ -534,6 +537,34 @@ impl DStorageQueueObject {
             }
         };
         drop(rejected);
+        None
+    }
+
+    /// Close the queue under `submit_lock` so no racing `Submit()` can be caught between
+    /// draining `pending` and pushing into `executor.state.batches`, then drain and join
+    /// all already-submitted batches.
+    fn close_and_drain(&self) {
+        let drained = {
+            let _submit_guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let drained = {
+                let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                self.closed.store(true, Ordering::Release);
+                std::mem::take(&mut *guard)
+            };
+            {
+                let mut state = self
+                    .executor
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                state.shutting_down = true;
+                self.executor.cv.notify_all();
+            }
+            drained
+        };
+        // Drop unsubmitted ops (releasing any COM refs) outside all queue locks.
+        drop(drained);
+        self.drain_and_stop();
     }
 
     fn drain_and_stop(&self) {
@@ -583,13 +614,7 @@ impl DStorageQueueObject {
 
 impl Drop for DStorageQueueObject {
     fn drop(&mut self) {
-        let drained = {
-            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            self.closed.store(true, Ordering::Release);
-            std::mem::take(&mut *guard)
-        };
-        drop(drained);
-        self.drain_and_stop();
+        self.close_and_drain();
     }
 }
 
@@ -1327,13 +1352,7 @@ pub(super) unsafe extern "win64" fn queue_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
     let prev = obj.refcount.fetch_sub(1, Ordering::AcqRel);
     if prev == 1 {
-        let drained = {
-            let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
-            obj.closed.store(true, Ordering::Release);
-            std::mem::take(&mut *guard)
-        };
-        drop(drained);
-        obj.drain_and_stop();
+        obj.close_and_drain();
         unsafe {
             drop(Box::from_raw(this as *mut DStorageQueueObject));
         }
@@ -1800,51 +1819,52 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
     if obj.closed.load(Ordering::Acquire) {
         return;
     }
-    let _submit_guard = obj.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut ops = {
-        let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if obj.closed.load(Ordering::Acquire) {
+    let inline_batch = {
+        let _submit_guard = obj.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ops = {
+            let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if obj.closed.load(Ordering::Acquire) {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        let this_addr = this as usize;
+        if ops.is_empty() {
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "IDStorageQueue::Submit(this={this_addr:#x}, ops=0, ok=0, fail=0, first_hr=0x0)"
+                ));
+            }
             return;
         }
-        std::mem::take(&mut *guard)
+        // Refresh deferred physical-page arrays on the calling thread before returning from async
+        // `Submit()` so background workers never dereference potentially short-lived caller pointers.
+        for op in &mut ops {
+            if let QueuedOp::RequestXbox(req) = op {
+                refresh_request_physical_pages_at_submit(req);
+            }
+        }
+        let op_count = ops.len();
+        let batch = SubmittedBatch {
+            this_addr,
+            ops,
+            op_count,
+            parent_ctx: KernelContext::current(),
+            submit_started: std::time::Instant::now(),
+        };
+        match obj.flavor {
+            // Xbox `IDStorageQueueX` / `X1` / `X2` executes submitted batches asynchronously in
+            // strict FIFO order on a per-queue background drain worker (fanning each contiguous
+            // request segment across the shared parallel worker pool) so `Submit()` returns
+            // immediately to the calling guest streaming thread.
+            QueueFlavor::Xbox | QueueFlavor::Xbox1 => obj.submit_batch_async(batch),
+            // Windows `IDStorageQueue` stays synchronous for existing diagnostic/bench callers that
+            // check `IsComplete` immediately after `Submit()` without polling.
+            QueueFlavor::Windows => Some(batch),
+        }
     };
-    let this_addr = this as usize;
-    if ops.is_empty() {
-        if crate::trace::hle_trace_stderr_enabled() {
-            crate::trace::record_hle_call(format!(
-                "IDStorageQueue::Submit(this={this_addr:#x}, ops=0, ok=0, fail=0, first_hr=0x0)"
-            ));
-        }
-        return;
-    }
-    // Refresh deferred physical-page arrays on the calling thread before returning from async
-    // `Submit()` so background workers never dereference potentially short-lived caller pointers.
-    for op in &mut ops {
-        if let QueuedOp::RequestXbox(req) = op {
-            refresh_request_physical_pages_at_submit(req);
-        }
-    }
-    let op_count = ops.len();
-    let batch = SubmittedBatch {
-        this_addr,
-        ops,
-        op_count,
-        parent_ctx: KernelContext::current(),
-        submit_started: std::time::Instant::now(),
-    };
-    match obj.flavor {
-        // Xbox `IDStorageQueueX` / `X1` / `X2` executes submitted batches asynchronously in
-        // strict FIFO order on a per-queue background drain worker (fanning each contiguous
-        // request segment across the shared parallel worker pool) so `Submit()` returns
-        // immediately to the calling guest streaming thread.
-        QueueFlavor::Xbox | QueueFlavor::Xbox1 => {
-            obj.submit_batch_async(batch);
-        }
-        // Windows `IDStorageQueue` stays synchronous for existing diagnostic/bench callers that
-        // check `IsComplete` immediately after `Submit()` without polling.
-        QueueFlavor::Windows => {
-            execute_submitted_batch(batch, &obj.error_state);
-        }
+    if let Some(batch) = inline_batch {
+        execute_submitted_batch(batch, &obj.error_state);
     }
 }
 }
@@ -1913,13 +1933,7 @@ pub(super) unsafe extern "win64" fn queue_close(this: *mut c_void) {
         crate::trace::record_hle_call(format!("IDStorageQueue::Close(this={:#x})", this as usize));
     }
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
-    let drained = {
-        let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
-        obj.closed.store(true, Ordering::Release);
-        std::mem::take(&mut *guard)
-    };
-    drop(drained);
-    obj.drain_and_stop();
+    obj.close_and_drain();
 }
 }
 
