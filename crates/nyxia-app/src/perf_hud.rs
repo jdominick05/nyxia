@@ -485,6 +485,248 @@ pub fn fssm_counters_delta(
     }
 }
 
+/// Semantic value tone for one formatted F3 HUD key/value row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PerfHudValueTone {
+    Normal,
+    Muted,
+    Warn,
+}
+
+/// One formatted key/value row shared by both the egui F3 HUD and the GPU-composited rasterizer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PerfHudRow {
+    pub key: &'static str,
+    pub value: String,
+    pub tone: PerfHudValueTone,
+}
+
+/// Pure formatted text content for one F3 HUD frame, shared by egui and software rasterization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PerfHudFormattedContent {
+    pub level: PerfOverlayLevel,
+    pub header_fps: String,
+    pub header_ms: String,
+    pub one_percent_low: Option<PerfHudRow>,
+    pub detailed_rows: Vec<PerfHudRow>,
+    pub developer_rows: Vec<PerfHudRow>,
+}
+
+/// Build the exact text rows displayed for `level` and `snap`, reusing every pure `format_*`
+/// helper so the egui fallback and native GPU overlay never diverge.
+#[must_use]
+pub(crate) fn format_perf_hud_content(
+    level: PerfOverlayLevel,
+    snap: &PerfHudSnapshot,
+) -> PerfHudFormattedContent {
+    let header_fps = format!("{:5.1} FPS", snap.fps);
+    let header_ms = format!("{:5.2} ms", snap.frame_time_ms);
+
+    if matches!(level, PerfOverlayLevel::Off | PerfOverlayLevel::Minimal) {
+        return PerfHudFormattedContent {
+            level,
+            header_fps,
+            header_ms,
+            one_percent_low: None,
+            detailed_rows: Vec::new(),
+            developer_rows: Vec::new(),
+        };
+    }
+
+    let one_percent_low = Some(PerfHudRow {
+        key: "1% low",
+        value: format!("{:.1} FPS", snap.one_percent_low_fps),
+        tone: PerfHudValueTone::Normal,
+    });
+
+    let cpu_txt = format_frame_ms_opt(snap.cpu_frame_ms);
+    let gpu_txt = format_frame_ms_opt(snap.gpu_frame_ms);
+    let gpu_util_txt = snap
+        .gpu_util_pct
+        .map_or_else(|| "N/A".to_string(), |p| format!("{p:.0}%"));
+    let host_mem_txt = snap.resources.map_or_else(
+        || "N/A".to_string(),
+        |r| format_bytes_short(host_tracked_memory_bytes(&r)),
+    );
+    let (vram_txt, vram_available, vram_over_budget) = format_dedicated_vram(
+        snap.dedicated_vram,
+        snap.device_memory_budget,
+        snap.resources,
+    );
+    let vram_tone = if vram_over_budget {
+        PerfHudValueTone::Warn
+    } else if vram_available {
+        PerfHudValueTone::Normal
+    } else {
+        PerfHudValueTone::Muted
+    };
+    let proc_ram_txt = snap
+        .system_mem
+        .process_ram_bytes
+        .map_or_else(|| "N/A".to_string(), format_bytes_short);
+    let sys_ram_txt = match (
+        snap.system_mem.system_ram_used_bytes,
+        snap.system_mem.system_ram_total_bytes,
+    ) {
+        (Some(used), Some(total)) => {
+            format!(
+                "{} / {}",
+                format_bytes_short(used),
+                format_bytes_short(total)
+            )
+        }
+        _ => "N/A".to_string(),
+    };
+
+    let detailed_rows = vec![
+        PerfHudRow {
+            key: CPU_PRESENT_GPU_LABEL,
+            value: format!("{cpu_txt} / {gpu_txt}"),
+            tone: PerfHudValueTone::Normal,
+        },
+        PerfHudRow {
+            key: "GPU Util / Host Mem",
+            value: format!("{gpu_util_txt} / {host_mem_txt}"),
+            tone: PerfHudValueTone::Normal,
+        },
+        PerfHudRow {
+            key: "Dedicated VRAM",
+            value: vram_txt,
+            tone: vram_tone,
+        },
+        PerfHudRow {
+            key: "RAM (proc)",
+            value: proc_ram_txt,
+            tone: PerfHudValueTone::Normal,
+        },
+        PerfHudRow {
+            key: "RAM (sys)",
+            value: sys_ram_txt,
+            tone: PerfHudValueTone::Normal,
+        },
+    ];
+
+    let mut developer_rows = Vec::new();
+    if level == PerfOverlayLevel::Developer {
+        let m = &snap.milestones;
+        developer_rows.push(PerfHudRow {
+            key: "Draws / Dispatches",
+            value: format!("{} / {}", m.draw_calls, m.compute_dispatches),
+            tone: PerfHudValueTone::Normal,
+        });
+
+        let (live_gfx, live_comp) = snap.resources.map_or((0, 0), |r| {
+            (r.graphics_pipelines.live, r.compute_pipelines.live)
+        });
+        developer_rows.push(PerfHudRow {
+            key: "Pipelines (live)",
+            value: format!("{live_gfx} gfx · {live_comp} comp"),
+            tone: PerfHudValueTone::Normal,
+        });
+
+        let cache_txt = match snap.shader_cache {
+            Some(c) => {
+                let mut s = format!("{} hit / {} miss", c.hits, c.misses);
+                if c.negative_hits > 0 || c.budget_hits > 0 {
+                    s.push_str(&format!(
+                        " ({} neg, {} bgt)",
+                        c.negative_hits, c.budget_hits
+                    ));
+                }
+                s
+            }
+            None => "N/A".to_string(),
+        };
+        developer_rows.push(PerfHudRow {
+            key: "Shader cache",
+            value: cache_txt,
+            tone: PerfHudValueTone::Normal,
+        });
+
+        if let Some(r) = snap.resources {
+            developer_rows.push(PerfHudRow {
+                key: "Buf / Tex / Views",
+                value: format!(
+                    "{} / {} / {}",
+                    r.buffers.live, r.textures.live, r.texture_views.live
+                ),
+                tone: PerfHudValueTone::Normal,
+            });
+            developer_rows.push(PerfHudRow {
+                key: "DescHeaps / Heaps",
+                value: format!("{} / {}", r.descriptor_heaps.live, r.heaps.live),
+                tone: PerfHudValueTone::Normal,
+            });
+        }
+
+        let rejected = m
+            .draw_calls_rejected
+            .saturating_add(m.compute_dispatches_rejected);
+        let cmd_errs = m
+            .cmdlist_close_errors
+            .saturating_add(m.cmdlist_reset_errors);
+        developer_rows.push(PerfHudRow {
+            key: "Rejected / CmdErr",
+            value: format!("{rejected} / {cmd_errs}"),
+            tone: if rejected > 0 || cmd_errs > 0 {
+                PerfHudValueTone::Warn
+            } else {
+                PerfHudValueTone::Normal
+            },
+        });
+
+        let (val_fault_txt, val_fault_warn) =
+            format_val_err_and_faults(snap.validation_errors, snap.guest_faults);
+        developer_rows.push(PerfHudRow {
+            key: "ValErr / Faults",
+            value: val_fault_txt,
+            tone: if val_fault_warn {
+                PerfHudValueTone::Warn
+            } else {
+                PerfHudValueTone::Normal
+            },
+        });
+
+        let f = snap.fssm_fallbacks;
+        let approx_total = f
+            .approx_fallback_ok
+            .saturating_add(f.approx_and_bvh_stub_ok);
+        let bvh_total = f
+            .bvh_stub_fallback_ok
+            .saturating_add(f.approx_and_bvh_stub_ok);
+        developer_rows.push(PerfHudRow {
+            key: "Fallbacks",
+            value: format!("approx: {approx_total} · bvh_stub: {bvh_total}"),
+            tone: if approx_total > 0 || bvh_total > 0 {
+                PerfHudValueTone::Warn
+            } else {
+                PerfHudValueTone::Normal
+            },
+        });
+
+        developer_rows.push(PerfHudRow {
+            key: "Presentation",
+            value: snap.present_mode_label.to_string(),
+            tone: PerfHudValueTone::Normal,
+        });
+
+        developer_rows.push(PerfHudRow {
+            key: "Build",
+            value: format!("nyxia {} · gantry {}", snap.nyxia_sha, snap.gantry_sha),
+            tone: PerfHudValueTone::Muted,
+        });
+    }
+
+    PerfHudFormattedContent {
+        level,
+        header_fps,
+        header_ms,
+        one_percent_low,
+        detailed_rows,
+        developer_rows,
+    }
+}
+
 /// Render the non-interactive corner performance overlay for the active viewport.
 pub fn render_perf_hud(
     ctx: &egui::Context,
@@ -498,6 +740,7 @@ pub fn render_perf_hud(
         return;
     }
 
+    let content = format_perf_hud_content(level, snap);
     let bg = Color32::from_rgba_unmultiplied(8, 11, 16, 205);
     let border = Color32::from_rgba_unmultiplied(
         palette.border_subtle.r(),
@@ -509,6 +752,11 @@ pub fn render_perf_hud(
     let value_color = Color32::from_rgb(238, 243, 248);
     let accent = palette.accent_bright;
     let warn = Color32::from_rgb(245, 184, 65);
+    let tone_color = |tone: PerfHudValueTone| match tone {
+        PerfHudValueTone::Normal => value_color,
+        PerfHudValueTone::Muted => label_color,
+        PerfHudValueTone::Warn => warn,
+    };
 
     Area::new(egui::Id::unique(("nyxia_perf_hud", session_id)))
         .order(Order::Foreground)
@@ -531,14 +779,14 @@ pub fn render_perf_hud(
                     // Minimal header (shared across all active tiers)
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("{:5.1} FPS", snap.fps))
+                            RichText::new(&content.header_fps)
                                 .size(13.0)
                                 .strong()
                                 .monospace()
                                 .color(accent),
                         );
                         ui.label(
-                            RichText::new(format!("{:5.2} ms", snap.frame_time_ms))
+                            RichText::new(&content.header_ms)
                                 .size(12.0)
                                 .monospace()
                                 .color(value_color),
@@ -551,72 +799,14 @@ pub fn render_perf_hud(
 
                     // Detailed tier
                     ui.add_space(2.0);
-                    hud_kv(
-                        ui,
-                        "1% low",
-                        &format!("{:.1} FPS", snap.one_percent_low_fps),
-                        label_color,
-                        value_color,
-                    );
+                    if let Some(row) = &content.one_percent_low {
+                        hud_kv(ui, row.key, &row.value, label_color, tone_color(row.tone));
+                    }
                     draw_frametime_sparkline(ui, history, accent, warn);
 
-                    let cpu_txt = format_frame_ms_opt(snap.cpu_frame_ms);
-                    let gpu_txt = format_frame_ms_opt(snap.gpu_frame_ms);
-                    hud_kv(
-                        ui,
-                        CPU_PRESENT_GPU_LABEL,
-                        &format!("{cpu_txt} / {gpu_txt}"),
-                        label_color,
-                        value_color,
-                    );
-
-                    let gpu_util_txt = snap
-                        .gpu_util_pct
-                        .map_or_else(|| "N/A".to_string(), |p| format!("{p:.0}%"));
-                    let host_mem_txt = snap.resources.map_or_else(
-                        || "N/A".to_string(),
-                        |r| format_bytes_short(host_tracked_memory_bytes(&r)),
-                    );
-                    hud_kv(
-                        ui,
-                        "GPU Util / Host Mem",
-                        &format!("{gpu_util_txt} / {host_mem_txt}"),
-                        label_color,
-                        value_color,
-                    );
-                    let (vram_txt, vram_available, vram_over_budget) = format_dedicated_vram(
-                        snap.dedicated_vram,
-                        snap.device_memory_budget,
-                        snap.resources,
-                    );
-                    let vram_color = if vram_over_budget {
-                        warn
-                    } else if vram_available {
-                        value_color
-                    } else {
-                        label_color
-                    };
-                    hud_kv(ui, "Dedicated VRAM", &vram_txt, label_color, vram_color);
-
-                    let proc_ram_txt = snap
-                        .system_mem
-                        .process_ram_bytes
-                        .map_or_else(|| "N/A".to_string(), format_bytes_short);
-                    let sys_ram_txt = match (
-                        snap.system_mem.system_ram_used_bytes,
-                        snap.system_mem.system_ram_total_bytes,
-                    ) {
-                        (Some(used), Some(total)) => {
-                            format!(
-                                "{} / {}",
-                                format_bytes_short(used),
-                                format_bytes_short(total)
-                            )
-                        }
-                        _ => "N/A".to_string(),
-                    };
-                    hud_kv(ui, "RAM (proc)", &proc_ram_txt, label_color, value_color);
-                    hud_kv(ui, "RAM (sys)", &sys_ram_txt, label_color, value_color);
+                    for row in &content.detailed_rows {
+                        hud_kv(ui, row.key, &row.value, label_color, tone_color(row.tone));
+                    }
 
                     if level == PerfOverlayLevel::Detailed {
                         return;
@@ -632,123 +822,9 @@ pub fn render_perf_hud(
                             .strong()
                             .color(label_color),
                     );
-
-                    let m = &snap.milestones;
-                    hud_kv(
-                        ui,
-                        "Draws / Dispatches",
-                        &format!("{} / {}", m.draw_calls, m.compute_dispatches),
-                        label_color,
-                        value_color,
-                    );
-
-                    let (live_gfx, live_comp) = snap.resources.map_or((0, 0), |r| {
-                        (r.graphics_pipelines.live, r.compute_pipelines.live)
-                    });
-                    hud_kv(
-                        ui,
-                        "Pipelines (live)",
-                        &format!("{live_gfx} gfx · {live_comp} comp"),
-                        label_color,
-                        value_color,
-                    );
-
-                    let cache_txt = match snap.shader_cache {
-                        Some(c) => {
-                            let mut s = format!("{} hit / {} miss", c.hits, c.misses);
-                            if c.negative_hits > 0 || c.budget_hits > 0 {
-                                s.push_str(&format!(
-                                    " ({} neg, {} bgt)",
-                                    c.negative_hits, c.budget_hits
-                                ));
-                            }
-                            s
-                        }
-                        None => "N/A".to_string(),
-                    };
-                    hud_kv(ui, "Shader cache", &cache_txt, label_color, value_color);
-
-                    if let Some(r) = snap.resources {
-                        hud_kv(
-                            ui,
-                            "Buf / Tex / Views",
-                            &format!(
-                                "{} / {} / {}",
-                                r.buffers.live, r.textures.live, r.texture_views.live
-                            ),
-                            label_color,
-                            value_color,
-                        );
-                        hud_kv(
-                            ui,
-                            "DescHeaps / Heaps",
-                            &format!("{} / {}", r.descriptor_heaps.live, r.heaps.live),
-                            label_color,
-                            value_color,
-                        );
+                    for row in &content.developer_rows {
+                        hud_kv(ui, row.key, &row.value, label_color, tone_color(row.tone));
                     }
-
-                    let rejected = m
-                        .draw_calls_rejected
-                        .saturating_add(m.compute_dispatches_rejected);
-                    let cmd_errs = m
-                        .cmdlist_close_errors
-                        .saturating_add(m.cmdlist_reset_errors);
-                    hud_kv(
-                        ui,
-                        "Rejected / CmdErr",
-                        &format!("{rejected} / {cmd_errs}"),
-                        label_color,
-                        if rejected > 0 || cmd_errs > 0 {
-                            warn
-                        } else {
-                            value_color
-                        },
-                    );
-                    let (val_fault_txt, val_fault_warn) =
-                        format_val_err_and_faults(snap.validation_errors, snap.guest_faults);
-                    hud_kv(
-                        ui,
-                        "ValErr / Faults",
-                        &val_fault_txt,
-                        label_color,
-                        if val_fault_warn { warn } else { value_color },
-                    );
-
-                    let f = snap.fssm_fallbacks;
-                    let approx_total = f
-                        .approx_fallback_ok
-                        .saturating_add(f.approx_and_bvh_stub_ok);
-                    let bvh_total = f
-                        .bvh_stub_fallback_ok
-                        .saturating_add(f.approx_and_bvh_stub_ok);
-                    hud_kv(
-                        ui,
-                        "Fallbacks",
-                        &format!("approx: {approx_total} · bvh_stub: {bvh_total}"),
-                        label_color,
-                        if approx_total > 0 || bvh_total > 0 {
-                            warn
-                        } else {
-                            value_color
-                        },
-                    );
-
-                    hud_kv(
-                        ui,
-                        "Presentation",
-                        snap.present_mode_label,
-                        label_color,
-                        value_color,
-                    );
-
-                    hud_kv(
-                        ui,
-                        "Build",
-                        &format!("nyxia {} · gantry {}", snap.nyxia_sha, snap.gantry_sha),
-                        label_color,
-                        label_color,
-                    );
                 });
         });
 }

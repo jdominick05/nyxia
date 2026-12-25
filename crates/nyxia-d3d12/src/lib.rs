@@ -88,7 +88,10 @@ pub use frame_inspect::{
     DEFAULT_PNG_TARGETS as FRAME_INSPECT_DEFAULT_PNG_TARGETS, init_frame_inspector,
     is_capturing as is_frame_inspect_capturing, is_enabled as is_frame_inspect_enabled,
 };
-pub use native_present::{NativeSwapchainPresenter, compute_letterbox_viewport};
+pub use native_present::{
+    MAX_NATIVE_OVERLAY_LAYERS, NativeOverlayLayer, NativeSwapchainPresenter,
+    compute_letterbox_viewport,
+};
 pub use nobc_fssm::{FssmEmitCounters, fssm_emit_counters};
 pub use pipeline_usage::{
     MAX_USAGE_ENTRIES, MAX_USAGE_FILE_BYTES, PipelineUsageJournal, PipelineUsageKey,
