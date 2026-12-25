@@ -492,6 +492,19 @@ impl LaunchSession {
         self.native_presenter_attached.load(Ordering::Acquire)
     }
 
+    /// Return the latest asynchronously measured GPU presentation pass duration in milliseconds
+    /// from the attached [`NativeSwapchainPresenter`], or `None` when unavailable.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn gpu_frame_ms(&self) -> Option<f32> {
+        self.native_presenter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .and_then(|presenter| presenter.last_gpu_frame_ms())
+    }
+
     /// Queue a non-blocking swapchain resize on the attached native presenter, if any.
     pub fn request_native_resize(&self, width: u32, height: u32) {
         if let Some(weak) = self
