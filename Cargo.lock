@@ -24,6 +24,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -1280,7 +1281,7 @@ dependencies = [
 [[package]]
 name = "gantry-host"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/jdominick05/gantry?rev=6d1dc3365e5ede4c5d7c3d49d5fd2b899e59667e#6d1dc3365e5ede4c5d7c3d49d5fd2b899e59667e"
+source = "git+https://github.com/jdominick05/gantry?rev=f6d5c8f028bf007ee4e60ec7adad099923f267d7#f6d5c8f028bf007ee4e60ec7adad099923f267d7"
 dependencies = [
  "anyhow",
  "ash",
@@ -1293,7 +1294,7 @@ dependencies = [
 [[package]]
 name = "gantry-host-api"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/jdominick05/gantry?rev=6d1dc3365e5ede4c5d7c3d49d5fd2b899e59667e#6d1dc3365e5ede4c5d7c3d49d5fd2b899e59667e"
+source = "git+https://github.com/jdominick05/gantry?rev=f6d5c8f028bf007ee4e60ec7adad099923f267d7#f6d5c8f028bf007ee4e60ec7adad099923f267d7"
 
 [[package]]
 name = "gethostname"
@@ -1344,7 +1345,7 @@ dependencies = [
 [[package]]
 name = "gfx10-spv"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/jdominick05/gantry?rev=6d1dc3365e5ede4c5d7c3d49d5fd2b899e59667e#6d1dc3365e5ede4c5d7c3d49d5fd2b899e59667e"
+source = "git+https://github.com/jdominick05/gantry?rev=f6d5c8f028bf007ee4e60ec7adad099923f267d7#f6d5c8f028bf007ee4e60ec7adad099923f267d7"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3209,7 +3210,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.52.0",

@@ -253,6 +253,10 @@ pub(crate) fn fssm_summary_delta(
         approx_fallback_ok: after
             .approx_fallback_ok
             .saturating_sub(before.approx_fallback_ok),
+        bvh_software_ok: after.bvh_software_ok.saturating_sub(before.bvh_software_ok),
+        approx_and_bvh_software_ok: after
+            .approx_and_bvh_software_ok
+            .saturating_sub(before.approx_and_bvh_software_ok),
         bvh_stub_fallback_ok: after
             .bvh_stub_fallback_ok
             .saturating_sub(before.bvh_stub_fallback_ok),

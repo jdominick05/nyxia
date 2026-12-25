@@ -4106,8 +4106,79 @@ fn preselect_predicates_match_pure_gfx10_spv_gates_and_preserve_telemetry() {
     let after = fssm_emit_counters();
     assert!(after.strict_ok > before.strict_ok);
     assert_eq!(after.approx_fallback_ok, before.approx_fallback_ok);
+    assert_eq!(after.bvh_software_ok, before.bvh_software_ok);
+    assert_eq!(
+        after.approx_and_bvh_software_ok,
+        before.approx_and_bvh_software_ok
+    );
     assert_eq!(after.bvh_stub_fallback_ok, before.bvh_stub_fallback_ok);
     assert_eq!(after.approx_and_bvh_stub_ok, before.approx_and_bvh_stub_ok);
+
+    // Verify env parsers and host-feature gating for BVH stub/float mode.
+    assert!(!parse_force_bvh_stub(None));
+    assert!(!parse_force_bvh_stub(Some("")));
+    assert!(!parse_force_bvh_stub(Some("0")));
+    assert!(!parse_force_bvh_stub(Some("false")));
+    assert!(parse_force_bvh_stub(Some("1")));
+    assert!(parse_force_bvh_stub(Some(" TRUE ")));
+    assert!(parse_force_bvh_stub(Some("yes")));
+    assert!(parse_force_bvh_stub(Some("on")));
+
+    assert_eq!(parse_bvh_float_mode(None), BvhFloatMode::CheckedPortable);
+    assert_eq!(
+        parse_bvh_float_mode(Some("checked")),
+        BvhFloatMode::CheckedPortable
+    );
+    assert_eq!(
+        parse_bvh_float_mode(Some("native")),
+        BvhFloatMode::NativeFloatPreserve
+    );
+    assert_eq!(
+        parse_bvh_float_mode(Some(" NATIVE ")),
+        BvhFloatMode::NativeFloatPreserve
+    );
+    assert_eq!(
+        resolve_bvh_float_mode(BvhFloatMode::NativeFloatPreserve, false),
+        BvhFloatMode::CheckedPortable
+    );
+    assert_eq!(
+        resolve_bvh_float_mode(BvhFloatMode::NativeFloatPreserve, true),
+        BvhFloatMode::NativeFloatPreserve
+    );
+    assert_eq!(
+        resolve_bvh_float_mode(BvhFloatMode::CheckedPortable, true),
+        BvhFloatMode::CheckedPortable
+    );
+
+    // Verify FssmEmitMode::from_options is exhaustive across Software vs StubMiss.
+    let opts_refuse = EmitOptions::default();
+    assert_eq!(
+        FssmEmitMode::from_options(&opts_refuse),
+        FssmEmitMode::Strict
+    );
+    let opts_sw =
+        EmitOptions::default().with_bvh_mode(BvhMode::Software(BvhSpec::rdna2_public_spec()));
+    assert_eq!(
+        FssmEmitMode::from_options(&opts_sw),
+        FssmEmitMode::BvhSoftware
+    );
+    let opts_approx_sw = opts_sw
+        .clone()
+        .with_helper_lane_policy(HelperLanePolicy::Approximate);
+    assert_eq!(
+        FssmEmitMode::from_options(&opts_approx_sw),
+        FssmEmitMode::ApproxAndBvhSoftware
+    );
+    let opts_stub = EmitOptions::default().with_bvh_mode(BvhMode::StubMiss);
+    assert_eq!(
+        FssmEmitMode::from_options(&opts_stub),
+        FssmEmitMode::BvhStub
+    );
+    let opts_approx_stub = opts_stub.with_helper_lane_policy(HelperLanePolicy::Approximate);
+    assert_eq!(
+        FssmEmitMode::from_options(&opts_approx_stub),
+        FssmEmitMode::ApproxAndBvhStub
+    );
 }
 
 #[test]

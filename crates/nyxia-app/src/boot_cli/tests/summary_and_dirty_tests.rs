@@ -80,12 +80,16 @@ fn host_resources_and_fssm_telemetry_guards_and_delta_conversion() {
     let before = nyxia_d3d12::FssmEmitCounters {
         strict_ok: 10,
         approx_fallback_ok: 5,
+        bvh_software_ok: 3,
+        approx_and_bvh_software_ok: 2,
         bvh_stub_fallback_ok: 2,
         approx_and_bvh_stub_ok: 1,
     };
     let after = nyxia_d3d12::FssmEmitCounters {
         strict_ok: 14,
         approx_fallback_ok: 7,
+        bvh_software_ok: 8,
+        approx_and_bvh_software_ok: 1,
         bvh_stub_fallback_ok: 1,
         approx_and_bvh_stub_ok: 4,
     };
@@ -94,6 +98,8 @@ fn host_resources_and_fssm_telemetry_guards_and_delta_conversion() {
         FssmShaderCompilationSummary {
             strict_ok: 4,
             approx_fallback_ok: 2,
+            bvh_software_ok: 5,
+            approx_and_bvh_software_ok: 0,
             bvh_stub_fallback_ok: 0,
             approx_and_bvh_stub_ok: 3,
         }

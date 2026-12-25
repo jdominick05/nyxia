@@ -24,7 +24,7 @@ use crate::host_handle::{DeferredHostHandleReaper, OwnedRootSignature};
 use crate::pipeline::{ComputeSpirvMeta, parse_compute_spirv_meta_with_roots};
 use crate::pipeline_usage::root_signature_content_digest;
 use crate::root_sig::NyrsRootSignature;
-use crate::shader::{InlineStaticSampler, ShaderCache};
+use crate::shader::{InlineStaticSampler, ShaderCache, ShaderCompileOptions};
 use crate::trace::{
     PsoDiagEvent, PsoFailureCategory, PsoPhaseTimer, PsoStageKind, PsoTraceStage,
     classify_host_pipeline_error, classify_shader_bridge_error, d3d12_trace_enabled,
@@ -193,12 +193,26 @@ pub(crate) fn translate_compute(
     let ctx = &pending.ctx;
     let started = d3d12_trace_enabled().then(Instant::now);
     let translate_timer = PsoPhaseTimer::translate(PsoStageKind::Compute);
-    let compiled = match ctx.shader_cache.get_or_compile_with_root_info_and_budget(
-        &pending.raw_bytecode,
-        ShaderStage::Compute,
-        Some(&pending.rs_meta),
-        max_spirv_words,
-    ) {
+    let bvh_float_mode = crate::nobc_fssm::resolve_bvh_float_mode(
+        crate::nobc_fssm::fssm_bvh_float_mode_requested(),
+        ctx.host
+            .features()
+            .shader_signed_zero_inf_nan_preserve_float32,
+    );
+    let compile_options = ShaderCompileOptions {
+        force_bvh_stub: crate::nobc_fssm::fssm_force_bvh_stub_enabled(),
+        bvh_float_mode,
+        ..ShaderCompileOptions::default()
+    };
+    let compiled = match ctx
+        .shader_cache
+        .get_or_compile_with_root_options_and_budget(
+            &pending.raw_bytecode,
+            ShaderStage::Compute,
+            Some(&pending.rs_meta),
+            compile_options,
+            max_spirv_words,
+        ) {
         Ok(res) => res,
         Err(err) => {
             let (category, error) = classify_shader_bridge_error(&err);

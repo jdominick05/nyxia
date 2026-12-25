@@ -5,6 +5,86 @@ use super::format::{MAX_FSSM_SPV_ERR_CHARS, sanitize_diag_error_with_cap, stage_
 /// Maximum deduplicated `fssm_fallback_diag` lines emitted per shader stage.
 pub const MAX_FSSM_FALLBACK_DIAG_LINES: u32 = 64;
 
+/// Parse the diagnostic `NYXIA_FORCE_BVH_STUB` environment variable.
+///
+/// Only explicit truthy values (`1`, `true`, `yes`, `on`, case-insensitive,
+/// whitespace trimmed) force `BvhMode::StubMiss`; unset or anything else
+/// keeps the default `BvhMode::Software` + `BvhAddressMode::GuestVaHook` path.
+#[must_use]
+pub fn parse_force_bvh_stub(raw: Option<&str>) -> bool {
+    raw.is_some_and(|text| {
+        matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Cached process-wide diagnostic override (`NYXIA_FORCE_BVH_STUB=1`) forcing
+/// `BvhMode::StubMiss` instead of `BvhMode::Software` + `GuestVaHook` on the
+/// `NOBC+FSSM` compute path.
+///
+/// Cached once per process via [`OnceLock`], following
+/// [`crate::trace::d3d12_trace_enabled`].
+#[must_use]
+pub fn fssm_force_bvh_stub_enabled() -> bool {
+    static FORCE_STUB: OnceLock<bool> = OnceLock::new();
+    *FORCE_STUB.get_or_init(|| {
+        let raw = std::env::var("NYXIA_FORCE_BVH_STUB").ok();
+        parse_force_bvh_stub(raw.as_deref())
+    })
+}
+
+/// Parse the diagnostic `NYXIA_BVH_FLOAT_MODE` environment variable.
+///
+/// `"native"` (case-insensitive, whitespace trimmed) requests
+/// [`BvhFloatMode::NativeFloatPreserve`]; unset or anything else selects
+/// [`BvhFloatMode::CheckedPortable`]. Callers must still gate
+/// [`BvhFloatMode::NativeFloatPreserve`] on
+/// `HostGpu::features().shader_signed_zero_inf_nan_preserve_float32` via
+/// [`resolve_bvh_float_mode`].
+#[must_use]
+pub fn parse_bvh_float_mode(raw: Option<&str>) -> BvhFloatMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("native") => BvhFloatMode::NativeFloatPreserve,
+        _ => BvhFloatMode::CheckedPortable,
+    }
+}
+
+/// Cached process-wide diagnostic request from `NYXIA_BVH_FLOAT_MODE`
+/// (`native` -> [`BvhFloatMode::NativeFloatPreserve`], default
+/// [`BvhFloatMode::CheckedPortable`]).
+///
+/// Must be combined with [`resolve_bvh_float_mode`] against
+/// `HostGpu::features().shader_signed_zero_inf_nan_preserve_float32` before
+/// emitting SPIR-V.
+#[must_use]
+pub fn fssm_bvh_float_mode_requested() -> BvhFloatMode {
+    static FLOAT_MODE: OnceLock<BvhFloatMode> = OnceLock::new();
+    *FLOAT_MODE.get_or_init(|| {
+        let raw = std::env::var("NYXIA_BVH_FLOAT_MODE").ok();
+        parse_bvh_float_mode(raw.as_deref())
+    })
+}
+
+/// Gate a requested [`BvhFloatMode`] against host support for Vulkan 1.2
+/// `shaderSignedZeroInfNanPreserveFloat32`, falling back safely to
+/// [`BvhFloatMode::CheckedPortable`] whenever the host lacks support.
+#[must_use]
+pub const fn resolve_bvh_float_mode(
+    requested: BvhFloatMode,
+    host_supports_preserve_f32: bool,
+) -> BvhFloatMode {
+    match requested {
+        BvhFloatMode::NativeFloatPreserve if host_supports_preserve_f32 => {
+            BvhFloatMode::NativeFloatPreserve
+        }
+        BvhFloatMode::NativeFloatPreserve | BvhFloatMode::CheckedPortable => {
+            BvhFloatMode::CheckedPortable
+        }
+    }
+}
+
 /// Process-wide counters tracking successful `NOBC+FSSM` emissions by policy mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FssmEmitCounters {
@@ -12,7 +92,13 @@ pub struct FssmEmitCounters {
     pub strict_ok: u64,
     /// Successful emissions that required `HelperLanePolicy::Approximate`.
     pub approx_fallback_ok: u64,
-    /// Successful emissions that required `BvhMode::StubMiss`.
+    /// Successful emissions that lowered `image_bvh*_intersect_ray` via
+    /// `BvhMode::Software` under `HelperLanePolicy::Strict`.
+    pub bvh_software_ok: u64,
+    /// Successful emissions that required `HelperLanePolicy::Approximate` and
+    /// lowered `image_bvh*_intersect_ray` via `BvhMode::Software`.
+    pub approx_and_bvh_software_ok: u64,
+    /// Successful emissions that required `BvhMode::StubMiss` (traversal not performed).
     pub bvh_stub_fallback_ok: u64,
     /// Successful emissions that required both `Approximate` and `BvhMode::StubMiss`.
     pub approx_and_bvh_stub_ok: u64,
@@ -20,6 +106,8 @@ pub struct FssmEmitCounters {
 
 static FSSM_STRICT_OK: AtomicU64 = AtomicU64::new(0);
 static FSSM_APPROX_FALLBACK_OK: AtomicU64 = AtomicU64::new(0);
+static FSSM_BVH_SOFTWARE_OK: AtomicU64 = AtomicU64::new(0);
+static FSSM_APPROX_AND_BVH_SOFTWARE_OK: AtomicU64 = AtomicU64::new(0);
 static FSSM_BVH_STUB_FALLBACK_OK: AtomicU64 = AtomicU64::new(0);
 static FSSM_APPROX_AND_BVH_STUB_OK: AtomicU64 = AtomicU64::new(0);
 
@@ -32,6 +120,8 @@ pub fn fssm_emit_counters() -> FssmEmitCounters {
     FssmEmitCounters {
         strict_ok: FSSM_STRICT_OK.load(Ordering::Relaxed),
         approx_fallback_ok: FSSM_APPROX_FALLBACK_OK.load(Ordering::Relaxed),
+        bvh_software_ok: FSSM_BVH_SOFTWARE_OK.load(Ordering::Relaxed),
+        approx_and_bvh_software_ok: FSSM_APPROX_AND_BVH_SOFTWARE_OK.load(Ordering::Relaxed),
         bvh_stub_fallback_ok: FSSM_BVH_STUB_FALLBACK_OK.load(Ordering::Relaxed),
         approx_and_bvh_stub_ok: FSSM_APPROX_AND_BVH_STUB_OK.load(Ordering::Relaxed),
     }
@@ -41,15 +131,19 @@ pub fn fssm_emit_counters() -> FssmEmitCounters {
 pub(in super::super) enum FssmEmitMode {
     Strict,
     Approx,
+    BvhSoftware,
+    ApproxAndBvhSoftware,
     BvhStub,
     ApproxAndBvhStub,
 }
 
 impl FssmEmitMode {
-    fn from_options(opts: &EmitOptions) -> Self {
+    pub(in super::super) fn from_options(opts: &EmitOptions) -> Self {
         match (opts.helper_lane_policy(), opts.bvh_mode()) {
-            (HelperLanePolicy::Strict, BvhMode::Refuse | BvhMode::Software(_)) => Self::Strict,
-            (HelperLanePolicy::Approximate, BvhMode::Refuse | BvhMode::Software(_)) => Self::Approx,
+            (HelperLanePolicy::Strict, BvhMode::Refuse) => Self::Strict,
+            (HelperLanePolicy::Approximate, BvhMode::Refuse) => Self::Approx,
+            (HelperLanePolicy::Strict, BvhMode::Software(_)) => Self::BvhSoftware,
+            (HelperLanePolicy::Approximate, BvhMode::Software(_)) => Self::ApproxAndBvhSoftware,
             (HelperLanePolicy::Strict, BvhMode::StubMiss) => Self::BvhStub,
             (HelperLanePolicy::Approximate, BvhMode::StubMiss) => Self::ApproxAndBvhStub,
         }
@@ -59,6 +153,8 @@ impl FssmEmitMode {
         match self {
             Self::Strict => "strict",
             Self::Approx => "approx",
+            Self::BvhSoftware => "bvh_software",
+            Self::ApproxAndBvhSoftware => "approx+bvh_software",
             Self::BvhStub => "bvh_stub",
             Self::ApproxAndBvhStub => "approx+bvh_stub",
         }
@@ -75,8 +171,15 @@ pub(in super::super) fn record_fssm_emit_success(
             FSSM_STRICT_OK.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        FssmEmitMode::BvhSoftware => {
+            FSSM_BVH_SOFTWARE_OK.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         FssmEmitMode::Approx => {
             FSSM_APPROX_FALLBACK_OK.fetch_add(1, Ordering::Relaxed);
+        }
+        FssmEmitMode::ApproxAndBvhSoftware => {
+            FSSM_APPROX_AND_BVH_SOFTWARE_OK.fetch_add(1, Ordering::Relaxed);
         }
         FssmEmitMode::BvhStub => {
             FSSM_BVH_STUB_FALLBACK_OK.fetch_add(1, Ordering::Relaxed);
@@ -185,6 +288,7 @@ pub(in super::super) fn emit_compute_with_fallback(
     lds_bytes: u32,
     static_sampler_sites: &[StaticSamplerSite],
     use_bvh_software_guest_va: bool,
+    bvh_float_mode: BvhFloatMode,
 ) -> Result<(SpirvModule, FssmEmitMode, Option<String>), gfx10_spv::ShaderError> {
     let mut opts =
         EmitOptions::default().with_static_sampler_sites(static_sampler_sites.iter().copied());
@@ -193,7 +297,8 @@ pub(in super::super) fn emit_compute_with_fallback(
         if use_bvh_software_guest_va {
             opts = opts
                 .with_bvh_mode(BvhMode::Software(BvhSpec::rdna2_public_spec()))
-                .with_bvh_address_mode(BvhAddressMode::GuestVaHook);
+                .with_bvh_address_mode(BvhAddressMode::GuestVaHook)
+                .with_bvh_float_mode(bvh_float_mode);
         } else {
             opts = opts.with_bvh_mode(BvhMode::StubMiss);
             first_strict_err = Some("bvh_stub_preselect".to_string());
@@ -223,7 +328,8 @@ pub(in super::super) fn emit_compute_with_fallback(
                     if use_bvh_software_guest_va {
                         opts = opts
                             .with_bvh_mode(BvhMode::Software(BvhSpec::rdna2_public_spec()))
-                            .with_bvh_address_mode(BvhAddressMode::GuestVaHook);
+                            .with_bvh_address_mode(BvhAddressMode::GuestVaHook)
+                            .with_bvh_float_mode(bvh_float_mode);
                     } else {
                         if first_strict_err.is_none() {
                             first_strict_err = Some(err.to_string());
