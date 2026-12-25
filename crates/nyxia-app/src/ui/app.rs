@@ -1,20 +1,25 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{Margin, Ui};
 use nyxia_os::HostGamepadPoller;
 
-use super::{NyxiaApp, PackerMode, Tab};
+use super::{GameSaveOverviewSnapshot, NyxiaApp, PackerMode, SaveManagerModalState, Tab};
 use crate::artwork;
 use crate::config::{
-    self, ConfigStorageStatus, LibraryViewMode, NyxiaConfig, resolve_portable_config_path,
+    self, ConfigStorageStatus, GameSaveConfig, LibraryViewMode, NyxiaConfig,
+    resolve_portable_config_path,
 };
 use crate::game_window::{LaunchRequest, finalize_cli_launch_on_close};
 use crate::jobs::{JobCompletion, JobManager};
 use crate::library::{LibraryKindFilter, VerifyStatus, synthetic_showcase_entries};
 use crate::native_surface::PendingSurfaceDestroy;
+use crate::save_slots::{
+    EffectiveSaveLocation, SaveRootSource, SaveSlotPaths, resolve_active_slot_paths,
+    resolve_effective_save_root_for_process, resolve_slot_paths,
+};
 use crate::smoke::{SmokeReport, VulkanDeviceSummary};
 use crate::theme::{self, ThemeId, ThemePalette};
 use crate::upscale::{FidelityFxProbeStatus, probe_fidelityfx_sdk};
@@ -70,6 +75,14 @@ impl NyxiaApp {
             eff_pipeline_cache.as_deref(),
             eff_shader_cache.as_deref(),
         );
+        let save_overview =
+            Self::compute_live_save_overview(save_dir_path.as_deref(), &config.game_saves);
+        let save_custom_root_input = config
+            .game_saves
+            .custom_root
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
 
         Self {
             active_tab: Tab::Library,
@@ -93,6 +106,8 @@ impl NyxiaApp {
             inspect_vfs_err: None,
             title_windows: Vec::new(),
             pending_surface_destroys: Vec::new(),
+            pending_session_teardowns: Vec::new(),
+            pending_restarts: Vec::new(),
             next_session_id: 1,
             ffx_probe: probe_fidelityfx_sdk(),
             art_cache_dir: artwork::resolve_art_cache_dir(),
@@ -125,6 +140,14 @@ impl NyxiaApp {
             pending_launch: launch_request,
             shader_cache_snapshot,
             shader_cache_feedback: None,
+            save_overview,
+            save_custom_root_input,
+            save_new_slot_label: String::new(),
+            save_rename_slot_id: None,
+            save_rename_label_input: String::new(),
+            save_pending_delete_slot_id: None,
+            save_settings_feedback: None,
+            save_manager: SaveManagerModalState::default(),
             capturing_control: None,
             controls_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
@@ -210,6 +233,8 @@ impl NyxiaApp {
             inspect_vfs_err: None,
             title_windows: Vec::new(),
             pending_surface_destroys: Vec::new(),
+            pending_session_teardowns: Vec::new(),
+            pending_restarts: Vec::new(),
             next_session_id: 1,
             ffx_probe: FidelityFxProbeStatus::MissingSdk {
                 searched_dirs: vec![PathBuf::from("./fidelityfx")],
@@ -245,10 +270,135 @@ impl NyxiaApp {
             pending_launch: None,
             shader_cache_snapshot: crate::pipeline_cache::DiskCacheSnapshot::default(),
             shader_cache_feedback: None,
+            save_overview: Self::showcase_save_overview(),
+            save_custom_root_input: String::new(),
+            save_new_slot_label: String::new(),
+            save_rename_slot_id: None,
+            save_rename_label_input: String::new(),
+            save_pending_delete_slot_id: None,
+            save_settings_feedback: None,
+            save_manager: SaveManagerModalState::default(),
             capturing_control: None,
             controls_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
         }
+    }
+
+    pub(super) fn compute_live_save_overview(
+        cli_save_dir: Option<&Path>,
+        game_saves: &GameSaveConfig,
+    ) -> GameSaveOverviewSnapshot {
+        let location = resolve_effective_save_root_for_process(cli_save_dir, game_saves, true);
+        let display_root = match &location {
+            EffectiveSaveLocation::Persistent { root, .. } => root.display().to_string(),
+            EffectiveSaveLocation::Ephemeral { .. } => "Ephemeral (in-memory only)".to_string(),
+        };
+        let mut total_used_bytes = 0u64;
+        let mut total_containers = 0usize;
+        let mut total_blobs = 0usize;
+        if let Some(root) = location.root() {
+            for slot in &game_saves.slots {
+                if let Ok(paths) = resolve_slot_paths(root, &slot.id)
+                    && let Ok(inv) = nyxia_hle::browse_gamesave_root(&paths.gamesave_dir)
+                {
+                    total_used_bytes = total_used_bytes.saturating_add(inv.used_bytes);
+                    total_containers = total_containers.saturating_add(inv.total_containers());
+                    total_blobs = total_blobs.saturating_add(inv.total_blobs());
+                }
+            }
+        }
+        GameSaveOverviewSnapshot {
+            location,
+            display_root,
+            total_used_bytes,
+            total_containers,
+            total_blobs,
+        }
+    }
+
+    pub(super) fn showcase_save_overview() -> GameSaveOverviewSnapshot {
+        GameSaveOverviewSnapshot {
+            location: EffectiveSaveLocation::Persistent {
+                root: PathBuf::from("<default save folder>"),
+                source: SaveRootSource::PlatformDefault,
+            },
+            display_root: "<default save folder>".to_string(),
+            total_used_bytes: 262_144,
+            total_containers: 2,
+            total_blobs: 4,
+        }
+    }
+
+    pub(super) fn refresh_save_overview(&mut self) {
+        if self.deterministic {
+            return;
+        }
+        self.save_overview = Self::compute_live_save_overview(
+            self.save_dir_path.as_deref(),
+            &self.config.game_saves,
+        );
+        if self.save_manager.open {
+            self.refresh_save_manager_inventory();
+        }
+    }
+
+    pub(super) fn resolve_launch_save_slot_paths(&self) -> Option<SaveSlotPaths> {
+        if self.deterministic {
+            return None;
+        }
+        let location = resolve_effective_save_root_for_process(
+            self.save_dir_path.as_deref(),
+            &self.config.game_saves,
+            true,
+        );
+        resolve_active_slot_paths(&location, &self.config.game_saves)
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn has_active_title_session(&self) -> bool {
+        !self.title_windows.is_empty()
+            || !self.pending_session_teardowns.is_empty()
+            || !self.pending_restarts.is_empty()
+    }
+
+    pub(super) fn locked_save_slot_id(&self) -> Option<&str> {
+        self.title_windows
+            .iter()
+            .find_map(|w| w.session.locked_save_slot_id.as_deref())
+            .or_else(|| {
+                self.pending_session_teardowns
+                    .iter()
+                    .find_map(|t| t.locked_save_slot_id.as_deref())
+            })
+    }
+
+    /// Prune completed async guest teardowns and collect any deferred restart
+    /// targets whose prior session has finished shutting down.
+    ///
+    /// Returns `(any_teardown_completed, ready_restart_targets)`.
+    pub(super) fn poll_pending_session_teardowns(
+        &mut self,
+    ) -> (bool, Vec<crate::game_window::LaunchTarget>) {
+        let before = self.pending_session_teardowns.len();
+        self.pending_session_teardowns.retain(|entry| {
+            !entry
+                .teardown_done
+                .load(std::sync::atomic::Ordering::Acquire)
+        });
+        let any_completed = self.pending_session_teardowns.len() < before;
+
+        let mut ready_restarts = Vec::new();
+        let mut still_waiting = Vec::with_capacity(self.pending_restarts.len());
+        for entry in self.pending_restarts.drain(..) {
+            if entry.wait_for.load(std::sync::atomic::Ordering::Acquire) {
+                ready_restarts.push(entry.target);
+            } else {
+                still_waiting.push(entry);
+            }
+        }
+        self.pending_restarts = still_waiting;
+        (any_completed, ready_restarts)
     }
 
     #[must_use]

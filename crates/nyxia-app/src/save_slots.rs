@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Effective save storage root resolution and named save slot path/CRUD helpers.
 //!
 //! Layout preserving backwards compatibility with `#645` flat installs:
@@ -14,11 +13,8 @@
 //!
 //! Renaming a slot mutates only its display label, never its immutable `id` or
 //! on-disk directory path.
-//!
-//! Note: Part 1 of #646 introduces this core resolution and slot CRUD module;
-//! Part 2 wires [`resolve_active_slot_paths`] into the Settings/Save Manager UI
-//! and launcher/CLI/boot-probe launch paths.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -28,7 +24,9 @@ use crate::config::{
     DEFAULT_SAVE_SLOT_ID, GameSaveConfig, MAX_SAVE_SLOT_ID_LEN, SaveSlotEntry,
     is_valid_save_slot_id, sanitize_save_slot_label,
 };
-use crate::save_storage::{console_storage_dir, gamesave_storage_dir};
+use crate::save_storage::{
+    SAVE_DIR_ENV, console_storage_dir, gamesave_storage_dir, platform_default_save_dir,
+};
 
 /// Maximum number of save slots permitted in a single configuration.
 pub const MAX_SAVE_SLOTS: usize = 128;
@@ -61,7 +59,19 @@ impl SaveRootSource {
         matches!(self, Self::CliFlag | Self::EnvVar | Self::DisabledByEnv)
     }
 
-    /// Short human-readable label describing the provenance for Settings UI badges.
+    /// Compact provenance pill label for the Settings and Save Manager UI.
+    #[must_use]
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::CliFlag => "CLI",
+            Self::EnvVar => "Environment",
+            Self::ConfigCustom => "Custom",
+            Self::PlatformDefault => "Default",
+            Self::DisabledByConfig | Self::DisabledByEnv => "Ephemeral",
+        }
+    }
+
+    /// Short human-readable label describing the provenance for Settings UI tooltips and captions.
     #[must_use]
     pub const fn display_label(self) -> &'static str {
         match self {
@@ -257,6 +267,107 @@ pub fn resolve_effective_save_root(
         root: platform_default.to_path_buf(),
         source: SaveRootSource::PlatformDefault,
     }
+}
+
+/// Resolve the effective save root using live process environment (`NYXIA_SAVE_DIR`)
+/// and platform user data directory defaults.
+///
+/// When `allow_config_and_platform` is `false` (used by headless `--boot-probe`),
+/// persistence stays ephemeral unless explicitly opted in via CLI `--save-dir` or
+/// `NYXIA_SAVE_DIR`.
+#[must_use]
+pub fn resolve_effective_save_root_for_process(
+    cli_save_dir: Option<&Path>,
+    config: &GameSaveConfig,
+    allow_config_and_platform: bool,
+) -> EffectiveSaveLocation {
+    let env_os = std::env::var_os(SAVE_DIR_ENV);
+    let platform = if allow_config_and_platform {
+        platform_default_save_dir()
+    } else {
+        None
+    };
+    resolve_effective_save_root_from_env_os(
+        cli_save_dir,
+        env_os.as_deref(),
+        config,
+        platform.as_deref(),
+        allow_config_and_platform,
+    )
+}
+
+/// Pure testable resolver handling raw OS environment strings and opt-in probe mode.
+#[must_use]
+pub fn resolve_effective_save_root_from_env_os(
+    cli_save_dir: Option<&Path>,
+    env_save_dir: Option<&std::ffi::OsStr>,
+    config: &GameSaveConfig,
+    platform_default: Option<&Path>,
+    allow_config_and_platform: bool,
+) -> EffectiveSaveLocation {
+    if let Some(cli_path) = cli_save_dir
+        && !cli_path.as_os_str().is_empty()
+    {
+        return EffectiveSaveLocation::Persistent {
+            root: cli_path.to_path_buf(),
+            source: SaveRootSource::CliFlag,
+        };
+    }
+
+    if let Some(raw_env) = env_save_dir {
+        if let Some(text) = raw_env.to_str() {
+            return resolve_effective_save_root(None, Some(text), config, Path::new(""));
+        }
+        return if raw_env.is_empty() {
+            EffectiveSaveLocation::Ephemeral {
+                source: SaveRootSource::DisabledByEnv,
+            }
+        } else {
+            EffectiveSaveLocation::Persistent {
+                root: PathBuf::from(OsString::from(raw_env)),
+                source: SaveRootSource::EnvVar,
+            }
+        };
+    }
+
+    if !allow_config_and_platform {
+        return EffectiveSaveLocation::Ephemeral {
+            source: SaveRootSource::DisabledByConfig,
+        };
+    }
+
+    resolve_effective_save_root(
+        None,
+        None,
+        config,
+        platform_default.unwrap_or_else(|| Path::new("")),
+    )
+}
+
+/// Format a Unix epoch timestamp (seconds) as a compact UTC string
+/// (`YYYY-MM-DD HH:MM:SS UTC`), or `"—"` when non-positive.
+#[must_use]
+pub fn format_unix_timestamp_utc(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "—".to_string();
+    }
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    // Howard Hinnant's civil-from-days algorithm (Gregorian proleptic calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
 /// Resolve the isolated host directories for `slot_id`:
@@ -1093,6 +1204,106 @@ mod tests {
         assert_eq!(
             delete_save_slot_data(temp.path(), "../escape"),
             Err(SaveSlotError::InvalidSlotId)
+        );
+    }
+
+    #[test]
+    fn root_source_badge_labels_and_probe_opt_in_precedence() {
+        assert_eq!(SaveRootSource::CliFlag.badge_label(), "CLI");
+        assert_eq!(SaveRootSource::EnvVar.badge_label(), "Environment");
+        assert_eq!(SaveRootSource::ConfigCustom.badge_label(), "Custom");
+        assert_eq!(SaveRootSource::PlatformDefault.badge_label(), "Default");
+        assert_eq!(SaveRootSource::DisabledByConfig.badge_label(), "Ephemeral");
+        assert_eq!(SaveRootSource::DisabledByEnv.badge_label(), "Ephemeral");
+
+        let cfg = GameSaveConfig {
+            enabled: true,
+            custom_root: Some(PathBuf::from("custom-root")),
+            ..GameSaveConfig::default()
+        };
+        let platform = Path::new("platform-default");
+
+        // Boot-probe mode (`allow_config_and_platform = false`) stays ephemeral when
+        // neither CLI `--save-dir` nor `NYXIA_SAVE_DIR` is supplied.
+        let probe_default =
+            resolve_effective_save_root_from_env_os(None, None, &cfg, Some(platform), false);
+        assert_eq!(
+            probe_default,
+            EffectiveSaveLocation::Ephemeral {
+                source: SaveRootSource::DisabledByConfig,
+            }
+        );
+
+        // Boot-probe opts in via CLI `--save-dir` or `NYXIA_SAVE_DIR`, and respects `off`.
+        let probe_cli = resolve_effective_save_root_from_env_os(
+            Some(Path::new("probe-cli")),
+            Some(std::ffi::OsStr::new("off")),
+            &cfg,
+            Some(platform),
+            false,
+        );
+        assert_eq!(
+            probe_cli,
+            EffectiveSaveLocation::Persistent {
+                root: PathBuf::from("probe-cli"),
+                source: SaveRootSource::CliFlag,
+            }
+        );
+        let probe_env = resolve_effective_save_root_from_env_os(
+            None,
+            Some(std::ffi::OsStr::new("probe-env")),
+            &cfg,
+            Some(platform),
+            false,
+        );
+        assert_eq!(
+            probe_env,
+            EffectiveSaveLocation::Persistent {
+                root: PathBuf::from("probe-env"),
+                source: SaveRootSource::EnvVar,
+            }
+        );
+        let probe_env_off = resolve_effective_save_root_from_env_os(
+            None,
+            Some(std::ffi::OsStr::new("none")),
+            &cfg,
+            Some(platform),
+            false,
+        );
+        assert_eq!(
+            probe_env_off,
+            EffectiveSaveLocation::Ephemeral {
+                source: SaveRootSource::DisabledByEnv,
+            }
+        );
+
+        // Boot-probe resolves explicit `--save-dir` onto the deterministic flat default slot
+        // (`<root>/{gamesave,console}`) using `GameSaveConfig::default()`.
+        let probe_default_cfg = GameSaveConfig::default();
+        let probe_paths = resolve_active_slot_paths(&probe_cli, &probe_default_cfg)
+            .expect("resolve probe slot")
+            .expect("persistent probe");
+        assert_eq!(probe_paths.slot_id, DEFAULT_SAVE_SLOT_ID);
+        assert_eq!(
+            probe_paths.gamesave_dir,
+            PathBuf::from("probe-cli/gamesave")
+        );
+        assert_eq!(probe_paths.console_dir, PathBuf::from("probe-cli/console"));
+    }
+
+    #[test]
+    fn format_unix_timestamp_utc_formats_known_epochs() {
+        assert_eq!(format_unix_timestamp_utc(0), "—");
+        assert_eq!(format_unix_timestamp_utc(-10), "—");
+        assert_eq!(format_unix_timestamp_utc(1), "1970-01-01 00:00:01 UTC");
+        assert_eq!(
+            format_unix_timestamp_utc(1_700_000_000),
+            "2023-11-14 22:13:20 UTC"
+        );
+        // Leap day 2024-02-29 12:34:56 UTC
+        assert_eq!(
+            format_unix_timestamp_utc(1_709_210_096),
+            "2024-02-29 12:34:56 UTC"
         );
     }
 }

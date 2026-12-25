@@ -1361,6 +1361,7 @@ fn launch_session_stop_revokes_session_host_without_blocking() {
     let slot = Arc::new(Mutex::new(Some(Arc::clone(&session_host))));
     let mut session = LaunchSession {
         title_name: "Synthetic Stop Test".to_string(),
+        locked_save_slot_id: None,
         frame_sink: Arc::clone(&frame_sink),
         input_target: Arc::new(Mutex::new(None)),
         logs: Arc::new(Mutex::new(Vec::new())),
@@ -1414,6 +1415,7 @@ fn launch_session_audio_volume_mute_and_pause_helpers() {
     let session_host = Arc::new(Mutex::new(None));
     let session = LaunchSession {
         title_name: "Helper Test".to_string(),
+        locked_save_slot_id: None,
         frame_sink,
         input_target: Arc::new(Mutex::new(None)),
         logs: Arc::new(Mutex::new(Vec::new())),
@@ -1712,6 +1714,7 @@ fn launch_session_stop_drops_native_presenter_before_host_revocation_and_signals
     let teardown_done = Arc::new(AtomicBool::new(false));
     let mut session = LaunchSession {
         title_name: "Native Stop Test".to_string(),
+        locked_save_slot_id: None,
         frame_sink: Arc::clone(&frame_sink),
         input_target: Arc::new(Mutex::new(None)),
         logs: Arc::new(Mutex::new(Vec::new())),
@@ -1860,6 +1863,7 @@ fn launch_session_stop_flushes_caches_once_when_worker_stays_blocked() {
     let teardown_done = Arc::new(AtomicBool::new(false));
     let mut session = LaunchSession {
         title_name: "Blocked Worker Cache Flush Test".to_string(),
+        locked_save_slot_id: None,
         frame_sink: Arc::clone(&frame_sink),
         input_target: Arc::new(Mutex::new(None)),
         logs: Arc::new(Mutex::new(Vec::new())),
@@ -2011,6 +2015,7 @@ fn launch_session_stop_native_with_savers_blocks_flush_caches_until_host_release
     let teardown_done = Arc::new(AtomicBool::new(false));
     let mut session = LaunchSession {
         title_name: "Native With Savers Test".to_string(),
+        locked_save_slot_id: None,
         frame_sink: Arc::clone(&frame_sink),
         input_target: Arc::new(Mutex::new(None)),
         logs: Arc::new(Mutex::new(Vec::new())),
@@ -5019,6 +5024,7 @@ fn tracked_presenter_host_forwards_signal_fence_and_fails_closed_after_shutdown(
 fn empty_test_launch_session() -> LaunchSession {
     LaunchSession {
         title_name: "HUD Telemetry Test".to_string(),
+        locked_save_slot_id: None,
         frame_sink: Arc::new(FrameSink::new()),
         input_target: Arc::new(Mutex::new(None)),
         logs: Arc::new(Mutex::new(Vec::new())),

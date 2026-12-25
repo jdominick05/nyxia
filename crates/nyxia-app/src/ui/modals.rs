@@ -1,11 +1,20 @@
 use std::sync::Arc;
 
-use egui::{Align2, Margin, ScrollArea, Vec2, Window};
+use egui::{Align2, CornerRadius, Margin, ProgressBar, ScrollArea, Stroke, Vec2, Window};
+use nyxia_hle::{
+    GameSaveExportError, GameSaveInventory, ImportConflictPolicy, XGAMESAVE_DEFAULT_QUOTA_BYTES,
+    browse_gamesave_root, clear_gamesave_root, delete_gamesave_container, export_loose_saves,
+    import_loose_saves,
+};
 use nyxia_vfs::{TitleVfs, VfsNodeKind};
 
-use super::NyxiaApp;
+use super::{NyxiaApp, SaveManagerConfirmAction};
 use crate::artwork;
+use crate::config::DEFAULT_SAVE_SLOT_ID;
 use crate::library::{self, LibraryEntry, format_count, format_iec_bytes};
+use crate::save_slots::{
+    SaveRootSource, SaveSlotPaths, format_unix_timestamp_utc, resolve_slot_paths,
+};
 use crate::theme::{self, AnimatedButton, ButtonVariant, ThemePalette};
 
 impl NyxiaApp {
@@ -291,6 +300,914 @@ impl NyxiaApp {
             self.inspect_vfs = None;
         }
 
+        self.render_save_manager_modal(ctx, palette);
         self.show_launch_viewport(ctx, palette);
+    }
+
+    pub(super) fn open_save_manager_modal(&mut self) {
+        self.save_manager.open = true;
+        self.save_manager.selected_slot_id = self.config.game_saves.active_slot_id.clone();
+        self.save_manager.pending_action = None;
+        self.save_manager.feedback = None;
+        self.save_manager.expanded_containers.clear();
+        self.refresh_save_manager_inventory();
+    }
+
+    pub(super) fn refresh_save_manager_inventory(&mut self) {
+        if self.deterministic {
+            self.save_manager.inventory = Some(Ok(GameSaveInventory {
+                partitions: Vec::new(),
+                used_bytes: 0,
+                partition_quota_bytes: XGAMESAVE_DEFAULT_QUOTA_BYTES,
+                skipped_files: 0,
+            }));
+            return;
+        }
+        if !self
+            .config
+            .game_saves
+            .slots
+            .iter()
+            .any(|s| s.id == self.save_manager.selected_slot_id)
+        {
+            self.save_manager.selected_slot_id = self.config.game_saves.active_slot_id.clone();
+        }
+        let Some(root) = self.save_overview.location.root() else {
+            self.save_manager.inventory = None;
+            return;
+        };
+        match resolve_slot_paths(root, &self.save_manager.selected_slot_id) {
+            Ok(paths) => {
+                self.save_manager.inventory =
+                    Some(browse_gamesave_root(&paths.gamesave_dir).map_err(|err| err.to_string()));
+            }
+            Err(err) => {
+                self.save_manager.inventory = Some(Err(err.to_string()));
+            }
+        }
+    }
+
+    fn selected_save_manager_slot_paths(&self) -> Option<SaveSlotPaths> {
+        let root = self.save_overview.location.root()?;
+        resolve_slot_paths(root, &self.save_manager.selected_slot_id).ok()
+    }
+
+    fn render_save_manager_modal(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        if !self.save_manager.open {
+            return;
+        }
+        if !self
+            .config
+            .game_saves
+            .slots
+            .iter()
+            .any(|s| s.id == self.save_manager.selected_slot_id)
+        {
+            self.save_manager.selected_slot_id = self.config.game_saves.active_slot_id.clone();
+        }
+
+        let session_active = self.has_active_title_session();
+        let loc = self.save_overview.location.clone();
+        let source = loc.source();
+        let is_persistent = loc.is_persistent();
+        let slot_paths = self.selected_save_manager_slot_paths();
+        let slots_snapshot = self.config.game_saves.slots.clone();
+        let selected_slot_id = self.save_manager.selected_slot_id.clone();
+        let selected_slot_label = slots_snapshot
+            .iter()
+            .find(|s| s.id == selected_slot_id)
+            .map_or_else(|| selected_slot_id.clone(), |s| s.label.clone());
+        let has_containers = matches!(
+            self.save_manager.inventory.as_ref(),
+            Some(Ok(inv)) if inv.total_containers() > 0
+        );
+
+        let (badge_bg, badge_fg, badge_border) = match source {
+            SaveRootSource::CliFlag | SaveRootSource::EnvVar => (
+                palette.badge_info_bg,
+                palette.badge_info_fg,
+                palette.badge_info_border,
+            ),
+            SaveRootSource::ConfigCustom | SaveRootSource::PlatformDefault => {
+                (palette.accent_soft_bg, palette.accent_soft, palette.border)
+            }
+            SaveRootSource::DisabledByConfig | SaveRootSource::DisabledByEnv => (
+                palette.badge_warn_bg,
+                palette.badge_warn_fg,
+                palette.badge_warn_border,
+            ),
+        };
+
+        let mut close_modal = false;
+        let mut switch_slot_id: Option<String> = None;
+        let mut do_refresh = false;
+        let mut do_open_folder = false;
+        let mut do_export = false;
+        let mut do_import = false;
+        let mut do_confirm_action = false;
+        let mut cancel_confirm_action = false;
+        let mut toggle_expand_key: Option<(String, u64, String)> = None;
+        let mut queue_delete_container: Option<SaveManagerConfirmAction> = None;
+        let mut queue_clear_slot = false;
+
+        Window::new("Save Manager")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(720.0, 0.0))
+            .show(ctx, |ui| {
+                // Header: provenance + root display
+                ui.horizontal_wrapped(|ui| {
+                    theme::pill_badge(
+                        ui,
+                        source.badge_label(),
+                        badge_bg,
+                        badge_fg,
+                        badge_border,
+                    );
+                    ui.label(
+                        theme::text_mono_value(&self.save_overview.display_root)
+                            .color(palette.text_secondary),
+                    );
+                    let slot_rel = if selected_slot_id == DEFAULT_SAVE_SLOT_ID {
+                        "gamesave/".to_string()
+                    } else {
+                        format!("slots/{selected_slot_id}/gamesave/")
+                    };
+                    if is_persistent {
+                        ui.label(theme::text_caption("·").color(palette.text_muted));
+                        ui.label(
+                            theme::text_mono_caption(slot_rel).color(palette.accent_bright),
+                        );
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // Slot selector pills
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        theme::text_caption("Inspect slot:").color(palette.text_secondary),
+                    );
+                    for slot in &slots_snapshot {
+                        let is_selected = slot.id == selected_slot_id;
+                        let is_active = slot.id == self.config.game_saves.active_slot_id;
+                        let pill_text = if is_active {
+                            format!("{} (active)", slot.label)
+                        } else {
+                            slot.label.clone()
+                        };
+                        if ui
+                            .add(theme::animated_pill_button(&pill_text, is_selected, palette).small())
+                            .clicked()
+                            && !is_selected
+                        {
+                            switch_slot_id = Some(slot.id.clone());
+                        }
+                    }
+                });
+
+                if session_active {
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(palette.badge_warn_bg)
+                        .stroke(Stroke::new(1.0, palette.badge_warn_border))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                theme::text_caption(
+                                    "A title session is currently running or shutting down. Exporting, importing, deleting containers, and clearing slots are disabled until the session finishes shutting down.",
+                                )
+                                .color(palette.badge_warn_fg),
+                            );
+                        });
+                }
+
+                ui.add_space(6.0);
+
+                // Action toolbar
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(theme::animated_small_button("Refresh", palette))
+                        .clicked()
+                    {
+                        do_refresh = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            is_persistent,
+                            theme::animated_small_button("Open Folder", palette),
+                        )
+                        .clicked()
+                    {
+                        do_open_folder = true;
+                    }
+                    let export_btn = ui.add_enabled(
+                        is_persistent && !session_active,
+                        theme::animated_small_button("Export Loose Backup...", palette),
+                    );
+                    let export_btn = if session_active {
+                        export_btn.on_disabled_hover_text(
+                            "Wait for the active or shutting-down game session to finish before exporting saves.",
+                        )
+                    } else {
+                        export_btn
+                    };
+                    if export_btn.clicked() {
+                        do_export = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            is_persistent && !session_active,
+                            theme::animated_small_button("Import Loose Backup...", palette),
+                        )
+                        .clicked()
+                    {
+                        do_import = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let clear_btn = ui.add_enabled(
+                            is_persistent && !session_active && has_containers,
+                            theme::animated_danger_button("Clear Slot...", palette).small(),
+                        );
+                        if clear_btn.clicked() {
+                            queue_clear_slot = true;
+                        }
+                    });
+                });
+
+                // Inline confirmation banner for destructive / occupied-slot actions
+                if let Some(pending) = self.save_manager.pending_action.clone() {
+                    ui.add_space(6.0);
+                    let (banner_bg, banner_border, prompt_text, confirm_label, cancel_label) =
+                        match &pending {
+                            SaveManagerConfirmAction::DeleteContainer {
+                                slot_id,
+                                container_name,
+                                display_name,
+                                ..
+                            } => {
+                                let label = if display_name.is_empty() {
+                                    container_name.as_str()
+                                } else {
+                                    display_name.as_str()
+                                };
+                                (
+                                    palette.badge_err_bg,
+                                    palette.danger,
+                                    format!(
+                                        "Permanently delete container '{label}' ({container_name}) from slot '{slot_id}'?"
+                                    ),
+                                    "Confirm delete",
+                                    "Cancel",
+                                )
+                            }
+                            SaveManagerConfirmAction::ClearSlot {
+                                slot_id,
+                                slot_label,
+                            } => (
+                                palette.badge_err_bg,
+                                palette.danger,
+                                format!(
+                                    "Permanently delete all XGameSave containers in slot '{slot_label}' [{slot_id}]?"
+                                ),
+                                "Confirm clear slot",
+                                "Cancel",
+                            ),
+                            SaveManagerConfirmAction::ImportOccupiedSlot {
+                                slot_id,
+                                slot_label,
+                                ..
+                            } => (
+                                palette.badge_warn_bg,
+                                palette.badge_warn_border,
+                                format!(
+                                    "Slot '{slot_label}' [{slot_id}] already contains saved data. Back up existing saves to a timestamped sibling folder before importing, or refuse to keep current saves untouched?"
+                                ),
+                                "Back up existing & import",
+                                "Refuse (keep existing)",
+                            ),
+                        };
+                    egui::Frame::NONE
+                        .fill(banner_bg)
+                        .stroke(Stroke::new(1.0, banner_border))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                theme::text_caption(prompt_text).color(palette.text_primary),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let confirm_btn = match &pending {
+                                    SaveManagerConfirmAction::ImportOccupiedSlot { .. } => {
+                                        theme::animated_accent_button(confirm_label, palette)
+                                            .small()
+                                    }
+                                    _ => theme::animated_danger_button(confirm_label, palette)
+                                        .small(),
+                                };
+                                if ui.add_enabled(!session_active, confirm_btn).clicked() {
+                                    do_confirm_action = true;
+                                }
+                                if ui
+                                    .add(theme::animated_small_button(cancel_label, palette))
+                                    .clicked()
+                                {
+                                    cancel_confirm_action = true;
+                                }
+                            });
+                        });
+                }
+
+                // Feedback line
+                if let Some(feedback) = &self.save_manager.feedback {
+                    ui.add_space(4.0);
+                    let (msg, color) = match feedback {
+                        Ok(s) => (s.as_str(), palette.accent_bright),
+                        Err(e) => (e.as_str(), palette.danger),
+                    };
+                    ui.label(theme::text_caption(msg).color(color));
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Inventory view
+                if !is_persistent {
+                    theme::card_frame(palette)
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                theme::text_caption(
+                                    "Persistence is currently disabled (ephemeral mode). Enable persistent saves in Settings to browse, export, or import save slots.",
+                                )
+                                .color(palette.text_muted),
+                            );
+                        });
+                } else {
+                    match self.save_manager.inventory.as_ref() {
+                        None => {
+                            ui.label(
+                                theme::text_caption("No save inventory loaded.")
+                                    .color(palette.text_muted),
+                            );
+                        }
+                        Some(Err(err)) => {
+                            ui.label(
+                                theme::text_caption(format!("Cannot browse save slot: {err}"))
+                                    .color(palette.danger),
+                            );
+                        }
+                        Some(Ok(inv)) => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    theme::text_caption(format!(
+                                        "{} · {} · {} · {} used · {} per-partition quota",
+                                        format_count(
+                                            inv.partitions.len() as u64,
+                                            "partition",
+                                            "partitions"
+                                        ),
+                                        format_count(
+                                            inv.total_containers() as u64,
+                                            "container",
+                                            "containers"
+                                        ),
+                                        format_count(inv.total_blobs() as u64, "blob", "blobs"),
+                                        format_iec_bytes(inv.used_bytes),
+                                        format_iec_bytes(inv.partition_quota_bytes),
+                                    ))
+                                    .color(palette.text_secondary),
+                                );
+                                if inv.skipped_files > 0 {
+                                    theme::pill_badge(
+                                        ui,
+                                        &format!(
+                                            "{} SKIPPED",
+                                            format_count(
+                                                inv.skipped_files as u64,
+                                                "FILE",
+                                                "FILES"
+                                            )
+                                        ),
+                                        palette.badge_warn_bg,
+                                        palette.badge_warn_fg,
+                                        palette.badge_warn_border,
+                                    );
+                                }
+                            });
+
+                            ui.add_space(6.0);
+
+                            if inv.is_empty() {
+                                theme::card_frame(palette)
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            theme::text_caption(
+                                                "No persisted XGameSave containers found in this slot yet.",
+                                            )
+                                            .color(palette.text_muted),
+                                        );
+                                    });
+                            } else {
+                                ScrollArea::vertical()
+                                    .id_salt("save_manager_inventory_scroll")
+                                    .max_height(300.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for part in &inv.partitions {
+                                            theme::card_frame(palette)
+                                                .inner_margin(Margin::symmetric(10, 8))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(
+                                                            theme::text_caption("SCID:")
+                                                                .color(palette.text_muted),
+                                                        );
+                                                        ui.label(
+                                                            theme::text_mono_value(&part.scid)
+                                                                .color(palette.accent_bright),
+                                                        );
+                                                        ui.label(
+                                                            theme::text_caption("· XUID:")
+                                                                .color(palette.text_muted),
+                                                        );
+                                                        ui.label(
+                                                            theme::text_mono_caption(format!(
+                                                                "0x{:016X}",
+                                                                part.xuid
+                                                            ))
+                                                            .color(palette.text_secondary),
+                                                        );
+                                                        if part.skipped_files > 0 {
+                                                            theme::pill_badge(
+                                                                ui,
+                                                                &format!(
+                                                                    "{} skipped",
+                                                                    part.skipped_files
+                                                                ),
+                                                                palette.badge_warn_bg,
+                                                                palette.badge_warn_fg,
+                                                                palette.badge_warn_border,
+                                                            );
+                                                        }
+                                                    });
+
+                                                    ui.add_space(3.0);
+                                                    let quota_frac = if part.quota_bytes == 0 {
+                                                        0.0
+                                                    } else {
+                                                        (part.used_bytes as f32
+                                                            / part.quota_bytes as f32)
+                                                            .clamp(0.0, 1.0)
+                                                    };
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.add(
+                                                            ProgressBar::new(quota_frac)
+                                                                .desired_width(140.0)
+                                                                .desired_height(8.0)
+                                                                .fill(palette.accent)
+                                                                .animate(false),
+                                                        );
+                                                        ui.label(
+                                                            theme::text_mono_caption(format!(
+                                                                "{} / {} ({} remaining)",
+                                                                format_iec_bytes(part.used_bytes),
+                                                                format_iec_bytes(part.quota_bytes),
+                                                                format_iec_bytes(
+                                                                    part.remaining_quota_bytes
+                                                                ),
+                                                            ))
+                                                            .color(palette.text_muted),
+                                                        );
+                                                    });
+
+                                                    ui.add_space(4.0);
+                                                    for container in &part.containers {
+                                                        let expand_key = (
+                                                            part.scid.clone(),
+                                                            part.xuid,
+                                                            container.name.clone(),
+                                                        );
+                                                        let is_expanded = self
+                                                            .save_manager
+                                                            .expanded_containers
+                                                            .contains(&expand_key);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            let toggle_label = if is_expanded {
+                                                                "v"
+                                                            } else {
+                                                                ">"
+                                                            };
+                                                            if ui
+                                                                .add(
+                                                                    theme::animated_small_button(
+                                                                        toggle_label,
+                                                                        palette,
+                                                                    ),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                toggle_expand_key =
+                                                                    Some(expand_key.clone());
+                                                            }
+                                                            let title = if container
+                                                                .display_name
+                                                                .is_empty()
+                                                            {
+                                                                container.name.as_str()
+                                                            } else {
+                                                                container.display_name.as_str()
+                                                            };
+                                                            ui.label(
+                                                                theme::text_body(title)
+                                                                    .strong()
+                                                                    .color(palette.text_primary),
+                                                            );
+                                                            if !container.display_name.is_empty()
+                                                                && container.display_name
+                                                                    != container.name
+                                                            {
+                                                                ui.label(
+                                                                    theme::text_mono_caption(
+                                                                        format!(
+                                                                            "[{}]",
+                                                                            container.name
+                                                                        ),
+                                                                    )
+                                                                    .color(palette.text_muted),
+                                                                );
+                                                            }
+                                                            ui.label(
+                                                                theme::text_mono_caption(format!(
+                                                                    "{} · {} · {}",
+                                                                    format_count(
+                                                                        container.blob_count()
+                                                                            as u64,
+                                                                        "blob",
+                                                                        "blobs"
+                                                                    ),
+                                                                    format_iec_bytes(
+                                                                        container.total_size_bytes
+                                                                    ),
+                                                                    format_unix_timestamp_utc(
+                                                                        container
+                                                                            .last_modified_unix_secs
+                                                                    ),
+                                                                ))
+                                                                .color(palette.text_secondary),
+                                                            );
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    if ui
+                                                                        .add_enabled(
+                                                                            !session_active,
+                                                                            theme::animated_danger_button(
+                                                                                "Delete",
+                                                                                palette,
+                                                                            )
+                                                                            .small(),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        queue_delete_container = Some(
+                                                                            SaveManagerConfirmAction::DeleteContainer {
+                                                                                slot_id: selected_slot_id.clone(),
+                                                                                scid: part.scid.clone(),
+                                                                                xuid: part.xuid,
+                                                                                container_name: container.name.clone(),
+                                                                                display_name: container.display_name.clone(),
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+
+                                                        if is_expanded {
+                                                            ui.indent(
+                                                                (
+                                                                    "save_blobs",
+                                                                    &part.scid,
+                                                                    part.xuid,
+                                                                    &container.name,
+                                                                ),
+                                                                |ui| {
+                                                                    if container.blobs.is_empty() {
+                                                                        ui.label(
+                                                                            theme::text_caption(
+                                                                                "(No blobs in container)",
+                                                                            )
+                                                                            .color(palette.text_muted),
+                                                                        );
+                                                                    } else {
+                                                                        for blob in &container.blobs {
+                                                                            ui.horizontal(|ui| {
+                                                                                ui.label(
+                                                                                    theme::text_mono_caption(
+                                                                                        &blob.name,
+                                                                                    )
+                                                                                    .color(
+                                                                                        palette
+                                                                                            .text_secondary,
+                                                                                    ),
+                                                                                );
+                                                                                ui.with_layout(
+                                                                                    egui::Layout::right_to_left(
+                                                                                        egui::Align::Center,
+                                                                                    ),
+                                                                                    |ui| {
+                                                                                        ui.label(
+                                                                                            theme::text_mono_caption(
+                                                                                                format_iec_bytes(
+                                                                                                    blob.size_bytes,
+                                                                                                ),
+                                                                                            )
+                                                                                            .color(
+                                                                                                palette
+                                                                                                    .text_muted,
+                                                                                            ),
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            });
+                                                                        }
+                                                                    }
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                            ui.add_space(6.0);
+                                        }
+                                    });
+                            }
+                        }
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        theme::text_caption(
+                            "Loose folder backup/import uses manifest.json + payloads/. External third-party save adapters are planned for a follow-up update.",
+                        )
+                        .color(palette.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(theme::animated_button("Close", palette)).clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+            });
+
+        if let Some(key) = toggle_expand_key
+            && !self.save_manager.expanded_containers.remove(&key)
+        {
+            self.save_manager.expanded_containers.insert(key);
+        }
+        if let Some(new_slot_id) = switch_slot_id {
+            self.save_manager.selected_slot_id = new_slot_id;
+            self.save_manager.pending_action = None;
+            self.save_manager.feedback = None;
+            self.save_manager.expanded_containers.clear();
+            self.refresh_save_manager_inventory();
+        }
+        if do_refresh && !self.deterministic {
+            self.refresh_save_overview();
+            self.refresh_save_manager_inventory();
+        }
+        if do_open_folder && !self.deterministic {
+            if let Some(paths) = &slot_paths {
+                match super::open_local_folder(&paths.slot_dir) {
+                    Ok(()) => {
+                        self.save_manager.feedback =
+                            Some(Ok(format!("Opened folder for slot '{}'.", paths.slot_id)));
+                    }
+                    Err(err) => {
+                        self.save_manager.feedback = Some(Err(err));
+                    }
+                }
+            }
+        }
+        if do_export && !self.deterministic && !session_active {
+            if let Some(paths) = &slot_paths
+                && let Some(dest_dir) = rfd::FileDialog::new()
+                    .set_title("Choose an empty folder for loose save backup")
+                    .pick_folder()
+            {
+                match export_loose_saves(&paths.gamesave_dir, &dest_dir) {
+                    Ok(summary) => {
+                        let skip_note = if summary.skipped_files > 0 {
+                            format!(" ({} skipped)", summary.skipped_files)
+                        } else {
+                            String::new()
+                        };
+                        self.save_manager.feedback = Some(Ok(format!(
+                            "Exported {}, {}, {} ({}){skip_note}.",
+                            format_count(summary.partition_count as u64, "partition", "partitions"),
+                            format_count(summary.container_count as u64, "container", "containers"),
+                            format_count(summary.blob_count as u64, "blob", "blobs"),
+                            format_iec_bytes(summary.total_bytes),
+                        )));
+                    }
+                    Err(err) => {
+                        self.save_manager.feedback = Some(Err(err.to_string()));
+                    }
+                }
+            }
+        }
+        if do_import && !self.deterministic && !session_active {
+            if let Some(paths) = &slot_paths
+                && let Some(source_dir) = rfd::FileDialog::new()
+                    .set_title("Select loose save backup folder (containing manifest.json)")
+                    .pick_folder()
+            {
+                match import_loose_saves(
+                    &source_dir,
+                    &paths.gamesave_dir,
+                    ImportConflictPolicy::FailIfNonEmpty,
+                ) {
+                    Ok(summary) => {
+                        self.save_manager.pending_action = None;
+                        self.save_manager.feedback = Some(Ok(format!(
+                            "Imported {}, {}, {} ({}) into slot '{}'.",
+                            format_count(summary.partition_count as u64, "partition", "partitions"),
+                            format_count(summary.container_count as u64, "container", "containers"),
+                            format_count(summary.blob_count as u64, "blob", "blobs"),
+                            format_iec_bytes(summary.total_bytes),
+                            paths.slot_id,
+                        )));
+                        self.refresh_save_overview();
+                        self.refresh_save_manager_inventory();
+                    }
+                    Err(GameSaveExportError::TargetNonEmpty) => {
+                        self.save_manager.pending_action =
+                            Some(SaveManagerConfirmAction::ImportOccupiedSlot {
+                                slot_id: selected_slot_id.clone(),
+                                slot_label: selected_slot_label.clone(),
+                                source_dir,
+                            });
+                        self.save_manager.feedback = None;
+                    }
+                    Err(err) => {
+                        self.save_manager.feedback = Some(Err(err.to_string()));
+                    }
+                }
+            }
+        }
+        if let Some(action) = queue_delete_container {
+            self.save_manager.pending_action = Some(action);
+            self.save_manager.feedback = None;
+        }
+        if queue_clear_slot {
+            self.save_manager.pending_action = Some(SaveManagerConfirmAction::ClearSlot {
+                slot_id: selected_slot_id,
+                slot_label: selected_slot_label,
+            });
+            self.save_manager.feedback = None;
+        }
+        if cancel_confirm_action {
+            self.save_manager.pending_action = None;
+        } else if do_confirm_action && !self.deterministic && !session_active {
+            if let Some(action) = self.save_manager.pending_action.take() {
+                match action {
+                    SaveManagerConfirmAction::DeleteContainer {
+                        slot_id,
+                        scid,
+                        xuid,
+                        container_name,
+                        ..
+                    } => {
+                        if let Some(root) = self.save_overview.location.root() {
+                            let del_res: Result<bool, String> = resolve_slot_paths(root, &slot_id)
+                                .map_err(|e| e.to_string())
+                                .and_then(|p| {
+                                    delete_gamesave_container(
+                                        &p.gamesave_dir,
+                                        &scid,
+                                        xuid,
+                                        &container_name,
+                                    )
+                                    .map_err(|e| e.to_string())
+                                });
+                            match del_res {
+                                Ok(true) => {
+                                    self.save_manager.feedback = Some(Ok(format!(
+                                        "Deleted container '{container_name}' from slot '{slot_id}'."
+                                    )));
+                                    self.refresh_save_overview();
+                                    self.refresh_save_manager_inventory();
+                                }
+                                Ok(false) => {
+                                    self.save_manager.feedback = Some(Ok(format!(
+                                        "Container '{container_name}' was already absent."
+                                    )));
+                                    self.refresh_save_overview();
+                                    self.refresh_save_manager_inventory();
+                                }
+                                Err(err) => {
+                                    self.save_manager.feedback = Some(Err(err.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    SaveManagerConfirmAction::ClearSlot {
+                        slot_id,
+                        slot_label,
+                    } => {
+                        if let Some(root) = self.save_overview.location.root() {
+                            match resolve_slot_paths(root, &slot_id) {
+                                Ok(paths) => match clear_gamesave_root(&paths.gamesave_dir) {
+                                    Ok(removed) => {
+                                        self.save_manager.feedback = Some(Ok(format!(
+                                            "Cleared {} from slot '{slot_label}' [{slot_id}].",
+                                            format_count(removed as u64, "container", "containers")
+                                        )));
+                                        self.refresh_save_overview();
+                                        self.refresh_save_manager_inventory();
+                                    }
+                                    Err(err) => {
+                                        self.save_manager.feedback = Some(Err(err.to_string()));
+                                    }
+                                },
+                                Err(err) => {
+                                    self.save_manager.feedback = Some(Err(err.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    SaveManagerConfirmAction::ImportOccupiedSlot {
+                        slot_id,
+                        source_dir,
+                        ..
+                    } => {
+                        if let Some(root) = self.save_overview.location.root() {
+                            match resolve_slot_paths(root, &slot_id) {
+                                Ok(paths) => match import_loose_saves(
+                                    &source_dir,
+                                    &paths.gamesave_dir,
+                                    ImportConflictPolicy::BackupAndReplace,
+                                ) {
+                                    Ok(summary) => {
+                                        let backup_note = summary
+                                            .backup_dir_name
+                                            .as_deref()
+                                            .map(|name| {
+                                                format!(" Previous saves backed up to '{name}'.")
+                                            })
+                                            .unwrap_or_default();
+                                        self.save_manager.feedback = Some(Ok(format!(
+                                            "Imported {}, {}, {} ({}) into slot '{slot_id}'.{backup_note}",
+                                            format_count(
+                                                summary.partition_count as u64,
+                                                "partition",
+                                                "partitions"
+                                            ),
+                                            format_count(
+                                                summary.container_count as u64,
+                                                "container",
+                                                "containers"
+                                            ),
+                                            format_count(
+                                                summary.blob_count as u64,
+                                                "blob",
+                                                "blobs"
+                                            ),
+                                            format_iec_bytes(summary.total_bytes),
+                                        )));
+                                        self.refresh_save_overview();
+                                        self.refresh_save_manager_inventory();
+                                    }
+                                    Err(err) => {
+                                        self.save_manager.feedback = Some(Err(err.to_string()));
+                                    }
+                                },
+                                Err(err) => {
+                                    self.save_manager.feedback = Some(Err(err.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if close_modal {
+            self.save_manager.open = false;
+            self.save_manager.pending_action = None;
+        }
     }
 }

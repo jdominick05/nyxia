@@ -19,6 +19,7 @@ use nyxia_os::{AudioPlaybackStream, HighResTimerGuard, RingBufferAudio, VirtualI
 
 use crate::bench::{BENCH_DISPLAY_TITLE, BenchSessionSettings, run_bench_session_thread};
 use crate::demo3d::{Demo3dSettings, run_3d_session_thread};
+use crate::save_slots::SaveSlotPaths;
 use crate::upscale::FrameCapMode;
 
 use super::cache::CacheSaverSlots;
@@ -78,6 +79,7 @@ pub(crate) struct LaunchSessionTelemetry {
 /// Handle to a running (or completed) guest emulation session.
 pub struct LaunchSession {
     pub title_name: String,
+    pub locked_save_slot_id: Option<String>,
     pub frame_sink: Arc<FrameSink>,
     pub input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
     pub logs: Arc<Mutex<Vec<String>>>,
@@ -191,6 +193,7 @@ impl LaunchSession {
 
         Self {
             title_name: "Nyxia 3D Temporal Demo".to_string(),
+            locked_save_slot_id: None,
             frame_sink,
             input_target,
             logs,
@@ -292,6 +295,7 @@ impl LaunchSession {
 
         Self {
             title_name: BENCH_DISPLAY_TITLE.to_string(),
+            locked_save_slot_id: None,
             frame_sink,
             input_target,
             logs,
@@ -329,6 +333,8 @@ impl LaunchSession {
     }
 
     /// Launch a library title (`.szvd` archive or loose directory) on a background thread.
+    ///
+    /// `save_slot_paths` locks the resolved active save slot for the lifetime of this session.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn start_title(
@@ -341,7 +347,7 @@ impl LaunchSession {
         pipeline_cache_override: Option<PathBuf>,
         shader_cache_override: Option<PathBuf>,
         shader_cache_enabled: bool,
-        save_dir_override: Option<PathBuf>,
+        save_slot_paths: Option<SaveSlotPaths>,
         native_window: Option<NativeWindowTarget>,
         trace_hle: bool,
         capture_first_nonblack: bool,
@@ -356,7 +362,7 @@ impl LaunchSession {
             pipeline_cache_override,
             shader_cache_override,
             shader_cache_enabled,
-            save_dir_override,
+            save_slot_paths,
             native_window,
             trace_hle,
             capture_first_nonblack,
@@ -777,16 +783,17 @@ impl LaunchSession {
         pipeline_cache_override: Option<PathBuf>,
         shader_cache_override: Option<PathBuf>,
         shader_cache_enabled: bool,
-        save_dir_override: Option<PathBuf>,
+        save_slot_paths: Option<SaveSlotPaths>,
         native_window: Option<NativeWindowTarget>,
         trace_hle: bool,
         capture_first_nonblack: bool,
     ) -> Self {
-        let save_dir = if title_path.is_some() {
-            crate::save_storage::resolve_save_dir(save_dir_override.as_deref(), true)
+        let save_slot_paths = if title_path.is_some() {
+            save_slot_paths
         } else {
             None
         };
+        let locked_save_slot_id = save_slot_paths.as_ref().map(|s| s.slot_id.clone());
         let config_path = crate::config::resolve_portable_config_path();
         let (cfg, cfg_status) = crate::config::load_config(&config_path);
         if matches!(
@@ -870,7 +877,7 @@ impl LaunchSession {
                     trace_hle,
                     pipeline_cache_path,
                     shader_cache_path,
-                    save_dir,
+                    save_slot_paths,
                     native_wiring,
                     sink_bg,
                     input_bg,
@@ -889,6 +896,7 @@ impl LaunchSession {
 
         Self {
             title_name,
+            locked_save_slot_id,
             frame_sink,
             input_target,
             logs,

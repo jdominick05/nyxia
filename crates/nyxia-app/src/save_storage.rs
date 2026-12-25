@@ -32,16 +32,12 @@ pub(crate) fn gamesave_storage_dir(save_dir: &Path) -> PathBuf {
     save_dir.join(GAMESAVE_DIR_NAME)
 }
 
-/// Resolve the active save storage root from CLI, `NYXIA_SAVE_DIR`, and
-/// optional platform user data directory fallback.
-pub(crate) fn resolve_save_dir(
-    cli_override: Option<&Path>,
-    use_platform_default: bool,
-) -> Option<PathBuf> {
-    resolve_save_dir_from_env(
-        cli_override,
-        std::env::var_os(SAVE_DIR_ENV),
-        use_platform_default,
+/// Resolve the platform default user data directory for persistent saves
+/// (`%LOCALAPPDATA%/nyxia/saves` on Windows,
+/// `$HOME/Library/Application Support/nyxia/saves` on macOS,
+/// `$XDG_DATA_HOME/nyxia/saves` or `$HOME/.local/share/nyxia/saves` on other Unix).
+pub(crate) fn platform_default_save_dir() -> Option<PathBuf> {
+    default_platform_save_dir(
         std::env::var_os("LOCALAPPDATA"),
         std::env::var_os("XDG_DATA_HOME"),
         std::env::var_os("HOME"),
@@ -49,6 +45,7 @@ pub(crate) fn resolve_save_dir(
 }
 
 /// Pure testable resolver for save storage directory precedence.
+#[cfg(test)]
 pub(crate) fn resolve_save_dir_from_env(
     cli_override: Option<&Path>,
     env_override: Option<OsString>,
@@ -69,6 +66,7 @@ pub(crate) fn resolve_save_dir_from_env(
     None
 }
 
+#[cfg(test)]
 fn parse_save_dir_env_override(raw: OsString) -> Option<PathBuf> {
     if let Some(text) = raw.to_str() {
         let trimmed = text.trim();

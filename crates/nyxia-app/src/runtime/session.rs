@@ -26,6 +26,7 @@ use nyxia_hle::{
 use nyxia_os::{HostClock, HostMemory, VirtualInput, default_clock, default_memory};
 use nyxia_vfs::{LayeredVfs, LooseDirVfs, SzvdReader, TitleVfs};
 
+use crate::save_slots::SaveSlotPaths;
 use crate::upscale::FrameCapMode;
 
 use super::cache::{CacheSaverSlots, SessionHostShutdownGuard};
@@ -280,7 +281,7 @@ pub(super) fn run_session_thread(
     trace_hle: bool,
     pipeline_cache_path: Option<PathBuf>,
     shader_cache_path: Option<PathBuf>,
-    save_dir: Option<PathBuf>,
+    save_slot_paths: Option<SaveSlotPaths>,
     native_wiring: Option<NativePresentWiring>,
     frame_sink: Arc<FrameSink>,
     input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
@@ -519,7 +520,7 @@ pub(super) fn run_session_thread(
                 renderdoc_target_guard,
             })
         },
-        save_dir,
+        save_slot_paths,
         native_wiring,
         frame_sink,
         input_target,
@@ -599,7 +600,7 @@ fn run_session_thread_with_init<F>(
     title_path: Option<PathBuf>,
     entry_override: Option<String>,
     init_host: F,
-    save_dir: Option<PathBuf>,
+    save_slot_paths: Option<SaveSlotPaths>,
     native_wiring: Option<NativePresentWiring>,
     frame_sink: Arc<FrameSink>,
     input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
@@ -620,7 +621,7 @@ fn run_session_thread_with_init<F>(
         title_path,
         entry_override,
         init_host,
-        save_dir,
+        save_slot_paths,
         native_wiring,
         &frame_sink,
         &input_target,
@@ -706,7 +707,7 @@ fn run_session_inner<F>(
     title_path: Option<PathBuf>,
     entry_override: Option<String>,
     init_host: F,
-    save_dir: Option<PathBuf>,
+    save_slot_paths: Option<SaveSlotPaths>,
     native_wiring: Option<NativePresentWiring>,
     frame_sink: &Arc<FrameSink>,
     input_target: &Mutex<Option<Arc<VirtualInput>>>,
@@ -906,19 +907,30 @@ where
 
     let memory: Arc<dyn HostMemory> = Arc::from(default_memory());
     let clock: Arc<dyn HostClock> = Arc::from(default_clock());
-    let kernel = match save_dir.as_deref() {
-        Some(dir) => KernelContext::with_storage_roots(
-            Arc::clone(&vfs) as Arc<dyn TitleVfs>,
-            memory,
-            Arc::clone(&clock),
-            crate::save_storage::console_storage_dir(dir),
-            Some(crate::save_storage::gamesave_storage_dir(dir)),
-        ),
-        None => KernelContext::new(
-            Arc::clone(&vfs) as Arc<dyn TitleVfs>,
-            memory,
-            Arc::clone(&clock),
-        ),
+    let kernel = match save_slot_paths.as_ref() {
+        Some(slot) => {
+            push_log(
+                logs,
+                format!("Persistent save storage locked to slot '{}'", slot.slot_id),
+            );
+            KernelContext::with_storage_roots(
+                Arc::clone(&vfs) as Arc<dyn TitleVfs>,
+                memory,
+                Arc::clone(&clock),
+                slot.console_dir.clone(),
+                Some(slot.gamesave_dir.clone()),
+            )
+        }
+        None => {
+            if !is_homebrew {
+                push_log(logs, "Save storage mode: ephemeral (in-memory only)");
+            }
+            KernelContext::new(
+                Arc::clone(&vfs) as Arc<dyn TitleVfs>,
+                memory,
+                Arc::clone(&clock),
+            )
+        }
     };
     *kernel_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&kernel));
     struct KernelFaultSnapshotGuard {

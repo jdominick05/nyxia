@@ -1,11 +1,14 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use egui::{Align2, CornerRadius, Margin, Stroke, Vec2};
 use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS};
 
-use super::{NyxiaApp, PackerMode, Tab, TitleWindowSession};
+use super::{
+    NyxiaApp, PackerMode, PendingRestartTarget, PendingSessionTeardown, Tab, TitleWindowSession,
+};
 use crate::bench::{BenchPage, BenchSessionSettings};
 use crate::demo3d::Demo3dSettings;
 use crate::game_window::{CliLaunchState, LaunchRequest, LaunchTarget, LaunchViewportEnv};
@@ -202,6 +205,25 @@ impl NyxiaApp {
         {
             return;
         }
+        let save_slot_paths = self.resolve_launch_save_slot_paths();
+        let target_slot_id = save_slot_paths.as_ref().map(|s| s.slot_id.as_str());
+        if let Some(pending) = self.pending_session_teardowns.iter().find(|t| {
+            t.locked_save_slot_id.as_deref() == target_slot_id
+                && !t.teardown_done.load(Ordering::Acquire)
+        }) {
+            let target = LaunchTarget::Title(entry);
+            if !self
+                .pending_restarts
+                .iter()
+                .any(|r| launch_targets_match(&r.target, &target))
+            {
+                self.pending_restarts.push(PendingRestartTarget {
+                    target,
+                    wait_for: Arc::clone(&pending.teardown_done),
+                });
+            }
+            return;
+        }
         let id = self.alloc_session_id();
         let native_surface = if self.deterministic {
             None
@@ -224,7 +246,7 @@ impl NyxiaApp {
             self.pipeline_cache_path.clone(),
             self.shader_cache_path.clone(),
             self.config.shader_cache_enabled,
-            self.save_dir_path.clone(),
+            save_slot_paths,
             native_target,
             false,
             false,
@@ -296,6 +318,7 @@ impl NyxiaApp {
             .as_ref()
             .map(NativePresentationSurface::target);
         let capture_first_nonblack = req.dump_first_nonblack_frame.is_some();
+        let save_slot_paths = self.resolve_launch_save_slot_paths();
         let session = LaunchSession::start_title(
             entry.display_name.clone(),
             entry.path.clone(),
@@ -306,7 +329,7 @@ impl NyxiaApp {
             self.pipeline_cache_path.clone(),
             self.shader_cache_path.clone(),
             self.config.shader_cache_enabled,
-            self.save_dir_path.clone(),
+            save_slot_paths,
             native_target,
             req.trace_hle,
             capture_first_nonblack,
@@ -325,10 +348,32 @@ impl NyxiaApp {
         self.title_windows.push(win);
     }
 
+    fn launch_restart_target(&mut self, target: LaunchTarget) {
+        match target {
+            LaunchTarget::HomebrewDemo => self.start_homebrew_demo(),
+            LaunchTarget::Homebrew3dDemo => self.start_homebrew_3d_demo(),
+            LaunchTarget::Bench => self.start_bench(),
+            LaunchTarget::Title(entry) => self.start_title_launch(entry),
+        }
+    }
+
     pub(super) fn show_launch_viewport(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
         self.pending_surface_destroys
             .retain_mut(|entry| !entry.poll_destroy());
+        let (teardown_finished, ready_restarts) = self.poll_pending_session_teardowns();
+        if teardown_finished && !self.deterministic {
+            self.refresh_shader_cache_snapshot();
+            self.refresh_save_overview();
+        }
+        for target in ready_restarts {
+            self.launch_restart_target(target);
+        }
         if self.title_windows.is_empty() {
+            if (!self.pending_session_teardowns.is_empty() || !self.pending_restarts.is_empty())
+                && !self.deterministic
+            {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
             return;
         }
         let hw_slots = if self.deterministic {
@@ -351,11 +396,21 @@ impl NyxiaApp {
         self.pending_surface_destroys
             .extend(outcome.pending_destroys);
         let removed_any = !outcome.to_remove.is_empty();
+        let mut removed_teardowns: Vec<(LaunchTarget, Arc<AtomicBool>)> = Vec::new();
         for idx in outcome.to_remove.into_iter().rev() {
-            self.title_windows.remove(idx);
+            let win = self.title_windows.remove(idx);
+            let teardown_done = win.session.native_teardown_done();
+            if !teardown_done.load(Ordering::Acquire) {
+                self.pending_session_teardowns.push(PendingSessionTeardown {
+                    locked_save_slot_id: win.session.locked_save_slot_id.clone(),
+                    teardown_done: Arc::clone(&teardown_done),
+                });
+            }
+            removed_teardowns.push((win.launch_target, teardown_done));
         }
         if removed_any && !self.deterministic {
             self.refresh_shader_cache_snapshot();
+            self.refresh_save_overview();
         }
         if outcome.config_dirty && !self.deterministic {
             self.persist_config();
@@ -368,13 +423,36 @@ impl NyxiaApp {
             return;
         }
         for target in outcome.restart_targets {
-            match target {
-                LaunchTarget::HomebrewDemo => self.start_homebrew_demo(),
-                LaunchTarget::Homebrew3dDemo => self.start_homebrew_3d_demo(),
-                LaunchTarget::Bench => self.start_bench(),
-                LaunchTarget::Title(entry) => self.start_title_launch(entry),
+            let wait_for = removed_teardowns
+                .iter()
+                .find(|(removed, _)| launch_targets_match(removed, &target))
+                .map(|(_, done)| Arc::clone(done));
+            if let Some(done) = wait_for
+                && !done.load(Ordering::Acquire)
+            {
+                self.pending_restarts.push(PendingRestartTarget {
+                    target,
+                    wait_for: done,
+                });
+            } else {
+                self.launch_restart_target(target);
             }
         }
+        if (!self.pending_session_teardowns.is_empty() || !self.pending_restarts.is_empty())
+            && !self.deterministic
+        {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+}
+
+fn launch_targets_match(a: &LaunchTarget, b: &LaunchTarget) -> bool {
+    match (a, b) {
+        (LaunchTarget::HomebrewDemo, LaunchTarget::HomebrewDemo)
+        | (LaunchTarget::Homebrew3dDemo, LaunchTarget::Homebrew3dDemo)
+        | (LaunchTarget::Bench, LaunchTarget::Bench) => true,
+        (LaunchTarget::Title(ea), LaunchTarget::Title(eb)) => ea.path == eb.path,
+        _ => false,
     }
 }
 
