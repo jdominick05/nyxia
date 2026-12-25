@@ -1,10 +1,12 @@
 //! Live startup pipeline-preparation screen, translucent `Shift+Tab` in-game overlay,
 //! and corner toast notifications for the pop-out game window.
 
+use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, Area, Color32, CornerRadius, Margin, Order, Pos2, Rect, ScrollArea, Sense, Stroke, Vec2,
+    Align, Align2, Area, Color32, CornerRadius, FontId, Margin, Order, Painter, Pos2, Rect,
+    ScrollArea, Sense, Stroke, Vec2, Visuals,
 };
 use nyxia_d3d12::{
     ShaderDiskCacheLoadOutcome, ShaderDiskCacheLoadStatus, ShaderDiskCacheSaveOutcome,
@@ -217,31 +219,96 @@ pub fn startup_screen_headline(
     cache_load: Option<ShaderDiskCacheLoadOutcome>,
 ) -> (&'static str, Option<String>) {
     let Some(outcome) = cache_load else {
-        return ("Preparing graphics pipelines...", None);
+        return ("Preparing shaders…", None);
     };
     match outcome.status {
         ShaderDiskCacheLoadStatus::Loaded => {
             let sub = (outcome.loaded_compiled > 0)
                 .then(|| format!("Loaded {} cached shaders", outcome.loaded_compiled));
-            ("Preparing graphics pipelines...", sub)
+            ("Preparing shaders…", sub)
         }
         ShaderDiskCacheLoadStatus::FingerprintMismatch => (
-            "Rebuilding shader cache (translator updated)...",
-            Some(format!("Cache status: {}", outcome.status.as_str())),
+            "Rebuilding shader cache…",
+            Some("Translator updated — refreshing cached shaders".to_string()),
         ),
         ShaderDiskCacheLoadStatus::Missing => (
-            "Building shader cache (first launch)...",
-            Some(format!("Cache status: {}", outcome.status.as_str())),
+            "Building shader cache…",
+            Some("First launch — future startups will be faster".to_string()),
         ),
         ShaderDiskCacheLoadStatus::Corrupt
         | ShaderDiskCacheLoadStatus::VersionMismatch
         | ShaderDiskCacheLoadStatus::ChecksumMismatch
         | ShaderDiskCacheLoadStatus::Oversize
         | ShaderDiskCacheLoadStatus::ReadFailed => (
-            "Rebuilding shader cache...",
-            Some(format!("Cache status: {}", outcome.status.as_str())),
+            "Rebuilding shader cache…",
+            Some("Refreshing invalid shader cache".to_string()),
         ),
     }
+}
+
+/// Human-friendly stage badge label shown in the top-right of the startup splash card.
+#[must_use]
+fn startup_stage_badge(cache_load: Option<ShaderDiskCacheLoadOutcome>) -> &'static str {
+    let Some(outcome) = cache_load else {
+        return "Cache Warm";
+    };
+    match outcome.status {
+        ShaderDiskCacheLoadStatus::Loaded => "Cache Warm",
+        ShaderDiskCacheLoadStatus::Missing => "First Launch",
+        ShaderDiskCacheLoadStatus::FingerprintMismatch
+        | ShaderDiskCacheLoadStatus::Corrupt
+        | ShaderDiskCacheLoadStatus::VersionMismatch
+        | ShaderDiskCacheLoadStatus::ChecksumMismatch
+        | ShaderDiskCacheLoadStatus::Oversize
+        | ShaderDiskCacheLoadStatus::ReadFailed => "Cache Rebuild",
+    }
+}
+
+/// Scope high-contrast dark `egui::Visuals` onto `ui` so checkboxes, sliders,
+/// separators, and scrollbars stay crisp even when the launcher uses a Light theme.
+fn apply_dark_overlay_visuals(ui: &mut egui::Ui, dark: &ThemePalette) {
+    let mut v = Visuals::dark();
+    v.dark_mode = true;
+    v.override_text_color = Some(dark.text_primary);
+    v.weak_text_color = Some(dark.text_muted);
+    v.panel_fill = dark.bg_card;
+    v.window_fill = dark.bg_card;
+    v.window_stroke = Stroke::new(1.0, dark.border_subtle);
+    v.faint_bg_color = dark.bg_inset;
+    v.extreme_bg_color = dark.bg_input;
+    v.text_edit_bg_color = Some(dark.bg_input);
+    v.hyperlink_color = dark.accent_bright;
+    v.warn_fg_color = dark.badge_warn_fg;
+    v.error_fg_color = dark.danger;
+    v.selection.bg_fill = dark.accent_soft_bg;
+    v.selection.stroke = Stroke::new(1.0, dark.accent);
+    v.slider_trailing_fill = true;
+
+    v.widgets.noninteractive.bg_fill = dark.bg_card;
+    v.widgets.noninteractive.weak_bg_fill = dark.bg_card;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, dark.border_hairline);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, dark.text_secondary);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+
+    v.widgets.inactive.bg_fill = dark.bg_card_elevated;
+    v.widgets.inactive.weak_bg_fill = dark.bg_card_elevated;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, dark.border_subtle);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, dark.text_primary);
+    v.widgets.inactive.corner_radius = CornerRadius::same(6);
+
+    v.widgets.hovered.bg_fill = dark.bg_hover;
+    v.widgets.hovered.weak_bg_fill = dark.bg_hover;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, dark.accent);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.2, dark.text_primary);
+    v.widgets.hovered.corner_radius = CornerRadius::same(6);
+
+    v.widgets.active.bg_fill = dark.accent_soft_bg;
+    v.widgets.active.weak_bg_fill = dark.accent_soft_bg;
+    v.widgets.active.bg_stroke = Stroke::new(1.5, dark.accent_bright);
+    v.widgets.active.fg_stroke = Stroke::new(1.5, dark.accent_soft);
+    v.widgets.active.corner_radius = CornerRadius::same(6);
+
+    ui.style_mut().visuals = v;
 }
 
 /// Minimum idle duration before the startup screen displays a slow-shader notice.
@@ -381,73 +448,171 @@ pub fn render_startup_pipeline_screen(
     ui.ctx()
         .request_repaint_after(STARTUP_SCREEN_REPAINT_INTERVAL);
 
-    let card_bg = Color32::from_rgb(12, 15, 22);
-    let text_dim = Color32::from_rgb(156, 168, 186);
-    let text_hi = Color32::from_rgb(238, 243, 248);
-    let bar_track = Color32::from_rgba_unmultiplied(156, 168, 186, 36);
+    let dark = palette.for_dark_overlay();
+    apply_dark_overlay_visuals(ui, &dark);
+
+    let avail = ui.available_size();
+    let card_w = (avail.x - 32.0).clamp(320.0, 440.0);
+    let height_id = egui::Id::unique("nyxia_startup_card_height");
+    let prev_h = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(height_id))
+        .unwrap_or(280.0);
+    let top_pad = ((avail.y - prev_h) * 0.5).max(16.0);
+    let left_pad = ((avail.x - card_w) * 0.5).max(16.0);
+
+    ui.add_space(top_pad);
+    ui.horizontal(|ui| {
+        ui.add_space(left_pad);
+        let resp = render_startup_pipeline_card(ui, &dark, progress, card_w);
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(height_id, resp.rect.height()));
+    });
+}
+
+/// Render the 440px branded Concept B startup splash card inside `ui`.
+pub(crate) fn render_startup_pipeline_card(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    progress: &StartupPipelineProgress,
+    card_w: f32,
+) -> egui::Response {
+    let dark = palette.for_dark_overlay();
     let time_secs = ui.ctx().input(|i| i.time);
     let sweep = indeterminate_sweep_span(time_secs, 0.30);
+    let bar_track = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
 
     let (headline, subtitle) = startup_screen_headline(progress.cache_load);
+    let stage_badge = startup_stage_badge(progress.cache_load);
     let checkpoint_line = format_checkpoint_line(progress.checkpoint);
     let pso_line = match format_psos_per_sec(progress.psos_per_sec) {
         Some(rate) => format!("{} · {rate}", format_psos_prepared(progress.psos_prepared)),
         None => format_psos_prepared(progress.psos_prepared),
     };
     let cache_line = format_shader_cache_line(progress.cache_hits, progress.cache_misses);
+    let elapsed_line = format!("Elapsed: {}", format_elapsed_mm_ss(progress.elapsed));
+    let host_line =
+        format_host_pipeline_counts(progress.host_gfx_pipelines, progress.host_compute_pipelines);
     let idle_line = format_startup_idle_line(progress.idle_for);
+    let inner_w = (card_w - 56.0).max(240.0);
 
-    ui.vertical_centered(|ui| {
-        let avail_h = ui.available_height();
-        ui.add_space((avail_h * 0.5 - 118.0).max(16.0));
-        egui::Frame::NONE
-            .fill(card_bg)
-            .stroke(Stroke::new(1.0, palette.border_subtle))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(36, 28))
-            .show(ui, |ui| {
-                ui.set_min_width(380.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(theme::text_display(headline).color(text_hi));
-                    if let Some(sub) = subtitle {
-                        ui.add_space(4.0);
-                        ui.label(theme::text_mono_value(sub).color(text_dim));
-                    }
-                    ui.add_space(12.0);
-                    paint_activity_bar(ui, 320.0, 5.0, bar_track, palette.accent, Some(sweep));
-                    ui.add_space(12.0);
-                    ui.label(theme::text_mono_emphasis(pso_line).color(palette.accent_bright));
-                    ui.add_space(2.0);
-                    ui.label(
-                        theme::text_mono_value(format_host_pipeline_counts(
-                            progress.host_gfx_pipelines,
-                            progress.host_compute_pipelines,
-                        ))
-                        .color(text_dim),
-                    );
-                    ui.add_space(8.0);
-                    ui.label(theme::text_mono_value(cache_line).color(text_dim));
-                    if let Some(cp_line) = checkpoint_line {
-                        ui.add_space(6.0);
-                        ui.label(theme::text_mono_value(cp_line).color(text_dim));
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        theme::text_mono_value(format!(
-                            "Elapsed: {}",
-                            format_elapsed_mm_ss(progress.elapsed)
-                        ))
-                        .color(text_dim),
-                    );
-                    if let Some(idle_text) = idle_line {
-                        ui.add_space(6.0);
-                        ui.label(
-                            theme::text_caption(idle_text).color(Color32::from_rgb(184, 194, 210)),
-                        );
-                    }
+    egui::Frame::NONE
+        .fill(dark.bg_card)
+        .stroke(Stroke::new(1.0, dark.border_subtle))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(28, 24))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                // Top brand row: NX hex badge + NYXIA + right-aligned stage pill.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    theme::paint_nx_badge(ui, 26.0, &dark);
+                    ui.label(theme::text_body("NYXIA").strong().color(dark.text_primary));
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let pill_border = dark.accent.lerp_to_gamma(dark.accent_soft_bg, 0.35);
+                        egui::Frame::NONE
+                            .fill(dark.accent_soft_bg)
+                            .stroke(Stroke::new(1.0, pill_border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    theme::text_badge(stage_badge)
+                                        .strong()
+                                        .color(dark.accent_bright),
+                                );
+                            });
+                    });
                 });
+
+                ui.add_space(16.0);
+                ui.label(theme::text_display(headline).color(dark.text_primary));
+                if let Some(sub) = subtitle {
+                    ui.add_space(4.0);
+                    ui.label(theme::text_body(sub).color(dark.text_secondary));
+                }
+
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        theme::text_caption("Warming Vulkan pipelines").color(dark.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            theme::text_mono_value(&elapsed_line)
+                                .strong()
+                                .color(dark.text_primary),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+                paint_activity_bar(ui, inner_w, 5.0, bar_track, dark.accent, Some(sweep));
+
+                // Structured inset metric strip (prepared PSOs + shader lookup hit-rate).
+                ui.add_space(16.0);
+                egui::Frame::NONE
+                    .fill(dark.bg_inset)
+                    .stroke(Stroke::new(1.0, dark.border_hairline))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(14, 11))
+                    .show(ui, |ui| {
+                        let strip_w = (inner_w - 28.0).max(200.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(strip_w);
+                            ui.label(
+                                theme::text_mono_emphasis(&pso_line).color(dark.accent_bright),
+                            );
+                            ui.add_space(7.0);
+                            paint_hairline_divider(ui, strip_w, dark.border_hairline);
+                            ui.add_space(7.0);
+                            ui.label(
+                                theme::text_mono_value(&cache_line).color(dark.text_secondary),
+                            );
+                        });
+                    });
+
+                // Quiet host-pipeline & optional checkpoint details (kept separate from prepared PSOs).
+                ui.add_space(10.0);
+                ui.label(theme::text_mono_caption(host_line).color(dark.text_muted));
+                if let Some(cp_line) = checkpoint_line {
+                    ui.add_space(4.0);
+                    ui.label(theme::text_mono_caption(cp_line).color(dark.text_muted));
+                }
+
+                // Calm 3s slow-shader notice with pulsing dot at bottom.
+                if let Some(idle_text) = idle_line {
+                    ui.add_space(12.0);
+                    paint_hairline_divider(ui, inner_w, dark.border_hairline);
+                    ui.add_space(10.0);
+                    let pulse = 0.55 + 0.45 * (0.5 + 0.5 * (time_secs * 4.5).sin()) as f32;
+                    let dot_col = scale_color_alpha(dark.accent_bright, pulse);
+                    let halo_col = scale_color_alpha(dark.accent_bright, pulse * 0.25);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 4.8, halo_col);
+                        ui.painter().circle_filled(dot_rect.center(), 2.8, dot_col);
+                        ui.label(theme::text_caption(idle_text).color(dark.text_secondary));
+                    });
+                }
             });
-    });
+        })
+        .response
+}
+
+fn paint_hairline_divider(ui: &mut egui::Ui, width: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(1.0), 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left(), rect.center().y),
+            Pos2::new(rect.right(), rect.center().y),
+        ],
+        Stroke::new(1.0, color),
+    );
 }
 
 /// Render the full-window translucent `Shift+Tab` overlay and return user actions.
@@ -462,6 +627,7 @@ pub fn render_in_game_overlay(
         return action;
     }
 
+    let dark = palette.for_dark_overlay();
     let screen = ctx.content_rect();
     Area::new(egui::Id::unique((
         "nyxia_overlay_backdrop",
@@ -474,611 +640,1561 @@ pub fn render_in_game_overlay(
         ui.painter().rect_filled(
             rect,
             CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(0, 0, 0, 178),
+            Color32::from_rgba_unmultiplied(6, 8, 12, 176),
         );
     });
+
+    let panel_w = (screen.width() - 48.0).clamp(480.0, 660.0);
+    let panel_h = (screen.height() - 48.0).clamp(320.0, 440.0);
+    let inner_w = panel_w - 2.0;
+    let header_h = 48.0;
+    let footer_h = 34.0;
+    let middle_h = (panel_h - 2.0 - header_h - 1.0 - footer_h - 1.0).max(160.0);
+    let rail_w = 172.0;
+    let content_w = (inner_w - rail_w).max(260.0);
+    let panel_fill =
+        Color32::from_rgba_unmultiplied(dark.bg_card.r(), dark.bg_card.g(), dark.bg_card.b(), 246);
 
     Area::new(egui::Id::unique(("nyxia_overlay_panel", params.session_id)))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            let max_w = (screen.width() - 48.0).clamp(320.0, 560.0);
-            let max_h = (screen.height() - 48.0).clamp(280.0, 680.0);
+            apply_dark_overlay_visuals(ui, &dark);
             egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(15, 19, 27, 242))
-                .stroke(Stroke::new(1.0, palette.border))
+                .fill(panel_fill)
+                .stroke(Stroke::new(1.0, dark.border_subtle))
                 .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::symmetric(24, 20))
+                .inner_margin(Margin::same(1))
                 .show(ui, |ui| {
-                    ui.set_min_width(max_w.min(440.0));
-                    ui.set_max_width(max_w);
-                    ui.set_max_height(max_h);
+                    ui.set_min_size(Vec2::new(inner_w, panel_h - 2.0));
+                    ui.set_max_size(Vec2::new(inner_w, panel_h - 2.0));
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                    // Header row
-                    ui.horizontal(|ui| {
-                        if state.page != OverlayPage::Menu
-                            && ui
-                                .add(theme::animated_button("← Back", palette).small())
-                                .clicked()
-                        {
-                            state.page = OverlayPage::Menu;
-                        }
-                        ui.vertical(|ui| {
+                    // Zone 1 — Top Header (48px)
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, header_h),
+                        egui::Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add_space(16.0);
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            theme::paint_nx_badge(ui, 24.0, &dark);
                             ui.label(
                                 theme::text_section_title(params.title_name)
-                                    .color(Color32::from_rgb(240, 244, 248)),
+                                    .color(dark.text_primary),
                             );
-                            let sub = match state.page {
-                                OverlayPage::Menu => {
-                                    format!("{} · Shift+Tab or Esc to resume", params.adapter_name)
-                                }
-                                OverlayPage::Display => "Display settings".to_string(),
-                                OverlayPage::Graphics => "Graphics settings".to_string(),
-                                OverlayPage::Audio => "Audio settings".to_string(),
-                                OverlayPage::Controller => "Controller settings".to_string(),
-                                OverlayPage::Performance => "Performance monitoring".to_string(),
-                            };
-                            ui.label(
-                                theme::text_caption(sub).color(Color32::from_rgb(160, 174, 194)),
-                            );
-                        });
-                    });
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(10.0);
+                            ui.label(theme::text_caption("·").color(dark.text_muted));
+                            let adapter_max_w = (inner_w - 300.0).max(80.0);
+                            ui.add(
+                                egui::Label::new(
+                                    theme::text_caption(params.adapter_name).color(dark.text_muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(params.adapter_name);
+                            let _ = adapter_max_w;
 
-                    ScrollArea::vertical()
-                        .id_salt(("nyxia_overlay_scroll", params.session_id, state.page as u8))
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| match state.page {
-                            OverlayPage::Menu => {
-                                render_menu_page(ui, palette, state, params, &mut action);
-                            }
-                            OverlayPage::Display => {
-                                render_display_page(ui, palette, params, &mut action);
-                            }
-                            OverlayPage::Graphics => {
-                                render_graphics_page(ui, palette, params, &mut action);
-                            }
-                            OverlayPage::Audio => {
-                                render_audio_page(ui, palette, params, &mut action);
-                            }
-                            OverlayPage::Controller => {
-                                render_controller_page(ui, palette, params);
-                            }
-                            OverlayPage::Performance => {
-                                render_performance_page(ui, palette, params, &mut action);
-                            }
-                        });
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(14.0);
+                                if overlay_resume_button(ui, &dark).clicked() {
+                                    action.resume = true;
+                                }
+                            });
+                        },
+                    );
+                    paint_hairline_divider(ui, inner_w, dark.border_hairline);
+
+                    // Zone 2 — Middle Split Pane (Left 172px rail | Right content scroll pane)
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, middle_h),
+                        egui::Layout::left_to_right(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                            // Left 172px Category Rail
+                            let rail_rect =
+                                Rect::from_min_size(ui.cursor().min, Vec2::new(rail_w, middle_h));
+                            ui.painter().rect_filled(
+                                rail_rect,
+                                CornerRadius::ZERO,
+                                dark.bg_sidebar,
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(rail_rect.right() - 0.5, rail_rect.top()),
+                                    Pos2::new(rail_rect.right() - 0.5, rail_rect.bottom()),
+                                ],
+                                Stroke::new(1.0, dark.border_hairline),
+                            );
+
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(rail_w, middle_h),
+                                egui::Layout::top_down(Align::Min),
+                                |ui| {
+                                    egui::Frame::NONE
+                                        .inner_margin(Margin::symmetric(10, 10))
+                                        .show(ui, |ui| {
+                                            ui.set_min_size(Vec2::new(
+                                                rail_w - 20.0,
+                                                middle_h - 20.0,
+                                            ));
+                                            ui.set_max_size(Vec2::new(
+                                                rail_w - 20.0,
+                                                middle_h - 20.0,
+                                            ));
+                                            ui.spacing_mut().item_spacing.y = 3.0;
+
+                                            for (page, label) in [
+                                                (OverlayPage::Menu, "Overview"),
+                                                (OverlayPage::Display, "Display"),
+                                                (OverlayPage::Graphics, "Graphics"),
+                                                (OverlayPage::Audio, "Audio"),
+                                                (OverlayPage::Controller, "Controller"),
+                                                (OverlayPage::Performance, "Performance"),
+                                            ] {
+                                                if overlay_rail_item(
+                                                    ui,
+                                                    &dark,
+                                                    page,
+                                                    label,
+                                                    state.page == page,
+                                                )
+                                                .clicked()
+                                                {
+                                                    state.page = page;
+                                                }
+                                            }
+
+                                            // Bottom-pinned quiet Restart & danger Exit actions
+                                            ui.with_layout(
+                                                egui::Layout::bottom_up(Align::Min),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                                    if overlay_rail_action(
+                                                        ui,
+                                                        &dark,
+                                                        RailActionIcon::Exit,
+                                                        "Exit to Library",
+                                                        true,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        action.return_to_library = true;
+                                                    }
+                                                    if overlay_rail_action(
+                                                        ui,
+                                                        &dark,
+                                                        RailActionIcon::Restart,
+                                                        "Restart title",
+                                                        false,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        action.restart_title = true;
+                                                    }
+                                                    ui.add_space(5.0);
+                                                    paint_hairline_divider(
+                                                        ui,
+                                                        rail_w - 20.0,
+                                                        dark.border_hairline,
+                                                    );
+                                                },
+                                            );
+                                        });
+                                },
+                            );
+
+                            // Right Content Pane
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(content_w, middle_h),
+                                egui::Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_min_size(Vec2::new(content_w, middle_h));
+                                    ui.set_max_size(Vec2::new(content_w, middle_h));
+                                    ScrollArea::vertical()
+                                        .id_salt((
+                                            "nyxia_overlay_scroll",
+                                            params.session_id,
+                                            state.page as u8,
+                                        ))
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            egui::Frame::NONE
+                                                .inner_margin(Margin::symmetric(18, 14))
+                                                .show(ui, |ui| {
+                                                    let pane_w = (content_w - 36.0).max(200.0);
+                                                    ui.set_width(pane_w);
+                                                    ui.spacing_mut().item_spacing =
+                                                        Vec2::new(8.0, 8.0);
+                                                    let section_kicker = match state.page {
+                                                        OverlayPage::Menu => {
+                                                            "OVERVIEW · QUICK CONTROLS"
+                                                        }
+                                                        OverlayPage::Display => "DISPLAY SETTINGS",
+                                                        OverlayPage::Graphics => {
+                                                            "GRAPHICS SETTINGS"
+                                                        }
+                                                        OverlayPage::Audio => "AUDIO SETTINGS",
+                                                        OverlayPage::Controller => {
+                                                            "CONTROLLER SETTINGS"
+                                                        }
+                                                        OverlayPage::Performance => {
+                                                            "PERFORMANCE HUD"
+                                                        }
+                                                    };
+                                                    ui.label(
+                                                        theme::text_badge(section_kicker)
+                                                            .strong()
+                                                            .color(dark.text_muted),
+                                                    );
+                                                    ui.add_space(2.0);
+                                                    match state.page {
+                                                        OverlayPage::Menu => {
+                                                            render_overview_page(
+                                                                ui,
+                                                                &dark,
+                                                                params,
+                                                                &mut action,
+                                                            );
+                                                        }
+                                                        OverlayPage::Display => {
+                                                            render_display_page(
+                                                                ui,
+                                                                &dark,
+                                                                params,
+                                                                &mut action,
+                                                            );
+                                                        }
+                                                        OverlayPage::Graphics => {
+                                                            render_graphics_page(
+                                                                ui,
+                                                                &dark,
+                                                                params,
+                                                                &mut action,
+                                                            );
+                                                        }
+                                                        OverlayPage::Audio => {
+                                                            render_audio_page(
+                                                                ui,
+                                                                &dark,
+                                                                params,
+                                                                &mut action,
+                                                            );
+                                                        }
+                                                        OverlayPage::Controller => {
+                                                            render_controller_page(
+                                                                ui, &dark, params,
+                                                            );
+                                                        }
+                                                        OverlayPage::Performance => {
+                                                            render_performance_page(
+                                                                ui,
+                                                                &dark,
+                                                                params,
+                                                                &mut action,
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                },
+                            );
+                        },
+                    );
+
+                    paint_hairline_divider(ui, inner_w, dark.border_hairline);
+
+                    // Zone 3 — Bottom Hotkey Legend Strip (34px)
+                    let footer_rect =
+                        Rect::from_min_size(ui.cursor().min, Vec2::new(inner_w, footer_h));
+                    ui.painter().rect_filled(
+                        footer_rect,
+                        CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: 11,
+                            se: 11,
+                        },
+                        dark.bg_sidebar,
+                    );
+                    let footer_w_id =
+                        egui::Id::unique(("nyxia_overlay_footer_w", params.session_id));
+                    let prev_footer_w = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<f32>(footer_w_id))
+                        .unwrap_or(462.0);
+                    let footer_pad = ((inner_w - prev_footer_w) * 0.5).max(12.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, footer_h),
+                        egui::Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add_space(footer_pad);
+                            let row_resp = ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                paint_keycap(ui, "Esc", &dark);
+                                ui.label(theme::text_badge("/").color(dark.text_muted));
+                                paint_keycap(ui, "Shift+Tab", &dark);
+                                ui.label(theme::text_caption("Resume").color(dark.text_secondary));
+                                ui.label(theme::text_caption("·").color(dark.text_muted));
+                                paint_keycap(ui, "F3", &dark);
+                                ui.label(
+                                    theme::text_caption("Cycle HUD").color(dark.text_secondary),
+                                );
+                                ui.label(theme::text_caption("·").color(dark.text_muted));
+                                paint_keycap(ui, "F11", &dark);
+                                ui.label(
+                                    theme::text_caption("Fullscreen").color(dark.text_secondary),
+                                );
+                                ui.label(theme::text_caption("·").color(dark.text_muted));
+                                paint_keycap(ui, "F12", &dark);
+                                ui.label(
+                                    theme::text_caption("Screenshot").color(dark.text_secondary),
+                                );
+                            });
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(footer_w_id, row_resp.response.rect.width())
+                            });
+                        },
+                    );
                 });
         });
 
     action
 }
 
-fn menu_button<'a>(
-    label: &'a str,
-    variant: ButtonVariant,
-    palette: &'a ThemePalette,
-) -> AnimatedButton<'a> {
-    AnimatedButton::new(theme::text_button(label).strong(), variant, palette)
-        .min_size(Vec2::new(260.0, 32.0))
+#[derive(Debug, Clone, Copy)]
+enum RailActionIcon {
+    Restart,
+    Exit,
 }
 
-fn render_menu_page(
+fn overlay_rail_item(
     ui: &mut egui::Ui,
-    palette: &ThemePalette,
-    state: &mut OverlayState,
+    dark: &ThemePalette,
+    page: OverlayPage,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
+    let desired = Vec2::new(ui.available_width(), 30.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let deterministic = ui.style().animation_time == 0.0;
+        let t = if deterministic {
+            0.0
+        } else {
+            ui.ctx().animate_bool_with_time(resp.id, hovered, 0.14)
+        };
+
+        let fill = if selected {
+            dark.bg_card_elevated
+        } else if pressed {
+            dark.bg_hover
+        } else {
+            Color32::TRANSPARENT.lerp_to_gamma(dark.bg_hover, t)
+        };
+        let stroke = if selected {
+            Stroke::new(1.0, dark.border_subtle)
+        } else {
+            Stroke::NONE
+        };
+
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(7),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+
+        // 3px inset left accent pill bar when active.
+        if selected {
+            let bar = Rect::from_min_size(
+                Pos2::new(rect.left() + 3.0, rect.center().y - 8.0),
+                Vec2::new(3.0, 16.0),
+            );
+            painter.rect_filled(bar, CornerRadius::same(2), dark.accent);
+        }
+
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 19.0, rect.center().y),
+            Vec2::splat(13.0),
+        );
+        let icon_col = if selected {
+            dark.accent_bright
+        } else {
+            dark.text_muted.lerp_to_gamma(dark.text_secondary, t)
+        };
+        paint_overlay_page_icon(painter, icon_rect, page, icon_col);
+
+        let text_col = if selected {
+            dark.text_primary
+        } else {
+            dark.text_secondary.lerp_to_gamma(dark.text_primary, t)
+        };
+        let rt = if selected {
+            theme::text_body(label).strong().color(text_col)
+        } else {
+            theme::text_body(label).color(text_col)
+        };
+        let galley = egui::WidgetText::from(rt).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
+        let text_pos = Pos2::new(rect.left() + 33.0, rect.center().y - galley.size().y * 0.5);
+        painter.galley(text_pos, galley, text_col);
+    }
+
+    if resp.hovered() {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn overlay_rail_action(
+    ui: &mut egui::Ui,
+    dark: &ThemePalette,
+    icon: RailActionIcon,
+    label: &str,
+    danger: bool,
+) -> egui::Response {
+    let desired = Vec2::new(ui.available_width(), 28.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let deterministic = ui.style().animation_time == 0.0;
+        let t = if deterministic {
+            0.0
+        } else {
+            ui.ctx().animate_bool_with_time(resp.id, hovered, 0.14)
+        };
+
+        let hover_fill = if danger {
+            dark.badge_err_bg
+        } else {
+            dark.bg_hover
+        };
+        let fill = if pressed {
+            hover_fill
+        } else {
+            Color32::TRANSPARENT.lerp_to_gamma(hover_fill, t)
+        };
+        let fg = if danger {
+            dark.danger
+        } else {
+            dark.text_secondary.lerp_to_gamma(dark.text_primary, t)
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(6), fill);
+
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 18.0, rect.center().y),
+            Vec2::splat(12.0),
+        );
+        paint_rail_action_icon(painter, icon_rect, icon, fg);
+
+        let galley = egui::WidgetText::from(theme::text_caption(label).color(fg)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
+        let text_pos = Pos2::new(rect.left() + 31.0, rect.center().y - galley.size().y * 0.5);
+        painter.galley(text_pos, galley, fg);
+    }
+
+    if resp.hovered() {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn paint_overlay_page_icon(painter: &Painter, rect: Rect, page: OverlayPage, color: Color32) {
+    let stroke = Stroke::new(1.2, color);
+    match page {
+        OverlayPage::Menu => {
+            // 2x2 crisp rounded-square grid.
+            let gap = 2.0;
+            let cell = (rect.width() - gap) * 0.5;
+            let r = CornerRadius::same(1);
+            for row in 0..2 {
+                for col in 0..2 {
+                    let pos = Pos2::new(
+                        rect.left() + (col as f32) * (cell + gap),
+                        rect.top() + (row as f32) * (cell + gap),
+                    );
+                    painter.rect_stroke(
+                        Rect::from_min_size(pos, Vec2::splat(cell)),
+                        r,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        OverlayPage::Display => {
+            // Monitor bezel + stand + base.
+            let screen_r = Rect::from_min_max(
+                Pos2::new(rect.left(), rect.top() + 0.5),
+                Pos2::new(rect.right(), rect.bottom() - 3.5),
+            );
+            painter.rect_stroke(
+                screen_r,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            let cx = rect.center().x;
+            painter.line_segment(
+                [
+                    Pos2::new(cx, screen_r.bottom()),
+                    Pos2::new(cx, rect.bottom() - 1.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(cx - 3.2, rect.bottom() - 0.8),
+                    Pos2::new(cx + 3.2, rect.bottom() - 0.8),
+                ],
+                stroke,
+            );
+        }
+        OverlayPage::Graphics => {
+            // Stacked layers diamond + two chevrons.
+            let cx = rect.center().x;
+            let dx = rect.width() * 0.48;
+            let top_y = rect.top() + 0.8;
+            let mid_y = rect.top() + 4.3;
+            let bot_y = rect.top() + 7.6;
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    Pos2::new(cx, top_y),
+                    Pos2::new(cx + dx, mid_y),
+                    Pos2::new(cx, bot_y),
+                    Pos2::new(cx - dx, mid_y),
+                ],
+                stroke,
+            ));
+            for offset in [2.6_f32, 5.1_f32] {
+                painter.add(egui::Shape::line(
+                    vec![
+                        Pos2::new(cx - dx, mid_y + offset),
+                        Pos2::new(cx, bot_y + offset),
+                        Pos2::new(cx + dx, mid_y + offset),
+                    ],
+                    Stroke::new(1.1, color),
+                ));
+            }
+        }
+        OverlayPage::Audio => {
+            paint_speaker_icon(painter, rect, color, false);
+        }
+        OverlayPage::Controller => {
+            // Gamepad capsule + D-pad + face button dots.
+            let body = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 8.6));
+            painter.rect_stroke(
+                body,
+                CornerRadius::same(4),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            let dl = Pos2::new(body.left() + 3.4, body.center().y);
+            let d_stroke = Stroke::new(1.1, color);
+            painter.line_segment(
+                [dl + Vec2::new(-1.6, 0.0), dl + Vec2::new(1.6, 0.0)],
+                d_stroke,
+            );
+            painter.line_segment(
+                [dl + Vec2::new(0.0, -1.6), dl + Vec2::new(0.0, 1.6)],
+                d_stroke,
+            );
+            let rb = Pos2::new(body.right() - 3.6, body.center().y);
+            painter.circle_filled(rb + Vec2::new(-1.1, 0.9), 0.95, color);
+            painter.circle_filled(rb + Vec2::new(1.1, -0.9), 0.95, color);
+        }
+        OverlayPage::Performance => {
+            // Crisp ascending sparkline / pulse polyline.
+            let l = rect.left() + 0.5;
+            let w = rect.width() - 1.0;
+            let b = rect.bottom() - 1.5;
+            let h = rect.height() - 3.0;
+            let pts = vec![
+                Pos2::new(l, b - h * 0.25),
+                Pos2::new(l + w * 0.28, b - h * 0.65),
+                Pos2::new(l + w * 0.52, b - h * 0.35),
+                Pos2::new(l + w * 0.78, b - h * 0.92),
+                Pos2::new(l + w, b - h * 0.55),
+            ];
+            painter.add(egui::Shape::line(pts, Stroke::new(1.3, color)));
+        }
+    }
+}
+
+fn paint_speaker_icon(painter: &Painter, rect: Rect, color: Color32, muted: bool) {
+    let stroke = Stroke::new(1.15, color);
+    let cy = rect.center().y;
+    let l = rect.left() + 0.8;
+    let body = vec![
+        Pos2::new(l, cy - 2.0),
+        Pos2::new(l + 2.5, cy - 2.0),
+        Pos2::new(l + 5.4, cy - 4.4),
+        Pos2::new(l + 5.4, cy + 4.4),
+        Pos2::new(l + 2.5, cy + 2.0),
+        Pos2::new(l, cy + 2.0),
+    ];
+    painter.add(egui::Shape::closed_line(body, stroke));
+    if muted {
+        let x0 = l + 7.4;
+        let x1 = rect.right() - 0.6;
+        painter.line_segment([Pos2::new(x0, cy - 2.4), Pos2::new(x1, cy + 2.4)], stroke);
+        painter.line_segment([Pos2::new(x1, cy - 2.4), Pos2::new(x0, cy + 2.4)], stroke);
+    } else {
+        let ax = l + 7.6;
+        painter.add(egui::Shape::line(
+            vec![
+                Pos2::new(ax, cy - 2.4),
+                Pos2::new(ax + 1.1, cy),
+                Pos2::new(ax, cy + 2.4),
+            ],
+            Stroke::new(1.1, color),
+        ));
+        let bx = l + 9.8;
+        painter.add(egui::Shape::line(
+            vec![
+                Pos2::new(bx, cy - 3.8),
+                Pos2::new(bx + 1.4, cy),
+                Pos2::new(bx, cy + 3.8),
+            ],
+            Stroke::new(1.1, color),
+        ));
+    }
+}
+
+fn paint_rail_action_icon(painter: &Painter, rect: Rect, icon: RailActionIcon, color: Color32) {
+    let stroke = Stroke::new(1.15, color);
+    let c = rect.center();
+    match icon {
+        RailActionIcon::Restart => {
+            let r = rect.width() * 0.40;
+            let steps = 12;
+            let start = -0.35_f32;
+            let span = TAU * 0.76;
+            let pts: Vec<Pos2> = (0..=steps)
+                .map(|i| {
+                    let ang = start + span * (i as f32 / steps as f32);
+                    Pos2::new(c.x + r * ang.cos(), c.y + r * ang.sin())
+                })
+                .collect();
+            let tip = *pts.first().unwrap_or(&c);
+            painter.add(egui::Shape::line(pts, stroke));
+            painter.line_segment([tip, tip + Vec2::new(-2.8, -0.4)], stroke);
+            painter.line_segment([tip, tip + Vec2::new(-0.4, -2.8)], stroke);
+        }
+        RailActionIcon::Exit => {
+            let l = rect.left() + 1.0;
+            let mid = c.x - 0.5;
+            let t = rect.top() + 1.5;
+            let b = rect.bottom() - 1.5;
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(mid, t),
+                    Pos2::new(l, t),
+                    Pos2::new(l, b),
+                    Pos2::new(mid, b),
+                ],
+                stroke,
+            ));
+            let r = rect.right() - 0.8;
+            painter.line_segment([Pos2::new(l + 3.2, c.y), Pos2::new(r, c.y)], stroke);
+            painter.line_segment([Pos2::new(r - 2.5, c.y - 2.3), Pos2::new(r, c.y)], stroke);
+            painter.line_segment([Pos2::new(r - 2.5, c.y + 2.3), Pos2::new(r, c.y)], stroke);
+        }
+    }
+}
+
+/// Solid primary Resume button with a crisp procedural vector play triangle
+/// (zero missing-glyph boxes across bundled fonts).
+fn overlay_resume_button(ui: &mut egui::Ui, dark: &ThemePalette) -> egui::Response {
+    let desired = Vec2::new(98.0, 30.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let deterministic = ui.style().animation_time == 0.0;
+        let t = if deterministic {
+            0.0
+        } else {
+            ui.ctx().animate_bool_with_time(resp.id, hovered, 0.14)
+        };
+        let fill = if pressed {
+            dark.accent.lerp_to_gamma(dark.bg_canvas, 0.16)
+        } else {
+            dark.accent.lerp_to_gamma(dark.accent_hover, t)
+        };
+        let fg = dark.accent_text;
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(7), fill);
+
+        let galley = egui::WidgetText::from(theme::text_button("Resume").strong().color(fg))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            );
+        let tri_w = 7.0;
+        let tri_h = 8.4;
+        let gap = 6.0;
+        let group_w = tri_w + gap + galley.size().x;
+        let start_x = rect.center().x - group_w * 0.5;
+        let cy = rect.center().y;
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(start_x, cy - tri_h * 0.5),
+                Pos2::new(start_x + tri_w, cy),
+                Pos2::new(start_x, cy + tri_h * 0.5),
+            ],
+            fg,
+            Stroke::NONE,
+        ));
+        let text_pos = Pos2::new(start_x + tri_w + gap, cy - galley.size().y * 0.5);
+        painter.galley(text_pos, galley, fg);
+    }
+    if resp.hovered() {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn overlay_segmented_choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    dark: &ThemePalette,
+    options: &[(T, &str, &str)],
+    current: T,
+) -> Option<T> {
+    let is_rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
+    let mut picked = None;
+    theme::segmented_frame(dark).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let mut render_item = |&(val, label, tooltip): &(T, &str, &str)| {
+                let selected = current == val;
+                let mut resp = ui.add(overlay_segment_button(label, selected, dark));
+                if !tooltip.is_empty() && tooltip != label {
+                    resp = resp.on_hover_text(tooltip);
+                }
+                if resp.clicked() && !selected {
+                    picked = Some(val);
+                }
+            };
+            if is_rtl {
+                for item in options.iter().rev() {
+                    render_item(item);
+                }
+            } else {
+                for item in options {
+                    render_item(item);
+                }
+            }
+        });
+    });
+    picked
+}
+
+fn paint_keycap(ui: &mut egui::Ui, label: &str, dark: &ThemePalette) {
+    egui::Frame::NONE
+        .fill(dark.bg_inset)
+        .stroke(Stroke::new(1.0, dark.border_subtle))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(theme::text_mono_caption(label).color(dark.text_primary));
+        });
+}
+
+fn overlay_segment_button<'a>(
+    label: &'a str,
+    selected: bool,
+    dark: &'a ThemePalette,
+) -> AnimatedButton<'a> {
+    let variant = if selected {
+        ButtonVariant::Custom {
+            fill: dark.accent_soft_bg,
+            hover_fill: dark.accent_soft_bg.lerp_to_gamma(dark.accent, 0.18),
+            active_fill: dark.accent_soft_bg,
+            text: dark.accent_soft,
+            hover_text: dark.accent_soft,
+            border: dark.accent,
+            hover_border: dark.accent_bright,
+            base_stroke: 1.0,
+        }
+    } else {
+        ButtonVariant::Segment { selected: false }
+    };
+    AnimatedButton::new(theme::text_caption(label).strong(), variant, dark).small()
+}
+
+fn overlay_group_card(
+    ui: &mut egui::Ui,
+    dark: &ThemePalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let card_w = ui.available_width();
+    egui::Frame::NONE
+        .fill(dark.bg_inset)
+        .stroke(Stroke::new(1.0, dark.border_hairline))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width((card_w - 28.0).max(180.0));
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+            add_contents(ui);
+        });
+}
+
+fn overlay_row_divider(ui: &mut egui::Ui, dark: &ThemePalette) {
+    ui.add_space(9.0);
+    paint_hairline_divider(ui, ui.available_width(), dark.border_hairline);
+    ui.add_space(9.0);
+}
+
+fn overlay_setting_row(
+    ui: &mut egui::Ui,
+    dark: &ThemePalette,
+    title: &str,
+    subtitle: &str,
+    right_control: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(theme::text_body(title).strong().color(dark.text_primary));
+            if !subtitle.is_empty() {
+                ui.label(theme::text_caption(subtitle).color(dark.text_muted));
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            right_control(ui);
+        });
+    });
+}
+
+fn overlay_toggle_row(
+    ui: &mut egui::Ui,
+    dark: &ThemePalette,
+    title: &str,
+    subtitle: &str,
+    value: bool,
+) -> bool {
+    let mut state = value;
+    let mut changed = false;
+    overlay_setting_row(ui, dark, title, subtitle, |ui| {
+        if theme::toggle_switch(ui, &mut state, dark).changed() {
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn accent_slider(
+    ui: &mut egui::Ui,
+    dark: &ThemePalette,
+    width: f32,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> egui::Response {
+    ui.scope(|ui| {
+        ui.style_mut().spacing.slider_width = width;
+        ui.style_mut().visuals.selection.bg_fill = dark.accent;
+        ui.style_mut().visuals.selection.stroke = Stroke::new(1.0, dark.accent_bright);
+        ui.style_mut().visuals.widgets.inactive.bg_fill = dark.bg_card_elevated;
+        ui.style_mut().visuals.widgets.inactive.fg_stroke = Stroke::new(1.5, dark.text_primary);
+        ui.style_mut().visuals.widgets.hovered.bg_fill = dark.bg_hover;
+        ui.style_mut().visuals.widgets.hovered.fg_stroke = Stroke::new(1.8, Color32::WHITE);
+        ui.style_mut().visuals.widgets.active.bg_fill = dark.accent_soft_bg;
+        ui.style_mut().visuals.widgets.active.fg_stroke = Stroke::new(2.0, dark.accent_bright);
+        ui.add(egui::Slider::new(value, range).show_value(false))
+    })
+    .inner
+}
+
+fn render_overview_page(
+    ui: &mut egui::Ui,
+    dark: &ThemePalette,
     params: &OverlayParams<'_>,
     action: &mut OverlayAction,
 ) {
-    ui.vertical_centered_justified(|ui| {
-        if ui
-            .add(menu_button("Resume", ButtonVariant::Accent, palette))
-            .clicked()
-        {
-            action.resume = true;
-        }
-        ui.add_space(4.0);
+    overlay_group_card(ui, dark, |ui| {
+        // 1. Frame Cap
+        overlay_setting_row(
+            ui,
+            dark,
+            "Frame Cap",
+            "Host swapchain pacing target",
+            |ui| {
+                const CAPS: [(FrameCapMode, &str, &str); 3] = [
+                    (FrameCapMode::Uncapped, "Uncapped", "Uncapped"),
+                    (FrameCapMode::Fps60, "60", "60 FPS"),
+                    (FrameCapMode::Fps120, "120", "120 FPS"),
+                ];
+                if let Some(cap) = overlay_segmented_choice(ui, dark, &CAPS, params.frame_cap_mode)
+                {
+                    action.new_frame_cap = Some(cap);
+                }
+            },
+        );
 
+        overlay_row_divider(ui, dark);
+
+        // 2. Performance HUD
+        overlay_setting_row(
+            ui,
+            dark,
+            "Performance HUD",
+            "On-screen telemetry tier (F3)",
+            |ui| {
+                const TIERS: [(PerfOverlayLevel, &str, &str); 4] = [
+                    (PerfOverlayLevel::Off, "Off", "Off"),
+                    (PerfOverlayLevel::Minimal, "Min", "Minimal"),
+                    (PerfOverlayLevel::Detailed, "Det", "Detailed"),
+                    (PerfOverlayLevel::Developer, "Dev", "Developer"),
+                ];
+                if let Some(tier) = overlay_segmented_choice(ui, dark, &TIERS, params.perf_level) {
+                    action.new_perf_level = Some(tier);
+                }
+            },
+        );
+
+        overlay_row_divider(ui, dark);
+
+        // 3. Master Volume + Mute toggle
+        let mut vol_pct = (params.audio_volume * 100.0).round().clamp(0.0, 100.0);
+        overlay_setting_row(ui, dark, "Master Volume", "Host audio output mix", |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let vol_text = if params.audio_muted {
+                "Muted".to_string()
+            } else {
+                format!("{vol_pct:.0}%")
+            };
+            let vol_col = if params.audio_muted {
+                dark.text_muted
+            } else {
+                dark.text_primary
+            };
+            ui.add_sized(
+                Vec2::new(38.0, 18.0),
+                egui::Label::new(theme::text_mono_value(vol_text).strong().color(vol_col)),
+            );
+            if accent_slider(ui, dark, 118.0, &mut vol_pct, 0.0..=100.0).changed() {
+                action.new_audio_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
+            }
+            let (mute_rect, mut mute_resp) =
+                ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+            if ui.is_rect_visible(mute_rect) {
+                let fill = if params.audio_muted {
+                    dark.badge_err_bg
+                } else if mute_resp.hovered() {
+                    dark.bg_hover
+                } else {
+                    dark.bg_card_elevated
+                };
+                let fg = if params.audio_muted {
+                    dark.danger
+                } else {
+                    dark.text_secondary
+                };
+                ui.painter().rect(
+                    mute_rect,
+                    CornerRadius::same(5),
+                    fill,
+                    Stroke::new(1.0, dark.border_subtle),
+                    egui::StrokeKind::Inside,
+                );
+                let icon_rect = Rect::from_center_size(mute_rect.center(), Vec2::splat(12.0));
+                paint_speaker_icon(ui.painter(), icon_rect, fg, params.audio_muted);
+            }
+            if mute_resp.hovered() {
+                mute_resp = mute_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
+            if mute_resp
+                .on_hover_text(if params.audio_muted {
+                    "Unmute host audio"
+                } else {
+                    "Mute host audio"
+                })
+                .clicked()
+            {
+                action.new_audio_muted = Some(!params.audio_muted);
+            }
+        });
+
+        overlay_row_divider(ui, dark);
+
+        // 4. Borderless Fullscreen
+        if overlay_toggle_row(
+            ui,
+            dark,
+            "Borderless Fullscreen",
+            "Instant exclusive-free presentation (F11)",
+            params.fullscreen,
+        ) {
+            action.toggle_fullscreen = true;
+        }
+
+        overlay_row_divider(ui, dark);
+
+        // 5. Take Screenshot (F12)
+        overlay_setting_row(
+            ui,
+            dark,
+            "Take Screenshot (F12)",
+            "Save lossless PNG capture",
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                paint_keycap(ui, "F12", dark);
+                if ui
+                    .add(theme::animated_button("Capture", dark).small())
+                    .clicked()
+                {
+                    action.take_screenshot = true;
+                }
+            },
+        );
+
+        // 6. Emulation pause row (only when supported by the active session)
         if params.can_pause {
+            overlay_row_divider(ui, dark);
             let pause_label = if params.is_paused {
                 "Resume emulation"
             } else {
                 "Pause emulation"
             };
-            if ui
-                .add(menu_button(pause_label, ButtonVariant::Standard, palette))
-                .clicked()
-            {
-                action.toggle_pause = true;
-            }
-        } else {
-            ui.add_enabled(
-                false,
-                menu_button(
-                    "Pause unsupported for live guest",
-                    ButtonVariant::Standard,
-                    palette,
-                ),
-            );
-        }
-
-        ui.add_space(8.0);
-        if ui
-            .add(menu_button(
-                "Display settings",
-                ButtonVariant::Standard,
-                palette,
-            ))
-            .clicked()
-        {
-            state.page = OverlayPage::Display;
-        }
-        if ui
-            .add(menu_button(
-                "Graphics settings",
-                ButtonVariant::Standard,
-                palette,
-            ))
-            .clicked()
-        {
-            state.page = OverlayPage::Graphics;
-        }
-        if ui
-            .add(menu_button(
-                "Audio settings",
-                ButtonVariant::Standard,
-                palette,
-            ))
-            .clicked()
-        {
-            state.page = OverlayPage::Audio;
-        }
-        if ui
-            .add(menu_button(
-                "Controller settings",
-                ButtonVariant::Standard,
-                palette,
-            ))
-            .clicked()
-        {
-            state.page = OverlayPage::Controller;
-        }
-        if ui
-            .add(menu_button(
-                "Performance monitoring",
-                ButtonVariant::Standard,
-                palette,
-            ))
-            .clicked()
-        {
-            state.page = OverlayPage::Performance;
-        }
-        ui.add_space(4.0);
-        if ui
-            .add(menu_button(
-                "Take screenshot (F12)",
-                ButtonVariant::Standard,
-                palette,
-            ))
-            .clicked()
-        {
-            action.take_screenshot = true;
-        }
-        ui.add_space(8.0);
-        if ui
-            .add(menu_button(
-                "Restart title",
-                ButtonVariant::Standard,
-                palette,
-            ))
-            .clicked()
-        {
-            action.restart_title = true;
-        }
-        if ui
-            .add(menu_button(
-                "Return to library",
-                ButtonVariant::Danger,
-                palette,
-            ))
-            .clicked()
-        {
-            action.return_to_library = true;
+            let pause_sub = if params.is_paused {
+                "Guest execution is currently paused"
+            } else {
+                "Temporarily halt guest execution"
+            };
+            overlay_setting_row(ui, dark, "Emulation State", pause_sub, |ui| {
+                if ui
+                    .add(theme::animated_button(pause_label, dark).small())
+                    .clicked()
+                {
+                    action.toggle_pause = true;
+                }
+            });
         }
     });
 }
 
 fn render_display_page(
     ui: &mut egui::Ui,
-    palette: &ThemePalette,
+    dark: &ThemePalette,
     params: &OverlayParams<'_>,
     action: &mut OverlayAction,
 ) {
-    let mut fs = params.fullscreen;
-    if ui
-        .checkbox(&mut fs, "Borderless fullscreen (Alt+Enter / F11)")
-        .changed()
-    {
-        action.toggle_fullscreen = true;
-    }
-    ui.add_space(4.0);
-    let mut aspect = params.preserve_aspect_ratio;
-    if ui
-        .checkbox(
-            &mut aspect,
-            "Preserve guest aspect ratio (black letterboxing)",
-        )
-        .changed()
-    {
-        action.toggle_preserve_aspect = true;
-    }
-    ui.add_space(4.0);
-    let mut on_top = params.always_on_top;
-    if ui.checkbox(&mut on_top, "Always on top").changed() {
-        action.toggle_always_on_top = true;
-    }
-    ui.add_space(4.0);
-    let mut native_present = params.native_vulkan_present_enabled;
-    if ui
-        .checkbox(
-            &mut native_present,
-            "Native Vulkan swapchain presentation (zero readback on Windows)",
-        )
-        .changed()
-    {
-        action.toggle_native_vulkan_present = true;
-    }
-    ui.add_space(4.0);
-    let mut pill = params.show_compilation_indicator;
-    if ui
-        .checkbox(&mut pill, "Show shader compilation indicator (in-game)")
-        .changed()
-    {
-        action.toggle_compilation_indicator = true;
-    }
-    ui.label(
-        theme::text_caption(format!("Status: {}", params.native_present_status.label())).color(
-            if params.native_present_status.is_native_active() {
-                palette.badge_ok_fg
-            } else {
-                palette.text_muted
-            },
-        ),
-    );
-    ui.add_space(10.0);
-    ui.separator();
-    ui.add_space(8.0);
-    ui.label(
-        theme::text_body("Mouse Capture")
-            .strong()
-            .color(palette.text_primary),
-    );
-    let mut cap = params.mouse_capture_enabled;
-    if ui
-        .checkbox(&mut cap, "Capture cursor inside game window when focused")
-        .changed()
-    {
-        action.toggle_mouse_capture = true;
-    }
-    let cap_status = if params.mouse_captured {
-        "Active (Shift+Tab always releases)"
-    } else if params.mouse_capture_enabled {
-        "Armed — click game surface to capture (Shift+Tab always releases)"
-    } else {
-        "Disabled"
-    };
-    ui.label(theme::text_caption(cap_status).color(palette.text_muted));
-    ui.add_space(6.0);
-    ui.label(theme::text_caption("Release shortcut:").color(palette.text_secondary));
-    ui.horizontal_wrapped(|ui| {
-        for sc in MouseReleaseShortcut::ALL {
-            let selected = params.mouse_release_shortcut == sc;
-            let btn = theme::animated_pill_button(sc.label(), selected, palette).small();
-            if ui.add(btn).clicked() && !selected {
-                action.new_mouse_release_shortcut = Some(sc);
-            }
+    overlay_group_card(ui, dark, |ui| {
+        if overlay_toggle_row(
+            ui,
+            dark,
+            "Borderless fullscreen",
+            "Toggle fullscreen presentation (Alt+Enter / F11)",
+            params.fullscreen,
+        ) {
+            action.toggle_fullscreen = true;
         }
+
+        overlay_row_divider(ui, dark);
+
+        if overlay_toggle_row(
+            ui,
+            dark,
+            "Preserve guest aspect ratio",
+            "Letterbox viewport to match guest proportions",
+            params.preserve_aspect_ratio,
+        ) {
+            action.toggle_preserve_aspect = true;
+        }
+
+        overlay_row_divider(ui, dark);
+
+        if overlay_toggle_row(
+            ui,
+            dark,
+            "Always on top",
+            "Keep the pop-out game window above other windows",
+            params.always_on_top,
+        ) {
+            action.toggle_always_on_top = true;
+        }
+
+        overlay_row_divider(ui, dark);
+
+        if overlay_toggle_row(
+            ui,
+            dark,
+            "Native Vulkan presentation",
+            "Zero-readback Vulkan swapchain presentation on Windows",
+            params.native_vulkan_present_enabled,
+        ) {
+            action.toggle_native_vulkan_present = true;
+        }
+        ui.add_space(4.0);
+        let status_col = if params.native_present_status.is_native_active() {
+            dark.badge_ok_fg
+        } else {
+            dark.text_muted
+        };
+        ui.label(
+            theme::text_caption(format!(
+                "Presentation status: {}",
+                params.native_present_status.label()
+            ))
+            .color(status_col),
+        );
+
+        overlay_row_divider(ui, dark);
+
+        if overlay_toggle_row(
+            ui,
+            dark,
+            "Shader compilation indicator",
+            "Show subtle bottom-left pill while shaders compile",
+            params.show_compilation_indicator,
+        ) {
+            action.toggle_compilation_indicator = true;
+        }
+    });
+
+    ui.add_space(10.0);
+    ui.label(
+        theme::text_badge("MOUSE CAPTURE")
+            .strong()
+            .color(dark.text_muted),
+    );
+    ui.add_space(2.0);
+
+    overlay_group_card(ui, dark, |ui| {
+        let cap_status = if params.mouse_captured {
+            "Active (Shift+Tab always releases)"
+        } else if params.mouse_capture_enabled {
+            "Armed — click game surface to capture"
+        } else {
+            "Disabled"
+        };
+        if overlay_toggle_row(
+            ui,
+            dark,
+            "Capture cursor when focused",
+            cap_status,
+            params.mouse_capture_enabled,
+        ) {
+            action.toggle_mouse_capture = true;
+        }
+
+        overlay_row_divider(ui, dark);
+
+        overlay_setting_row(
+            ui,
+            dark,
+            "Release shortcut",
+            "Hotkey to release captured cursor",
+            |ui| {
+                let shortcuts: Vec<_> = MouseReleaseShortcut::ALL
+                    .into_iter()
+                    .map(|sc| (sc, sc.label(), sc.label()))
+                    .collect();
+                if let Some(sc) =
+                    overlay_segmented_choice(ui, dark, &shortcuts, params.mouse_release_shortcut)
+                {
+                    action.new_mouse_release_shortcut = Some(sc);
+                }
+            },
+        );
     });
 }
 
 fn render_graphics_page(
     ui: &mut egui::Ui,
-    palette: &ThemePalette,
+    dark: &ThemePalette,
     params: &OverlayParams<'_>,
     action: &mut OverlayAction,
 ) {
-    ui.label(
-        theme::text_body("Frame Pacing / VSync")
-            .strong()
-            .color(palette.text_primary),
-    );
-    ui.horizontal_wrapped(|ui| {
-        for cap in FrameCapMode::ALL {
-            let selected = params.frame_cap_mode == cap;
-            let btn = theme::animated_pill_button(cap.label(), selected, palette).small();
-            if ui.add(btn).clicked() && !selected {
-                action.new_frame_cap = Some(cap);
-            }
-        }
-    });
+    overlay_group_card(ui, dark, |ui| {
+        overlay_setting_row(
+            ui,
+            dark,
+            "Frame pacing",
+            "Host deadline frame-rate cap",
+            |ui| {
+                let caps: Vec<_> = FrameCapMode::ALL
+                    .into_iter()
+                    .map(|cap| (cap, cap.label(), cap.label()))
+                    .collect();
+                if let Some(cap) = overlay_segmented_choice(ui, dark, &caps, params.frame_cap_mode)
+                {
+                    action.new_frame_cap = Some(cap);
+                }
+            },
+        );
 
-    ui.add_space(10.0);
-    ui.label(
-        theme::text_body("Upscaling")
-            .strong()
-            .color(palette.text_primary),
-    );
-    ui.horizontal_wrapped(|ui| {
-        for backend in UpscalerBackend::ALL {
-            let selected = params.upscaler_backend == backend;
-            let btn = theme::animated_pill_button(backend.label(), selected, palette).small();
-            if ui.add(btn).clicked() && !selected {
-                action.new_upscaler_backend = Some(backend);
+        overlay_row_divider(ui, dark);
+
+        ui.label(
+            theme::text_body("Upscaling backend")
+                .strong()
+                .color(dark.text_primary),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for backend in UpscalerBackend::ALL {
+                let selected = params.upscaler_backend == backend;
+                let btn = theme::animated_pill_button(backend.label(), selected, dark).small();
+                if ui.add(btn).clicked() && !selected {
+                    action.new_upscaler_backend = Some(backend);
+                }
             }
+        });
+
+        overlay_row_divider(ui, dark);
+
+        ui.label(
+            theme::text_body("Upscaling quality")
+                .strong()
+                .color(dark.text_primary),
+        );
+        ui.add_space(2.0);
+        ui.label(theme::text_caption("Internal render-resolution preset").color(dark.text_muted));
+        ui.add_space(6.0);
+        let qualities: Vec<_> = UpscalerQuality::ALL
+            .into_iter()
+            .map(|q| (q, q.label(), q.label()))
+            .collect();
+        if let Some(q) = overlay_segmented_choice(ui, dark, &qualities, params.upscaler_quality) {
+            action.new_upscaler_quality = Some(q);
         }
+
+        overlay_row_divider(ui, dark);
+
+        let mut sharp = params.upscaler_sharpness;
+        overlay_setting_row(
+            ui,
+            dark,
+            "Sharpness",
+            "Contrast-preserving post-upscale sharpen",
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_sized(
+                    Vec2::new(36.0, 18.0),
+                    egui::Label::new(
+                        theme::text_mono_value(format!("{:.0}%", sharp * 100.0))
+                            .strong()
+                            .color(dark.text_primary),
+                    ),
+                );
+                if accent_slider(ui, dark, 132.0, &mut sharp, 0.0..=1.0).changed() {
+                    action.new_upscaler_sharpness = Some(sharp);
+                }
+            },
+        );
     });
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        for q in UpscalerQuality::ALL {
-            let selected = params.upscaler_quality == q;
-            let btn = theme::animated_pill_button(q.label(), selected, palette).small();
-            if ui.add(btn).clicked() && !selected {
-                action.new_upscaler_quality = Some(q);
-            }
-        }
-    });
-    ui.add_space(4.0);
-    let mut sharp = params.upscaler_sharpness;
-    if ui
-        .add(egui::Slider::new(&mut sharp, 0.0..=1.0).text("Sharpness"))
-        .changed()
-    {
-        action.new_upscaler_sharpness = Some(sharp);
-    }
 
     if let Some(active_page) = params.bench_active_page {
         ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(8.0);
         ui.label(
-            theme::text_body(format!("Capability Bench — {}", active_page.title()))
+            theme::text_badge("CAPABILITY BENCH")
                 .strong()
-                .color(palette.text_primary),
+                .color(dark.text_muted),
         );
-        ui.horizontal_wrapped(|ui| {
-            for page in BenchPage::ALL {
-                let selected = active_page == page;
-                let btn =
-                    theme::animated_pill_button(page.short_label(), selected, palette).small();
-                if ui.add(btn).clicked() && !selected {
-                    action.select_bench_page = Some(page);
-                }
-            }
-        });
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            let run_label = if params.bench_report_running {
-                "Running All 10..."
-            } else {
-                "Run All 10 & Copy Report"
-            };
-            if ui
-                .add_enabled(
-                    !params.bench_report_running,
-                    theme::animated_accent_button(run_label, palette).small(),
-                )
-                .clicked()
-            {
-                action.run_bench_report = true;
-            }
-            if ui
-                .add(theme::animated_button("Open Hardware Issue", palette).small())
-                .clicked()
-            {
-                action.open_hardware_issue = true;
-            }
-        });
-        if let Some(status) = params.bench_report_status {
-            let (msg, color) = match status {
-                Ok(m) => (m.as_str(), palette.badge_ok_fg),
-                Err(e) => (e.as_str(), palette.badge_warn_fg),
-            };
-            ui.label(theme::text_caption(msg).color(color));
-        }
-        if let Some(issue_status) = params.open_issue_status {
-            let (msg, color) = match issue_status {
-                Ok(m) => (m.as_str(), palette.badge_ok_fg),
-                Err(e) => (e.as_str(), palette.badge_warn_fg),
-            };
-            ui.label(theme::text_caption(msg).color(color));
-        }
-        if let Some(report) = params.bench_report {
-            ui.add_space(4.0);
+        ui.add_space(2.0);
+        overlay_group_card(ui, dark, |ui| {
             ui.label(
-                theme::text_caption(format!(
-                    "{} ({} / {}) — {} page(s)",
-                    report.adapter_name,
-                    report.os,
-                    report.arch,
-                    report.pages.len()
-                ))
-                .color(palette.text_secondary),
+                theme::text_body(active_page.title())
+                    .strong()
+                    .color(dark.text_primary),
             );
-        }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                for page in BenchPage::ALL {
+                    let selected = active_page == page;
+                    let btn =
+                        theme::animated_pill_button(page.short_label(), selected, dark).small();
+                    if ui.add(btn).clicked() && !selected {
+                        action.select_bench_page = Some(page);
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                let run_label = if params.bench_report_running {
+                    "Running All 10…"
+                } else {
+                    "Run All 10 & Copy Report"
+                };
+                if ui
+                    .add_enabled(
+                        !params.bench_report_running,
+                        theme::animated_accent_button(run_label, dark).small(),
+                    )
+                    .clicked()
+                {
+                    action.run_bench_report = true;
+                }
+                if ui
+                    .add(theme::animated_button("Open Hardware Issue", dark).small())
+                    .clicked()
+                {
+                    action.open_hardware_issue = true;
+                }
+            });
+            if let Some(status) = params.bench_report_status {
+                ui.add_space(6.0);
+                let (msg, color) = match status {
+                    Ok(m) => (m.as_str(), dark.badge_ok_fg),
+                    Err(e) => (e.as_str(), dark.badge_warn_fg),
+                };
+                ui.label(theme::text_caption(msg).color(color));
+            }
+            if let Some(issue_status) = params.open_issue_status {
+                ui.add_space(4.0);
+                let (msg, color) = match issue_status {
+                    Ok(m) => (m.as_str(), dark.badge_ok_fg),
+                    Err(e) => (e.as_str(), dark.badge_warn_fg),
+                };
+                ui.label(theme::text_caption(msg).color(color));
+            }
+            if let Some(report) = params.bench_report {
+                ui.add_space(4.0);
+                ui.label(
+                    theme::text_caption(format!(
+                        "{} ({} / {}) — {} page(s)",
+                        report.adapter_name,
+                        report.os,
+                        report.arch,
+                        report.pages.len()
+                    ))
+                    .color(dark.text_secondary),
+                );
+            }
+        });
     }
 
     ui.add_space(10.0);
-    ui.separator();
-    ui.add_space(6.0);
-    let log_label = if params.show_runtime_logs {
-        "Hide HLE Logs"
-    } else {
-        "Show HLE Logs"
-    };
-    if ui
-        .add(theme::animated_button(log_label, palette).small())
-        .clicked()
-    {
-        action.toggle_logs = true;
-    }
-    if params.show_runtime_logs {
-        ui.add_space(4.0);
-        ScrollArea::vertical()
-            .id_salt(("nyxia_overlay_logs", params.session_id))
-            .max_height(140.0)
-            .show(ui, |ui| {
-                for line in params.logs_snapshot {
-                    ui.label(theme::text_mono_caption(line).color(palette.text_secondary));
+    overlay_group_card(ui, dark, |ui| {
+        let log_label = if params.show_runtime_logs {
+            "Hide HLE logs"
+        } else {
+            "Show HLE logs"
+        };
+        overlay_setting_row(
+            ui,
+            dark,
+            "Runtime diagnostics",
+            "Inspect live HLE and presentation trace lines",
+            |ui| {
+                if ui
+                    .add(theme::animated_button(log_label, dark).small())
+                    .clicked()
+                {
+                    action.toggle_logs = true;
                 }
-            });
-    }
+            },
+        );
+        if params.show_runtime_logs {
+            ui.add_space(8.0);
+            paint_hairline_divider(ui, ui.available_width(), dark.border_hairline);
+            ui.add_space(6.0);
+            ScrollArea::vertical()
+                .id_salt(("nyxia_overlay_logs", params.session_id))
+                .max_height(130.0)
+                .show(ui, |ui| {
+                    for line in params.logs_snapshot {
+                        ui.label(theme::text_mono_caption(line).color(dark.text_secondary));
+                    }
+                });
+        }
+    });
 }
 
 fn render_audio_page(
     ui: &mut egui::Ui,
-    palette: &ThemePalette,
+    dark: &ThemePalette,
     params: &OverlayParams<'_>,
     action: &mut OverlayAction,
 ) {
-    let mut muted = params.audio_muted;
-    if ui.checkbox(&mut muted, "Mute host audio output").changed() {
-        action.new_audio_muted = Some(muted);
-    }
-    ui.add_space(8.0);
-    let mut vol_pct = (params.audio_volume * 100.0).round().clamp(0.0, 100.0);
-    if ui
-        .add(
-            egui::Slider::new(&mut vol_pct, 0.0..=100.0)
-                .suffix("%")
-                .text("Master volume"),
-        )
-        .changed()
-    {
-        action.new_audio_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
-    }
+    overlay_group_card(ui, dark, |ui| {
+        if overlay_toggle_row(
+            ui,
+            dark,
+            "Mute host audio",
+            "Silence all guest audio output for this window",
+            params.audio_muted,
+        ) {
+            action.new_audio_muted = Some(!params.audio_muted);
+        }
+
+        overlay_row_divider(ui, dark);
+
+        let mut vol_pct = (params.audio_volume * 100.0).round().clamp(0.0, 100.0);
+        overlay_setting_row(
+            ui,
+            dark,
+            "Master volume",
+            "Output gain applied to the active audio mix",
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_sized(
+                    Vec2::new(36.0, 18.0),
+                    egui::Label::new(
+                        theme::text_mono_value(format!("{vol_pct:.0}%"))
+                            .strong()
+                            .color(dark.text_primary),
+                    ),
+                );
+                if accent_slider(ui, dark, 140.0, &mut vol_pct, 0.0..=100.0).changed() {
+                    action.new_audio_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
+                }
+            },
+        );
+    });
+
     if !params.has_audio {
         ui.add_space(6.0);
         ui.label(
             theme::text_caption(
                 "No active audio stream for this session — settings are saved for future sessions.",
             )
-            .color(palette.text_muted),
+            .color(dark.text_muted),
         );
     }
 }
 
-fn render_controller_page(ui: &mut egui::Ui, palette: &ThemePalette, params: &OverlayParams<'_>) {
+fn render_controller_page(ui: &mut egui::Ui, dark: &ThemePalette, params: &OverlayParams<'_>) {
     let connected_count = params.hw_slots.iter().filter(|s| s.connected).count();
-    ui.label(
-        theme::text_body(if connected_count == 0 {
-            "No physical controllers detected — keyboard fallback active"
-        } else if connected_count == 1 {
-            "1 controller connected (hot-plug active)"
-        } else {
-            "Multiple controllers connected (hot-plug active)"
-        })
-        .strong()
-        .color(palette.text_primary),
-    );
-    ui.add_space(8.0);
-    for (idx, slot) in params.hw_slots.iter().enumerate() {
-        ui.horizontal(|ui| {
-            let status = if slot.connected {
-                "Connected"
-            } else {
-                "Disconnected"
-            };
-            ui.label(
-                theme::text_body(format!("Controller Slot {}", idx + 1))
-                    .color(palette.text_secondary),
-            );
-            theme::pill_badge(
-                ui,
-                status,
-                if slot.connected {
-                    palette.badge_ok_bg
-                } else {
-                    palette.bg_card_elevated
-                },
-                if slot.connected {
-                    palette.badge_ok_fg
-                } else {
-                    palette.text_muted
-                },
-                if slot.connected {
-                    palette.accent
-                } else {
-                    palette.border_subtle
-                },
-            );
-        });
-    }
+    let status_text = match connected_count {
+        0 => "No physical controllers detected — keyboard fallback active".to_string(),
+        1 => "1 controller connected (hot-plug active)".to_string(),
+        n => format!("{n} controllers connected (hot-plug active)"),
+    };
+    overlay_group_card(ui, dark, |ui| {
+        ui.label(
+            theme::text_body(status_text)
+                .strong()
+                .color(dark.text_primary),
+        );
+        ui.add_space(8.0);
+        for (idx, slot) in params.hw_slots.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(5.0);
+            }
+            ui.horizontal(|ui| {
+                ui.label(
+                    theme::text_body(format!("Controller Slot {}", idx + 1))
+                        .color(dark.text_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let status = if slot.connected {
+                        "Connected"
+                    } else {
+                        "Disconnected"
+                    };
+                    theme::pill_badge(
+                        ui,
+                        status,
+                        if slot.connected {
+                            dark.badge_ok_bg
+                        } else {
+                            dark.bg_card_elevated
+                        },
+                        if slot.connected {
+                            dark.badge_ok_fg
+                        } else {
+                            dark.text_muted
+                        },
+                        if slot.connected {
+                            dark.accent
+                        } else {
+                            dark.border_subtle
+                        },
+                    );
+                });
+            });
+        }
+    });
+
     ui.add_space(10.0);
-    ui.separator();
-    ui.add_space(8.0);
     ui.label(
-        theme::text_body(format!(
-            "Keyboard Controls ({})",
-            params.input_mapping.preset.label()
+        theme::text_badge(format!(
+            "KEYBOARD CONTROLS · {}",
+            params.input_mapping.preset.label().to_uppercase()
         ))
         .strong()
-        .color(palette.text_primary),
+        .color(dark.text_muted),
     );
-    ui.add_space(4.0);
-    egui::Grid::new(("nyxia_overlay_kb_controls", params.session_id))
-        .num_columns(2)
-        .spacing([18.0, 4.0])
-        .striped(true)
-        .show(ui, |ui| {
-            for (control, keys) in params.input_mapping.overlay_binding_rows() {
-                ui.label(theme::text_caption(control).color(palette.text_secondary));
-                ui.label(theme::text_mono_value(keys).color(palette.text_primary));
-                ui.end_row();
-            }
-        });
-    ui.add_space(8.0);
-    ui.label(
-        theme::text_caption(
-            "Hotkeys: Shift+Tab = Overlay · Alt+Enter / F11 = Fullscreen · F3 = Perf HUD · F12 = Screenshot",
-        )
-        .color(palette.text_muted),
-    );
+    ui.add_space(2.0);
+    overlay_group_card(ui, dark, |ui| {
+        egui::Grid::new(("nyxia_overlay_kb_controls", params.session_id))
+            .num_columns(2)
+            .spacing([18.0, 5.0])
+            .striped(true)
+            .show(ui, |ui| {
+                for (control, keys) in params.input_mapping.overlay_binding_rows() {
+                    ui.label(theme::text_caption(control).color(dark.text_secondary));
+                    ui.label(theme::text_mono_value(keys).color(dark.text_primary));
+                    ui.end_row();
+                }
+            });
+    });
 }
 
 fn render_performance_page(
     ui: &mut egui::Ui,
-    palette: &ThemePalette,
+    dark: &ThemePalette,
     params: &OverlayParams<'_>,
     action: &mut OverlayAction,
 ) {
-    ui.label(
-        theme::text_body("Performance HUD tier (press F3 in-game to cycle):")
-            .color(palette.text_secondary),
-    );
-    ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        for tier in PerfOverlayLevel::ALL {
-            let selected = params.perf_level == tier;
-            let btn = theme::animated_pill_button(tier.label(), selected, palette);
-            if ui.add(btn).clicked() && !selected {
-                action.new_perf_level = Some(tier);
+    overlay_group_card(ui, dark, |ui| {
+        ui.label(
+            theme::text_body("HUD verbosity tier")
+                .strong()
+                .color(dark.text_primary),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            theme::text_caption("Press F3 in-game to cycle tiers anytime").color(dark.text_muted),
+        );
+        ui.add_space(6.0);
+        let tiers: Vec<_> = PerfOverlayLevel::ALL
+            .into_iter()
+            .map(|tier| (tier, tier.label(), tier.label()))
+            .collect();
+        if let Some(tier) = overlay_segmented_choice(ui, dark, &tiers, params.perf_level) {
+            action.new_perf_level = Some(tier);
+        }
+
+        overlay_row_divider(ui, dark);
+
+        let desc = match params.perf_level {
+            PerfOverlayLevel::Off => "Performance HUD hidden.",
+            PerfOverlayLevel::Minimal => "Compact corner pill with FPS and frame time (ms).",
+            PerfOverlayLevel::Detailed => {
+                "FPS, 1% lows, frametime sparkline, CPU/Present GPU times, host memory, dedicated VRAM, and RAM."
             }
-        }
+            PerfOverlayLevel::Developer => {
+                "Everything in Detailed plus draw/dispatch counts, live pipelines, shader cache stats, host resources, errors, shader fallbacks, and build hashes."
+            }
+        };
+        ui.label(theme::text_caption(desc).color(dark.text_secondary));
     });
-    ui.add_space(10.0);
-    let desc = match params.perf_level {
-        PerfOverlayLevel::Off => "Overlay hidden.",
-        PerfOverlayLevel::Minimal => "FPS and frame time (ms).",
-        PerfOverlayLevel::Detailed => {
-            "FPS, 1% lows, frametime sparkline, CPU/GPU times, GPU/host memory, and RAM."
-        }
-        PerfOverlayLevel::Developer => {
-            "Everything in Detailed plus draw/dispatch counts, live pipelines, shader cache stats, resources, errors, shader fallbacks, and build hashes."
-        }
-    };
-    ui.label(theme::text_caption(desc).color(palette.text_muted));
 }
 
 /// Render a non-intrusive bottom-right corner toast notification when active.
@@ -1092,15 +2208,21 @@ pub fn render_toast(
     if !toast.is_active(now) {
         return;
     }
+    let dark = palette.for_dark_overlay();
     let border = if toast.is_error {
-        palette.danger
+        dark.danger
     } else {
-        palette.accent
+        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+    };
+    let dot_col = if toast.is_error {
+        dark.danger
+    } else {
+        dark.accent_bright
     };
     let fg = if toast.is_error {
-        palette.badge_warn_fg
+        dark.badge_warn_fg
     } else {
-        Color32::from_rgb(238, 243, 248)
+        dark.text_primary
     };
     Area::new(egui::Id::unique(("nyxia_toast", session_id)))
         .order(Order::Tooltip)
@@ -1108,12 +2230,18 @@ pub fn render_toast(
         .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(12, 16, 22, 232))
+                .fill(Color32::from_rgba_unmultiplied(13, 15, 19, 236))
                 .stroke(Stroke::new(1.0, border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(14, 9))
                 .show(ui, |ui| {
-                    ui.label(theme::text_body(&toast.message).color(fg));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 3.0, dot_col);
+                        ui.label(theme::text_body(&toast.message).color(fg));
+                    });
                 });
         });
 }
@@ -1186,14 +2314,36 @@ pub(crate) fn render_compilation_pill(
     if alpha <= 0.0 {
         return;
     }
-
     let time_secs = ctx.input(|i| i.time);
-    let fill_base = Color32::from_rgba_unmultiplied(12, 16, 22, 208);
-    let border_base = palette.accent;
-    let headline_base = Color32::from_rgb(238, 243, 248);
-    let detail_base = Color32::from_rgb(156, 168, 186);
-    let bar_fill_base = palette.accent;
-    let bar_track_base = Color32::from_rgba_unmultiplied(156, 168, 186, 40);
+
+    Area::new(egui::Id::unique(("nyxia_compilation_pill", session_id)))
+        .order(Order::Tooltip)
+        .interactable(false)
+        .anchor(Align2::LEFT_BOTTOM, Vec2::new(16.0, -16.0))
+        .show(ctx, |ui| {
+            render_compilation_pill_card(ui, palette, pill, time_secs);
+        });
+}
+
+/// Render the calm Concept B compilation pill card body inside `ui`.
+pub(crate) fn render_compilation_pill_card(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    pill: &CompilationPillState,
+    time_secs: f64,
+) {
+    let alpha = pill.fade_alpha.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
+
+    let dark = palette.for_dark_overlay();
+    let fill_base = Color32::from_rgba_unmultiplied(13, 15, 19, 232);
+    let border_base = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
+    let headline_base = dark.text_primary;
+    let detail_base = Color32::from_rgb(148, 158, 174);
+    let bar_fill_base = dark.accent;
+    let bar_track_base = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
 
     let fill = scale_color_alpha(fill_base, alpha);
     let border = scale_color_alpha(border_base, alpha);
@@ -1203,8 +2353,9 @@ pub(crate) fn render_compilation_pill(
     let bar_track = scale_color_alpha(bar_track_base, alpha);
 
     let pulse = 0.55 + 0.45 * (0.5 + 0.5 * (time_secs * 5.0).sin()) as f32;
-    let dot_color = scale_color_alpha(palette.accent_bright, alpha * pulse);
-    let rate_color = scale_color_alpha(palette.accent_bright, alpha);
+    let dot_color = scale_color_alpha(dark.accent_bright, alpha * pulse);
+    let halo_color = scale_color_alpha(dark.accent_bright, alpha * pulse * 0.25);
+    let rate_color = scale_color_alpha(dark.accent_bright, alpha);
     let headline = "Compiling shaders…";
     let rate_suffix = if pill.active {
         format_pill_rate_suffix(pill.psos_per_sec)
@@ -1213,41 +2364,49 @@ pub(crate) fn render_compilation_pill(
     };
     let sweep = Some(indeterminate_sweep_span(time_secs, 0.34));
 
-    Area::new(egui::Id::unique(("nyxia_compilation_pill", session_id)))
-        .order(Order::Tooltip)
-        .interactable(false)
-        .anchor(Align2::LEFT_BOTTOM, Vec2::new(16.0, -16.0))
-        .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(fill)
-                .stroke(Stroke::new(1.0, border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 7))
-                .show(ui, |ui| {
-                    ui.set_min_width(COMPILATION_PILL_MIN_WIDTH);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), 3.5, dot_color);
-                        ui.label(theme::text_caption(headline).strong().color(headline_color));
-                        if let Some(rate) = rate_suffix {
-                            ui.label(theme::text_mono_value(rate).color(rate_color));
-                        }
-                    });
-                    for line in compilation_pill_detail_lines(
-                        pill.psos_prepared_in_burst,
-                        pill.psos_prepared_total,
-                        pill.created_in_burst,
-                        pill.total_created,
-                    ) {
-                        ui.label(theme::text_mono_caption(line).color(detail_color));
+    let pill_inner_w = COMPILATION_PILL_MIN_WIDTH.max(268.0);
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(pill_inner_w);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    ui.set_width(pill_inner_w);
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    let center = dot_rect.center();
+                    ui.painter().circle_filled(center, 5.0, halo_color);
+                    ui.painter().circle_filled(center, 3.0, dot_color);
+                    ui.label(
+                        egui::RichText::new(headline)
+                            .font(FontId::proportional(12.0))
+                            .strong()
+                            .color(headline_color),
+                    );
+                    if let Some(rate) = rate_suffix {
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(theme::text_mono_value(rate).strong().color(rate_color));
+                        });
                     }
-                    ui.add_space(4.0);
-                    let bar_width = ui.min_rect().width().max(COMPILATION_PILL_MIN_WIDTH);
-                    paint_activity_bar(ui, bar_width, 3.0, bar_track, bar_fill, sweep);
                 });
+                for line in compilation_pill_detail_lines(
+                    pill.psos_prepared_in_burst,
+                    pill.psos_prepared_total,
+                    pill.created_in_burst,
+                    pill.total_created,
+                ) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(17.0);
+                        ui.label(theme::text_mono_caption(line).color(detail_color));
+                    });
+                }
+                ui.add_space(3.0);
+                paint_activity_bar(ui, pill_inner_w, 3.0, bar_track, bar_fill, sweep);
+            });
         });
 }
 
@@ -1347,18 +2506,15 @@ mod tests {
             file_bytes: 0,
         };
 
-        assert_eq!(
-            startup_screen_headline(None),
-            ("Preparing graphics pipelines...", None)
-        );
+        assert_eq!(startup_screen_headline(None), ("Preparing shaders…", None));
         assert_eq!(
             startup_screen_headline(Some(load(ShaderDiskCacheLoadStatus::Loaded, 0))),
-            ("Preparing graphics pipelines...", None)
+            ("Preparing shaders…", None)
         );
         assert_eq!(
             startup_screen_headline(Some(load(ShaderDiskCacheLoadStatus::Loaded, 128))),
             (
-                "Preparing graphics pipelines...",
+                "Preparing shaders…",
                 Some("Loaded 128 cached shaders".to_string())
             )
         );
@@ -1366,16 +2522,19 @@ mod tests {
             ShaderDiskCacheLoadStatus::FingerprintMismatch,
             0,
         )));
-        assert_eq!(fp_head, "Rebuilding shader cache (translator updated)...");
+        assert_eq!(fp_head, "Rebuilding shader cache…");
         assert_eq!(
             fp_sub.as_deref(),
-            Some("Cache status: fingerprint_mismatch")
+            Some("Translator updated — refreshing cached shaders")
         );
 
         let (miss_head, miss_sub) =
             startup_screen_headline(Some(load(ShaderDiskCacheLoadStatus::Missing, 0)));
-        assert_eq!(miss_head, "Building shader cache (first launch)...");
-        assert_eq!(miss_sub.as_deref(), Some("Cache status: missing"));
+        assert_eq!(miss_head, "Building shader cache…");
+        assert_eq!(
+            miss_sub.as_deref(),
+            Some("First launch — future startups will be faster")
+        );
 
         for status in [
             ShaderDiskCacheLoadStatus::Corrupt,
@@ -1385,10 +2544,10 @@ mod tests {
             ShaderDiskCacheLoadStatus::ReadFailed,
         ] {
             let (head, sub) = startup_screen_headline(Some(load(status, 0)));
-            assert_eq!(head, "Rebuilding shader cache...", "{status:?}");
+            assert_eq!(head, "Rebuilding shader cache…", "{status:?}");
             assert_eq!(
                 sub.as_deref(),
-                Some(format!("Cache status: {}", status.as_str()).as_str()),
+                Some("Refreshing invalid shader cache"),
                 "{status:?}"
             );
         }
@@ -1540,14 +2699,12 @@ mod tests {
         assert!(repaint_delay <= Duration::from_millis(100));
         let mut texts = Vec::new();
         for clipped in &output.shapes {
-            if let egui::Shape::Text(t) = &clipped.shape {
-                texts.push(t.galley.job.text.clone());
-            }
+            collect_shape_texts(&clipped.shape, &mut texts);
         }
         let joined = texts.join("\n");
         for needle in [
-            "Rebuilding shader cache (translator updated)...",
-            "Cache status: fingerprint_mismatch",
+            "Rebuilding shader cache…",
+            "Translator updated — refreshing cached shaders",
             "PSOs prepared: 1540 · 42.5 PSOs/s",
             "Host pipelines: 1200 graphics · 340 compute",
             "Shader lookups: 38% cached · 500 hits · 800 new",
@@ -1560,6 +2717,7 @@ mod tests {
                 "missing `{needle}` in startup screen text:\n{joined}"
             );
         }
+        assert!(!joined.contains("fingerprint_mismatch"));
         assert!(!joined.contains("in flight") && !joined.contains("in-flight"));
 
         // Idle sub-line must stay hidden below the 3s threshold.
@@ -1818,6 +2976,533 @@ mod tests {
                 joined.contains(needle),
                 "missing binding entry `{needle}` in controller table"
             );
+        }
+    }
+
+    fn collect_text_colors(shape: &egui::Shape, out: &mut Vec<(String, Color32)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let col = t
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|s| s.format.color)
+                    .unwrap_or(t.override_text_color.unwrap_or(Color32::TRANSPARENT));
+                out.push((t.galley.job.text.clone(), col));
+            }
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_text_colors(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sample_overlay_params<'a>(
+        hw_slots: &'a [GamepadState; MAX_GAMEPAD_SLOTS],
+        input_mapping: &'a InputMapping,
+        logs: &'a [String],
+    ) -> OverlayParams<'a> {
+        OverlayParams {
+            session_id: 42,
+            title_name: "Homebrew Sample",
+            adapter_name: "Reference Vulkan 1.3 GPU",
+            fullscreen: true,
+            always_on_top: false,
+            preserve_aspect_ratio: true,
+            native_vulkan_present_enabled: true,
+            show_compilation_indicator: true,
+            native_present_status: NativePresentStatus::ActiveGpuOverlay,
+            mouse_capture_enabled: false,
+            mouse_captured: false,
+            mouse_release_shortcut: MouseReleaseShortcut::default(),
+            frame_cap_mode: FrameCapMode::Fps60,
+            upscaler_backend: UpscalerBackend::BuiltInTemporal,
+            upscaler_quality: UpscalerQuality::Quality,
+            upscaler_sharpness: 0.45,
+            perf_level: PerfOverlayLevel::Detailed,
+            audio_volume: 0.80,
+            audio_muted: false,
+            has_audio: true,
+            can_pause: false,
+            is_paused: false,
+            hw_slots,
+            input_mapping,
+            bench_active_page: None,
+            bench_report_running: false,
+            bench_report_status: None,
+            bench_report: None,
+            open_issue_status: None,
+            show_runtime_logs: false,
+            logs_snapshot: logs,
+        }
+    }
+
+    #[test]
+    fn light_theme_overlay_keeps_high_contrast_dark_surfaces_across_all_pages() {
+        let light_palette = crate::theme::ThemeId::EmeraldLight.palette();
+        let mut hw_slots = [GamepadState::default(); MAX_GAMEPAD_SLOTS];
+        hw_slots[0].connected = true;
+        hw_slots[1].connected = true;
+        let input_mapping = InputMapping::default();
+        let logs = vec!["[HLE] sample trace line".to_string()];
+        let params = sample_overlay_params(&hw_slots, &input_mapping, &logs);
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            time: Some(0.0),
+            ..Default::default()
+        };
+
+        let pages = [
+            (OverlayPage::Menu, "Frame Cap"),
+            (OverlayPage::Display, "Presentation status:"),
+            (OverlayPage::Graphics, "Upscaling backend"),
+            (OverlayPage::Audio, "Master volume"),
+            (OverlayPage::Controller, "2 controllers connected"),
+            (OverlayPage::Performance, "HUD verbosity tier"),
+        ];
+
+        for (page, expected_needle) in pages {
+            let ctx = egui::Context::default();
+            theme::apply_nyxia_theme(&ctx, &light_palette, true);
+            let mut state = OverlayState { open: true, page };
+
+            let mut out = ctx.run_pass(raw_input.clone(), |c| {
+                let _ = render_in_game_overlay(c, &light_palette, &mut state, &params);
+            });
+            out.textures_delta.clear();
+            let mut out = ctx.run_pass(raw_input.clone(), |c| {
+                let _ = render_in_game_overlay(c, &light_palette, &mut state, &params);
+            });
+            out.textures_delta.clear();
+
+            let mut text_entries = Vec::new();
+            let mut rects = Vec::new();
+            for clipped in &out.shapes {
+                collect_text_colors(&clipped.shape, &mut text_entries);
+                collect_rect_shapes(&clipped.shape, &mut rects);
+            }
+            let joined = text_entries
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                joined.contains(expected_needle),
+                "page {page:?} missing `{expected_needle}`:\n{joined}"
+            );
+
+            // Overlay panel card rect must remain dark (never white light-theme card).
+            let card_bg = rects
+                .iter()
+                .filter(|(r, c)| r.width() >= 480.0 && r.width() <= 680.0 && c.a() >= 200)
+                .map(|(_, c)| *c)
+                .next()
+                .expect("dark overlay card rect");
+            let card_luma = (0.2126 * f32::from(card_bg.r())
+                + 0.7152 * f32::from(card_bg.g())
+                + 0.0722 * f32::from(card_bg.b()))
+                / 255.0;
+            assert!(
+                card_luma < 0.22,
+                "overlay card on {page:?} leaked Light background: {card_bg:?} (luma={card_luma:.2})"
+            );
+
+            // Primary title text must remain high-luma white/near-white on the dark panel.
+            let title_col = text_entries
+                .iter()
+                .find(|(t, _)| t == "Homebrew Sample")
+                .map(|(_, c)| *c)
+                .expect("title label color");
+            let title_luma = (0.2126 * f32::from(title_col.r())
+                + 0.7152 * f32::from(title_col.g())
+                + 0.0722 * f32::from(title_col.b()))
+                / 255.0;
+            assert!(
+                title_luma > 0.80,
+                "overlay title on {page:?} has low luma on dark card: {title_col:?} (luma={title_luma:.2})"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_slice2_preview_pngs() {
+        use std::path::PathBuf;
+
+        use gantry_host_api::device::MemoryBudgetUsage;
+        use nyxia_d3d12::trace::GpuExecutionMilestonesSnapshot;
+        use nyxia_d3d12::{FssmEmitCounters, SessionHostResourceStats, ShaderCacheStats};
+
+        use crate::headless_png::{encode_rgba_png, render_egui_closure_rgba};
+        use crate::perf_hud::{
+            FrameTimeHistory, PerfHudSnapshot, SystemMemorySnapshot, render_perf_hud,
+            render_perf_hud_card,
+        };
+
+        let out_dir = std::env::var_os("NYXIA_SLICE2_PREVIEW_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("nyxia-slice2-preview"));
+        std::fs::create_dir_all(&out_dir).expect("create preview dir");
+
+        let mut hw_slots = [GamepadState::default(); MAX_GAMEPAD_SLOTS];
+        hw_slots[0].connected = true;
+        let input_mapping = InputMapping::default();
+        let logs = vec![
+            "[HLE] CreateCommandQueue (DIRECT) -> ok".to_string(),
+            "[HLE] CreateSwapChainForCoreWindow (1280x720) -> ok".to_string(),
+        ];
+
+        let mut hist = FrameTimeHistory::new(96);
+        for i in 0..96 {
+            let wave = ((i as f32) * 0.25).sin() * 0.85;
+            let bump = if i == 54 { 4.2 } else { 0.0 };
+            hist.push_frame_ms(16.67 + wave + bump);
+        }
+
+        let snap = PerfHudSnapshot {
+            fps: 60.0,
+            frame_time_ms: 16.67,
+            one_percent_low_fps: 56.4,
+            cpu_frame_ms: Some(16.60),
+            gpu_frame_ms: Some(0.42),
+            gpu_util_pct: None,
+            dedicated_vram: Some(MemoryBudgetUsage {
+                device_local_usage: 2 * 1024 * 1024 * 1024,
+                device_local_budget: 8 * 1024 * 1024 * 1024,
+            }),
+            device_memory_budget: None,
+            system_mem: SystemMemorySnapshot {
+                process_ram_bytes: Some(512 * 1024 * 1024),
+                system_ram_used_bytes: Some(12 * 1024 * 1024 * 1024),
+                system_ram_total_bytes: Some(32 * 1024 * 1024 * 1024),
+            },
+            milestones: GpuExecutionMilestonesSnapshot {
+                draw_calls: 412,
+                compute_dispatches: 64,
+                ..GpuExecutionMilestonesSnapshot::default()
+            },
+            resources: Some(SessionHostResourceStats {
+                live_buffer_bytes: 256 * 1024 * 1024,
+                live_texture_estimated_bytes: 192 * 1024 * 1024,
+                live_heap_bytes: 64 * 1024 * 1024,
+                ..SessionHostResourceStats::default()
+            }),
+            shader_cache: Some(ShaderCacheStats {
+                hits: 1420,
+                misses: 38,
+                ..ShaderCacheStats::default()
+            }),
+            fssm_fallbacks: FssmEmitCounters::default(),
+            validation_errors: 0,
+            guest_faults: Some(0),
+            present_mode_label: "Native Vulkan (GPU overlay)",
+            nyxia_sha: "22696e3",
+            gantry_sha: "8a1f4c2",
+        };
+
+        let active_pill = CompilationPillState {
+            created_in_burst: 0,
+            total_created: 0,
+            psos_prepared_in_burst: 12,
+            psos_prepared_total: 40,
+            active: true,
+            psos_per_sec: Some(18.4),
+            fade_alpha: 1.0,
+        };
+        let fading_pill = CompilationPillState {
+            active: false,
+            fade_alpha: 0.55,
+            ..active_pill
+        };
+
+        let paint_game_backdrop = |ctx: &egui::Context| {
+            Area::new(egui::Id::unique("preview_game_backdrop"))
+                .order(Order::Background)
+                .fixed_pos(Pos2::ZERO)
+                .show(ctx, |ui| {
+                    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+                    let _ = ui.allocate_exact_size(rect.size(), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(7, 11, 16));
+                    // Subtle atmospheric emerald studio glow behind center scene.
+                    for (r, alpha) in [(420.0, 10), (280.0, 16), (160.0, 22)] {
+                        p.circle_filled(
+                            Pos2::new(820.0, 290.0),
+                            r,
+                            Color32::from_rgba_unmultiplied(16, 185, 129, alpha),
+                        );
+                    }
+                    // Horizon silhouettes for realistic game-viewport contrast.
+                    p.add(egui::Shape::convex_polygon(
+                        vec![
+                            Pos2::new(0.0, 520.0),
+                            Pos2::new(180.0, 390.0),
+                            Pos2::new(340.0, 560.0),
+                            Pos2::new(0.0, 720.0),
+                        ],
+                        Color32::from_rgb(5, 8, 12),
+                        Stroke::NONE,
+                    ));
+                    p.add(egui::Shape::convex_polygon(
+                        vec![
+                            Pos2::new(980.0, 560.0),
+                            Pos2::new(1160.0, 340.0),
+                            Pos2::new(1280.0, 410.0),
+                            Pos2::new(1280.0, 720.0),
+                        ],
+                        Color32::from_rgb(5, 8, 12),
+                        Stroke::NONE,
+                    ));
+                });
+        };
+
+        let write_png = |name: &str, rgba: &[u8]| {
+            let png = encode_rgba_png(1280, 720, rgba).expect("encode png");
+            let path = out_dir.join(name);
+            std::fs::write(&path, png).expect("write png");
+            println!("wrote {}", path.display());
+        };
+
+        // 1. Overview (Dark launcher theme) + Detailed F3 HUD + Compilation Pill
+        {
+            let palette = crate::theme::ThemeId::EmeraldDark.palette();
+            let params = sample_overlay_params(&hw_slots, &input_mapping, &logs);
+            let mut state = OverlayState {
+                open: true,
+                page: OverlayPage::Menu,
+            };
+            let rgba = render_egui_closure_rgba(1280, 720, [7, 11, 16, 255], 0.65, |ctx| {
+                theme::apply_nyxia_theme(ctx, &palette, true);
+                paint_game_backdrop(ctx);
+                render_perf_hud(ctx, 1, PerfOverlayLevel::Detailed, &palette, &hist, &snap);
+                render_compilation_pill(ctx, 1, &palette, &active_pill);
+                let _ = render_in_game_overlay(ctx, &palette, &mut state, &params);
+            });
+            write_png("after_overlay_overview_dark.png", &rgba);
+        }
+
+        // 2. Overview invoked with EmeraldLight launcher theme (proving for_dark_overlay safety!)
+        {
+            let light_palette = crate::theme::ThemeId::EmeraldLight.palette();
+            let params = sample_overlay_params(&hw_slots, &input_mapping, &logs);
+            let mut state = OverlayState {
+                open: true,
+                page: OverlayPage::Menu,
+            };
+            let rgba = render_egui_closure_rgba(1280, 720, [7, 11, 16, 255], 0.65, |ctx| {
+                theme::apply_nyxia_theme(ctx, &light_palette, true);
+                paint_game_backdrop(ctx);
+                render_perf_hud(
+                    ctx,
+                    2,
+                    PerfOverlayLevel::Detailed,
+                    &light_palette,
+                    &hist,
+                    &snap,
+                );
+                render_compilation_pill(ctx, 2, &light_palette, &active_pill);
+                let _ = render_in_game_overlay(ctx, &light_palette, &mut state, &params);
+            });
+            write_png("after_overlay_overview_light_launcher.png", &rgba);
+        }
+
+        // 3. Graphics page (with Capability Bench & logs visible)
+        {
+            let palette = crate::theme::ThemeId::EmeraldDark.palette();
+            let mut params = sample_overlay_params(&hw_slots, &input_mapping, &logs);
+            params.bench_active_page = Some(BenchPage::ALL[0]);
+            let mut state = OverlayState {
+                open: true,
+                page: OverlayPage::Graphics,
+            };
+            let rgba = render_egui_closure_rgba(1280, 720, [7, 11, 16, 255], 0.65, |ctx| {
+                theme::apply_nyxia_theme(ctx, &palette, true);
+                paint_game_backdrop(ctx);
+                render_perf_hud(ctx, 3, PerfOverlayLevel::Minimal, &palette, &hist, &snap);
+                let _ = render_in_game_overlay(ctx, &palette, &mut state, &params);
+            });
+            write_png("after_overlay_graphics.png", &rgba);
+        }
+
+        // 4. All 3 F3 HUD tiers side by side
+        {
+            let palette = crate::theme::ThemeId::EmeraldDark.palette();
+            let rgba = render_egui_closure_rgba(1280, 720, [11, 13, 17, 255], 0.0, |ctx| {
+                theme::apply_nyxia_theme(ctx, &palette, true);
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgb(11, 13, 17))
+                                .inner_margin(Margin::symmetric(36, 22)),
+                        )
+                        .show(ui, |ui| {
+                            ui.label(
+                                theme::text_section_title("F3 Performance HUD — All Tiers")
+                                    .color(palette.text_primary),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                theme::text_caption(
+                                    "Minimal compact pill · Detailed tabular telemetry · Developer full diagnostics",
+                                )
+                                .color(palette.text_muted),
+                            );
+                            ui.add_space(16.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 32.0;
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        theme::text_badge("MINIMAL")
+                                            .strong()
+                                            .color(palette.text_muted),
+                                    );
+                                    ui.add_space(8.0);
+                                    render_perf_hud_card(
+                                        ui,
+                                        PerfOverlayLevel::Minimal,
+                                        &palette,
+                                        &hist,
+                                        &snap,
+                                    );
+                                });
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        theme::text_badge("DETAILED")
+                                            .strong()
+                                            .color(palette.text_muted),
+                                    );
+                                    ui.add_space(8.0);
+                                    render_perf_hud_card(
+                                        ui,
+                                        PerfOverlayLevel::Detailed,
+                                        &palette,
+                                        &hist,
+                                        &snap,
+                                    );
+                                });
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        theme::text_badge("DEVELOPER")
+                                            .strong()
+                                            .color(palette.text_muted),
+                                    );
+                                    ui.add_space(8.0);
+                                    render_perf_hud_card(
+                                        ui,
+                                        PerfOverlayLevel::Developer,
+                                        &palette,
+                                        &hist,
+                                        &snap,
+                                    );
+                                });
+                            });
+                        });
+                });
+            });
+            write_png("after_perf_hud_tiers.png", &rgba);
+        }
+
+        // 5. Branded Startup Splash + Active & Fading Compilation Pills
+        {
+            let palette = crate::theme::ThemeId::EmeraldDark.palette();
+            let progress = StartupPipelineProgress {
+                elapsed: Duration::from_secs(75),
+                psos_prepared: 1540,
+                host_gfx_pipelines: 0,
+                host_compute_pipelines: 0,
+                cache_hits: 1420,
+                cache_misses: 88,
+                cache_load: Some(ShaderDiskCacheLoadOutcome {
+                    status: ShaderDiskCacheLoadStatus::FingerprintMismatch,
+                    loaded_compiled: 0,
+                    loaded_exceeded_budget: 0,
+                    loaded_failed: 0,
+                    file_bytes: 4096,
+                }),
+                checkpoint: Some(ShaderDiskCacheSaveOutcome {
+                    saved: true,
+                    saved_entries: 420,
+                    saved_bytes: 2 * 1024 * 1024,
+                    truncated_at_cap: false,
+                }),
+                psos_per_sec: Some(42.5),
+                idle_for: Some(Duration::from_secs(4)),
+            };
+            let rgba = render_egui_closure_rgba(1280, 720, [11, 13, 17, 255], 0.85, |ctx| {
+                theme::apply_nyxia_theme(ctx, &palette, true);
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgb(11, 13, 17))
+                                .inner_margin(Margin::symmetric(56, 48)),
+                        )
+                        .show(ui, |ui| {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 64.0;
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        theme::text_badge("STARTUP PIPELINE · PRE-WARM SPLASH")
+                                            .strong()
+                                            .color(palette.text_muted),
+                                    );
+                                    ui.add_space(40.0);
+                                    let _ = render_startup_pipeline_card(
+                                        ui, &palette, &progress, 440.0,
+                                    );
+                                });
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        theme::text_section_title("In-Game Pill States")
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.label(
+                                        theme::text_caption(
+                                            "Calm dark obsidian compilation pills & F3 Minimal HUD",
+                                        )
+                                        .color(palette.text_muted),
+                                    );
+                                    ui.add_space(24.0);
+                                    ui.label(
+                                        theme::text_caption("F3 Minimal HUD")
+                                            .color(palette.text_secondary),
+                                    );
+                                    ui.add_space(6.0);
+                                    render_perf_hud_card(
+                                        ui,
+                                        PerfOverlayLevel::Minimal,
+                                        &palette,
+                                        &hist,
+                                        &snap,
+                                    );
+                                    ui.add_space(22.0);
+                                    ui.label(
+                                        theme::text_caption("Compilation Pill — Active")
+                                            .color(palette.text_secondary),
+                                    );
+                                    ui.add_space(6.0);
+                                    render_compilation_pill_card(ui, &palette, &active_pill, 0.85);
+                                    ui.add_space(22.0);
+                                    ui.label(
+                                        theme::text_caption("Compilation Pill — Settling / Fade")
+                                            .color(palette.text_secondary),
+                                    );
+                                    ui.add_space(6.0);
+                                    render_compilation_pill_card(ui, &palette, &fading_pill, 0.85);
+                                });
+                            });
+                        });
+                });
+            });
+            write_png("after_startup_splash_and_pill.png", &rgba);
         }
     }
 }

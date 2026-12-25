@@ -3,7 +3,10 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Area, Color32, CornerRadius, Margin, Order, Pos2, Rect, Stroke, Vec2};
+use egui::{
+    Align2, Area, Color32, CornerRadius, FontId, Margin, Mesh, Order, Pos2, Rect, Stroke, Vec2,
+    epaint::{Vertex, WHITE_UV},
+};
 use gantry_host_api::device::MemoryBudgetUsage;
 use nyxia_d3d12::trace::GpuExecutionMilestonesSnapshot;
 use nyxia_d3d12::{FssmEmitCounters, SessionHostResourceStats, ShaderCacheStats};
@@ -445,6 +448,8 @@ pub struct PerfHudSnapshot {
     pub cpu_frame_ms: Option<f32>,
     /// Native presentation pass GPU duration in milliseconds (not total guest compute/3D time).
     pub gpu_frame_ms: Option<f32>,
+    /// Optional host GPU utilization percentage (retained for telemetry snapshot compatibility).
+    #[allow(dead_code)]
     pub gpu_util_pct: Option<f32>,
     /// Live device-local VRAM usage and budget from `VK_EXT_memory_budget`, when supported.
     pub dedicated_vram: Option<MemoryBudgetUsage>,
@@ -627,13 +632,18 @@ pub(crate) fn format_perf_hud_content(
 
     let cpu_txt = format_frame_ms_opt(snap.cpu_frame_ms);
     let gpu_txt = format_frame_ms_opt(snap.gpu_frame_ms);
-    let gpu_util_txt = snap
-        .gpu_util_pct
-        .map_or_else(|| "N/A".to_string(), |p| format!("{p:.0}%"));
-    let host_mem_txt = snap.resources.map_or_else(
-        || "N/A".to_string(),
-        |r| format_bytes_short(host_tracked_memory_bytes(&r)),
-    );
+    let cpu_gpu_tone = if cpu_txt == "N/A" && gpu_txt == "N/A" {
+        PerfHudValueTone::Muted
+    } else {
+        PerfHudValueTone::Normal
+    };
+    let (host_mem_txt, host_mem_tone) = match snap.resources {
+        Some(r) => (
+            format_bytes_short(host_tracked_memory_bytes(&r)),
+            PerfHudValueTone::Normal,
+        ),
+        None => ("N/A".to_string(), PerfHudValueTone::Muted),
+    };
     let (vram_txt, vram_available, vram_over_budget) = format_dedicated_vram(
         snap.dedicated_vram,
         snap.device_memory_budget,
@@ -646,34 +656,35 @@ pub(crate) fn format_perf_hud_content(
     } else {
         PerfHudValueTone::Muted
     };
-    let proc_ram_txt = snap
-        .system_mem
-        .process_ram_bytes
-        .map_or_else(|| "N/A".to_string(), format_bytes_short);
-    let sys_ram_txt = match (
+    let (proc_ram_txt, proc_ram_tone) = match snap.system_mem.process_ram_bytes {
+        Some(bytes) => (format_bytes_short(bytes), PerfHudValueTone::Normal),
+        None => ("N/A".to_string(), PerfHudValueTone::Muted),
+    };
+    let (sys_ram_txt, sys_ram_tone) = match (
         snap.system_mem.system_ram_used_bytes,
         snap.system_mem.system_ram_total_bytes,
     ) {
-        (Some(used), Some(total)) => {
+        (Some(used), Some(total)) => (
             format!(
                 "{} / {}",
                 format_bytes_short(used),
                 format_bytes_short(total)
-            )
-        }
-        _ => "N/A".to_string(),
+            ),
+            PerfHudValueTone::Normal,
+        ),
+        _ => ("N/A".to_string(), PerfHudValueTone::Muted),
     };
 
     let detailed_rows = vec![
         PerfHudRow {
             key: CPU_PRESENT_GPU_LABEL,
             value: format!("{cpu_txt} / {gpu_txt}"),
-            tone: PerfHudValueTone::Normal,
+            tone: cpu_gpu_tone,
         },
         PerfHudRow {
-            key: "GPU Util / Host Mem",
-            value: format!("{gpu_util_txt} / {host_mem_txt}"),
-            tone: PerfHudValueTone::Normal,
+            key: "Host Memory",
+            value: host_mem_txt,
+            tone: host_mem_tone,
         },
         PerfHudRow {
             key: "Dedicated VRAM",
@@ -683,12 +694,12 @@ pub(crate) fn format_perf_hud_content(
         PerfHudRow {
             key: "RAM (proc)",
             value: proc_ram_txt,
-            tone: PerfHudValueTone::Normal,
+            tone: proc_ram_tone,
         },
         PerfHudRow {
             key: "RAM (sys)",
             value: sys_ram_txt,
-            tone: PerfHudValueTone::Normal,
+            tone: sys_ram_tone,
         },
     ];
 
@@ -710,7 +721,7 @@ pub(crate) fn format_perf_hud_content(
             tone: PerfHudValueTone::Normal,
         });
 
-        let cache_txt = match snap.shader_cache {
+        let (cache_txt, cache_tone) = match snap.shader_cache {
             Some(c) => {
                 let mut s = format!("{} hit / {} miss", c.hits, c.misses);
                 if c.negative_hits > 0 || c.budget_hits > 0 {
@@ -719,14 +730,14 @@ pub(crate) fn format_perf_hud_content(
                         c.negative_hits, c.budget_hits
                     ));
                 }
-                s
+                (s, PerfHudValueTone::Normal)
             }
-            None => "N/A".to_string(),
+            None => ("N/A".to_string(), PerfHudValueTone::Muted),
         };
         developer_rows.push(PerfHudRow {
             key: "Shader cache",
             value: cache_txt,
-            tone: PerfHudValueTone::Normal,
+            tone: cache_tone,
         });
 
         if let Some(r) = snap.resources {
@@ -826,84 +837,181 @@ pub fn render_perf_hud(
         return;
     }
 
-    let content = format_perf_hud_content(level, snap);
-    let bg = Color32::from_rgba_unmultiplied(8, 11, 16, 205);
-    let border = Color32::from_rgba_unmultiplied(
-        palette.border_subtle.r(),
-        palette.border_subtle.g(),
-        palette.border_subtle.b(),
-        180,
-    );
-    let label_color = Color32::from_rgb(165, 178, 196);
-    let value_color = Color32::from_rgb(238, 243, 248);
-    let accent = palette.accent_bright;
-    let warn = Color32::from_rgb(245, 184, 65);
-    let tone_color = |tone: PerfHudValueTone| match tone {
-        PerfHudValueTone::Normal => value_color,
-        PerfHudValueTone::Muted => label_color,
-        PerfHudValueTone::Warn => warn,
-    };
-
     Area::new(egui::Id::unique(("nyxia_perf_hud", session_id)))
         .order(Order::Foreground)
         .interactable(false)
-        .anchor(Align2::LEFT_TOP, Vec2::new(12.0, 12.0))
+        .anchor(Align2::LEFT_TOP, Vec2::new(14.0, 14.0))
         .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(bg)
-                .stroke(Stroke::new(1.0, border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.set_min_width(match level {
-                        PerfOverlayLevel::Minimal => 136.0,
-                        PerfOverlayLevel::Detailed => 260.0,
-                        PerfOverlayLevel::Developer => 320.0,
-                        PerfOverlayLevel::Off => 0.0,
-                    });
+            render_perf_hud_card(ui, level, palette, history, snap);
+        });
+}
 
-                    // Minimal header (shared across all active tiers)
-                    ui.horizontal(|ui| {
-                        ui.label(theme::text_mono_emphasis(&content.header_fps).color(accent));
-                        ui.label(theme::text_mono_value(&content.header_ms).color(value_color));
-                    });
+/// Render the F3 performance HUD card body inside the current `ui` layout.
+pub(crate) fn render_perf_hud_card(
+    ui: &mut egui::Ui,
+    level: PerfOverlayLevel,
+    palette: &ThemePalette,
+    history: &FrameTimeHistory,
+    snap: &PerfHudSnapshot,
+) {
+    if level == PerfOverlayLevel::Off {
+        return;
+    }
 
-                    if level == PerfOverlayLevel::Minimal {
-                        return;
-                    }
+    let dark = palette.for_dark_overlay();
+    let content = format_perf_hud_content(level, snap);
+    let bg = Color32::from_rgba_unmultiplied(12, 14, 18, 226);
+    let border = Color32::from_rgba_unmultiplied(255, 255, 255, 24);
+    let hairline = Color32::from_rgba_unmultiplied(255, 255, 255, 18);
+    let label_color = Color32::from_rgb(142, 152, 168);
+    let value_color = dark.text_primary;
+    let muted_color = dark.text_muted;
+    let accent = dark.accent_bright;
+    let warn = dark.badge_warn_fg;
+    let tone_color = |tone: PerfHudValueTone| match tone {
+        PerfHudValueTone::Normal => value_color,
+        PerfHudValueTone::Muted => muted_color,
+        PerfHudValueTone::Warn => warn,
+    };
 
-                    // Detailed tier
-                    ui.add_space(2.0);
-                    if let Some(row) = &content.one_percent_low {
-                        hud_kv(ui, row.key, &row.value, label_color, tone_color(row.tone));
-                    }
-                    draw_frametime_sparkline(ui, history, accent, warn);
-
-                    for row in &content.detailed_rows {
-                        hud_kv(ui, row.key, &row.value, label_color, tone_color(row.tone));
-                    }
-
-                    if level == PerfOverlayLevel::Detailed {
-                        return;
-                    }
-
-                    // Developer tier
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(2.0);
-                    ui.label(theme::text_badge("DEVELOPER").strong().color(label_color));
-                    for row in &content.developer_rows {
-                        hud_kv(ui, row.key, &row.value, label_color, tone_color(row.tone));
-                    }
+    if level == PerfOverlayLevel::Minimal {
+        egui::Frame::NONE
+            .fill(bg)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                    let center = dot_rect.center();
+                    ui.painter()
+                        .circle_filled(center, 5.0, accent.gamma_multiply(0.24));
+                    ui.painter().circle_filled(center, 3.0, accent);
+                    ui.label(
+                        egui::RichText::new(format!("{:.1}", snap.fps))
+                            .font(FontId::monospace(12.5))
+                            .strong()
+                            .color(value_color),
+                    );
+                    ui.label(
+                        egui::RichText::new("FPS")
+                            .font(FontId::monospace(10.0))
+                            .strong()
+                            .color(accent),
+                    );
+                    ui.label(theme::text_mono_caption("·").color(muted_color));
+                    ui.label(theme::text_mono_value(content.header_ms.trim()).color(label_color));
                 });
+            });
+        return;
+    }
+
+    let card_width = match level {
+        PerfOverlayLevel::Detailed => 266.0,
+        PerfOverlayLevel::Developer => 324.0,
+        PerfOverlayLevel::Off | PerfOverlayLevel::Minimal => 0.0,
+    };
+
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(card_width);
+            ui.spacing_mut().item_spacing.y = 4.0;
+
+            // Crisp header: large FPS + accent "FPS" on left, frame time + 1% low on right.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(
+                    egui::RichText::new(format!("{:.1}", snap.fps))
+                        .font(FontId::monospace(17.5))
+                        .strong()
+                        .color(value_color),
+                );
+                ui.vertical(|ui| {
+                    ui.add_space(5.0);
+                    ui.label(
+                        egui::RichText::new("FPS")
+                            .font(FontId::monospace(10.5))
+                            .strong()
+                            .color(accent),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        theme::text_mono_caption(format!("1%L {:.1}", snap.one_percent_low_fps))
+                            .color(label_color),
+                    );
+                    ui.label(theme::text_mono_caption("|").color(hairline.gamma_multiply(2.0)));
+                    ui.label(
+                        theme::text_mono_value(content.header_ms.trim())
+                            .strong()
+                            .color(value_color),
+                    );
+                });
+            });
+
+            ui.add_space(2.0);
+            draw_frametime_sparkline(ui, history, accent, warn, label_color);
+            ui.add_space(3.0);
+
+            // Subtle hairline divider between sparkline and tabular rows.
+            let (div_rect, _) =
+                ui.allocate_exact_size(Vec2::new(card_width, 1.0), egui::Sense::hover());
+            ui.painter().line_segment(
+                [
+                    Pos2::new(div_rect.left(), div_rect.center().y),
+                    Pos2::new(div_rect.right(), div_rect.center().y),
+                ],
+                Stroke::new(1.0, hairline),
+            );
+            ui.add_space(2.0);
+
+            for row in &content.detailed_rows {
+                hud_kv(ui, row.key, &row.value, label_color, tone_color(row.tone));
+            }
+
+            if level == PerfOverlayLevel::Detailed {
+                return;
+            }
+
+            // Developer tier
+            ui.add_space(3.0);
+            let (dev_div, _) =
+                ui.allocate_exact_size(Vec2::new(card_width, 1.0), egui::Sense::hover());
+            ui.painter().line_segment(
+                [
+                    Pos2::new(dev_div.left(), dev_div.center().y),
+                    Pos2::new(dev_div.right(), dev_div.center().y),
+                ],
+                Stroke::new(1.0, hairline),
+            );
+            ui.add_space(2.0);
+            ui.label(theme::text_badge("DEVELOPER").strong().color(muted_color));
+            for row in &content.developer_rows {
+                hud_kv(ui, row.key, &row.value, label_color, tone_color(row.tone));
+            }
         });
 }
 
 fn hud_kv(ui: &mut egui::Ui, key: &str, value: &str, key_color: Color32, val_color: Color32) {
     ui.horizontal(|ui| {
-        ui.label(theme::text_badge(key).color(key_color));
+        ui.label(
+            egui::RichText::new(key)
+                .font(FontId::proportional(10.5))
+                .color(key_color),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(theme::text_mono_caption(value).color(val_color));
+            ui.label(
+                egui::RichText::new(value)
+                    .font(FontId::monospace(10.5))
+                    .color(val_color),
+            );
         });
     });
 }
@@ -913,43 +1021,66 @@ fn draw_frametime_sparkline(
     history: &FrameTimeHistory,
     accent: Color32,
     warn: Color32,
+    muted: Color32,
 ) {
-    let size = Vec2::new(ui.available_width().max(180.0), 42.0);
+    let size = Vec2::new(ui.available_width().max(180.0), 46.0);
     let (rect, _resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(
         rect,
-        CornerRadius::same(3),
-        Color32::from_rgba_unmultiplied(16, 20, 28, 220),
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(8, 10, 14, 195),
     );
 
-    let max_ms = history
-        .samples_vec()
-        .into_iter()
-        .fold(33.33_f32, f32::max)
-        .clamp(20.0, 120.0);
+    let label_gutter = 28.0;
+    let plot_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 2.0, rect.top() + 4.0),
+        Pos2::new(
+            (rect.right() - label_gutter).max(rect.left() + 40.0),
+            rect.bottom() - 3.0,
+        ),
+    );
 
-    // 16.67 ms (60 FPS) and 33.33 ms (30 FPS) guide lines
-    for target_ms in [16.67_f32, 33.33_f32] {
+    let samples = history.samples_vec();
+    let max_ms = samples
+        .iter()
+        .copied()
+        .fold(38.0_f32, f32::max)
+        .clamp(38.0, 120.0);
+
+    // 16.67 ms (60 FPS) and 33.33 ms (30 FPS) guide lines with right-aligned micro-labels.
+    for (target_ms, tag, tag_color) in [
+        (33.33_f32, "33.3", muted),
+        (16.67_f32, "16.7", accent.gamma_multiply(0.85)),
+    ] {
         let t = (target_ms / max_ms).clamp(0.0, 1.0);
-        let y = rect.bottom() - t * (rect.height() - 4.0) - 2.0;
+        let y = plot_rect.bottom() - t * plot_rect.height();
         painter.line_segment(
-            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            Stroke::new(0.75, Color32::from_rgba_unmultiplied(120, 132, 150, 70)),
+            [
+                Pos2::new(plot_rect.left(), y),
+                Pos2::new(plot_rect.right(), y),
+            ],
+            Stroke::new(0.75, Color32::from_rgba_unmultiplied(128, 140, 158, 56)),
+        );
+        painter.text(
+            Pos2::new(rect.right() - 4.0, y),
+            Align2::RIGHT_CENTER,
+            tag,
+            FontId::monospace(8.5),
+            tag_color,
         );
     }
 
-    let samples = history.samples_vec();
     if samples.len() >= 2 {
-        let step_x = rect.width() / ((samples.len() - 1) as f32);
+        let step_x = plot_rect.width() / ((samples.len() - 1) as f32);
         let points: Vec<Pos2> = samples
             .iter()
             .enumerate()
             .map(|(i, &ms)| {
                 let norm = (ms / max_ms).clamp(0.0, 1.0);
                 Pos2::new(
-                    rect.left() + (i as f32) * step_x,
-                    rect.bottom() - norm * (rect.height() - 4.0) - 2.0,
+                    plot_rect.left() + (i as f32) * step_x,
+                    plot_rect.bottom() - norm * plot_rect.height(),
                 )
             })
             .collect();
@@ -958,15 +1089,40 @@ fn draw_frametime_sparkline(
         } else {
             accent
         };
+
+        // Translucent vertical gradient area fill underneath the sparkline polyline.
+        let top_fill = stroke_color.gamma_multiply(0.20);
+        let bot_fill = Color32::TRANSPARENT;
+        let mut mesh = Mesh::default();
+        let bottom_y = rect.bottom() - 1.0;
+        for &p in &points {
+            mesh.vertices.push(Vertex {
+                pos: p,
+                uv: WHITE_UV,
+                color: top_fill,
+            });
+            mesh.vertices.push(Vertex {
+                pos: Pos2::new(p.x, bottom_y),
+                uv: WHITE_UV,
+                color: bot_fill,
+            });
+        }
+        for i in 0..(points.len() - 1) {
+            let v0 = (i * 2) as u32;
+            let v1 = v0 + 1;
+            let v2 = v0 + 2;
+            let v3 = v0 + 3;
+            mesh.indices.extend_from_slice(&[v0, v2, v1, v2, v3, v1]);
+        }
+        painter.add(egui::Shape::mesh(mesh));
         painter.add(egui::Shape::line(points, Stroke::new(1.5, stroke_color)));
     }
     painter.rect_stroke(
         rect,
-        CornerRadius::same(3),
-        Stroke::new(0.75, Color32::from_rgba_unmultiplied(90, 100, 120, 90)),
+        CornerRadius::same(4),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
         egui::StrokeKind::Inside,
     );
-    let _ = Rect::NOTHING;
 }
 
 #[cfg(test)]
@@ -1345,5 +1501,85 @@ VmData:\t4096 kB
         // Live OS query returns Some(> 0) on supported platforms (Windows/Linux).
         #[cfg(any(windows, target_os = "linux"))]
         assert!(query_host_commit_bytes().is_some_and(|b| b > 0));
+    }
+
+    #[test]
+    fn format_perf_hud_content_emits_host_memory_and_mutes_na_values() {
+        let base_snap = PerfHudSnapshot {
+            fps: 60.0,
+            frame_time_ms: 16.67,
+            one_percent_low_fps: 56.4,
+            cpu_frame_ms: Some(16.60),
+            gpu_frame_ms: Some(0.42),
+            gpu_util_pct: None,
+            dedicated_vram: Some(MemoryBudgetUsage {
+                device_local_usage: 2 * 1024 * 1024 * 1024,
+                device_local_budget: 8 * 1024 * 1024 * 1024,
+            }),
+            device_memory_budget: None,
+            system_mem: SystemMemorySnapshot {
+                process_ram_bytes: Some(512 * 1024 * 1024),
+                system_ram_used_bytes: Some(12 * 1024 * 1024 * 1024),
+                system_ram_total_bytes: Some(32 * 1024 * 1024 * 1024),
+            },
+            milestones: GpuExecutionMilestonesSnapshot::default(),
+            resources: Some(SessionHostResourceStats {
+                live_buffer_bytes: 512 * 1024 * 1024,
+                ..SessionHostResourceStats::default()
+            }),
+            shader_cache: Some(ShaderCacheStats::default()),
+            fssm_fallbacks: FssmEmitCounters::default(),
+            validation_errors: 0,
+            guest_faults: Some(0),
+            present_mode_label: "Native Vulkan",
+            nyxia_sha: "abc1234",
+            gantry_sha: "def5678",
+        };
+
+        let live = format_perf_hud_content(PerfOverlayLevel::Developer, &base_snap);
+        assert!(
+            live.detailed_rows
+                .iter()
+                .all(|r| r.key != "GPU Util / Host Mem")
+        );
+        let host_mem_row = live
+            .detailed_rows
+            .iter()
+            .find(|r| r.key == "Host Memory")
+            .expect("Host Memory row");
+        assert_eq!(host_mem_row.value, "512.0 MiB");
+        assert_eq!(host_mem_row.tone, PerfHudValueTone::Normal);
+        for row in live.detailed_rows.iter().chain(&live.developer_rows) {
+            assert!(is_hud_glyph_safe(row.key), "unsafe key: {}", row.key);
+            assert!(is_hud_glyph_safe(&row.value), "unsafe val: {}", row.value);
+        }
+
+        let na_snap = PerfHudSnapshot {
+            cpu_frame_ms: None,
+            gpu_frame_ms: None,
+            dedicated_vram: None,
+            device_memory_budget: None,
+            system_mem: SystemMemorySnapshot::default(),
+            resources: None,
+            shader_cache: None,
+            ..base_snap
+        };
+        let na = format_perf_hud_content(PerfOverlayLevel::Developer, &na_snap);
+        for key in ["Host Memory", "RAM (proc)", "RAM (sys)"] {
+            let row = na
+                .detailed_rows
+                .iter()
+                .find(|r| r.key == key)
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!(row.value, "N/A");
+            assert_eq!(row.tone, PerfHudValueTone::Muted, "{key} must be muted");
+        }
+        let cache_row = na
+            .developer_rows
+            .iter()
+            .find(|r| r.key == "Shader cache")
+            .expect("Shader cache row");
+        assert_eq!(cache_row.value, "N/A");
+        assert_eq!(cache_row.tone, PerfHudValueTone::Muted);
     }
 }
