@@ -29,7 +29,7 @@ use std::sync::Arc;
 use super::barriers::{mark_dual_range_dirty, sync_dual_range_storage_to_depth};
 use super::recording::ReplayOp;
 use super::roots::{MAX_VERTEX_BUFFER_SLOTS, MAX_VIEWPORTS_PER_PIPELINE, ffi_array};
-use super::{CommandListState, ID3D12GraphicsCommandList};
+use super::{CommandListState, ID3D12GraphicsCommandList, ffi_read_aligned};
 
 pub(super) enum TopoLowerOutcome {
     Handled(GpuResult<()>),
@@ -968,11 +968,17 @@ pub(super) unsafe extern "win64" fn cmd_om_set_blend_factor(this: *mut c_void, f
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    if factor.is_null() {
-        return;
-    }
-    // SAFETY: Checked non-null.
-    let f = unsafe { *factor };
+    // Public D3D12 contract: `BlendFactor == NULL` is valid and stores `{ 1, 1, 1, 1 }`.
+    // Non-null pointers must be naturally aligned for `[f32; 4]` before dereferencing.
+    let f = if factor.is_null() {
+        [1.0; 4]
+    } else {
+        // SAFETY: Checked non-null; `ffi_read_aligned` verifies natural alignment before copying.
+        let Some(f) = (unsafe { ffi_read_aligned(factor) }) else {
+            return;
+        };
+        f
+    };
     let mut rec = obj
         .state
         .recording
@@ -1361,8 +1367,12 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_index_buffer(
         crate::trace::trace_cmdlist_ia_set_index_buffer(false, 0, false);
         return;
     }
-    // SAFETY: Checked non-null.
-    let v = unsafe { *view };
+    // Reject misaligned non-null view pointers before dereferencing or mutating state.
+    // SAFETY: `ffi_read_aligned` verifies natural alignment before copying the view once.
+    let Some(v) = (unsafe { ffi_read_aligned(view) }) else {
+        crate::trace::trace_cmdlist_ia_set_index_buffer(true, 0, false);
+        return;
+    };
     let Some(format) = dxgi_to_index_format(v.format) else {
         trace_va_translate_miss_with_span(
             "IASetIndexBuffer",

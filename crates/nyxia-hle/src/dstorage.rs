@@ -2,11 +2,11 @@
 //!
 //! Implemented strictly from public Microsoft DirectStorage documentation.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use nyxia_vfs::{TitleVfs, VfsFileHandle};
 
@@ -17,7 +17,7 @@ use crate::gamecore::{
     write_physical_pages,
 };
 use crate::gdk::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_OK};
-use crate::kernel::{KernelContext, translate_guest_path};
+use crate::kernel::{KernelContext, VirtualRangePin, translate_guest_path};
 
 /// Canonical `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
 pub const IID_IUNKNOWN: [u8; 16] = [
@@ -39,6 +39,77 @@ pub const IID_IDSTORAGE_FACTORY_X1: [u8; 16] = [
 pub const IID_IDSTORAGE_FACTORY_X2: [u8; 16] = [
     0x11, 0x9d, 0x95, 0x62, 0x5f, 0xd4, 0x84, 0x48, 0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae,
 ];
+/// Canonical `IID_IDStorageFile` (`{5de95e7b-955a-4868-a73c-243b29f4b8da}`, `dstorage.h`).
+pub const IID_IDSTORAGE_FILE: [u8; 16] = [
+    0x7b, 0x5e, 0xe9, 0x5d, 0x5a, 0x95, 0x68, 0x48, 0xa7, 0x3c, 0x24, 0x3b, 0x29, 0xf4, 0xb8, 0xda,
+];
+/// Canonical `IID_IDStorageStatusArray` (`{82397587-7cd5-453b-a02e-31379bd64656}`, `dstorage.h`).
+pub const IID_IDSTORAGE_STATUS_ARRAY: [u8; 16] = [
+    0x87, 0x75, 0x39, 0x82, 0xd5, 0x7c, 0x3b, 0x45, 0xa0, 0x2e, 0x31, 0x37, 0x9b, 0xd6, 0x46, 0x56,
+];
+/// Canonical `IID_IDStorageQueue` (`{cfdbd83f-9e06-4fda-8ea5-69042137f49b}`, `dstorage.h`).
+pub const IID_IDSTORAGE_QUEUE: [u8; 16] = [
+    0x3f, 0xd8, 0xdb, 0xcf, 0x06, 0x9e, 0xda, 0x4f, 0x8e, 0xa5, 0x69, 0x04, 0x21, 0x37, 0xf4, 0x9b,
+];
+/// Canonical `IID_IDStorageQueueX` (`{a3f6649a-8c2c-4b3a-8b6e-10186a04b9bc}`, `dstorage_xs.h`).
+pub const IID_IDSTORAGE_QUEUE_X: [u8; 16] = [
+    0x9a, 0x64, 0xf6, 0xa3, 0x2c, 0x8c, 0x3a, 0x4b, 0x8b, 0x6e, 0x10, 0x18, 0x6a, 0x04, 0xb9, 0xbc,
+];
+/// Canonical `IID_IDStorageQueueX1` (`{3c02cb0c-c050-4195-99a1-a1ce94ba33c5}`, `dstorage_xs.h`).
+pub const IID_IDSTORAGE_QUEUE_X1: [u8; 16] = [
+    0x0c, 0xcb, 0x02, 0x3c, 0x50, 0xc0, 0x95, 0x41, 0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5,
+];
+/// Canonical `IID_IDStorageQueueX2` (`{3af5c948-6297-426c-bffc-8f18959fb87b}`, `dstorage_xs.h`).
+pub const IID_IDSTORAGE_QUEUE_X2: [u8; 16] = [
+    0x48, 0xc9, 0xf5, 0x3a, 0x97, 0x62, 0x6c, 0x42, 0xbf, 0xfc, 0x8f, 0x18, 0x95, 0x9f, 0xb8, 0x7b,
+];
+
+/// Shared COM `IUnknown::QueryInterface` validation helper.
+///
+/// Mirrors the canonical `factory_query_interface` contract:
+/// - `ppv == null` -> `E_POINTER`
+/// - `this == null` -> `E_INVALIDARG`
+/// - `riid == null` -> `*ppv = null`, returns `E_POINTER`
+/// - `riid` in `supported_iids` -> invokes `add_ref(this)`, `*ppv = this`, returns `S_OK`
+/// - otherwise -> `*ppv = null`, returns `E_NOINTERFACE`
+///
+/// # Safety
+///
+/// When non-null, `ppv` must be writable, `riid` must point to 16 readable bytes,
+/// and `this` must be valid to pass to `add_ref`.
+pub(crate) unsafe fn query_interface_checked(
+    this: *mut c_void,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+    supported_iids: &[[u8; 16]],
+    add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if riid.is_null() {
+        // SAFETY: `ppv` is non-null and writable.
+        unsafe { *ppv = std::ptr::null_mut() };
+        return E_POINTER;
+    }
+    // SAFETY: `riid` is non-null and points to a 16-byte COM GUID.
+    let iid = unsafe { *(riid as *const [u8; 16]) };
+    if supported_iids.contains(&iid) {
+        // SAFETY: `this` is non-null and valid for `add_ref`; `ppv` is writable.
+        unsafe {
+            add_ref(this);
+            *ppv = this;
+        }
+        S_OK
+    } else {
+        // SAFETY: `ppv` is non-null and writable.
+        unsafe { *ppv = std::ptr::null_mut() };
+        E_NOINTERFACE
+    }
+}
 
 /// Format a 16-byte COM `GUID` pointer as `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` or `<null>`.
 ///
@@ -1424,29 +1495,17 @@ unsafe extern "win64" fn factory_query_interface(
     }
     // SAFETY: `this` is a valid `DStorageFactoryObject`.
     let factory = unsafe { &*(this as *const DStorageFactoryObject) };
-    // SAFETY: `riid` is non-null and points to a 16-byte COM GUID.
-    let iid = unsafe { *(riid as *const [u8; 16]) };
-    let supported = match factory.flavor {
-        FactoryFlavor::Windows => matches!(iid, IID_IUNKNOWN | IID_IDSTORAGE_FACTORY),
-        FactoryFlavor::Xbox => matches!(
-            iid,
-            IID_IUNKNOWN
-                | IID_IDSTORAGE_FACTORY_X
-                | IID_IDSTORAGE_FACTORY_X1
-                | IID_IDSTORAGE_FACTORY_X2
-        ),
+    let supported: &[[u8; 16]] = match factory.flavor {
+        FactoryFlavor::Windows => &[IID_IUNKNOWN, IID_IDSTORAGE_FACTORY],
+        FactoryFlavor::Xbox => &[
+            IID_IUNKNOWN,
+            IID_IDSTORAGE_FACTORY_X,
+            IID_IDSTORAGE_FACTORY_X1,
+            IID_IDSTORAGE_FACTORY_X2,
+        ],
     };
-    let hr = if supported {
-        unsafe {
-            factory_add_ref(this);
-            *ppv = this;
-        }
-        S_OK
-    } else {
-        // SAFETY: `ppv` is non-null and writable.
-        unsafe { *ppv = std::ptr::null_mut() };
-        E_NOINTERFACE
-    };
+    // SAFETY: `this`, `riid`, and `ppv` were validated above.
+    let hr = unsafe { query_interface_checked(this, riid, ppv, supported, factory_add_ref) };
     if crate::trace::hle_trace_stderr_enabled() {
         let riid_str = unsafe { format_riid(riid) };
         crate::trace::record_hle_call(format!(
@@ -1839,20 +1898,19 @@ fn dstorage_factory_x2_vtbl() -> &'static IDStorageFactoryX2Vtbl {
 nyxia_guest_fn! {
 unsafe extern "win64" fn file_query_interface(
     this: *mut c_void,
-    _riid: *const u8,
+    riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
+    // SAFETY: `this`, `riid`, and `ppv` are forwarded directly to `query_interface_checked`.
     unsafe {
-        file_add_ref(this);
-        *ppv = this;
+        query_interface_checked(
+            this,
+            riid,
+            ppv,
+            &[IID_IUNKNOWN, IID_IDSTORAGE_FILE],
+            file_add_ref,
+        )
     }
-    S_OK
 }
 }
 
@@ -1965,20 +2023,19 @@ fn dstorage_file_vtbl() -> &'static IDStorageFileVtbl {
 nyxia_guest_fn! {
 unsafe extern "win64" fn status_query_interface(
     this: *mut c_void,
-    _riid: *const u8,
+    riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
+    // SAFETY: `this`, `riid`, and `ppv` are forwarded directly to `query_interface_checked`.
     unsafe {
-        status_add_ref(this);
-        *ppv = this;
+        query_interface_checked(
+            this,
+            riid,
+            ppv,
+            &[IID_IUNKNOWN, IID_IDSTORAGE_STATUS_ARRAY],
+            status_add_ref,
+        )
     }
-    S_OK
 }
 }
 
@@ -2069,7 +2126,7 @@ fn dstorage_status_array_vtbl() -> &'static IDStorageStatusArrayVtbl {
 nyxia_guest_fn! {
 unsafe extern "win64" fn queue_query_interface(
     this: *mut c_void,
-    _riid: *const u8,
+    riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> i32 {
     if ppv.is_null() {
@@ -2078,11 +2135,19 @@ unsafe extern "win64" fn queue_query_interface(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    unsafe {
-        queue_add_ref(this);
-        *ppv = this;
-    }
-    S_OK
+    // SAFETY: `this` is non-null and points to a live `DStorageQueueObject`.
+    let queue = unsafe { &*(this as *const DStorageQueueObject) };
+    let supported: &[[u8; 16]] = match queue.flavor {
+        QueueFlavor::Windows => &[IID_IUNKNOWN, IID_IDSTORAGE_QUEUE],
+        QueueFlavor::Xbox | QueueFlavor::Xbox1 => &[
+            IID_IUNKNOWN,
+            IID_IDSTORAGE_QUEUE_X,
+            IID_IDSTORAGE_QUEUE_X1,
+            IID_IDSTORAGE_QUEUE_X2,
+        ],
+    };
+    // SAFETY: `this`, `riid`, and `ppv` satisfy `query_interface_checked` preconditions.
+    unsafe { query_interface_checked(this, riid, ppv, supported, queue_add_ref) }
 }
 }
 
@@ -2452,8 +2517,10 @@ fn execute_request(req: &DStorageRequest) -> i32 {
         return E_POINTER;
     }
     let dst_len = dst.size as usize;
-    // SAFETY: `dst.buffer` is non-null and writable for `dst.size` bytes.
-    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst.buffer as *mut u8, dst_len) };
+    let _dst_pin = match pin_virtual_buffer(dst.buffer as usize, dst_len, true) {
+        Ok(pin) => pin,
+        Err(hr) => return hr,
+    };
 
     match req.options.source_type() {
         DSTORAGE_REQUEST_SOURCE_FILE => {
@@ -2477,10 +2544,14 @@ fn execute_request(req: &DStorageRequest) -> i32 {
             if end > file.file_size {
                 return E_HANDLE_EOF;
             }
-            match file
-                .vfs
-                .read_at(&file.handle, src.offset, &mut dst_slice[..read_len])
-            {
+            if read_len == 0 {
+                return S_OK;
+            }
+            // SAFETY: `_dst_pin` guarantees `[dst.buffer, dst.buffer + dst_len)` is committed,
+            // writable, and pinned for this call (or verified host memory in untracked tests).
+            let dst_slice =
+                unsafe { std::slice::from_raw_parts_mut(dst.buffer as *mut u8, read_len) };
+            match file.vfs.read_at(&file.handle, src.offset, dst_slice) {
                 Ok(n) if n == read_len => S_OK,
                 Ok(_) => E_HANDLE_EOF,
                 Err(_) => E_FAIL,
@@ -2493,10 +2564,18 @@ fn execute_request(req: &DStorageRequest) -> i32 {
                 return E_POINTER;
             }
             let copy_len = (src.size as usize).min(dst_len);
-            // SAFETY: `src.source` is valid for `copy_len` bytes.
-            let src_slice =
-                unsafe { std::slice::from_raw_parts(src.source as *const u8, copy_len) };
-            dst_slice[..copy_len].copy_from_slice(src_slice);
+            if copy_len == 0 {
+                return S_OK;
+            }
+            let _src_pin = match pin_virtual_buffer(src.source as usize, copy_len, false) {
+                Ok(pin) => pin,
+                Err(hr) => return hr,
+            };
+            // SAFETY: `_src_pin` and `_dst_pin` keep both ranges readable/writable for `copy_len`
+            // bytes; `ptr::copy` handles any intra-request overlap without aliasing `&mut` UB.
+            unsafe {
+                std::ptr::copy(src.source as *const u8, dst.buffer as *mut u8, copy_len);
+            }
             S_OK
         }
         _ => E_INVALIDARG,
@@ -2554,6 +2633,9 @@ fn range_touches_tracked_virtual_allocation(
     addr: usize,
     byte_span: usize,
 ) -> bool {
+    if byte_span == 0 {
+        return false;
+    }
     const PROBE_STEP: usize = 4096;
     let Some(end) = addr.checked_add(byte_span) else {
         return true;
@@ -2569,6 +2651,120 @@ fn range_touches_tracked_virtual_allocation(
         probe = next;
     }
     ctx.query_virtual_allocation(end - 1).is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn is_host_range_accessible(addr: usize, len: usize, writable: bool) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return false;
+    };
+    let mut cursor = addr;
+    for line in maps.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(range) = fields.next() else {
+            continue;
+        };
+        let Some(perms) = fields.next() else {
+            continue;
+        };
+        let Some((lo_hex, hi_hex)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(lo), Ok(hi)) = (
+            usize::from_str_radix(lo_hex, 16),
+            usize::from_str_radix(hi_hex, 16),
+        ) else {
+            continue;
+        };
+        if hi <= cursor {
+            continue;
+        }
+        if lo > cursor {
+            return false;
+        }
+        let perms_bytes = perms.as_bytes();
+        let readable_ok = perms_bytes.first() == Some(&b'r');
+        let writable_ok = !writable || perms_bytes.get(1) == Some(&b'w');
+        if !readable_ok || !writable_ok {
+            return false;
+        }
+        cursor = hi.min(end);
+        if cursor >= end {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pin a guest virtual buffer `[addr, addr + len)` when a [`KernelContext`] is current.
+///
+/// - When `len == 0`, returns `Ok(None)` without touching memory.
+/// - When a `KernelContext` is current:
+///   1. Pins tracked committed guest virtual memory via `pin_virtual_range_writable` /
+///      `pin_virtual_range` and returns `Ok(Some(pin))` held for the request's lifetime.
+///   2. Fails closed (`Err(E_INVALIDARG)`) if the range touches any tracked guest allocation
+///      (uncommitted, read-only destination, no-access, guard, placeholder, or partial span).
+///   3. For untracked addresses (host test buffers vs unmapped/released pointers), verifies
+///      OS-level readability/writability on Windows x86-64 (`VirtualQuery`) and Linux
+///      (`/proc/self/maps`), failing closed with `Err(E_INVALIDARG)` for unmapped or
+///      read-only destinations while preserving host-buffer test compatibility.
+/// - When no `KernelContext` is current (host-only unit tests), keeps the untracked fallback.
+fn pin_virtual_buffer(
+    addr: usize,
+    len: usize,
+    writable: bool,
+) -> Result<Option<VirtualRangePin>, i32> {
+    if len == 0 {
+        return Ok(None);
+    }
+    if addr == 0 {
+        return Err(E_POINTER);
+    }
+    if addr.checked_add(len).is_none() {
+        return Err(E_INVALIDARG);
+    }
+    if let Some(ctx) = KernelContext::current() {
+        let pin = if writable {
+            ctx.pin_virtual_range_writable(addr, len)
+        } else {
+            ctx.pin_virtual_range(addr, len)
+        };
+        if let Some(pin) = pin {
+            return Ok(Some(pin));
+        }
+        if range_touches_tracked_virtual_allocation(&ctx, addr, len) {
+            return Err(E_INVALIDARG);
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let accessible = if writable {
+                crate::exception_dispatch::is_writable_argument_range(addr, len)
+            } else {
+                crate::exception_dispatch::is_readable_argument_range(addr, len)
+            };
+            return if accessible {
+                Ok(None)
+            } else {
+                Err(E_INVALIDARG)
+            };
+        }
+        #[cfg(target_os = "linux")]
+        {
+            return if is_host_range_accessible(addr, len, writable) {
+                Ok(None)
+            } else {
+                Err(E_INVALIDARG)
+            };
+        }
+        #[cfg(not(any(all(windows, target_arch = "x86_64"), target_os = "linux")))]
+        {
+            return Ok(None);
+        }
+    }
+    Ok(None)
 }
 
 /// Re-read a live physical-page array at `Submit()` time when the enqueue-time snapshot
@@ -2672,12 +2868,17 @@ fn with_thread_scratch<R>(f: impl FnOnce(&mut DStorageScratch) -> R) -> R {
     })
 }
 
+struct PinnedSourceBytes<'a> {
+    bytes: &'a [u8],
+    _pin: Option<VirtualRangePin>,
+}
+
 fn read_request_source_xbox<'a>(
     queued: &QueuedRequestXbox,
     src_is_phys: bool,
     src_len: usize,
     src_scratch: &'a mut Vec<u8>,
-) -> Result<&'a [u8], DStorageRequestResult> {
+) -> Result<PinnedSourceBytes<'a>, DStorageRequestResult> {
     let req = &queued.req;
     let opts = req.options;
     if src_is_phys {
@@ -2692,7 +2893,10 @@ fn read_request_source_xbox<'a>(
         if let Err(err) = read_physical_pages(src_pfns, queued.src_page_offset, buf) {
             return Err(map_physical_io_error(err, false));
         }
-        return Ok(&*buf);
+        return Ok(PinnedSourceBytes {
+            bytes: &*buf,
+            _pin: None,
+        });
     }
     match opts.source_type() {
         0 => {
@@ -2703,7 +2907,10 @@ fn read_request_source_xbox<'a>(
             if read_res.hr != S_OK {
                 return Err(read_res);
             }
-            Ok(&*buf)
+            Ok(PinnedSourceBytes {
+                bytes: &*buf,
+                _pin: None,
+            })
         }
         1 => {
             // SAFETY: `source.source` is active when `source_type == 1` and `!src_is_phys`.
@@ -2716,10 +2923,25 @@ fn read_request_source_xbox<'a>(
                 ));
             }
             if src_len == 0 {
-                Ok(&[])
+                Ok(PinnedSourceBytes {
+                    bytes: &[],
+                    _pin: None,
+                })
             } else {
-                // SAFETY: `src_ptr` is non-null and readable for `src_len` bytes.
-                Ok(unsafe { std::slice::from_raw_parts(src_ptr as *const u8, src_len) })
+                let pin = match pin_virtual_buffer(src_ptr as usize, src_len, false) {
+                    Ok(pin) => pin,
+                    Err(hr) => {
+                        return Err(DStorageRequestResult::err(
+                            hr,
+                            "src_unpinned",
+                            src_len as u64,
+                        ));
+                    }
+                };
+                // SAFETY: `pin` guarantees `[src_ptr, src_ptr + src_len)` is committed, readable,
+                // and pinned for the lifetime of `PinnedSourceBytes` (or verified host memory).
+                let bytes = unsafe { std::slice::from_raw_parts(src_ptr as *const u8, src_len) };
+                Ok(PinnedSourceBytes { bytes, _pin: pin })
             }
         }
         _ => Err(DStorageRequestResult::err(
@@ -2751,12 +2973,21 @@ fn execute_bcpack_request_xbox(
         }
         ptr
     };
-    let src_bytes = match read_request_source_xbox(queued, src_is_phys, src_len, &mut scratch.src) {
+    let _dst_pin = if dst_is_phys {
+        None
+    } else {
+        match pin_virtual_buffer(dst_ptr as usize, dst_len, true) {
+            Ok(pin) => pin,
+            Err(hr) => return DStorageRequestResult::err(hr, "dst_unpinned", dst_len as u64),
+        }
+    };
+    let src_pinned = match read_request_source_xbox(queued, src_is_phys, src_len, &mut scratch.src)
+    {
         Ok(b) => b,
         Err(err) => return err,
     };
     let decompressed = ensure_scratch_len(&mut scratch.dst, dst_len);
-    match crate::bcpack::decompress_with_tables(mode, src_bytes, decompressed, tables) {
+    match crate::bcpack::decompress_with_tables(mode, src_pinned.bytes, decompressed, tables) {
         Ok(written) if written == dst_len => {}
         Ok(_) => {
             return DStorageRequestResult::err(E_FAIL, "bcpack_decompress_failed", src_len as u64);
@@ -2786,6 +3017,9 @@ fn execute_bcpack_request_xbox(
             return DStorageRequestResult::err(E_FAIL, "bcpack_decompress_failed", src_len as u64);
         }
     }
+    // Release the source pin before forming `&mut [u8]` over the destination in case the
+    // request specified overlapping virtual source/destination buffers.
+    drop(src_pinned);
     if dst_is_phys {
         let Some(dst_pfns) = queued.dst_pages.as_deref() else {
             return DStorageRequestResult::err(E_POINTER, "null_dst_page_array", 0);
@@ -2795,7 +3029,8 @@ fn execute_bcpack_request_xbox(
             Err(err) => map_physical_io_error(err, true),
         }
     } else {
-        // SAFETY: `dst_ptr` was checked non-null and is writable for `dst_len` bytes.
+        // SAFETY: `_dst_pin` guarantees `[dst_ptr, dst_ptr + dst_len)` is committed, writable,
+        // and pinned for this write (or verified host memory in untracked tests).
         let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
         dst_slice.copy_from_slice(decompressed);
         DStorageRequestResult::OK
@@ -2936,15 +3171,21 @@ fn execute_request_xbox(
         if dst_ptr.is_null() {
             return DStorageRequestResult::err(E_POINTER, "null_dst_ptr", 0);
         }
-        // SAFETY: `dst_ptr` is non-null and writable for `dst_len` bytes.
-        let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
+        let _dst_pin = match pin_virtual_buffer(dst_ptr as usize, dst_len, true) {
+            Ok(pin) => pin,
+            Err(hr) => return DStorageRequestResult::err(hr, "dst_unpinned", dst_len as u64),
+        };
 
         if !src_is_phys && !opts.zlib_decompress() {
             return match opts.source_type() {
                 0 => {
                     // SAFETY: `source.file` is active when `source_type == 0` and `!src_is_phys`.
                     let src = unsafe { req.source.file };
-                    read_file_into_xbox(src, &mut dst_slice[..src_len])
+                    // SAFETY: `_dst_pin` guarantees `[dst_ptr, dst_ptr + dst_len)` is committed,
+                    // writable, and pinned (`src_len <= dst_len`).
+                    let dst_slice =
+                        unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, src_len) };
+                    read_file_into_xbox(src, dst_slice)
                 }
                 1 => {
                     // SAFETY: `source.source` is active when `source_type == 1` and `!src_is_phys`.
@@ -2957,10 +3198,22 @@ fn execute_request_xbox(
                         );
                     }
                     if src_len > 0 {
-                        // SAFETY: `src_ptr` is non-null and readable for `src_len` bytes.
-                        let src_slice =
-                            unsafe { std::slice::from_raw_parts(src_ptr as *const u8, src_len) };
-                        dst_slice[..src_len].copy_from_slice(src_slice);
+                        let _src_pin = match pin_virtual_buffer(src_ptr as usize, src_len, false) {
+                            Ok(pin) => pin,
+                            Err(hr) => {
+                                return DStorageRequestResult::err(
+                                    hr,
+                                    "src_unpinned",
+                                    src_len as u64,
+                                );
+                            }
+                        };
+                        // SAFETY: `_src_pin` and `_dst_pin` keep both ranges readable/writable for
+                        // `src_len` bytes (`src_len <= dst_len`); `ptr::copy` handles any
+                        // intra-request overlap without aliasing `&mut` UB.
+                        unsafe {
+                            std::ptr::copy(src_ptr as *const u8, dst_ptr as *mut u8, src_len);
+                        }
                     }
                     DStorageRequestResult::OK
                 }
@@ -2976,6 +3229,9 @@ fn execute_request_xbox(
             let Some(src_pfns) = queued.src_pages.as_deref() else {
                 return DStorageRequestResult::err(E_POINTER, "null_src_page_array", 0);
             };
+            // SAFETY: `_dst_pin` guarantees `[dst_ptr, dst_ptr + dst_len)` is committed, writable,
+            // and pinned for this call (physical page storage is disjoint from guest VA).
+            let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
             if !opts.zlib_decompress() {
                 return match read_physical_pages(
                     src_pfns,
@@ -3006,6 +3262,10 @@ fn execute_request_xbox(
                 if read_res.hr != S_OK {
                     return read_res;
                 }
+                // SAFETY: `_dst_pin` guarantees `[dst_ptr, dst_ptr + dst_len)` is committed,
+                // writable, and pinned for this decompression.
+                let dst_slice =
+                    unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
                 match decompress_zlib_into(compressed, dst_slice) {
                     Ok(_) => DStorageRequestResult::OK,
                     Err(hr) => {
@@ -3019,12 +3279,45 @@ fn execute_request_xbox(
                 if src_len > 0 && src_ptr.is_null() {
                     return DStorageRequestResult::err(E_POINTER, "null_src_ptr", src_len as u64);
                 }
-                let src_slice = if src_len == 0 {
-                    &[]
+                let _src_pin = if src_len == 0 {
+                    None
                 } else {
-                    // SAFETY: `src_ptr` is non-null and readable for `src_len` bytes.
+                    match pin_virtual_buffer(src_ptr as usize, src_len, false) {
+                        Ok(pin) => pin,
+                        Err(hr) => {
+                            return DStorageRequestResult::err(hr, "src_unpinned", src_len as u64);
+                        }
+                    }
+                };
+                // Avoid forming overlapping `&[u8]` and `&mut [u8]` if the guest passed
+                // overlapping virtual source and destination buffers for zlib decompression.
+                let src_addr = src_ptr as usize;
+                let dst_addr = dst_ptr as usize;
+                let overlaps = src_len > 0
+                    && src_addr < dst_addr.saturating_add(dst_len)
+                    && dst_addr < src_addr.saturating_add(src_len);
+                let src_slice: &[u8] = if src_len == 0 {
+                    &[]
+                } else if overlaps {
+                    let copied = ensure_scratch_len(&mut scratch.src, src_len);
+                    // SAFETY: `_src_pin` guarantees `[src_ptr, src_ptr + src_len)` is readable.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_ptr as *const u8,
+                            copied.as_mut_ptr(),
+                            src_len,
+                        );
+                    }
+                    &*copied
+                } else {
+                    // SAFETY: `_src_pin` guarantees `[src_ptr, src_ptr + src_len)` is readable and
+                    // disjoint from `[dst_ptr, dst_ptr + dst_len)`.
                     unsafe { std::slice::from_raw_parts(src_ptr as *const u8, src_len) }
                 };
+                // SAFETY: `_dst_pin` guarantees `[dst_ptr, dst_ptr + dst_len)` is committed,
+                // writable, pinned, and disjoint from `src_slice`.
+                let dst_slice =
+                    unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
                 match decompress_zlib_into(src_slice, dst_slice) {
                     Ok(_) => DStorageRequestResult::OK,
                     Err(hr) => {
@@ -3044,20 +3337,21 @@ fn execute_request_xbox(
     let Some(dst_pfns) = queued.dst_pages.as_deref() else {
         return DStorageRequestResult::err(E_POINTER, "null_dst_page_array", 0);
     };
-    let src_bytes = match read_request_source_xbox(queued, src_is_phys, src_len, &mut scratch.src) {
+    let src_pinned = match read_request_source_xbox(queued, src_is_phys, src_len, &mut scratch.src)
+    {
         Ok(b) => b,
         Err(err) => return err,
     };
 
     if !opts.zlib_decompress() {
-        return match write_physical_pages(dst_pfns, queued.dst_page_offset, src_bytes) {
+        return match write_physical_pages(dst_pfns, queued.dst_page_offset, src_pinned.bytes) {
             Ok(()) => DStorageRequestResult::OK,
             Err(err) => map_physical_io_error(err, true),
         };
     }
 
     let decompressed = ensure_scratch_len(&mut scratch.dst, dst_len);
-    let written = match decompress_zlib_into(src_bytes, decompressed) {
+    let written = match decompress_zlib_into(src_pinned.bytes, decompressed) {
         Ok(n) => n,
         Err(hr) => return DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64),
     };
@@ -3085,9 +3379,13 @@ enum SegmentRequest {
     Xbox(QueuedRequestXbox),
 }
 
-// SAFETY: Scoped workers inside `queue_submit` execute each request once while
-// the caller is blocked inside `Submit`. Guest buffers, physical page arrays,
-// and COM file objects remain live until `queue_submit` returns.
+// SAFETY: `queue_submit` blocks on per-wave completion before returning, so COM
+// file objects and any untracked host test buffers outlive worker execution.
+// Dependency-wave partitioning guarantees no two requests executing concurrently
+// in the same wave write overlapping destinations or race read/write memory
+// spans, and each worker pins tracked guest virtual ranges via
+// `KernelContext::pin_virtual_range_writable` / `pin_virtual_range` across its
+// slice accesses while entering the submitting `KernelContext`.
 unsafe impl Send for SegmentRequest {}
 
 enum SegmentOutcome {
@@ -3102,7 +3400,8 @@ enum SegmentOutcome {
 }
 
 // SAFETY: Moves the completed `QueuedRequestXbox` back to the submitting thread
-// solely for ordered telemetry, tracing, and `record_request_failure`.
+// solely for ordered telemetry, tracing, and `record_request_failure` after all
+// buffer accesses have completed and pins have been released.
 unsafe impl Send for SegmentOutcome {}
 
 fn execute_segment_request(req: SegmentRequest, scratch: &mut DStorageScratch) -> SegmentOutcome {
@@ -3238,6 +3537,375 @@ fn apply_segment_outcome(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessSpan {
+    /// No guest virtual/physical memory accessed by this side of the request.
+    None,
+    /// Virtual byte span `[start, end)` (`start < end`).
+    Virtual(usize, usize),
+    /// Conservatively conflicts with any conflicting access (physical pages or address overflow).
+    Conservative,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestAccess {
+    dst: AccessSpan,
+    src: AccessSpan,
+}
+
+fn virtual_span(ptr: usize, len: usize) -> AccessSpan {
+    if ptr == 0 || len == 0 {
+        return AccessSpan::None;
+    }
+    match ptr.checked_add(len) {
+        Some(end) => AccessSpan::Virtual(ptr, end),
+        None => AccessSpan::Conservative,
+    }
+}
+
+fn spans_overlap(a: AccessSpan, b: AccessSpan) -> bool {
+    match (a, b) {
+        (AccessSpan::None, _) | (_, AccessSpan::None) => false,
+        (AccessSpan::Conservative, _) | (_, AccessSpan::Conservative) => true,
+        (AccessSpan::Virtual(a0, a1), AccessSpan::Virtual(b0, b1)) => a0 < b1 && b0 < a1,
+    }
+}
+
+fn request_access(req: &SegmentRequest) -> RequestAccess {
+    match req {
+        SegmentRequest::Windows(r) => {
+            if r.options.compression_format() != 0
+                || r.options.destination_type() != DSTORAGE_REQUEST_DESTINATION_MEMORY
+            {
+                return RequestAccess {
+                    dst: AccessSpan::None,
+                    src: AccessSpan::None,
+                };
+            }
+            // SAFETY: `destination.memory` is active when `destination_type == 0`.
+            let dst = unsafe { r.destination.memory };
+            let dst_len = dst.size as usize;
+            let dst_span = virtual_span(dst.buffer as usize, dst_len);
+            let src_span = if r.options.source_type() == DSTORAGE_REQUEST_SOURCE_MEMORY {
+                // SAFETY: `source.memory` is active when `source_type == 1`.
+                let src = unsafe { r.source.memory };
+                virtual_span(src.source as usize, (src.size as usize).min(dst_len))
+            } else {
+                AccessSpan::None
+            };
+            RequestAccess {
+                dst: dst_span,
+                src: src_span,
+            }
+        }
+        SegmentRequest::Xbox(queued) => {
+            if queued.enqueue_error.is_some() {
+                return RequestAccess {
+                    dst: AccessSpan::None,
+                    src: AccessSpan::None,
+                };
+            }
+            let r = &queued.req;
+            let opts = r.options;
+            let dst_span = if opts.destination_is_physical_pages() {
+                AccessSpan::Conservative
+            } else {
+                // SAFETY: `destination.destination` is active when `!destination_is_physical_pages()`.
+                let dst_ptr = unsafe { r.destination.destination };
+                virtual_span(dst_ptr as usize, r.destination_size as usize)
+            };
+            let src_span = if opts.source_is_physical_pages() {
+                AccessSpan::Conservative
+            } else if opts.source_type() == 1 {
+                // SAFETY: `source.source` is active when `source_type == 1 && !source_is_physical_pages()`.
+                let src_ptr = unsafe { r.source.source };
+                virtual_span(src_ptr as usize, r.source_size as usize)
+            } else {
+                AccessSpan::None
+            };
+            RequestAccess {
+                dst: dst_span,
+                src: src_span,
+            }
+        }
+    }
+}
+
+fn requests_conflict(prior: RequestAccess, curr: RequestAccess) -> bool {
+    // Physical-page destinations (and overflowing destinations) conflict conservatively with
+    // every other request so they are serialized in submission order.
+    if matches!(prior.dst, AccessSpan::Conservative) || matches!(curr.dst, AccessSpan::Conservative)
+    {
+        return true;
+    }
+    spans_overlap(prior.dst, curr.dst)
+        || spans_overlap(prior.dst, curr.src)
+        || spans_overlap(prior.src, curr.dst)
+}
+
+/// Partition a segment of requests into conflict-free dependency waves.
+///
+/// Each request is assigned `wave(i) = 1 + max(wave(j))` over all prior conflicting
+/// requests `j < i`, or `0` when no prior request conflicts. Requests within a single
+/// wave have pairwise disjoint write spans (and no RAW/WAR hazards) and may execute
+/// concurrently, while waves execute strictly in order.
+fn partition_into_waves(segment: Vec<SegmentRequest>) -> Vec<Vec<(usize, SegmentRequest)>> {
+    let n = segment.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let accesses: Vec<RequestAccess> = segment.iter().map(request_access).collect();
+    let mut wave_of = vec![0usize; n];
+    let mut max_wave = 0usize;
+    for i in 0..n {
+        let mut w = 0usize;
+        for j in 0..i {
+            if requests_conflict(accesses[j], accesses[i]) {
+                w = w.max(wave_of[j] + 1);
+            }
+        }
+        wave_of[i] = w;
+        max_wave = max_wave.max(w);
+    }
+    let mut waves: Vec<Vec<(usize, SegmentRequest)>> = (0..=max_wave).map(|_| Vec::new()).collect();
+    for (idx, req) in segment.into_iter().enumerate() {
+        waves[wave_of[idx]].push((idx, req));
+    }
+    waves
+}
+
+thread_local! {
+    /// Re-entrancy guard: set to `true` on DirectStorage worker-pool threads so nested
+    /// `Submit` calls execute inline instead of deadlocking the bounded pool.
+    static IN_DSTORAGE_POOL_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+struct WaveCompletionState {
+    remaining: usize,
+    outcomes: Vec<(usize, SegmentOutcome)>,
+    panicked: bool,
+}
+
+struct WaveCompletion {
+    state: Mutex<WaveCompletionState>,
+    cv: Condvar,
+}
+
+impl WaveCompletion {
+    fn new(count: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(WaveCompletionState {
+                remaining: count,
+                outcomes: Vec::with_capacity(count),
+                panicked: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn record_outcome(&self, idx: usize, outcome: SegmentOutcome) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.outcomes.push((idx, outcome));
+        guard.remaining = guard.remaining.saturating_sub(1);
+        if guard.remaining == 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    fn record_panic(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.panicked = true;
+        guard.remaining = guard.remaining.saturating_sub(1);
+        if guard.remaining == 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_all(&self) -> Vec<(usize, SegmentOutcome)> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.remaining > 0 {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        assert!(
+            !guard.panicked,
+            "DirectStorage worker thread panicked while executing a request"
+        );
+        std::mem::take(&mut guard.outcomes)
+    }
+}
+
+struct PoolJob {
+    idx: usize,
+    req: SegmentRequest,
+    parent_ctx: Option<Arc<KernelContext>>,
+    completion: Arc<WaveCompletion>,
+}
+
+struct PoolState {
+    jobs: VecDeque<PoolJob>,
+    spawned_workers: usize,
+    idle_workers: usize,
+    next_worker_id: usize,
+}
+
+struct DStorageWorkerPool {
+    max_workers: usize,
+    state: Mutex<PoolState>,
+    cv: Condvar,
+}
+
+impl DStorageWorkerPool {
+    fn new() -> Self {
+        let max_workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(2)
+            .clamp(2, MAX_SUBMIT_WORKERS);
+        Self {
+            max_workers,
+            state: Mutex::new(PoolState {
+                jobs: VecDeque::new(),
+                spawned_workers: 0,
+                idle_workers: 0,
+                next_worker_id: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn worker_loop(&'static self) {
+        struct WorkerExitGuard {
+            pool: &'static DStorageWorkerPool,
+        }
+        impl Drop for WorkerExitGuard {
+            fn drop(&mut self) {
+                let mut guard = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.spawned_workers = guard.spawned_workers.saturating_sub(1);
+            }
+        }
+        struct JobPanicGuard {
+            completion: Option<Arc<WaveCompletion>>,
+        }
+        impl Drop for JobPanicGuard {
+            fn drop(&mut self) {
+                if let Some(completion) = self.completion.take() {
+                    completion.record_panic();
+                }
+            }
+        }
+
+        IN_DSTORAGE_POOL_WORKER.with(|flag| flag.set(true));
+        let _exit_guard = WorkerExitGuard { pool: self };
+
+        loop {
+            let job = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.idle_workers = guard.idle_workers.saturating_add(1);
+                while guard.jobs.is_empty() {
+                    guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                guard.idle_workers = guard.idle_workers.saturating_sub(1);
+                guard.jobs.pop_front().expect("checked non-empty")
+            };
+
+            let mut panic_guard = JobPanicGuard {
+                completion: Some(Arc::clone(&job.completion)),
+            };
+            let PoolJob {
+                idx,
+                req,
+                parent_ctx,
+                completion: _,
+            } = job;
+            let outcome = {
+                let _kernel_guard = parent_ctx.as_ref().map(KernelContext::enter);
+                with_thread_scratch(|scratch| execute_segment_request(req, scratch))
+            };
+            // Drop `parent_ctx` before signaling completion so idle pool threads never keep a
+            // submitting `KernelContext` alive after `queue_submit` returns.
+            drop(parent_ctx);
+            if let Some(completion) = panic_guard.completion.take() {
+                completion.record_outcome(idx, outcome);
+            }
+        }
+    }
+
+    fn execute_wave(
+        &'static self,
+        wave: Vec<(usize, SegmentRequest)>,
+        parent_ctx: Option<&Arc<KernelContext>>,
+    ) -> Vec<(usize, SegmentOutcome)> {
+        if wave.len() <= 1 || IN_DSTORAGE_POOL_WORKER.with(Cell::get) {
+            return with_thread_scratch(|scratch| {
+                wave.into_iter()
+                    .map(|(idx, req)| (idx, execute_segment_request(req, scratch)))
+                    .collect()
+            });
+        }
+
+        let count = wave.len();
+        let completion = WaveCompletion::new(count);
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let busy = guard.spawned_workers.saturating_sub(guard.idle_workers);
+            let desired = busy.saturating_add(count).min(self.max_workers);
+            while guard.spawned_workers < desired {
+                let id = guard.next_worker_id;
+                let spawned = std::thread::Builder::new()
+                    .name(format!("nyxia-dstorage-{id}"))
+                    .spawn(move || self.worker_loop());
+                if spawned.is_ok() {
+                    guard.spawned_workers += 1;
+                    guard.next_worker_id += 1;
+                } else {
+                    break;
+                }
+            }
+            if guard.spawned_workers == 0 {
+                drop(guard);
+                return with_thread_scratch(|scratch| {
+                    wave.into_iter()
+                        .map(|(idx, req)| (idx, execute_segment_request(req, scratch)))
+                        .collect()
+                });
+            }
+            for (idx, req) in wave {
+                guard.jobs.push_back(PoolJob {
+                    idx,
+                    req,
+                    parent_ctx: parent_ctx.cloned(),
+                    completion: Arc::clone(&completion),
+                });
+            }
+            self.cv.notify_all();
+        }
+
+        completion.wait_all()
+    }
+
+    #[cfg(test)]
+    fn spawned_worker_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spawned_workers
+    }
+
+    #[cfg(test)]
+    fn total_workers_spawned(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_worker_id
+    }
+}
+
+static DSTORAGE_WORKER_POOL: OnceLock<DStorageWorkerPool> = OnceLock::new();
+
+fn dstorage_worker_pool() -> &'static DStorageWorkerPool {
+    DSTORAGE_WORKER_POOL.get_or_init(DStorageWorkerPool::new)
+}
+
 fn execute_request_segment(
     segment: Vec<SegmentRequest>,
     parent_ctx: Option<&Arc<KernelContext>>,
@@ -3251,46 +3919,13 @@ fn execute_request_segment(
         });
     }
 
-    let worker_count = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(2)
-        .clamp(2, MAX_SUBMIT_WORKERS)
-        .min(segment.len());
-    let work_queue: Mutex<VecDeque<(usize, SegmentRequest)>> =
-        Mutex::new(segment.into_iter().enumerate().collect());
-    let completed: Mutex<Vec<(usize, SegmentOutcome)>> = Mutex::new(Vec::new());
-
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            let work_queue = &work_queue;
-            let completed = &completed;
-            scope.spawn(move || {
-                let _kernel_guard = parent_ctx.map(KernelContext::enter);
-                let mut scratch = DStorageScratch::default();
-                let mut local_done = Vec::new();
-                loop {
-                    let next = {
-                        let mut guard = work_queue.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.pop_front()
-                    };
-                    let Some((idx, req)) = next else {
-                        break;
-                    };
-                    let outcome = execute_segment_request(req, &mut scratch);
-                    scratch.trim_oversized();
-                    local_done.push((idx, outcome));
-                }
-                if !local_done.is_empty() {
-                    completed
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend(local_done);
-                }
-            });
-        }
-    });
-
-    let mut ordered = completed.into_inner().unwrap_or_else(|e| e.into_inner());
+    let pool = dstorage_worker_pool();
+    let total = segment.len();
+    let waves = partition_into_waves(segment);
+    let mut ordered = Vec::with_capacity(total);
+    for wave in waves {
+        ordered.extend(pool.execute_wave(wave, parent_ctx));
+    }
     ordered.sort_unstable_by_key(|(idx, _)| *idx);
     ordered.into_iter().map(|(_, outcome)| outcome).collect()
 }
@@ -5995,6 +6630,976 @@ mod tests {
                 crate::gamecore::win64_xmem_free_physical_pages(2, pfns.as_ptr()),
                 1
             );
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn dstorage_query_interface_validates_file_status_and_queue_flavors() {
+        // Verify canonical GUID formatting of every new public IID constant.
+        unsafe {
+            assert_eq!(
+                format_riid(IID_IDSTORAGE_FILE.as_ptr()),
+                "{5DE95E7B-955A-4868-A73C-243B29F4B8DA}"
+            );
+            assert_eq!(
+                format_riid(IID_IDSTORAGE_STATUS_ARRAY.as_ptr()),
+                "{82397587-7CD5-453B-A02E-31379BD64656}"
+            );
+            assert_eq!(
+                format_riid(IID_IDSTORAGE_QUEUE.as_ptr()),
+                "{CFDBD83F-9E06-4FDA-8EA5-69042137F49B}"
+            );
+            assert_eq!(
+                format_riid(IID_IDSTORAGE_QUEUE_X.as_ptr()),
+                "{A3F6649A-8C2C-4B3A-8B6E-10186A04B9BC}"
+            );
+            assert_eq!(
+                format_riid(IID_IDSTORAGE_QUEUE_X1.as_ptr()),
+                "{3C02CB0C-C050-4195-99A1-A1CE94BA33C5}"
+            );
+            assert_eq!(
+                format_riid(IID_IDSTORAGE_QUEUE_X2.as_ptr()),
+                "{3AF5C948-6297-426C-BFFC-8F18959FB87B}"
+            );
+        }
+
+        // Helper checking accept, reject, null riid, null this, null ppv, and refcount invariants.
+        unsafe fn assert_qi_contract(
+            obj: *mut c_void,
+            qi: nyxia_guest_fn_ptr!(
+                unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32
+            ),
+            release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+            accepted: &[[u8; 16]],
+            rejected: &[[u8; 16]],
+        ) {
+            for iid in accepted {
+                let mut out: *mut c_void = std::ptr::null_mut();
+                assert_eq!(unsafe { qi(obj, iid.as_ptr(), &mut out) }, S_OK);
+                assert_eq!(out, obj);
+                assert_eq!(unsafe { release(out) }, 1);
+            }
+            for iid in rejected {
+                let mut out: *mut c_void = obj;
+                assert_eq!(unsafe { qi(obj, iid.as_ptr(), &mut out) }, E_NOINTERFACE);
+                assert!(out.is_null(), "*ppv must be zeroed on E_NOINTERFACE");
+            }
+            let mut out_null_riid: *mut c_void = obj;
+            assert_eq!(
+                unsafe { qi(obj, std::ptr::null(), &mut out_null_riid) },
+                E_POINTER
+            );
+            assert!(out_null_riid.is_null(), "*ppv must be zeroed on null riid");
+
+            assert_eq!(
+                unsafe { qi(obj, IID_IUNKNOWN.as_ptr(), std::ptr::null_mut()) },
+                E_POINTER
+            );
+            let mut out_null_this: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    qi(
+                        std::ptr::null_mut(),
+                        IID_IUNKNOWN.as_ptr(),
+                        &mut out_null_this,
+                    )
+                },
+                E_INVALIDARG
+            );
+            // Final release must drop refcount 1 -> 0 (no leaked refs on rejected/null calls).
+            assert_eq!(unsafe { release(obj) }, 0);
+        }
+
+        // 1. IDStorageFile
+        let (_ctx, temp_dir, file_ptr) = make_test_kernel_and_file("qi-file", b"abcd");
+        unsafe {
+            assert_qi_contract(
+                file_ptr,
+                file_query_interface,
+                file_release,
+                &[IID_IUNKNOWN, IID_IDSTORAGE_FILE],
+                &[
+                    IID_IDSTORAGE_STATUS_ARRAY,
+                    IID_IDSTORAGE_QUEUE,
+                    IID_IDSTORAGE_FACTORY,
+                    [0x55u8; 16],
+                ],
+            );
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        // 2. IDStorageStatusArray
+        let status_ptr = make_test_status_array(4);
+        unsafe {
+            assert_qi_contract(
+                status_ptr,
+                status_query_interface,
+                status_release,
+                &[IID_IUNKNOWN, IID_IDSTORAGE_STATUS_ARRAY],
+                &[
+                    IID_IDSTORAGE_FILE,
+                    IID_IDSTORAGE_QUEUE,
+                    IID_IDSTORAGE_QUEUE_X,
+                    [0x66u8; 16],
+                ],
+            );
+        }
+
+        // 3. IDStorageQueue (Windows flavor)
+        let win_queue = make_test_queue(QueueFlavor::Windows);
+        unsafe {
+            assert_qi_contract(
+                win_queue,
+                queue_query_interface,
+                queue_release,
+                &[IID_IUNKNOWN, IID_IDSTORAGE_QUEUE],
+                &[
+                    IID_IDSTORAGE_QUEUE_X,
+                    IID_IDSTORAGE_QUEUE_X1,
+                    IID_IDSTORAGE_QUEUE_X2,
+                    IID_IDSTORAGE_FILE,
+                    [0x77u8; 16],
+                ],
+            );
+        }
+
+        // 4. IDStorageQueue (Xbox and Xbox1 flavors: both install the X2 vtable)
+        for flavor in [QueueFlavor::Xbox, QueueFlavor::Xbox1] {
+            let xbox_queue = make_test_queue(flavor);
+            unsafe {
+                assert_qi_contract(
+                    xbox_queue,
+                    queue_query_interface,
+                    queue_release,
+                    &[
+                        IID_IUNKNOWN,
+                        IID_IDSTORAGE_QUEUE_X,
+                        IID_IDSTORAGE_QUEUE_X1,
+                        IID_IDSTORAGE_QUEUE_X2,
+                    ],
+                    &[
+                        IID_IDSTORAGE_QUEUE,
+                        IID_IDSTORAGE_FILE,
+                        IID_IDSTORAGE_STATUS_ARRAY,
+                        [0x88u8; 16],
+                    ],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partition_into_waves_orders_overlaps_and_physical_while_keeping_disjoint_parallel() {
+        let src = [0xAAu8; 64];
+        let mut buf = [0u8; 128];
+        let base = buf.as_mut_ptr();
+        let make_xbox_mem = |dst_off: usize, dst_len: u32, src_ptr: *const u8, src_len: u32| {
+            SegmentRequest::Xbox(dummy_mem_req(
+                DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+                unsafe { base.add(dst_off) } as *mut c_void,
+                dst_len,
+                src_ptr as *const c_void,
+                src_len,
+            ))
+        };
+
+        // 1. Disjoint virtual destinations sharing a read-only source -> all in wave 0.
+        let disjoint = vec![
+            make_xbox_mem(0, 16, src.as_ptr(), 16),
+            make_xbox_mem(16, 16, src.as_ptr(), 16),
+            make_xbox_mem(32, 16, src.as_ptr(), 16),
+        ];
+        let waves = partition_into_waves(disjoint);
+        assert_eq!(waves.len(), 1);
+        let idxs: Vec<usize> = waves[0].iter().map(|(i, _)| *i).collect();
+        assert_eq!(idxs, vec![0, 1, 2]);
+
+        // 2. Overlapping chain [0..16], [8..24], [16..32] plus disjoint [64..80].
+        //    Wave 0: {0, 3}, Wave 1: {1}, Wave 2: {2}.
+        let overlapping = vec![
+            make_xbox_mem(0, 16, src.as_ptr(), 16),
+            make_xbox_mem(8, 16, src.as_ptr(), 16),
+            make_xbox_mem(16, 16, src.as_ptr(), 16),
+            make_xbox_mem(64, 16, src.as_ptr(), 16),
+        ];
+        let waves = partition_into_waves(overlapping);
+        assert_eq!(waves.len(), 3);
+        assert_eq!(
+            waves[0].iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![0, 3]
+        );
+        assert_eq!(
+            waves[1].iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            waves[2].iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![2]
+        );
+
+        // 3. RAW (req 0 writes [0..16], req 1 reads [0..16] -> [64..80]) and
+        //    WAR (req 2 writes [0..16]) serialize into waves 0, 1, 2.
+        let raw_war = vec![
+            make_xbox_mem(0, 16, src.as_ptr(), 16),
+            make_xbox_mem(64, 16, base as *const u8, 16),
+            make_xbox_mem(0, 16, src.as_ptr(), 16),
+        ];
+        let waves = partition_into_waves(raw_war);
+        assert_eq!(waves.len(), 3);
+        assert_eq!(waves[0][0].0, 0);
+        assert_eq!(waves[1][0].0, 1);
+        assert_eq!(waves[2][0].0, 2);
+
+        // 4. Physical-page destination conflicts conservatively with both prior and subsequent.
+        let phys_req = SegmentRequest::Xbox(QueuedRequestXbox {
+            req: DStorageRequestXbox {
+                options: DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
+                destination: DStorageRequestDestinationXbox {
+                    pages: DStorageRequestDestinationPagesXbox {
+                        destination_page_array: std::ptr::null(),
+                        destination_page_offset: 0,
+                    },
+                },
+                destination_size: 16,
+                source: DStorageRequestSourceXbox {
+                    source: src.as_ptr() as *const c_void,
+                },
+                source_size: 16,
+                intermediate_size: 0,
+                cancellation_tag: 0,
+                name: std::ptr::null(),
+            },
+            dst_pages: Some(vec![0]),
+            dst_page_offset: 0,
+            src_pages: None,
+            src_page_offset: 0,
+            enqueue_error: None,
+            bcpack_tables: None,
+        });
+        let with_phys = vec![
+            make_xbox_mem(0, 16, src.as_ptr(), 16),
+            phys_req,
+            make_xbox_mem(32, 16, src.as_ptr(), 16),
+        ];
+        let waves = partition_into_waves(with_phys);
+        assert_eq!(waves.len(), 3);
+        assert_eq!(waves[0][0].0, 0);
+        assert_eq!(waves[1][0].0, 1);
+        assert_eq!(waves[2][0].0, 2);
+    }
+
+    #[test]
+    fn queue_submit_overlapping_destinations_deterministic_and_disjoint_run_parallel() {
+        use std::time::Duration;
+
+        struct ConcurrencyProbeVfs {
+            inner: Arc<dyn TitleVfs>,
+            state: Mutex<(usize, usize)>, // (in_flight, peak)
+            cv: Condvar,
+            target_parallel: usize,
+        }
+
+        impl TitleVfs for ConcurrencyProbeVfs {
+            fn open(&self, path: &str) -> nyxia_vfs::VfsResult<VfsFileHandle> {
+                self.inner.open(path)
+            }
+            fn read_at(
+                &self,
+                handle: &VfsFileHandle,
+                offset: u64,
+                buf: &mut [u8],
+            ) -> nyxia_vfs::VfsResult<usize> {
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.0 += 1;
+                    if st.0 > st.1 {
+                        st.1 = st.0;
+                    }
+                    self.cv.notify_all();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while st.1 < self.target_parallel {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let (guard, _) = self
+                            .cv
+                            .wait_timeout(st, deadline - now)
+                            .unwrap_or_else(|e| e.into_inner());
+                        st = guard;
+                    }
+                }
+                let res = self.inner.read_at(handle, offset, buf);
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.0 = st.0.saturating_sub(1);
+                }
+                res
+            }
+            fn stat(&self, path: &str) -> nyxia_vfs::VfsResult<nyxia_vfs::VfsMetadata> {
+                self.inner.stat(path)
+            }
+            fn read_dir(&self, path: &str) -> nyxia_vfs::VfsResult<Vec<nyxia_vfs::VfsDirEntry>> {
+                self.inner.read_dir(path)
+            }
+            fn verify(&self) -> nyxia_vfs::VfsResult<nyxia_vfs::VerifyReport> {
+                self.inner.verify()
+            }
+        }
+
+        // Part A: Prove 2 disjoint file-source requests in one segment run concurrently.
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "nyxia-dstorage-overlap-{}-{}",
+            std::process::id(),
+            PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let file_data = [0x3Cu8; 64];
+        std::fs::write(temp_dir.join("probe.bin"), file_data).unwrap();
+        let inner_vfs: Arc<dyn TitleVfs> =
+            Arc::new(nyxia_vfs::LooseDirVfs::open(&temp_dir).unwrap());
+        let probe_vfs = Arc::new(ConcurrencyProbeVfs {
+            inner: inner_vfs,
+            state: Mutex::new((0, 0)),
+            cv: Condvar::new(),
+            target_parallel: 2,
+        });
+        let handle = probe_vfs.open("probe.bin").unwrap();
+        let file_ptr = Box::into_raw(Box::new(DStorageFileObject {
+            lp_vtbl: dstorage_file_vtbl(),
+            refcount: AtomicU32::new(1),
+            vfs: Arc::clone(&probe_vfs) as Arc<dyn TitleVfs>,
+            handle,
+            file_size: file_data.len() as u64,
+            closed: AtomicBool::new(false),
+        })) as *mut c_void;
+
+        let queue_parallel = make_test_queue(QueueFlavor::Xbox);
+        let mut dst_a = [0u8; 32];
+        let mut dst_b = [0u8; 32];
+        let req_a = DStorageRequestXbox {
+            options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, false),
+            destination: DStorageRequestDestinationXbox {
+                destination: dst_a.as_mut_ptr() as *mut c_void,
+            },
+            destination_size: 32,
+            source: DStorageRequestSourceXbox {
+                file: DStorageRequestSourceFileXbox {
+                    file: file_ptr,
+                    file_offset: 0,
+                },
+            },
+            source_size: 32,
+            intermediate_size: 0,
+            cancellation_tag: 1,
+            name: std::ptr::null(),
+        };
+        let req_b = DStorageRequestXbox {
+            destination: DStorageRequestDestinationXbox {
+                destination: dst_b.as_mut_ptr() as *mut c_void,
+            },
+            source: DStorageRequestSourceXbox {
+                file: DStorageRequestSourceFileXbox {
+                    file: file_ptr,
+                    file_offset: 32,
+                },
+            },
+            cancellation_tag: 2,
+            ..req_a
+        };
+        unsafe {
+            queue_enqueue_request_xbox(queue_parallel, &req_a);
+            queue_enqueue_request_xbox(queue_parallel, &req_b);
+            queue_submit(queue_parallel);
+            assert_eq!(queue_release(queue_parallel), 0);
+            assert_eq!(file_release(file_ptr), 0);
+        }
+        assert_eq!(dst_a, [0x3Cu8; 32]);
+        assert_eq!(dst_b, [0x3Cu8; 32]);
+        let peak = probe_vfs.state.lock().unwrap().1;
+        assert!(
+            peak >= 2,
+            "disjoint requests in one segment must run in parallel (peak={peak})"
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        // Part B: Overlapping virtual destinations in one segment -> later request wins
+        // deterministically across repeated iterations on both Windows and Xbox queues.
+        let pat1 = [0x11u8; 24];
+        let pat2 = [0x22u8; 24];
+        let pat3 = [0x33u8; 24];
+        let pat4 = [0x44u8; 16];
+        let pat_disjoint = [0x99u8; 16];
+        // Expected final bytes for `shared[0..40]`:
+        //   req0 writes [0..24] = 0x11
+        //   req1 writes [8..32] = 0x22
+        //   req2 writes [16..40] = 0x33
+        //   req3 writes [0..16] = 0x44  (overwrites [0..8] from req0 and [8..16] from req1)
+        // Result: [0..16] = 0x44, [16..40] = 0x33.
+        let mut expected = [0u8; 40];
+        expected[0..16].fill(0x44);
+        expected[16..40].fill(0x33);
+
+        for flavor in [QueueFlavor::Windows, QueueFlavor::Xbox] {
+            let queue = make_test_queue(flavor);
+            for _ in 0..32 {
+                let mut shared = [0u8; 40];
+                let mut raw_copy = [0u8; 16];
+                let mut disjoint_dst = [0u8; 16];
+                unsafe {
+                    match flavor {
+                        QueueFlavor::Windows => {
+                            let mk = |dst: *mut u8, src: *const u8, len: u32| DStorageRequest {
+                                options: DStorageRequestOptions::new(
+                                    DSTORAGE_REQUEST_SOURCE_MEMORY,
+                                    DSTORAGE_REQUEST_DESTINATION_MEMORY,
+                                    0,
+                                ),
+                                source: DStorageSource {
+                                    memory: DStorageSourceMemory {
+                                        source: src as *const c_void,
+                                        size: len,
+                                    },
+                                },
+                                destination: DStorageDestination {
+                                    memory: DStorageDestinationMemory {
+                                        buffer: dst as *mut c_void,
+                                        size: len,
+                                    },
+                                },
+                                uncompressed_size: len,
+                                cancellation_tag: 0,
+                                name: std::ptr::null(),
+                            };
+                            let r0 = mk(shared.as_mut_ptr(), pat1.as_ptr(), 24);
+                            let r1 = mk(shared.as_mut_ptr().add(8), pat2.as_ptr(), 24);
+                            let r2 = mk(shared.as_mut_ptr().add(16), pat3.as_ptr(), 24);
+                            let r3 = mk(shared.as_mut_ptr(), pat4.as_ptr(), 16);
+                            // RAW: reads shared[12..28] after r2 & r3 complete -> [0x44; 4] + [0x33; 12]
+                            let r4 = mk(raw_copy.as_mut_ptr(), shared.as_ptr().add(12), 16);
+                            let r5 = mk(disjoint_dst.as_mut_ptr(), pat_disjoint.as_ptr(), 16);
+                            for r in [&r0, &r1, &r2, &r3, &r4, &r5] {
+                                queue_enqueue_request(queue, r);
+                            }
+                        }
+                        QueueFlavor::Xbox | QueueFlavor::Xbox1 => {
+                            let mk = |dst: *mut u8, src: *const u8, len: u32| DStorageRequestXbox {
+                                options: DStorageRequestOptionsXbox::new(
+                                    1, false, 0, 0, false, false,
+                                ),
+                                destination: DStorageRequestDestinationXbox {
+                                    destination: dst as *mut c_void,
+                                },
+                                destination_size: len,
+                                source: DStorageRequestSourceXbox {
+                                    source: src as *const c_void,
+                                },
+                                source_size: len,
+                                intermediate_size: 0,
+                                cancellation_tag: 0,
+                                name: std::ptr::null(),
+                            };
+                            let r0 = mk(shared.as_mut_ptr(), pat1.as_ptr(), 24);
+                            let r1 = mk(shared.as_mut_ptr().add(8), pat2.as_ptr(), 24);
+                            let r2 = mk(shared.as_mut_ptr().add(16), pat3.as_ptr(), 24);
+                            let r3 = mk(shared.as_mut_ptr(), pat4.as_ptr(), 16);
+                            let r4 = mk(raw_copy.as_mut_ptr(), shared.as_ptr().add(12), 16);
+                            let r5 = mk(disjoint_dst.as_mut_ptr(), pat_disjoint.as_ptr(), 16);
+                            for r in [&r0, &r1, &r2, &r3, &r4, &r5] {
+                                queue_enqueue_request_xbox(queue, r);
+                            }
+                        }
+                    }
+                    queue_submit(queue);
+                }
+                assert_eq!(shared, expected);
+                assert_eq!(&raw_copy[0..4], &[0x44u8; 4]);
+                assert_eq!(&raw_copy[4..16], &[0x33u8; 12]);
+                assert_eq!(disjoint_dst, pat_disjoint);
+            }
+            unsafe {
+                assert_eq!(queue_release(queue), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn guest_virtual_pinning_fails_cleanly_for_unmapped_readonly_and_bad_source() {
+        use std::io::Write;
+
+        let _tlock = lock_and_reset_telemetry_for_test();
+        let _tables_guard = BcPackTablesGuard;
+        let (table_set, fixtures) = build_synthetic_bcpack_fixture();
+        set_bcpack_tables(Some(Arc::new(table_set)));
+
+        let (ctx, temp_dir, file_ptr) = make_test_kernel_and_file("pinning", b"PINNED_GUEST_IO!");
+        let _kguard = KernelContext::enter(&ctx);
+
+        let page_size = 4096usize;
+        // Guest RW destination (committed).
+        let rw_dst = ctx.virtual_alloc(
+            0,
+            page_size,
+            crate::kernel::MEM_RESERVE | crate::kernel::MEM_COMMIT,
+            crate::kernel::PAGE_READWRITE,
+        );
+        assert_ne!(rw_dst, 0);
+        // Guest RO page (seeded first, then switched to PAGE_READONLY).
+        let ro_page = ctx.virtual_alloc(
+            0,
+            page_size,
+            crate::kernel::MEM_RESERVE | crate::kernel::MEM_COMMIT,
+            crate::kernel::PAGE_READWRITE,
+        );
+        assert_ne!(ro_page, 0);
+        unsafe {
+            std::slice::from_raw_parts_mut(ro_page as *mut u8, 16)
+                .copy_from_slice(b"READONLY_SOURCE!");
+        }
+        ctx.virtual_protect(ro_page, page_size, crate::kernel::PAGE_READONLY)
+            .expect("protect RO");
+        // Guest reserved-only (uncommitted) page.
+        let reserved_only = ctx.virtual_alloc(
+            0,
+            page_size,
+            crate::kernel::MEM_RESERVE,
+            crate::kernel::PAGE_READWRITE,
+        );
+        assert_ne!(reserved_only, 0);
+        // Guest PAGE_NOACCESS committed page.
+        let noaccess_page = ctx.virtual_alloc(
+            0,
+            page_size,
+            crate::kernel::MEM_RESERVE | crate::kernel::MEM_COMMIT,
+            crate::kernel::PAGE_NOACCESS,
+        );
+        assert_ne!(noaccess_page, 0);
+        // Guest allocated then released (unmapped) address.
+        let released_addr = ctx.virtual_alloc(
+            0,
+            page_size,
+            crate::kernel::MEM_RESERVE | crate::kernel::MEM_COMMIT,
+            crate::kernel::PAGE_READWRITE,
+        );
+        assert_ne!(released_addr, 0);
+        assert!(ctx.virtual_free(released_addr, 0, crate::kernel::MEM_RELEASE));
+
+        let mut z_enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z_enc.write_all(b"ZLIB_PIN_TEST_OK").unwrap();
+        let z_bytes = z_enc.finish().unwrap();
+
+        let BcPackFixtureCase {
+            mode: bc1_mode,
+            src: bc1_src,
+            expected: bc1_exp,
+        } = &fixtures[0];
+
+        // 1. Windows queue: valid RW dst + RO src succeeds; reserved, RO dst, released dst,
+        //    and reserved/noaccess/released src all fail cleanly via status HRESULT.
+        let win_q = make_test_queue(QueueFlavor::Windows);
+        let win_st = make_test_status_array(8);
+        let mk_win_mem = |dst: usize, src: usize, len: u32, tag: u64| DStorageRequest {
+            options: DStorageRequestOptions::new(
+                DSTORAGE_REQUEST_SOURCE_MEMORY,
+                DSTORAGE_REQUEST_DESTINATION_MEMORY,
+                0,
+            ),
+            source: DStorageSource {
+                memory: DStorageSourceMemory {
+                    source: src as *const c_void,
+                    size: len,
+                },
+            },
+            destination: DStorageDestination {
+                memory: DStorageDestinationMemory {
+                    buffer: dst as *mut c_void,
+                    size: len,
+                },
+            },
+            uncompressed_size: len,
+            cancellation_tag: tag,
+            name: std::ptr::null(),
+        };
+        unsafe {
+            // Slot 0: valid RO guest src -> RW guest dst (S_OK).
+            queue_enqueue_request(win_q, &mk_win_mem(rw_dst, ro_page, 16, 1));
+            queue_enqueue_status(win_q, win_st, 0);
+            // Slot 1: reserved-only uncommitted dst -> E_INVALIDARG.
+            queue_enqueue_request(win_q, &mk_win_mem(reserved_only, ro_page, 16, 2));
+            queue_enqueue_status(win_q, win_st, 1);
+            // Slot 2: read-only dst -> E_INVALIDARG.
+            queue_enqueue_request(win_q, &mk_win_mem(ro_page, rw_dst, 16, 3));
+            queue_enqueue_status(win_q, win_st, 2);
+            // Slot 3: released/unmapped dst -> E_INVALIDARG (no crash).
+            queue_enqueue_request(win_q, &mk_win_mem(released_addr, ro_page, 16, 4));
+            queue_enqueue_status(win_q, win_st, 3);
+            // Slot 4: reserved-only uncommitted src -> E_INVALIDARG.
+            queue_enqueue_request(win_q, &mk_win_mem(rw_dst, reserved_only, 16, 5));
+            queue_enqueue_status(win_q, win_st, 4);
+            // Slot 5: PAGE_NOACCESS src -> E_INVALIDARG.
+            queue_enqueue_request(win_q, &mk_win_mem(rw_dst, noaccess_page, 16, 6));
+            queue_enqueue_status(win_q, win_st, 5);
+            // Slot 6: released/unmapped src -> E_INVALIDARG (no crash).
+            queue_enqueue_request(win_q, &mk_win_mem(rw_dst, released_addr, 16, 7));
+            queue_enqueue_status(win_q, win_st, 6);
+            // Slot 7: file source -> RO dst -> E_INVALIDARG.
+            let win_file_ro = DStorageRequest {
+                options: DStorageRequestOptions::new(
+                    DSTORAGE_REQUEST_SOURCE_FILE,
+                    DSTORAGE_REQUEST_DESTINATION_MEMORY,
+                    0,
+                ),
+                source: DStorageSource {
+                    file: DStorageSourceFile {
+                        source: file_ptr,
+                        offset: 0,
+                        size: 16,
+                    },
+                },
+                destination: DStorageDestination {
+                    memory: DStorageDestinationMemory {
+                        buffer: ro_page as *mut c_void,
+                        size: 16,
+                    },
+                },
+                uncompressed_size: 16,
+                cancellation_tag: 8,
+                name: std::ptr::null(),
+            };
+            queue_enqueue_request(win_q, &win_file_ro);
+            queue_enqueue_status(win_q, win_st, 7);
+
+            queue_submit(win_q);
+
+            assert_eq!(status_get_hresult(win_st, 0), S_OK);
+            for slot in 1..8 {
+                assert_eq!(
+                    status_get_hresult(win_st, slot),
+                    E_INVALIDARG,
+                    "Windows slot {slot} must fail cleanly with E_INVALIDARG"
+                );
+            }
+            assert_eq!(
+                std::slice::from_raw_parts(rw_dst as *const u8, 16),
+                b"READONLY_SOURCE!"
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(ro_page as *const u8, 16),
+                b"READONLY_SOURCE!"
+            );
+            let mut rec = DStorageErrorRecord::default();
+            queue_retrieve_error_record(win_q, &mut rec);
+            assert_eq!(rec.failure_count, 7);
+            assert_eq!(rec.first_failure_hresult, E_INVALIDARG);
+            assert_eq!(rec.failed_request_tag, 2);
+
+            assert_eq!(queue_release(win_q), 0);
+            assert_eq!(status_release(win_st), 0);
+        }
+
+        // 2. Xbox queue: covers uncompressed, zlib, and BCPack virtual dst & mem src pinning.
+        let xbox_q = make_test_queue(QueueFlavor::Xbox);
+        let xbox_st = make_test_status_array(9);
+        let mk_xbox = |opts: DStorageRequestOptionsXbox,
+                       dst: usize,
+                       dst_len: u32,
+                       src: usize,
+                       src_len: u32,
+                       tag: u64| DStorageRequestXbox {
+            options: opts,
+            destination: DStorageRequestDestinationXbox {
+                destination: dst as *mut c_void,
+            },
+            destination_size: dst_len,
+            source: DStorageRequestSourceXbox {
+                source: src as *const c_void,
+            },
+            source_size: src_len,
+            intermediate_size: 0,
+            cancellation_tag: tag,
+            name: std::ptr::null(),
+        };
+        let opts_mem = DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false);
+        let opts_zlib = DStorageRequestOptionsXbox::new(1, true, 0, 0, false, false);
+        let opts_bc1 = DStorageRequestOptionsXbox::new(
+            1,
+            false,
+            u32::from(bc1_mode.as_raw()),
+            0,
+            false,
+            false,
+        );
+        unsafe {
+            // Slot 0: valid zlib -> RW guest dst -> S_OK.
+            queue_enqueue_request_xbox(
+                xbox_q,
+                &mk_xbox(
+                    opts_zlib,
+                    rw_dst,
+                    16,
+                    z_bytes.as_ptr() as usize,
+                    z_bytes.len() as u32,
+                    10,
+                ),
+            );
+            queue_enqueue_status(xbox_q, xbox_st, 0);
+            // Slot 1: valid BCPack BC1 -> RW guest dst + 64 -> S_OK.
+            queue_enqueue_request_xbox(
+                xbox_q,
+                &mk_xbox(
+                    opts_bc1,
+                    rw_dst + 64,
+                    bc1_exp.len() as u32,
+                    bc1_src.as_ptr() as usize,
+                    bc1_src.len() as u32,
+                    11,
+                ),
+            );
+            queue_enqueue_status(xbox_q, xbox_st, 1);
+            // Slot 2: uncompressed reserved-only dst -> E_INVALIDARG.
+            queue_enqueue_request_xbox(
+                xbox_q,
+                &mk_xbox(opts_mem, reserved_only, 16, ro_page, 16, 12),
+            );
+            queue_enqueue_status(xbox_q, xbox_st, 2);
+            // Slot 3: uncompressed RO dst -> E_INVALIDARG.
+            queue_enqueue_request_xbox(xbox_q, &mk_xbox(opts_mem, ro_page, 16, rw_dst, 16, 13));
+            queue_enqueue_status(xbox_q, xbox_st, 3);
+            // Slot 4: uncompressed released/unmapped dst -> E_INVALIDARG.
+            queue_enqueue_request_xbox(
+                xbox_q,
+                &mk_xbox(opts_mem, released_addr, 16, ro_page, 16, 14),
+            );
+            queue_enqueue_status(xbox_q, xbox_st, 4);
+            // Slot 5: uncompressed PAGE_NOACCESS src -> E_INVALIDARG.
+            queue_enqueue_request_xbox(
+                xbox_q,
+                &mk_xbox(opts_mem, rw_dst, 16, noaccess_page, 16, 15),
+            );
+            queue_enqueue_status(xbox_q, xbox_st, 5);
+            // Slot 6: zlib PAGE_NOACCESS src -> E_INVALIDARG.
+            queue_enqueue_request_xbox(
+                xbox_q,
+                &mk_xbox(opts_zlib, rw_dst, 16, noaccess_page, 16, 16),
+            );
+            queue_enqueue_status(xbox_q, xbox_st, 6);
+            // Slot 7: BCPack RO dst -> E_INVALIDARG.
+            queue_enqueue_request_xbox(
+                xbox_q,
+                &mk_xbox(
+                    opts_bc1,
+                    ro_page,
+                    bc1_exp.len() as u32,
+                    bc1_src.as_ptr() as usize,
+                    bc1_src.len() as u32,
+                    17,
+                ),
+            );
+            queue_enqueue_status(xbox_q, xbox_st, 7);
+            // Slot 8: BCPack released/unmapped src -> E_INVALIDARG.
+            queue_enqueue_request_xbox(
+                xbox_q,
+                &mk_xbox(
+                    opts_bc1,
+                    rw_dst + 128,
+                    bc1_exp.len() as u32,
+                    released_addr,
+                    bc1_src.len() as u32,
+                    18,
+                ),
+            );
+            queue_enqueue_status(xbox_q, xbox_st, 8);
+
+            queue_submit(xbox_q);
+
+            assert_eq!(status_get_hresult(xbox_st, 0), S_OK);
+            assert_eq!(status_get_hresult(xbox_st, 1), S_OK);
+            for slot in 2..9 {
+                assert_eq!(
+                    status_get_hresult(xbox_st, slot),
+                    E_INVALIDARG,
+                    "Xbox slot {slot} must fail cleanly with E_INVALIDARG"
+                );
+            }
+            assert_eq!(
+                std::slice::from_raw_parts(rw_dst as *const u8, 16),
+                b"ZLIB_PIN_TEST_OK"
+            );
+            assert_eq!(
+                std::slice::from_raw_parts((rw_dst + 64) as *const u8, bc1_exp.len()),
+                bc1_exp.as_slice()
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(ro_page as *const u8, 16),
+                b"READONLY_SOURCE!"
+            );
+
+            assert_eq!(queue_release(xbox_q), 0);
+            assert_eq!(status_release(xbox_st), 0);
+            assert_eq!(file_release(file_ptr), 0);
+        }
+
+        assert!(ctx.virtual_free(rw_dst, 0, crate::kernel::MEM_RELEASE));
+        assert!(ctx.virtual_free(ro_page, 0, crate::kernel::MEM_RELEASE));
+        assert!(ctx.virtual_free(reserved_only, 0, crate::kernel::MEM_RELEASE));
+        assert!(ctx.virtual_free(noaccess_page, 0, crate::kernel::MEM_RELEASE));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn worker_pool_reuses_threads_across_multi_segment_submits_and_handles_reentrancy() {
+        let _tlock = lock_and_reset_telemetry_for_test();
+        let (ctx, temp_dir, file_ptr) =
+            make_test_kernel_and_file("pool-reuse", b"POOL_REUSE_DATA!");
+        let _kguard = KernelContext::enter(&ctx);
+
+        let queue = make_test_queue(QueueFlavor::Xbox);
+        let status = make_test_status_array(4);
+        let ev = ctx.create_event(true, false);
+        let (fence, fence_log) = make_mock_fence(&MOCK_FENCE_VTBL, S_OK, None);
+
+        let run_multi_segment = |round: u64| {
+            let mut seg0_a = [0u8; 16];
+            let mut seg0_b = [0u8; 16];
+            let mut seg1_a = [0u8; 16];
+            let mut seg1_b = [0u8; 16];
+            let src_mem = [(round as u8).wrapping_add(1); 16];
+
+            let mk_file = |dst: &mut [u8]| DStorageRequestXbox {
+                options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, false),
+                destination: DStorageRequestDestinationXbox {
+                    destination: dst.as_mut_ptr() as *mut c_void,
+                },
+                destination_size: dst.len() as u32,
+                source: DStorageRequestSourceXbox {
+                    file: DStorageRequestSourceFileXbox {
+                        file: file_ptr,
+                        file_offset: 0,
+                    },
+                },
+                source_size: 16,
+                intermediate_size: 0,
+                cancellation_tag: round * 10,
+                name: std::ptr::null(),
+            };
+            let mk_mem = |dst: &mut [u8]| DStorageRequestXbox {
+                options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+                destination: DStorageRequestDestinationXbox {
+                    destination: dst.as_mut_ptr() as *mut c_void,
+                },
+                destination_size: dst.len() as u32,
+                source: DStorageRequestSourceXbox {
+                    source: src_mem.as_ptr() as *const c_void,
+                },
+                source_size: 16,
+                intermediate_size: 0,
+                cancellation_tag: round * 10 + 1,
+                name: std::ptr::null(),
+            };
+
+            let _ = ctx.reset_event(ev);
+            unsafe {
+                queue_enqueue_request_xbox(queue, &mk_file(&mut seg0_a));
+                queue_enqueue_request_xbox(queue, &mk_file(&mut seg0_b));
+                queue_enqueue_status(queue, status, 0);
+                queue_enqueue_signal(queue, fence, round * 2 + 1);
+                queue_enqueue_request_xbox(queue, &mk_mem(&mut seg1_a));
+                queue_enqueue_request_xbox(queue, &mk_mem(&mut seg1_b));
+                queue_enqueue_set_event(queue, ev as usize as *mut c_void);
+                queue_enqueue_status(queue, status, 1);
+                queue_enqueue_signal(queue, fence, round * 2 + 2);
+                queue_submit(queue);
+
+                assert!(status_is_complete(status, 0));
+                assert_eq!(status_get_hresult(status, 0), S_OK);
+                assert!(status_is_complete(status, 1));
+                assert_eq!(status_get_hresult(status, 1), S_OK);
+            }
+            assert_eq!(&seg0_a, b"POOL_REUSE_DATA!");
+            assert_eq!(&seg0_b, b"POOL_REUSE_DATA!");
+            assert_eq!(seg1_a, src_mem);
+            assert_eq!(seg1_b, src_mem);
+            assert_eq!(
+                ctx.wait_for_single_object(ev, 0),
+                crate::kernel::WAIT_OBJECT_0
+            );
+        };
+
+        // Warmup round spawns the bounded pool lazily.
+        run_multi_segment(0);
+        let pool = dstorage_worker_pool();
+        let spawned_after_warmup = pool.spawned_worker_count();
+        assert!(
+            (2..=MAX_SUBMIT_WORKERS).contains(&spawned_after_warmup),
+            "expected 2..={MAX_SUBMIT_WORKERS} workers, got {spawned_after_warmup}"
+        );
+
+        // 20 repeated multi-segment submits reuse the existing pool threads without unbounded growth.
+        for round in 1..=20 {
+            run_multi_segment(round);
+        }
+        let spawned_after_rounds = pool.spawned_worker_count();
+        let total_spawned = pool.total_workers_spawned();
+        assert!(
+            spawned_after_rounds <= MAX_SUBMIT_WORKERS,
+            "pool exceeded MAX_SUBMIT_WORKERS: {spawned_after_rounds}"
+        );
+        assert!(
+            total_spawned <= MAX_SUBMIT_WORKERS,
+            "pool spawned {total_spawned} cumulative threads across 42 segments (expected <= {MAX_SUBMIT_WORKERS})"
+        );
+        assert_eq!(
+            fence_log.signals(),
+            (1u64..=42).collect::<Vec<_>>(),
+            "all 42 barrier fence signals must fire in exact submission order"
+        );
+
+        // Verify re-entrancy guard: simulating a nested Submit on a pool worker executes inline
+        // instead of deadlocking on the bounded pool.
+        struct ReentrancyGuard(bool);
+        impl Drop for ReentrancyGuard {
+            fn drop(&mut self) {
+                IN_DSTORAGE_POOL_WORKER.with(|f| f.set(self.0));
+            }
+        }
+        let prev_flag = IN_DSTORAGE_POOL_WORKER.with(|f| f.replace(true));
+        let _reentry = ReentrancyGuard(prev_flag);
+        let src_inline = [0x7Bu8; 16];
+        let mut dst_inline_a = [0u8; 16];
+        let mut dst_inline_b = [0u8; 16];
+        let outcomes = execute_request_segment(
+            vec![
+                SegmentRequest::Xbox(dummy_mem_req(
+                    DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+                    dst_inline_a.as_mut_ptr() as *mut c_void,
+                    16,
+                    src_inline.as_ptr() as *const c_void,
+                    16,
+                )),
+                SegmentRequest::Xbox(dummy_mem_req(
+                    DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+                    dst_inline_b.as_mut_ptr() as *mut c_void,
+                    16,
+                    src_inline.as_ptr() as *const c_void,
+                    16,
+                )),
+            ],
+            Some(&ctx),
+        );
+        drop(_reentry);
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(dst_inline_a, src_inline);
+        assert_eq!(dst_inline_b, src_inline);
+
+        let _ = ctx.close_handle(ev);
+        unsafe {
+            assert_eq!(queue_release(queue), 0);
+            assert_eq!(status_release(status), 0);
+            assert_eq!(mock_fence_release(fence), 0);
+            assert_eq!(file_release(file_ptr), 0);
         }
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
