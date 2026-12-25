@@ -1,10 +1,12 @@
 //! 3-tier `F3` performance HUD (`Minimal`, `Detailed`, `Developer`) for the pop-out game window.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align2, Area, Color32, CornerRadius, Margin, Order, Pos2, Rect, RichText, Stroke, Vec2,
 };
+use gantry_host_api::device::MemoryBudgetUsage;
 use nyxia_d3d12::trace::GpuExecutionMilestonesSnapshot;
 use nyxia_d3d12::{FssmEmitCounters, SessionHostResourceStats, ShaderCacheStats};
 use serde::{Deserialize, Serialize};
@@ -13,6 +15,62 @@ use crate::theme::ThemePalette;
 
 /// Capacity of the rolling frametime ring buffer used for sparklines and 1% lows.
 pub const FRAME_HISTORY_CAPACITY: usize = 180;
+
+/// Minimum interval between live `VK_EXT_memory_budget` queries from the HUD refresh path.
+pub const VRAM_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Label for the CPU + native presentation GPU timing row.
+///
+/// Scoped explicitly to the native presenter's GPU pass rather than total guest GPU time across
+/// all compute/3D queues.
+pub const CPU_PRESENT_GPU_LABEL: &str = "CPU / Present GPU";
+
+/// Throttled cache for live VRAM budget/usage queries so the HUD avoids per-frame Vulkan calls.
+#[derive(Debug, Clone, Default)]
+pub struct VramSampleCache {
+    last_polled_at: Option<Instant>,
+    live_budget_usage: Option<MemoryBudgetUsage>,
+    device_memory_budget: Option<u64>,
+}
+
+impl VramSampleCache {
+    /// Refresh cached VRAM telemetry when uninitialized or after [`VRAM_POLL_INTERVAL`] has elapsed.
+    pub fn refresh_if_due(
+        &mut self,
+        now: Instant,
+        query_live: impl FnOnce() -> Option<MemoryBudgetUsage>,
+        query_fallback_budget: impl FnOnce() -> Option<u64>,
+    ) {
+        let due = self
+            .last_polled_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= VRAM_POLL_INTERVAL);
+        if !due {
+            return;
+        }
+        self.live_budget_usage = query_live();
+        self.device_memory_budget = if self
+            .live_budget_usage
+            .is_some_and(|u| u.device_local_budget > 0)
+        {
+            None
+        } else {
+            query_fallback_budget()
+        };
+        self.last_polled_at = Some(now);
+    }
+
+    /// Most recently polled live `VK_EXT_memory_budget` sample, if available.
+    #[must_use]
+    pub const fn live_budget_usage(&self) -> Option<MemoryBudgetUsage> {
+        self.live_budget_usage
+    }
+
+    /// Most recently polled static `DeviceInfo::memory_budget` fallback in bytes, if non-zero.
+    #[must_use]
+    pub const fn device_memory_budget(&self) -> Option<u64> {
+        self.device_memory_budget
+    }
+}
 
 /// Selectable verbosity tier for the in-game `F3` performance overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -299,17 +357,94 @@ pub struct PerfHudSnapshot {
     pub frame_time_ms: f32,
     pub one_percent_low_fps: f32,
     pub cpu_frame_ms: Option<f32>,
+    /// Native presentation pass GPU duration in milliseconds (not total guest compute/3D time).
     pub gpu_frame_ms: Option<f32>,
     pub gpu_util_pct: Option<f32>,
+    /// Live device-local VRAM usage and budget from `VK_EXT_memory_budget`, when supported.
+    pub dedicated_vram: Option<MemoryBudgetUsage>,
+    /// Static device-local memory budget fallback from `DeviceInfo::memory_budget`, in bytes.
+    pub device_memory_budget: Option<u64>,
     pub system_mem: SystemMemorySnapshot,
     pub milestones: GpuExecutionMilestonesSnapshot,
     pub resources: Option<SessionHostResourceStats>,
     pub shader_cache: Option<ShaderCacheStats>,
     pub fssm_fallbacks: FssmEmitCounters,
     pub validation_errors: usize,
+    /// Live unhandled guest worker-thread fault count from `KernelContext::worker_fault_count`.
+    pub guest_faults: Option<u64>,
     pub present_mode_label: &'static str,
     pub nyxia_sha: &'static str,
     pub gantry_sha: &'static str,
+}
+
+/// Compute total host-tracked resource bytes across live buffers, textures, and heaps.
+#[must_use]
+pub fn host_tracked_memory_bytes(stats: &SessionHostResourceStats) -> u64 {
+    stats
+        .live_buffer_bytes
+        .saturating_add(stats.live_texture_estimated_bytes)
+        .saturating_add(stats.live_heap_bytes)
+}
+
+/// Format an optional frame duration in milliseconds, returning `"N/A"` when missing or non-finite.
+#[must_use]
+pub fn format_frame_ms_opt(ms: Option<f32>) -> String {
+    match ms {
+        Some(v) if v.is_finite() && v >= 0.0 => format!("{v:.2} ms"),
+        _ => "N/A".to_string(),
+    }
+}
+
+/// Format the `Dedicated VRAM` HUD line and report `(text, has_value, over_budget)`.
+///
+/// Prefers live `VK_EXT_memory_budget` (`used / budget`) when `device_local_budget > 0`, falling
+/// back to host-tracked resource bytes against `DeviceInfo::memory_budget` (`~used / budget`),
+/// and finally `"N/A"` when neither budget source is available.
+#[must_use]
+pub fn format_dedicated_vram(
+    live: Option<MemoryBudgetUsage>,
+    device_memory_budget: Option<u64>,
+    resources: Option<SessionHostResourceStats>,
+) -> (String, bool, bool) {
+    if let Some(vram) = live
+        && vram.device_local_budget > 0
+    {
+        let over_budget = vram.device_local_usage > vram.device_local_budget;
+        return (
+            format!(
+                "{} / {}",
+                format_bytes_short(vram.device_local_usage),
+                format_bytes_short(vram.device_local_budget)
+            ),
+            true,
+            over_budget,
+        );
+    }
+    if let (Some(budget), Some(res)) = (device_memory_budget.filter(|&b| b > 0), resources) {
+        let tracked = host_tracked_memory_bytes(&res);
+        let over_budget = tracked > budget;
+        return (
+            format!(
+                "~{} / {}",
+                format_bytes_short(tracked),
+                format_bytes_short(budget)
+            ),
+            true,
+            over_budget,
+        );
+    }
+    ("N/A".to_string(), false, false)
+}
+
+/// Format the `ValErr / Faults` Developer HUD value and report whether any error or fault occurred.
+#[must_use]
+pub fn format_val_err_and_faults(
+    validation_errors: usize,
+    guest_faults: Option<u64>,
+) -> (String, bool) {
+    let faults_txt = guest_faults.map_or_else(|| "N/A".to_string(), |n| n.to_string());
+    let has_issue = validation_errors > 0 || guest_faults.is_some_and(|n| n > 0);
+    (format!("{validation_errors} / {faults_txt}"), has_issue)
 }
 
 /// Format bytes cleanly as GiB/MiB/KiB with one decimal place.
@@ -425,15 +560,11 @@ pub fn render_perf_hud(
                     );
                     draw_frametime_sparkline(ui, history, accent, warn);
 
-                    let cpu_txt = snap
-                        .cpu_frame_ms
-                        .map_or_else(|| "N/A".to_string(), |ms| format!("{ms:.2} ms"));
-                    let gpu_txt = snap
-                        .gpu_frame_ms
-                        .map_or_else(|| "N/A".to_string(), |ms| format!("{ms:.2} ms"));
+                    let cpu_txt = format_frame_ms_opt(snap.cpu_frame_ms);
+                    let gpu_txt = format_frame_ms_opt(snap.gpu_frame_ms);
                     hud_kv(
                         ui,
-                        "CPU / GPU",
+                        CPU_PRESENT_GPU_LABEL,
                         &format!("{cpu_txt} / {gpu_txt}"),
                         label_color,
                         value_color,
@@ -444,13 +575,7 @@ pub fn render_perf_hud(
                         .map_or_else(|| "N/A".to_string(), |p| format!("{p:.0}%"));
                     let host_mem_txt = snap.resources.map_or_else(
                         || "N/A".to_string(),
-                        |r| {
-                            let total = r
-                                .live_buffer_bytes
-                                .saturating_add(r.live_texture_estimated_bytes)
-                                .saturating_add(r.live_heap_bytes);
-                            format_bytes_short(total)
-                        },
+                        |r| format_bytes_short(host_tracked_memory_bytes(&r)),
                     );
                     hud_kv(
                         ui,
@@ -459,7 +584,19 @@ pub fn render_perf_hud(
                         label_color,
                         value_color,
                     );
-                    hud_kv(ui, "Dedicated VRAM", "N/A", label_color, label_color);
+                    let (vram_txt, vram_available, vram_over_budget) = format_dedicated_vram(
+                        snap.dedicated_vram,
+                        snap.device_memory_budget,
+                        snap.resources,
+                    );
+                    let vram_color = if vram_over_budget {
+                        warn
+                    } else if vram_available {
+                        value_color
+                    } else {
+                        label_color
+                    };
+                    hud_kv(ui, "Dedicated VRAM", &vram_txt, label_color, vram_color);
 
                     let proc_ram_txt = snap
                         .system_mem
@@ -568,16 +705,14 @@ pub fn render_perf_hud(
                             value_color
                         },
                     );
+                    let (val_fault_txt, val_fault_warn) =
+                        format_val_err_and_faults(snap.validation_errors, snap.guest_faults);
                     hud_kv(
                         ui,
                         "ValErr / Faults",
-                        &format!("{} / N/A", snap.validation_errors),
+                        &val_fault_txt,
                         label_color,
-                        if snap.validation_errors > 0 {
-                            warn
-                        } else {
-                            value_color
-                        },
+                        if val_fault_warn { warn } else { value_color },
                     );
 
                     let f = snap.fssm_fallbacks;
@@ -783,5 +918,256 @@ mod tests {
         assert_eq!(d.approx_fallback_ok, 0);
         assert_eq!(d.bvh_stub_fallback_ok, 2);
         assert_eq!(d.approx_and_bvh_stub_ok, 2);
+    }
+
+    fn is_hud_glyph_safe(s: &str) -> bool {
+        s.chars().all(|c| c.is_ascii() || matches!(c, '·' | '—'))
+    }
+
+    #[test]
+    fn format_dedicated_vram_prefers_live_budget_and_falls_back_cleanly() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let res = SessionHostResourceStats {
+            live_buffer_bytes: 128 * MIB,
+            live_texture_estimated_bytes: 256 * MIB,
+            live_heap_bytes: 128 * MIB,
+            ..SessionHostResourceStats::default()
+        };
+
+        // Live VK_EXT_memory_budget within budget
+        let (txt, avail, over) = format_dedicated_vram(
+            Some(MemoryBudgetUsage {
+                device_local_usage: 2 * GIB,
+                device_local_budget: 8 * GIB,
+            }),
+            Some(4 * GIB),
+            Some(res),
+        );
+        assert_eq!(txt, "2.00 GiB / 8.00 GiB");
+        assert!(avail);
+        assert!(!over);
+        assert!(is_hud_glyph_safe(&txt));
+
+        // Live VRAM over budget sets warning flag
+        let (txt, avail, over) = format_dedicated_vram(
+            Some(MemoryBudgetUsage {
+                device_local_usage: 9 * GIB,
+                device_local_budget: 8 * GIB,
+            }),
+            None,
+            None,
+        );
+        assert_eq!(txt, "9.00 GiB / 8.00 GiB");
+        assert!(avail);
+        assert!(over);
+
+        // Live budget == 0 falls back cleanly to host-tracked / DeviceInfo.memory_budget
+        let (txt, avail, over) = format_dedicated_vram(
+            Some(MemoryBudgetUsage {
+                device_local_usage: 64 * MIB,
+                device_local_budget: 0,
+            }),
+            Some(4 * GIB),
+            Some(res),
+        );
+        assert_eq!(txt, "~512.0 MiB / 4.00 GiB");
+        assert!(avail);
+        assert!(!over);
+        assert!(is_hud_glyph_safe(&txt));
+
+        // Live unavailable falls back to host-tracked / DeviceInfo.memory_budget
+        let (txt, avail, over) = format_dedicated_vram(None, Some(4 * GIB), Some(res));
+        assert_eq!(txt, "~512.0 MiB / 4.00 GiB");
+        assert!(avail);
+        assert!(!over);
+
+        // Fallback budget == 0, missing resources, or all-None stay N/A
+        assert_eq!(
+            format_dedicated_vram(None, Some(0), Some(res)),
+            ("N/A".to_string(), false, false)
+        );
+        assert_eq!(
+            format_dedicated_vram(
+                Some(MemoryBudgetUsage {
+                    device_local_usage: 128 * MIB,
+                    device_local_budget: 0,
+                }),
+                Some(0),
+                Some(res),
+            ),
+            ("N/A".to_string(), false, false)
+        );
+        assert_eq!(
+            format_dedicated_vram(None, Some(4 * GIB), None),
+            ("N/A".to_string(), false, false)
+        );
+        assert_eq!(
+            format_dedicated_vram(None, None, None),
+            ("N/A".to_string(), false, false)
+        );
+    }
+
+    #[test]
+    fn format_frame_ms_opt_formats_valid_values_and_falls_back_to_na() {
+        assert_eq!(format_frame_ms_opt(Some(0.42)), "0.42 ms");
+        assert_eq!(format_frame_ms_opt(Some(0.0)), "0.00 ms");
+        assert_eq!(format_frame_ms_opt(Some(16.666)), "16.67 ms");
+        assert_eq!(format_frame_ms_opt(None), "N/A");
+        assert_eq!(format_frame_ms_opt(Some(f32::NAN)), "N/A");
+        assert_eq!(format_frame_ms_opt(Some(f32::INFINITY)), "N/A");
+        assert_eq!(format_frame_ms_opt(Some(-0.5)), "N/A");
+        assert!(CPU_PRESENT_GPU_LABEL.contains("Present GPU"));
+        assert!(is_hud_glyph_safe(CPU_PRESENT_GPU_LABEL));
+    }
+
+    #[test]
+    fn format_val_err_and_faults_displays_counts_and_na_fallback() {
+        assert_eq!(
+            format_val_err_and_faults(0, Some(0)),
+            ("0 / 0".to_string(), false)
+        );
+        assert_eq!(
+            format_val_err_and_faults(0, Some(3)),
+            ("0 / 3".to_string(), true)
+        );
+        assert_eq!(
+            format_val_err_and_faults(2, Some(0)),
+            ("2 / 0".to_string(), true)
+        );
+        assert_eq!(
+            format_val_err_and_faults(0, None),
+            ("0 / N/A".to_string(), false)
+        );
+        assert_eq!(
+            format_val_err_and_faults(1, None),
+            ("1 / N/A".to_string(), true)
+        );
+        assert!(is_hud_glyph_safe(&format_val_err_and_faults(1, Some(2)).0));
+    }
+
+    #[test]
+    fn vram_sample_cache_throttles_polls_and_only_queries_fallback_when_needed() {
+        let mut cache = VramSampleCache::default();
+        let t0 = Instant::now();
+        let mut live_calls = 0usize;
+        let mut fallback_calls = 0usize;
+
+        let live_sample = MemoryBudgetUsage {
+            device_local_usage: 512 * 1024 * 1024,
+            device_local_budget: 8 * 1024 * 1024 * 1024,
+        };
+        cache.refresh_if_due(
+            t0,
+            || {
+                live_calls += 1;
+                Some(live_sample)
+            },
+            || {
+                fallback_calls += 1;
+                Some(4 * 1024 * 1024 * 1024)
+            },
+        );
+        assert_eq!(live_calls, 1);
+        assert_eq!(fallback_calls, 0);
+        assert_eq!(cache.live_budget_usage(), Some(live_sample));
+        assert_eq!(cache.device_memory_budget(), None);
+
+        // Within VRAM_POLL_INTERVAL -> no re-query.
+        cache.refresh_if_due(
+            t0 + Duration::from_millis(250),
+            || {
+                live_calls += 1;
+                None
+            },
+            || {
+                fallback_calls += 1;
+                Some(4 * 1024 * 1024 * 1024)
+            },
+        );
+        assert_eq!(live_calls, 1);
+        assert_eq!(fallback_calls, 0);
+        assert_eq!(cache.live_budget_usage(), Some(live_sample));
+
+        // At VRAM_POLL_INTERVAL with live returning None -> queries fallback budget.
+        cache.refresh_if_due(
+            t0 + VRAM_POLL_INTERVAL,
+            || {
+                live_calls += 1;
+                None
+            },
+            || {
+                fallback_calls += 1;
+                Some(4 * 1024 * 1024 * 1024)
+            },
+        );
+        assert_eq!(live_calls, 2);
+        assert_eq!(fallback_calls, 1);
+        assert_eq!(cache.live_budget_usage(), None);
+        assert_eq!(cache.device_memory_budget(), Some(4 * 1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn render_perf_hud_renders_all_tiers_with_live_and_na_snapshots() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::ThemeId::EmeraldDark.palette();
+        let mut hist = FrameTimeHistory::new(16);
+        hist.push_frame_ms(16.6);
+        hist.push_frame_ms(16.7);
+
+        let live_snap = PerfHudSnapshot {
+            fps: 60.0,
+            frame_time_ms: 16.67,
+            one_percent_low_fps: 55.0,
+            cpu_frame_ms: Some(16.65),
+            gpu_frame_ms: Some(0.45),
+            gpu_util_pct: None,
+            dedicated_vram: Some(MemoryBudgetUsage {
+                device_local_usage: 1024 * 1024 * 1024,
+                device_local_budget: 8 * 1024 * 1024 * 1024,
+            }),
+            device_memory_budget: None,
+            system_mem: SystemMemorySnapshot::default(),
+            milestones: GpuExecutionMilestonesSnapshot::default(),
+            resources: Some(SessionHostResourceStats::default()),
+            shader_cache: Some(ShaderCacheStats::default()),
+            fssm_fallbacks: FssmEmitCounters::default(),
+            validation_errors: 0,
+            guest_faults: Some(2),
+            present_mode_label: "Native Vulkan",
+            nyxia_sha: "abc1234",
+            gantry_sha: "def5678",
+        };
+        let na_snap = PerfHudSnapshot {
+            gpu_frame_ms: None,
+            dedicated_vram: None,
+            device_memory_budget: None,
+            resources: None,
+            shader_cache: None,
+            guest_faults: None,
+            ..live_snap.clone()
+        };
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+
+        for snap in [&live_snap, &na_snap] {
+            for level in PerfOverlayLevel::ALL {
+                let mut output = ctx.run_pass(raw_input.clone(), |c| {
+                    render_perf_hud(c, 1, level, &palette, &hist, snap);
+                });
+                output.textures_delta.clear();
+                if level == PerfOverlayLevel::Off {
+                    assert!(output.shapes.is_empty());
+                } else {
+                    assert!(!output.shapes.is_empty());
+                }
+            }
+        }
     }
 }
