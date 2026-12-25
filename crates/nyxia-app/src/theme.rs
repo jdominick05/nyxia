@@ -80,134 +80,159 @@ impl ThemeId {
     pub const fn palette(self) -> ThemePalette {
         match self {
             Self::EmeraldDark => ThemePalette {
-                bg_canvas: Color32::from_rgb(7, 11, 10),
-                bg_sidebar: Color32::from_rgb(10, 16, 14),
-                bg_card: Color32::from_rgb(13, 20, 18),
-                bg_card_elevated: Color32::from_rgb(18, 29, 25),
-                bg_input: Color32::from_rgb(8, 13, 12),
-                bg_hover: Color32::from_rgb(20, 44, 36),
-                border: Color32::from_rgb(16, 138, 98),
-                border_subtle: Color32::from_rgb(28, 48, 41),
+                source_theme: Self::EmeraldDark,
+                bg_canvas: Color32::from_rgb(17, 19, 22),
+                bg_sidebar: Color32::from_rgb(22, 25, 29),
+                bg_card: Color32::from_rgb(27, 31, 37),
+                bg_card_elevated: Color32::from_rgb(34, 39, 47),
+                bg_input: Color32::from_rgb(18, 21, 25),
+                bg_inset: Color32::from_rgb(18, 21, 25),
+                bg_hover: Color32::from_rgb(41, 48, 58),
+                border: Color32::from_rgb(16, 185, 129),
+                border_subtle: Color32::from_rgb(42, 48, 57),
+                border_hairline: Color32::from_rgb(36, 41, 50),
                 accent: Color32::from_rgb(16, 185, 129),
+                accent_hover: Color32::from_rgb(24, 201, 143),
                 accent_bright: Color32::from_rgb(52, 211, 153),
-                accent_soft: Color32::from_rgb(110, 231, 183),
-                accent_soft_bg: Color32::from_rgb(5, 46, 35),
-                text_primary: Color32::from_rgb(241, 245, 249),
-                text_secondary: Color32::from_rgb(203, 213, 225),
-                text_muted: Color32::from_rgb(148, 163, 184),
-                badge_ok_bg: Color32::from_rgb(5, 46, 35),
+                accent_soft: Color32::from_rgb(167, 243, 208),
+                accent_soft_bg: Color32::from_rgb(16, 43, 34),
+                accent_text: Color32::from_rgb(4, 29, 20),
+                text_primary: Color32::from_rgb(243, 245, 248),
+                text_secondary: Color32::from_rgb(160, 170, 184),
+                text_muted: Color32::from_rgb(122, 132, 148),
+                badge_ok_bg: Color32::from_rgb(16, 43, 34),
                 badge_ok_fg: Color32::from_rgb(110, 231, 183),
-                badge_warn_bg: Color32::from_rgb(46, 31, 8),
+                badge_warn_bg: Color32::from_rgb(44, 32, 14),
                 badge_warn_fg: Color32::from_rgb(245, 158, 11),
                 badge_warn_border: Color32::from_rgb(146, 92, 14),
-                badge_info_bg: Color32::from_rgb(12, 34, 52),
+                badge_info_bg: Color32::from_rgb(16, 35, 52),
                 badge_info_fg: Color32::from_rgb(125, 211, 252),
                 badge_info_border: Color32::from_rgb(14, 116, 144),
-                badge_err_bg: Color32::from_rgb(52, 16, 18),
+                badge_err_bg: Color32::from_rgb(50, 20, 23),
                 danger: Color32::from_rgb(239, 68, 68),
                 is_dark: true,
             },
             Self::BlueDark => ThemePalette {
-                bg_canvas: Color32::from_rgb(9, 13, 22),
-                bg_sidebar: Color32::from_rgb(12, 18, 30),
-                bg_card: Color32::from_rgb(16, 24, 39),
-                bg_card_elevated: Color32::from_rgb(22, 33, 53),
-                bg_input: Color32::from_rgb(10, 15, 26),
-                bg_hover: Color32::from_rgb(26, 44, 72),
-                border: Color32::from_rgb(37, 99, 235),
-                border_subtle: Color32::from_rgb(34, 49, 77),
+                source_theme: Self::BlueDark,
+                bg_canvas: Color32::from_rgb(15, 18, 24),
+                bg_sidebar: Color32::from_rgb(20, 24, 32),
+                bg_card: Color32::from_rgb(25, 30, 41),
+                bg_card_elevated: Color32::from_rgb(32, 39, 53),
+                bg_input: Color32::from_rgb(16, 20, 28),
+                bg_inset: Color32::from_rgb(16, 20, 28),
+                bg_hover: Color32::from_rgb(40, 49, 66),
+                border: Color32::from_rgb(59, 130, 246),
+                border_subtle: Color32::from_rgb(42, 51, 68),
+                border_hairline: Color32::from_rgb(34, 42, 57),
                 accent: Color32::from_rgb(59, 130, 246),
+                accent_hover: Color32::from_rgb(82, 148, 250),
                 accent_bright: Color32::from_rgb(96, 165, 250),
-                accent_soft: Color32::from_rgb(147, 197, 253),
-                accent_soft_bg: Color32::from_rgb(18, 38, 74),
-                text_primary: Color32::from_rgb(241, 245, 249),
-                text_secondary: Color32::from_rgb(203, 213, 225),
-                text_muted: Color32::from_rgb(148, 163, 184),
-                badge_ok_bg: Color32::from_rgb(18, 38, 74),
+                accent_soft: Color32::from_rgb(191, 219, 254),
+                accent_soft_bg: Color32::from_rgb(21, 39, 71),
+                accent_text: Color32::from_rgb(10, 20, 36),
+                text_primary: Color32::from_rgb(243, 245, 248),
+                text_secondary: Color32::from_rgb(160, 171, 188),
+                text_muted: Color32::from_rgb(122, 134, 154),
+                badge_ok_bg: Color32::from_rgb(21, 39, 71),
                 badge_ok_fg: Color32::from_rgb(147, 197, 253),
-                badge_warn_bg: Color32::from_rgb(46, 31, 8),
+                badge_warn_bg: Color32::from_rgb(44, 32, 14),
                 badge_warn_fg: Color32::from_rgb(245, 158, 11),
                 badge_warn_border: Color32::from_rgb(146, 92, 14),
-                badge_info_bg: Color32::from_rgb(18, 38, 74),
+                badge_info_bg: Color32::from_rgb(21, 39, 71),
                 badge_info_fg: Color32::from_rgb(147, 197, 253),
                 badge_info_border: Color32::from_rgb(59, 130, 246),
-                badge_err_bg: Color32::from_rgb(52, 16, 18),
+                badge_err_bg: Color32::from_rgb(50, 20, 23),
                 danger: Color32::from_rgb(239, 68, 68),
                 is_dark: true,
             },
             Self::AmberDark => ThemePalette {
-                bg_canvas: Color32::from_rgb(15, 12, 9),
-                bg_sidebar: Color32::from_rgb(20, 16, 12),
-                bg_card: Color32::from_rgb(27, 22, 17),
-                bg_card_elevated: Color32::from_rgb(36, 29, 22),
-                bg_input: Color32::from_rgb(16, 13, 10),
-                bg_hover: Color32::from_rgb(52, 39, 22),
-                border: Color32::from_rgb(180, 108, 12),
-                border_subtle: Color32::from_rgb(58, 45, 31),
+                source_theme: Self::AmberDark,
+                bg_canvas: Color32::from_rgb(18, 17, 16),
+                bg_sidebar: Color32::from_rgb(24, 22, 20),
+                bg_card: Color32::from_rgb(30, 27, 24),
+                bg_card_elevated: Color32::from_rgb(38, 35, 30),
+                bg_input: Color32::from_rgb(19, 18, 16),
+                bg_inset: Color32::from_rgb(19, 18, 16),
+                bg_hover: Color32::from_rgb(48, 43, 36),
+                border: Color32::from_rgb(217, 119, 6),
+                border_subtle: Color32::from_rgb(50, 45, 39),
+                border_hairline: Color32::from_rgb(42, 38, 33),
                 accent: Color32::from_rgb(245, 158, 11),
+                accent_hover: Color32::from_rgb(251, 176, 36),
                 accent_bright: Color32::from_rgb(251, 191, 36),
-                accent_soft: Color32::from_rgb(253, 224, 138),
-                accent_soft_bg: Color32::from_rgb(54, 35, 9),
-                text_primary: Color32::from_rgb(250, 246, 240),
-                text_secondary: Color32::from_rgb(220, 210, 196),
-                text_muted: Color32::from_rgb(168, 154, 136),
-                badge_ok_bg: Color32::from_rgb(54, 35, 9),
+                accent_soft: Color32::from_rgb(253, 230, 158),
+                accent_soft_bg: Color32::from_rgb(48, 34, 14),
+                accent_text: Color32::from_rgb(28, 16, 3),
+                text_primary: Color32::from_rgb(247, 245, 242),
+                text_secondary: Color32::from_rgb(176, 168, 158),
+                text_muted: Color32::from_rgb(134, 126, 116),
+                badge_ok_bg: Color32::from_rgb(48, 34, 14),
                 badge_ok_fg: Color32::from_rgb(253, 224, 138),
-                badge_warn_bg: Color32::from_rgb(54, 35, 9),
+                badge_warn_bg: Color32::from_rgb(48, 34, 14),
                 badge_warn_fg: Color32::from_rgb(251, 191, 36),
                 badge_warn_border: Color32::from_rgb(180, 108, 12),
-                badge_info_bg: Color32::from_rgb(20, 38, 56),
+                badge_info_bg: Color32::from_rgb(20, 36, 52),
                 badge_info_fg: Color32::from_rgb(125, 211, 252),
                 badge_info_border: Color32::from_rgb(14, 116, 144),
-                badge_err_bg: Color32::from_rgb(56, 18, 18),
+                badge_err_bg: Color32::from_rgb(54, 20, 20),
                 danger: Color32::from_rgb(248, 113, 113),
                 is_dark: true,
             },
             Self::MonoDark => ThemePalette {
-                bg_canvas: Color32::from_rgb(14, 15, 17),
-                bg_sidebar: Color32::from_rgb(19, 20, 23),
-                bg_card: Color32::from_rgb(25, 27, 31),
-                bg_card_elevated: Color32::from_rgb(33, 36, 41),
-                bg_input: Color32::from_rgb(16, 17, 20),
-                bg_hover: Color32::from_rgb(46, 50, 58),
-                border: Color32::from_rgb(113, 122, 138),
-                border_subtle: Color32::from_rgb(48, 52, 60),
+                source_theme: Self::MonoDark,
+                bg_canvas: Color32::from_rgb(17, 18, 20),
+                bg_sidebar: Color32::from_rgb(22, 24, 27),
+                bg_card: Color32::from_rgb(28, 30, 34),
+                bg_card_elevated: Color32::from_rgb(36, 39, 44),
+                bg_input: Color32::from_rgb(18, 19, 22),
+                bg_inset: Color32::from_rgb(18, 19, 22),
+                bg_hover: Color32::from_rgb(45, 49, 56),
+                border: Color32::from_rgb(124, 134, 150),
+                border_subtle: Color32::from_rgb(46, 50, 58),
+                border_hairline: Color32::from_rgb(38, 41, 48),
                 accent: Color32::from_rgb(148, 163, 184),
+                accent_hover: Color32::from_rgb(176, 189, 208),
                 accent_bright: Color32::from_rgb(226, 232, 240),
                 accent_soft: Color32::from_rgb(241, 245, 249),
-                accent_soft_bg: Color32::from_rgb(44, 48, 56),
+                accent_soft_bg: Color32::from_rgb(42, 46, 54),
+                accent_text: Color32::from_rgb(15, 23, 42),
                 text_primary: Color32::from_rgb(244, 245, 247),
-                text_secondary: Color32::from_rgb(203, 210, 217),
-                text_muted: Color32::from_rgb(142, 150, 164),
-                badge_ok_bg: Color32::from_rgb(44, 48, 56),
+                text_secondary: Color32::from_rgb(166, 173, 184),
+                text_muted: Color32::from_rgb(126, 133, 146),
+                badge_ok_bg: Color32::from_rgb(42, 46, 54),
                 badge_ok_fg: Color32::from_rgb(241, 245, 249),
-                badge_warn_bg: Color32::from_rgb(52, 36, 10),
+                badge_warn_bg: Color32::from_rgb(48, 34, 14),
                 badge_warn_fg: Color32::from_rgb(251, 191, 36),
                 badge_warn_border: Color32::from_rgb(161, 98, 7),
-                badge_info_bg: Color32::from_rgb(24, 38, 56),
+                badge_info_bg: Color32::from_rgb(22, 36, 54),
                 badge_info_fg: Color32::from_rgb(147, 197, 253),
                 badge_info_border: Color32::from_rgb(59, 130, 246),
-                badge_err_bg: Color32::from_rgb(58, 18, 22),
+                badge_err_bg: Color32::from_rgb(54, 20, 24),
                 danger: Color32::from_rgb(248, 113, 113),
                 is_dark: true,
             },
             Self::EmeraldLight => ThemePalette {
-                bg_canvas: Color32::from_rgb(244, 248, 246),
-                bg_sidebar: Color32::from_rgb(233, 241, 237),
+                source_theme: Self::EmeraldLight,
+                bg_canvas: Color32::from_rgb(247, 248, 250),
+                bg_sidebar: Color32::from_rgb(239, 239, 242),
                 bg_card: Color32::from_rgb(255, 255, 255),
-                bg_card_elevated: Color32::from_rgb(238, 248, 243),
+                bg_card_elevated: Color32::from_rgb(243, 244, 247),
                 bg_input: Color32::from_rgb(255, 255, 255),
-                bg_hover: Color32::from_rgb(220, 241, 232),
-                border: Color32::from_rgb(16, 145, 102),
-                border_subtle: Color32::from_rgb(199, 217, 209),
+                bg_inset: Color32::from_rgb(233, 236, 241),
+                bg_hover: Color32::from_rgb(232, 235, 240),
+                border: Color32::from_rgb(5, 150, 105),
+                border_subtle: Color32::from_rgb(220, 224, 231),
+                border_hairline: Color32::from_rgb(229, 232, 238),
                 accent: Color32::from_rgb(5, 150, 105),
+                accent_hover: Color32::from_rgb(4, 120, 87),
                 accent_bright: Color32::from_rgb(4, 120, 87),
                 accent_soft: Color32::from_rgb(6, 95, 70),
-                accent_soft_bg: Color32::from_rgb(209, 250, 229),
-                text_primary: Color32::from_rgb(15, 23, 42),
-                text_secondary: Color32::from_rgb(51, 65, 85),
-                text_muted: Color32::from_rgb(100, 116, 139),
-                badge_ok_bg: Color32::from_rgb(209, 250, 229),
+                accent_soft_bg: Color32::from_rgb(230, 246, 240),
+                accent_text: Color32::from_rgb(255, 255, 255),
+                text_primary: Color32::from_rgb(17, 24, 39),
+                text_secondary: Color32::from_rgb(75, 85, 99),
+                text_muted: Color32::from_rgb(107, 114, 128),
+                badge_ok_bg: Color32::from_rgb(230, 246, 240),
                 badge_ok_fg: Color32::from_rgb(6, 95, 70),
                 badge_warn_bg: Color32::from_rgb(254, 243, 199),
                 badge_warn_fg: Color32::from_rgb(146, 64, 14),
@@ -220,27 +245,32 @@ impl ThemeId {
                 is_dark: false,
             },
             Self::BlueLight => ThemePalette {
-                bg_canvas: Color32::from_rgb(243, 246, 252),
-                bg_sidebar: Color32::from_rgb(232, 238, 249),
+                source_theme: Self::BlueLight,
+                bg_canvas: Color32::from_rgb(247, 248, 250),
+                bg_sidebar: Color32::from_rgb(239, 240, 244),
                 bg_card: Color32::from_rgb(255, 255, 255),
-                bg_card_elevated: Color32::from_rgb(238, 244, 255),
+                bg_card_elevated: Color32::from_rgb(243, 244, 248),
                 bg_input: Color32::from_rgb(255, 255, 255),
-                bg_hover: Color32::from_rgb(219, 232, 254),
+                bg_inset: Color32::from_rgb(233, 236, 242),
+                bg_hover: Color32::from_rgb(231, 235, 242),
                 border: Color32::from_rgb(37, 99, 235),
-                border_subtle: Color32::from_rgb(201, 213, 232),
+                border_subtle: Color32::from_rgb(220, 224, 232),
+                border_hairline: Color32::from_rgb(229, 232, 239),
                 accent: Color32::from_rgb(37, 99, 235),
+                accent_hover: Color32::from_rgb(29, 78, 216),
                 accent_bright: Color32::from_rgb(29, 78, 216),
                 accent_soft: Color32::from_rgb(30, 64, 175),
-                accent_soft_bg: Color32::from_rgb(219, 234, 254),
-                text_primary: Color32::from_rgb(15, 23, 42),
-                text_secondary: Color32::from_rgb(51, 65, 85),
-                text_muted: Color32::from_rgb(100, 116, 139),
-                badge_ok_bg: Color32::from_rgb(219, 234, 254),
+                accent_soft_bg: Color32::from_rgb(232, 241, 254),
+                accent_text: Color32::from_rgb(255, 255, 255),
+                text_primary: Color32::from_rgb(17, 24, 39),
+                text_secondary: Color32::from_rgb(75, 85, 99),
+                text_muted: Color32::from_rgb(107, 114, 128),
+                badge_ok_bg: Color32::from_rgb(232, 241, 254),
                 badge_ok_fg: Color32::from_rgb(30, 64, 175),
                 badge_warn_bg: Color32::from_rgb(254, 243, 199),
                 badge_warn_fg: Color32::from_rgb(146, 64, 14),
                 badge_warn_border: Color32::from_rgb(217, 119, 6),
-                badge_info_bg: Color32::from_rgb(219, 234, 254),
+                badge_info_bg: Color32::from_rgb(232, 241, 254),
                 badge_info_fg: Color32::from_rgb(30, 64, 175),
                 badge_info_border: Color32::from_rgb(59, 130, 246),
                 badge_err_bg: Color32::from_rgb(254, 226, 226),
@@ -248,24 +278,29 @@ impl ThemeId {
                 is_dark: false,
             },
             Self::WarmLight => ThemePalette {
-                bg_canvas: Color32::from_rgb(250, 247, 242),
-                bg_sidebar: Color32::from_rgb(243, 238, 229),
-                bg_card: Color32::from_rgb(255, 253, 249),
-                bg_card_elevated: Color32::from_rgb(253, 245, 232),
+                source_theme: Self::WarmLight,
+                bg_canvas: Color32::from_rgb(250, 249, 246),
+                bg_sidebar: Color32::from_rgb(243, 241, 236),
+                bg_card: Color32::from_rgb(255, 254, 252),
+                bg_card_elevated: Color32::from_rgb(245, 243, 239),
                 bg_input: Color32::from_rgb(255, 255, 255),
-                bg_hover: Color32::from_rgb(247, 232, 206),
-                border: Color32::from_rgb(194, 112, 16),
-                border_subtle: Color32::from_rgb(224, 212, 194),
-                accent: Color32::from_rgb(194, 108, 12),
-                accent_bright: Color32::from_rgb(154, 82, 8),
+                bg_inset: Color32::from_rgb(237, 234, 228),
+                bg_hover: Color32::from_rgb(236, 232, 224),
+                border: Color32::from_rgb(180, 96, 12),
+                border_subtle: Color32::from_rgb(226, 221, 213),
+                border_hairline: Color32::from_rgb(234, 230, 223),
+                accent: Color32::from_rgb(180, 96, 12),
+                accent_hover: Color32::from_rgb(154, 78, 8),
+                accent_bright: Color32::from_rgb(154, 78, 8),
                 accent_soft: Color32::from_rgb(124, 58, 12),
-                accent_soft_bg: Color32::from_rgb(254, 240, 212),
-                text_primary: Color32::from_rgb(34, 28, 22),
-                text_secondary: Color32::from_rgb(82, 71, 59),
-                text_muted: Color32::from_rgb(126, 112, 97),
-                badge_ok_bg: Color32::from_rgb(254, 240, 212),
+                accent_soft_bg: Color32::from_rgb(253, 242, 225),
+                accent_text: Color32::from_rgb(255, 255, 255),
+                text_primary: Color32::from_rgb(28, 25, 23),
+                text_secondary: Color32::from_rgb(82, 74, 66),
+                text_muted: Color32::from_rgb(120, 113, 105),
+                badge_ok_bg: Color32::from_rgb(253, 242, 225),
                 badge_ok_fg: Color32::from_rgb(124, 58, 12),
-                badge_warn_bg: Color32::from_rgb(254, 240, 212),
+                badge_warn_bg: Color32::from_rgb(253, 242, 225),
                 badge_warn_fg: Color32::from_rgb(146, 64, 14),
                 badge_warn_border: Color32::from_rgb(217, 119, 6),
                 badge_info_bg: Color32::from_rgb(224, 242, 254),
@@ -276,22 +311,27 @@ impl ThemeId {
                 is_dark: false,
             },
             Self::HighContrastLight => ThemePalette {
-                bg_canvas: Color32::from_rgb(248, 250, 252),
-                bg_sidebar: Color32::from_rgb(236, 240, 245),
+                source_theme: Self::HighContrastLight,
+                bg_canvas: Color32::from_rgb(248, 249, 251),
+                bg_sidebar: Color32::from_rgb(238, 240, 244),
                 bg_card: Color32::from_rgb(255, 255, 255),
-                bg_card_elevated: Color32::from_rgb(241, 245, 249),
+                bg_card_elevated: Color32::from_rgb(242, 244, 248),
                 bg_input: Color32::from_rgb(255, 255, 255),
-                bg_hover: Color32::from_rgb(226, 232, 240),
+                bg_inset: Color32::from_rgb(231, 234, 240),
+                bg_hover: Color32::from_rgb(226, 230, 238),
                 border: Color32::from_rgb(15, 23, 42),
-                border_subtle: Color32::from_rgb(148, 163, 184),
+                border_subtle: Color32::from_rgb(156, 166, 180),
+                border_hairline: Color32::from_rgb(186, 194, 206),
                 accent: Color32::from_rgb(15, 118, 110),
+                accent_hover: Color32::from_rgb(17, 94, 89),
                 accent_bright: Color32::from_rgb(17, 94, 89),
                 accent_soft: Color32::from_rgb(15, 23, 42),
-                accent_soft_bg: Color32::from_rgb(204, 251, 241),
+                accent_soft_bg: Color32::from_rgb(224, 244, 241),
+                accent_text: Color32::from_rgb(255, 255, 255),
                 text_primary: Color32::from_rgb(2, 6, 23),
                 text_secondary: Color32::from_rgb(30, 41, 59),
                 text_muted: Color32::from_rgb(71, 85, 105),
-                badge_ok_bg: Color32::from_rgb(204, 251, 241),
+                badge_ok_bg: Color32::from_rgb(224, 244, 241),
                 badge_ok_fg: Color32::from_rgb(17, 94, 89),
                 badge_warn_bg: Color32::from_rgb(254, 243, 199),
                 badge_warn_fg: Color32::from_rgb(120, 53, 15),
@@ -310,18 +350,28 @@ impl ThemeId {
 /// Complete resolved color palette for rendering all Nyxia widgets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePalette {
+    /// Originating preset identifier for this resolved palette.
+    pub source_theme: ThemeId,
     pub bg_canvas: Color32,
     pub bg_sidebar: Color32,
     pub bg_card: Color32,
     pub bg_card_elevated: Color32,
     pub bg_input: Color32,
+    /// Recessed track background for segmented controls, toggles, and inset badges.
+    pub bg_inset: Color32,
     pub bg_hover: Color32,
     pub border: Color32,
     pub border_subtle: Color32,
+    /// Quiet structural panel divider stroke.
+    pub border_hairline: Color32,
     pub accent: Color32,
+    /// Hover fill color for solid primary call-to-action controls.
+    pub accent_hover: Color32,
     pub accent_bright: Color32,
     pub accent_soft: Color32,
     pub accent_soft_bg: Color32,
+    /// High-contrast foreground color painted directly on solid `accent` fills.
+    pub accent_text: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
@@ -336,6 +386,21 @@ pub struct ThemePalette {
     pub badge_err_bg: Color32,
     pub danger: Color32,
     pub is_dark: bool,
+}
+
+impl ThemePalette {
+    /// Resolve a high-contrast dark palette suitable for dark in-game surfaces
+    /// (`Shift+Tab` overlay, `F3` HUD, startup screen, compilation pill)
+    /// regardless of whether the launcher is using a Light or Dark theme.
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn for_dark_overlay(self) -> Self {
+        if self.is_dark {
+            self
+        } else {
+            self.source_theme.toggled_dark_light().palette()
+        }
+    }
 }
 
 /// Centralized typography scale tokens (in logical points) shared across the
@@ -498,7 +563,7 @@ pub fn apply_nyxia_theme(ctx: &egui::Context, palette: &ThemePalette, determinis
     v.weak_text_color = Some(palette.text_muted);
     v.panel_fill = palette.bg_canvas;
     v.window_fill = palette.bg_card;
-    v.window_stroke = Stroke::new(1.0, palette.border);
+    v.window_stroke = Stroke::new(1.0, palette.border_subtle);
     v.window_corner_radius = CornerRadius::same(10);
     v.faint_bg_color = palette.bg_card;
     v.extreme_bg_color = palette.bg_input;
@@ -512,19 +577,24 @@ pub fn apply_nyxia_theme(ctx: &egui::Context, palette: &ThemePalette, determinis
 
     v.widgets.noninteractive.bg_fill = palette.bg_card;
     v.widgets.noninteractive.weak_bg_fill = palette.bg_card;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.border_subtle);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.border_hairline);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text_secondary);
     v.widgets.noninteractive.corner_radius = CornerRadius::same(7);
 
     v.widgets.inactive.bg_fill = palette.bg_card_elevated;
     v.widgets.inactive.weak_bg_fill = palette.bg_card_elevated;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.border_subtle);
+    v.widgets.inactive.bg_stroke = Stroke::new(
+        1.0,
+        palette
+            .border_subtle
+            .lerp_to_gamma(palette.text_muted, 0.22),
+    );
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.text_primary);
     v.widgets.inactive.corner_radius = CornerRadius::same(7);
 
     v.widgets.hovered.bg_fill = palette.bg_hover;
     v.widgets.hovered.weak_bg_fill = palette.bg_hover;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.accent);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.border);
     v.widgets.hovered.fg_stroke = Stroke::new(1.2, palette.text_primary);
     v.widgets.hovered.corner_radius = CornerRadius::same(7);
 
@@ -552,22 +622,111 @@ pub fn card_frame(palette: &ThemePalette) -> Frame {
 #[must_use]
 pub fn accent_card_frame(palette: &ThemePalette) -> Frame {
     Frame::NONE
-        .fill(palette.bg_card_elevated)
+        .fill(palette.bg_card)
         .stroke(Stroke::new(1.0, palette.border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(14))
 }
 
-/// Render a rounded status pill badge.
+/// Recessed container frame for segmented controls and grouped toggles.
+#[must_use]
+pub fn segmented_frame(palette: &ThemePalette) -> Frame {
+    Frame::NONE
+        .fill(palette.bg_inset)
+        .stroke(Stroke::new(1.0, palette.border_hairline))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::same(2))
+}
+
+/// Render a compact rounded status pill badge.
 pub fn pill_badge(ui: &mut egui::Ui, label: &str, fill: Color32, text: Color32, border: Color32) {
+    let soft_border = border.lerp_to_gamma(fill, 0.25);
     Frame::NONE
         .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(8, 3))
+        .stroke(Stroke::new(1.0, soft_border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
             ui.label(text_badge(label).strong().color(text));
         });
+}
+
+/// Sleek `36x20px` macOS-style animated toggle switch pill.
+///
+/// Renders deterministically when `ui.style().animation_time == 0.0`.
+#[allow(dead_code)]
+pub fn toggle_switch(
+    ui: &mut egui::Ui,
+    value: &mut bool,
+    palette: &ThemePalette,
+) -> egui::Response {
+    let desired = Vec2::new(36.0, 20.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if resp.clicked() && ui.is_enabled() {
+        *value = !*value;
+        resp.mark_changed();
+    }
+
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let hovered = enabled && resp.hovered();
+        let deterministic = ui.style().animation_time == 0.0;
+        let t = if deterministic {
+            f32::from(*value)
+        } else {
+            ui.ctx().animate_bool_with_time(resp.id, *value, 0.14)
+        };
+
+        let off_track = if hovered {
+            palette.bg_hover
+        } else {
+            palette.bg_inset
+        };
+        let on_track = if hovered {
+            palette.accent_hover
+        } else {
+            palette.accent
+        };
+        let mut track_fill = off_track.lerp_to_gamma(on_track, t);
+        let mut track_border = palette.border_subtle.lerp_to_gamma(on_track, t);
+        if !enabled {
+            track_fill = palette.bg_card.lerp_to_gamma(track_fill, 0.55);
+            track_border = palette.border_hairline;
+        }
+
+        let track_radius = CornerRadius::same(10);
+        ui.painter().rect(
+            rect,
+            track_radius,
+            track_fill,
+            Stroke::new(1.0, track_border),
+            egui::StrokeKind::Inside,
+        );
+
+        let thumb_radius = 7.0;
+        let x_off = rect.left() + 10.0;
+        let x_on = rect.right() - 10.0;
+        let thumb_center = Pos2::new(x_off + (x_on - x_off) * t, rect.center().y);
+        let thumb_fill = if !enabled {
+            palette.text_muted
+        } else if palette.is_dark {
+            palette.text_secondary.lerp_to_gamma(Color32::WHITE, t)
+        } else {
+            Color32::WHITE
+        };
+        let thumb_stroke = if !palette.is_dark && t < 0.5 {
+            Stroke::new(0.8, palette.border_subtle)
+        } else {
+            Stroke::NONE
+        };
+        ui.painter()
+            .circle(thumb_center, thumb_radius, thumb_fill, thumb_stroke);
+    }
+
+    if ui.is_enabled() && resp.hovered() {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 /// Paint the hexagonal `NX` monogram matching `docs/assets/nyxia-banner.svg`.
@@ -619,9 +778,18 @@ fn paint_hexagon_monogram(painter: &Painter, rect: Rect, palette: &ThemePalette)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ButtonVariant {
     Standard,
+    /// Solid accent call-to-action button (`Launch`, `Resume`, `Start pack`).
+    Primary,
     Accent,
+    /// Transparent quiet action button that elevates on hover.
+    Ghost,
     Danger,
     Pill {
+        selected: bool,
+    },
+    /// Segment inside a recessed [`segmented_frame`] control.
+    #[allow(dead_code)]
+    Segment {
         selected: bool,
     },
     Custom {
@@ -727,11 +895,16 @@ impl egui::Widget for AnimatedButton<'_> {
                 f32::INFINITY,
                 egui::TextStyle::Button,
             );
+            let stroke = if stroke_w > 0.0 && border_col != Color32::TRANSPARENT {
+                Stroke::new(stroke_w, border_col)
+            } else {
+                Stroke::NONE
+            };
             ui.painter().rect(
                 rect,
                 self.corner_radius,
                 fill,
-                Stroke::new(stroke_w, border_col),
+                stroke,
                 egui::StrokeKind::Inside,
             );
             let text_pos = rect.center() - galley.size() * 0.5;
@@ -761,6 +934,7 @@ fn resolve_button_colors(
         rest_border,
         hover_border,
         base_stroke,
+        hover_stroke_bump,
     ) = match variant {
         ButtonVariant::Standard => (
             palette.bg_card_elevated,
@@ -769,8 +943,20 @@ fn resolve_button_colors(
             palette.text_primary,
             palette.text_primary,
             palette.border_subtle,
-            palette.accent_bright,
+            palette.border,
             1.0,
+            0.25,
+        ),
+        ButtonVariant::Primary => (
+            palette.accent,
+            palette.accent_hover,
+            palette.accent.lerp_to_gamma(palette.bg_canvas, 0.16),
+            palette.accent_text,
+            palette.accent_text,
+            Color32::TRANSPARENT,
+            Color32::TRANSPARENT,
+            0.0,
+            0.0,
         ),
         ButtonVariant::Accent => (
             palette.accent_soft_bg,
@@ -783,6 +969,18 @@ fn resolve_button_colors(
             palette.border,
             palette.accent_bright,
             1.0,
+            0.35,
+        ),
+        ButtonVariant::Ghost => (
+            Color32::TRANSPARENT,
+            palette.bg_hover,
+            palette.bg_card_elevated,
+            palette.text_secondary,
+            palette.text_primary,
+            Color32::TRANSPARENT,
+            palette.border_subtle,
+            0.0,
+            1.0,
         ),
         ButtonVariant::Danger => (
             palette.badge_err_bg,
@@ -793,6 +991,7 @@ fn resolve_button_colors(
             palette.danger,
             palette.danger,
             1.0,
+            0.35,
         ),
         ButtonVariant::Pill { selected: true } => (
             palette.accent_soft_bg,
@@ -802,9 +1001,10 @@ fn resolve_button_colors(
                 .lerp_to_gamma(palette.bg_canvas, 0.25),
             palette.accent_soft,
             palette.accent_soft,
-            palette.accent,
+            palette.border,
             palette.accent_bright,
             1.0,
+            0.25,
         ),
         ButtonVariant::Pill { selected: false } => (
             palette.bg_card_elevated,
@@ -813,8 +1013,42 @@ fn resolve_button_colors(
             palette.text_secondary,
             palette.text_primary,
             palette.border_subtle,
-            palette.accent_bright,
+            palette.border,
             1.0,
+            0.25,
+        ),
+        ButtonVariant::Segment { selected: true } => {
+            let raised = if palette.is_dark {
+                palette.bg_card_elevated
+            } else {
+                palette.bg_card
+            };
+            (
+                raised,
+                raised,
+                raised,
+                palette.text_primary,
+                palette.text_primary,
+                palette.border_subtle,
+                palette.border_subtle,
+                1.0,
+                0.0,
+            )
+        }
+        ButtonVariant::Segment { selected: false } => (
+            Color32::TRANSPARENT,
+            palette.bg_hover,
+            if palette.is_dark {
+                palette.bg_card_elevated
+            } else {
+                palette.bg_card
+            },
+            palette.text_muted,
+            palette.text_primary,
+            Color32::TRANSPARENT,
+            Color32::TRANSPARENT,
+            0.0,
+            0.0,
         ),
         ButtonVariant::Custom {
             fill,
@@ -834,13 +1068,24 @@ fn resolve_button_colors(
             border,
             hover_border,
             base_stroke,
+            0.5,
         ),
     };
 
     if !enabled {
+        let disabled_fill = if rest_fill == Color32::TRANSPARENT {
+            Color32::TRANSPARENT
+        } else {
+            palette.bg_card.lerp_to_gamma(rest_fill, 0.70)
+        };
+        let disabled_border = if rest_border == Color32::TRANSPARENT {
+            Color32::TRANSPARENT
+        } else {
+            palette.border_hairline
+        };
         return (
-            palette.bg_card.lerp_to_gamma(rest_fill, 0.65),
-            palette.bg_card.lerp_to_gamma(rest_border, 0.55),
+            disabled_fill,
+            disabled_border,
             base_stroke,
             palette.text_muted,
         );
@@ -848,12 +1093,12 @@ fn resolve_button_colors(
 
     let mut fill = rest_fill.lerp_to_gamma(hover_fill, t);
     let mut border = rest_border.lerp_to_gamma(hover_border, t);
-    let mut stroke_w = base_stroke + 0.5 * t;
+    let mut stroke_w = base_stroke + hover_stroke_bump * t;
     let text = rest_text.lerp_to_gamma(hover_text, t);
     if pressed {
         fill = active_fill;
         border = hover_border;
-        stroke_w = base_stroke + 0.5;
+        stroke_w = base_stroke + hover_stroke_bump;
     }
     (fill, border, stroke_w, text)
 }
@@ -876,13 +1121,31 @@ pub fn animated_small_button<'a>(
     AnimatedButton::new(text, ButtonVariant::Standard, palette).small()
 }
 
-/// Primary accent animated button.
+/// Solid primary call-to-action animated button.
+#[must_use]
+pub fn animated_primary_button<'a>(
+    text: impl Into<egui::RichText>,
+    palette: &'a ThemePalette,
+) -> AnimatedButton<'a> {
+    AnimatedButton::new(text, ButtonVariant::Primary, palette)
+}
+
+/// Tinted accent animated button.
 #[must_use]
 pub fn animated_accent_button<'a>(
     text: impl Into<egui::RichText>,
     palette: &'a ThemePalette,
 ) -> AnimatedButton<'a> {
     AnimatedButton::new(text, ButtonVariant::Accent, palette)
+}
+
+/// Quiet ghost animated button (transparent at rest, elevates on hover).
+#[must_use]
+pub fn animated_ghost_button<'a>(
+    text: impl Into<egui::RichText>,
+    palette: &'a ThemePalette,
+) -> AnimatedButton<'a> {
+    AnimatedButton::new(text, ButtonVariant::Ghost, palette)
 }
 
 /// Destructive/cancel animated button.
@@ -902,6 +1165,17 @@ pub fn animated_pill_button<'a>(
     palette: &'a ThemePalette,
 ) -> AnimatedButton<'a> {
     AnimatedButton::new(text, ButtonVariant::Pill { selected }, palette)
+}
+
+/// Segmented-control option button intended for use inside [`segmented_frame`].
+#[allow(dead_code)]
+#[must_use]
+pub fn animated_segment_button<'a>(
+    text: impl Into<egui::RichText>,
+    selected: bool,
+    palette: &'a ThemePalette,
+) -> AnimatedButton<'a> {
+    AnimatedButton::new(text, ButtonVariant::Segment { selected }, palette)
 }
 
 #[cfg(test)]
@@ -1096,6 +1370,111 @@ mod tests {
             assert_eq!(fid.family, egui::FontFamily::Monospace);
             assert_eq!(fid.size, expected_size);
         }
+    }
+
+    #[test]
+    fn for_dark_overlay_always_returns_dark_high_contrast_palette_for_all_themes() {
+        for theme in ThemeId::ALL {
+            let palette = theme.palette();
+            assert_eq!(palette.source_theme, theme);
+            let overlay = palette.for_dark_overlay();
+            assert!(overlay.is_dark, "{theme:?} overlay palette must be dark");
+            if theme.is_dark() {
+                assert_eq!(overlay, palette);
+            } else {
+                assert_eq!(overlay, theme.toggled_dark_light().palette());
+            }
+            let text_lum = relative_luma(overlay.text_primary);
+            let card_lum = relative_luma(overlay.bg_card);
+            assert!(
+                text_lum - card_lum > 0.65,
+                "overlay palette for {theme:?} lacks dark-surface legibility: text={text_lum:.2} card={card_lum:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn primary_button_accent_text_has_strong_contrast_against_accent() {
+        for theme in ThemeId::ALL {
+            let p = theme.palette();
+            let ratio = wcag_contrast_ratio(p.accent_text, p.accent);
+            assert!(
+                ratio >= 3.5,
+                "primary button contrast too low in {theme:?}: {ratio:.2}:1 (accent={:?}, accent_text={:?})",
+                p.accent,
+                p.accent_text
+            );
+            let (fill, _border, _stroke_w, fg) =
+                resolve_button_colors(ButtonVariant::Primary, &p, true, false, 0.0);
+            assert_eq!(fill, p.accent);
+            assert_eq!(fg, p.accent_text);
+        }
+    }
+
+    #[test]
+    fn toggle_switch_and_segmented_primitives_render_deterministically() {
+        for theme in [ThemeId::EmeraldDark, ThemeId::EmeraldLight] {
+            let palette = theme.palette();
+            let render_once = || {
+                let ctx = egui::Context::default();
+                apply_nyxia_theme(&ctx, &palette, true);
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 120.0))),
+                    time: Some(0.0),
+                    ..Default::default()
+                };
+                let mut enabled = true;
+                let mut disabled = false;
+                let mut shapes_count = 0usize;
+                let mut out = ctx.run_pass(raw, |ctx| {
+                    ctx.root_ui(|ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let r1 = toggle_switch(ui, &mut enabled, &palette);
+                            let r2 = toggle_switch(ui, &mut disabled, &palette);
+                            assert_eq!(r1.rect.size(), Vec2::new(36.0, 20.0));
+                            assert_eq!(r2.rect.size(), Vec2::new(36.0, 20.0));
+                            segmented_frame(&palette).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let _ = ui.add(animated_segment_button("Dark", true, &palette));
+                                    let _ =
+                                        ui.add(animated_segment_button("Light", false, &palette));
+                                });
+                            });
+                            let _ = ui.add(animated_primary_button("Launch", &palette));
+                            let _ = ui.add(animated_ghost_button("Cancel", &palette));
+                        });
+                    });
+                });
+                out.textures_delta.clear();
+                shapes_count += out.shapes.len();
+                assert!(shapes_count > 0);
+                format!("{:?}", out.shapes)
+            };
+            assert_eq!(
+                render_once(),
+                render_once(),
+                "primitives must be deterministic for {theme:?}"
+            );
+        }
+    }
+
+    fn wcag_contrast_ratio(a: Color32, b: Color32) -> f32 {
+        let la = wcag_relative_luminance(a);
+        let lb = wcag_relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn wcag_relative_luminance(c: Color32) -> f32 {
+        fn lin(ch: u8) -> f32 {
+            let s = f32::from(ch) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
     }
 
     fn relative_luma(c: Color32) -> f32 {
