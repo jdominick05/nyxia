@@ -2,17 +2,17 @@
 pub fn validate_https_url(url: &str) -> Result<&str, String> {
     let rest = url
         .strip_prefix("https://")
-        .ok_or_else(|| "Only https:// URLs are permitted".to_string())?;
+        .ok_or_else(|| "Only https:// URLs are permitted.".to_string())?;
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     if host.is_empty() {
-        return Err("URL host must not be empty".to_string());
+        return Err("URL host must not be empty.".to_string());
     }
     for ch in url.chars() {
         if ch.is_ascii_control() || ch.is_whitespace() {
-            return Err("URL contains invalid control or whitespace characters".to_string());
+            return Err("URL contains invalid control or whitespace characters.".to_string());
         }
         if matches!(ch, '"' | '\'' | '`' | '\\') {
-            return Err(format!("URL contains disallowed character '{ch}'"));
+            return Err(format!("URL contains disallowed character '{ch}'."));
         }
     }
     Ok(url)

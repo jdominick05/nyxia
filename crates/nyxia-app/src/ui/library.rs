@@ -12,7 +12,7 @@ use crate::artwork::{self, DecodedArt};
 use crate::config::LibraryViewMode;
 use crate::jobs::ActiveJobState;
 use crate::library::{
-    self, EntryKind, LibraryEntry, LibraryKindFilter, VerifyStatus, format_iec_bytes,
+    self, EntryKind, LibraryEntry, LibraryKindFilter, VerifyStatus, format_count, format_iec_bytes,
 };
 use crate::theme::{self, ThemePalette};
 
@@ -48,7 +48,7 @@ impl NyxiaApp {
             return;
         }
         if let Some(dir) = rfd::FileDialog::new()
-            .set_title("Select Title Library Folder")
+            .set_title("Select title library folder")
             .pick_folder()
         {
             if !self.config.library_dirs.contains(&dir) {
@@ -64,8 +64,8 @@ impl NyxiaApp {
             return;
         }
         if let Some(file) = rfd::FileDialog::new()
-            .set_title("Select .szvd Virtual Disk")
-            .add_filter("SZVD Virtual Disk", &["szvd"])
+            .set_title("Select .szvd archive")
+            .add_filter(".szvd archive", &["szvd"])
             .pick_file()
         {
             if !self.config.library_files.contains(&file) {
@@ -81,7 +81,7 @@ impl NyxiaApp {
             return;
         }
         if let Some(file) = rfd::FileDialog::new()
-            .set_title(format!("Select Cover Art for {}", entry.display_name))
+            .set_title(format!("Select cover art for {}", entry.display_name))
             .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
             .pick_file()
         {
@@ -92,7 +92,7 @@ impl NyxiaApp {
                         Some(format!("Updated cover art for {}.", entry.display_name));
                 }
                 Err(err) => {
-                    self.art_feedback = Some(format!("Failed to set art: {err}"));
+                    self.art_feedback = Some(format!("Failed to set cover art: {err}"));
                 }
             }
         }
@@ -104,7 +104,7 @@ impl NyxiaApp {
         }
         if !self.config.allow_online_art {
             self.art_feedback =
-                Some("Online cover art fetch is disabled in Settings (Cover Art).".to_string());
+                Some("Online cover art fetch is disabled in Settings (Cover art).".to_string());
             return;
         }
         self.art_feedback = None;
@@ -120,14 +120,14 @@ impl NyxiaApp {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(
-                    RichText::new("Game Library")
+                    RichText::new("Game library")
                         .size(22.0)
                         .strong()
                         .color(palette.text_primary),
                 );
                 ui.label(
                     RichText::new(
-                        "Portable .szvd virtual disks, delta overlays, and loose title directories",
+                        "Portable .szvd archives, delta overlays, and loose title folders",
                     )
                     .size(12.0)
                     .color(palette.text_muted),
@@ -140,12 +140,12 @@ impl NyxiaApp {
                 {
                     self.rescan_library();
                 }
-                if ui.add(accent_button("Run D3D12 Demo", palette)).clicked() && !self.deterministic
+                if ui.add(accent_button("Run D3D12 demo", palette)).clicked() && !self.deterministic
                 {
                     self.start_homebrew_demo();
                 }
                 if ui
-                    .add(accent_button("Run 3D Temporal Demo", palette))
+                    .add(accent_button("Run 3D temporal demo", palette))
                     .clicked()
                     && !self.deterministic
                 {
@@ -166,13 +166,13 @@ impl NyxiaApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui
-                .add(theme::animated_button("Add Folder...", palette))
+                .add(theme::animated_button("Add folder...", palette))
                 .clicked()
             {
                 self.pick_and_add_library_folder();
             }
             if ui
-                .add(theme::animated_button("Add .szvd File...", palette))
+                .add(theme::animated_button("Add .szvd archive...", palette))
                 .clicked()
             {
                 self.pick_and_add_szvd_file();
@@ -185,7 +185,7 @@ impl NyxiaApp {
             if ui
                 .add_enabled(
                     !self.jobs.is_art_fetching() && missing_art_count > 0,
-                    theme::animated_button("Fetch Missing Art", palette),
+                    theme::animated_button("Fetch missing cover art", palette),
                 )
                 .clicked()
             {
@@ -334,7 +334,7 @@ impl NyxiaApp {
                             palette,
                             &mut self.new_dir_input,
                             165.0,
-                            "Paste folder or .szvd path",
+                            "Paste folder or .szvd path...",
                             false,
                         );
                     });
@@ -352,7 +352,7 @@ impl NyxiaApp {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Scanning Library")
+                            RichText::new("Scanning library")
                                 .size(12.5)
                                 .strong()
                                 .color(palette.text_primary),
@@ -391,7 +391,7 @@ impl NyxiaApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
-                                "Fetching art {} / {} — {}",
+                                "Fetching cover art {} / {} — {}",
                                 (art.done + 1).min(art.total),
                                 art.total,
                                 art.current_title
@@ -496,7 +496,7 @@ impl NyxiaApp {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Click \"Add Folder...\" or \"Add .szvd File...\", or drag-and-drop .szvd archives / folders into this window.",
+                            "Click \"Add folder...\" or \"Add .szvd archive...\", or drag and drop .szvd archives or folders into this window.",
                         )
                         .size(12.0)
                         .color(palette.text_muted),
@@ -625,14 +625,23 @@ impl NyxiaApp {
                                             let meta_summary = if entry.kind == EntryKind::LooseDir
                                             {
                                                 format!(
-                                                    "{} files · {} dirs",
-                                                    entry.file_count, entry.dir_count
+                                                    "{} · {}",
+                                                    format_count(entry.file_count, "file", "files"),
+                                                    format_count(
+                                                        entry.dir_count,
+                                                        "folder",
+                                                        "folders"
+                                                    )
                                                 )
                                             } else {
                                                 format!(
-                                                    "{} files · {} chunks ({} KiB)",
-                                                    entry.file_count,
-                                                    entry.chunk_count,
+                                                    "{} · {} ({} KiB)",
+                                                    format_count(entry.file_count, "file", "files"),
+                                                    format_count(
+                                                        entry.chunk_count,
+                                                        "chunk",
+                                                        "chunks"
+                                                    ),
                                                     entry.chunk_size / 1024
                                                 )
                                             };
@@ -655,9 +664,14 @@ impl NyxiaApp {
                                                             .map(ToString::to_string)
                                                     })
                                                     .collect();
+                                                let overlay_prefix = if names.len() == 1 {
+                                                    "Overlay"
+                                                } else {
+                                                    "Overlays"
+                                                };
                                                 ui.label(
                                                     RichText::new(format!(
-                                                        "Overlays: {}",
+                                                        "{overlay_prefix}: {}",
                                                         names.join(", ")
                                                     ))
                                                     .size(11.5)
@@ -746,7 +760,7 @@ impl NyxiaApp {
                                                     |ui| {
                                                         if ui
                                                             .add(theme::animated_small_button(
-                                                                "Set Art...",
+                                                                "Set art...",
                                                                 palette,
                                                             ))
                                                             .clicked()
@@ -757,7 +771,7 @@ impl NyxiaApp {
                                                             .add_enabled(
                                                                 !art_fetching,
                                                                 theme::animated_small_button(
-                                                                    RichText::new("Fetch Art")
+                                                                    RichText::new("Fetch art")
                                                                         .size(11.5),
                                                                     palette,
                                                                 ),
@@ -907,7 +921,7 @@ impl NyxiaApp {
                                                 .add_enabled(
                                                     !art_fetching,
                                                     theme::animated_small_button(
-                                                        "Fetch Art",
+                                                        "Fetch art",
                                                         palette,
                                                     ),
                                                 )
@@ -917,7 +931,7 @@ impl NyxiaApp {
                                             }
                                             if ui
                                                 .add(theme::animated_small_button(
-                                                    "Set Art...",
+                                                    "Set art...",
                                                     palette,
                                                 ))
                                                 .clicked()

@@ -1,4 +1,4 @@
-//! Library scanner for `.szvd` virtual disks, delta overlays, and loose directories.
+//! Library scanner for `.szvd` archives, delta overlays, and loose title folders.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -178,13 +178,20 @@ where
     let mut seen_paths = HashSet::new();
     let total_sources = dirs.len() + usize::from(!files.is_empty());
 
-    // 1. Scan explicitly added standalone `.szvd` files first.
+    // 1. Scan explicitly added standalone `.szvd` archives first.
     if !files.is_empty() {
         on_progress(LibraryScanProgress {
             dirs_done: 0,
             dirs_total: total_sources,
             entries_found: 0,
-            current_label: format!("Checking {} standalone .szvd file(s)...", files.len()),
+            current_label: format!(
+                "Checking {}...",
+                format_count(
+                    files.len() as u64,
+                    "standalone .szvd archive",
+                    "standalone .szvd archives"
+                )
+            ),
         });
         for file in files {
             let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.clone());
@@ -193,7 +200,7 @@ where
             }
             if !file.is_file() || !is_szvd_file(file) {
                 result.warnings.push(format!(
-                    "Skipped missing or non-.szvd file: {}",
+                    "Skipped missing or non-.szvd archive: {}",
                     file.display()
                 ));
                 continue;
@@ -395,7 +402,7 @@ fn inspect_szvd(path: &Path) -> Result<LibraryEntry, String> {
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or("Untitled Archive")
+        .unwrap_or("Untitled archive")
         .to_string();
 
     Ok(LibraryEntry {
@@ -434,7 +441,7 @@ fn inspect_loose_dir(path: &Path) -> LibraryEntry {
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or("Loose Directory")
+        .unwrap_or("Loose folder")
         .to_string();
 
     LibraryEntry {
@@ -479,6 +486,16 @@ fn walk_loose_stats(dir: &Path, bytes: &mut u64, files: &mut u64, dirs: &mut u64
                 *bytes = bytes.saturating_add(meta.len());
             }
         }
+    }
+}
+
+/// Format `count` with the grammatically matching `singular` or `plural` noun.
+#[must_use]
+pub(crate) fn format_count(count: u64, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
     }
 }
 
@@ -747,5 +764,12 @@ mod tests {
         assert_eq!(entries.len(), 3);
         assert!(entries[0].space_saved_pct() > 40.0);
         assert_eq!(entries[0].root_hash_prefix(), "8f3a91c0d4e2");
+    }
+
+    #[test]
+    fn format_count_uses_singular_only_for_one() {
+        assert_eq!(format_count(0, "file", "files"), "0 files");
+        assert_eq!(format_count(1, "file", "files"), "1 file");
+        assert_eq!(format_count(2, "file", "files"), "2 files");
     }
 }

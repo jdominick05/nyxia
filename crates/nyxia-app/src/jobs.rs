@@ -12,7 +12,7 @@ use nyxia_vfs::{
 
 use crate::artwork::{self, DecodedArt};
 use crate::library::{
-    LibraryEntry, LibraryScanProgress, ScanResult, encode_hex, format_iec_bytes,
+    LibraryEntry, LibraryScanProgress, ScanResult, encode_hex, format_count, format_iec_bytes,
     scan_library_sources_with_progress,
 };
 use crate::smoke::{self, SmokeReport, VulkanDeviceSummary};
@@ -34,9 +34,9 @@ impl JobKind {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Pack => "Pack Folder -> .szvd",
-            Self::Delta => "Create Delta Patch",
-            Self::Verify => "Verify .szvd Integrity",
+            Self::Pack => "Pack folder -> .szvd",
+            Self::Delta => "Create delta overlay",
+            Self::Verify => "Verify .szvd integrity",
         }
     }
 }
@@ -262,7 +262,7 @@ impl JobManager {
             && job.finished.is_none()
         {
             job.cancel_token.cancel();
-            job.status_message = "Cancelling after current chunk...".to_string();
+            job.status_message = "Canceling after current chunk...".to_string();
         }
     }
 
@@ -295,8 +295,8 @@ impl JobManager {
                     0.0
                 };
             Ok(format!(
-                "Packed {} files ({} -> {}, {:.1}% saved, root {}...)",
-                info.file_count,
+                "Packed {} ({} -> {}, {:.1}% saved, root {}...)",
+                format_count(info.file_count, "file", "files"),
                 format_iec_bytes(info.uncompressed_bytes),
                 format_iec_bytes(info.container_bytes),
                 saved,
@@ -329,10 +329,10 @@ impl JobManager {
                 },
             )?;
             Ok(format!(
-                "Delta created: {} files, {} whiteouts, {} parent refs ({})",
-                info.file_count,
-                info.whiteout_count,
-                info.parent_ref_chunks,
+                "Delta overlay created: {}, {}, {} ({})",
+                format_count(info.file_count, "file", "files"),
+                format_count(info.whiteout_count, "whiteout", "whiteouts"),
+                format_count(info.parent_ref_chunks, "parent ref", "parent refs"),
                 format_iec_bytes(info.container_bytes),
             ))
         });
@@ -369,9 +369,9 @@ impl JobManager {
                     })?
                 };
                 Ok(format!(
-                    "Verified {} files, {} chunks ({}), root {}",
-                    report.files_verified,
-                    report.chunks_verified,
+                    "Verified {}, {} ({}), root {}",
+                    format_count(report.files_verified, "file", "files"),
+                    format_count(report.chunks_verified, "chunk", "chunks"),
                     format_iec_bytes(report.bytes_verified),
                     &encode_hex(&report.root_hash)[..12],
                 ))
@@ -467,7 +467,7 @@ impl JobManager {
                 if cancel_token.is_cancelled() {
                     let _ = tx.send(AuxEvent::ArtBatchFinished {
                         summary: format!(
-                            "Art fetch cancelled ({fetched} updated, {} remaining).",
+                            "Cover art fetch canceled ({fetched} updated, {} remaining).",
                             total.saturating_sub(idx)
                         ),
                     });
@@ -562,7 +562,7 @@ impl JobManager {
                             job.status_message = match &completion {
                                 JobCompletion::Success(msg) => msg.clone(),
                                 JobCompletion::Cancelled => {
-                                    "Operation cancelled by user.".to_string()
+                                    "Operation canceled by user.".to_string()
                                 }
                                 JobCompletion::Error(err) => format!("Failed: {err}"),
                             };
@@ -686,7 +686,12 @@ fn update_metrics(job: &mut ActiveJobState) {
     };
 
     job.status_message = match snap.phase {
-        ProgressPhase::Scanning => format!("Scanning {} files...", snap.files_total),
+        ProgressPhase::Scanning => {
+            format!(
+                "Scanning {}...",
+                format_count(snap.files_total, "file", "files")
+            )
+        }
         ProgressPhase::Packing => format!(
             "Compressing chunk {} / {} ({} deduped, {} zero-skip)...",
             snap.chunks_done, snap.chunks_total, snap.dedup_chunks, snap.zero_chunks

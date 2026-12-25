@@ -15,7 +15,7 @@ impl NyxiaApp {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(
-                RichText::new(".szvd Archive & Delta Manager")
+                RichText::new(".szvd archive & delta manager")
                     .size(22.0)
                     .strong()
                     .color(palette.text_primary),
@@ -63,7 +63,7 @@ impl NyxiaApp {
                 if !det
                     && let Some(file) = rfd::FileDialog::new()
                         .set_title(title)
-                        .add_filter("SZVD Virtual Disk", &["szvd"])
+                        .add_filter(".szvd archive", &["szvd"])
                         .pick_file()
                 {
                     *buf = file.display().to_string();
@@ -73,7 +73,7 @@ impl NyxiaApp {
                 if !det
                     && let Some(file) = rfd::FileDialog::new()
                         .set_title(title)
-                        .add_filter("SZVD Virtual Disk", &["szvd"])
+                        .add_filter(".szvd archive", &["szvd"])
                         .save_file()
                 {
                     *buf = file.display().to_string();
@@ -85,12 +85,12 @@ impl NyxiaApp {
                     if packer_path_row(
                         ui,
                         palette,
-                        "Input Folder",
+                        "Input folder",
                         &mut self.pack_input_dir,
                         "./dumped_title_folder",
                         "Browse...",
                     ) {
-                        browse_dir(&mut self.pack_input_dir, "Select Input Title Folder");
+                        browse_dir(&mut self.pack_input_dir, "Select input title folder");
                     }
                     if packer_path_row(
                         ui,
@@ -98,9 +98,9 @@ impl NyxiaApp {
                         "Output .szvd",
                         &mut self.pack_output_szvd,
                         "./library/title.szvd",
-                        "Save As...",
+                        "Save as...",
                     ) {
-                        browse_save_szvd(&mut self.pack_output_szvd, "Save Output .szvd Archive");
+                        browse_save_szvd(&mut self.pack_output_szvd, "Save output .szvd archive");
                     }
                 }
                 PackerMode::Delta => {
@@ -112,27 +112,27 @@ impl NyxiaApp {
                         "./library/base.szvd",
                         "Browse...",
                     ) {
-                        browse_open_szvd(&mut self.delta_base_szvd, "Select Base .szvd Archive");
+                        browse_open_szvd(&mut self.delta_base_szvd, "Select base .szvd archive");
                     }
                     if packer_path_row(
                         ui,
                         palette,
-                        "Updated Folder",
+                        "Updated folder",
                         &mut self.delta_updated_dir,
                         "./updated_title_folder",
                         "Browse...",
                     ) {
-                        browse_dir(&mut self.delta_updated_dir, "Select Updated Title Folder");
+                        browse_dir(&mut self.delta_updated_dir, "Select updated title folder");
                     }
                     if packer_path_row(
                         ui,
                         palette,
-                        "Output Delta .szvd",
+                        "Output delta .szvd",
                         &mut self.delta_output_szvd,
                         "./library/update_delta.szvd",
-                        "Save As...",
+                        "Save as...",
                     ) {
-                        browse_save_szvd(&mut self.delta_output_szvd, "Save Delta .szvd Overlay");
+                        browse_save_szvd(&mut self.delta_output_szvd, "Save delta .szvd overlay");
                     }
                 }
                 PackerMode::Verify => {
@@ -144,7 +144,10 @@ impl NyxiaApp {
                         "./library/title.szvd",
                         "Browse...",
                     ) {
-                        browse_open_szvd(&mut self.verify_target_szvd, "Select .szvd to Verify");
+                        browse_open_szvd(
+                            &mut self.verify_target_szvd,
+                            "Select .szvd archive to verify",
+                        );
                     }
                     if packer_path_row(
                         ui,
@@ -154,7 +157,7 @@ impl NyxiaApp {
                         "Required only when verifying a delta overlay",
                         "Browse...",
                     ) {
-                        browse_open_szvd(&mut self.verify_base_szvd, "Select Base .szvd for Delta");
+                        browse_open_szvd(&mut self.verify_base_szvd, "Select base .szvd archive");
                     }
                 }
             }
@@ -163,7 +166,7 @@ impl NyxiaApp {
 
             if self.packer_mode != PackerMode::Verify {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Chunk Size:").color(palette.text_secondary));
+                    ui.label(RichText::new("Chunk size:").color(palette.text_secondary));
                     for kib in [64u32, 128, 256] {
                         let active = self.packer_chunk_kib == kib;
                         if ui
@@ -178,7 +181,7 @@ impl NyxiaApp {
                     }
 
                     ui.add_space(14.0);
-                    ui.label(RichText::new("Zstd Level:").color(palette.text_secondary));
+                    ui.label(RichText::new("Zstd level:").color(palette.text_secondary));
                     for (label, lvl) in [("Fast 1", 1), ("Balanced 3", 3), ("Compact 6", 6)] {
                         let active = self.packer_zstd_level == lvl;
                         if ui.add(toggle_pill_button(label, active, palette)).clicked() {
@@ -192,7 +195,7 @@ impl NyxiaApp {
             }
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Worker Threads:").color(palette.text_secondary));
+                ui.label(RichText::new("Worker threads:").color(palette.text_secondary));
                 ui.add(
                     egui::DragValue::new(&mut self.packer_threads)
                         .range(1..=nyxia_vfs::MAX_THREADS)
@@ -200,7 +203,7 @@ impl NyxiaApp {
                 );
                 ui.add_space(14.0);
                 if self.packer_mode != PackerMode::Verify {
-                    ui.checkbox(&mut self.packer_align_4k, "4 KiB Align Physical Chunks")
+                    ui.checkbox(&mut self.packer_align_4k, "Align physical chunks to 4 KiB")
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
 
@@ -213,9 +216,9 @@ impl NyxiaApp {
                     }
 
                     let start_label = match self.packer_mode {
-                        PackerMode::Pack => "Start Pack",
-                        PackerMode::Delta => "Create Delta",
-                        PackerMode::Verify => "Start Verify",
+                        PackerMode::Pack => "Start pack",
+                        PackerMode::Delta => "Create delta",
+                        PackerMode::Verify => "Start verify",
                     };
                     if ui
                         .add_enabled(!is_running, accent_button(start_label, palette))
@@ -248,7 +251,7 @@ impl NyxiaApp {
                 );
                 ui.label(
                     RichText::new(
-                        "Choose an input folder and output .szvd above, then click Start Pack to stream, deduplicate, and compress chunks with live MB/s and ETA.",
+                        "Choose an input folder and output .szvd archive above, then click \"Start pack\" to stream, deduplicate, and compress chunks with live throughput and ETA.",
                     )
                     .size(12.0)
                     .color(palette.text_muted),
@@ -275,8 +278,10 @@ impl NyxiaApp {
                 let input = self.pack_input_dir.trim();
                 let output = self.pack_output_szvd.trim();
                 if input.is_empty() || output.is_empty() {
-                    self.packer_validation_err =
-                        Some("Provide both Input Folder and Output .szvd path.".to_string());
+                    self.packer_validation_err = Some(
+                        "Provide both an input folder and an output .szvd archive path."
+                            .to_string(),
+                    );
                     return;
                 }
                 self.jobs
@@ -288,7 +293,8 @@ impl NyxiaApp {
                 let output = self.delta_output_szvd.trim();
                 if base.is_empty() || updated.is_empty() || output.is_empty() {
                     self.packer_validation_err = Some(
-                        "Provide Base .szvd, Updated Folder, and Output Delta .szvd.".to_string(),
+                        "Provide a base .szvd archive, an updated folder, and an output delta .szvd path."
+                            .to_string(),
                     );
                     return;
                 }
@@ -303,7 +309,7 @@ impl NyxiaApp {
                 let target = self.verify_target_szvd.trim();
                 if target.is_empty() {
                     self.packer_validation_err =
-                        Some("Provide a Target .szvd path to verify.".to_string());
+                        Some("Provide a target .szvd archive path to verify.".to_string());
                     return;
                 }
                 let base = self.verify_base_szvd.trim();

@@ -50,7 +50,7 @@ pub enum Tab {
     Settings,
 }
 
-/// Active operation mode inside the `.szvd` Packer & Delta Manager tab.
+/// Active operation mode inside the `.szvd` packer tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackerMode {
     Pack,
@@ -62,8 +62,8 @@ impl PackerMode {
     #[must_use]
     const fn label(self) -> &'static str {
         match self {
-            Self::Pack => "Pack Folder -> .szvd",
-            Self::Delta => "Create Delta Patch",
+            Self::Pack => "Pack folder -> .szvd",
+            Self::Delta => "Create delta overlay",
             Self::Verify => "Verify .szvd",
         }
     }
