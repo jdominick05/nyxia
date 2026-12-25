@@ -10,7 +10,8 @@ use nyxia_d3d12::NativeOverlayLayer;
 
 use crate::game_window::CompilationPillState;
 use crate::overlay::{
-    compilation_pill_detail_lines, format_pill_rate_suffix, indeterminate_sweep_span,
+    compilation_pill_detail_lines, format_elapsed_mm_ss, format_pill_rate_suffix,
+    indeterminate_sweep_span,
 };
 use crate::perf_hud::{
     FrameTimeHistory, PerfHudFormattedContent, PerfHudSnapshot, PerfHudValueTone, PerfOverlayLevel,
@@ -28,6 +29,11 @@ const GLYPH_ADVANCE: u32 = 6;
 const HUD_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 /// Minimum interval between compilation pill animation/fade ticks (~20 Hz).
 const PILL_UPDATE_INTERVAL: Duration = Duration::from_millis(50);
+/// Minimum elapsed guest `Present` stall duration before the compilation pill shifts into calm
+/// warm-amber stall feedback (`MM:SS` elapsed clock + reassurance sub-line).
+const COMPILATION_PILL_STALL_FEEDBACK_THRESHOLD: Duration = Duration::from_secs(3);
+/// Calm Concept B warm amber used for stall feedback and warning telemetry values.
+const AMBER_WARN: [u8; 4] = [245, 158, 11, 255];
 
 /// Compute an integer physical-pixel UI scale factor from the swapchain's physical pixel extent.
 #[must_use]
@@ -166,6 +172,56 @@ fn rgb_a(color: Color32, alpha: u8) -> [u8; 4] {
 }
 
 #[inline]
+fn with_scaled_alpha(color: [u8; 4], coverage: f32) -> [u8; 4] {
+    [
+        color[0],
+        color[1],
+        color[2],
+        ((color[3] as f32) * coverage.clamp(0.0, 1.0))
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Exact Euclidean signed distance from point `(px, py)` to an axis-aligned rounded box centered
+/// at `(cx, cy)` with half-extents `(half_w, half_h)` and corner `radius`.
+///
+/// Negative inside, `0.0` on the boundary, positive outside.
+#[inline]
+fn sdf_rounded_box(
+    px: f32,
+    py: f32,
+    cx: f32,
+    cy: f32,
+    half_w: f32,
+    half_h: f32,
+    radius: f32,
+) -> f32 {
+    let r = radius.clamp(0.0, half_w.min(half_h).max(0.0));
+    let qx = (px - cx).abs() - (half_w - r);
+    let qy = (py - cy).abs() - (half_h - r);
+    let outside = qx.max(0.0).hypot(qy.max(0.0));
+    let inside = qx.max(qy).min(0.0);
+    outside + inside - r
+}
+
+/// Exact Euclidean distance from point `(px, py)` to line segment `(ax, ay)-(bx, by)`.
+#[inline]
+fn sdf_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 1e-6 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (pax - bax * h).hypot(pay - bay * h)
+}
+
+#[inline]
 fn blend_straight_over(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
     let sa = src[3] as f32 / 255.0;
     if sa <= 0.0 {
@@ -241,118 +297,365 @@ impl RgbaCanvas {
         }
     }
 
+    /// Fill the entire canvas with an analytically SDF-antialiased rounded card and uniform
+    /// inset border ring. Translucent hairline borders are composited over `fill` so the perimeter
+    /// retains full card opacity with a crisp luminous rim.
     fn fill_rounded_card(&mut self, radius: u32, border_px: u32, fill: [u8; 4], border: [u8; 4]) {
         let w = self.width as i32;
         let h = self.height as i32;
-        let r = (radius as i32).min(w / 2).min(h / 2).max(0);
-        let bw = (border_px as i32).max(1);
-        let r_sq = r * r;
-        let inner_r = (r - bw).max(0);
-        let inner_r_sq = inner_r * inner_r;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let half_w = self.width as f32 * 0.5;
+        let half_h = self.height as f32 * 0.5;
+        let r = (radius as f32).min(half_w).min(half_h).max(0.0);
+        let bw = (border_px as f32).max(0.0);
+        let ring = blend_straight_over(fill, border);
+
+        let fa = fill[3] as f32 / 255.0;
+        let ra = ring[3] as f32 / 255.0;
 
         for py in 0..h {
+            let cy_p = py as f32 + 0.5;
             for px in 0..w {
-                let dx = if px < r {
-                    r - 1 - px
-                } else if px >= w - r {
-                    px - (w - r)
-                } else {
-                    0
-                };
-                let dy = if py < r {
-                    r - 1 - py
-                } else if py >= h - r {
-                    py - (h - r)
-                } else {
-                    0
-                };
-                let dist_sq = dx * dx + dy * dy;
-                if r > 0 && dist_sq > r_sq {
+                let cx_p = px as f32 + 0.5;
+                let d = sdf_rounded_box(cx_p, cy_p, half_w, half_h, half_w, half_h, r);
+                let cov_out = (0.5 - d).clamp(0.0, 1.0);
+                if cov_out <= 0.0 {
                     continue;
                 }
-                let on_edge = px < bw || py < bw || px >= w - bw || py >= h - bw;
-                let in_corner_ring = r > 0 && dx > 0 && dy > 0 && dist_sq >= inner_r_sq;
-                let color = if on_edge || in_corner_ring {
-                    border
-                } else {
-                    fill
+                let cov_in = (0.5 - (d + bw)).clamp(0.0, 1.0);
+                let w_in = cov_in;
+                let w_ring = (cov_out - cov_in).max(0.0);
+                let out_a = fa * w_in + ra * w_ring;
+                if out_a <= 0.0 {
+                    continue;
+                }
+                let mix = |fc: u8, rc: u8| -> u8 {
+                    let premul = (fc as f32) * fa * w_in + (rc as f32) * ra * w_ring;
+                    (premul / out_a).round().clamp(0.0, 255.0) as u8
                 };
+                let color = [
+                    mix(fill[0], ring[0]),
+                    mix(fill[1], ring[1]),
+                    mix(fill[2], ring[2]),
+                    (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+                ];
                 let idx = ((py as u32 * self.width + px as u32) * 4) as usize;
                 self.pixels[idx..idx + 4].copy_from_slice(&color);
             }
         }
     }
 
+    /// Fill a rounded rectangle with smooth analytical SDF corner antialiasing.
     fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: [u8; 4]) {
         if w <= 0 || h <= 0 || color[3] == 0 {
             return;
         }
-        let r = radius.min(w / 2).min(h / 2).max(0);
-        let r_sq = r * r;
-        for ly in 0..h {
-            for lx in 0..w {
-                let dx = if lx < r {
-                    r - 1 - lx
-                } else if lx >= w - r {
-                    lx - (w - r)
-                } else {
-                    0
-                };
-                let dy = if ly < r {
-                    r - 1 - ly
-                } else if ly >= h - r {
-                    ly - (h - r)
-                } else {
-                    0
-                };
-                if r > 0 && dx * dx + dy * dy > r_sq {
-                    continue;
+        let half_w = w as f32 * 0.5;
+        let half_h = h as f32 * 0.5;
+        let cx = x as f32 + half_w;
+        let cy = y as f32 + half_h;
+        let r = (radius.max(0) as f32).min(half_w).min(half_h);
+
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width as i32);
+        let y1 = (y + h).min(self.height as i32);
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let d = sdf_rounded_box(px as f32 + 0.5, fy, cx, cy, half_w, half_h, r);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, with_scaled_alpha(color, cov));
                 }
-                self.blend_pixel(x + lx, y + ly, color);
             }
         }
     }
 
-    fn fill_circle(&mut self, cx: i32, cy: i32, radius: i32, color: [u8; 4]) {
-        if radius <= 0 || color[3] == 0 {
+    /// Stroke an inset rounded rectangle perimeter with smooth analytical SDF antialiasing.
+    fn stroke_rounded_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: f32,
+        border_px: f32,
+        color: [u8; 4],
+    ) {
+        if w <= 0 || h <= 0 || border_px <= 0.0 || color[3] == 0 {
             return;
         }
-        let r_sq = radius * radius;
-        for dy in -radius..=radius {
-            for dx in -radius..=radius {
-                if dx * dx + dy * dy <= r_sq {
-                    self.blend_pixel(cx + dx, cy + dy, color);
+        let half_w = w as f32 * 0.5;
+        let half_h = h as f32 * 0.5;
+        let cx = x as f32 + half_w;
+        let cy = y as f32 + half_h;
+        let r = radius.clamp(0.0, half_w.min(half_h));
+
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width as i32);
+        let y1 = (y + h).min(self.height as i32);
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let d = sdf_rounded_box(px as f32 + 0.5, fy, cx, cy, half_w, half_h, r);
+                let cov_out = (0.5 - d).clamp(0.0, 1.0);
+                if cov_out <= 0.0 {
+                    continue;
+                }
+                let cov_in = (0.5 - (d + border_px)).clamp(0.0, 1.0);
+                let ring_cov = (cov_out - cov_in).max(0.0);
+                if ring_cov > 0.0 {
+                    self.blend_pixel(px, py, with_scaled_alpha(color, ring_cov));
                 }
             }
         }
     }
 
-    fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, thickness: i32, color: [u8; 4]) {
-        let dx = (x1 - x0).abs();
-        let dy = -(y1 - y0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        let mut x = x0;
-        let mut y = y0;
-        let half = (thickness - 1).max(0) / 2;
-        loop {
-            for oy in -half..=(thickness - 1 - half).max(0) {
-                for ox in -half..=(thickness - 1 - half).max(0) {
-                    self.blend_pixel(x + ox, y + oy, color);
+    /// Fill a circle with smooth analytical radial SDF antialiasing.
+    fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: [u8; 4]) {
+        if radius <= 0.0 || color[3] == 0 {
+            return;
+        }
+        let x0 = ((cx - radius - 1.5).floor() as i32).max(0);
+        let y0 = ((cy - radius - 1.5).floor() as i32).max(0);
+        let x1 = ((cx + radius + 1.5).ceil() as i32).min(self.width as i32);
+        let y1 = ((cy + radius + 1.5).ceil() as i32).min(self.height as i32);
+        for py in y0..y1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in x0..x1 {
+                let dist = (px as f32 + 0.5 - cx).hypot(dy);
+                let cov = (0.5 - (dist - radius)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, with_scaled_alpha(color, cov));
                 }
             }
-            if x == x1 && y == y1 {
-                break;
+        }
+    }
+
+    /// Paint a crisp antialiased status dot surrounded by a soft quadratic radial glow halo.
+    fn fill_glow_dot(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        core_r: f32,
+        halo_r: f32,
+        core_color: [u8; 4],
+        halo_alpha: u8,
+    ) {
+        if halo_r > core_r && halo_alpha > 0 {
+            let x0 = ((cx - halo_r - 1.0).floor() as i32).max(0);
+            let y0 = ((cy - halo_r - 1.0).floor() as i32).max(0);
+            let x1 = ((cx + halo_r + 1.0).ceil() as i32).min(self.width as i32);
+            let y1 = ((cy + halo_r + 1.0).ceil() as i32).min(self.height as i32);
+            let halo_base = [core_color[0], core_color[1], core_color[2], halo_alpha];
+            for py in y0..y1 {
+                let dy = py as f32 + 0.5 - cy;
+                for px in x0..x1 {
+                    let dist = (px as f32 + 0.5 - cx).hypot(dy);
+                    if dist >= halo_r {
+                        continue;
+                    }
+                    let t = (1.0 - dist / halo_r).clamp(0.0, 1.0);
+                    let falloff = t * t;
+                    if falloff > 0.0 {
+                        self.blend_pixel(px, py, with_scaled_alpha(halo_base, falloff));
+                    }
+                }
             }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x += sx;
+        }
+        self.fill_circle(cx, cy, core_r, core_color);
+    }
+
+    /// Draw a capsule SDF antialiased line segment between `(x0, y0)` and `(x1, y1)`.
+    #[allow(dead_code)]
+    fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [u8; 4]) {
+        if thickness <= 0.0 || color[3] == 0 {
+            return;
+        }
+        let half_t = (thickness * 0.5).max(0.5);
+        let pad = half_t + 1.5;
+        let min_x = (x0.min(x1) - pad).floor().max(0.0) as i32;
+        let max_x = (x0.max(x1) + pad).ceil().min(self.width as f32) as i32;
+        let min_y = (y0.min(y1) - pad).floor().max(0.0) as i32;
+        let max_y = (y0.max(y1) + pad).ceil().min(self.height as f32) as i32;
+        for py in min_y..max_y {
+            let fy = py as f32 + 0.5;
+            for px in min_x..max_x {
+                let d = sdf_segment(px as f32 + 0.5, fy, x0, y0, x1, y1) - half_t;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, with_scaled_alpha(color, cov));
+                }
             }
-            if e2 <= dx {
-                err += dx;
-                y += sy;
+        }
+    }
+
+    /// Draw a smooth translucent vertical gradient area fill beneath a monotonic-X sparkline
+    /// polyline and composite an exact capsule-SDF antialiased curve on top, clipped cleanly
+    /// inside the rounded sparkline well.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_sparkline_curve(
+        &mut self,
+        well_x: i32,
+        well_y: i32,
+        well_w: i32,
+        well_h: i32,
+        well_r: f32,
+        points: &[(f32, f32)],
+        thickness: f32,
+        stroke: [u8; 4],
+    ) {
+        if points.len() < 2 || well_w <= 2 || well_h <= 2 || stroke[3] == 0 {
+            return;
+        }
+        let half_t = (thickness * 0.5).max(0.5);
+        let pad = half_t + 1.5;
+        let well_hw = well_w as f32 * 0.5;
+        let well_hh = well_h as f32 * 0.5;
+        let well_cx = well_x as f32 + well_hw;
+        let well_cy = well_y as f32 + well_hh;
+        let well_bottom = (well_y + well_h - 1) as f32;
+
+        let x_start = (points[0].0 - pad).floor().max(well_x as f32).max(0.0) as i32;
+        let x_end = (points[points.len() - 1].0 + pad)
+            .ceil()
+            .min((well_x + well_w) as f32)
+            .min(self.width as f32) as i32;
+        let y_start = well_y.max(0);
+        let y_end = (well_y + well_h).min(self.height as i32);
+
+        let mut seg_cursor = 0usize;
+        let last_seg = points.len() - 2;
+
+        for px in x_start..x_end {
+            let fx = px as f32 + 0.5;
+            while seg_cursor < last_seg && points[seg_cursor + 1].0 < fx - pad {
+                seg_cursor += 1;
+            }
+            // Interpolate curve Y at `fx` when inside the plotted X range for area fill.
+            let curve_y = if fx >= points[0].0 && fx <= points[points.len() - 1].0 {
+                let mut idx = seg_cursor;
+                while idx < last_seg && points[idx + 1].0 < fx {
+                    idx += 1;
+                }
+                let (ax, ay) = points[idx];
+                let (bx, by) = points[idx + 1];
+                let t = if (bx - ax).abs() > 1e-4 {
+                    ((fx - ax) / (bx - ax)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                Some(ay + (by - ay) * t)
+            } else {
+                None
+            };
+
+            let mut seg_end = seg_cursor;
+            while seg_end < last_seg && points[seg_end + 1].0 <= fx + pad {
+                seg_end += 1;
+            }
+            let seg_end_inc = (seg_end + 1).min(last_seg);
+
+            for py in y_start..y_end {
+                let fy = py as f32 + 0.5;
+                let well_d = sdf_rounded_box(fx, fy, well_cx, well_cy, well_hw, well_hh, well_r);
+                let well_cov = (0.5 - well_d).clamp(0.0, 1.0);
+                if well_cov <= 0.0 {
+                    continue;
+                }
+
+                // Subtle vertical translucent area fill tapering from alpha 44 at the curve to 0 at bottom.
+                if let Some(cy_curve) = curve_y
+                    && fy > cy_curve
+                    && well_bottom > cy_curve
+                {
+                    let frac = ((well_bottom - fy) / (well_bottom - cy_curve)).clamp(0.0, 1.0);
+                    let area_a = (44.0 * frac * frac * well_cov).round().clamp(0.0, 255.0) as u8;
+                    if area_a > 0 {
+                        self.blend_pixel(px, py, [stroke[0], stroke[1], stroke[2], area_a]);
+                    }
+                }
+
+                // Exact minimum capsule distance across overlapping segments avoids vertex over-blending.
+                let mut min_d = f32::INFINITY;
+                for i in seg_cursor..=seg_end_inc {
+                    let (ax, ay) = points[i];
+                    let (bx, by) = points[i + 1];
+                    let d = sdf_segment(fx, fy, ax, ay, bx, by);
+                    if d < min_d {
+                        min_d = d;
+                    }
+                }
+                let stroke_cov = (0.5 - (min_d - half_t)).clamp(0.0, 1.0) * well_cov;
+                if stroke_cov > 0.0 {
+                    self.blend_pixel(px, py, with_scaled_alpha(stroke, stroke_cov));
+                }
+            }
+        }
+    }
+
+    /// Draw a sleek Concept B sweeping shimmer bar cleanly clipped inside a rounded track.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shimmer_track(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: f32,
+        track_color: [u8; 4],
+        fill_color: [u8; 4],
+        sweep_start: f32,
+        sweep_end: f32,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let half_w = w as f32 * 0.5;
+        let half_h = h as f32 * 0.5;
+        let cx = x as f32 + half_w;
+        let cy = y as f32 + half_h;
+        let r = radius.clamp(0.0, half_w.min(half_h));
+
+        let s = sweep_start.clamp(0.0, 1.0);
+        let e = sweep_end.clamp(s, 1.0);
+        let seg_x0 = x as f32 + w as f32 * s;
+        let seg_x1 = x as f32 + w as f32 * e;
+        let seg_w = (seg_x1 - seg_x0).max(1.0);
+        let seg_cx = (seg_x0 + seg_x1) * 0.5;
+        let seg_hw = seg_w * 0.5;
+
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width as i32);
+        let y1 = (y + h).min(self.height as i32);
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let track_d = sdf_rounded_box(fx, fy, cx, cy, half_w, half_h, r);
+                let track_cov = (0.5 - track_d).clamp(0.0, 1.0);
+                if track_cov <= 0.0 {
+                    continue;
+                }
+                if track_color[3] > 0 {
+                    self.blend_pixel(px, py, with_scaled_alpha(track_color, track_cov));
+                }
+                if fill_color[3] > 0 && seg_x1 > seg_x0 {
+                    let seg_d = sdf_rounded_box(fx, fy, seg_cx, cy, seg_hw, half_h, r);
+                    let seg_cov = (0.5 - seg_d).clamp(0.0, 1.0) * track_cov;
+                    if seg_cov > 0.0 {
+                        // Gentle edge taper along the sweeping shimmer so ends feel silky.
+                        let u = ((fx - seg_x0) / seg_w).clamp(0.0, 1.0);
+                        let edge = (u * 5.0).min((1.0 - u) * 5.0).clamp(0.0, 1.0);
+                        let shimmer = 0.45 + 0.55 * edge;
+                        self.blend_pixel(px, py, with_scaled_alpha(fill_color, seg_cov * shimmer));
+                    }
+                }
             }
         }
     }
@@ -370,6 +673,35 @@ impl RgbaCanvas {
                         let px = cursor_x + (col_idx as i32) * s;
                         let py = y + (row_idx as i32) * s;
                         self.fill_rect(px, py, s, s, color);
+                    }
+                }
+            }
+            cursor_x += adv;
+        }
+    }
+
+    /// Draw primary Tier-1 text with crisp horizontal faux-bold overdraw (`+1px` at `0.55` alpha)
+    /// while preserving exact cell advance and descender bounds.
+    fn draw_text_bold(&mut self, x: i32, y: i32, text: &str, scale: u32, color: [u8; 4]) {
+        let s = scale.max(1) as i32;
+        let adv = (GLYPH_ADVANCE * scale.max(1)) as i32;
+        let overdraw = with_scaled_alpha(color, 0.55);
+        let mut cursor_x = x;
+        for ch in text.chars() {
+            let bitmap =
+                glyph_bitmap(ch).unwrap_or([0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F, 0x00]);
+            for (row_idx, &bits) in bitmap.iter().enumerate() {
+                let py = y + (row_idx as i32) * s;
+                for col_idx in 0..GLYPH_W {
+                    let mask = 1 << (GLYPH_W - 1 - col_idx);
+                    if (bits & mask) != 0 {
+                        let px = cursor_x + (col_idx as i32) * s;
+                        self.fill_rect(px, py, s, s, color);
+                        let next_lit =
+                            col_idx + 1 < GLYPH_W && (bits & (1 << (GLYPH_W - 2 - col_idx))) != 0;
+                        if !next_lit {
+                            self.fill_rect(px + s, py, 1, s, overdraw);
+                        }
                     }
                 }
             }
@@ -437,33 +769,112 @@ pub(crate) fn rasterize_perf_hud_layer(
     if level == PerfOverlayLevel::Off || surface_w == 0 || surface_h == 0 {
         return None;
     }
+    let dark = palette.for_dark_overlay();
     let content = format_perf_hud_content(level, snap);
     let scale = overlay_pixel_scale(surface_w, surface_h);
-    let pad_x = 8 * scale;
-    let pad_y = 6 * scale;
-    let margin = 10 * scale;
-    let line_h = (GLYPH_H + 3) * scale;
+    let corner_r = 6 * scale;
+    let border_px = if scale >= 3 { 2 } else { 1 };
+    let margin = 12 * scale;
+
+    let bg = [12, 14, 18, 224];
+    let border = [255, 255, 255, 28];
+    let divider = [255, 255, 255, 24];
+    let label_color = [152, 163, 180, 255];
+    let muted_color = [118, 130, 148, 255];
+    let value_color = [238, 243, 248, 255];
+    let accent = rgb_a(dark.accent_bright, 255);
+    let warn = AMBER_WARN;
+    let tone_color = |tone: PerfHudValueTone| match tone {
+        PerfHudValueTone::Normal => value_color,
+        PerfHudValueTone::Muted => label_color,
+        PerfHudValueTone::Warn => warn,
+    };
+
+    let fps_str = content.header_fps.trim();
+    let ms_str = content.header_ms.trim();
+
+    // Compact Minimal pill: tight sleek horizontal hug around `dot + 60.0 FPS · 16.67 ms`.
+    if level == PerfOverlayLevel::Minimal {
+        let pad_x = 10 * scale;
+        let pad_y = 6 * scale;
+        let dot_d = 6 * scale;
+        let dot_gap = 6 * scale;
+        let sep_gap = 6 * scale;
+        let sep_w = measure_text_px("·", scale);
+
+        let inner_w = dot_d
+            + dot_gap
+            + measure_text_px(fps_str, scale)
+            + sep_gap
+            + sep_w
+            + sep_gap
+            + measure_text_px(ms_str, scale);
+        let inner_h = GLYPH_H * scale;
+        let desired_w = inner_w + pad_x * 2;
+        let desired_h = inner_h + pad_y * 2;
+
+        let pos_x = margin.min(surface_w.saturating_sub(1));
+        let pos_y = margin.min(surface_h.saturating_sub(1));
+        let card_w = desired_w.min(surface_w.saturating_sub(pos_x).max(1));
+        let card_h = desired_h.min(surface_h.saturating_sub(pos_y).max(1));
+
+        let mut canvas = RgbaCanvas::new(card_w, card_h);
+        canvas.fill_rounded_card(corner_r, border_px, bg, border);
+
+        let left_x = pad_x as i32;
+        let cur_y = pad_y as i32;
+        let dot_color = if snap.frame_time_ms > 33.33 {
+            warn
+        } else {
+            accent
+        };
+        let dot_cx = left_x as f32 + (dot_d as f32) * 0.5;
+        let dot_cy = cur_y as f32 + ((7 * scale) as f32) * 0.5;
+        canvas.fill_glow_dot(
+            dot_cx,
+            dot_cy,
+            (2.4 * scale as f32).max(1.5),
+            (5.2 * scale as f32).max(3.0),
+            dot_color,
+            78,
+        );
+
+        let fps_x = left_x + (dot_d + dot_gap) as i32;
+        canvas.draw_text_bold(fps_x, cur_y, fps_str, scale, accent);
+        let sep_x = fps_x + measure_text_px(fps_str, scale) as i32 + sep_gap as i32;
+        canvas.draw_text(sep_x, cur_y + scale as i32, "·", scale, muted_color);
+        let ms_x = sep_x + sep_w as i32 + sep_gap as i32;
+        canvas.draw_text(ms_x, cur_y, ms_str, scale, value_color);
+
+        return Some(canvas.into_layer(pos_x as i32, pos_y as i32, generation));
+    }
+
+    // Detailed & Developer tiers
+    let pad_x = 10 * scale;
+    let pad_y = 8 * scale;
+    let line_h = (GLYPH_H + 4) * scale;
     let header_h = (GLYPH_H + 4) * scale;
     let key_val_gap = 12 * scale;
-    let spark_h = 28 * scale;
+    let spark_h = 32 * scale;
 
-    // Measure required inner width from the formatted rows.
-    let header_w = measure_text_px(&content.header_fps, scale)
-        + 10 * scale
-        + measure_text_px(&content.header_ms, scale);
+    let low_header_val = content
+        .one_percent_low
+        .as_ref()
+        .map(|row| (row.value.trim_end_matches(" FPS").trim(), row.tone));
+
+    let mut header_w = measure_text_px(fps_str, scale) + 8 * scale + measure_text_px(ms_str, scale);
+    if let Some((low_val, _)) = low_header_val {
+        header_w += 10 * scale + measure_text_px("1%L ", scale) + measure_text_px(low_val, scale);
+    }
     let mut inner_w = match level {
-        PerfOverlayLevel::Minimal => header_w.max(118 * scale),
-        PerfOverlayLevel::Detailed => header_w.max(210 * scale),
-        PerfOverlayLevel::Developer => header_w.max(250 * scale),
-        PerfOverlayLevel::Off => 0,
+        PerfOverlayLevel::Detailed => header_w.max(216 * scale),
+        PerfOverlayLevel::Developer => header_w.max(256 * scale),
+        PerfOverlayLevel::Minimal | PerfOverlayLevel::Off => header_w,
     };
     let mut measure_row = |key: &str, val: &str| {
         let w = measure_text_px(key, scale) + key_val_gap + measure_text_px(val, scale);
         inner_w = inner_w.max(w);
     };
-    if let Some(row) = &content.one_percent_low {
-        measure_row(row.key, &row.value);
-    }
     for row in &content.detailed_rows {
         measure_row(row.key, &row.value);
     }
@@ -473,18 +884,17 @@ pub(crate) fn rasterize_perf_hud_layer(
 
     // Compute exact height.
     let mut inner_h = header_h;
-    if level != PerfOverlayLevel::Minimal {
-        inner_h += 2 * scale; // small gap after header
-        if content.one_percent_low.is_some() {
-            inner_h += line_h;
-        }
-        inner_h += spark_h + 4 * scale;
-        inner_h += (content.detailed_rows.len() as u32) * line_h;
+    inner_h += 3 * scale; // breathing room below compact header
+    inner_h += spark_h + 6 * scale; // sparkline well + bottom spacing
+    if !content.detailed_rows.is_empty() {
+        inner_h += (content.detailed_rows.len() as u32) * line_h - 4 * scale;
     }
     if level == PerfOverlayLevel::Developer {
-        inner_h += 6 * scale; // separator + spacing
-        inner_h += line_h; // DEVELOPER heading
-        inner_h += (content.developer_rows.len() as u32) * line_h;
+        inner_h += 11 * scale; // top gap + hairline divider + bottom gap
+        inner_h += line_h; // DEVELOPER micro-heading
+        if !content.developer_rows.is_empty() {
+            inner_h += (content.developer_rows.len() as u32) * line_h - 4 * scale;
+        }
     }
 
     let desired_w = inner_w + pad_x * 2;
@@ -498,103 +908,168 @@ pub(crate) fn rasterize_perf_hud_layer(
     let card_w = desired_w.min(max_w);
     let card_h = desired_h.min(max_h);
 
-    let bg = [8, 11, 16, 205];
-    let border = rgb_a(palette.border_subtle, 180);
-    let label_color = [165, 178, 196, 255];
-    let value_color = [238, 243, 248, 255];
-    let accent = rgb_a(palette.accent_bright, 255);
-    let warn = [245, 184, 65, 255];
-    let tone_color = |tone: PerfHudValueTone| match tone {
-        PerfHudValueTone::Normal => value_color,
-        PerfHudValueTone::Muted => label_color,
-        PerfHudValueTone::Warn => warn,
-    };
-
     let mut canvas = RgbaCanvas::new(card_w, card_h);
-    canvas.fill_rounded_card(4 * scale, scale.min(2), bg, border);
+    canvas.fill_rounded_card(corner_r, border_px, bg, border);
 
     let left_x = pad_x as i32;
     let right_x = (card_w.saturating_sub(pad_x)) as i32;
     let mut cur_y = pad_y as i32;
 
-    // Minimal header (shared across all active tiers)
-    canvas.draw_text(left_x, cur_y, &content.header_fps, scale, accent);
-    let ms_x = left_x + measure_text_px(&content.header_fps, scale) as i32 + (10 * scale) as i32;
-    canvas.draw_text(ms_x, cur_y, &content.header_ms, scale, value_color);
-    cur_y += header_h as i32;
-
-    if level != PerfOverlayLevel::Minimal {
-        cur_y += (2 * scale) as i32;
-        if let Some(row) = &content.one_percent_low {
-            canvas.draw_text(left_x, cur_y, row.key, scale, label_color);
-            canvas.draw_text_right_aligned(right_x, cur_y, &row.value, scale, tone_color(row.tone));
-            cur_y += line_h as i32;
+    // Compact header: bold FPS + crisp ms + right-aligned 1% low
+    canvas.draw_text_bold(left_x, cur_y, fps_str, scale, accent);
+    let ms_x = left_x + measure_text_px(fps_str, scale) as i32 + (8 * scale) as i32;
+    canvas.draw_text(ms_x, cur_y, ms_str, scale, value_color);
+    if let Some((low_val, low_tone)) = low_header_val {
+        let low_val_w = measure_text_px(low_val, scale) as i32;
+        let low_prefix = "1%L ";
+        let low_prefix_w = measure_text_px(low_prefix, scale) as i32;
+        let low_start_x = right_x - low_val_w - low_prefix_w;
+        let ms_end_x = ms_x + measure_text_px(ms_str, scale) as i32;
+        let gap = low_start_x - ms_end_x;
+        if gap >= (8 * scale) as i32 && gap <= (20 * scale) as i32 {
+            let sep_x = ms_end_x + gap / 2;
+            canvas.fill_rect(
+                sep_x,
+                cur_y + scale as i32,
+                border_px as i32,
+                (6 * scale) as i32,
+                [255, 255, 255, 36],
+            );
         }
+        canvas.draw_text(low_start_x, cur_y, low_prefix, scale, muted_color);
+        canvas.draw_text_right_aligned(right_x, cur_y, low_val, scale, tone_color(low_tone));
+    }
+    cur_y += (header_h + 3 * scale) as i32;
 
-        // Frametime sparkline box
-        let spark_w = (right_x - left_x).max(1);
-        let spark_h_i = spark_h as i32;
-        canvas.fill_rounded_rect(
+    // Antialiased frametime sparkline well with translucent gradient fill, capsule stroke,
+    // dashed 16.67ms / 33.33ms guides, and right-edge micro labels.
+    let spark_w = (right_x - left_x).max(1);
+    let spark_h_i = spark_h as i32;
+    let well_r = (3 * scale) as i32;
+    canvas.fill_rounded_rect(left_x, cur_y, spark_w, spark_h_i, well_r, [15, 19, 27, 232]);
+
+    let samples = history.samples_vec();
+    let max_ms = samples
+        .iter()
+        .copied()
+        .fold(33.33_f32, f32::max)
+        .clamp(20.0, 120.0);
+
+    let label_scale = if scale >= 3 { 2 } else { 1 };
+    let micro_label_w = measure_text_px("33.3", label_scale) as i32;
+    let label_pad_r = (4 * scale) as i32;
+    let show_micro_labels = spark_w >= micro_label_w + (36 * scale) as i32
+        && spark_h_i >= (GLYPH_H * label_scale + 6) as i32;
+    let plot_right_x = if show_micro_labels {
+        right_x - micro_label_w - label_pad_r - (4 * scale) as i32
+    } else {
+        right_x - (2 * scale) as i32
+    };
+    let plot_left_x = left_x + (2 * scale) as i32;
+
+    let usable_top = cur_y as f32 + (4 * scale) as f32;
+    let usable_bot = (cur_y + spark_h_i) as f32 - (4 * scale) as f32;
+    let usable_h = (usable_bot - usable_top).max(1.0);
+    let ms_to_y = |ms: f32| -> f32 { usable_bot - (ms / max_ms).clamp(0.0, 1.0) * usable_h };
+
+    let gy_16 = ms_to_y(16.67).round() as i32;
+    let gy_33 = ms_to_y(33.33).round() as i32;
+
+    // Subtle dashed horizontal guide lines at 16.67ms and 33.33ms.
+    let guide_color = [148, 163, 184, 52];
+    let dash_len = (3 * scale).max(2) as i32;
+    let dash_step = dash_len * 2;
+    let guide_h = border_px as i32;
+    for gy in [gy_16, gy_33] {
+        if gy <= cur_y || gy >= cur_y + spark_h_i - 1 {
+            continue;
+        }
+        let mut gx = plot_left_x;
+        while gx < plot_right_x {
+            let seg = dash_len.min(plot_right_x - gx);
+            canvas.fill_rect(gx, gy, seg, guide_h, guide_color);
+            gx += dash_step;
+        }
+    }
+
+    // Right-edge micro labels ("16.7" and "33.3") when height allows without overlap.
+    if show_micro_labels {
+        let label_h = (GLYPH_H * label_scale) as i32;
+        let label_min_y = cur_y + 2;
+        let label_max_y = cur_y + spark_h_i - label_h - 1;
+        let y_for = |gy: i32| (gy - (7 * label_scale) as i32 / 2).clamp(label_min_y, label_max_y);
+        let ly_16 = y_for(gy_16);
+        let ly_33 = y_for(gy_33);
+        let label_right = right_x - label_pad_r;
+        let can_show_both = (ly_16 - ly_33).abs() >= label_h + 1;
+
+        canvas.draw_text_right_aligned(label_right, ly_16, "16.7", label_scale, accent);
+        if can_show_both {
+            canvas.draw_text_right_aligned(label_right, ly_33, "33.3", label_scale, muted_color);
+        }
+    }
+
+    // Smooth translucent gradient fill + capsule SDF sparkline curve.
+    let plot_w = (plot_right_x - plot_left_x).max(0);
+    if samples.len() >= 2 && plot_w >= 4 {
+        let stroke = if history.latest_ms() > 33.33 {
+            warn
+        } else {
+            accent
+        };
+        let step_x = plot_w as f32 / (samples.len() - 1) as f32;
+        let mut pts = Vec::with_capacity(samples.len());
+        for (i, &ms) in samples.iter().enumerate() {
+            let px = plot_left_x as f32 + (i as f32) * step_x;
+            let py = ms_to_y(ms);
+            pts.push((px, py));
+        }
+        let stroke_thickness = (1.15 * scale as f32).clamp(1.2, 2.8);
+        canvas.draw_sparkline_curve(
             left_x,
             cur_y,
             spark_w,
             spark_h_i,
-            (2 * scale) as i32,
-            [16, 20, 28, 220],
+            well_r as f32,
+            &pts,
+            stroke_thickness,
+            stroke,
         );
+    }
 
-        let samples = history.samples_vec();
-        let max_ms = samples
-            .iter()
-            .copied()
-            .fold(33.33_f32, f32::max)
-            .clamp(20.0, 120.0);
-        let guide_color = [120, 132, 150, 75];
-        for target_ms in [16.67_f32, 33.33_f32] {
-            let t = (target_ms / max_ms).clamp(0.0, 1.0);
-            let gy = cur_y + spark_h_i - 2 - (t * (spark_h_i - 4).max(1) as f32).round() as i32;
-            canvas.fill_rect(left_x + 1, gy, (spark_w - 2).max(0), 1, guide_color);
-        }
-        if samples.len() >= 2 && spark_w >= 4 {
-            let stroke = if history.latest_ms() > 33.33 {
-                warn
-            } else {
-                accent
-            };
-            let step_x = (spark_w - 2) as f32 / (samples.len() - 1) as f32;
-            let usable_h = (spark_h_i - 4).max(1) as f32;
-            let mut prev: Option<(i32, i32)> = None;
-            for (i, &ms) in samples.iter().enumerate() {
-                let norm = (ms / max_ms).clamp(0.0, 1.0);
-                let px = left_x + 1 + ((i as f32) * step_x).round() as i32;
-                let py = cur_y + spark_h_i - 2 - (norm * usable_h).round() as i32;
-                if let Some((px0, py0)) = prev {
-                    canvas.draw_line(px0, py0, px, py, scale.min(2) as i32, stroke);
-                }
-                prev = Some((px, py));
-            }
-        }
-        // Subtle 1px sparkline border
-        let sp_border = [90, 100, 120, 100];
-        canvas.fill_rect(left_x, cur_y, spark_w, 1, sp_border);
-        canvas.fill_rect(left_x, cur_y + spark_h_i - 1, spark_w, 1, sp_border);
-        canvas.fill_rect(left_x, cur_y, 1, spark_h_i, sp_border);
-        canvas.fill_rect(left_x + spark_w - 1, cur_y, 1, spark_h_i, sp_border);
+    // Crisp SDF antialiased hairline border around the sparkline well.
+    canvas.stroke_rounded_rect(
+        left_x,
+        cur_y,
+        spark_w,
+        spark_h_i,
+        well_r as f32,
+        border_px as f32,
+        [255, 255, 255, 20],
+    );
 
-        cur_y += spark_h_i + (4 * scale) as i32;
+    cur_y += spark_h_i + (6 * scale) as i32;
 
-        for row in &content.detailed_rows {
-            canvas.draw_text(left_x, cur_y, row.key, scale, label_color);
-            canvas.draw_text_right_aligned(right_x, cur_y, &row.value, scale, tone_color(row.tone));
-            cur_y += line_h as i32;
-        }
+    for row in &content.detailed_rows {
+        canvas.draw_text(left_x, cur_y, row.key, scale, label_color);
+        canvas.draw_text_right_aligned(right_x, cur_y, &row.value, scale, tone_color(row.tone));
+        cur_y += line_h as i32;
     }
 
     if level == PerfOverlayLevel::Developer {
-        cur_y += (2 * scale) as i32;
-        canvas.fill_rect(left_x, cur_y, (right_x - left_x).max(0), 1, border);
-        cur_y += (4 * scale) as i32;
-        canvas.draw_text(left_x, cur_y, "DEVELOPER", scale, label_color);
+        if !content.detailed_rows.is_empty() {
+            cur_y -= (4 * scale) as i32;
+        }
+        cur_y += (5 * scale) as i32;
+        canvas.fill_rect(
+            left_x,
+            cur_y,
+            (right_x - left_x).max(0),
+            border_px as i32,
+            divider,
+        );
+        cur_y += (6 * scale) as i32;
+        canvas.draw_text(left_x, cur_y, "DEVELOPER", scale, muted_color);
         cur_y += line_h as i32;
         for row in &content.developer_rows {
             canvas.draw_text(left_x, cur_y, row.key, scale, label_color);
@@ -609,15 +1084,18 @@ pub(crate) fn rasterize_perf_hud_layer(
 /// Rasterize the calm bottom-left shader compilation pill into a straight-alpha RGBA8
 /// [`NativeOverlayLayer`] sized and positioned in swapchain physical pixels.
 ///
-/// Mirrors `overlay::render_compilation_pill`: dark-slate translucent card, `"Compiling shaders…"`
-/// headline, optional rolling rate suffix while active, burst-gated detail lines (`in_burst > 0`),
-/// smooth moving indeterminate sweep bar, and `fade_alpha`.
+/// Mirrors `overlay::render_compilation_pill`: matte obsidian translucent card with a quiet
+/// hairline border, bold `"Compiling shaders…"` headline, optional right-aligned rolling rate
+/// suffix while active (or calm warm-amber `MM:SS` elapsed clock + reassurance sub-line during
+/// `>= 3s` guest `Present` stalls), burst-gated detail lines (`in_burst > 0`), sleek bottom-edge
+/// indeterminate shimmer track, and `fade_alpha`.
 ///
 /// Returns `None` when `fade_alpha <= 0.0` (or non-finite) or the swapchain surface is empty.
 #[must_use]
 pub(crate) fn rasterize_compilation_pill_layer(
     palette: &ThemePalette,
     pill: &CompilationPillState,
+    frame_stall: Option<Duration>,
     time_secs: f64,
     surface_w: u32,
     surface_h: u32,
@@ -631,41 +1109,73 @@ pub(crate) fn rasterize_compilation_pill_layer(
         return None;
     }
 
+    let dark = palette.for_dark_overlay();
     let scale = overlay_pixel_scale(surface_w, surface_h);
-    let pad_x = 10 * scale;
-    let pad_y = 6 * scale;
+    let corner_r = 6 * scale;
+    let border_px = if scale >= 3 { 2 } else { 1 };
+    let pad_x = 12 * scale;
+    let pad_top = 8 * scale;
+    let pad_bottom = 11 * scale;
     let margin = 12 * scale;
-    let line_h = (GLYPH_H + 3) * scale;
+    let line_h = (GLYPH_H + 4) * scale;
     let dot_d = 6 * scale;
-    let dot_gap = 5 * scale;
-    let bar_h = (3 * scale).max(2);
-    let bar_gap = 4 * scale;
+    let dot_gap = 6 * scale;
+    let text_indent = dot_d + dot_gap;
+    let bar_h = (2 * scale).max(2);
 
-    let headline = "Compiling shaders…";
-    let rate_suffix = if pill.active {
-        format_pill_rate_suffix(pill.psos_per_sec)
+    let stalled_dur = if pill.active {
+        frame_stall.filter(|&d| d >= COMPILATION_PILL_STALL_FEEDBACK_THRESHOLD)
     } else {
         None
     };
+    let is_stalled = stalled_dur.is_some();
+
+    let headline = "Compiling shaders…";
+    let rate_text = if pill.active {
+        format_pill_rate_suffix(pill.psos_per_sec)
+            .map(|r| r.trim_start_matches("· ").trim().to_string())
+    } else {
+        None
+    };
+    let right_badge: Option<(String, [u8; 4])> = if let Some(rate) = rate_text {
+        let color = if is_stalled {
+            AMBER_WARN
+        } else {
+            rgb_a(dark.accent_bright, 255)
+        };
+        Some((rate, color))
+    } else {
+        stalled_dur.map(|d| (format_elapsed_mm_ss(d), AMBER_WARN))
+    };
+
     let details = compilation_pill_detail_lines(
         pill.psos_prepared_in_burst,
         pill.psos_prepared_total,
         pill.created_in_burst,
         pill.total_created,
     );
+    let stall_note = is_stalled.then_some("Large shader in progress…");
 
-    let mut header_w = dot_d + dot_gap + measure_text_px(headline, scale);
-    if let Some(ref rate) = rate_suffix {
-        header_w += 6 * scale + measure_text_px(rate, scale);
+    let mut header_w = text_indent + measure_text_px(headline, scale);
+    if let Some((ref badge, _)) = right_badge {
+        header_w += 10 * scale + measure_text_px(badge, scale);
     }
-    let mut inner_w = header_w.max(200 * scale);
+    let mut inner_w = header_w.max(220 * scale);
     for line in &details {
-        inner_w = inner_w.max(measure_text_px(line, scale));
+        inner_w = inner_w.max(text_indent + measure_text_px(line, scale));
+    }
+    if let Some(note) = stall_note {
+        inner_w = inner_w.max(text_indent + measure_text_px(note, scale));
     }
 
-    let inner_h = line_h + (details.len() as u32) * line_h + bar_gap + bar_h;
+    let sub_lines = details.len() as u32 + u32::from(stall_note.is_some());
+    let inner_h = if sub_lines == 0 {
+        GLYPH_H * scale
+    } else {
+        line_h + sub_lines * line_h - 4 * scale
+    };
     let desired_w = inner_w + pad_x * 2;
-    let desired_h = inner_h + pad_y * 2;
+    let desired_h = inner_h + pad_top + pad_bottom;
 
     // Anchor bottom-left with margin, clamped inside tiny viewports.
     let pos_x = margin.min(surface_w.saturating_sub(1));
@@ -674,61 +1184,79 @@ pub(crate) fn rasterize_compilation_pill_layer(
     let card_h = desired_h.min(surface_h.max(1));
     let pos_y = surface_h.saturating_sub(card_h.saturating_add(margin));
 
-    let fill = [12, 16, 22, 208];
-    let border = rgb_a(palette.accent, 255);
-    let headline_color = [238, 243, 248, 255];
-    let detail_color = [156, 168, 186, 255];
-    let bar_track = [156, 168, 186, 48];
-    let bar_fill = rgb_a(palette.accent, 255);
-    let pulse = 0.55 + 0.45 * (0.5 + 0.5 * (time_secs * 5.0).sin()) as f32;
-    let dot_alpha = (255.0 * pulse).round().clamp(0.0, 255.0) as u8;
-    let dot_color = rgb_a(palette.accent_bright, dot_alpha);
-    let rate_color = rgb_a(palette.accent_bright, 255);
+    let fill = [13, 15, 19, 230];
+    let border = [255, 255, 255, 32];
+    let headline_color = [242, 246, 250, 255];
+    let detail_color = [154, 166, 184, 255];
+    let stall_note_color = [218, 192, 148, 255];
+    let bar_track = [255, 255, 255, 20];
+    let accent_rgb = if is_stalled {
+        AMBER_WARN
+    } else {
+        rgb_a(dark.accent_bright, 255)
+    };
+    let bar_fill = if is_stalled {
+        AMBER_WARN
+    } else {
+        rgb_a(dark.accent, 255)
+    };
+
+    let pulse = 0.60 + 0.40 * (0.5 + 0.5 * (time_secs * 4.5).sin()) as f32;
+    let dot_alpha = (255.0 * (0.76 + 0.24 * pulse)).round().clamp(0.0, 255.0) as u8;
+    let halo_alpha = (96.0 * pulse).round().clamp(0.0, 255.0) as u8;
+    let dot_color = [accent_rgb[0], accent_rgb[1], accent_rgb[2], dot_alpha];
 
     let mut canvas = RgbaCanvas::new(card_w, card_h);
-    canvas.fill_rounded_card(5 * scale, scale.min(2), fill, border);
+    canvas.fill_rounded_card(corner_r, border_px, fill, border);
 
     let left_x = pad_x as i32;
-    let mut cur_y = pad_y as i32;
+    let right_x = (card_w.saturating_sub(pad_x)) as i32;
+    let mut cur_y = pad_top as i32;
 
-    // Pulsing accent dot + headline + optional rate suffix
-    let dot_r = ((dot_d as i32) / 2).max(1);
-    let dot_cx = left_x + dot_r;
-    let dot_cy = cur_y + ((GLYPH_H * scale) as i32) / 2;
-    canvas.fill_circle(dot_cx, dot_cy, dot_r, dot_color);
+    // Pulsing AA glow dot optically centered against cap height (rows 0..=6)
+    let dot_cx = left_x as f32 + (dot_d as f32) * 0.5;
+    let dot_cy = cur_y as f32 + ((7 * scale) as f32) * 0.5;
+    canvas.fill_glow_dot(
+        dot_cx,
+        dot_cy,
+        (2.5 * scale as f32).max(1.5),
+        (5.6 * scale as f32).max(3.2),
+        dot_color,
+        halo_alpha,
+    );
 
-    let text_x = left_x + (dot_d + dot_gap) as i32;
-    canvas.draw_text(text_x, cur_y, headline, scale, headline_color);
-    if let Some(ref rate) = rate_suffix {
-        let rate_x = text_x + measure_text_px(headline, scale) as i32 + (6 * scale) as i32;
-        canvas.draw_text(rate_x, cur_y, rate, scale, rate_color);
+    let text_x = left_x + text_indent as i32;
+    canvas.draw_text_bold(text_x, cur_y, headline, scale, headline_color);
+    if let Some((ref badge, badge_color)) = right_badge {
+        canvas.draw_text_right_aligned(right_x, cur_y, badge, scale, badge_color);
     }
     cur_y += line_h as i32;
 
     for line in &details {
-        canvas.draw_text(left_x, cur_y, line, scale, detail_color);
+        canvas.draw_text(text_x, cur_y, line, scale, detail_color);
         cur_y += line_h as i32;
     }
-
-    // Indeterminate sweeping progress bar
-    cur_y += bar_gap as i32;
-    let bar_w = (card_w.saturating_sub(pad_x * 2)).max(1) as i32;
-    let bar_r = ((bar_h as i32) / 2).max(1);
-    canvas.fill_rounded_rect(left_x, cur_y, bar_w, bar_h as i32, bar_r, bar_track);
-    let (s, e) = indeterminate_sweep_span(time_secs, 0.34);
-    let fill_x0 = (bar_w as f32 * s.clamp(0.0, 1.0)).round() as i32;
-    let fill_x1 = (bar_w as f32 * e.clamp(s.clamp(0.0, 1.0), 1.0)).round() as i32;
-    let fill_w = (fill_x1 - fill_x0).max(1).min(bar_w - fill_x0);
-    if fill_w > 0 {
-        canvas.fill_rounded_rect(
-            left_x + fill_x0,
-            cur_y,
-            fill_w,
-            bar_h as i32,
-            bar_r,
-            bar_fill,
-        );
+    if let Some(note) = stall_note {
+        canvas.draw_text(text_x, cur_y, note, scale, stall_note_color);
     }
+
+    // Concept B `2px * scale` bottom-edge sweeping shimmer track inset cleanly inside the corners.
+    let bar_inset_x = corner_r.min(card_w / 3);
+    let bar_w = card_w.saturating_sub(bar_inset_x * 2).max(1) as i32;
+    let bar_y = card_h.saturating_sub(border_px + bar_h) as i32;
+    let bar_r = (bar_h as f32 * 0.5).max(1.0);
+    let (s, e) = indeterminate_sweep_span(time_secs, 0.34);
+    canvas.draw_shimmer_track(
+        bar_inset_x as i32,
+        bar_y,
+        bar_w,
+        bar_h as i32,
+        bar_r,
+        bar_track,
+        bar_fill,
+        s,
+        e,
+    );
 
     canvas.scale_all_alpha(alpha);
     Some(canvas.into_layer(pos_x as i32, pos_y as i32, generation))
@@ -752,15 +1280,17 @@ struct PillCacheKey {
     psos_prepared_total: u64,
     active: bool,
     rate_tenths: Option<u32>,
+    stall_secs: Option<u64>,
     fade_alpha_u8: u8,
     sweep_step: u32,
 }
 
 fn palette_signature(palette: &ThemePalette) -> (u32, u32) {
+    let dark = palette.for_dark_overlay();
     let pack = |c: Color32| u32::from_le_bytes([c.r(), c.g(), c.b(), c.a()]);
     (
-        pack(palette.accent) ^ pack(palette.accent_bright).rotate_left(13),
-        pack(palette.border_subtle),
+        pack(dark.accent) ^ pack(dark.accent_bright).rotate_left(13),
+        pack(dark.border_subtle),
     )
 }
 
@@ -807,6 +1337,7 @@ impl NativeOverlayManager {
         history: &FrameTimeHistory,
         perf_snap: Option<&PerfHudSnapshot>,
         pill: Option<&CompilationPillState>,
+        frame_stall: Option<Duration>,
     ) -> Option<Vec<NativeOverlayLayer>> {
         let pal_sig = palette_signature(palette);
         let mut layers = Vec::with_capacity(2);
@@ -875,6 +1406,13 @@ impl NativeOverlayManager {
             } else {
                 None
             };
+            let stall_secs = if pill_state.active {
+                frame_stall
+                    .filter(|&d| d >= COMPILATION_PILL_STALL_FEEDBACK_THRESHOLD)
+                    .map(|d| d.as_secs())
+            } else {
+                None
+            };
             let key = PillCacheKey {
                 surface: (surface_w, surface_h),
                 palette_sig: pal_sig,
@@ -884,6 +1422,7 @@ impl NativeOverlayManager {
                 psos_prepared_total: pill_state.psos_prepared_total,
                 active: pill_state.active,
                 rate_tenths,
+                stall_secs,
                 fade_alpha_u8: (pill_state.fade_alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
                 sweep_step,
             };
@@ -892,6 +1431,7 @@ impl NativeOverlayManager {
                     || prev.palette_sig != key.palette_sig
                     || prev.created_in_burst != key.created_in_burst
                     || prev.psos_prepared_in_burst != key.psos_prepared_in_burst
+                    || prev.stall_secs.is_some() != key.stall_secs.is_some()
             });
             let throttle_due = self
                 .last_pill_raster_at
@@ -900,7 +1440,13 @@ impl NativeOverlayManager {
             if self.pill_cache.is_none() || structural_change || (content_changed && throttle_due) {
                 let generation = self.alloc_generation();
                 self.pill_cache = rasterize_compilation_pill_layer(
-                    palette, pill_state, time_secs, surface_w, surface_h, generation,
+                    palette,
+                    pill_state,
+                    frame_stall,
+                    time_secs,
+                    surface_w,
+                    surface_h,
+                    generation,
                 );
                 self.pill_key = Some(key);
                 self.last_pill_raster_at = Some(now);
@@ -1127,7 +1673,7 @@ mod tests {
             assert!(hud.y as u32 + hud.height <= h);
             assert_eq!(hud.rgba8.len(), (hud.width * hud.height * 4) as usize);
 
-            let p = rasterize_compilation_pill_layer(&palette, &pill, 1.25, w, h, 2)
+            let p = rasterize_compilation_pill_layer(&palette, &pill, None, 1.25, w, h, 2)
                 .expect("clamped pill");
             assert!(p.x >= 0 && p.y >= 0);
             assert!(p.width >= 1 && p.height >= 1);
@@ -1142,26 +1688,42 @@ mod tests {
         let palette = ThemeId::EmeraldDark.palette();
         // Zero or negative fade_alpha -> None (nothing drawn).
         assert!(
-            rasterize_compilation_pill_layer(&palette, &sample_pill(0.0), 0.5, 1920, 1080, 1)
+            rasterize_compilation_pill_layer(&palette, &sample_pill(0.0), None, 0.5, 1920, 1080, 1)
                 .is_none()
         );
         assert!(
-            rasterize_compilation_pill_layer(&palette, &sample_pill(-0.2), 0.5, 1920, 1080, 1)
-                .is_none()
+            rasterize_compilation_pill_layer(
+                &palette,
+                &sample_pill(-0.2),
+                None,
+                0.5,
+                1920,
+                1080,
+                1,
+            )
+            .is_none()
         );
         assert!(
-            rasterize_compilation_pill_layer(&palette, &sample_pill(f32::NAN), 0.5, 1920, 1080, 1)
-                .is_none()
+            rasterize_compilation_pill_layer(
+                &palette,
+                &sample_pill(f32::NAN),
+                None,
+                0.5,
+                1920,
+                1080,
+                1,
+            )
+            .is_none()
         );
 
         let full =
-            rasterize_compilation_pill_layer(&palette, &sample_pill(1.0), 0.5, 1920, 1080, 1)
+            rasterize_compilation_pill_layer(&palette, &sample_pill(1.0), None, 0.5, 1920, 1080, 1)
                 .expect("full pill");
         let half =
-            rasterize_compilation_pill_layer(&palette, &sample_pill(0.5), 0.5, 1920, 1080, 2)
+            rasterize_compilation_pill_layer(&palette, &sample_pill(0.5), None, 0.5, 1920, 1080, 2)
                 .expect("half pill");
         let moved =
-            rasterize_compilation_pill_layer(&palette, &sample_pill(1.0), 1.5, 1920, 1080, 3)
+            rasterize_compilation_pill_layer(&palette, &sample_pill(1.0), None, 1.5, 1920, 1080, 3)
                 .expect("swept pill");
 
         let max_alpha =
@@ -1184,7 +1746,8 @@ mod tests {
             fade_alpha: 1.0,
         };
         let bare_layer =
-            rasterize_compilation_pill_layer(&palette, &bare, 0.5, 1920, 1080, 4).expect("bare");
+            rasterize_compilation_pill_layer(&palette, &bare, None, 0.5, 1920, 1080, 4)
+                .expect("bare");
         assert!(bare_layer.height < full.height);
     }
 
@@ -1208,6 +1771,7 @@ mod tests {
                 &hist,
                 Some(&snap),
                 None,
+                None,
             )
             .expect("initial hud push");
         assert_eq!(first.len(), 1);
@@ -1225,6 +1789,7 @@ mod tests {
                 &hist,
                 Some(&snap),
                 None,
+                None,
             )
             .is_none()
         );
@@ -1241,6 +1806,7 @@ mod tests {
                 &hist,
                 Some(&snap),
                 None,
+                None,
             )
             .expect("tier change pushes immediately");
         assert_eq!(second.len(), 1);
@@ -1250,6 +1816,198 @@ mod tests {
         let cleared = mgr.clear_if_active().expect("first clear emits empty");
         assert!(cleared.is_empty());
         assert!(mgr.clear_if_active().is_none());
+    }
+
+    #[test]
+    fn compilation_pill_stall_feedback_shifts_to_amber_and_shows_reassurance() {
+        for ch in "Large shader in progress…00:14".chars() {
+            assert!(
+                glyph_bitmap(ch).is_some(),
+                "stall feedback string contains unmapped glyph {ch:?}"
+            );
+        }
+
+        let palette = ThemeId::EmeraldDark.palette();
+        let mut pill = sample_pill(1.0);
+        pill.psos_per_sec = None;
+
+        let normal = rasterize_compilation_pill_layer(
+            &palette,
+            &pill,
+            Some(Duration::from_millis(2900)),
+            0.5,
+            1920,
+            1080,
+            1,
+        )
+        .expect("sub-threshold pill");
+        let stalled = rasterize_compilation_pill_layer(
+            &palette,
+            &pill,
+            Some(Duration::from_secs(14)),
+            0.5,
+            1920,
+            1080,
+            2,
+        )
+        .expect("stalled pill");
+
+        // Sub-3s stall stays identical to no stall.
+        let unstalled = rasterize_compilation_pill_layer(&palette, &pill, None, 0.5, 1920, 1080, 3)
+            .expect("unstalled pill");
+        assert_eq!(normal.rgba8, unstalled.rgba8);
+
+        // >= 3s stall adds the reassurance sub-line (growing height) and shifts accent pixels to amber.
+        assert!(
+            stalled.height > normal.height,
+            "stall feedback must add reassurance sub-line ({} vs {})",
+            stalled.height,
+            normal.height
+        );
+        let has_amber_pixel = stalled
+            .rgba8
+            .chunks_exact(4)
+            .any(|p| p[3] >= 180 && p[0] >= 220 && p[1] >= 130 && p[1] <= 190 && p[2] <= 50);
+        assert!(
+            has_amber_pixel,
+            "stalled pill must paint warm amber accent pixels"
+        );
+        let normal_has_amber = normal
+            .rgba8
+            .chunks_exact(4)
+            .any(|p| p[3] >= 180 && p[0] >= 220 && p[1] >= 130 && p[1] <= 190 && p[2] <= 50);
+        assert!(
+            !normal_has_amber,
+            "normal emerald pill must not paint amber stall pixels"
+        );
+
+        // Settling / fading pill (`active == false`) never enters stall mode.
+        let fading = sample_pill(0.55);
+        let fading_no_stall =
+            rasterize_compilation_pill_layer(&palette, &fading, None, 0.5, 1920, 1080, 4)
+                .expect("fading");
+        let fading_with_stall = rasterize_compilation_pill_layer(
+            &palette,
+            &fading,
+            Some(Duration::from_secs(14)),
+            0.5,
+            1920,
+            1080,
+            5,
+        )
+        .expect("fading with stall");
+        assert_eq!(fading_no_stall.rgba8, fading_with_stall.rgba8);
+
+        // Manager immediately bumps generation when entering stall and when elapsed seconds tick.
+        let t0 = Instant::now();
+        let hist = sample_history();
+        let mut mgr = NativeOverlayManager::default();
+        let l1 = mgr
+            .update_layers(
+                t0,
+                0.5,
+                1920,
+                1080,
+                &palette,
+                PerfOverlayLevel::Off,
+                &hist,
+                None,
+                Some(&pill),
+                Some(Duration::from_secs(2)),
+            )
+            .expect("initial pill");
+        let l2 = mgr
+            .update_layers(
+                t0 + Duration::from_millis(10),
+                0.5,
+                1920,
+                1080,
+                &palette,
+                PerfOverlayLevel::Off,
+                &hist,
+                None,
+                Some(&pill),
+                Some(Duration::from_secs(3)),
+            )
+            .expect("entering stall must trigger immediate structural push");
+        assert!(l2[0].generation > l1[0].generation);
+        assert!(l2[0].height > l1[0].height);
+
+        let l3 = mgr
+            .update_layers(
+                t0 + Duration::from_millis(260),
+                0.5,
+                1920,
+                1080,
+                &palette,
+                PerfOverlayLevel::Off,
+                &hist,
+                None,
+                Some(&pill),
+                Some(Duration::from_secs(4)),
+            )
+            .expect("ticking stall clock must refresh layer");
+        assert!(l3[0].generation > l2[0].generation);
+    }
+
+    #[test]
+    fn light_theme_resolves_for_dark_overlay_high_contrast_accents() {
+        let light = ThemeId::EmeraldLight.palette();
+        let dark = ThemeId::EmeraldDark.palette();
+        assert_eq!(palette_signature(&light), palette_signature(&dark));
+
+        let snap = sample_snapshot();
+        let hist = sample_history();
+        let pill = sample_pill(1.0);
+
+        for level in [
+            PerfOverlayLevel::Minimal,
+            PerfOverlayLevel::Detailed,
+            PerfOverlayLevel::Developer,
+        ] {
+            let hud_light =
+                rasterize_perf_hud_layer(level, &light, &hist, &snap, 1920, 1080, 1).expect("hud");
+            let hud_dark =
+                rasterize_perf_hud_layer(level, &dark, &hist, &snap, 1920, 1080, 1).expect("hud");
+            assert_eq!(
+                hud_light.rgba8, hud_dark.rgba8,
+                "Light theme HUD tier {level:?} must match dark-overlay high-contrast palette"
+            );
+        }
+
+        let pill_light = rasterize_compilation_pill_layer(&light, &pill, None, 0.75, 1920, 1080, 2)
+            .expect("pill");
+        let pill_dark = rasterize_compilation_pill_layer(&dark, &pill, None, 0.75, 1920, 1080, 2)
+            .expect("pill");
+        assert_eq!(
+            pill_light.rgba8, pill_dark.rgba8,
+            "Light theme compilation pill must match dark-overlay high-contrast palette"
+        );
+    }
+
+    #[test]
+    fn sdf_rounded_card_produces_smooth_antialiased_corner_coverage() {
+        let mut canvas = RgbaCanvas::new(120, 48);
+        let fill = [12, 14, 18, 224];
+        let border = [255, 255, 255, 28];
+        canvas.fill_rounded_card(12, 1, fill, border);
+
+        // Top-left corner pixel (0, 0) must stay transparent outside the rounded arc.
+        assert_eq!(canvas.pixels[3], 0);
+        // Corner region must contain smooth intermediate partial-alpha pixels (0 < a < 210).
+        let mut partial_count = 0usize;
+        for py in 0..14 {
+            for px in 0..14 {
+                let a = canvas.pixels[((py * canvas.width + px) * 4 + 3) as usize];
+                if a > 0 && a < 210 {
+                    partial_count += 1;
+                }
+            }
+        }
+        assert!(
+            partial_count >= 4,
+            "SDF rounded card corner must have smooth AA intermediate alpha pixels (found {partial_count})"
+        );
     }
 
     #[test]
@@ -1395,5 +2153,200 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "writes visual preview PNGs to NYXIA_NATIVE_OVERLAY_PREVIEW_DIR"]
+    fn dump_slice5_native_overlay_previews() {
+        use std::fs;
+        use std::path::PathBuf;
+
+        use crate::headless_png::{composite_native_layers_rgba, encode_rgba_png};
+
+        let out_dir = std::env::var_os("NYXIA_NATIVE_OVERLAY_PREVIEW_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("nyxia-slice5-preview"));
+        fs::create_dir_all(&out_dir).expect("create preview output dir");
+
+        let dark = ThemeId::EmeraldDark.palette();
+        let light = ThemeId::EmeraldLight.palette();
+        let snap = sample_snapshot();
+        let mut hist = FrameTimeHistory::new(96);
+        for i in 0..72 {
+            let wave = ((i as f32) * 0.28).sin() * 1.6 + ((i as f32) * 0.11).cos() * 0.9;
+            let spike = if i == 44 { 6.5 } else { 0.0 };
+            hist.push_frame_ms(16.4 + wave + spike);
+        }
+
+        let backdrop = [9, 11, 15, 255];
+
+        let reposition = |mut layer: NativeOverlayLayer, x: i32, y: i32| -> NativeOverlayLayer {
+            layer.x = x;
+            layer.y = y;
+            layer
+        };
+
+        let write_preview = |name: &str, w: usize, h: usize, layers: &[NativeOverlayLayer]| {
+            let rgba = composite_native_layers_rgba(w, h, backdrop, layers);
+            let png = encode_rgba_png(w, h, &rgba).expect("encode preview png");
+            let path = out_dir.join(name);
+            fs::write(&path, png).expect("write preview png");
+            println!("wrote {} ({w}x{h})", path.display());
+        };
+
+        // 1. Minimal HUD at 1080p (scale=2)
+        let minimal = rasterize_perf_hud_layer(
+            PerfOverlayLevel::Minimal,
+            &dark,
+            &hist,
+            &snap,
+            1920,
+            1080,
+            1,
+        )
+        .expect("minimal hud");
+        let mx = ((640 - minimal.width as i32) / 2).max(16);
+        let my = ((180 - minimal.height as i32) / 2).max(16);
+        write_preview(
+            "after_native_hud_1080p_minimal.png",
+            640,
+            180,
+            &[reposition(minimal, mx, my)],
+        );
+
+        // 2. Detailed HUD at 1080p (scale=2)
+        let detailed = rasterize_perf_hud_layer(
+            PerfOverlayLevel::Detailed,
+            &dark,
+            &hist,
+            &snap,
+            1920,
+            1080,
+            2,
+        )
+        .expect("detailed hud");
+        let dx = ((720 - detailed.width as i32) / 2).max(16);
+        let dy = ((520 - detailed.height as i32) / 2).max(16);
+        write_preview(
+            "after_native_hud_1080p_detailed.png",
+            720,
+            520,
+            &[reposition(detailed, dx, dy)],
+        );
+
+        // 3. Developer HUD at 1080p (scale=2)
+        let dev = rasterize_perf_hud_layer(
+            PerfOverlayLevel::Developer,
+            &dark,
+            &hist,
+            &snap,
+            1920,
+            1080,
+            3,
+        )
+        .expect("developer hud");
+        let vx = ((820 - dev.width as i32) / 2).max(16);
+        let vy = ((720 - dev.height as i32) / 2).max(16);
+        write_preview(
+            "after_native_hud_1080p_developer.png",
+            820,
+            720,
+            &[reposition(dev, vx, vy)],
+        );
+
+        // 4. Compilation Pill States Composite Board (960x680 at scale=2)
+        let make_caption = |text: &str, x: i32, y: i32, generation: u64| -> NativeOverlayLayer {
+            let scale = 2u32;
+            let w = measure_text_px(text, scale) + 4;
+            let h = GLYPH_H * scale + 2;
+            let mut c = RgbaCanvas::new(w, h);
+            c.draw_text(0, 0, text, scale, [132, 145, 164, 255]);
+            c.into_layer(x, y, generation)
+        };
+
+        let active_pill = CompilationPillState {
+            created_in_burst: 3,
+            total_created: 9,
+            psos_prepared_in_burst: 12,
+            psos_prepared_total: 40,
+            active: true,
+            psos_per_sec: Some(18.4),
+            fade_alpha: 1.0,
+        };
+        let stall_pill = CompilationPillState {
+            created_in_burst: 0,
+            total_created: 14,
+            psos_prepared_in_burst: 12,
+            psos_prepared_total: 40,
+            active: true,
+            psos_per_sec: None,
+            fade_alpha: 1.0,
+        };
+        let fade_pill = CompilationPillState {
+            created_in_burst: 0,
+            total_created: 9,
+            psos_prepared_in_burst: 40,
+            psos_prepared_total: 40,
+            active: false,
+            psos_per_sec: None,
+            fade_alpha: 0.55,
+        };
+
+        let p_active =
+            rasterize_compilation_pill_layer(&dark, &active_pill, None, 0.75, 1920, 1080, 10)
+                .expect("active pill");
+        let p_stall = rasterize_compilation_pill_layer(
+            &dark,
+            &stall_pill,
+            Some(Duration::from_secs(14)),
+            1.15,
+            1920,
+            1080,
+            11,
+        )
+        .expect("stall pill");
+        let p_fade = rasterize_compilation_pill_layer(&dark, &fade_pill, None, 1.8, 1920, 1080, 12)
+            .expect("fade pill");
+        let p_light =
+            rasterize_compilation_pill_layer(&light, &active_pill, None, 0.75, 1920, 1080, 13)
+                .expect("light-theme dark-overlay pill");
+
+        let mut board_layers = Vec::new();
+        let mut cy = 28i32;
+        let lx = 48i32;
+        for (idx, (label, layer)) in [
+            ("1. ACTIVE BURST (1080P, 2X)", p_active),
+            ("2. WORLD-LOAD STALL (00:14, WARM AMBER)", p_stall),
+            ("3. SETTLING / FADE (55% OPACITY)", p_fade),
+            ("4. EMERALDLIGHT -> FOR_DARK_OVERLAY() PROOF", p_light),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            board_layers.push(make_caption(label, lx, cy, 100 + idx as u64));
+            cy += 24;
+            let lh = layer.height as i32;
+            board_layers.push(reposition(layer, lx, cy));
+            cy += lh + 26;
+        }
+        write_preview(
+            "after_native_pills_1080p_states.png",
+            960,
+            680,
+            &board_layers,
+        );
+
+        // 5. 4K Compilation Pill (scale=3)
+        let pill_4k =
+            rasterize_compilation_pill_layer(&dark, &active_pill, None, 0.85, 3840, 2160, 20)
+                .expect("4k pill");
+        let px4 = ((960 - pill_4k.width as i32) / 2).max(20);
+        let py4 = ((280 - pill_4k.height as i32) / 2).max(20);
+        write_preview(
+            "after_native_pill_4k.png",
+            960,
+            280,
+            &[reposition(pill_4k, px4, py4)],
+        );
     }
 }

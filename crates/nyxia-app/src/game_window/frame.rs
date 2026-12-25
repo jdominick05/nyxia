@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use egui::{
-    Color32, ColorImage, CursorGrab, Image, Key, Margin, RichText, ScrollArea, ViewportBuilder,
+    Color32, ColorImage, CursorGrab, Image, Key, Margin, ScrollArea, ViewportBuilder,
     ViewportCommand, WindowLevel,
 };
 use nyxia_d3d12::dxgi::PresentedFrame;
@@ -404,6 +404,7 @@ pub fn show_launch_viewports(
                 .clone();
 
             // Pure chrome-free full-window black game surface
+            let dark_overlay = palette.for_dark_overlay();
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(Color32::BLACK).inner_margin(Margin::ZERO))
                 .show(vp_ctx, |ui| match &runtime_state {
@@ -411,41 +412,38 @@ pub fn show_launch_viewports(
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
                             ui.add_space(16.0);
-                            theme::card_frame(palette).show(ui, |ui| {
+                            theme::card_frame(&dark_overlay).show(ui, |ui| {
                                 ui.label(
-                                    RichText::new("Unsupported / Unresolved Guest Imports")
-                                        .size(14.0)
-                                        .strong()
-                                        .color(palette.badge_warn_fg),
+                                    theme::text_section_title(
+                                        "Unsupported / Unresolved Guest Imports",
+                                    )
+                                    .color(dark_overlay.badge_warn_fg),
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(format!(
+                                    theme::text_caption(format!(
                                         "Executable: {} | Entry RVA: 0x{:08X} | ImageBase: 0x{:016X}",
                                         diag.executable_path,
                                         diag.entry_point_rva,
                                         diag.image_base
                                     ))
-                                    .size(11.5)
-                                    .color(palette.text_secondary),
+                                    .color(dark_overlay.text_secondary),
                                 );
                                 ui.label(
-                                    RichText::new(format!(
+                                    theme::text_caption(format!(
                                         "Sections: {} | Imported DLLs: {} | Unresolved APIs: {}",
                                         diag.sections.len(),
                                         diag.imported_dlls.len(),
                                         diag.unresolved.len()
                                     ))
-                                    .size(11.5)
-                                    .color(palette.text_secondary),
+                                    .color(dark_overlay.text_secondary),
                                 );
                                 ui.add_space(6.0);
                                 ScrollArea::vertical().show(ui, |ui| {
                                     for (dll, sym) in &diag.unresolved {
                                         ui.label(
-                                            RichText::new(format!("• {dll} ! {sym}"))
-                                                .size(11.5)
-                                                .color(palette.text_primary),
+                                            theme::text_mono_caption(format!("• {dll} ! {sym}"))
+                                                .color(dark_overlay.text_primary),
                                         );
                                     }
                                 });
@@ -456,18 +454,14 @@ pub fn show_launch_viewports(
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
                             ui.add_space(16.0);
-                            theme::card_frame(palette).show(ui, |ui| {
+                            theme::card_frame(&dark_overlay).show(ui, |ui| {
                                 ui.label(
-                                    RichText::new("Guest Runtime Error")
-                                        .size(14.0)
-                                        .strong()
-                                        .color(palette.badge_warn_fg),
+                                    theme::text_section_title("Guest Runtime Error")
+                                        .color(dark_overlay.badge_warn_fg),
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(err)
-                                        .size(12.0)
-                                        .color(palette.text_secondary),
+                                    theme::text_body(err).color(dark_overlay.text_secondary),
                                 );
                             });
                         });
@@ -476,22 +470,21 @@ pub fn show_launch_viewports(
                         ui.vertical_centered(|ui| {
                             let avail_h = ui.available_height();
                             ui.add_space((avail_h * 0.5 - 56.0).max(16.0));
-                            theme::card_frame(palette).show(ui, |ui| {
+                            theme::card_frame(&dark_overlay).show(ui, |ui| {
                                 ui.set_min_width(300.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new("Session stopped before first frame")
-                                            .size(15.0)
-                                            .strong()
-                                            .color(palette.text_primary),
+                                        theme::text_section_title(
+                                            "Session stopped before first frame",
+                                        )
+                                        .color(dark_overlay.text_primary),
                                     );
                                     ui.add_space(6.0);
                                     ui.label(
-                                        RichText::new(
+                                        theme::text_caption(
                                             "Press Shift+Tab to restart or return to library.",
                                         )
-                                        .size(12.0)
-                                        .color(palette.text_secondary),
+                                        .color(dark_overlay.text_secondary),
                                     );
                                 });
                             });
@@ -808,6 +801,9 @@ pub fn show_launch_viewports(
 
             let closing = close_requested || return_to_library || restart_title;
             if gate.show_native_surface {
+                let frame_stall = win
+                    .startup_pipeline_tracker
+                    .time_since_last_frame_advance(tracker_now);
                 // Zero-readback GPU overlay compositing: suppress duplicate egui HUD/pill and
                 // push software-rasterized RGBA8 subrects sized in physical swapchain pixels.
                 if let Some((surf_w, surf_h)) =
@@ -824,6 +820,7 @@ pub fn show_launch_viewports(
                         &win.game_window.frame_history,
                         perf_snap.as_ref(),
                         compilation_pill.as_ref(),
+                        frame_stall,
                     ) {
                         win.session.set_overlay_layers(layers);
                     }
@@ -832,8 +829,7 @@ pub fn show_launch_viewports(
                     gate.show_native_surface,
                     compilation_pill.is_some(),
                     closing,
-                    win.startup_pipeline_tracker
-                        .time_since_last_frame_advance(tracker_now),
+                    frame_stall,
                     win.game_window.last_native_represent_at,
                     tracker_now,
                 ) {
