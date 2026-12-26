@@ -59,9 +59,14 @@ impl Shared {
     }
 }
 
+struct CompletedSlot<J, O> {
+    job: Option<J>,
+    outcome: Option<O>,
+}
+
 struct BatchInner<J, O> {
     pending: VecDeque<(usize, J)>,
-    slots: Vec<Option<O>>,
+    slots: Vec<Option<CompletedSlot<J, O>>>,
     remaining: usize,
 }
 
@@ -70,6 +75,28 @@ struct BatchState<J, O, F, P> {
     done: Condvar,
     run: F,
     on_panic: P,
+}
+
+struct SlotGuard<'a, J, O, F, P>
+where
+    F: Fn(&J) -> O,
+    P: Fn(String) -> O,
+{
+    batch: &'a BatchState<J, O, F, P>,
+    idx: usize,
+    job: Option<J>,
+    outcome: Option<O>,
+}
+
+impl<J, O, F, P> Drop for SlotGuard<'_, J, O, F, P>
+where
+    F: Fn(&J) -> O,
+    P: Fn(String) -> O,
+{
+    fn drop(&mut self) {
+        self.batch
+            .complete_slot(self.idx, self.job.take(), self.outcome.take());
+    }
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -95,9 +122,9 @@ where
             .pop_front()
     }
 
-    fn complete_slot(&self, idx: usize, outcome: O) {
+    fn complete_slot(&self, idx: usize, job: Option<J>, outcome: Option<O>) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.slots[idx] = Some(outcome);
+        inner.slots[idx] = Some(CompletedSlot { job, outcome });
         inner.remaining = inner.remaining.saturating_sub(1);
         if inner.remaining == 0 {
             self.done.notify_all();
@@ -106,26 +133,56 @@ where
 
     fn drain_pending(&self) {
         while let Some((idx, job)) = self.pop_next() {
-            let outcome = match std::panic::catch_unwind(AssertUnwindSafe(|| (self.run)(&job))) {
-                Ok(out) => out,
-                Err(payload) => (self.on_panic)(panic_message(payload.as_ref())),
+            let mut guard = SlotGuard {
+                batch: self,
+                idx,
+                job: Some(job),
+                outcome: None,
             };
-            // Drop owned job references (e.g. `Arc<ResourceInner>`) outside the batch lock.
-            drop(job);
-            self.complete_slot(idx, outcome);
+            let run_result = {
+                let job_ref = guard.job.as_ref().expect("job present while running");
+                std::panic::catch_unwind(AssertUnwindSafe(|| (self.run)(job_ref)))
+            };
+            guard.outcome = match run_result {
+                Ok(out) => Some(out),
+                Err(payload) => {
+                    let msg = panic_message(payload.as_ref());
+                    std::panic::catch_unwind(AssertUnwindSafe(|| (self.on_panic)(msg))).ok()
+                }
+            };
+            // Moves `job` and `outcome` back into `inner.slots[idx]` and notifies on the last
+            // slot, ensuring workers never drop `J` and completion runs even across panics.
+            drop(guard);
         }
     }
 
     fn wait_and_take_results(&self) -> Vec<O> {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        while inner.remaining > 0 {
-            inner = self.done.wait(inner).unwrap_or_else(|p| p.into_inner());
+        let completed = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            while inner.remaining > 0 {
+                inner = self.done.wait(inner).unwrap_or_else(|p| p.into_inner());
+            }
+            std::mem::take(&mut inner.slots)
+        };
+        let mut returned_jobs = Vec::with_capacity(completed.len());
+        let mut raw_outcomes = Vec::with_capacity(completed.len());
+        for entry in completed {
+            if let Some(slot) = entry {
+                if let Some(job) = slot.job {
+                    returned_jobs.push(job);
+                }
+                raw_outcomes.push(slot.outcome);
+            } else {
+                raw_outcomes.push(None);
+            }
         }
-        inner
-            .slots
-            .iter_mut()
-            .map(|slot| {
-                slot.take()
+        // Drop every owned job strictly on the submit thread outside the batch lock and in
+        // original snapshot order.
+        drop(returned_jobs);
+        raw_outcomes
+            .into_iter()
+            .map(|outcome| {
+                outcome
                     .unwrap_or_else(|| (self.on_panic)("upload prepare slot left empty".to_owned()))
             })
             .collect()
@@ -500,5 +557,99 @@ mod tests {
             weak_shared.upgrade().is_none(),
             "all workers exited and released shared pool state"
         );
+    }
+
+    #[test]
+    fn jobs_always_drop_on_submit_thread_even_when_run_or_on_panic_panics() {
+        struct DropTrackedJob {
+            id: u32,
+            drops: Arc<Mutex<Vec<(u32, ThreadId)>>>,
+        }
+        impl Drop for DropTrackedJob {
+            fn drop(&mut self) {
+                self.drops
+                    .lock()
+                    .unwrap()
+                    .push((self.id, std::thread::current().id()));
+            }
+        }
+
+        let submit_tid = std::thread::current().id();
+        let pool = UploadPreparePool::new(4);
+
+        // 1) Normal jobs + panicking job: workers run jobs, but ALL drops happen on submit thread
+        // in original snapshot order.
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let run_threads = Arc::new(Mutex::new(HashSet::new()));
+        let run_threads_ref = Arc::clone(&run_threads);
+        let jobs: Vec<DropTrackedJob> = (0..12u32)
+            .map(|id| DropTrackedJob {
+                id,
+                drops: Arc::clone(&drops),
+            })
+            .collect();
+        let out = pool.execute_batch(
+            jobs,
+            4,
+            move |job| {
+                run_threads_ref
+                    .lock()
+                    .unwrap()
+                    .insert(std::thread::current().id());
+                std::thread::sleep(Duration::from_millis(2));
+                assert!(job.id != 4, "job-4-panic");
+                Ok(job.id * 2)
+            },
+            Err,
+        );
+        assert!(
+            run_threads.lock().unwrap().iter().any(|&t| t != submit_tid),
+            "at least one job must execute on a background worker thread"
+        );
+        assert_eq!(out[4], Err("job-4-panic".to_owned()));
+        let recorded = drops.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 12);
+        assert_eq!(
+            recorded.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            (0..12u32).collect::<Vec<_>>(),
+            "jobs drop in deterministic snapshot order"
+        );
+        assert!(
+            recorded.iter().all(|(_, tid)| *tid == submit_tid),
+            "worker threads must never drop jobs"
+        );
+
+        // 2) Even if `on_panic` panics on a worker, completion still notifies without hanging and
+        // every job still drops strictly on the submit thread.
+        let drops2 = Arc::new(Mutex::new(Vec::new()));
+        let jobs2: Vec<DropTrackedJob> = (0..8u32)
+            .map(|id| DropTrackedJob {
+                id,
+                drops: Arc::clone(&drops2),
+            })
+            .collect();
+        let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            pool.execute_batch(
+                jobs2,
+                4,
+                |job| {
+                    std::thread::sleep(Duration::from_millis(2));
+                    assert!(job.id != 2, "job-2-panic");
+                    job.id
+                },
+                |msg| panic!("on_panic failed for {msg}"),
+            )
+        }));
+        assert!(panicked.is_err());
+        let recorded2 = drops2.lock().unwrap().clone();
+        assert_eq!(recorded2.len(), 8);
+        assert!(
+            recorded2.iter().all(|(_, tid)| *tid == submit_tid),
+            "jobs must still drop on submit thread when on_panic panics"
+        );
+
+        // Pool remains healthy for subsequent batches.
+        let follow = pool.execute_batch(vec![1u32, 2, 3, 4], 4, |v| v + 10, |_| 0);
+        assert_eq!(follow, vec![11, 12, 13, 14]);
     }
 }
