@@ -404,38 +404,73 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             .any(|cl| cl.state.has_diag_psb_uma_admitted());
         // Opt-in BVH shadow-subrange validator (`#1016`): strictly zero staging allocations,
         // zero `copy_buffer` calls, and zero fence waits when `NYXIA_RT_DIAG_VALIDATE` is off.
+        // Collects ONLY the mutating shadow subranges recorded on the command lists in THIS
+        // submitted batch (never the arena-wide lifetime list or unsubmitted open lists).
         struct PendingBvhValidateTarget {
             rt_control: Arc<crate::rt_control::RtControlState>,
             subranges: Vec<crate::cmdlist::MutatingShadowSubrange>,
             before_reads: Vec<Option<Vec<u8>>>,
         }
+        fn record_unchecked_bvh_validate_targets(targets: Vec<PendingBvhValidateTarget>) {
+            for target in targets {
+                let count = target.subranges.len() as u64;
+                if count > 0 {
+                    target.rt_control.record_bvh_validation(
+                        &crate::rt_control::BvhValidationSnapshot {
+                            subranges_unchecked: count,
+                            ..crate::rt_control::BvhValidationSnapshot::default()
+                        },
+                    );
+                }
+            }
+        }
         let mut bvh_validate_targets: Vec<PendingBvhValidateTarget> = Vec::new();
         if any_diag_psb_uma_admitted {
-            let mut seen_owners: Vec<usize> = Vec::new();
+            let mut grouped: Vec<(
+                usize,
+                Arc<crate::rt_control::RtControlState>,
+                Vec<crate::cmdlist::MutatingShadowSubrange>,
+            )> = Vec::new();
             for cl in &validated_lists {
                 if !cl.state.has_diag_psb_uma_admitted()
                     || !cl.state.rt_control.diag_validate_enabled()
                 {
                     continue;
                 }
-                let Some(sa) = cl.state.shadow_arena() else {
+                if !cl.state.shadow_arena().is_some_and(|sa| sa.has_any()) {
                     continue;
+                }
+                let list_subranges = cl.state.snapshot_recorded_mutating_shadow_subranges();
+                if list_subranges.is_empty() {
+                    continue;
+                }
+                let rt_key = Arc::as_ptr(&cl.state.rt_control) as usize;
+                let entry = match grouped.iter_mut().find(|(k, _, _)| *k == rt_key) {
+                    Some(e) => e,
+                    None => {
+                        grouped.push((rt_key, Arc::clone(&cl.state.rt_control), Vec::new()));
+                        grouped.last_mut().expect("just pushed")
+                    }
                 };
-                if !sa.has_any() {
-                    continue;
+                for sub in list_subranges {
+                    if entry.2.len() >= crate::cmdlist::MAX_RECORDED_MUTATING_SHADOW_SUBRANGES {
+                        break;
+                    }
+                    if !entry.2.contains(&sub) {
+                        entry.2.push(sub);
+                    }
                 }
-                let key = Arc::as_ptr(sa) as usize;
-                if seen_owners.contains(&key) {
-                    continue;
-                }
-                seen_owners.push(key);
-                let subranges = sa.recorded_mutating_subranges();
-                if !subranges.is_empty() {
-                    let _ = obj.state.host.wait_idle();
+            }
+            if !grouped.is_empty() {
+                let _ = obj.state.host.wait_idle();
+                for (_, rt_control, subranges) in grouped {
+                    if subranges.is_empty() {
+                        continue;
+                    }
                     let before_reads =
                         crate::rt_control::read_shadow_subranges(&*obj.state.host, &subranges);
                     bvh_validate_targets.push(PendingBvhValidateTarget {
-                        rt_control: Arc::clone(&cl.state.rt_control),
+                        rt_control,
                         subranges,
                         before_reads,
                     });
@@ -481,6 +516,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     Err(error) => {
                         drop(tl_guard);
                         destroy_pending_replays(pending_replays);
+                        record_unchecked_bvh_validate_targets(bvh_validate_targets);
                         report_queue_diag_failure(
                             QueueDiagOperation::ExecuteCommandLists,
                             QueueDiagStage::Submit,
@@ -498,11 +534,13 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             let Some(tl) = tl_guard.as_mut() else {
                 drop(tl_guard);
                 destroy_pending_replays(pending_replays);
+                record_unchecked_bvh_validate_targets(bvh_validate_targets);
                 return;
             };
             if tl.reaper.is_failed() {
                 drop(tl_guard);
                 destroy_pending_replays(pending_replays);
+                record_unchecked_bvh_validate_targets(bvh_validate_targets);
                 report_queue_diag_failure(
                     QueueDiagOperation::ExecuteCommandLists,
                     QueueDiagStage::Submit,
@@ -521,6 +559,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     Err(error) => {
                         drop(tl_guard);
                         destroy_pending_replays(pending_replays);
+                        record_unchecked_bvh_validate_targets(bvh_validate_targets);
                         report_queue_diag_failure(
                             QueueDiagOperation::ExecuteCommandLists,
                             QueueDiagStage::Submit,
@@ -669,6 +708,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         && tl.reaper.remove_diag_psb_uma_ticket(ticket)
                         && matches!(error, GpuError::DeviceLost);
                     drop(tl_guard);
+                    record_unchecked_bvh_validate_targets(bvh_validate_targets);
                     if count_diag_fault {
                         crate::trace::record_diag_psb_uma_gpu_fault();
                     }

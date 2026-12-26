@@ -680,47 +680,57 @@ impl ShadowArenaOwner {
         orig_host_addr: u64,
         bound_size: u64,
     ) {
+        let _ = self.record_and_resolve_mutating_subrange(slab_id, orig_host_addr, bound_size);
+    }
+
+    /// Resolve a mutating shadow root-descriptor subrange and record it in the arena-wide bounded
+    /// list (if below [`MAX_RECORDED_MUTATING_SHADOW_SUBRANGES`]).
+    ///
+    /// Always returns the resolved [`MutatingShadowSubrange`] when the slab/offset is valid — even
+    /// after the arena-wide lifetime list reaches its cap — so per-command-list tracking in
+    /// `#1016` remains exact for each submitted batch.
+    pub(crate) fn record_and_resolve_mutating_subrange(
+        &self,
+        slab_id: BufferId,
+        orig_host_addr: u64,
+        bound_size: u64,
+    ) -> Option<MutatingShadowSubrange> {
         if !self.has_any() {
-            return;
+            return None;
         }
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.mutating_subranges.len() >= MAX_RECORDED_MUTATING_SHADOW_SUBRANGES {
-            return;
-        }
-        let Some(entry) = state.entries.get(&slab_id) else {
-            return;
-        };
-        let Some(slab_offset) = orig_host_addr.checked_sub(entry.slab_host_bda) else {
-            return;
-        };
-        let Some(chunk) = entry.chunks.iter().find(|c| {
+        let entry = state.entries.get(&slab_id)?;
+        let slab_offset = orig_host_addr.checked_sub(entry.slab_host_bda)?;
+        let chunk = entry.chunks.iter().find(|c| {
             slab_offset >= c.offset
                 && c.offset
                     .checked_add(c.size)
                     .is_some_and(|end| slab_offset < end)
-        }) else {
-            return;
-        };
+        })?;
         let chunk_buffer_id = chunk.buffer_id;
         let chunk_offset = slab_offset - chunk.offset;
         let max_len = (chunk.size - chunk_offset).min(MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES);
         let len = bound_size.min(max_len);
         if len == 0 {
-            return;
+            return None;
         }
-        let exists = state
-            .mutating_subranges
-            .iter()
-            .any(|r| r.slab_id == slab_id && r.slab_offset == slab_offset && r.len == len);
-        if !exists {
-            state.mutating_subranges.push(MutatingShadowSubrange {
-                slab_id,
-                chunk_buffer_id,
-                slab_offset,
-                chunk_offset,
-                len,
-            });
+        let subrange = MutatingShadowSubrange {
+            slab_id,
+            chunk_buffer_id,
+            slab_offset,
+            chunk_offset,
+            len,
+        };
+        if state.mutating_subranges.len() < MAX_RECORDED_MUTATING_SHADOW_SUBRANGES {
+            let exists = state
+                .mutating_subranges
+                .iter()
+                .any(|r| r.slab_id == slab_id && r.slab_offset == slab_offset && r.len == len);
+            if !exists {
+                state.mutating_subranges.push(subrange);
+            }
         }
+        Some(subrange)
     }
 
     /// Snapshot the bounded list of admitted mutating shadow subranges (`#1016`).

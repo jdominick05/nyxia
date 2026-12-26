@@ -1357,6 +1357,7 @@ struct BvhValidateTestHost {
     staging_buffers_created: AtomicUsize,
     fence_values: Mutex<HashMap<FenceId, u64>>,
     fail_copy_readback: AtomicBool,
+    fail_dispatch_submit: AtomicBool,
 }
 
 impl BvhValidateTestHost {
@@ -1371,6 +1372,7 @@ impl BvhValidateTestHost {
             staging_buffers_created: AtomicUsize::new(0),
             fence_values: Mutex::new(HashMap::new()),
             fail_copy_readback: AtomicBool::new(false),
+            fail_dispatch_submit: AtomicBool::new(false),
         }
     }
 
@@ -1709,6 +1711,19 @@ impl HostGpu for BvhValidateTestHost {
         }
     }
     fn submit(&self, submit: &SubmitDesc<'_>) -> GpuResult<()> {
+        if self.fail_dispatch_submit.load(Ordering::Acquire)
+            && submit.command_lists.iter().any(|cmd| {
+                self.pending_dispatches
+                    .lock()
+                    .unwrap()
+                    .get(cmd)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+            })
+        {
+            return Err(GpuError::DeviceLost);
+        }
         self.inner.submit(submit)?;
         for &cmd in submit.command_lists {
             let copies = self
@@ -2019,4 +2034,97 @@ fn bvh_validate_shadow_arena_disabled_zero_cost_and_enabled_end_to_end() {
     let after_fail = rt_control.bvh_validation_snapshot();
     assert_eq!(after_fail.subranges_checked, 1);
     assert_eq!(after_fail.subranges_unchecked, 1);
+
+    // 4. Per-batch scoping regression test:
+    //    - Batch A (`slab_va + 512`) was already submitted above (arena list holds A).
+    //    - Keep an OPEN unsubmitted command list recording subrange C (`slab_va + 2048`).
+    //    - Submit Batch B (`slab_va + 1024`).
+    //    - Verify Batch B checks strictly 1 subrange (B only: neither recounting A nor C!).
+    test_host.fail_copy_readback.store(false, Ordering::Release);
+    let cl_unsubmitted = make_cl();
+    unsafe {
+        let xvt =
+            &*(cl_unsubmitted.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.set_compute_root_unordered_access_view)(
+            cl_unsubmitted.as_void_ptr(),
+            0,
+            slab_va + 2048,
+        );
+        (xvt.dispatch)(cl_unsubmitted.as_void_ptr(), 1, 1, 1);
+        // Intentionally left open & unsubmitted.
+    }
+    let cl_batch_b = make_cl();
+    let mut bvh_b = vec![0u8; 64];
+    put(&mut bvh_b, 0, u32::MAX);
+    put(&mut bvh_b, 4, u32::MAX);
+    put(&mut bvh_b, 8, u32::MAX);
+    put(&mut bvh_b, 12, u32::MAX);
+    *test_host.on_dispatch_write.lock().unwrap() = Some((shadow_buf, 1024, bvh_b));
+    unsafe {
+        let xvt = &*(cl_batch_b.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.set_compute_root_unordered_access_view)(cl_batch_b.as_void_ptr(), 0, slab_va + 1024);
+        (xvt.dispatch)(cl_batch_b.as_void_ptr(), 1, 1, 1);
+        assert_eq!((xvt.close)(cl_batch_b.as_void_ptr()), S_OK);
+        let ptrs = [cl_batch_b.as_void_ptr()];
+        ((*q.vtbl).execute_command_lists)(q.as_void_ptr(), 1, ptrs.as_ptr());
+    }
+    let after_batch_b = rt_control.bvh_validation_snapshot();
+    // Exactly +1 checked subrange (B only), NOT +3 (A, B, C)!
+    assert_eq!(after_batch_b.subranges_checked, 2);
+    assert_eq!(after_batch_b.subranges_unchecked, 1);
+
+    // 5. Non-shadow batch performs ZERO validation staging readbacks and changes no counters.
+    let staging_before_empty = test_host.staging_buffers_created.load(Ordering::Relaxed);
+    let cl_empty = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        None,
+        None,
+        Arc::clone(&handle_reaper),
+        Some(Arc::clone(&timeline)),
+        None,
+        Arc::clone(&rt_control),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    cl_empty.state.set_shadow_arena(Arc::clone(&shadow_arena));
+    unsafe {
+        let xvt = &*(cl_empty.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        assert_eq!((xvt.close)(cl_empty.as_void_ptr()), S_OK);
+        let ptrs = [cl_empty.as_void_ptr()];
+        ((*q.vtbl).execute_command_lists)(q.as_void_ptr(), 1, ptrs.as_ptr());
+    }
+    assert_eq!(
+        test_host.staging_buffers_created.load(Ordering::Relaxed),
+        staging_before_empty
+    );
+    assert_eq!(rt_control.bvh_validation_snapshot(), after_batch_b);
+
+    // 6. `submit()` returning `Err(DeviceLost)` increments `subranges_unchecked` cleanly.
+    test_host
+        .fail_dispatch_submit
+        .store(true, Ordering::Release);
+    *test_host.on_dispatch_write.lock().unwrap() = None;
+    let cl_submit_err = make_cl();
+    unsafe {
+        let xvt =
+            &*(cl_submit_err.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.set_compute_root_unordered_access_view)(
+            cl_submit_err.as_void_ptr(),
+            0,
+            slab_va + 1536,
+        );
+        (xvt.dispatch)(cl_submit_err.as_void_ptr(), 1, 1, 1);
+        assert_eq!((xvt.close)(cl_submit_err.as_void_ptr()), S_OK);
+        let ptrs = [cl_submit_err.as_void_ptr()];
+        ((*q.vtbl).execute_command_lists)(q.as_void_ptr(), 1, ptrs.as_ptr());
+    }
+    let after_submit_err = rt_control.bvh_validation_snapshot();
+    assert_eq!(after_submit_err.subranges_checked, 2);
+    assert_eq!(after_submit_err.subranges_unchecked, 2);
+    drop(cl_unsubmitted);
 }

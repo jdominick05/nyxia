@@ -1145,6 +1145,10 @@ pub(super) struct Recording {
     /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` or `shadow_arena` (`#1009`, `#1015`).
     /// Cleared on `Reset` and `ClearState`.
     pub(super) diag_psb_uma_admitted_in_list: bool,
+    /// Per-command-list bounded list of admitted mutating shadow subranges recorded while
+    /// `NYXIA_RT_DIAG_VALIDATE` is enabled (`#1016`). Cleared on `Reset` and `ClearState` so
+    /// queue submission validates strictly the subranges touched by this submitted batch.
+    pub(super) recorded_mutating_shadow_subranges: Vec<super::shadow_arena::MutatingShadowSubrange>,
     /// Last `ShadowArenaOwner::generation()` flushed to compute root descriptors on this
     /// recording (`#1015`). Cleared on `Reset` and `ClearState`.
     pub(super) last_shadow_generation: u64,
