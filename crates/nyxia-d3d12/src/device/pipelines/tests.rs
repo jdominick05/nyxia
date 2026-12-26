@@ -3023,6 +3023,7 @@ fn deferred_compute_pso_dedups_canonically_with_distinct_com_objects() {
     let host = Arc::new(PipelineRecordingHost::new(false));
     let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
     let dev = create_device(Arc::clone(&dyn_host));
+    dev.state.set_prewarm_cold_compute(false);
     assert!(!dev.state.eager_pipelines(), "deferred is the default");
     let rs_ptr = create_empty_rs(dev.as_void_ptr(), unsafe { &*dev.vtbl });
 
@@ -3123,6 +3124,7 @@ fn xbox_many_create_few_bind_translates_only_the_bound_compute_psos() {
     let host = Arc::new(PipelineRecordingHost::new(false));
     let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
     let dev = device_with_origin(Arc::clone(&dyn_host), DeviceOrigin::Xbox);
+    dev.state.set_prewarm_cold_compute(false);
     assert!(
         dev.state.defers_translation(),
         "deferred is the Xbox default"
@@ -3195,6 +3197,7 @@ fn eager_translation_override_restores_create_time_translation_on_xbox() {
     let host = Arc::new(PipelineRecordingHost::new(false));
     let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
     let dev = device_with_origin(Arc::clone(&dyn_host), DeviceOrigin::Xbox);
+    dev.state.set_prewarm_cold_compute(false);
     let rs_ptr = create_empty_rs(dev.as_void_ptr(), unsafe { &*dev.vtbl });
     dev.state.set_eager_translation(true);
     assert!(dev.state.eager_translation() && !dev.state.defers_translation());
@@ -3279,6 +3282,7 @@ fn xbox_deferred_compute_budget_failure_surfaces_at_materialization_and_latches(
     let host = Arc::new(PipelineRecordingHost::new(false));
     let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
     let dev = device_with_origin(Arc::clone(&dyn_host), DeviceOrigin::Xbox);
+    dev.state.set_prewarm_cold_compute(false);
     // Persisted identity ignores the session-configurable budget (below).
     assert!(dev.state.attach_usage_journal(Arc::new(
         crate::pipeline_usage::PipelineUsageJournal::from_file(
@@ -3393,6 +3397,7 @@ fn usage_journal_prewarm_translates_and_materializes_a_deferred_compute_pso_befo
     // root-signature layout must produce the same key).
     let host1 = Arc::new(PipelineRecordingHost::new(false));
     let dev1 = device_with_origin(Arc::clone(&host1) as Arc<dyn HostGpu>, DeviceOrigin::Xbox);
+    dev1.state.set_prewarm_cold_compute(false);
     assert!(dev1.state.attach_usage_journal(new_journal(Vec::new())));
     let rs1 = create_empty_rs(dev1.as_void_ptr(), unsafe { &*dev1.vtbl });
     let pso1 = create_compute_pso_words(&dev1, rs1, 42);

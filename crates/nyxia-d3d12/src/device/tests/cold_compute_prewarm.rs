@@ -62,8 +62,72 @@ fn create_cs_pso(
     unsafe { ComPtr::from_raw_owned(out as *mut ID3D12PipelineState) }
 }
 
+fn make_empty_journal() -> Arc<PipelineUsageJournal> {
+    Arc::new(PipelineUsageJournal::from_file(
+        UsageFile {
+            session: 0,
+            entries: Vec::new(),
+        },
+        4096,
+    ))
+}
+
+fn make_warm_device_with_journal_entry(
+    dyn_host: &Arc<dyn HostGpu>,
+    cs_bytes: &[u8],
+) -> (
+    ComPtr<ID3D12Device>,
+    ComPtr<ID3D12RootSignature>,
+    Arc<OwnedRootSignature>,
+    gantry_host_api::RootSignatureId,
+    [u8; 32],
+) {
+    let dev = create_device(Arc::clone(dyn_host));
+    let rs_id = dyn_host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("root sig");
+    let nyrs = crate::root_sig::NyrsRootSignature {
+        parameters: Vec::new(),
+        static_samplers: Vec::new(),
+    };
+    let rs_digest = crate::pipeline_usage::root_signature_content_digest(&nyrs.encode(), &[]);
+    let owned_rs = Arc::new(
+        OwnedRootSignature::new(
+            Arc::clone(&dev.state.host),
+            rs_id,
+            Arc::clone(&dev.state.deferred_host_handle_reaper),
+        )
+        .with_content_digest(rs_digest)
+        .with_owner_registry(Arc::downgrade(&dev.state.root_sig_owners)),
+    );
+    dev.state
+        .root_sig_owners
+        .lock()
+        .unwrap()
+        .insert(rs_id, Arc::downgrade(&owned_rs));
+    let rs = new_root_signature(Arc::clone(dyn_host), rs_id, Vec::new(), Vec::new());
+    let raw_digest = raw_bytecode_digest(cs_bytes);
+    let usage_digest = ComputePsoCanonicalKey::new(rs_id, raw_digest, 0).usage_digest(&rs_digest);
+    let journal = Arc::new(PipelineUsageJournal::from_file(
+        UsageFile {
+            session: 1,
+            entries: vec![UsageEntry {
+                key: PipelineUsageKey::single(usage_digest),
+                stage: UsageStage::Compute,
+                min_first_bind_seq: 0,
+                bind_count: 1,
+                sessions_bound: 1,
+                last_seen_session: 1,
+            }],
+        },
+        4096,
+    ));
+    assert!(dev.state.attach_usage_journal_unless(journal, false));
+    (dev, rs, owned_rs, rs_id, raw_digest)
+}
+
 #[test]
-fn cold_compute_prewarm_is_default_off_and_coalesces_with_demand_when_enabled() {
+fn cold_compute_prewarm_forced_off_on_empty_journal_does_not_prewarm() {
     let _milestone_guard = GPU_MILESTONE_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -75,16 +139,46 @@ fn cold_compute_prewarm_is_default_off_and_coalesces_with_demand_when_enabled() 
         .expect("root sig");
     let rs = new_root_signature(Arc::clone(&dyn_host), rs_id, Vec::new(), Vec::new());
 
-    // 1. Default off: creating a compute PSO does not enqueue background prewarm or compile it.
-    let bytes_off = make_compute_spirv_bytes(0x0001_0600);
-    let _pso_off = create_cs_pso(&dev, &rs, &bytes_off);
+    dev.state.set_prewarm_cold_compute(false);
+    let bytes_no_journal = make_compute_spirv_bytes(0x0001_0600);
+    let _pso_no_journal = create_cs_pso(&dev, &rs, &bytes_no_journal);
     assert!(dev.state.prewarm.wait_idle(TIMEOUT));
     assert!(
         host.compute_create_markers().is_empty(),
-        "default-off must never prewarm unseen compute templates"
+        "forced-off must never prewarm unseen compute templates without a journal"
     );
 
-    // 2. Opt-in ON with a gate so a racing demand bind joins the prewarm leader and compiles once.
+    assert!(
+        dev.state
+            .attach_usage_journal_unless(make_empty_journal(), false)
+    );
+    let bytes_empty_journal = make_compute_spirv_bytes(0x0001_0603);
+    let _pso_empty_journal = create_cs_pso(&dev, &rs, &bytes_empty_journal);
+    assert!(dev.state.prewarm.wait_idle(TIMEOUT));
+    assert!(
+        host.compute_create_markers().is_empty(),
+        "forced-off must never prewarm unseen compute templates on an empty journal"
+    );
+}
+
+#[test]
+fn cold_compute_prewarm_auto_on_empty_journal_coalesces_with_demand() {
+    let _milestone_guard = GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host = Arc::new(RecordingPipelineHost::new());
+    let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+    let dev = create_device(Arc::clone(&dyn_host));
+    assert!(
+        dev.state
+            .attach_usage_journal_unless(make_empty_journal(), false)
+    );
+    dev.state.set_prewarm_cold_compute_auto();
+    let rs_id = dyn_host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("root sig");
+    let rs = new_root_signature(Arc::clone(&dyn_host), rs_id, Vec::new(), Vec::new());
+
     let gate = Gate::new();
     let (entered_tx, entered_rx) = mpsc::channel::<u32>();
     let entered_tx = Mutex::new(entered_tx);
@@ -96,7 +190,6 @@ fn cold_compute_prewarm_is_default_off_and_coalesces_with_demand_when_enabled() 
         }
     }));
 
-    dev.state.set_prewarm_cold_compute(true);
     let bytes_on = make_compute_spirv_bytes(0x0001_0601);
     let _pso_on = create_cs_pso(&dev, &rs, &bytes_on);
     if !dev.state.prewarm.enabled() {
@@ -106,7 +199,7 @@ fn cold_compute_prewarm_is_default_off_and_coalesces_with_demand_when_enabled() 
     }
     entered_rx
         .recv_timeout(TIMEOUT)
-        .expect("cold prewarm worker entered host create");
+        .expect("auto cold prewarm worker entered host create on empty journal");
 
     let key = ComputePsoCanonicalKey::new(
         rs_id,
@@ -133,59 +226,46 @@ fn cold_compute_prewarm_is_default_off_and_coalesces_with_demand_when_enabled() 
     assert_eq!(
         host.compute_create_markers(),
         vec![0x0001_0601],
-        "cold prewarm and racing demand bind coalesce to exactly one compile"
+        "auto cold prewarm and racing demand bind coalesce to exactly one compile"
     );
+}
 
-    // 3. When the usage journal already has a record for the template, cold hook must not
-    // double-enqueue it.
-    let dev2 = create_device(Arc::clone(&dyn_host));
-    let rs_id2 = dyn_host
-        .create_root_signature(&RootSignatureDesc::new(&[]))
-        .expect("root sig 2");
-    let nyrs = crate::root_sig::NyrsRootSignature {
-        parameters: Vec::new(),
-        static_samplers: Vec::new(),
-    };
-    let rs_digest = crate::pipeline_usage::root_signature_content_digest(&nyrs.encode(), &[]);
-    let owned_rs2 = Arc::new(
-        OwnedRootSignature::new(
-            Arc::clone(&dev2.state.host),
-            rs_id2,
-            Arc::clone(&dev2.state.deferred_host_handle_reaper),
-        )
-        .with_content_digest(rs_digest)
-        .with_owner_registry(Arc::downgrade(&dev2.state.root_sig_owners)),
-    );
-    dev2.state
-        .root_sig_owners
+#[test]
+fn cold_compute_prewarm_auto_off_on_warm_journal_and_forced_on_no_duplicate() {
+    let _milestone_guard = GPU_MILESTONE_TEST_LOCK
         .lock()
-        .unwrap()
-        .insert(rs_id2, Arc::downgrade(&owned_rs2));
-    let rs2 = new_root_signature(Arc::clone(&dyn_host), rs_id2, Vec::new(), Vec::new());
+        .unwrap_or_else(|p| p.into_inner());
+    let host = Arc::new(RecordingPipelineHost::new());
+    let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
     let bytes_hist = make_compute_spirv_bytes(0x0001_0602);
-    let raw_digest = raw_bytecode_digest(&bytes_hist);
-    let usage_digest = ComputePsoCanonicalKey::new(rs_id2, raw_digest, 0).usage_digest(&rs_digest);
-    let journal = Arc::new(PipelineUsageJournal::from_file(
-        UsageFile {
-            session: 1,
-            entries: vec![UsageEntry {
-                key: PipelineUsageKey::single(usage_digest),
-                stage: UsageStage::Compute,
-                min_first_bind_seq: 0,
-                bind_count: 1,
-                sessions_bound: 1,
-                last_seen_session: 1,
-            }],
-        },
-        4096,
-    ));
-    assert!(dev2.state.attach_usage_journal_unless(journal, false));
-    dev2.state.set_prewarm_cold_compute(true);
+    let (dev2, rs2, owned_rs2, rs_id2, raw_digest) =
+        make_warm_device_with_journal_entry(&dyn_host, &bytes_hist);
+    dev2.state.set_prewarm_cold_compute_auto();
     if !dev2.state.prewarm.enabled() {
         // `NYXIA_PIPELINE_PREWARM_THREADS=0` in the environment: nothing to verify.
         drop(owned_rs2);
         return;
     }
+
+    // 1. Auto mode with a warm journal (`loaded_entries() > 0`) must NOT enqueue unseen cold PSOs.
+    let bytes_unseen = make_compute_spirv_bytes(0x0001_0604);
+    let before_unseen = snapshot_gpu_execution_milestones().pso;
+    let _pso_unseen = create_cs_pso(&dev2, &rs2, &bytes_unseen);
+    assert!(dev2.state.prewarm.wait_idle(TIMEOUT));
+    let after_unseen = snapshot_gpu_execution_milestones()
+        .pso
+        .saturating_sub(before_unseen);
+    assert_eq!(
+        after_unseen.prewarm_enqueued, 0,
+        "auto mode must stay usage-ranked on a warm journal and skip unseen cold compute PSOs"
+    );
+    assert!(
+        host.compute_create_markers().is_empty(),
+        "unseen cold compute PSO must not compile in auto mode on a warm journal"
+    );
+
+    // 2. Forced-on with a warm journal still avoids double-enqueueing a journal-matched template.
+    dev2.state.set_prewarm_cold_compute(true);
     let before = snapshot_gpu_execution_milestones().pso;
     let _pso_hist = create_cs_pso(&dev2, &rs2, &bytes_hist);
     assert!(dev2.state.prewarm.wait_idle(TIMEOUT));

@@ -2443,7 +2443,9 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
                 },
             ),
             prewarm_mesh: std::sync::atomic::AtomicBool::new(false),
-            prewarm_cold_compute: std::sync::atomic::AtomicBool::new(false),
+            prewarm_cold_compute: std::sync::atomic::AtomicU8::new(
+                crate::pipeline_prewarm::COLD_COMPUTE_FORCE_OFF,
+            ),
             eager_pipelines: std::sync::atomic::AtomicBool::new(false),
             eager_translation: std::sync::atomic::AtomicBool::new(false),
             usage_journal: std::sync::OnceLock::new(),

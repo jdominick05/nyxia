@@ -175,10 +175,22 @@ pub(in crate::device) unsafe fn create_compute_pipeline_state_object_with_budget
             &template,
             eager_pipelines,
         );
-        // Opt-in cold experiment (`NYXIA_PREWARM_COLD_COMPUTE=1`): enqueue unseen canonical
-        // compute templates at lowest priority so history-ranked prewarm always wins.
+        // Cold-compute prewarm (`NYXIA_PREWARM_COLD_COMPUTE`, tri-state):
+        // - `1|true|yes|on`: always enqueue unseen canonical compute templates at `RANK_BACKGROUND`.
+        // - `0|false|no|off`: never enqueue unseen canonical compute templates.
+        // - unset/auto: enqueue at `RANK_BACKGROUND` only when the usage journal is absent or has
+        //   zero loaded entries (evaluated here because the usage journal attaches after device
+        //   creation). Warm sessions (`loaded_entries() > 0`) stay strictly usage-ranked.
+        let journal_loaded_entries = dev
+            .state
+            .usage_journal()
+            .map_or(0, |journal| journal.loaded_entries());
+        let cold_mode = dev.state.prewarm_cold_compute.load(Ordering::Relaxed);
         if !eager_pipelines
-            && dev.state.prewarm_cold_compute.load(Ordering::Relaxed)
+            && crate::pipeline_prewarm::should_prewarm_cold_compute(
+                cold_mode,
+                journal_loaded_entries,
+            )
             && template
                 .usage_tracker()
                 .is_none_or(|t| !t.has_known_variants())
