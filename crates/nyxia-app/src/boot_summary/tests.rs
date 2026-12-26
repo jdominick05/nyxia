@@ -1393,6 +1393,24 @@ fn vk_pipeline_feedback_summary_json_is_backward_compatible_and_privacy_safe() {
         feedback_duration_ns_graphics: 120_000,
         feedback_duration_ns_mesh: 29_000,
         feedback_duration_ns_compute: 80_000,
+        vk_create_in_flight_graphics: 1,
+        vk_create_in_flight_mesh: 2,
+        vk_create_in_flight_compute: 3,
+        vk_create_in_flight_total: 6,
+        vk_create_peak_in_flight_graphics: 4,
+        vk_create_peak_in_flight_mesh: 5,
+        vk_create_peak_in_flight_compute: 7,
+        vk_create_peak_in_flight_total: 9,
+        vk_create_overlapping_calls_graphics: 10,
+        vk_create_overlapping_calls_mesh: 11,
+        vk_create_overlapping_calls_compute: 12,
+        vk_create_overlapping_calls_total: 15,
+        vk_create_max_ns_graphics: 250_000,
+        vk_create_max_ns_mesh: 175_000,
+        vk_create_max_ns_compute: 95_000,
+        vk_create_duration_hist_graphics: [1, 2, 3, 4, 5, 6, 7],
+        vk_create_duration_hist_mesh: [7, 6, 5, 4, 3, 2, 1],
+        vk_create_duration_hist_compute: [2, 4, 6, 8, 10, 12, 14],
         ..Default::default()
     };
     let mut with_fb = without;
@@ -1416,6 +1434,33 @@ fn vk_pipeline_feedback_summary_json_is_backward_compatible_and_privacy_safe() {
     assert_eq!(fb["feedback_duration_ns_graphics"], 120_000);
     assert_eq!(fb["feedback_duration_ns_mesh"], 29_000);
     assert_eq!(fb["feedback_duration_ns_compute"], 80_000);
+    assert_eq!(fb["vk_create_in_flight_graphics"], 1);
+    assert_eq!(fb["vk_create_in_flight_mesh"], 2);
+    assert_eq!(fb["vk_create_in_flight_compute"], 3);
+    assert_eq!(fb["vk_create_in_flight_total"], 6);
+    assert_eq!(fb["vk_create_peak_in_flight_graphics"], 4);
+    assert_eq!(fb["vk_create_peak_in_flight_mesh"], 5);
+    assert_eq!(fb["vk_create_peak_in_flight_compute"], 7);
+    assert_eq!(fb["vk_create_peak_in_flight_total"], 9);
+    assert_eq!(fb["vk_create_overlapping_calls_graphics"], 10);
+    assert_eq!(fb["vk_create_overlapping_calls_mesh"], 11);
+    assert_eq!(fb["vk_create_overlapping_calls_compute"], 12);
+    assert_eq!(fb["vk_create_overlapping_calls_total"], 15);
+    assert_eq!(fb["vk_create_max_ns_graphics"], 250_000);
+    assert_eq!(fb["vk_create_max_ns_mesh"], 175_000);
+    assert_eq!(fb["vk_create_max_ns_compute"], 95_000);
+    assert_eq!(
+        fb["vk_create_duration_hist_graphics"],
+        serde_json::json!([1, 2, 3, 4, 5, 6, 7])
+    );
+    assert_eq!(
+        fb["vk_create_duration_hist_mesh"],
+        serde_json::json!([7, 6, 5, 4, 3, 2, 1])
+    );
+    assert_eq!(
+        fb["vk_create_duration_hist_compute"],
+        serde_json::json!([2, 4, 6, 8, 10, 12, 14])
+    );
     assert_eq!(
         sorted_object_keys(fb),
         vec![
@@ -1434,12 +1479,88 @@ fn vk_pipeline_feedback_summary_json_is_backward_compatible_and_privacy_safe() {
             "feedback_valid_mesh",
             "physical_mesh_err",
             "physical_mesh_ok",
+            "vk_create_duration_hist_compute",
+            "vk_create_duration_hist_graphics",
+            "vk_create_duration_hist_mesh",
+            "vk_create_in_flight_compute",
+            "vk_create_in_flight_graphics",
+            "vk_create_in_flight_mesh",
+            "vk_create_in_flight_total",
+            "vk_create_max_ns_compute",
+            "vk_create_max_ns_graphics",
+            "vk_create_max_ns_mesh",
             "vk_create_mesh_pipelines_ns",
+            "vk_create_overlapping_calls_compute",
+            "vk_create_overlapping_calls_graphics",
+            "vk_create_overlapping_calls_mesh",
+            "vk_create_overlapping_calls_total",
+            "vk_create_peak_in_flight_compute",
+            "vk_create_peak_in_flight_graphics",
+            "vk_create_peak_in_flight_mesh",
+            "vk_create_peak_in_flight_total",
         ]
     );
     let decoded: BootProbeSummary =
         serde_json::from_str(&fb_json).expect("round-trip vk_pipeline_feedback");
     assert_eq!(decoded.vk_pipeline_feedback, with_fb.vk_pipeline_feedback);
+
+    // Legacy JSON containing `vk_pipeline_feedback` without the concurrency/histogram fields
+    // deserializes cleanly with zeros via `#[serde(default)]`.
+    let legacy_fb_json = r#"{
+  "schema_version": 1,
+  "stage": "entry",
+  "status": "EXITED",
+  "exit_code": 0,
+  "timeout_ms": 5000,
+  "elapsed_ms": 17,
+  "entry": "app.exe",
+  "gpu_runtime": "vulkan_1_3",
+  "faults": { "host_fault_logs": 0, "guest_faults": 0, "guest_breakpoints": 0 },
+  "hle": { "trace_requested": false, "recent_calls_retained": 0 },
+  "d3d12": { "trace_enabled": false },
+  "vk_pipeline_feedback": {
+    "physical_mesh_ok": 3,
+    "physical_mesh_err": 1,
+    "vk_create_mesh_pipelines_ns": 9000,
+    "feedback_valid_graphics": 2,
+    "feedback_valid_mesh": 3,
+    "feedback_valid_compute": 4,
+    "feedback_cache_hit_graphics": 1,
+    "feedback_cache_hit_mesh": 2,
+    "feedback_cache_hit_compute": 3,
+    "feedback_cache_miss_graphics": 1,
+    "feedback_cache_miss_mesh": 1,
+    "feedback_cache_miss_compute": 1,
+    "feedback_base_accel_count": 0,
+    "feedback_duration_ns_graphics": 5000,
+    "feedback_duration_ns_mesh": 6000,
+    "feedback_duration_ns_compute": 7000
+  }
+}"#;
+    let legacy_fb: BootProbeSummary =
+        serde_json::from_str(legacy_fb_json).expect("deserialize legacy vk_pipeline_feedback");
+    assert_eq!(
+        legacy_fb.vk_pipeline_feedback,
+        Some(VkPipelineFeedbackSummary {
+            physical_mesh_ok: 3,
+            physical_mesh_err: 1,
+            vk_create_mesh_pipelines_ns: 9_000,
+            feedback_valid_graphics: 2,
+            feedback_valid_mesh: 3,
+            feedback_valid_compute: 4,
+            feedback_cache_hit_graphics: 1,
+            feedback_cache_hit_mesh: 2,
+            feedback_cache_hit_compute: 3,
+            feedback_cache_miss_graphics: 1,
+            feedback_cache_miss_mesh: 1,
+            feedback_cache_miss_compute: 1,
+            feedback_base_accel_count: 0,
+            feedback_duration_ns_graphics: 5_000,
+            feedback_duration_ns_mesh: 6_000,
+            feedback_duration_ns_compute: 7_000,
+            ..Default::default()
+        })
+    );
 }
 
 #[test]

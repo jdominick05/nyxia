@@ -106,6 +106,62 @@ pub(crate) struct VkPipelineFeedbackSummary {
     pub(crate) feedback_duration_ns_mesh: u64,
     /// Cumulative driver-reported creation feedback duration for compute pipelines (ns).
     pub(crate) feedback_duration_ns_compute: u64,
+    /// Current in-flight physical `vkCreate*Pipelines` calls for graphics pipelines.
+    #[serde(default)]
+    pub(crate) vk_create_in_flight_graphics: u64,
+    /// Current in-flight physical `vkCreate*Pipelines` calls for mesh pipelines.
+    #[serde(default)]
+    pub(crate) vk_create_in_flight_mesh: u64,
+    /// Current in-flight physical `vkCreate*Pipelines` calls for compute pipelines.
+    #[serde(default)]
+    pub(crate) vk_create_in_flight_compute: u64,
+    /// Current in-flight physical `vkCreate*Pipelines` calls across all stages.
+    #[serde(default)]
+    pub(crate) vk_create_in_flight_total: u64,
+    /// Monotonic peak concurrent physical `vkCreate*Pipelines` calls for graphics pipelines.
+    #[serde(default)]
+    pub(crate) vk_create_peak_in_flight_graphics: u64,
+    /// Monotonic peak concurrent physical `vkCreate*Pipelines` calls for mesh pipelines.
+    #[serde(default)]
+    pub(crate) vk_create_peak_in_flight_mesh: u64,
+    /// Monotonic peak concurrent physical `vkCreate*Pipelines` calls for compute pipelines.
+    #[serde(default)]
+    pub(crate) vk_create_peak_in_flight_compute: u64,
+    /// Monotonic peak concurrent physical `vkCreate*Pipelines` calls across all stages.
+    #[serde(default)]
+    pub(crate) vk_create_peak_in_flight_total: u64,
+    /// Monotonic count of overlapping physical `vkCreate*Pipelines` calls for graphics pipelines.
+    #[serde(default)]
+    pub(crate) vk_create_overlapping_calls_graphics: u64,
+    /// Monotonic count of overlapping physical `vkCreate*Pipelines` calls for mesh pipelines.
+    #[serde(default)]
+    pub(crate) vk_create_overlapping_calls_mesh: u64,
+    /// Monotonic count of overlapping physical `vkCreate*Pipelines` calls for compute pipelines.
+    #[serde(default)]
+    pub(crate) vk_create_overlapping_calls_compute: u64,
+    /// Monotonic count of overlapping physical `vkCreate*Pipelines` calls across all stages.
+    #[serde(default)]
+    pub(crate) vk_create_overlapping_calls_total: u64,
+    /// Monotonic max single-call physical `vkCreate*Pipelines` wall duration for graphics (ns).
+    #[serde(default)]
+    pub(crate) vk_create_max_ns_graphics: u64,
+    /// Monotonic max single-call physical `vkCreate*Pipelines` wall duration for mesh (ns).
+    #[serde(default)]
+    pub(crate) vk_create_max_ns_mesh: u64,
+    /// Monotonic max single-call physical `vkCreate*Pipelines` wall duration for compute (ns).
+    #[serde(default)]
+    pub(crate) vk_create_max_ns_compute: u64,
+    /// Monotonic 7-bucket log-scaled wall-duration histogram for physical graphics pipeline creation.
+    #[serde(default)]
+    pub(crate) vk_create_duration_hist_graphics:
+        [u64; gantry_host::vkhost::VK_CREATE_DURATION_BUCKETS],
+    /// Monotonic 7-bucket log-scaled wall-duration histogram for physical mesh pipeline creation.
+    #[serde(default)]
+    pub(crate) vk_create_duration_hist_mesh: [u64; gantry_host::vkhost::VK_CREATE_DURATION_BUCKETS],
+    /// Monotonic 7-bucket log-scaled wall-duration histogram for physical compute pipeline creation.
+    #[serde(default)]
+    pub(crate) vk_create_duration_hist_compute:
+        [u64; gantry_host::vkhost::VK_CREATE_DURATION_BUCKETS],
 }
 
 impl VkPipelineFeedbackSummary {
@@ -128,6 +184,24 @@ impl VkPipelineFeedbackSummary {
             feedback_duration_ns_graphics: metrics.feedback_duration_ns_graphics,
             feedback_duration_ns_mesh: metrics.feedback_duration_ns_mesh,
             feedback_duration_ns_compute: metrics.feedback_duration_ns_compute,
+            vk_create_in_flight_graphics: metrics.vk_create_in_flight_graphics,
+            vk_create_in_flight_mesh: metrics.vk_create_in_flight_mesh,
+            vk_create_in_flight_compute: metrics.vk_create_in_flight_compute,
+            vk_create_in_flight_total: metrics.vk_create_in_flight_total,
+            vk_create_peak_in_flight_graphics: metrics.vk_create_peak_in_flight_graphics,
+            vk_create_peak_in_flight_mesh: metrics.vk_create_peak_in_flight_mesh,
+            vk_create_peak_in_flight_compute: metrics.vk_create_peak_in_flight_compute,
+            vk_create_peak_in_flight_total: metrics.vk_create_peak_in_flight_total,
+            vk_create_overlapping_calls_graphics: metrics.vk_create_overlapping_calls_graphics,
+            vk_create_overlapping_calls_mesh: metrics.vk_create_overlapping_calls_mesh,
+            vk_create_overlapping_calls_compute: metrics.vk_create_overlapping_calls_compute,
+            vk_create_overlapping_calls_total: metrics.vk_create_overlapping_calls_total,
+            vk_create_max_ns_graphics: metrics.vk_create_max_ns_graphics,
+            vk_create_max_ns_mesh: metrics.vk_create_max_ns_mesh,
+            vk_create_max_ns_compute: metrics.vk_create_max_ns_compute,
+            vk_create_duration_hist_graphics: metrics.vk_create_duration_hist_graphics,
+            vk_create_duration_hist_mesh: metrics.vk_create_duration_hist_mesh,
+            vk_create_duration_hist_compute: metrics.vk_create_duration_hist_compute,
         }
     }
 }
