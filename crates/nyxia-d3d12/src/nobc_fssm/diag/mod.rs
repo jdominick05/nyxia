@@ -8,8 +8,9 @@ mod insts;
 
 #[allow(unused_imports)]
 pub(super) use self::cfg::{
-    format_fssm_spv_err_cfg_summary, format_fssm_spv_err_cfg_summary_with_caps,
-    is_cfg_structurizer_refusal,
+    MAX_FSSM_SPV_ERR_IR_CHARS, format_fssm_spv_err_cfg_summary,
+    format_fssm_spv_err_cfg_summary_with_caps, format_fssm_spv_err_ir_summary,
+    format_fssm_spv_err_ir_summary_with_cap, is_cfg_structurizer_refusal,
 };
 pub(super) use self::dedup::SGPR_DIAG_DEDUPER;
 #[allow(unused_imports)]

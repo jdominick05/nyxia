@@ -6653,7 +6653,8 @@ fn fssm_spv_err_diag_trace_emits_deduped_sanitized_lines() {
             && !err_lines[1].contains(" err_op=")
             && !err_lines[1].contains(" err_win_ops=")
             && !err_lines[1].contains(" err_inst=")
-            && !err_lines[1].contains(" cfg="),
+            && !err_lines[1].contains(" cfg=")
+            && !err_lines[1].contains(" err_ir="),
         "unexpected decode line: {}",
         err_lines[1]
     );
@@ -6725,7 +6726,10 @@ fn fssm_spv_err_cfg_diag_trace_emits_cfg_summary() {
             && line
                 .contains(" err_win_ops=[s_nop(<-imm(0x0000))@0x0;*s_branch(<-imm(0xffff))@0x4]")
             && line.contains(" err_inst=s_branch(<-imm(0xffff))")
-            && line.contains(" cfg=blocks=2 err_b=1 [b0@0x0p0->1; *b1@0x4p2->1] sig_sample="),
+            && line.contains(" cfg=blocks=2 err_b=1 [b0@0x0p0->1; *b1@0x4p2->1]")
+            && line.contains(
+                " err_ir={b=1@0x4 start=true preds=[0:jump,1:jump] phis=[] defs=[]} sig_sample="
+            ),
         "unexpected CFG diag line: {line}"
     );
 }

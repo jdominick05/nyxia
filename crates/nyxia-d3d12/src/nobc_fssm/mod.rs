@@ -96,11 +96,12 @@ use diag::program_needs_bvh_stub;
 #[cfg(test)]
 use diag::{
     DiagDeduper, FSSM_T1_SAMPLE_MAX_DWORDS, MAX_FSSM_DIAG_ERR_CHARS, MAX_FSSM_DIAG_INSTS,
-    MAX_FSSM_SPV_ERR_WIN_OPS_CHARS, SpvErrDiagDeduper, StagedDiagDeduper,
-    collect_uncovered_sgpr_insts, collect_unmapped_vgpr_insts, extract_fssm_ext_diag,
-    extract_spv_err_op_window, extract_spv_err_op_window_from_decoded,
+    MAX_FSSM_SPV_ERR_IR_CHARS, MAX_FSSM_SPV_ERR_WIN_OPS_CHARS, SpvErrDiagDeduper,
+    StagedDiagDeduper, collect_uncovered_sgpr_insts, collect_unmapped_vgpr_insts,
+    extract_fssm_ext_diag, extract_spv_err_op_window, extract_spv_err_op_window_from_decoded,
     format_fssm_io_from_builders, format_fssm_spv_err_cfg_summary,
-    format_fssm_spv_err_cfg_summary_with_caps, format_fssm_vgpr_diag_with_details,
+    format_fssm_spv_err_cfg_summary_with_caps, format_fssm_spv_err_ir_summary,
+    format_fssm_spv_err_ir_summary_with_cap, format_fssm_vgpr_diag_with_details,
     format_inst_operand_summary, format_mapped_vgprs_summary, format_spv_err_win_ops_with_cap,
     is_cfg_structurizer_refusal, sanitize_diag_error, spv_err_offset, stage_label,
 };
