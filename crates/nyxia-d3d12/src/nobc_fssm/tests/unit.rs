@@ -8290,3 +8290,341 @@ fn gantry_c039c00_uninit_entry_sgpr_pc_rel_phi() {
         validate_spirv_if_available(&module.words);
     }
 }
+
+#[test]
+fn gantry_187382c_loop_carried_vgpr_mixed_pc_rel_phi() {
+    let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+    let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+    };
+    let sopc = |op: u32, ssrc0: u32, ssrc1: u32| 0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0;
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let vop2 =
+        |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+    let vop3 = |op: u32, vdst: u32, sdst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+        [
+            0xD400_0000 | (op << 16) | (sdst << 8) | vdst,
+            (s2 << 18) | (s1 << 9) | s0,
+        ]
+    };
+    let s_load_dwordx2 = |sdata: u32, sbase: u32, soffset: u32, imm: i32| -> [u32; 2] {
+        [
+            0xF404_0000 | (sdata << 6) | (sbase >> 1),
+            (soffset << 25) | ((imm as u32) & 0x001F_FFFF),
+        ]
+    };
+    let global_store_dwordx2 = |vaddr: u32, vdata: u32, saddr: u32| -> [u32; 2] {
+        [0xDC74_8000, (saddr << 16) | (vdata << 8) | vaddr]
+    };
+    let s_branch = |simm16: i16| 0xBF82_0000 | (simm16 as u16 as u32);
+    let s_cbranch_scc1 = |simm16: i16| 0xBF85_0000 | (simm16 as u16 as u32);
+    const NULL: u32 = gfx10_spv::gfx10::NULL as u32;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const RODATA: [u32; 6] = [
+        0x1000_0001,
+        0x1000_0002,
+        0x1000_0003,
+        0x1000_0004,
+        0x1000_0005,
+        0x1000_0006,
+    ];
+
+    // Synthetic wave32 compute shader (Pattern 1 from gantry#205): narrows
+    // EXEC with s_and_saveexec_b32 (no execz guard), loops twice across a
+    // scalar if/else whose THEN arm overwrites scratch v[44:45] with a
+    // PC-relative .rodata address and promotes via guarded v_readfirstlane_b32,
+    // while the ELSE arm derives s[6:7] purely in SGPRs, creating dead
+    // loop-carried VGPR mixed pc_rel phis at the merge. Fails on gantry
+    // c039c00 and passes on 187382c (gantry#205).
+    let mut w = Vec::new();
+    w.push(sop1(0x1F, 40, 0)); // s_getpc_b64 s[40:41]
+    let pc_base = w.len() as u32 * 4;
+    let lit_then = w.len() + 1;
+    w.extend([sop2(0x00, 42, 40, 255), 0]); // s_add_u32 s42, s40, (&RODATA - pc_base)
+    w.push(sop2(0x04, 43, 41, 0x80)); // s_addc_u32 s43, s41, 0
+    let lit_else = w.len() + 1;
+    w.extend([sop2(0x00, 44, 40, 255), 0]); // s_add_u32 s44, s40, (&RODATA[2] - pc_base)
+    w.push(sop2(0x04, 45, 41, 0x80)); // s_addc_u32 s45, s41, 0
+    w.push(sop1(0x03, 20, 0x80)); // s_mov_b32 s20, 0 (loop counter)
+    w.push(0x7D86_0002); // v_cmp_le_u32 vcc, s2, v0 (no execz branch)
+    w.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+    let loop_hdr = w.len();
+    w.push(sopc(0x08, 20, 0x80)); // s_cmp_gt_u32 s20, 0
+    let br_else = w.len();
+    w.push(0); // s_cbranch_scc1 -> else_arm
+    // THEN: compute PC-relative VGPR addr in v[44:45] and guarded readfirstlane
+    w.push(vop2(0x1A, 5, 0x82, 0)); // v_lshlrev_b32 v5, 2, v0
+    w.extend(vop3(0x30F, 44, 106, 42, 256 + 5, 0)); // v_add_co_u32 v44, vcc, s42, v5
+    w.push(vop1(0x01, 8, 0x80)); // v_mov_b32 v8, 0
+    w.push(vop2(0x28, 45, 43, 8)); // v_add_co_ci_u32 v45, vcc, s43, v8
+    w.push(vop1(0x02, 6, 256 + 44)); // v_readfirstlane_b32 s6, v44
+    w.push(vop1(0x02, 7, 256 + 45)); // v_readfirstlane_b32 s7, v45
+    let br_merge = w.len();
+    w.push(0); // s_branch -> merge
+    // ELSE: scalar copy leaving v[44:45] untouched from loop-header phi
+    let else_arm = w.len();
+    w.push(sop1(0x03, 6, 44)); // s_mov_b32 s6, s44
+    w.push(sop1(0x03, 7, 45)); // s_mov_b32 s7, s45
+    let merge = w.len();
+    w.extend(s_load_dwordx2(46, 6, NULL, 0)); // s_load_dwordx2 s[46:47], s[6:7], null, 0
+    w.push(vop1(0x01, 10, 46)); // v_mov_b32 v10, s46
+    w.push(vop1(0x01, 11, 47)); // v_mov_b32 v11, s47
+    w.push(vop2(0x1A, 9, 0x83, 0)); // v_lshlrev_b32 v9, 3, v0
+    w.extend(global_store_dwordx2(9, 10, 0)); // global_store_dwordx2 v9, v[10:11], s[0:1]
+    w.push(sop2(0x00, 20, 20, 0x81)); // s_add_u32 s20, s20, 1
+    w.push(sopc(0x0A, 20, 0x82)); // s_cmp_lt_u32 s20, 2
+    let br_loop = w.len();
+    w.push(0); // s_cbranch_scc1 -> loop_hdr
+    w.push(S_ENDPGM);
+
+    w[br_else] = s_cbranch_scc1((else_arm as isize - br_else as isize - 1) as i16);
+    w[br_merge] = s_branch((merge as isize - br_merge as isize - 1) as i16);
+    w[br_loop] = s_cbranch_scc1((loop_hdr as isize - br_loop as isize - 1) as i16);
+    let rodata_byte_off = w.len() as u32 * 4;
+    w[lit_then] = rodata_byte_off - pc_base;
+    w[lit_else] = (rodata_byte_off + 8) - pc_base;
+    w.extend(RODATA);
+
+    let code: Vec<u8> = w.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = ir::build(&code, false, 1).expect("build synthetic IR");
+    let mut inputs = Vec::new();
+    if let Some(&(_, tid)) = program.inputs.iter().find(|(reg, _)| *reg == Reg::V(0)) {
+        inputs.push((tid, Input::ThreadIdInGroup(0)));
+    }
+    let root_block = RootBlock::layout(&[RootShape::Constants(3)], false).expect("root layout");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+    ];
+    let io = Io {
+        inputs,
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let module = emit_compute_root_with(
+        &program,
+        &io,
+        &root_block,
+        &bindings,
+        [32, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("expected dead loop-carried VGPR mixed pc_rel phi to emit");
+    assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+    validate_spirv_if_available(&module.words);
+}
+
+#[test]
+fn gantry_187382c_selection_merge_targeting_loop_header() {
+    let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+    let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+    };
+    let sopc = |op: u32, ssrc0: u32, ssrc1: u32| 0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0;
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let vop2 =
+        |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+    let global_store_dword = |vaddr: u32, vdata: u32, saddr: u32| -> [u32; 2] {
+        [0xDC70_8000, (saddr << 16) | (vdata << 8) | vaddr]
+    };
+    let s_cbranch_scc1 = |simm16: i16| 0xBF85_0000 | (simm16 as u16 as u32);
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    // Synthetic wave32 compute shader (Case A from gantry#206): selection at B1
+    // sits outside loop H and converges at H (Target::Block(H)) via a direct
+    // arm and a multi-exit inner loop (B2..B3), while B0 also branches straight
+    // to H so B1 does not dominate H. Fails on gantry c039c00 and passes on
+    // 187382c (gantry#206).
+    let mut w = Vec::new();
+    // B0: init counters, optionally jump directly to target loop header H
+    w.push(sop1(0x03, 5, 0x80)); // s_mov_b32 s5, 0 (accumulator)
+    w.push(sop1(0x03, 4, 0x80)); // s_mov_b32 s4, 0 (inner loop counter)
+    w.push(sop1(0x03, 6, 0x80)); // s_mov_b32 s6, 0 (target loop counter)
+    w.push(sopc(0x06, 2, 0x80)); // s_cmp_eq_u32 s2, 0
+    let br_b0_h = w.len();
+    w.push(0); // s_cbranch_scc1 -> target_hdr
+    // B1: selection header outside loop H
+    w.push(sop2(0x00, 5, 5, 0x8A)); // s_add_u32 s5, s5, 10
+    w.push(sopc(0x06, 3, 0x80)); // s_cmp_eq_u32 s3, 0
+    let br_b1_h = w.len();
+    w.push(0); // s_cbranch_scc1 -> target_hdr (direct arm)
+    // B2: inner multi-exit loop header
+    let inner_hdr = w.len();
+    w.push(sopc(0x06, 3, 0x81)); // s_cmp_eq_u32 s3, 1
+    let br_b2_h = w.len();
+    w.push(0); // s_cbranch_scc1 -> target_hdr (exit 1)
+    // B3: inner loop latch
+    w.push(sop2(0x00, 5, 5, 0x83)); // s_add_u32 s5, s5, 3
+    w.push(sop2(0x00, 4, 4, 0x81)); // s_add_u32 s4, s4, 1
+    w.push(sopc(0x0A, 4, 0x82)); // s_cmp_lt_u32 s4, 2
+    let br_b3_inner = w.len();
+    w.push(0); // s_cbranch_scc1 -> inner_hdr (fallthrough exits to target_hdr)
+    // H: target loop header
+    let target_hdr = w.len();
+    w.push(sop2(0x00, 5, 5, 0x81)); // s_add_u32 s5, s5, 1
+    w.push(sop2(0x00, 6, 6, 0x81)); // s_add_u32 s6, s6, 1
+    w.push(sopc(0x0A, 6, 0x82)); // s_cmp_lt_u32 s6, 2
+    let br_h_self = w.len();
+    w.push(0); // s_cbranch_scc1 -> target_hdr
+    // Exit: store accumulator
+    w.push(vop1(0x01, 4, 5)); // v_mov_b32 v4, s5
+    w.push(vop2(0x1A, 9, 0x82, 0)); // v_lshlrev_b32 v9, 2, v0
+    w.extend(global_store_dword(9, 4, 0)); // global_store_dword v9, v4, s[0:1]
+    w.push(S_ENDPGM);
+
+    w[br_b0_h] = s_cbranch_scc1((target_hdr as isize - br_b0_h as isize - 1) as i16);
+    w[br_b1_h] = s_cbranch_scc1((target_hdr as isize - br_b1_h as isize - 1) as i16);
+    w[br_b2_h] = s_cbranch_scc1((target_hdr as isize - br_b2_h as isize - 1) as i16);
+    w[br_b3_inner] = s_cbranch_scc1((inner_hdr as isize - br_b3_inner as isize - 1) as i16);
+    w[br_h_self] = s_cbranch_scc1((target_hdr as isize - br_h_self as isize - 1) as i16);
+
+    let code: Vec<u8> = w.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = ir::build(&code, false, 1).expect("build synthetic IR");
+    let mut inputs = Vec::new();
+    if let Some(&(_, tid)) = program.inputs.iter().find(|(reg, _)| *reg == Reg::V(0)) {
+        inputs.push((tid, Input::ThreadIdInGroup(0)));
+    }
+    let root_block = RootBlock::layout(&[RootShape::Constants(4)], false).expect("root layout");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+    ];
+    let io = Io {
+        inputs,
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let module = emit_compute_root_with(
+        &program,
+        &io,
+        &root_block,
+        &bindings,
+        [32, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("expected synthetic selection merge targeting loop header to emit");
+    assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+    validate_spirv_if_available(&module.words);
+}
+
+#[test]
+fn gantry_187382c_mirrored_latch_irreducible_loop() {
+    let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+    let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+    };
+    let sopc = |op: u32, ssrc0: u32, ssrc1: u32| 0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0;
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let vop2 =
+        |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+    let global_store_dword = |vaddr: u32, vdata: u32, saddr: u32| -> [u32; 2] {
+        [0xDC70_8000, (saddr << 16) | (vdata << 8) | vaddr]
+    };
+    let s_branch = |simm16: i16| 0xBF82_0000 | (simm16 as u16 as u32);
+    let s_cbranch_scc1 = |simm16: i16| 0xBF85_0000 | (simm16 as u16 as u32);
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    // Synthetic wave32 compute shader (gantry#203): two-entry irreducible loop
+    // whose smaller cyclic latch ({hdr, latch}) exits to the tail and re-enters
+    // the acyclic entry chain (chain_a..chain_c). split_irreducible must clone
+    // the acyclic chain instead of the cyclic exit-bearing latch. Fails on
+    // gantry c039c00 and passes on 187382c (gantry#203).
+    let mut w = Vec::new();
+    // b0: init counters; if s2 == 0 -> early_end
+    w.push(sop1(0x03, 5, 0x80)); // s_mov_b32 s5, 0
+    w.push(sop1(0x03, 7, 0x80)); // s_mov_b32 s7, 0
+    w.push(sopc(0x06, 2, 0x80)); // s_cmp_eq_u32 s2, 0
+    let br_early_end = w.len();
+    w.push(0); // s_cbranch_scc1 -> early_end
+    // b1: if s2 == 1 -> exit_join
+    w.push(sop2(0x00, 5, 5, 0x81)); // s_add_u32 s5, s5, 1
+    w.push(sopc(0x06, 2, 0x81)); // s_cmp_eq_u32 s2, 1
+    let br_b1_exit = w.len();
+    w.push(0); // s_cbranch_scc1 -> exit_join
+    // b2: if s2 == 2 -> chain_a (entry 1)
+    w.push(sopc(0x06, 2, 0x82)); // s_cmp_eq_u32 s2, 2
+    let br_b2_chain = w.len();
+    w.push(0); // s_cbranch_scc1 -> chain_a
+    // b3: jump to hdr (entry 2)
+    w.push(sop2(0x00, 5, 5, 0x84)); // s_add_u32 s5, s5, 4
+    let br_b3_hdr = w.len();
+    w.push(0); // s_branch -> hdr
+    // latch: s7 += 1, s5 += 10; if s7 == 1 -> hdr; else -> chain_a
+    let latch = w.len();
+    w.push(sop2(0x00, 7, 7, 0x81)); // s_add_u32 s7, s7, 1
+    w.push(sop2(0x00, 5, 5, 0x8A)); // s_add_u32 s5, s5, 10
+    w.push(sopc(0x06, 7, 0x81)); // s_cmp_eq_u32 s7, 1
+    let br_latch_hdr = w.len();
+    w.push(0); // s_cbranch_scc1 -> hdr
+    // fallthrough into chain_a
+    let chain_a = w.len();
+    w.push(sop2(0x00, 5, 5, 0x82)); // s_add_u32 s5, s5, 2
+    let br_a_b = w.len();
+    w.push(0); // s_branch -> chain_b
+    let chain_b = w.len();
+    w.push(sop2(0x00, 5, 5, 0x85)); // s_add_u32 s5, s5, 5
+    let br_b_c = w.len();
+    w.push(0); // s_branch -> chain_c
+    let chain_c = w.len();
+    w.push(sop2(0x00, 5, 5, 0x87)); // s_add_u32 s5, s5, 7
+    // fallthrough into hdr
+    let hdr = w.len();
+    w.push(sopc(0x0A, 7, 3)); // s_cmp_lt_u32 s7, s3
+    let br_hdr_latch = w.len();
+    w.push(0); // s_cbranch_scc1 -> latch
+    // exit_join
+    let exit_join = w.len();
+    w.push(vop1(0x01, 4, 5)); // v_mov_b32 v4, s5
+    w.push(vop2(0x1A, 9, 0x82, 0)); // v_lshlrev_b32 v9, 2, v0
+    w.extend(global_store_dword(9, 4, 0)); // global_store_dword v9, v4, s[0:1]
+    let early_end = w.len();
+    w.push(S_ENDPGM);
+
+    w[br_early_end] = s_cbranch_scc1((early_end as isize - br_early_end as isize - 1) as i16);
+    w[br_b1_exit] = s_cbranch_scc1((exit_join as isize - br_b1_exit as isize - 1) as i16);
+    w[br_b2_chain] = s_cbranch_scc1((chain_a as isize - br_b2_chain as isize - 1) as i16);
+    w[br_b3_hdr] = s_branch((hdr as isize - br_b3_hdr as isize - 1) as i16);
+    w[br_latch_hdr] = s_cbranch_scc1((hdr as isize - br_latch_hdr as isize - 1) as i16);
+    w[br_a_b] = s_branch((chain_b as isize - br_a_b as isize - 1) as i16);
+    w[br_b_c] = s_branch((chain_c as isize - br_b_c as isize - 1) as i16);
+    w[br_hdr_latch] = s_cbranch_scc1((latch as isize - br_hdr_latch as isize - 1) as i16);
+
+    let code: Vec<u8> = w.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = ir::build(&code, false, 1).expect("build synthetic IR");
+    let mut inputs = Vec::new();
+    if let Some(&(_, tid)) = program.inputs.iter().find(|(reg, _)| *reg == Reg::V(0)) {
+        inputs.push((tid, Input::ThreadIdInGroup(0)));
+    }
+    let root_block = RootBlock::layout(&[RootShape::Constants(4)], false).expect("root layout");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+    ];
+    let io = Io {
+        inputs,
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let module = emit_compute_root_with(
+        &program,
+        &io,
+        &root_block,
+        &bindings,
+        [32, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("expected mirrored-latch irreducible loop to emit");
+    assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+    validate_spirv_if_available(&module.words);
+}
