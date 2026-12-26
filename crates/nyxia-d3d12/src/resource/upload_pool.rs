@@ -1,0 +1,504 @@
+//! Std-only persistent bounded worker pool for pure-CPU Xbox texture upload preparation.
+//!
+//! Workers execute only CPU-side guest memory diffing and detiling jobs and never hold an
+//! `Arc<UploadTracker>` or perform host calls. Staging, submission, and commit stay strictly on
+//! the submit thread in original snapshot order.
+//!
+//! * **Lazy spawn.** No worker thread is spawned until a batch requests `worker_count > 1`.
+//! * **Bounded.** Background workers grow lazily up to `worker_count - 1` (capped at
+//!   `max_workers - 1` so background workers plus the submit thread never exceed `max_workers`).
+//! * **Concurrent-caller safe.** Each [`UploadPreparePool::execute_batch`] call owns a per-batch
+//!   completion state so concurrent callers share workers without a global batch lock.
+//! * **Panic-isolated.** Jobs run inside `std::panic::catch_unwind`; panics populate only their
+//!   own result slot via `on_panic` and never poison or deadlock the pool.
+//! * **Inline fallback.** When `worker_count <= 1`, the pool is shutting down, or thread
+//!   spawning fails, the submit thread executes remaining jobs inline.
+//! * **Clean shutdown.** [`Drop`] signals shutdown, wakes workers, discards unstarted queued
+//!   tasks, and joins every worker handle with a self-join guard.
+
+use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+type QueuedTask = Box<dyn FnOnce() + Send>;
+
+struct PoolQueue {
+    tasks: VecDeque<QueuedTask>,
+    shutdown: bool,
+}
+
+struct Shared {
+    queue: Mutex<PoolQueue>,
+    work: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolQueue> {
+        self.queue.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn next_task(&self) -> Option<QueuedTask> {
+        let mut q = self.lock();
+        loop {
+            if q.shutdown {
+                return None;
+            }
+            if let Some(task) = q.tasks.pop_front() {
+                return Some(task);
+            }
+            q = self.work.wait(q).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn worker_loop(&self) {
+        while let Some(task) = self.next_task() {
+            task();
+        }
+    }
+}
+
+struct BatchInner<J, O> {
+    pending: VecDeque<(usize, J)>,
+    slots: Vec<Option<O>>,
+    remaining: usize,
+}
+
+struct BatchState<J, O, F, P> {
+    inner: Mutex<BatchInner<J, O>>,
+    done: Condvar,
+    run: F,
+    on_panic: P,
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+impl<J, O, F, P> BatchState<J, O, F, P>
+where
+    F: Fn(&J) -> O,
+    P: Fn(String) -> O,
+{
+    fn pop_next(&self) -> Option<(usize, J)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .pop_front()
+    }
+
+    fn complete_slot(&self, idx: usize, outcome: O) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.slots[idx] = Some(outcome);
+        inner.remaining = inner.remaining.saturating_sub(1);
+        if inner.remaining == 0 {
+            self.done.notify_all();
+        }
+    }
+
+    fn drain_pending(&self) {
+        while let Some((idx, job)) = self.pop_next() {
+            let outcome = match std::panic::catch_unwind(AssertUnwindSafe(|| (self.run)(&job))) {
+                Ok(out) => out,
+                Err(payload) => (self.on_panic)(panic_message(payload.as_ref())),
+            };
+            // Drop owned job references (e.g. `Arc<ResourceInner>`) outside the batch lock.
+            drop(job);
+            self.complete_slot(idx, outcome);
+        }
+    }
+
+    fn wait_and_take_results(&self) -> Vec<O> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        while inner.remaining > 0 {
+            inner = self.done.wait(inner).unwrap_or_else(|p| p.into_inner());
+        }
+        inner
+            .slots
+            .iter_mut()
+            .map(|slot| {
+                slot.take()
+                    .unwrap_or_else(|| (self.on_panic)("upload prepare slot left empty".to_owned()))
+            })
+            .collect()
+    }
+}
+
+/// Persistent bounded worker pool owned by `UploadTracker` for pure-CPU upload preparation.
+pub(crate) struct UploadPreparePool {
+    shared: Arc<Shared>,
+    max_workers: usize,
+    max_background_workers: usize,
+    spawned_count: AtomicUsize,
+    shutdown: AtomicBool,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    #[cfg(test)]
+    force_spawn_failure: AtomicBool,
+}
+
+impl UploadPreparePool {
+    /// Create a pool capped at `max_workers` total executing threads (submit thread + background
+    /// workers). No worker thread is spawned until a qualifying batch arrives.
+    pub(crate) fn new(max_workers: usize) -> Self {
+        let capped = max_workers.max(1);
+        Self {
+            shared: Arc::new(Shared {
+                queue: Mutex::new(PoolQueue {
+                    tasks: VecDeque::new(),
+                    shutdown: false,
+                }),
+                work: Condvar::new(),
+            }),
+            max_workers: capped,
+            max_background_workers: capped.saturating_sub(1),
+            spawned_count: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+            workers: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            force_spawn_failure: AtomicBool::new(false),
+        }
+    }
+
+    /// Execute `jobs` synchronously across up to `worker_count` threads (including the submit
+    /// thread) and return outcomes in the exact input order.
+    pub(crate) fn execute_batch<J, O, F, P>(
+        &self,
+        jobs: Vec<J>,
+        worker_count: usize,
+        run: F,
+        on_panic: P,
+    ) -> Vec<O>
+    where
+        J: Send + 'static,
+        O: Send + 'static,
+        F: Fn(&J) -> O + Send + Sync + 'static,
+        P: Fn(String) -> O + Send + Sync + 'static,
+    {
+        let job_count = jobs.len();
+        if job_count == 0 {
+            return Vec::new();
+        }
+        let effective_workers = worker_count.min(self.max_workers).min(job_count).max(1);
+        if effective_workers <= 1 || self.shutdown.load(Ordering::Acquire) {
+            return jobs
+                .into_iter()
+                .map(|job| {
+                    let out = match std::panic::catch_unwind(AssertUnwindSafe(|| run(&job))) {
+                        Ok(out) => out,
+                        Err(payload) => on_panic(panic_message(payload.as_ref())),
+                    };
+                    drop(job);
+                    out
+                })
+                .collect();
+        }
+
+        let desired_bg = effective_workers.saturating_sub(1);
+        self.ensure_workers(desired_bg);
+        let bg_workers = self.spawned_count.load(Ordering::Acquire).min(desired_bg);
+
+        let mut slots = Vec::with_capacity(job_count);
+        slots.resize_with(job_count, || None);
+        let batch = Arc::new(BatchState {
+            inner: Mutex::new(BatchInner {
+                pending: jobs.into_iter().enumerate().collect(),
+                slots,
+                remaining: job_count,
+            }),
+            done: Condvar::new(),
+            run,
+            on_panic,
+        });
+
+        if bg_workers > 0 {
+            let enqueued = {
+                let mut q = self.shared.lock();
+                if q.shutdown {
+                    false
+                } else {
+                    for _ in 0..bg_workers {
+                        let task_batch = Arc::clone(&batch);
+                        q.tasks.push_back(Box::new(move || {
+                            task_batch.drain_pending();
+                        }));
+                    }
+                    true
+                }
+            };
+            if enqueued {
+                if bg_workers == 1 {
+                    self.shared.work.notify_one();
+                } else {
+                    self.shared.work.notify_all();
+                }
+            }
+        }
+
+        // Submit thread participates in draining the batch, guaranteeing forward progress even if
+        // background worker spawning fails or shutdown races with enqueue.
+        batch.drain_pending();
+        batch.wait_and_take_results()
+    }
+
+    fn ensure_workers(&self, desired_bg: usize) {
+        let capped = desired_bg.min(self.max_background_workers);
+        if capped == 0 || self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        if self.spawned_count.load(Ordering::Acquire) >= capped {
+            return;
+        }
+        let mut workers = self.workers.lock().unwrap_or_else(|p| p.into_inner());
+        if self.shared.lock().shutdown {
+            return;
+        }
+        #[cfg(test)]
+        if self.force_spawn_failure.load(Ordering::Acquire) {
+            return;
+        }
+        while workers.len() < capped {
+            let idx = workers.len();
+            let shared = Arc::clone(&self.shared);
+            match std::thread::Builder::new()
+                .name(format!("nyxia-upload-prep-{idx}"))
+                .spawn(move || shared.worker_loop())
+            {
+                Ok(handle) => workers.push(handle),
+                Err(_) => break,
+            }
+        }
+        self.spawned_count.store(workers.len(), Ordering::Release);
+    }
+
+    /// Signal shutdown, discard unstarted queued tasks, and join every worker handle. Idempotent
+    /// and safe to call from a worker thread (self-join guard).
+    pub(crate) fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let discarded = {
+            let mut q = self.shared.lock();
+            q.shutdown = true;
+            std::mem::take(&mut q.tasks)
+        };
+        self.shared.work.notify_all();
+        drop(discarded);
+
+        let handles = std::mem::take(&mut *self.workers.lock().unwrap_or_else(|p| p.into_inner()));
+        self.spawned_count.store(0, Ordering::Release);
+        let current = std::thread::current().id();
+        for handle in handles {
+            if handle.thread().id() != current {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawned_workers(&self) -> usize {
+        self.workers.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_len(&self) -> usize {
+        self.shared.lock().tasks.len()
+    }
+}
+
+impl Drop for UploadPreparePool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::Barrier;
+    use std::thread::ThreadId;
+    use std::time::Duration;
+
+    #[test]
+    fn no_spawn_when_empty_or_single_worker_then_lazy_bounded_reuse() {
+        let pool = UploadPreparePool::new(4);
+        assert_eq!(pool.spawned_workers(), 0);
+
+        let empty: Vec<u32> = pool.execute_batch(Vec::new(), 4, |x: &u32| *x, |_| 0);
+        assert!(empty.is_empty());
+        assert_eq!(pool.spawned_workers(), 0);
+
+        let inline = pool.execute_batch(vec![10u32, 20, 30], 1, |x| x * 2, |_| 0);
+        assert_eq!(inline, vec![20, 40, 60]);
+        assert_eq!(pool.spawned_workers(), 0, "worker_count <= 1 stays inline");
+
+        // Request 2 workers -> 1 background worker + submit thread.
+        let batch1 = pool.execute_batch((0..8u32).collect(), 2, |x| x + 1, |_| 0);
+        assert_eq!(batch1, (1..=8u32).collect::<Vec<_>>());
+        assert_eq!(pool.spawned_workers(), 1);
+
+        // Request 16 workers -> capped at max_workers - 1 = 3 background workers.
+        let batch2 = pool.execute_batch((0..16u32).collect(), 16, |x| x * 3, |_| 0);
+        assert_eq!(batch2, (0..16u32).map(|x| x * 3).collect::<Vec<_>>());
+        assert_eq!(pool.spawned_workers(), 3);
+
+        // Reusing the pool must not spawn extra threads.
+        let seen_threads = Arc::new(Mutex::new(HashSet::<ThreadId>::new()));
+        let seen_ref = Arc::clone(&seen_threads);
+        let batch3 = pool.execute_batch(
+            (0..32u32).collect(),
+            4,
+            move |x| {
+                seen_ref.lock().unwrap().insert(std::thread::current().id());
+                x + 100
+            },
+            |_| 0,
+        );
+        assert_eq!(batch3, (100..132u32).collect::<Vec<_>>());
+        assert_eq!(pool.spawned_workers(), 3);
+        assert!(seen_threads.lock().unwrap().len() <= 4);
+    }
+
+    #[test]
+    fn deterministic_ordering_across_repeated_batches_with_variable_work() {
+        let pool = UploadPreparePool::new(4);
+        for round in 0..5u32 {
+            let jobs: Vec<u32> = (0..12u32).map(|i| round * 100 + i).collect();
+            let expected: Vec<u32> = jobs.iter().map(|v| v * 7 + 3).collect();
+            let actual = pool.execute_batch(
+                jobs,
+                4,
+                |v| {
+                    // Invert completion timing so early indices finish after late indices.
+                    let delay_ms = u64::from(11 - (*v % 12)) * 2;
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    v * 7 + 3
+                },
+                |_| u32::MAX,
+            );
+            assert_eq!(actual, expected, "round {round} must preserve input order");
+        }
+        assert_eq!(pool.spawned_workers(), 3);
+    }
+
+    #[test]
+    fn panic_is_isolated_to_its_slot_and_pool_stays_usable() {
+        let pool = UploadPreparePool::new(4);
+        let out = pool.execute_batch(
+            vec![1u32, 2, 3, 4, 5, 6],
+            4,
+            |v| {
+                assert!(*v != 3, "boom-3");
+                if *v == 5 {
+                    panic!("{}", "boom-5");
+                }
+                Ok(*v * 10)
+            },
+            Err,
+        );
+        assert_eq!(
+            out,
+            vec![
+                Ok(10),
+                Ok(20),
+                Err("boom-3".to_owned()),
+                Ok(40),
+                Err("boom-5".to_owned()),
+                Ok(60),
+            ]
+        );
+
+        // Pool must still accept and complete subsequent batches cleanly.
+        let follow_up = pool.execute_batch(vec![7u32, 8, 9, 10], 4, |v| Ok(*v + 1), Err);
+        assert_eq!(follow_up, vec![Ok(8), Ok(9), Ok(10), Ok(11)]);
+
+        // Inline path also isolates panics identically.
+        let inline_out = pool.execute_batch(
+            vec![1u32, 2],
+            1,
+            |v| {
+                assert!(*v != 2, "inline-boom");
+                Ok(*v)
+            },
+            Err,
+        );
+        assert_eq!(inline_out, vec![Ok(1), Err("inline-boom".to_owned())]);
+    }
+
+    #[test]
+    fn concurrent_callers_share_pool_without_deadlock_or_crosstalk() {
+        let pool = Arc::new(UploadPreparePool::new(4));
+        let start = Arc::new(Barrier::new(3));
+        let handles: Vec<_> = (0..3u32)
+            .map(|caller| {
+                let pool = Arc::clone(&pool);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    for iter in 0..4u32 {
+                        let base = caller * 1000 + iter * 100;
+                        let jobs: Vec<u32> = (0..8u32).map(|i| base + i).collect();
+                        let expected: Vec<u32> = jobs.iter().map(|v| v + 5).collect();
+                        let out = pool.execute_batch(
+                            jobs,
+                            4,
+                            |v| {
+                                std::thread::sleep(Duration::from_millis(1));
+                                v + 5
+                            },
+                            |_| u32::MAX,
+                        );
+                        assert_eq!(out, expected);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("caller thread completed");
+        }
+        assert_eq!(pool.queue_len(), 0);
+        assert!(pool.spawned_workers() <= 3);
+    }
+
+    #[test]
+    fn spawn_failure_falls_back_inline_without_deadlock_or_stale_tasks() {
+        let pool = UploadPreparePool::new(4);
+        pool.force_spawn_failure.store(true, Ordering::Release);
+        let out = pool.execute_batch(vec![1u32, 2, 3, 4], 4, |v| v * v, |_| 0);
+        assert_eq!(out, vec![1, 4, 9, 16]);
+        assert_eq!(pool.spawned_workers(), 0);
+        assert_eq!(pool.queue_len(), 0);
+    }
+
+    #[test]
+    fn shutdown_joins_all_workers_is_idempotent_and_falls_back_inline() {
+        let pool = UploadPreparePool::new(4);
+        let out = pool.execute_batch(vec![1u32, 2, 3, 4], 4, |v| v + 1, |_| 0);
+        assert_eq!(out, vec![2, 3, 4, 5]);
+        assert_eq!(pool.spawned_workers(), 3);
+
+        // Grab weak reference to verify `Shared` is released once workers exit and pool drops.
+        let weak_shared = Arc::downgrade(&pool.shared);
+        pool.shutdown();
+        assert_eq!(pool.spawned_workers(), 0);
+        assert_eq!(pool.queue_len(), 0);
+        pool.shutdown(); // idempotent
+
+        // Batches after shutdown still succeed inline without spawning.
+        let after = pool.execute_batch(vec![5u32, 6, 7], 4, |v| v * 2, |_| 0);
+        assert_eq!(after, vec![10, 12, 14]);
+        assert_eq!(pool.spawned_workers(), 0);
+
+        drop(pool);
+        assert!(
+            weak_shared.upgrade().is_none(),
+            "all workers exited and released shared pool state"
+        );
+    }
+}

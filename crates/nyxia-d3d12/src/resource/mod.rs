@@ -5,6 +5,7 @@ mod dual_depth_uav;
 pub(crate) mod gfx10_swizzle;
 mod reaper;
 mod upload;
+mod upload_pool;
 mod vtable;
 mod xbox_texture;
 
