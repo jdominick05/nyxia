@@ -422,6 +422,12 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// High-water mark of queued prewarm jobs waiting for a worker.
     #[serde(default)]
     pub(crate) pso_prewarm_queue_depth_peak: u64,
+    /// Times a prewarm worker waited because memory pressure capped concurrency (including pause at 0).
+    #[serde(default)]
+    pub(crate) pso_prewarm_throttled_waits: u64,
+    /// Most recent dynamic prewarm worker concurrency limit derived from memory headroom (gauge).
+    #[serde(default)]
+    pub(crate) pso_prewarm_effective_limit: u64,
     /// Persistent usage-journal entries loaded at device attach (count only).
     #[serde(default)]
     pub(crate) usage_journal_loaded: u64,

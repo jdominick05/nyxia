@@ -384,9 +384,11 @@ fn summary_json_schema_statuses_and_key_order() {
                 "pso_prewarm_completed",
                 "pso_prewarm_deduped_or_already_ready",
                 "pso_prewarm_dropped",
+                "pso_prewarm_effective_limit",
                 "pso_prewarm_enqueued",
                 "pso_prewarm_failed",
                 "pso_prewarm_queue_depth_peak",
+                "pso_prewarm_throttled_waits",
                 "pso_prewarm_worker_busy_us_total",
                 "pso_prewarm_worker_count",
                 "pso_stream_rejects",
@@ -583,6 +585,54 @@ fn summary_json_schema_statuses_and_key_order() {
         }
     );
 
+    // Legacy v1 JSON with prior pso_prewarm_* fields and without the memory-throttle fields
+    // still deserializes cleanly with both additive fields defaulting to 0.
+    let legacy_prewarm_json = r#"{
+  "schema_version": 1,
+  "stage": "entry",
+  "status": "EXITED",
+  "exit_code": 0,
+  "timeout_ms": 5000,
+  "elapsed_ms": 12,
+  "entry": "app.exe",
+  "gpu_runtime": "cpu_only_hle",
+  "faults": {
+    "host_fault_logs": 0,
+    "guest_faults": 0,
+    "guest_breakpoints": 0
+  },
+  "hle": {
+    "trace_requested": false,
+    "recent_calls_retained": 0
+  },
+  "d3d12": {
+    "trace_enabled": false
+  },
+  "gpu_milestones": {
+    "successful_compute_psos": 1,
+    "successful_graphics_psos": 2,
+    "compute_dispatches": 3,
+    "draw_calls": 4,
+    "command_list_submissions": 5,
+    "completed_gpu_submissions": 5,
+    "presented_frames": 6,
+    "pso_prewarm_enqueued": 9,
+    "pso_prewarm_completed": 5,
+    "pso_prewarm_deduped_or_already_ready": 3,
+    "pso_prewarm_dropped": 1,
+    "pso_prewarm_failed": 0,
+    "pso_prewarm_worker_count": 4,
+    "pso_prewarm_active_workers_peak": 3,
+    "pso_prewarm_worker_busy_us_total": 9876,
+    "pso_prewarm_queue_depth_peak": 15
+  }
+}"#;
+    let legacy_prewarm: BootProbeSummary = serde_json::from_str(legacy_prewarm_json).unwrap();
+    assert_eq!(legacy_prewarm.gpu_milestones.pso_prewarm_enqueued, 9);
+    assert_eq!(legacy_prewarm.gpu_milestones.pso_prewarm_worker_count, 4);
+    assert_eq!(legacy_prewarm.gpu_milestones.pso_prewarm_throttled_waits, 0);
+    assert_eq!(legacy_prewarm.gpu_milestones.pso_prewarm_effective_limit, 0);
+
     // Non-zero values for all 8 new gpu_milestones fields round-trip cleanly.
     let mut rich = sample_summary(
         BootStage::Entry,
@@ -695,6 +745,8 @@ fn summary_json_schema_statuses_and_key_order() {
         pso_prewarm_active_workers_peak: 3,
         pso_prewarm_worker_busy_us_total: 9_876,
         pso_prewarm_queue_depth_peak: 15,
+        pso_prewarm_throttled_waits: 6,
+        pso_prewarm_effective_limit: 2,
         usage_journal_loaded: 40,
         usage_journal_matched_on_create: 12,
         usage_journal_prewarm_enqueued: 14,

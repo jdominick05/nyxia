@@ -33,7 +33,9 @@
 //!   pipeline already materialized (or being compiled by a demand bind) and so coalesced into
 //!   one compile, `dropped` jobs were refused because the bounded queue was full (or shut down),
 //!   and `failed` jobs hit a host compile error (a deterministic error is memoized so a later demand
-//!   bind replays it; a transient one is retried).
+//!   bind replays it; a transient one is retried), `throttled_waits` counts dequeue waits due to
+//!   memory pressure (including pause at `0`), and `effective_limit` is the most recent dynamic
+//!   concurrency cap gauge derived from memory headroom.
 //! * `usage_journal_*`: persistent usage-history accounting (counts only, no digests or paths).
 //!   `loaded` entries were read from the journal file, `matched_on_create` newly created canonical
 //!   templates had a record, `prewarm_enqueued` journal-driven jobs entered the prewarm queue,
@@ -224,6 +226,8 @@ pub struct PsoLifecycleCounters {
     prewarm_active_workers_peak: AtomicU64,
     prewarm_worker_busy_us_total: AtomicU64,
     prewarm_queue_depth_peak: AtomicU64,
+    prewarm_throttled_waits: AtomicU64,
+    prewarm_effective_limit: AtomicU64,
     usage_journal_loaded: AtomicU64,
     usage_journal_matched_on_create: AtomicU64,
     usage_journal_prewarm_enqueued: AtomicU64,
@@ -290,6 +294,10 @@ pub struct PsoLifecycleSnapshot {
     pub prewarm_worker_busy_us_total: u64,
     /// High-water mark of queued prewarm jobs waiting for a worker.
     pub prewarm_queue_depth_peak: u64,
+    /// Times a prewarm worker waited because memory pressure capped concurrency (including pause at 0).
+    pub prewarm_throttled_waits: u64,
+    /// Most recent dynamic prewarm worker concurrency limit derived from memory headroom (gauge).
+    pub prewarm_effective_limit: u64,
     /// Usage-journal entries loaded from the persisted file at device attach.
     pub usage_journal_loaded: u64,
     /// Newly created canonical templates the journal had a record for.
@@ -406,6 +414,11 @@ impl PsoLifecycleSnapshot {
                 .prewarm_worker_busy_us_total
                 .saturating_sub(baseline.prewarm_worker_busy_us_total),
             prewarm_queue_depth_peak: self.prewarm_queue_depth_peak,
+            prewarm_throttled_waits: self
+                .prewarm_throttled_waits
+                .saturating_sub(baseline.prewarm_throttled_waits),
+            // Live gauge keeps `self`, matching `prewarm_worker_count`.
+            prewarm_effective_limit: self.prewarm_effective_limit,
             usage_journal_loaded: self
                 .usage_journal_loaded
                 .saturating_sub(baseline.usage_journal_loaded),
@@ -469,6 +482,8 @@ impl PsoLifecycleCounters {
             prewarm_active_workers_peak: AtomicU64::new(0),
             prewarm_worker_busy_us_total: AtomicU64::new(0),
             prewarm_queue_depth_peak: AtomicU64::new(0),
+            prewarm_throttled_waits: AtomicU64::new(0),
+            prewarm_effective_limit: AtomicU64::new(0),
             usage_journal_loaded: AtomicU64::new(0),
             usage_journal_matched_on_create: AtomicU64::new(0),
             usage_journal_prewarm_enqueued: AtomicU64::new(0),
@@ -572,6 +587,16 @@ impl PsoLifecycleCounters {
     pub fn observe_prewarm_queue_depth(&self, depth: u64) {
         self.prewarm_queue_depth_peak
             .fetch_max(depth, Ordering::Relaxed);
+    }
+
+    /// Count one prewarm worker wait caused by memory-pressure throttling.
+    pub fn add_prewarm_throttled_wait(&self) {
+        self.prewarm_throttled_waits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Set the most recent dynamic prewarm worker concurrency limit gauge.
+    pub fn set_prewarm_effective_limit(&self, limit: u64) {
+        self.prewarm_effective_limit.store(limit, Ordering::Relaxed);
     }
 
     /// Count the first bind of one canonical template for `stage`.
@@ -718,6 +743,8 @@ impl PsoLifecycleCounters {
             prewarm_active_workers_peak: self.prewarm_active_workers_peak.load(Ordering::Acquire),
             prewarm_worker_busy_us_total: self.prewarm_worker_busy_us_total.load(Ordering::Acquire),
             prewarm_queue_depth_peak: self.prewarm_queue_depth_peak.load(Ordering::Acquire),
+            prewarm_throttled_waits: self.prewarm_throttled_waits.load(Ordering::Acquire),
+            prewarm_effective_limit: self.prewarm_effective_limit.load(Ordering::Acquire),
             usage_journal_loaded: self.usage_journal_loaded.load(Ordering::Acquire),
             usage_journal_matched_on_create: self
                 .usage_journal_matched_on_create
@@ -788,6 +815,8 @@ impl PsoLifecycleCounters {
         self.prewarm_worker_busy_us_total
             .store(0, Ordering::Release);
         self.prewarm_queue_depth_peak.store(0, Ordering::Release);
+        self.prewarm_throttled_waits.store(0, Ordering::Release);
+        self.prewarm_effective_limit.store(0, Ordering::Release);
         for c in [
             &self.usage_journal_loaded,
             &self.usage_journal_matched_on_create,
@@ -875,6 +904,18 @@ pub fn record_pso_prewarm_queue_depth(depth: u64) {
     gpu_execution_milestones()
         .pso
         .observe_prewarm_queue_depth(depth);
+}
+
+/// Count one prewarm worker wait caused by memory-pressure throttling on the process-global counters.
+pub fn record_pso_prewarm_throttled_wait() {
+    gpu_execution_milestones().pso.add_prewarm_throttled_wait();
+}
+
+/// Set the dynamic prewarm worker concurrency limit gauge on the process-global counters.
+pub fn record_pso_prewarm_effective_limit(limit: u64) {
+    gpu_execution_milestones()
+        .pso
+        .set_prewarm_effective_limit(limit);
 }
 
 /// Count the first bind of one canonical template on the process-global counters.
@@ -1289,6 +1330,9 @@ mod tests {
         c.observe_prewarm_active_workers(2);
         c.add_prewarm_worker_busy_us(4_200);
         c.observe_prewarm_queue_depth(9);
+        c.add_prewarm_throttled_wait();
+        c.add_prewarm_throttled_wait();
+        c.set_prewarm_effective_limit(2);
 
         let snap = c.snapshot();
         assert_eq!(snap.materialized, [1, 1, 1]);
@@ -1310,6 +1354,8 @@ mod tests {
         assert_eq!(snap.prewarm_active_workers_peak, 3);
         assert_eq!(snap.prewarm_worker_busy_us_total, 4_200);
         assert_eq!(snap.prewarm_queue_depth_peak, 9);
+        assert_eq!(snap.prewarm_throttled_waits, 2);
+        assert_eq!(snap.prewarm_effective_limit, 2);
 
         // Delta subtracts monotonic totals and keeps high-water marks/gauges.
         let delta = snap.saturating_sub(snap);
@@ -1327,6 +1373,8 @@ mod tests {
         assert_eq!(delta.prewarm_worker_count, 8);
         assert_eq!(delta.prewarm_active_workers_peak, 3);
         assert_eq!(delta.prewarm_queue_depth_peak, 9);
+        assert_eq!(delta.prewarm_throttled_waits, 0);
+        assert_eq!(delta.prewarm_effective_limit, 2);
         assert_eq!(snap.saturating_sub(baseline), snap);
 
         c.reset();

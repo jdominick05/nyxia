@@ -6,11 +6,18 @@
 //! job (or two prewarm jobs for the same template) coalesce into one host compile and never
 //! compile twice.
 //!
-//! * **Bounded workers.** `NYXIA_PIPELINE_PREWARM_THREADS` (default: 4 under available
-//!   parallelism via `n.saturating_sub(4).clamp(1, 16)`; `0` disables prewarm, capped at `16`)
-//!   so the pool never starves guest or driver threads. On Windows, workers run at
-//!   `THREAD_PRIORITY_BELOW_NORMAL`. Workers are spawned lazily on the first accepted job, so
-//!   devices that never prewarm never create a thread.
+//! * **Bounded, memory-aware workers.** `NYXIA_PIPELINE_PREWARM_THREADS` sets the explicit worker
+//!   cap (`0` disables prewarm, capped at `16`), bypassing the static RAM-tier cap. When unset or
+//!   unparsable, [`default_threads_for_cpu_and_ram`] reserves 4 logical cores
+//!   (`n.saturating_sub(4).clamp(1, 16)`) and caps by total physical RAM (`<= 16 GiB -> 2`,
+//!   `<= 36 GiB -> 4`, `<= 64 GiB -> 8`, `> 64 GiB -> 16`; unknown RAM uses the CPU default).
+//!   At dequeue time, a rate-limited OS memory probe (Windows `GlobalMemoryStatusEx`, Linux
+//!   `/proc/meminfo` `MemAvailable`, fail-open elsewhere or on probe error) dynamically caps
+//!   in-flight workers for **both** default and explicit configurations (`< 6 GiB` avail RAM or
+//!   `< 8 GiB` avail commit -> `2`; `< 3 GiB` / `< 4 GiB` -> `1`; `< 1.5 GiB` / `< 2 GiB` -> `0`,
+//!   pausing background dequeues while on-demand first-use binds continue unaffected). On Windows,
+//!   workers run at `THREAD_PRIORITY_BELOW_NORMAL`. Workers are spawned lazily on the first
+//!   accepted job, so devices that never prewarm never create a thread.
 //! * **Prioritized queue.** Jobs are ordered by `(rank, seq)`: a lower `rank` runs first and equal
 //!   ranks run in submission order. A usage-history source can therefore enqueue first-use rank
 //!   order directly.
@@ -32,6 +39,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use gantry_host_api::pipeline::PrimitiveTopology;
 use gantry_host_api::{GpuResult, HostGpu};
@@ -45,6 +53,22 @@ use crate::pipeline_flight::FlightRole;
 pub(crate) const DEFAULT_QUEUE_CAPACITY: usize = 4096;
 /// Hard upper bound on worker threads regardless of the environment.
 const MAX_THREADS: usize = 16;
+const GIB: u64 = 1024 * 1024 * 1024;
+/// Static RAM-tier upper boundaries (inclusive) for default worker sizing.
+const RAM_TIER_LOW_BYTES: u64 = 16 * GIB;
+const RAM_TIER_MID_BYTES: u64 = 36 * GIB;
+const RAM_TIER_HIGH_BYTES: u64 = 64 * GIB;
+/// Dynamic throttling thresholds on available physical RAM and (on Windows) available commit.
+const THROTTLE_CRITICAL_AVAIL_PHYS_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB
+const THROTTLE_CRITICAL_AVAIL_COMMIT_BYTES: u64 = 2 * GIB;
+const THROTTLE_HIGH_AVAIL_PHYS_BYTES: u64 = 3 * GIB;
+const THROTTLE_HIGH_AVAIL_COMMIT_BYTES: u64 = 4 * GIB;
+const THROTTLE_MODERATE_AVAIL_PHYS_BYTES: u64 = 6 * GIB;
+const THROTTLE_MODERATE_AVAIL_COMMIT_BYTES: u64 = 8 * GIB;
+/// Rate limit between OS memory probes.
+const DEFAULT_MEMORY_PROBE_INTERVAL: Duration = Duration::from_millis(250);
+/// Bounded backoff while a worker is parked on memory-pressure throttling.
+const DEFAULT_THROTTLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Rank used by producers with no usage history (runs after every history-ranked job).
 pub(crate) const RANK_BACKGROUND: u32 = u32::MAX;
 /// Tri-state `NYXIA_PREWARM_COLD_COMPUTE` mode: automatic (on when no usage journal has entries).
@@ -138,24 +162,216 @@ impl PrewarmConfig {
     }
 }
 
+/// Snapshot of host memory headroom used for prewarm sizing and dynamic throttling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SystemMemorySnapshot {
+    /// Total installed physical RAM in bytes.
+    pub total_phys_bytes: u64,
+    /// Currently available physical RAM in bytes.
+    pub avail_phys_bytes: u64,
+    /// Currently available commit headroom in bytes (`ullAvailPageFile` on Windows; `None` on
+    /// Linux where `CommitLimit` depends on overcommit policy, and on unsupported platforms).
+    pub avail_commit_bytes: Option<u64>,
+}
+
+/// Injectable memory probe callback used by [`PipelinePrewarmPool`].
+type MemoryProbeFn = Arc<dyn Fn() -> Option<SystemMemorySnapshot> + Send + Sync>;
+
+/// Query host memory headroom via `GlobalMemoryStatusEx` on Windows.
+#[cfg(windows)]
+pub(crate) fn probe_system_memory() -> Option<SystemMemorySnapshot> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    const _: () = assert!(std::mem::size_of::<MemoryStatusEx>() == 64);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `status` is initialized with `dw_length == size_of::<MemoryStatusEx>()` and valid
+    // for writes for the duration of the call.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return None;
+    }
+    Some(SystemMemorySnapshot {
+        total_phys_bytes: status.ull_total_phys,
+        avail_phys_bytes: status.ull_avail_phys,
+        avail_commit_bytes: Some(status.ull_avail_page_file),
+    })
+}
+
+/// Query host memory headroom via `/proc/meminfo` on Linux.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_system_memory() -> Option<SystemMemorySnapshot> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_linux_meminfo(&text)
+}
+
+/// Parse `MemTotal` and `MemAvailable` from Linux `/proc/meminfo` text.
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_meminfo(text: &str) -> Option<SystemMemorySnapshot> {
+    fn parse_kib_field(rest: &str) -> Option<u64> {
+        let mut parts = rest.split_whitespace();
+        let value = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some_and(|u| !u.eq_ignore_ascii_case("kB")) {
+            return None;
+        }
+        value.checked_mul(1024)
+    }
+
+    let mut total_phys_bytes = None;
+    let mut avail_phys_bytes = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_phys_bytes = parse_kib_field(rest);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_phys_bytes = parse_kib_field(rest);
+        }
+    }
+    Some(SystemMemorySnapshot {
+        total_phys_bytes: total_phys_bytes?,
+        avail_phys_bytes: avail_phys_bytes?,
+        // Linux `CommitLimit` is overcommit-dependent; throttle on `MemAvailable` alone.
+        avail_commit_bytes: None,
+    })
+}
+
+/// Unsupported platforms fail open by returning `None`.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn probe_system_memory() -> Option<SystemMemorySnapshot> {
+    None
+}
+
 /// Compute the default prewarm worker count for `n` logical CPUs (4 under max, clamped to `1..=16`).
 #[must_use]
 pub(crate) fn default_threads_for(n: usize) -> usize {
     n.saturating_sub(4).clamp(1, MAX_THREADS)
 }
 
+/// Compute the default prewarm worker count for `cpus` logical CPUs and optional total RAM.
+///
+/// When `total_ram_bytes` is known, caps the CPU default by RAM tier:
+/// `<= 16 GiB -> 2`, `<= 36 GiB -> 4`, `<= 64 GiB -> 8`, `> 64 GiB -> MAX_THREADS`.
+/// When `total_ram_bytes` is `None`, returns [`default_threads_for`]`(cpus)`.
+#[must_use]
+pub(crate) fn default_threads_for_cpu_and_ram(cpus: usize, total_ram_bytes: Option<u64>) -> usize {
+    let cpu_default = default_threads_for(cpus);
+    match total_ram_bytes {
+        Some(bytes) => {
+            let ram_cap = if bytes <= RAM_TIER_LOW_BYTES {
+                2
+            } else if bytes <= RAM_TIER_MID_BYTES {
+                4
+            } else if bytes <= RAM_TIER_HIGH_BYTES {
+                8
+            } else {
+                MAX_THREADS
+            };
+            cpu_default.min(ram_cap).max(1)
+        }
+        None => cpu_default,
+    }
+}
+
+/// Compute the dynamic concurrent prewarm worker limit from a memory snapshot.
+///
+/// Fails open (returns `configured`) when `snapshot` is `None`. When `configured == 0`, always
+/// returns `0`. Applies to both default and explicit `NYXIA_PIPELINE_PREWARM_THREADS`.
+#[must_use]
+pub(crate) fn effective_worker_limit(
+    snapshot: Option<SystemMemorySnapshot>,
+    configured: usize,
+) -> usize {
+    if configured == 0 {
+        return 0;
+    }
+    let Some(snapshot) = snapshot else {
+        return configured;
+    };
+    let low_phys = snapshot.avail_phys_bytes;
+    let low_commit = snapshot.avail_commit_bytes;
+    if low_phys < THROTTLE_CRITICAL_AVAIL_PHYS_BYTES
+        || low_commit.is_some_and(|c| c < THROTTLE_CRITICAL_AVAIL_COMMIT_BYTES)
+    {
+        0
+    } else if low_phys < THROTTLE_HIGH_AVAIL_PHYS_BYTES
+        || low_commit.is_some_and(|c| c < THROTTLE_HIGH_AVAIL_COMMIT_BYTES)
+    {
+        configured.min(1)
+    } else if low_phys < THROTTLE_MODERATE_AVAIL_PHYS_BYTES
+        || low_commit.is_some_and(|c| c < THROTTLE_MODERATE_AVAIL_COMMIT_BYTES)
+    {
+        configured.min(2)
+    } else {
+        configured
+    }
+}
+
+/// Whether `NYXIA_PIPELINE_PREWARM_THREADS` was explicitly supplied or should fall back to default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParsedPrewarmThreads {
+    /// Explicit environment value (already clamped to `MAX_THREADS`; bypasses static RAM tier cap).
+    Explicit(usize),
+    /// Unset or unparsable; fall back to [`default_threads_for_cpu_and_ram`].
+    Default,
+}
+
+/// Parse `NYXIA_PIPELINE_PREWARM_THREADS` while preserving whether it was explicit.
+#[must_use]
+pub(crate) fn parse_prewarm_threads_setting(raw: Option<&str>) -> ParsedPrewarmThreads {
+    raw.and_then(|text| text.trim().parse::<usize>().ok())
+        .map_or(ParsedPrewarmThreads::Default, |n| {
+            ParsedPrewarmThreads::Explicit(n.min(MAX_THREADS))
+        })
+}
+
+#[cfg(test)]
+fn resolve_prewarm_threads(raw: Option<&str>, cpus: usize, total_ram_bytes: Option<u64>) -> usize {
+    match parse_prewarm_threads_setting(raw) {
+        ParsedPrewarmThreads::Explicit(n) => n,
+        ParsedPrewarmThreads::Default => default_threads_for_cpu_and_ram(cpus, total_ram_bytes),
+    }
+}
+
 fn default_threads() -> usize {
+    let total_ram_bytes = probe_system_memory().map(|s| s.total_phys_bytes);
     std::thread::available_parallelism()
-        .map(|n| default_threads_for(n.get()))
+        .map(|n| default_threads_for_cpu_and_ram(n.get(), total_ram_bytes))
         .unwrap_or(2)
 }
 
 /// Parse `NYXIA_PIPELINE_PREWARM_THREADS`: a non-negative integer (clamped to a hard maximum,
-/// `0` disables prewarm); unset or unparsable falls back to the default.
+/// `0` disables prewarm, bypassing the static RAM tier cap); unset or unparsable falls back to
+/// [`default_threads_for_cpu_and_ram`].
 #[must_use]
 pub(crate) fn parse_prewarm_threads(raw: Option<&str>) -> usize {
-    raw.and_then(|text| text.trim().parse::<usize>().ok())
-        .map_or_else(default_threads, |n| n.min(MAX_THREADS))
+    match parse_prewarm_threads_setting(raw) {
+        ParsedPrewarmThreads::Explicit(n) => n,
+        ParsedPrewarmThreads::Default => default_threads(),
+    }
 }
 
 /// Parse `NYXIA_PIPELINE_PREWARM_QUEUE`: a positive integer; unset, zero or unparsable falls back
@@ -237,6 +453,57 @@ fn lower_current_thread_priority() {
 #[cfg(not(windows))]
 fn lower_current_thread_priority() {}
 
+struct MemoryProbeState {
+    last_sampled: Option<Instant>,
+    last_snapshot: Option<SystemMemorySnapshot>,
+}
+
+/// Rate-limited cache around an OS or injected memory probe.
+///
+/// Uses its own mutex strictly separate from the queue lock so the probe never runs while holding
+/// the queue lock and concurrent workers cannot stampede the OS probe.
+struct MemoryProbeCache {
+    probe: MemoryProbeFn,
+    interval: Duration,
+    state: Mutex<MemoryProbeState>,
+}
+
+impl MemoryProbeCache {
+    fn new(probe: MemoryProbeFn, interval: Duration) -> Self {
+        Self {
+            probe,
+            interval,
+            state: Mutex::new(MemoryProbeState {
+                last_sampled: None,
+                last_snapshot: None,
+            }),
+        }
+    }
+
+    fn sample(&self) -> Option<SystemMemorySnapshot> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        if let Some(last) = guard.last_sampled {
+            if now.duration_since(last) < self.interval {
+                return guard.last_snapshot;
+            }
+        }
+        let snapshot = (self.probe)();
+        guard.last_sampled = Some(Instant::now());
+        guard.last_snapshot = snapshot;
+        snapshot
+    }
+}
+
+/// RAII guard guaranteeing `Queue::in_flight` is decremented even on unexpected unwinds.
+struct InFlightGuard<'a>(&'a Shared);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_job();
+    }
+}
+
 struct Queue {
     /// Pending jobs ordered by `(rank, seq)`: the first entry runs next, the last is the first
     /// eviction candidate.
@@ -248,10 +515,13 @@ struct Queue {
 
 struct Shared {
     queue: Mutex<Queue>,
-    /// Signalled when a job is queued or shutdown begins.
+    /// Signalled when a job is queued, an in-flight job completes, or shutdown begins.
     work: Condvar,
     /// Signalled when the queue drains and no job is running (test synchronization).
     idle: Condvar,
+    memory_probe: MemoryProbeCache,
+    throttle_poll_interval: Duration,
+    configured_threads: usize,
     host: Arc<dyn HostGpu>,
     reaper: Arc<DeferredHostHandleReaper>,
     capacity: usize,
@@ -262,21 +532,47 @@ impl Shared {
         self.queue.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Block until a job is available (returning it) or shutdown begins (returning `None`).
-    fn next_job(&self) -> Option<PrewarmTarget> {
-        let mut q = self.lock();
+    /// Block until a job is available and memory headroom allows dequeuing it (returning the job
+    /// paired with a panic-safe `in_flight` guard), or shutdown begins (returning `None`).
+    fn next_job(&self) -> Option<(PrewarmTarget, InFlightGuard<'_>)> {
         loop {
+            {
+                let mut q = self.lock();
+                while !q.shutdown && q.jobs.is_empty() {
+                    q = self.work.wait(q).unwrap_or_else(|p| p.into_inner());
+                }
+                if q.shutdown {
+                    return None;
+                }
+            }
+
+            // Sample the rate-limited memory probe strictly outside the queue lock.
+            let snapshot = self.memory_probe.sample();
+            let limit = effective_worker_limit(snapshot, self.configured_threads);
+            crate::trace::record_pso_prewarm_effective_limit(limit as u64);
+
+            let mut q = self.lock();
             if q.shutdown {
                 return None;
             }
-            if let Some((_, job)) = q.jobs.pop_first() {
+            if q.jobs.is_empty() {
+                continue;
+            }
+            if q.in_flight < limit {
+                let (_, job) = q.jobs.pop_first().expect("checked non-empty");
                 q.in_flight += 1;
                 let active = q.in_flight as u64;
+                let guard = InFlightGuard(self);
                 drop(q);
                 crate::trace::record_pso_prewarm_active_workers(active);
-                return Some(job);
+                return Some((job, guard));
             }
-            q = self.work.wait(q).unwrap_or_else(|p| p.into_inner());
+            // Throttled: `in_flight >= limit` (including `limit == 0` critical pause).
+            crate::trace::record_pso_prewarm_throttled_wait();
+            let _ = self
+                .work
+                .wait_timeout(q, self.throttle_poll_interval)
+                .unwrap_or_else(|p| p.into_inner());
         }
     }
 
@@ -285,6 +581,9 @@ impl Shared {
         q.in_flight = q.in_flight.saturating_sub(1);
         if q.jobs.is_empty() && q.in_flight == 0 {
             self.idle.notify_all();
+        } else if !q.jobs.is_empty() {
+            // Wake one parked/throttled worker so it re-evaluates `in_flight < effective_limit`.
+            self.work.notify_one();
         }
     }
 
@@ -307,9 +606,8 @@ impl Shared {
     }
 
     fn worker_loop(&self) {
-        while let Some(job) = self.next_job() {
+        while let Some((job, _in_flight)) = self.next_job() {
             self.run_job(job);
-            self.finish_job();
         }
     }
 }
@@ -330,7 +628,26 @@ impl PipelinePrewarmPool {
         reaper: Arc<DeferredHostHandleReaper>,
         config: PrewarmConfig,
     ) -> Self {
+        Self::new_with_probe(
+            host,
+            reaper,
+            config,
+            Arc::new(probe_system_memory),
+            DEFAULT_MEMORY_PROBE_INTERVAL,
+            DEFAULT_THROTTLE_POLL_INTERVAL,
+        )
+    }
+
+    fn new_with_probe(
+        host: Arc<dyn HostGpu>,
+        reaper: Arc<DeferredHostHandleReaper>,
+        config: PrewarmConfig,
+        memory_probe: MemoryProbeFn,
+        probe_interval: Duration,
+        throttle_poll_interval: Duration,
+    ) -> Self {
         crate::trace::record_pso_prewarm_worker_count(config.threads as u64);
+        crate::trace::record_pso_prewarm_effective_limit(config.threads as u64);
         Self {
             shared: Arc::new(Shared {
                 queue: Mutex::new(Queue {
@@ -341,6 +658,9 @@ impl PipelinePrewarmPool {
                 }),
                 work: Condvar::new(),
                 idle: Condvar::new(),
+                memory_probe: MemoryProbeCache::new(memory_probe, probe_interval),
+                throttle_poll_interval,
+                configured_threads: config.threads,
                 host,
                 reaper,
                 capacity: config.queue_capacity.max(1),
@@ -504,6 +824,476 @@ impl Drop for PipelinePrewarmPool {
 mod tests {
     use super::*;
 
+    fn snapshot(avail_phys_bytes: u64, avail_commit_bytes: Option<u64>) -> SystemMemorySnapshot {
+        SystemMemorySnapshot {
+            total_phys_bytes: 32 * GIB,
+            avail_phys_bytes,
+            avail_commit_bytes,
+        }
+    }
+
+    fn normal_snapshot() -> SystemMemorySnapshot {
+        snapshot(16 * GIB, Some(24 * GIB))
+    }
+
+    fn fixed_probe(value: Option<SystemMemorySnapshot>) -> MemoryProbeFn {
+        Arc::new(move || value)
+    }
+
+    #[test]
+    fn default_threads_for_cpu_and_ram_caps_by_tier_and_fails_open() {
+        let cases = [
+            // 32 GiB host with 16 CPUs starts at 4 workers.
+            (16, Some(32 * GIB), 4),
+            // <= 16 GiB caps at 2.
+            (16, Some(16 * GIB), 2),
+            (16, Some(8 * GIB), 2),
+            // CPU bound still wins when below the RAM cap.
+            (4, Some(16 * GIB), 1),
+            (0, Some(32 * GIB), 1),
+            // Upper boundary of 36 GiB tier.
+            (16, Some(36 * GIB), 4),
+            (16, Some(36 * GIB + 1), 8),
+            // 64 GiB caps at 8.
+            (16, Some(64 * GIB), 8),
+            (20, Some(64 * GIB), 8),
+            // > 64 GiB caps at MAX_THREADS (16), so 16 CPUs -> cpu_default (12), 24 CPUs -> 16.
+            (16, Some(128 * GIB), 12),
+            (24, Some(128 * GIB), 16),
+            // Unknown total RAM falls back to the CPU default.
+            (16, None, 12),
+            (20, None, 16),
+            (6, None, 2),
+        ];
+        for (cpus, ram, expected) in cases {
+            assert_eq!(
+                default_threads_for_cpu_and_ram(cpus, ram),
+                expected,
+                "cpus={cpus}, ram={ram:?} should default to {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_worker_limit_transitions_and_linux_commit_none() {
+        let normal = snapshot(16 * GIB, Some(24 * GIB));
+        let mod_phys = snapshot(6 * GIB - 1, Some(24 * GIB));
+        let mod_commit = snapshot(16 * GIB, Some(8 * GIB - 1));
+        let high_phys = snapshot(3 * GIB - 1, Some(24 * GIB));
+        let high_commit = snapshot(16 * GIB, Some(4 * GIB - 1));
+        let crit_phys = snapshot(THROTTLE_CRITICAL_AVAIL_PHYS_BYTES - 1, Some(24 * GIB));
+        let crit_commit = snapshot(16 * GIB, Some(2 * GIB - 1));
+
+        // 4 -> 2 -> 1 -> 0 -> 4 transitions on both phys RAM and Windows commit.
+        assert_eq!(effective_worker_limit(Some(normal), 4), 4);
+        assert_eq!(effective_worker_limit(Some(mod_phys), 4), 2);
+        assert_eq!(effective_worker_limit(Some(mod_commit), 4), 2);
+        assert_eq!(effective_worker_limit(Some(high_phys), 4), 1);
+        assert_eq!(effective_worker_limit(Some(high_commit), 4), 1);
+        assert_eq!(effective_worker_limit(Some(crit_phys), 4), 0);
+        assert_eq!(effective_worker_limit(Some(crit_commit), 4), 0);
+        assert_eq!(effective_worker_limit(Some(normal), 4), 4);
+
+        // Exact lower boundary values stay in the less-severe tier.
+        assert_eq!(
+            effective_worker_limit(Some(snapshot(6 * GIB, Some(8 * GIB))), 4),
+            4
+        );
+        assert_eq!(
+            effective_worker_limit(Some(snapshot(3 * GIB, Some(4 * GIB))), 4),
+            2
+        );
+        assert_eq!(
+            effective_worker_limit(
+                Some(snapshot(THROTTLE_CRITICAL_AVAIL_PHYS_BYTES, Some(2 * GIB))),
+                4
+            ),
+            1
+        );
+
+        // Linux (`avail_commit_bytes: None`) throttles on `avail_phys_bytes` alone.
+        assert_eq!(effective_worker_limit(Some(snapshot(16 * GIB, None)), 4), 4);
+        assert_eq!(effective_worker_limit(Some(snapshot(5 * GIB, None)), 4), 2);
+        assert_eq!(effective_worker_limit(Some(snapshot(2 * GIB, None)), 4), 1);
+        assert_eq!(effective_worker_limit(Some(snapshot(1 * GIB, None)), 4), 0);
+
+        // Probe failure fails open; configured 0 stays 0.
+        assert_eq!(effective_worker_limit(None, 4), 4);
+        assert_eq!(effective_worker_limit(None, 12), 12);
+        assert_eq!(effective_worker_limit(None, 0), 0);
+        assert_eq!(effective_worker_limit(Some(normal), 0), 0);
+
+        // Explicit higher configured counts still throttle dynamically under pressure.
+        assert_eq!(effective_worker_limit(Some(normal), 12), 12);
+        assert_eq!(effective_worker_limit(Some(mod_phys), 12), 2);
+        assert_eq!(effective_worker_limit(Some(high_phys), 12), 1);
+        assert_eq!(effective_worker_limit(Some(crit_phys), 12), 0);
+    }
+
+    #[test]
+    fn explicit_env_bypasses_static_ram_cap_but_default_uses_it() {
+        assert_eq!(
+            parse_prewarm_threads_setting(None),
+            ParsedPrewarmThreads::Default
+        );
+        assert_eq!(
+            parse_prewarm_threads_setting(Some("bogus")),
+            ParsedPrewarmThreads::Default
+        );
+        assert_eq!(
+            parse_prewarm_threads_setting(Some("12")),
+            ParsedPrewarmThreads::Explicit(12)
+        );
+        assert_eq!(
+            parse_prewarm_threads_setting(Some("999")),
+            ParsedPrewarmThreads::Explicit(MAX_THREADS)
+        );
+
+        // On a 16-CPU / 16-GiB host, unset/invalid falls back to RAM cap (2); 32 GiB -> 4.
+        assert_eq!(resolve_prewarm_threads(None, 16, Some(16 * GIB)), 2);
+        assert_eq!(
+            resolve_prewarm_threads(Some("invalid"), 16, Some(32 * GIB)),
+            4
+        );
+        // Explicit override bypasses the static RAM tier cap (still clamped to MAX_THREADS).
+        assert_eq!(resolve_prewarm_threads(Some("12"), 16, Some(16 * GIB)), 12);
+        assert_eq!(
+            resolve_prewarm_threads(Some("99"), 16, Some(16 * GIB)),
+            MAX_THREADS
+        );
+        assert_eq!(resolve_prewarm_threads(Some("0"), 16, Some(32 * GIB)), 0);
+    }
+
+    #[test]
+    fn parse_linux_meminfo_extracts_phys_and_leaves_commit_none() {
+        let sample = "\
+MemTotal:       33554432 kB
+MemFree:         2097152 kB
+MemAvailable:    8388608 kB
+SwapTotal:       4194304 kB
+";
+        assert_eq!(
+            parse_linux_meminfo(sample),
+            Some(SystemMemorySnapshot {
+                total_phys_bytes: 32 * GIB,
+                avail_phys_bytes: 8 * GIB,
+                avail_commit_bytes: None,
+            })
+        );
+        assert_eq!(parse_linux_meminfo("MemTotal: 1024 kB\n"), None);
+        assert_eq!(
+            parse_linux_meminfo("MemTotal: 1024 MB\nMemAvailable: 512 kB\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn memory_probe_cache_rate_limits_samples() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let cache = MemoryProbeCache::new(
+            Arc::new(move || {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                Some(normal_snapshot())
+            }),
+            Duration::from_millis(200),
+        );
+        for _ in 0..5 {
+            assert_eq!(cache.sample(), Some(normal_snapshot()));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "cached within interval");
+    }
+
+    #[test]
+    fn live_throttle_transitions_4_to_2_to_1_to_0_to_4_and_demand_unaffected() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let fx = Fixture::new();
+        let active_gate = Arc::new(Mutex::new(Gate::new()));
+        let (entered_tx, entered_rx) = mpsc::channel::<u32>();
+        let entered_tx = Mutex::new(entered_tx);
+        let hook_gate = Arc::clone(&active_gate);
+        *fx.host.compute_create_hook.lock().unwrap() = Some(Arc::new(move |marker| {
+            // Marker 99 is the on-demand bind executed while prewarm is paused at 0.
+            if marker == 99 {
+                return;
+            }
+            let gate = Arc::clone(&hook_gate.lock().unwrap());
+            let _ = entered_tx.lock().unwrap().send(marker);
+            gate.wait();
+        }));
+
+        let probe_state = Arc::new(Mutex::new(Some(normal_snapshot())));
+        let probe_reader = Arc::clone(&probe_state);
+        let pool = PipelinePrewarmPool::new_with_probe(
+            Arc::clone(&fx.host_arc),
+            Arc::clone(&fx.reaper),
+            PrewarmConfig {
+                threads: 4,
+                queue_capacity: 16,
+            },
+            Arc::new(move || *probe_reader.lock().unwrap()),
+            Duration::ZERO,
+            Duration::from_millis(15),
+        );
+
+        let reset_gate = || {
+            let new_gate = Gate::new();
+            let old = std::mem::replace(&mut *active_gate.lock().unwrap(), Arc::clone(&new_gate));
+            old.release();
+            new_gate
+        };
+
+        // Phase 1: Normal -> 4 concurrent workers.
+        for marker in 1..=4 {
+            assert_eq!(
+                pool.enqueue(0, compute_job(&fx, marker)),
+                EnqueueOutcome::Queued
+            );
+        }
+        for _ in 0..4 {
+            entered_rx
+                .recv_timeout(TIMEOUT)
+                .expect("all 4 workers entered under normal headroom");
+        }
+        assert_eq!(
+            crate::trace::snapshot_gpu_execution_milestones()
+                .pso
+                .prewarm_effective_limit,
+            4
+        );
+        active_gate.lock().unwrap().release();
+        assert!(pool.wait_idle(TIMEOUT));
+
+        // Phase 2: Moderate -> capped at 2 concurrent workers.
+        let gate2 = reset_gate();
+        *probe_state.lock().unwrap() = Some(snapshot(5 * GIB, Some(24 * GIB)));
+        for marker in 10..=13 {
+            assert_eq!(
+                pool.enqueue(0, compute_job(&fx, marker)),
+                EnqueueOutcome::Queued
+            );
+        }
+        for _ in 0..2 {
+            entered_rx
+                .recv_timeout(TIMEOUT)
+                .expect("2 workers entered under moderate pressure");
+        }
+        assert!(
+            entered_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "third worker must stay throttled at limit=2"
+        );
+        assert_eq!(pool.queue_len(), 2);
+        assert_eq!(
+            crate::trace::snapshot_gpu_execution_milestones()
+                .pso
+                .prewarm_effective_limit,
+            2
+        );
+        gate2.release();
+        assert!(pool.wait_idle(TIMEOUT));
+        for _ in 0..2 {
+            entered_rx
+                .recv_timeout(TIMEOUT)
+                .expect("remaining 2 jobs completed after release");
+        }
+
+        // Phase 3: High -> capped at 1 concurrent worker.
+        let gate3 = reset_gate();
+        *probe_state.lock().unwrap() = Some(snapshot(2 * GIB, Some(24 * GIB)));
+        for marker in 20..=23 {
+            assert_eq!(
+                pool.enqueue(0, compute_job(&fx, marker)),
+                EnqueueOutcome::Queued
+            );
+        }
+        entered_rx
+            .recv_timeout(TIMEOUT)
+            .expect("1 worker entered under high pressure");
+        assert!(
+            entered_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "second worker must stay throttled at limit=1"
+        );
+        assert_eq!(pool.queue_len(), 3);
+        assert_eq!(
+            crate::trace::snapshot_gpu_execution_milestones()
+                .pso
+                .prewarm_effective_limit,
+            1
+        );
+        gate3.release();
+        assert!(pool.wait_idle(TIMEOUT));
+        for _ in 0..3 {
+            entered_rx
+                .recv_timeout(TIMEOUT)
+                .expect("remaining 3 jobs completed after release");
+        }
+
+        // Phase 4: Critical -> paused at 0; on-demand compilation proceeds unaffected.
+        let gate4 = reset_gate();
+        let waits_before = crate::trace::snapshot_gpu_execution_milestones()
+            .pso
+            .prewarm_throttled_waits;
+        *probe_state.lock().unwrap() = Some(snapshot(GIB, Some(24 * GIB)));
+        assert_eq!(
+            pool.enqueue(0, compute_job(&fx, 30)),
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            pool.enqueue(0, compute_job(&fx, 31)),
+            EnqueueOutcome::Queued
+        );
+        assert!(
+            entered_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "no prewarm job may dequeue while paused at limit=0"
+        );
+        assert_eq!(pool.queue_len(), 2);
+        let snap_paused = crate::trace::snapshot_gpu_execution_milestones().pso;
+        assert_eq!(snap_paused.prewarm_effective_limit, 0);
+        assert!(
+            snap_paused.prewarm_throttled_waits > waits_before,
+            "throttled_waits must increment while parked at 0"
+        );
+
+        let demand_tmpl = Arc::new(fx.compute(99, None));
+        demand_tmpl
+            .get_or_create_owned(&fx.host_arc, &fx.reaper)
+            .expect("on-demand compilation succeeds while prewarm is paused");
+        assert!(demand_tmpl.is_materialized());
+
+        // Phase 5: Recovery to normal -> limit returns to 4 and queued jobs drain.
+        *probe_state.lock().unwrap() = Some(normal_snapshot());
+        for _ in 0..2 {
+            entered_rx
+                .recv_timeout(TIMEOUT)
+                .expect("queued jobs resume after memory recovers");
+        }
+        assert_eq!(
+            crate::trace::snapshot_gpu_execution_milestones()
+                .pso
+                .prewarm_effective_limit,
+            4
+        );
+        gate4.release();
+        assert!(pool.wait_idle(TIMEOUT));
+    }
+
+    #[test]
+    fn shutdown_while_parked_at_zero_exits_promptly() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let fx = Fixture::new();
+        let before = crate::trace::snapshot_gpu_execution_milestones().pso;
+        let pool = Arc::new(PipelinePrewarmPool::new_with_probe(
+            Arc::clone(&fx.host_arc),
+            Arc::clone(&fx.reaper),
+            PrewarmConfig {
+                threads: 4,
+                queue_capacity: 8,
+            },
+            fixed_probe(Some(snapshot(GIB, Some(GIB)))),
+            Duration::ZERO,
+            Duration::from_millis(500),
+        ));
+        for marker in 1..=3 {
+            assert_eq!(
+                pool.enqueue(0, compute_job(&fx, marker)),
+                EnqueueOutcome::Queued
+            );
+        }
+        // Wait until at least one worker has parked on the critical limit.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::trace::snapshot_gpu_execution_milestones()
+            .pso
+            .prewarm_throttled_waits
+            <= before.prewarm_throttled_waits
+        {
+            assert!(Instant::now() < deadline, "worker did not park at limit=0");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let closer = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                pool.shutdown();
+                let _ = done_tx.send(());
+            })
+        };
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown wakes workers parked at limit=0 promptly");
+        closer.join().unwrap();
+        assert!(fx.host.compute_create_markers().is_empty());
+        assert_eq!(pool.queue_len(), 0);
+        assert_eq!(pool.worker_count(), 0);
+    }
+
+    #[test]
+    fn probe_failure_fails_open_without_throttling() {
+        let fx = Fixture::new();
+        let gate = Gate::new();
+        let (entered_tx, entered_rx) = mpsc::channel::<u32>();
+        let entered_tx = Mutex::new(entered_tx);
+        let hook_gate = Arc::clone(&gate);
+        *fx.host.compute_create_hook.lock().unwrap() = Some(Arc::new(move |marker| {
+            let _ = entered_tx.lock().unwrap().send(marker);
+            hook_gate.wait();
+        }));
+        let pool = PipelinePrewarmPool::new_with_probe(
+            Arc::clone(&fx.host_arc),
+            Arc::clone(&fx.reaper),
+            PrewarmConfig {
+                threads: 4,
+                queue_capacity: 8,
+            },
+            fixed_probe(None),
+            Duration::ZERO,
+            Duration::from_millis(20),
+        );
+        for marker in 1..=4 {
+            assert_eq!(
+                pool.enqueue(0, compute_job(&fx, marker)),
+                EnqueueOutcome::Queued
+            );
+        }
+        for _ in 0..4 {
+            entered_rx
+                .recv_timeout(TIMEOUT)
+                .expect("all 4 workers run when probe returns None");
+        }
+        gate.release();
+        assert!(pool.wait_idle(TIMEOUT));
+    }
+
+    #[test]
+    fn in_flight_guard_decrements_on_unwind() {
+        let fx = Fixture::new();
+        let pool = PipelinePrewarmPool::new_with_probe(
+            Arc::clone(&fx.host_arc),
+            Arc::clone(&fx.reaper),
+            PrewarmConfig {
+                threads: 1,
+                queue_capacity: 4,
+            },
+            fixed_probe(Some(normal_snapshot())),
+            Duration::ZERO,
+            Duration::from_millis(20),
+        );
+        pool.shared.lock().in_flight = 1;
+        let shared = Arc::clone(&pool.shared);
+        let res = std::panic::catch_unwind(AssertUnwindSafe(move || {
+            let _guard = InFlightGuard(&shared);
+            panic!("simulated unexpected unwind");
+        }));
+        assert!(res.is_err());
+        assert_eq!(pool.shared.lock().in_flight, 0);
+    }
+
     #[test]
     fn default_threads_for_reserves_headroom_and_clamps() {
         let cases = [
@@ -605,8 +1395,14 @@ mod tests {
                 hook_gate.wait();
             }
         }));
-        let pool =
-            PipelinePrewarmPool::new(Arc::clone(&fx.host_arc), Arc::clone(&fx.reaper), config);
+        let pool = PipelinePrewarmPool::new_with_probe(
+            Arc::clone(&fx.host_arc),
+            Arc::clone(&fx.reaper),
+            config,
+            fixed_probe(Some(normal_snapshot())),
+            Duration::ZERO,
+            Duration::from_millis(20),
+        );
         (pool, gate, entered_rx)
     }
 
@@ -998,13 +1794,16 @@ mod tests {
             }
         }));
         let before = crate::trace::snapshot_gpu_execution_milestones().pso;
-        let pool = PipelinePrewarmPool::new(
+        let pool = PipelinePrewarmPool::new_with_probe(
             Arc::clone(&fx.host_arc),
             Arc::clone(&fx.reaper),
             PrewarmConfig {
                 threads: 2,
                 queue_capacity: 16,
             },
+            fixed_probe(Some(normal_snapshot())),
+            Duration::ZERO,
+            Duration::from_millis(20),
         );
         // Enqueue 2 blocking jobs so both workers stay active, then 3 queued jobs to drive depth.
         assert_eq!(pool.enqueue(0, compute_job(&fx, 1)), EnqueueOutcome::Queued);

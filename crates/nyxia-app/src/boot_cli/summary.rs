@@ -453,6 +453,8 @@ pub(crate) fn milestones_summary_from_snapshot(
         pso_prewarm_active_workers_peak: snapshot.pso.prewarm_active_workers_peak,
         pso_prewarm_worker_busy_us_total: snapshot.pso.prewarm_worker_busy_us_total,
         pso_prewarm_queue_depth_peak: snapshot.pso.prewarm_queue_depth_peak,
+        pso_prewarm_throttled_waits: snapshot.pso.prewarm_throttled_waits,
+        pso_prewarm_effective_limit: snapshot.pso.prewarm_effective_limit,
         usage_journal_loaded: snapshot.pso.usage_journal_loaded,
         usage_journal_matched_on_create: snapshot.pso.usage_journal_matched_on_create,
         usage_journal_prewarm_enqueued: snapshot.pso.usage_journal_prewarm_enqueued,
