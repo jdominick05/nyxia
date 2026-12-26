@@ -631,6 +631,35 @@ impl RootDescriptorKind {
 /// (whole-call no-op). When a live placed buffer covers `gpu_va`, the stored span is clamped to
 /// that placed buffer's remaining logical bytes (`logical_size - offset`); otherwise the
 /// underlying slab or buffer remainder is preserved.
+/// Capture zero-cost internal bind-time metadata for guest extent attribution on guarded PSB skips.
+///
+/// Performs NO `resolve_sparse_alias_remaining`, `virtual_allocation_query`, or capture-state
+/// checks on the bind hot path:
+/// - direct or backing-alias `placed_rem_src` -> carries `placed_rem_src` only (`guest_va = 0`)
+/// - ordinary committed buffer (`!is_unclamped_uma`) -> `None`
+/// - unclamped UMA (`is_unclamped_uma`) -> stores `gpu_va` for lazy classification ONLY at
+///   guarded PSB skip-capture time outside the `rec` mutex.
+#[inline]
+fn capture_guest_extent_meta(
+    gpu_va: u64,
+    placed_rem_src: Option<(u64, bool)>,
+    is_unclamped_uma: bool,
+) -> Option<super::recording::GuestExtentBindMeta> {
+    if placed_rem_src.is_some() {
+        Some(super::recording::GuestExtentBindMeta {
+            guest_va: 0,
+            placed_rem_src,
+        })
+    } else if is_unclamped_uma {
+        Some(super::recording::GuestExtentBindMeta {
+            guest_va: gpu_va,
+            placed_rem_src: None,
+        })
+    } else {
+        None
+    }
+}
+
 fn record_root_descriptor(
     obj: &ID3D12GraphicsCommandList,
     is_compute: bool,
@@ -639,7 +668,11 @@ fn record_root_descriptor(
     kind: RootDescriptorKind,
 ) {
     const ROOT_DESC_MIN_SPAN: u64 = 256;
-    let placed_rem = obj.state.buffer_addrs.resolve_placed_remaining(gpu_va);
+    let placed_rem_src = obj
+        .state
+        .buffer_addrs
+        .resolve_placed_remaining_with_source(gpu_va);
+    let placed_rem = placed_rem_src.map(|(r, _)| r);
     let min_span = placed_rem.map_or(ROOT_DESC_MIN_SPAN, |r| ROOT_DESC_MIN_SPAN.min(r).max(1));
     let translated_covering = obj
         .state
@@ -661,14 +694,17 @@ fn record_root_descriptor(
     if !kind.matches(meta) {
         return;
     }
-    let (addr, size, is_unclamped_uma, buffer_id) =
+    let (addr, size, is_unclamped_uma, buffer_id, extent_meta) =
         if let Some((buf_id, host_addr, rem, is_uma_slab)) = translated_covering {
             let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
+            let is_unclamped_uma = is_uma_slab && placed_rem.is_none();
+            let extent_meta = capture_guest_extent_meta(gpu_va, placed_rem_src, is_unclamped_uma);
             (
                 host_addr,
                 bounded,
-                is_uma_slab && placed_rem.is_none(),
+                is_unclamped_uma,
                 Some(buf_id),
+                extent_meta,
             )
         } else if obj.state.is_xbox {
             drop(rec);
@@ -693,7 +729,11 @@ fn record_root_descriptor(
                     return;
                 }
             };
-            let placed_rem_after = obj.state.buffer_addrs.resolve_placed_remaining(gpu_va);
+            let placed_rem_after_src = obj
+                .state
+                .buffer_addrs
+                .resolve_placed_remaining_with_source(gpu_va);
+            let placed_rem_after = placed_rem_after_src.map(|(r, _)| r);
             let bounded = placed_rem_after.map_or(rem, |logical_rem| rem.min(logical_rem));
             let is_unclamped_uma = is_uma_slab && placed_rem_after.is_none();
             rec = obj
@@ -713,12 +753,15 @@ fn record_root_descriptor(
             if !kind.matches(meta) {
                 return;
             }
+            let extent_meta =
+                capture_guest_extent_meta(gpu_va, placed_rem_after_src, is_unclamped_uma);
             phase.set_descriptor(
                 param_index,
                 host_addr,
                 bounded,
                 is_unclamped_uma,
                 Some(buf_id),
+                extent_meta,
             );
             rec.ensure_recording_epoch();
             return;
@@ -734,14 +777,18 @@ fn record_root_descriptor(
                 None => (None, gpu_va, ROOT_DESC_MIN_SPAN, false),
             };
             let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
-            (
-                host_addr,
-                bounded,
-                is_uma_slab && placed_rem.is_none(),
-                buf_id,
-            )
+            let is_unclamped_uma = is_uma_slab && placed_rem.is_none();
+            let extent_meta = capture_guest_extent_meta(gpu_va, placed_rem_src, is_unclamped_uma);
+            (host_addr, bounded, is_unclamped_uma, buf_id, extent_meta)
         };
-    phase.set_descriptor(param_index, addr, size, is_unclamped_uma, buffer_id);
+    phase.set_descriptor(
+        param_index,
+        addr,
+        size,
+        is_unclamped_uma,
+        buffer_id,
+        extent_meta,
+    );
     rec.ensure_recording_epoch();
 }
 

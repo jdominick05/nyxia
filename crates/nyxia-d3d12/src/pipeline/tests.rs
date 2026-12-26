@@ -1055,6 +1055,7 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
+            mutating_unknown_root: false,
             ..ComputeSpirvMeta::default()
         }
     );
@@ -1074,6 +1075,7 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
+            mutating_unknown_root: false,
             ..ComputeSpirvMeta::default()
         }
     );
@@ -1123,6 +1125,7 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
+            mutating_unknown_root: false,
             ..ComputeSpirvMeta::default()
         }
     );
@@ -1175,6 +1178,7 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
+            mutating_unknown_root: false,
             ..ComputeSpirvMeta::default()
         }
     );
@@ -1210,6 +1214,7 @@ fn parse_compute_spirv_meta_extracts_local_size_and_distinguishes_rooted_vs_unro
             uses_unguarded_psb_bitcast: true,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: true,
+            mutating_unknown_root: false,
             ..ComputeSpirvMeta::default()
         }
     );
@@ -1320,6 +1325,7 @@ fn parse_compute_spirv_meta_handles_local_size_id_and_fallbacks() {
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
+            mutating_unknown_root: false,
             ..ComputeSpirvMeta::default()
         }
     );
@@ -3042,6 +3048,8 @@ fn guarded_psb_bitcast_read_only_gate_rejects_writes_and_untracked_sinks() {
             uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
+            mutating_root_param_mask: meta.mutating_root_param_mask,
+            mutating_unknown_root: meta.mutating_unknown_root,
         }
     };
 
@@ -4564,4 +4572,480 @@ fn graphics_template_bound_unique_counts_only_the_first_bind() {
     // A repeat bind never re-counts (parallel tests may add their own first binds).
     let after = crate::trace::snapshot_gpu_execution_milestones();
     assert!(after.pso.bound_unique[0] >= before.pso.bound_unique[0]);
+}
+
+#[test]
+fn mutating_psb_root_param_dataflow_covers_all_cases() {
+    // PC struct layout for `roots`:
+    //   param 0: Srv  (PC member 0, uvec4)
+    //   param 1: Uav  (PC member 1, uvec4)
+    //   param 2: Uav  (PC member 2, uvec4)
+    //   param 3: Cbv  (PC member 3, uvec4)
+    //   param 4: ResourceHeap (PC member 4, uvec4)
+    //   param 5: Table (PC member 5, uvec2)
+    //   param 6: Constants(1) (PC member 6, u32)
+    let roots = vec![
+        RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 1,
+            register_space: 0,
+        },
+        RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::ResourceHeap,
+        RootParamMeta::Table {
+            shader_register: 2,
+            register_space: 0,
+            ranges: vec![gantry_host_api::pipeline::TableRange::new(
+                gantry_host_api::descriptor::DescriptorKind::ShaderResourceView,
+                4,
+            )],
+        },
+        RootParamMeta::Constants {
+            shader_register: 1,
+            register_space: 0,
+            dword_count: 1,
+        },
+    ];
+
+    let build_module = |exec_model: u32, body: Vec<Vec<u32>>| -> Vec<u32> {
+        let mut v = vec![
+            spv_inst(17, &[1]),
+            spv_inst(17, &[5347]),
+            spv_inst(14, &[2, 1]),
+            spv_inst(15, &[exec_model, 1, u32::from_le_bytes(*b"main"), 0]),
+            spv_inst(19, &[1]),
+            spv_inst(21, &[2, 32, 0]),                // 2: u32
+            spv_inst(23, &[3, 2, 2]),                 // 3: uvec2
+            spv_inst(23, &[4, 2, 4]),                 // 4: uvec4
+            spv_inst(21, &[5, 64, 0]),                // 5: u64
+            spv_inst(20, &[9]),                       // 9: bool
+            spv_inst(30, &[10, 2, 2]),                // 10: carry struct {u32, u32}
+            spv_inst(32, &[8, 5349, 2]),              // 8: PSB<u32>
+            spv_inst(32, &[27, 7, 2]),                // 27: Function<u32>
+            spv_inst(30, &[19, 4, 4, 4, 4, 4, 3, 2]), // 19: PC struct
+            spv_inst(32, &[6, 9, 19]),                // 6: PC* struct
+            spv_inst(32, &[7, 9, 4]),                 // 7: PC* uvec4
+            spv_inst(32, &[28, 9, 3]),                // 28: PC* uvec2
+            spv_inst(32, &[29, 9, 2]),                // 29: PC* u32
+            spv_inst(33, &[98, 1]),                   // 98: () -> void
+            spv_inst(33, &[96, 1, 8, 8]),             // 96: (PSB, PSB) -> void
+            spv_inst(43, &[2, 15, 0]),
+            spv_inst(43, &[2, 16, 1]),
+            spv_inst(43, &[2, 17, 2]),
+            spv_inst(43, &[2, 18, 3]),
+            spv_inst(43, &[2, 21, 4]),
+            spv_inst(43, &[2, 22, 5]),
+            spv_inst(43, &[2, 23, 6]),
+            spv_inst(43, &[2, 24, 0xFFFF]),
+            spv_inst(43, &[2, 25, 8]),
+            spv_inst(43, &[5, 30, 32, 0]), // u64 32
+            spv_inst(43, &[5, 31, 0, 0]),  // u64 0
+            spv_inst(43, &[2, 32, 32]),    // u32 32
+            spv_inst(59, &[6, 20, 9]),     // PC var = 20
+        ];
+        v.extend(body);
+        spv_module(&v)
+    };
+
+    let member_const = |idx: u32| -> u32 {
+        match idx {
+            0 => 15,
+            1 => 16,
+            2 => 17,
+            3 => 18,
+            4 => 21,
+            5 => 22,
+            6 => 23,
+            _ => unreachable!(),
+        }
+    };
+
+    let emit_vsharp =
+        |out: &mut Vec<Vec<u32>>, next: &mut u32, member_idx: u32| -> (u32, u32, u32) {
+            let mut alloc = || {
+                let id = *next;
+                *next += 1;
+                id
+            };
+            let pc_ptr = alloc();
+            let vsharp = alloc();
+            let lo = alloc();
+            let hi_raw = alloc();
+            let hi = alloc();
+            let base = alloc();
+            let sz = alloc();
+            out.push(spv_inst(65, &[7, pc_ptr, 20, member_const(member_idx)]));
+            out.push(spv_inst(61, &[4, vsharp, pc_ptr]));
+            out.push(spv_inst(81, &[2, lo, vsharp, 0]));
+            out.push(spv_inst(81, &[2, hi_raw, vsharp, 1]));
+            out.push(spv_inst(199, &[2, hi, hi_raw, 24]));
+            out.push(spv_inst(80, &[3, base, lo, hi]));
+            out.push(spv_inst(81, &[2, sz, vsharp, 2]));
+            (vsharp, base, sz)
+        };
+
+    let emit_add_u64_vec2 = |out: &mut Vec<Vec<u32>>, next: &mut u32, base: u32, off: u32| -> u32 {
+        let mut alloc = || {
+            let id = *next;
+            *next += 1;
+            id
+        };
+        let lo = alloc();
+        let hi = alloc();
+        let sum = alloc();
+        let new_lo = alloc();
+        let carry = alloc();
+        let new_hi = alloc();
+        let addr = alloc();
+        out.push(spv_inst(81, &[2, lo, base, 0]));
+        out.push(spv_inst(81, &[2, hi, base, 1]));
+        out.push(spv_inst(149, &[10, sum, lo, off]));
+        out.push(spv_inst(81, &[2, new_lo, sum, 0]));
+        out.push(spv_inst(81, &[2, carry, sum, 1]));
+        out.push(spv_inst(128, &[2, new_hi, hi, carry]));
+        out.push(spv_inst(80, &[3, addr, new_lo, new_hi]));
+        addr
+    };
+
+    let emit_guarded_block =
+        |out: &mut Vec<Vec<u32>>,
+         next: &mut u32,
+         sz: u32,
+         f: &dyn Fn(&mut Vec<Vec<u32>>, &mut u32)| {
+            let mut alloc = || {
+                let id = *next;
+                *next += 1;
+                id
+            };
+            let fits = alloc();
+            let max_off = alloc();
+            let off_ok = alloc();
+            let cond = alloc();
+            let t = alloc();
+            let m = alloc();
+            out.push(spv_inst(178, &[9, fits, 21, sz]));
+            out.push(spv_inst(130, &[2, max_off, sz, 21]));
+            out.push(spv_inst(178, &[9, off_ok, 15, max_off]));
+            out.push(spv_inst(167, &[9, cond, fits, off_ok]));
+            out.push(spv_inst(247, &[m, 0]));
+            out.push(spv_inst(250, &[cond, t, m]));
+            out.push(spv_inst(248, &[t]));
+            f(out, next);
+            out.push(spv_inst(249, &[m]));
+            out.push(spv_inst(248, &[m]));
+        };
+
+    // 1. Read-only SRV (param 0) + mutating UAV (param 1) -> ONLY param 1 bit set.
+    {
+        let mut next = 100u32;
+        let mut body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next])];
+        next += 1;
+        let (_, srv_base, srv_sz) = emit_vsharp(&mut body, &mut next, 0);
+        let (_, uav_base, uav_sz) = emit_vsharp(&mut body, &mut next, 1);
+        emit_guarded_block(&mut body, &mut next, srv_sz, &|b, n| {
+            let addr = emit_add_u64_vec2(b, n, srv_base, 15);
+            let p = *n;
+            *n += 1;
+            b.push(spv_inst(124, &[8, p, addr]));
+            let v = *n;
+            *n += 1;
+            b.push(spv_inst(61, &[2, v, p, 2, 4])); // OpLoad (read-only)
+        });
+        emit_guarded_block(&mut body, &mut next, uav_sz, &|b, n| {
+            let addr = emit_add_u64_vec2(b, n, uav_base, 15);
+            let p = *n;
+            *n += 1;
+            b.push(spv_inst(124, &[8, p, addr]));
+            b.push(spv_inst(62, &[p, 15, 2, 4])); // OpStore (mutating)
+        });
+        body.push(spv_inst(253, &[]));
+        body.push(spv_inst(56, &[]));
+        let spv = build_module(5, body);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&roots));
+        assert_eq!(meta.mutating_root_param_mask, 1u64 << 1);
+        assert!(!meta.mutating_unknown_root);
+
+        // 9. `root_params == None` fails closed to `(0, true)`.
+        let no_roots = parse_compute_spirv_meta_with_roots(&spv, None);
+        assert_eq!(no_roots.mutating_root_param_mask, 0);
+        assert!(no_roots.mutating_unknown_root);
+    }
+
+    // 2. Multiple mutating UAVs (param 1 and param 2) + 3. CBV (param 3) mutating store.
+    {
+        let mut next = 100u32;
+        let mut body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next])];
+        next += 1;
+        let (_, uav1_base, uav1_sz) = emit_vsharp(&mut body, &mut next, 1);
+        let (_, uav2_base, uav2_sz) = emit_vsharp(&mut body, &mut next, 2);
+        let (_, cbv_base, cbv_sz) = emit_vsharp(&mut body, &mut next, 3);
+        for (base, sz) in [
+            (uav1_base, uav1_sz),
+            (uav2_base, uav2_sz),
+            (cbv_base, cbv_sz),
+        ] {
+            emit_guarded_block(&mut body, &mut next, sz, &|b, n| {
+                let addr = emit_add_u64_vec2(b, n, base, 15);
+                let p = *n;
+                *n += 1;
+                b.push(spv_inst(124, &[8, p, addr]));
+                b.push(spv_inst(62, &[p, 15, 2, 4]));
+            });
+        }
+        body.push(spv_inst(253, &[]));
+        body.push(spv_inst(56, &[]));
+        let spv = build_module(5, body);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&roots));
+        assert_eq!(
+            meta.mutating_root_param_mask,
+            (1u64 << 1) | (1u64 << 2) | (1u64 << 3)
+        );
+        assert!(!meta.mutating_unknown_root);
+    }
+
+    // 4. ResourceHeap (param 4) and Table (param 5) and Constants (param 6) fail closed to unknown.
+    {
+        let mut next = 100u32;
+        let mut body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next])];
+        next += 1;
+        let (_, heap_base, heap_sz) = emit_vsharp(&mut body, &mut next, 4);
+        emit_guarded_block(&mut body, &mut next, heap_sz, &|b, n| {
+            let addr = emit_add_u64_vec2(b, n, heap_base, 15);
+            let p = *n;
+            *n += 1;
+            b.push(spv_inst(124, &[8, p, addr]));
+            b.push(spv_inst(62, &[p, 15, 2, 4]));
+        });
+        body.push(spv_inst(253, &[]));
+        body.push(spv_inst(56, &[]));
+        let spv = build_module(5, body);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&roots));
+        assert!(meta.mutating_unknown_root);
+    }
+
+    // 5. Interprocedural helper: writes param0, reads param1 -> only caller's arg0 bit is set.
+    {
+        let mut next = 100u32;
+        let mut body = vec![
+            // Helper fn 50: (PSB dst=51, PSB src=52) -> void
+            spv_inst(54, &[1, 50, 0, 96]),
+            spv_inst(55, &[8, 51]),
+            spv_inst(55, &[8, 52]),
+            spv_inst(248, &[53]),
+            spv_inst(61, &[2, 54, 52, 2, 4]), // read src
+            spv_inst(62, &[51, 54, 2, 4]),    // write dst
+            spv_inst(253, &[]),
+            spv_inst(56, &[]),
+            // Entry main
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(248, &[next]),
+        ];
+        next += 1;
+        let (_, srv_base, srv_sz) = emit_vsharp(&mut body, &mut next, 0);
+        let (_, uav2_base, uav2_sz) = emit_vsharp(&mut body, &mut next, 2);
+        let _ = srv_sz;
+        emit_guarded_block(&mut body, &mut next, uav2_sz, &|b, n| {
+            let uav_addr = emit_add_u64_vec2(b, n, uav2_base, 15);
+            let srv_addr = emit_add_u64_vec2(b, n, srv_base, 15);
+            let puav = *n;
+            let psrv = *n + 1;
+            let call_res = *n + 2;
+            *n += 3;
+            b.push(spv_inst(124, &[8, puav, uav_addr]));
+            b.push(spv_inst(124, &[8, psrv, srv_addr]));
+            b.push(spv_inst(57, &[1, call_res, 50, puav, psrv]));
+        });
+        body.push(spv_inst(253, &[]));
+        body.push(spv_inst(56, &[]));
+        let spv = build_module(5, body);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&roots));
+        assert_eq!(meta.mutating_root_param_mask, 1u64 << 2);
+        assert!(!meta.mutating_unknown_root);
+    }
+
+    // 6. OpSelect and OpPhi union of two root params (param 1 and param 2).
+    {
+        let mut next = 100u32;
+        let mut body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next])];
+        next += 1;
+        let (_, uav1_base, uav1_sz) = emit_vsharp(&mut body, &mut next, 1);
+        let (_, uav2_base, _) = emit_vsharp(&mut body, &mut next, 2);
+        let cond = next;
+        next += 1;
+        body.push(spv_inst(170, &[9, cond, 15, 16])); // OpIEqual 0 == 1
+        emit_guarded_block(&mut body, &mut next, uav1_sz, &|b, n| {
+            let a1 = emit_add_u64_vec2(b, n, uav1_base, 15);
+            let a2 = emit_add_u64_vec2(b, n, uav2_base, 15);
+            let p1 = *n;
+            let p2 = *n + 1;
+            let pm = *n + 2;
+            *n += 3;
+            b.push(spv_inst(124, &[8, p1, a1]));
+            b.push(spv_inst(124, &[8, p2, a2]));
+            b.push(spv_inst(169, &[8, pm, cond, p1, p2])); // OpSelect
+            b.push(spv_inst(62, &[pm, 15, 2, 4]));
+        });
+        body.push(spv_inst(253, &[]));
+        body.push(spv_inst(56, &[]));
+        let spv = build_module(5, body);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&roots));
+        assert_eq!(meta.mutating_root_param_mask, (1u64 << 1) | (1u64 << 2));
+        assert!(!meta.mutating_unknown_root);
+    }
+
+    // 7. 64-bit lane reconstruction (lanes 0-1 -> u64 shift 32 | lo).
+    {
+        let mut next = 100u32;
+        let mut body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next])];
+        next += 1;
+        let (vsharp, _, _) = emit_vsharp(&mut body, &mut next, 2);
+        let lo = next;
+        let hi = next + 1;
+        let lo64 = next + 2;
+        let hi64 = next + 3;
+        let hi_shl = next + 4;
+        let base64 = next + 5;
+        let addr64 = next + 6;
+        let p = next + 7;
+        body.push(spv_inst(81, &[2, lo, vsharp, 0]));
+        body.push(spv_inst(81, &[2, hi, vsharp, 1]));
+        body.push(spv_inst(113, &[5, lo64, lo]));
+        body.push(spv_inst(113, &[5, hi64, hi]));
+        body.push(spv_inst(196, &[5, hi_shl, hi64, 30]));
+        body.push(spv_inst(197, &[5, base64, lo64, hi_shl]));
+        body.push(spv_inst(128, &[5, addr64, base64, 31]));
+        body.push(spv_inst(124, &[8, p, addr64]));
+        body.push(spv_inst(62, &[p, 15, 2, 4]));
+        body.push(spv_inst(253, &[]));
+        body.push(spv_inst(56, &[]));
+        let spv = build_module(5, body);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&roots));
+        assert_eq!(meta.mutating_root_param_mask, 1u64 << 2);
+        assert!(!meta.mutating_unknown_root);
+    }
+
+    // 8. vec4 lane > 1 shuffle fails closed to `unknown = true`.
+    {
+        let mut next = 100u32;
+        let mut body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next])];
+        next += 1;
+        let (vsharp, _, _) = emit_vsharp(&mut body, &mut next, 1);
+        let bad_pair = next;
+        let p = next + 1;
+        body.push(spv_inst(79, &[3, bad_pair, vsharp, vsharp, 0, 2])); // lane 2!
+        body.push(spv_inst(124, &[8, p, bad_pair]));
+        body.push(spv_inst(62, &[p, 15, 2, 4]));
+        body.push(spv_inst(253, &[]));
+        body.push(spv_inst(56, &[]));
+        let spv = build_module(5, body);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&roots));
+        assert!(meta.mutating_unknown_root);
+    }
+
+    // 10. Two-stage graphics union (including when `uses_unguarded_psb_bitcast` dominates).
+    {
+        let make_stage = |exec_model: u32, member_idx: u32, unguarded: bool| {
+            let mut next = 100u32;
+            let mut body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next])];
+            next += 1;
+            let (_, base, sz) = emit_vsharp(&mut body, &mut next, member_idx);
+            if unguarded {
+                let p = next;
+                body.push(spv_inst(124, &[8, p, base]));
+                body.push(spv_inst(62, &[p, 15, 2, 4]));
+            } else {
+                emit_guarded_block(&mut body, &mut next, sz, &|b, n| {
+                    let addr = emit_add_u64_vec2(b, n, base, 15);
+                    let p = *n;
+                    *n += 1;
+                    b.push(spv_inst(124, &[8, p, addr]));
+                    b.push(spv_inst(62, &[p, 15, 2, 4]));
+                });
+            }
+            body.push(spv_inst(253, &[]));
+            body.push(spv_inst(56, &[]));
+            build_module(exec_model, body)
+        };
+        let vs = make_stage(0, 1, false);
+        let ps = make_stage(4, 2, false);
+        let gfx = parse_graphics_spirv_meta_with_roots(&[&vs, &ps], Some(&roots));
+        assert_eq!(gfx.mutating_root_param_mask, (1u64 << 1) | (1u64 << 2));
+        assert!(!gfx.mutating_unknown_root);
+
+        let ps_unguarded = make_stage(4, 2, true);
+        let gfx_mixed = parse_graphics_spirv_meta_with_roots(&[&vs, &ps_unguarded], Some(&roots));
+        assert!(gfx_mixed.uses_unguarded_psb_bitcast);
+        assert!(!gfx_mixed.uses_guarded_mutating_psb_bitcast);
+        assert_eq!(
+            gfx_mixed.mutating_root_param_mask,
+            (1u64 << 1) | (1u64 << 2)
+        );
+    }
+
+    // 11. Multi-return helper returning root param 2 on one arm and a non-zero constant (`u64`)
+    //     on another arm poisons return provenance to `RootParamSet::UNKNOWN`.
+    {
+        let mut next = 100u32;
+        let mut body = vec![
+            // Type 94: () -> u64; Type 93: u64 = 1 (non-zero constant)
+            spv_inst(33, &[94, 5]),
+            spv_inst(43, &[5, 93, 1, 0]),
+            // Helper fn 60: () -> u64
+            spv_inst(54, &[5, 60, 0, 94]),
+            spv_inst(248, &[61]),
+        ];
+        let cond = 62;
+        let bb_t = 63;
+        let bb_f = 64;
+        body.push(spv_inst(170, &[9, cond, 15, 16]));
+        body.push(spv_inst(250, &[cond, bb_t, bb_f]));
+        body.push(spv_inst(248, &[bb_t]));
+        let (vsharp, _, _) = emit_vsharp(&mut body, &mut next, 2);
+        let lo = next;
+        let hi = next + 1;
+        let lo64 = next + 2;
+        let hi64 = next + 3;
+        let hi_shl = next + 4;
+        let base64 = next + 5;
+        next += 6;
+        body.push(spv_inst(81, &[2, lo, vsharp, 0]));
+        body.push(spv_inst(81, &[2, hi, vsharp, 1]));
+        body.push(spv_inst(113, &[5, lo64, lo]));
+        body.push(spv_inst(113, &[5, hi64, hi]));
+        body.push(spv_inst(196, &[5, hi_shl, hi64, 30]));
+        body.push(spv_inst(197, &[5, base64, lo64, hi_shl]));
+        body.push(spv_inst(254, &[base64])); // arm 1: root param 2
+        body.push(spv_inst(248, &[bb_f]));
+        body.push(spv_inst(254, &[93])); // arm 2: non-zero constant (EMPTY!)
+        body.push(spv_inst(56, &[]));
+        // Entry main: call helper 60, bitcast, store.
+        body.push(spv_inst(54, &[98, 1, 0, 97]));
+        body.push(spv_inst(248, &[next]));
+        let res = next + 1;
+        let p = next + 2;
+        body.push(spv_inst(57, &[5, res, 60]));
+        body.push(spv_inst(124, &[8, p, res]));
+        body.push(spv_inst(62, &[p, 15, 2, 4]));
+        body.push(spv_inst(253, &[]));
+        body.push(spv_inst(56, &[]));
+        let spv = build_module(5, body);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&roots));
+        assert!(meta.mutating_unknown_root);
+    }
+
+    // 12. Defaults fail closed to `(0, true)`.
+    assert_eq!(ComputeSpirvMeta::default().mutating_root_param_mask, 0);
+    assert!(ComputeSpirvMeta::default().mutating_unknown_root);
+    assert_eq!(GraphicsSpirvMeta::default().mutating_root_param_mask, 0);
+    assert!(GraphicsSpirvMeta::default().mutating_unknown_root);
 }

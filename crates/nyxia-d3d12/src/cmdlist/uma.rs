@@ -864,12 +864,9 @@ impl BufferAddressRegistry {
     }
 
     /// Return the remaining logical byte span (`logical_size - offset`) of the newest live placed
-    /// buffer covering `gpu_va`, if any.
-    ///
-    /// Checks `gpu_va` directly first so sparse destination VAs match their own placed-buffer
-    /// registration without aliasing; if no direct match exists and `backing_alias_resolver`
-    /// translates `gpu_va` to a distinct backing VA, checks the translated VA as well.
-    pub fn resolve_placed_remaining(&self, gpu_va: u64) -> Option<u64> {
+    /// buffer covering `gpu_va`, along with whether it matched via the `UpdatePageMappingsX`
+    /// backing-alias leg (`true`) rather than directly on `gpu_va` (`false`).
+    pub(crate) fn resolve_placed_remaining_with_source(&self, gpu_va: u64) -> Option<(u64, bool)> {
         if gpu_va == 0 {
             return None;
         }
@@ -879,7 +876,7 @@ impl BufferAddressRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .resolve_remaining(gpu_va)
         {
-            return Some(rem);
+            return Some((rem, false));
         }
         let effective = self.translate_lookup_va(gpu_va, 1);
         if effective != gpu_va {
@@ -887,9 +884,36 @@ impl BufferAddressRegistry {
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .resolve_remaining(effective)
+                .map(|rem| (rem, true))
         } else {
             None
         }
+    }
+
+    /// Return the remaining logical byte span (`logical_size - offset`) of the newest live placed
+    /// buffer covering `gpu_va`, if any.
+    ///
+    /// Checks `gpu_va` directly first so sparse destination VAs match their own placed-buffer
+    /// registration without aliasing; if no direct match exists and `backing_alias_resolver`
+    /// translates `gpu_va` to a distinct backing VA, checks the translated VA as well.
+    pub fn resolve_placed_remaining(&self, gpu_va: u64) -> Option<u64> {
+        self.resolve_placed_remaining_with_source(gpu_va)
+            .map(|(rem, _)| rem)
+    }
+
+    /// Return the remaining byte span (`dest_va + byte_len - gpu_va`) of the active coalesced
+    /// `UpdatePageMappingsX` sparse destination alias run covering `gpu_va`, if any.
+    pub fn resolve_sparse_alias_remaining(&self, gpu_va: u64) -> Option<u64> {
+        if gpu_va == 0 {
+            return None;
+        }
+        let map = self
+            .sparse_aliases
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let (&start, &run) = map.range(..=gpu_va).next_back()?;
+        let end = start.checked_add(run.byte_len)?;
+        (gpu_va < end).then(|| end - gpu_va)
     }
 
     /// Number of live placed-buffer logical extents currently tracked.
