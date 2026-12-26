@@ -7645,3 +7645,220 @@ fn gantry_9f08c66_outer_selection_chain_exempts_in_loop_unreachable_multi_exit_l
     );
     validate_spirv_if_available(&module.words);
 }
+
+#[test]
+fn gantry_99fd1e6_vcc_and_cmp_lg_guarded_pc_rel_readfirstlane_emits_and_validates() {
+    let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+    let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+    };
+    let sopc = |op: u32, ssrc0: u32, ssrc1: u32| 0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0;
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let vop2 =
+        |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+    let vop3 = |op: u32, vdst: u32, sdst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+        [
+            0xD400_0000 | (op << 16) | (sdst << 8) | vdst,
+            (s2 << 18) | (s1 << 9) | s0,
+        ]
+    };
+    let s_branch = |simm16: i16| 0xBF82_0000 | (simm16 as u16 as u32);
+    let s_cbranch_scc0 = |simm16: i16| 0xBF84_0000 | (simm16 as u16 as u32);
+    let s_cbranch_vccz = |simm16: i16| 0xBF86_0000 | (simm16 as u16 as u32);
+    let s_cbranch_vccnz = |simm16: i16| 0xBF87_0000 | (simm16 as u16 as u32);
+    let s_load_dword = |sdata: u32, sbase: u32, soffset: u32, imm: i32| -> [u32; 2] {
+        [
+            0xF400_0000 | (sdata << 6) | (sbase >> 1),
+            (soffset << 25) | ((imm as u32) & 0x001F_FFFF),
+        ]
+    };
+    let global_store_dword = |vaddr: u32, vdata: u32, saddr: u32| -> [u32; 2] {
+        [0xDC70_8000, (saddr << 16) | (vdata << 8) | vaddr]
+    };
+    const NULL: u32 = gfx10_spv::gfx10::NULL as u32;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const RODATA: [u32; 4] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+
+    #[derive(Clone, Copy)]
+    enum Guard {
+        Vccz,
+        Vccnz,
+        CmpLgU32,
+    }
+
+    // Synthetic wave32 compute shader exercising PC-relative .rodata address
+    // broadcast via v_readfirstlane_b32 under ExecKnownNonZero guards added in
+    // gantry 99fd1e6 (gantry#197): s_cbranch_vccz/nz + s_and_saveexec_b32 and
+    // wave32 s_cmp_lg_u32. Fails on gantry 64578ae and passes on 99fd1e6.
+    let build = |guard: Guard| -> Vec<u8> {
+        let mut w = Vec::new();
+        w.push(sop1(0x1F, 4, 0)); // s_getpc_b64 s[4:5] (pc+4 = 4)
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]); // s_add_u32 s6, s4, literal (&RODATA - 4)
+        w.push(sop2(0x04, 7, 5, 0x80)); // s_addc_u32 s7, s5, 0
+        w.push(sop1(0x03, 10, 0x80)); // s_mov_b32 s10, 0
+        w.push(0x7D86_0082); // v_cmp_le_u32 vcc, 2, v0
+
+        let emit_body = |w: &mut Vec<u32>| {
+            w.push(vop2(0x1A, 5, 0x82, 0)); // v_lshlrev_b32 v5, 2, v0
+            w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0)); // v_add_co_u32 v2, vcc, s6, v5
+            w.push(vop1(0x01, 8, 0x80)); // v_mov_b32 v8, 0
+            w.push(vop2(0x28, 3, 7, 8)); // v_add_co_ci_u32 v3, vcc, s7, v8
+            w.push(vop1(0x02, 12, 256 + 2)); // v_readfirstlane_b32 s12, v2
+            w.push(vop1(0x02, 13, 256 + 3)); // v_readfirstlane_b32 s13, v3
+            w.extend(s_load_dword(10, 12, NULL, 0)); // s_load_dword s10, s[12:13], null, 0
+        };
+
+        match guard {
+            Guard::Vccz => {
+                let br = w.len();
+                w.push(0);
+                w.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+                emit_body(&mut w);
+                w.push(sop1(0x03, 126, 16)); // s_mov_b32 exec_lo, s16
+                let end = w.len();
+                w[br] = s_cbranch_vccz((end - br - 1) as i16);
+            }
+            Guard::Vccnz => {
+                let br = w.len();
+                w.push(0);
+                let skip = w.len();
+                w.push(0);
+                let body = w.len();
+                w.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+                emit_body(&mut w);
+                w.push(sop1(0x03, 126, 16)); // s_mov_b32 exec_lo, s16
+                let end = w.len();
+                w[br] = s_cbranch_vccnz((body - br - 1) as i16);
+                w[skip] = s_branch((end - skip - 1) as i16);
+            }
+            Guard::CmpLgU32 => {
+                // Compare a Ty::U32 mask (root constant s2) with s_cmp_lg_u32 s2, 0,
+                // guard with s_cbranch_scc0, and load exec_lo from s2 so
+                // ExecKnownNonZero proves the PC-relative v_readfirstlane_b32 body
+                // executes with nonempty EXEC (emit_stage rejects raw Ty::Bool
+                // reads in s_cmp_*_u32).
+                w.push(sop1(0x03, 16, 126)); // s_mov_b32 s16, exec_lo
+                w.push(sopc(0x07, 2, 0x80)); // s_cmp_lg_u32 s2, 0
+                let br = w.len();
+                w.push(0);
+                w.push(sop1(0x03, 126, 2)); // s_mov_b32 exec_lo, s2
+                emit_body(&mut w);
+                w.push(sop1(0x03, 126, 16)); // s_mov_b32 exec_lo, s16
+                let end = w.len();
+                w[br] = s_cbranch_scc0((end - br - 1) as i16);
+            }
+        }
+
+        w.push(vop1(0x01, 4, 10)); // v_mov_b32 v4, s10
+        w.push(vop2(0x1A, 9, 0x82, 0)); // v_lshlrev_b32 v9, 2, v0
+        w.extend(global_store_dword(9, 4, 0)); // global_store_dword v9, v4, s[0:1]
+        w.push(S_ENDPGM);
+        let rodata_byte_off = w.len() * 4;
+        w[lit] = (rodata_byte_off - 4) as u32;
+        w.extend(RODATA);
+        w.into_iter().flat_map(u32::to_le_bytes).collect()
+    };
+
+    let root_block = RootBlock::layout(&[RootShape::Constants(3)], false).expect("root layout");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+    ];
+
+    for (label, guard) in [
+        ("vccz", Guard::Vccz),
+        ("vccnz", Guard::Vccnz),
+        ("cmp_lg_u32", Guard::CmpLgU32),
+    ] {
+        let code = build(guard);
+        let program = ir::build(&code, false, 1).expect("build synthetic IR");
+        let mut inputs = Vec::new();
+        if let Some(&(_, tid)) = program.inputs.iter().find(|(reg, _)| *reg == Reg::V(0)) {
+            inputs.push((tid, Input::ThreadIdInGroup(0)));
+        }
+        let io = Io {
+            inputs,
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        };
+        let module = emit_compute_root_with(
+            &program,
+            &io,
+            &root_block,
+            &bindings,
+            [32, 1, 1],
+            0,
+            EmitOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{label}: expected emit_compute_root_with to succeed: {e}"));
+        assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+        validate_spirv_if_available(&module.words);
+    }
+}
+
+#[test]
+fn gantry_99fd1e6_non_pc_smem_base_with_zero_pc_hi_emits_and_validates() {
+    let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let vop2 =
+        |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+    let s_load_dword = |sdata: u32, sbase: u32, soffset: u32, imm: i32| -> [u32; 2] {
+        [
+            0xF400_0000 | (sdata << 6) | (sbase >> 1),
+            (soffset << 25) | ((imm as u32) & 0x001F_FFFF),
+        ]
+    };
+    let global_store_dword = |vaddr: u32, vdata: u32, saddr: u32| -> [u32; 2] {
+        [0xDC70_8000, (saddr << 16) | (vdata << 8) | vaddr]
+    };
+    const NULL: u32 = gfx10_spv::gfx10::NULL as u32;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    // Synthetic wave32 compute shader pairing a non-PC / non-Table / non-Heap
+    // constant root SGPR low dword with zero PcHi (PcHi { exact_hi: Some(0),
+    // vsharp_flags: false }) from s_getpc_b64 as the SMEM base pair.
+    // Fails on gantry 64578ae and passes on 99fd1e6 (gantry#197).
+    let mut w = Vec::new();
+    w.push(sop1(0x1F, 4, 0)); // s_getpc_b64 s[4:5] -> s5 is zero PcHi
+    w.push(sop1(0x03, 6, 0)); // s_mov_b32 s6, s0 (non-PC/non-Table/non-Heap low addr)
+    w.push(sop1(0x03, 7, 5)); // s_mov_b32 s7, s5 (zero PcHi)
+    w.extend(s_load_dword(8, 6, NULL, 0)); // s_load_dword s8, s[6:7], null, 0
+    w.push(vop1(0x01, 4, 8)); // v_mov_b32 v4, s8
+    w.push(vop2(0x1A, 9, 0x82, 0)); // v_lshlrev_b32 v9, 2, v0
+    w.extend(global_store_dword(9, 4, 2)); // global_store_dword v9, v4, s[2:3]
+    w.push(S_ENDPGM);
+
+    let code: Vec<u8> = w.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = ir::build(&code, false, 1).expect("build synthetic IR");
+    let mut inputs = Vec::new();
+    if let Some(&(_, tid)) = program.inputs.iter().find(|(reg, _)| *reg == Reg::V(0)) {
+        inputs.push((tid, Input::ThreadIdInGroup(0)));
+    }
+    let root_block = RootBlock::layout(&[RootShape::Constants(4)], false).expect("root layout");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+    ];
+    let io = Io {
+        inputs,
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let module = emit_compute_root_with(
+        &program,
+        &io,
+        &root_block,
+        &bindings,
+        [4, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("expected non-PC/non-Table/non-Heap SMEM base with zero PcHi to emit");
+    assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+    validate_spirv_if_available(&module.words);
+}
