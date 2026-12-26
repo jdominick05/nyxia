@@ -84,6 +84,7 @@ fn make_single_chunk_v5_bytes(
     let hash = *blake3::hash(compressed).as_bytes();
     let header = format_header_v5(
         bucket_fps,
+        gfx10_spv::SPIRV_BVH_EPOCH,
         1,
         entry_count,
         1,
@@ -104,8 +105,17 @@ fn make_single_chunk_v5_bytes(
 }
 
 fn make_compiled_entry(bucket: TranslatorBucket, tag: u32) -> CachedShaderEntry {
+    make_compiled_entry_with_bvh(bucket, false, tag)
+}
+
+fn make_compiled_entry_with_bvh(
+    bucket: TranslatorBucket,
+    is_bvh: bool,
+    tag: u32,
+) -> CachedShaderEntry {
     CachedShaderEntry::Compiled {
         bucket,
+        is_bvh,
         words: SpirvWordStore::from_words(Arc::new(vec![SPIRV_MAGIC, 0x0001_0600, tag, 1, 0])),
         required_subgroup_size: None,
         inline_static_samplers: Arc::new(Vec::new()),
@@ -178,8 +188,15 @@ fn failed_parts(entry: &CachedShaderEntry) -> (Option<&'static str>, Option<Cach
 #[test]
 fn recover_failed_entry_parses_gfx10_display_shapes() {
     let kind = CachedShaderErrorKind::Gfx10Spv;
-    let recovered =
-        |msg: &str| failed_parts(&recover_failed_entry(TranslatorBucket::NobcFssm, kind, msg)).1;
+    let recovered = |msg: &str| {
+        failed_parts(&recover_failed_entry(
+            TranslatorBucket::NobcFssm,
+            false,
+            kind,
+            msg,
+        ))
+        .1
+    };
     assert_eq!(
         recovered("not a DXBC container"),
         Some(CachedGfx10Error::NotDxbc)
@@ -224,6 +241,7 @@ fn recover_failed_entry_falls_back_to_generic_for_unrecognized_messages() {
     for msg in gfx10_bad {
         let entry = recover_failed_entry(
             TranslatorBucket::NobcFssm,
+            false,
             CachedShaderErrorKind::Gfx10Spv,
             msg,
         );
@@ -240,13 +258,14 @@ fn recover_failed_entry_falls_back_to_generic_for_unrecognized_messages() {
         CachedShaderErrorKind::UnsupportedDxil,
     ] {
         for msg in ["", "tab\there", "nl\nhere", oversized.as_str()] {
-            let entry = recover_failed_entry(TranslatorBucket::Dxbc, kind, msg);
+            let entry = recover_failed_entry(TranslatorBucket::Dxbc, false, kind, msg);
             assert_eq!(failed_parts(&entry), (None, None), "msg={msg:?}");
         }
     }
     let oversized_gfx10 = format!("malformed shader: {oversized}");
     let entry = recover_failed_entry(
         TranslatorBucket::Dxbc,
+        false,
         CachedShaderErrorKind::Gfx10Spv,
         &oversized_gfx10,
     );
@@ -440,9 +459,10 @@ fn round_trip_compiled_budget_and_failed_entries_with_compression() {
     assert!(!cache.is_dirty());
 
     let raw = fs::read(&path).expect("read saved file");
-    let parsed = parse_header_v5(&raw).expect("parse v5 header");
-    assert_eq!(parsed.format_version, 5);
+    let parsed = parse_header_v5(&raw).expect("parse v6 header");
+    assert_eq!(parsed.format_version, 6);
     assert_eq!(parsed.bucket_fingerprints, SHADER_CACHE_BUCKET_FINGERPRINTS);
+    assert_eq!(parsed.bvh_epoch, gfx10_spv::SPIRV_BVH_EPOCH);
     assert_ne!(parsed.base_generation, 0);
     assert_eq!(parsed.entry_count, 11);
     assert!(parsed.chunk_count >= 1);
@@ -544,6 +564,7 @@ fn param_widths_presence_fidelity_none_vs_empty_vs_half() {
             k_none,
             CachedShaderEntry::Compiled {
                 bucket: TranslatorBucket::NobcFssm,
+                is_bvh: false,
                 words: SpirvWordStore::from_words(Arc::new(vec![
                     SPIRV_MAGIC,
                     0x0001_0600,
@@ -560,6 +581,7 @@ fn param_widths_presence_fidelity_none_vs_empty_vs_half() {
             k_empty,
             CachedShaderEntry::Compiled {
                 bucket: TranslatorBucket::NobcFssm,
+                is_bvh: false,
                 words: SpirvWordStore::from_words(Arc::new(vec![
                     SPIRV_MAGIC,
                     0x0001_0600,
@@ -578,6 +600,7 @@ fn param_widths_presence_fidelity_none_vs_empty_vs_half() {
             k_half,
             CachedShaderEntry::Compiled {
                 bucket: TranslatorBucket::NobcFssm,
+                is_bvh: false,
                 words: SpirvWordStore::from_words(Arc::new(vec![
                     SPIRV_MAGIC,
                     0x0001_0600,
@@ -594,6 +617,7 @@ fn param_widths_presence_fidelity_none_vs_empty_vs_half() {
             k_memo,
             CachedShaderEntry::Compiled {
                 bucket: TranslatorBucket::NobcFssm,
+                is_bvh: false,
                 words: SpirvWordStore::from_words(Arc::new(vec![
                     SPIRV_MAGIC,
                     0x0001_0600,
@@ -711,6 +735,7 @@ fn v5_partial_bucket_mismatch_drops_only_stale_bucket_and_retains_others() {
     let wal_hash = *blake3::hash(&wal_comp).as_bytes();
     let wal_hdr = format_wal_header(
         &stored_fps,
+        gfx10_spv::SPIRV_BVH_EPOCH,
         base_gen,
         wal_items.len() as u32,
         wal_comp.len() as u64,
@@ -772,27 +797,252 @@ fn v5_partial_bucket_mismatch_drops_only_stale_bucket_and_retains_others() {
 }
 
 #[test]
-fn v5_rejects_out_of_range_bucket_byte_fail_closed() {
-    let valid_entry = make_compiled_entry(TranslatorBucket::Raw, 1);
-    let key: ShaderCacheKey = ([0xCC; 32], 2u8);
-    let entries = vec![(key, valid_entry)];
-    let refs: Vec<_> = entries.iter().collect();
-    let (comp, uncomp) = compress_entries_bounded(&refs, MAX_SHADER_CACHE_BYTES)
+fn v6_rejects_out_of_range_bucket_byte_and_unknown_flag_bits_fail_closed() {
+    for bad_bucket in [
+        TRANSLATOR_BUCKET_COUNT as u8,
+        0x08u8,
+        0x40u8,
+        BUCKET_FLAG_BVH | 0x08u8,
+        BUCKET_FLAG_BVH | (TRANSLATOR_BUCKET_COUNT as u8),
+    ] {
+        let valid_entry = make_compiled_entry(TranslatorBucket::Raw, 1);
+        let key: ShaderCacheKey = ([0xCC; 32], 2u8);
+        let entries = vec![(key, valid_entry)];
+        let refs: Vec<_> = entries.iter().collect();
+        let (comp, uncomp) = compress_entries_bounded(&refs, MAX_SHADER_CACHE_BYTES)
+            .unwrap()
+            .unwrap();
+        let mut raw_payload = zstd::bulk::decompress(&comp, uncomp as usize).expect("decompress");
+        // Corrupt the bucket/flag byte (offset 33: after 32-byte digest + 1-byte stage).
+        raw_payload[33] = bad_bucket;
+        let bad_comp =
+            zstd::bulk::compress(&raw_payload, ZSTD_COMPRESSION_LEVEL).expect("compress");
+        let file = make_single_chunk_v5_bytes(
+            &SHADER_CACHE_BUCKET_FINGERPRINTS,
+            1,
+            &bad_comp,
+            raw_payload.len() as u64,
+        );
+        let (cache, outcome) = decode_shader_cache_bytes(&file, SHADER_CACHE_BUCKET_FINGERPRINTS);
+        assert_eq!(
+            outcome.status,
+            ShaderDiskCacheLoadStatus::Corrupt,
+            "bad bucket byte 0x{bad_bucket:02x}"
+        );
+        assert!(cache.is_empty());
+    }
+}
+
+#[test]
+fn v6_cross_build_retention_bvh_only_bump_and_compiler_epoch_invalidation() {
+    let dir = unique_temp_dir("bvh-epoch-retention");
+    let path = dir.join("crossbuild.spvcache");
+    let wal_path = sibling_shader_cache_wal_path(&path);
+
+    let old_bvh_epoch = gfx10_spv::SPIRV_BVH_EPOCH;
+    let bumped_bvh_epoch = old_bvh_epoch.wrapping_add(1);
+
+    let entries = vec![
+        (
+            ([0x11; 32], 2u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::Raw, false, 11),
+        ),
+        (
+            ([0x12; 32], 2u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::Nyxs, false, 12),
+        ),
+        (
+            ([0x13; 32], 0u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::Dxbc, false, 13),
+        ),
+        (
+            ([0x14; 32], 2u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::Dxil, false, 14),
+        ),
+        (
+            ([0x15; 32], 0u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::NobcFssm, false, 15),
+        ),
+        (
+            ([0x16; 32], 1u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::NobcFssm, false, 16),
+        ),
+        (
+            ([0x17; 32], 4u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::NobcFssm, false, 17),
+        ),
+        (
+            ([0x18; 32], 2u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::NobcFssm, false, 18),
+        ),
+        (
+            ([0x19; 32], 2u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::NobcFssm, true, 19),
+        ),
+        (
+            ([0x1A; 32], 2u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::Dxbc, true, 20),
+        ),
+    ];
+
+    let (encoded, _) = encode_shader_cache_entries_with_bvh_epoch(
+        &entries,
+        SHADER_CACHE_BUCKET_FINGERPRINTS,
+        old_bvh_epoch,
+        MAX_SHADER_CACHE_BYTES,
+    )
+    .expect("encode v6 base");
+    fs::write(&path, &encoded).expect("write v6 base");
+
+    let base_gen = parse_header_v5(&encoded).expect("parse v6").base_generation;
+    let wal_items = vec![
+        (
+            ([0x21; 32], 2u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::NobcFssm, false, 21),
+        ),
+        (
+            ([0x22; 32], 2u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::NobcFssm, true, 22),
+        ),
+    ];
+    let wal_refs: Vec<_> = wal_items.iter().collect();
+    let (wal_comp, wal_uncomp) = compress_entries_bounded(&wal_refs, MAX_SHADER_CACHE_BYTES)
         .unwrap()
         .unwrap();
-    let mut raw_payload = zstd::bulk::decompress(&comp, uncomp as usize).expect("decompress");
-    // Corrupt the bucket byte (offset 33: after 32-byte digest + 1-byte stage).
-    raw_payload[33] = TRANSLATOR_BUCKET_COUNT as u8;
-    let bad_comp = zstd::bulk::compress(&raw_payload, ZSTD_COMPRESSION_LEVEL).expect("compress");
-    let file = make_single_chunk_v5_bytes(
+    let wal_hash = *blake3::hash(&wal_comp).as_bytes();
+    let wal_hdr = format_wal_header(
         &SHADER_CACHE_BUCKET_FINGERPRINTS,
-        1,
-        &bad_comp,
-        raw_payload.len() as u64,
+        old_bvh_epoch,
+        base_gen,
+        wal_items.len() as u32,
+        wal_comp.len() as u64,
+        wal_uncomp,
+        &wal_hash,
     );
-    let (cache, outcome) = decode_shader_cache_bytes(&file, SHADER_CACHE_BUCKET_FINGERPRINTS);
-    assert_eq!(outcome.status, ShaderDiskCacheLoadStatus::Corrupt);
-    assert!(cache.is_empty());
+    let mut wal_bytes = Vec::new();
+    wal_bytes.extend_from_slice(&wal_hdr);
+    wal_bytes.extend_from_slice(&wal_comp);
+    fs::write(&wal_path, &wal_bytes).expect("write v6 wal");
+
+    // 1. Unrelated Gantry revision change (same `SPIRV_COMPILER_EPOCH` + `SPIRV_BVH_EPOCH`):
+    //    100% of entries retained across base + WAL replay, 0 dropped, 0 recompilations.
+    let (same_epoch_cache, same_outcome) =
+        load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
+            &path,
+            MAX_SHADER_CACHE_BYTES,
+            MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
+            SHADER_CACHE_BUCKET_FINGERPRINTS,
+            old_bvh_epoch,
+        );
+    assert_eq!(same_outcome.status, ShaderDiskCacheLoadStatus::Loaded);
+    assert_eq!(same_outcome.loaded_compiled, 12);
+    assert_eq!(same_outcome.dropped_by_bucket, [0; TRANSLATOR_BUCKET_COUNT]);
+    assert_eq!(same_epoch_cache.len(), 12);
+    assert_eq!(same_epoch_cache.misses(), 0);
+    assert_ne!(same_epoch_cache.wal_state().base_generation, 0);
+
+    // 2. BVH-only bump (same `SPIRV_COMPILER_EPOCH`, bumped `SPIRV_BVH_EPOCH`):
+    //    ONLY BVH-flagged entries dropped (2 NobcFssm + 1 malformed-DXBC), 100% of non-BVH
+    //    entries (9/9) retained across base + WAL, and compaction is scheduled on next save.
+    let (bvh_bump_cache, bvh_outcome) = load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
+        &path,
+        MAX_SHADER_CACHE_BYTES,
+        MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
+        SHADER_CACHE_BUCKET_FINGERPRINTS,
+        bumped_bvh_epoch,
+    );
+    assert_eq!(bvh_outcome.status, ShaderDiskCacheLoadStatus::Loaded);
+    assert_eq!(bvh_outcome.loaded_compiled, 9);
+    assert_eq!(bvh_outcome.loaded_by_bucket, [1, 1, 1, 1, 5]);
+    assert_eq!(bvh_outcome.dropped_by_bucket, [0, 0, 1, 0, 2]);
+    assert_eq!(bvh_bump_cache.wal_state().base_generation, 0);
+
+    let (_, got) = bvh_bump_cache.snapshot_entries_with_gen();
+    let got_keys: HashSet<ShaderCacheKey> = got.into_iter().map(|(k, _)| k).collect();
+    for dropped in [([0x19; 32], 2u8), ([0x1A; 32], 2u8), ([0x22; 32], 2u8)] {
+        assert!(!got_keys.contains(&dropped), "BVH entry must be dropped");
+    }
+    for kept in [
+        ([0x11; 32], 2u8),
+        ([0x12; 32], 2u8),
+        ([0x13; 32], 0u8),
+        ([0x14; 32], 2u8),
+        ([0x15; 32], 0u8),
+        ([0x16; 32], 1u8),
+        ([0x17; 32], 4u8),
+        ([0x18; 32], 2u8),
+        ([0x21; 32], 2u8),
+    ] {
+        assert!(got_keys.contains(&kept), "non-BVH entry must be retained");
+    }
+
+    // Next checkpoint compacts cleanly under the bumped `bvh_epoch` and removes the old WAL.
+    let fresh_blob = spirv_bytes(8);
+    bvh_bump_cache
+        .get_or_compile_with_root_info(&fresh_blob, ShaderStage::Compute, None)
+        .expect("compile fresh");
+    let compacted = checkpoint_shader_cache_to_path_with_threshold_and_bvh_epoch(
+        &bvh_bump_cache,
+        &path,
+        MAX_SHADER_CACHE_BYTES,
+        MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
+        SHADER_CACHE_BUCKET_FINGERPRINTS,
+        bumped_bvh_epoch,
+        SHADER_CACHE_WAL_COMPACT_THRESHOLD_BYTES,
+        V5_TARGET_CHUNK_UNCOMPRESSED_BYTES,
+    )
+    .expect("compact");
+    assert!(compacted.saved);
+    assert_eq!(compacted.saved_entries, 10);
+    assert!(!wal_path.exists());
+    assert_eq!(
+        parse_header_v5(&fs::read(&path).unwrap())
+            .unwrap()
+            .bvh_epoch,
+        bumped_bvh_epoch
+    );
+
+    // 3. Compiler-epoch bump flips all 5 bucket fingerprints -> clean fail-closed invalidation.
+    let mut bumped_compiler_fps = SHADER_CACHE_BUCKET_FINGERPRINTS;
+    for fp in &mut bumped_compiler_fps {
+        fp[0] ^= 0x5A;
+    }
+    let (epoch_drop_cache, epoch_drop_outcome) =
+        load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
+            &path,
+            MAX_SHADER_CACHE_BYTES,
+            MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
+            bumped_compiler_fps,
+            bumped_bvh_epoch,
+        );
+    assert_eq!(
+        epoch_drop_outcome.status,
+        ShaderDiskCacheLoadStatus::FingerprintMismatch
+    );
+    assert!(epoch_drop_cache.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v6_inspect_header_detects_bvh_epoch_mismatch() {
+    let dir = unique_temp_dir("inspect-bvh-epoch");
+    let path = dir.join("inspect.spvcache");
+    let entries = vec![(
+        ([0x01; 32], 2u8),
+        make_compiled_entry_with_bvh(TranslatorBucket::NobcFssm, true, 1),
+    )];
+    let (encoded, _) = encode_shader_cache_entries_with_bvh_epoch(
+        &entries,
+        SHADER_CACHE_BUCKET_FINGERPRINTS,
+        gfx10_spv::SPIRV_BVH_EPOCH.wrapping_add(1),
+        MAX_SHADER_CACHE_BYTES,
+    )
+    .expect("encode");
+    fs::write(&path, &encoded).expect("write");
+    let info = inspect_shader_cache_header(&path).expect("inspect");
+    assert!(!info.matches_current_build);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -810,6 +1060,7 @@ fn multi_chunk_parallel_round_trip_and_corrupt_chunk_fail_closed() {
             (key, 2u8),
             CachedShaderEntry::Compiled {
                 bucket: TranslatorBucket::ALL[i as usize % TRANSLATOR_BUCKET_COUNT],
+                is_bvh: false,
                 words: SpirvWordStore::from_words(Arc::new(words)),
                 required_subgroup_size: None,
                 inline_static_samplers: Arc::new(Vec::new()),
@@ -887,7 +1138,7 @@ fn multi_chunk_parallel_round_trip_and_corrupt_chunk_fail_closed() {
 
     // Over-declared summed uncompressed_len -> Corrupt BEFORE spawning workers.
     let mut oversize = encoded.clone();
-    oversize[196..204]
+    oversize[200..208]
         .copy_from_slice(&((MAX_SHADER_CACHE_UNCOMPRESSED_BYTES as u64) + 1).to_le_bytes());
     let (ov_cache, ov_outcome) =
         decode_shader_cache_bytes(&oversize, SHADER_CACHE_BUCKET_FINGERPRINTS);
@@ -1004,6 +1255,7 @@ fn wal_incremental_append_tail_recovery_stale_gen_and_compaction() {
     let stale_hash = *blake3::hash(&stale_comp).as_bytes();
     let stale_hdr = format_wal_header(
         &SHADER_CACHE_BUCKET_FINGERPRINTS,
+        gfx10_spv::SPIRV_BVH_EPOCH,
         base_gen_1,
         1,
         stale_comp.len() as u64,
@@ -1029,6 +1281,7 @@ fn wal_incremental_append_tail_recovery_stale_gen_and_compaction() {
     }
     let bad_fp_hdr = format_wal_header(
         &bad_fps,
+        gfx10_spv::SPIRV_BVH_EPOCH,
         base_gen_2,
         1,
         stale_comp.len() as u64,
@@ -1126,8 +1379,8 @@ fn fail_closed_legacy_v1_to_v4_corrupt_zstd_trailing_and_decompression_bomb() {
     assert_eq!(missing_outcome.status, ShaderDiskCacheLoadStatus::Missing);
     assert!(missing_cache.is_empty());
 
-    // Legacy v1..=v4 headers all cleanly report VersionMismatch (clean v5 migration).
-    for (ver, len) in [(1u32, 88usize), (2, 128), (3, 96), (4, 76)] {
+    // Legacy v1..=v5 headers all cleanly report VersionMismatch (clean v6 migration).
+    for (ver, len) in [(1u32, 88usize), (2, 128), (3, 96), (4, 76), (5, 204)] {
         let mut legacy = vec![0u8; len];
         legacy[0..8].copy_from_slice(&SHADER_CACHE_MAGIC);
         legacy[8..12].copy_from_slice(&ver.to_le_bytes());
@@ -1369,11 +1622,13 @@ fn generation_dirty_tracking_preserves_concurrent_inserts() {
 }
 
 #[test]
-fn constants_match_v5_limits() {
-    assert_eq!(SHADER_CACHE_FORMAT_VERSION, 5);
-    assert_eq!(SHADER_CACHE_HEADER_LEN, 204);
+fn constants_match_v6_limits() {
+    assert_eq!(SHADER_CACHE_FORMAT_VERSION, 6);
+    assert_eq!(SHADER_CACHE_HEADER_LEN, 208);
     assert_eq!(V5_CHUNK_DIR_ENTRY_LEN, 52);
-    assert_eq!(WAL_CHUNK_HEADER_LEN, 232);
+    assert_eq!(WAL_CHUNK_HEADER_LEN, 236);
+    assert_eq!(BUCKET_FLAG_BVH, 0x80);
+    assert_eq!(BUCKET_INDEX_MASK, 0x7F);
     assert_eq!(SHADER_CACHE_WAL_COMPACT_THRESHOLD_BYTES, 64 * 1024 * 1024);
     #[cfg(target_pointer_width = "64")]
     {
@@ -1518,9 +1773,9 @@ fn v5_and_wal_round_trip_compressed_raw_and_incompressible_entries_byte_identica
         MAX_SHADER_CACHE_BYTES,
     )
     .expect("reencode base");
-    // Skip base_generation (bytes 172..180) which increments per save.
-    assert_eq!(&reencoded_base[..172], &base_bytes_1[..172]);
-    assert_eq!(&reencoded_base[180..], &base_bytes_1[180..]);
+    // Skip base_generation (bytes 176..184) which increments per save.
+    assert_eq!(&reencoded_base[..176], &base_bytes_1[..176]);
+    assert_eq!(&reencoded_base[184..], &base_bytes_1[184..]);
     assert!(!wal_bytes_1.is_empty());
 
     let _ = fs::remove_dir_all(&dir);

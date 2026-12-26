@@ -14,22 +14,22 @@ use crate::shader_word_store::SpirvWordStore;
 
 use super::SHADER_CACHE_BUCKET_FINGERPRINTS;
 use super::format::{
-    ChunkDirEntry, DECOMPRESS_SCRATCH_BYTES, INLINE_SAMPLER_RECORD_BYTES,
-    MAX_CACHED_ERROR_MSG_BYTES, MAX_FAILURE_LABEL_BYTES, MAX_GFX10_OFFSET_HEX_DIGITS,
-    MAX_INLINE_STATIC_SAMPLERS, MAX_INTERNED_FAILURE_LABELS, MAX_SHADER_CACHE_BYTES,
-    MAX_SHADER_CACHE_UNCOMPRESSED_BYTES, SHADER_CACHE_FORMAT_VERSION, SHADER_CACHE_HEADER_LEN,
-    SHADER_CACHE_MAGIC, ShaderDiskCacheLoadOutcome, ShaderDiskCacheLoadStatus, TAG_COMPILED,
-    TAG_EXCEEDED_BUDGET, TAG_FAILED, V5_CHUNK_DIR_ENTRY_LEN, WAL_CHUNK_HEADER_LEN,
-    is_valid_cache_file_path, parse_chunk_dir_entry, parse_header_v5, parse_wal_header,
-    sibling_shader_cache_wal_path,
+    BUCKET_FLAG_BVH, BUCKET_INDEX_MASK, ChunkDirEntry, DECOMPRESS_SCRATCH_BYTES,
+    INLINE_SAMPLER_RECORD_BYTES, MAX_CACHED_ERROR_MSG_BYTES, MAX_FAILURE_LABEL_BYTES,
+    MAX_GFX10_OFFSET_HEX_DIGITS, MAX_INLINE_STATIC_SAMPLERS, MAX_INTERNED_FAILURE_LABELS,
+    MAX_SHADER_CACHE_BYTES, MAX_SHADER_CACHE_UNCOMPRESSED_BYTES, SHADER_CACHE_FORMAT_VERSION,
+    SHADER_CACHE_HEADER_LEN, SHADER_CACHE_MAGIC, ShaderDiskCacheLoadOutcome,
+    ShaderDiskCacheLoadStatus, TAG_COMPILED, TAG_EXCEEDED_BUDGET, TAG_FAILED,
+    V5_CHUNK_DIR_ENTRY_LEN, WAL_CHUNK_HEADER_LEN, is_valid_cache_file_path, parse_chunk_dir_entry,
+    parse_header_v5, parse_wal_header, sibling_shader_cache_wal_path,
 };
 
 /// Load a persistent [`ShaderCache`] from `path` (plus any valid sibling `<path>.wal`),
-/// keeping entries from buckets whose v5 fingerprint matches the current build and dropping
-/// only entries from mismatched buckets.
+/// keeping entries from buckets whose v6 fingerprint matches the current build (and dropping
+/// BVH-flagged entries only when `bvh_epoch` mismatches `gfx10_spv::SPIRV_BVH_EPOCH`).
 ///
 /// Falls back cleanly to an empty cache on any missing, corrupt, truncated,
-/// version-mismatched (including v1..=v4), all-buckets-mismatched, checksum-mismatched,
+/// version-mismatched (including v1..=v5), all-buckets-mismatched, checksum-mismatched,
 /// or oversize base file.
 #[must_use]
 pub fn load_shader_cache_from_path(path: &Path) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
@@ -47,11 +47,12 @@ pub(crate) fn load_shader_cache_from_path_with_cap_and_fps(
     max_bytes: usize,
     expected_bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
 ) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
-    load_shader_cache_from_path_with_caps_and_fps(
+    load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
         path,
         max_bytes,
         MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
         expected_bucket_fps,
+        gfx10_spv::SPIRV_BVH_EPOCH,
     )
 }
 
@@ -60,6 +61,22 @@ pub(crate) fn load_shader_cache_from_path_with_caps_and_fps(
     max_bytes: usize,
     max_uncompressed_bytes: usize,
     expected_bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
+    load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
+        path,
+        max_bytes,
+        max_uncompressed_bytes,
+        expected_bucket_fps,
+        gfx10_spv::SPIRV_BVH_EPOCH,
+    )
+}
+
+pub(crate) fn load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
+    path: &Path,
+    max_bytes: usize,
+    max_uncompressed_bytes: usize,
+    expected_bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    expected_bvh_epoch: u32,
 ) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
     struct SpvCacheLoadTimerGuard(std::time::Instant);
     impl Drop for SpvCacheLoadTimerGuard {
@@ -142,10 +159,11 @@ pub(crate) fn load_shader_cache_from_path_with_caps_and_fps(
         return (ShaderCache::new(), outcome);
     }
 
-    let (mut map, mut counts, base_generation, all_buckets_matched, file_bytes) =
+    let (mut map, mut counts, base_generation, all_matched, file_bytes) =
         match decode_base_bytes_with_caps(
             &bytes,
             &expected_bucket_fps,
+            expected_bvh_epoch,
             max_bytes,
             max_uncompressed_bytes,
         ) {
@@ -154,15 +172,12 @@ pub(crate) fn load_shader_cache_from_path_with_caps_and_fps(
         };
 
     // Replay a sibling `.wal` matching the base file's `base_generation`.
-    // When any base bucket mismatched, force `wal_state.base_generation = 0` after replay
-    // so the next save/checkpoint compacts into a fresh v5 base carrying the current
-    // build's full bucket fingerprint table.
+    // When any base bucket or `bvh_epoch` mismatched (or a WAL chunk had a stale `bvh_epoch`),
+    // force `wal_state.base_generation = 0` after replay so the next save/checkpoint compacts
+    // into a fresh v6 base carrying the current build's full bucket fingerprints and `bvh_epoch`.
+    let mut needs_compact = !all_matched;
     let mut wal_state = WalFileState {
-        base_generation: if all_buckets_matched {
-            base_generation
-        } else {
-            0
-        },
+        base_generation: if needs_compact { 0 } else { base_generation },
         wal_valid_len: 0,
         wal_needs_truncate: false,
     };
@@ -172,11 +187,17 @@ pub(crate) fn load_shader_cache_from_path_with_caps_and_fps(
             &wal_path,
             base_generation,
             &expected_bucket_fps,
+            expected_bvh_epoch,
             max_uncompressed_bytes,
             &mut map,
             &mut counts,
         );
-        if all_buckets_matched {
+        if replay.needs_compact {
+            needs_compact = true;
+        }
+        if needs_compact {
+            wal_state.base_generation = 0;
+        } else {
             wal_state.wal_valid_len = replay.valid_len;
             wal_state.wal_needs_truncate = replay.needs_truncate;
         }
@@ -269,22 +290,26 @@ fn matching_buckets_mask(
 struct WalReplayResult {
     valid_len: u64,
     needs_truncate: bool,
+    needs_compact: bool,
 }
 
 fn replay_wal_file(
     wal_path: &Path,
     expected_generation: u64,
     expected_bucket_fps: &[[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    expected_bvh_epoch: u32,
     max_uncompressed_bytes: usize,
     map: &mut HashMap<ShaderCacheKey, CachedShaderEntry>,
     counts: &mut EntryCounts,
 ) -> WalReplayResult {
+    let mut needs_compact = false;
     let mut file = match File::open(wal_path) {
         Ok(f) => f,
         Err(_) => {
             return WalReplayResult {
                 valid_len: 0,
                 needs_truncate: false,
+                needs_compact,
             };
         }
     };
@@ -294,6 +319,7 @@ fn replay_wal_file(
             return WalReplayResult {
                 valid_len: 0,
                 needs_truncate: false,
+                needs_compact,
             };
         }
     };
@@ -308,18 +334,21 @@ fn replay_wal_file(
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         }
         if file.read_exact(&mut hdr_buf).is_err() {
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         }
         let Some(hdr) = parse_wal_header(&hdr_buf) else {
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         };
         if hdr.format_version != SHADER_CACHE_FORMAT_VERSION
@@ -328,6 +357,7 @@ fn replay_wal_file(
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         }
         let wal_matches = matching_buckets_mask(&hdr.bucket_fingerprints, expected_bucket_fps);
@@ -335,7 +365,12 @@ fn replay_wal_file(
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
+        }
+        let wal_bvh_epoch_matches = hdr.bvh_epoch == expected_bvh_epoch;
+        if !wal_bvh_epoch_matches || !wal_matches.iter().all(|&m| m) {
+            needs_compact = true;
         }
         let Some(payload_end) = offset
             .checked_add(WAL_CHUNK_HEADER_LEN as u64)
@@ -344,36 +379,42 @@ fn replay_wal_file(
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         };
         if payload_end > wal_len {
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         }
         let Some(next_total_uncomp) = total_uncomp.checked_add(hdr.uncompressed_len) else {
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         };
         if next_total_uncomp > max_uncompressed_bytes as u64 {
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         }
         let Ok(comp_len) = usize::try_from(hdr.compressed_len) else {
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         };
         let Ok(expected_uncomp) = usize::try_from(hdr.uncompressed_len) else {
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         };
         let mut compressed = Vec::new();
@@ -381,6 +422,7 @@ fn replay_wal_file(
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         }
         compressed.resize(comp_len, 0);
@@ -388,6 +430,7 @@ fn replay_wal_file(
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         }
         let actual_hash = *blake3::hash(&compressed).as_bytes();
@@ -395,6 +438,7 @@ fn replay_wal_file(
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         }
         let Ok(entries) = decode_chunk_entries(
@@ -404,10 +448,12 @@ fn replay_wal_file(
             hdr.entry_count,
             max_uncompressed_bytes,
             &wal_matches,
+            wal_bvh_epoch_matches,
         ) else {
             return WalReplayResult {
                 valid_len: offset,
                 needs_truncate: true,
+                needs_compact,
             };
         };
         for (key, entry) in entries {
@@ -423,6 +469,7 @@ fn replay_wal_file(
     WalReplayResult {
         valid_len: offset,
         needs_truncate: false,
+        needs_compact,
     }
 }
 
@@ -446,19 +493,33 @@ pub(crate) fn decode_shader_cache_bytes_with_caps(
     max_bytes: usize,
     max_uncompressed_bytes: usize,
 ) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
+    decode_shader_cache_bytes_with_caps_and_bvh_epoch(
+        bytes,
+        expected_bucket_fps,
+        gfx10_spv::SPIRV_BVH_EPOCH,
+        max_bytes,
+        max_uncompressed_bytes,
+    )
+}
+
+#[cfg(test)]
+fn decode_shader_cache_bytes_with_caps_and_bvh_epoch(
+    bytes: &[u8],
+    expected_bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    expected_bvh_epoch: u32,
+    max_bytes: usize,
+    max_uncompressed_bytes: usize,
+) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
     match decode_base_bytes_with_caps(
         bytes,
         &expected_bucket_fps,
+        expected_bvh_epoch,
         max_bytes,
         max_uncompressed_bytes,
     ) {
-        Ok((map, counts, base_generation, all_buckets_matched, file_bytes)) => {
+        Ok((map, counts, base_generation, all_matched, file_bytes)) => {
             let wal_state = WalFileState {
-                base_generation: if all_buckets_matched {
-                    base_generation
-                } else {
-                    0
-                },
+                base_generation: if all_matched { base_generation } else { 0 },
                 wal_valid_len: 0,
                 wal_needs_truncate: false,
             };
@@ -502,6 +563,7 @@ enum DecodedEntry {
 fn decode_base_bytes_with_caps(
     bytes: &[u8],
     expected_bucket_fps: &[[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    expected_bvh_epoch: u32,
     max_bytes: usize,
     max_uncompressed_bytes: usize,
 ) -> Result<DecodedBase, (ShaderDiskCacheLoadStatus, u64)> {
@@ -519,13 +581,19 @@ fn decode_base_bytes_with_caps(
     if format_version != SHADER_CACHE_FORMAT_VERSION {
         return Err((ShaderDiskCacheLoadStatus::VersionMismatch, file_bytes));
     }
-    decode_v5_bytes_with_caps(bytes, expected_bucket_fps, max_uncompressed_bytes)
-        .map_err(|status| (status, file_bytes))
+    decode_v5_bytes_with_caps(
+        bytes,
+        expected_bucket_fps,
+        expected_bvh_epoch,
+        max_uncompressed_bytes,
+    )
+    .map_err(|status| (status, file_bytes))
 }
 
 fn decode_v5_bytes_with_caps(
     bytes: &[u8],
     expected_bucket_fps: &[[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    expected_bvh_epoch: u32,
     max_uncompressed_bytes: usize,
 ) -> Result<DecodedBase, ShaderDiskCacheLoadStatus> {
     let file_bytes = bytes.len() as u64;
@@ -537,7 +605,8 @@ fn decode_v5_bytes_with_caps(
     if !bucket_matches.iter().any(|&m| m) {
         return Err(ShaderDiskCacheLoadStatus::FingerprintMismatch);
     }
-    let all_buckets_matched = bucket_matches.iter().all(|&m| m);
+    let bvh_epoch_matches = header.bvh_epoch == expected_bvh_epoch;
+    let all_matched = bucket_matches.iter().all(|&m| m) && bvh_epoch_matches;
     if header.base_generation == 0 {
         return Err(ShaderDiskCacheLoadStatus::Corrupt);
     }
@@ -605,7 +674,7 @@ fn decode_v5_bytes_with_caps(
             HashMap::new(),
             EntryCounts::default(),
             header.base_generation,
-            all_buckets_matched,
+            all_matched,
             file_bytes,
         ));
     }
@@ -640,6 +709,7 @@ fn decode_v5_bytes_with_caps(
                 dir,
                 max_uncompressed_bytes,
                 &bucket_matches,
+                bvh_epoch_matches,
             ));
         }
     } else {
@@ -669,6 +739,7 @@ fn decode_v5_bytes_with_caps(
                             dir,
                             max_uncompressed_bytes,
                             matches_ref,
+                            bvh_epoch_matches,
                         );
                         *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                     }
@@ -706,13 +777,7 @@ fn decode_v5_bytes_with_caps(
         }
     }
 
-    Ok((
-        map,
-        counts,
-        header.base_generation,
-        all_buckets_matched,
-        file_bytes,
-    ))
+    Ok((map, counts, header.base_generation, all_matched, file_bytes))
 }
 
 fn verify_and_decode_v5_chunk(
@@ -720,6 +785,7 @@ fn verify_and_decode_v5_chunk(
     dir: &ChunkDirEntry,
     max_uncompressed_bytes: usize,
     bucket_matches: &[bool; TRANSLATOR_BUCKET_COUNT],
+    bvh_epoch_matches: bool,
 ) -> Result<Vec<(ShaderCacheKey, DecodedEntry)>, ShaderDiskCacheLoadStatus> {
     if dir.uncompressed_len > max_uncompressed_bytes as u64 {
         return Err(ShaderDiskCacheLoadStatus::Oversize);
@@ -737,6 +803,7 @@ fn verify_and_decode_v5_chunk(
         dir.entry_count,
         max_uncompressed_bytes,
         bucket_matches,
+        bvh_epoch_matches,
     )
 }
 
@@ -747,6 +814,7 @@ fn decode_chunk_entries(
     entry_count: u32,
     max_uncompressed_bytes: usize,
     bucket_matches: &[bool; TRANSLATOR_BUCKET_COUNT],
+    bvh_epoch_matches: bool,
 ) -> Result<Vec<(ShaderCacheKey, DecodedEntry)>, ShaderDiskCacheLoadStatus> {
     let payload = decompress_bounded(
         compressed,
@@ -780,10 +848,11 @@ fn decode_chunk_entries(
         let Ok(bucket_raw) = cur.read_u8() else {
             return Err(ShaderDiskCacheLoadStatus::Corrupt);
         };
-        let Some(bucket) = TranslatorBucket::from_u8(bucket_raw) else {
+        let is_bvh = (bucket_raw & BUCKET_FLAG_BVH) != 0;
+        let Some(bucket) = TranslatorBucket::from_u8(bucket_raw & BUCKET_INDEX_MASK) else {
             return Err(ShaderDiskCacheLoadStatus::Corrupt);
         };
-        let keep = bucket_matches[bucket.as_usize()];
+        let keep = bucket_matches[bucket.as_usize()] && (!is_bvh || bvh_epoch_matches);
         let Ok(tag) = cur.read_u8() else {
             return Err(ShaderDiskCacheLoadStatus::Corrupt);
         };
@@ -875,6 +944,7 @@ fn decode_chunk_entries(
                     copy_le_bytes_to_u32_vec(word_bytes, word_count, &mut words);
                     DecodedEntry::Keep(CachedShaderEntry::Compiled {
                         bucket,
+                        is_bvh,
                         words: SpirvWordStore::from_words(Arc::new(words)),
                         required_subgroup_size,
                         inline_static_samplers: Arc::new(inline_static_samplers),
@@ -892,7 +962,11 @@ fn decode_chunk_entries(
                     return Err(ShaderDiskCacheLoadStatus::Corrupt);
                 };
                 if keep {
-                    DecodedEntry::Keep(CachedShaderEntry::ExceededBudget { bucket, word_count })
+                    DecodedEntry::Keep(CachedShaderEntry::ExceededBudget {
+                        bucket,
+                        is_bvh,
+                        word_count,
+                    })
                 } else {
                     DecodedEntry::Drop(bucket)
                 }
@@ -918,7 +992,7 @@ fn decode_chunk_entries(
                     return Err(ShaderDiskCacheLoadStatus::Corrupt);
                 };
                 if keep {
-                    DecodedEntry::Keep(recover_failed_entry(bucket, kind, message))
+                    DecodedEntry::Keep(recover_failed_entry(bucket, is_bvh, kind, message))
                 } else {
                     DecodedEntry::Drop(bucket)
                 }
@@ -1008,6 +1082,7 @@ fn parse_gfx10_display(
 /// message has a recognized shape and falling back to the generic cached labels otherwise.
 pub(super) fn recover_failed_entry(
     bucket: TranslatorBucket,
+    is_bvh: bool,
     kind: CachedShaderErrorKind,
     message: &str,
 ) -> CachedShaderEntry {
@@ -1018,6 +1093,7 @@ pub(super) fn recover_failed_entry(
             if let Some(label) = intern_failure_label(message) {
                 return CachedShaderEntry::Failed {
                     bucket,
+                    is_bvh,
                     kind,
                     message: message.to_owned(),
                     static_label: Some(label),
@@ -1029,6 +1105,7 @@ pub(super) fn recover_failed_entry(
             if let Some(err) = parse_gfx10_display(message, &mut intern_failure_label) {
                 return CachedShaderEntry::Failed {
                     bucket,
+                    is_bvh,
                     kind,
                     message: message.to_owned(),
                     static_label: None,
@@ -1037,7 +1114,7 @@ pub(super) fn recover_failed_entry(
             }
         }
     }
-    CachedShaderEntry::from_disk_failure(bucket, kind, message.to_owned())
+    CachedShaderEntry::from_disk_failure(bucket, is_bvh, kind, message.to_owned())
 }
 
 fn copy_le_bytes_to_u32_vec(word_bytes: &[u8], word_count: usize, out: &mut Vec<u32>) {

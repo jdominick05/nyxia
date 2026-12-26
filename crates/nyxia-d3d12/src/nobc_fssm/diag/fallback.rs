@@ -94,6 +94,52 @@ pub const fn resolve_bvh_float_mode(
     }
 }
 
+/// Resolve the effective [`F32DenormMode`] against host support for Vulkan 1.2
+/// `shaderDenormFlushToZeroFloat32`, failing closed to [`F32DenormMode::Software`]
+/// whenever the host lacks support.
+#[must_use]
+pub const fn resolve_f32_denorm_mode(
+    env_override: Option<F32DenormMode>,
+    host_supports_ftz_f32: bool,
+) -> F32DenormMode {
+    match env_override {
+        Some(F32DenormMode::Software) => F32DenormMode::Software,
+        Some(F32DenormMode::HardwareFtz32) | None if host_supports_ftz_f32 => {
+            F32DenormMode::HardwareFtz32
+        }
+        Some(F32DenormMode::HardwareFtz32) | None => F32DenormMode::Software,
+    }
+}
+
+/// Parse the diagnostic `NYXIA_F32_DENORM_MODE` environment variable.
+///
+/// `"software"` forces [`F32DenormMode::Software`]; `"hw_ftz"` explicitly requests
+/// [`F32DenormMode::HardwareFtz32`]; unset or anything else returns `None`
+/// (capability-gated auto).
+#[must_use]
+pub fn parse_f32_denorm_mode_override(raw: Option<&str>) -> Option<F32DenormMode> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("software") => Some(F32DenormMode::Software),
+        Some("hw_ftz") => Some(F32DenormMode::HardwareFtz32),
+        _ => None,
+    }
+}
+
+/// Cached process-wide diagnostic override from `NYXIA_F32_DENORM_MODE`
+/// (`software` | `hw_ftz`; unset/other = capability-gated auto).
+///
+/// Must be combined with [`resolve_f32_denorm_mode`] against
+/// `HostGpu::features().shader_denorm_flush_to_zero_float32` before
+/// emitting SPIR-V.
+#[must_use]
+pub fn fssm_f32_denorm_mode_override() -> Option<F32DenormMode> {
+    static DENORM_OVERRIDE: OnceLock<Option<F32DenormMode>> = OnceLock::new();
+    *DENORM_OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("NYXIA_F32_DENORM_MODE").ok();
+        parse_f32_denorm_mode_override(raw.as_deref())
+    })
+}
+
 /// Process-wide counters tracking successful `NOBC+FSSM` emissions by policy mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FssmEmitCounters {
@@ -303,9 +349,11 @@ pub(in super::super) fn emit_compute_with_fallback(
     use_bvh_software_guest_va: bool,
     bvh_float_mode: BvhFloatMode,
     bvh_telemetry: BvhTelemetry,
+    f32_denorm_mode: F32DenormMode,
 ) -> Result<(SpirvModule, FssmEmitMode, Option<String>), gfx10_spv::ShaderError> {
-    let mut opts =
-        EmitOptions::default().with_static_sampler_sites(static_sampler_sites.iter().copied());
+    let mut opts = EmitOptions::default()
+        .with_static_sampler_sites(static_sampler_sites.iter().copied())
+        .with_f32_denorm_mode(f32_denorm_mode);
     let mut first_strict_err: Option<String> = None;
     if program_needs_bvh_stub(program) {
         if use_bvh_software_guest_va {

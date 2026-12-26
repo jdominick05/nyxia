@@ -100,6 +100,7 @@ pub(crate) type ParamWidthsSlot = Arc<OnceLock<ParamWidthsSpec>>;
 pub(crate) enum CachedShaderEntry {
     Compiled {
         bucket: TranslatorBucket,
+        is_bvh: bool,
         words: SpirvWordStore,
         required_subgroup_size: Option<u32>,
         inline_static_samplers: Arc<Vec<InlineStaticSampler>>,
@@ -107,10 +108,12 @@ pub(crate) enum CachedShaderEntry {
     },
     ExceededBudget {
         bucket: TranslatorBucket,
+        is_bvh: bool,
         word_count: usize,
     },
     Failed {
         bucket: TranslatorBucket,
+        is_bvh: bool,
         kind: CachedShaderErrorKind,
         message: String,
         static_label: Option<&'static str>,
@@ -127,6 +130,14 @@ impl CachedShaderEntry {
         }
     }
 
+    pub(crate) fn is_bvh(&self) -> bool {
+        match self {
+            Self::Compiled { is_bvh, .. }
+            | Self::ExceededBudget { is_bvh, .. }
+            | Self::Failed { is_bvh, .. } => *is_bvh,
+        }
+    }
+
     pub(crate) fn new_param_widths_slot(initial: Option<ParamWidthsSpec>) -> ParamWidthsSlot {
         let slot = OnceLock::new();
         if let Some(pw) = initial {
@@ -137,11 +148,13 @@ impl CachedShaderEntry {
 
     pub(crate) fn from_disk_failure(
         bucket: TranslatorBucket,
+        is_bvh: bool,
         kind: CachedShaderErrorKind,
         message: String,
     ) -> Self {
         Self::Failed {
             bucket,
+            is_bvh,
             kind,
             message,
             static_label: None,
@@ -149,10 +162,11 @@ impl CachedShaderEntry {
         }
     }
 
-    fn from_bridge_error(bucket: TranslatorBucket, err: &ShaderBridgeError) -> Self {
+    fn from_bridge_error(bucket: TranslatorBucket, is_bvh: bool, err: &ShaderBridgeError) -> Self {
         match err {
             ShaderBridgeError::Malformed(msg) => Self::Failed {
                 bucket,
+                is_bvh,
                 kind: CachedShaderErrorKind::Malformed,
                 message: (*msg).to_owned(),
                 static_label: Some(msg),
@@ -160,6 +174,7 @@ impl CachedShaderEntry {
             },
             ShaderBridgeError::Unsupported(msg) => Self::Failed {
                 bucket,
+                is_bvh,
                 kind: CachedShaderErrorKind::Unsupported,
                 message: (*msg).to_owned(),
                 static_label: Some(msg),
@@ -167,6 +182,7 @@ impl CachedShaderEntry {
             },
             ShaderBridgeError::UnsupportedDxil(msg) => Self::Failed {
                 bucket,
+                is_bvh,
                 kind: CachedShaderErrorKind::UnsupportedDxil,
                 message: (*msg).to_owned(),
                 static_label: Some(msg),
@@ -174,6 +190,7 @@ impl CachedShaderEntry {
             },
             ShaderBridgeError::Gfx10Spv(inner) => Self::Failed {
                 bucket,
+                is_bvh,
                 kind: CachedShaderErrorKind::Gfx10Spv,
                 message: inner.to_string(),
                 static_label: None,
@@ -393,6 +410,7 @@ struct LeaderGuard<'a> {
     cache: &'a ShaderCache,
     key: ShaderCacheKey,
     bucket: TranslatorBucket,
+    is_bvh: bool,
     in_flight_key: InFlightKey,
     slot: Arc<InFlightSlot>,
     allow_overwrite_compiled: bool,
@@ -408,6 +426,7 @@ impl LeaderGuard<'_> {
         let param_widths_slot = CachedShaderEntry::new_param_widths_slot(compiled.param_widths);
         let new_entry = CachedShaderEntry::Compiled {
             bucket: self.bucket,
+            is_bvh: self.is_bvh,
             words: stored_words,
             required_subgroup_size: compiled.required_subgroup_size,
             inline_static_samplers: Arc::new(compiled.inline_static_samplers),
@@ -512,6 +531,7 @@ impl LeaderGuard<'_> {
             if should_store {
                 let entry = CachedShaderEntry::ExceededBudget {
                     bucket: self.bucket,
+                    is_bvh: self.is_bvh,
                     word_count,
                 };
                 let delta_entry = entry.clone();
@@ -541,7 +561,7 @@ impl LeaderGuard<'_> {
 
     fn finish_err(mut self, err: ShaderBridgeError) -> ShaderBridgeError {
         self.finished = true;
-        let entry = CachedShaderEntry::from_bridge_error(self.bucket, &err);
+        let entry = CachedShaderEntry::from_bridge_error(self.bucket, self.is_bvh, &err);
         let outcome = match &entry {
             CachedShaderEntry::Failed {
                 kind,
@@ -1054,12 +1074,24 @@ impl ShaderCache {
         }
     }
 
+    #[cfg(test)]
     fn make_cache_key(
         bytes: &[u8],
         expected_stage: ShaderStage,
         root_sig: Option<&crate::root_sig::NyrsRootSignature>,
         options: ShaderCompileOptions,
     ) -> (ShaderCacheKey, ShaderCompileOptions) {
+        let (key, norm_options, _) =
+            Self::make_cache_key_with_bvh(bytes, expected_stage, root_sig, options);
+        (key, norm_options)
+    }
+
+    fn make_cache_key_with_bvh(
+        bytes: &[u8],
+        expected_stage: ShaderStage,
+        root_sig: Option<&crate::root_sig::NyrsRootSignature>,
+        options: ShaderCompileOptions,
+    ) -> (ShaderCacheKey, ShaderCompileOptions, bool) {
         let default_base = root_sig
             .and_then(|rs| u32::try_from(rs.static_samplers.len()).ok())
             .unwrap_or(0);
@@ -1085,12 +1117,18 @@ impl ShaderCache {
         let norm_bvh_telemetry =
             compute_with_rs && !effective_force_bvh_stub && options.bvh_telemetry;
         let is_dxbc = bytes[..4] == crate::dxbc::DXBC_MAGIC;
+        // Scan at most once per call for compute DXBC shaders; non-compute and non-DXBC
+        // blobs cannot execute `image_bvh*_intersect_ray`. Malformed DXBC fails closed to
+        // `true` so `SPIRV_BVH_EPOCH` and BVH option salts are always preserved (#978).
+        let is_bvh = is_dxbc
+            && expected_stage == ShaderStage::Compute
+            && crate::dxbc::dxbc_compute_may_use_bvh(bytes, expected_stage);
         let would_salt_bvh = is_dxbc
             && (effective_force_bvh_stub
                 || norm_bvh_float_mode == gfx10_spv::spirv::BvhFloatMode::NativeFloatPreserve
                 || norm_bvh_telemetry);
         let (effective_force_bvh_stub, norm_bvh_float_mode, norm_bvh_telemetry) =
-            if would_salt_bvh && !crate::dxbc::dxbc_compute_may_use_bvh(bytes, expected_stage) {
+            if would_salt_bvh && !is_bvh {
                 (
                     false,
                     gfx10_spv::spirv::BvhFloatMode::CheckedPortable,
@@ -1113,6 +1151,7 @@ impl ShaderCache {
             force_bvh_stub: effective_force_bvh_stub,
             bvh_float_mode: norm_bvh_float_mode,
             bvh_telemetry: norm_bvh_telemetry,
+            f32_denorm_mode: options.f32_denorm_mode,
         };
         let mut hasher = blake3::Hasher::new();
         hasher.update(bytes);
@@ -1139,6 +1178,10 @@ impl ShaderCache {
                 hasher.update(&pw.present_mask.to_le_bytes());
                 hasher.update(&pw.rows);
             }
+            if is_bvh {
+                hasher.update(b"NYXIBVH\0EPOCH\x01");
+                hasher.update(&gfx10_spv::SPIRV_BVH_EPOCH.to_le_bytes());
+            }
             if norm_options.force_bvh_stub {
                 hasher.update(b"NYXIBVH\0STUB\x01");
             } else if norm_options.bvh_float_mode
@@ -1149,10 +1192,16 @@ impl ShaderCache {
             if norm_options.bvh_telemetry {
                 hasher.update(b"NYXIBVH\0TELEM\x01");
             }
+            match norm_options.f32_denorm_mode {
+                gfx10_spv::spirv::F32DenormMode::Software => {}
+                gfx10_spv::spirv::F32DenormMode::HardwareFtz32 => {
+                    hasher.update(b"NYXIF32D\0HWFTZ\x01");
+                }
+            }
         }
         let digest: [u8; 32] = *hasher.finalize().as_bytes();
         let key = (digest, stage_key(expected_stage));
-        (key, norm_options)
+        (key, norm_options, is_bvh)
     }
 
     pub(crate) fn contains_entry(
@@ -1165,7 +1214,7 @@ impl ShaderCache {
         if bytes.len() < 4 {
             return false;
         }
-        let (key, _) = Self::make_cache_key(bytes, expected_stage, root_sig, options);
+        let (key, _, _) = Self::make_cache_key_with_bvh(bytes, expected_stage, root_sig, options);
         let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
         guard.contains_key(&key)
     }
@@ -1187,7 +1236,8 @@ impl ShaderCache {
                 "shader blob shorter than 4 bytes",
             ));
         }
-        let (key, norm_options) = Self::make_cache_key(bytes, expected_stage, root_sig, options);
+        let (key, norm_options, is_bvh) =
+            Self::make_cache_key_with_bvh(bytes, expected_stage, root_sig, options);
         let bucket = classify_shader_bucket(bytes);
         let in_flight_key = (key, max_words);
 
@@ -1239,6 +1289,7 @@ impl ShaderCache {
                         cache: self,
                         key,
                         bucket,
+                        is_bvh,
                         in_flight_key,
                         slot,
                         allow_overwrite_compiled: evicted_corrupt,
@@ -1923,34 +1974,51 @@ mod tests {
             ..ShaderCompileOptions::default()
         };
 
-        let expected_hash = |bytes: &[u8], salt: Option<&[u8]>| -> ShaderCacheKey {
-            let mut h = blake3::Hasher::new();
-            h.update(bytes);
-            rs.hash_into(&mut h);
-            if let Some(tag) = salt {
-                h.update(tag);
-            }
-            (*h.finalize().as_bytes(), stage_key(ShaderStage::Compute))
-        };
+        let expected_hash =
+            |bytes: &[u8], bvh_epoch: bool, salt: Option<&[u8]>| -> ShaderCacheKey {
+                let mut h = blake3::Hasher::new();
+                h.update(bytes);
+                rs.hash_into(&mut h);
+                if bvh_epoch {
+                    h.update(b"NYXIBVH\0EPOCH\x01");
+                    h.update(&gfx10_spv::SPIRV_BVH_EPOCH.to_le_bytes());
+                }
+                if let Some(tag) = salt {
+                    h.update(tag);
+                }
+                (*h.finalize().as_bytes(), stage_key(ShaderStage::Compute))
+            };
 
-        // 1. Default CheckedPortable path is lazy: zero BVH scans (even on BVH shaders).
+        // 1. Default CheckedPortable path scans compute DXBC once to decide `SPIRV_BVH_EPOCH`
+        //    salting and the per-entry BVH flag; non-BVH shaders carry zero BVH salts.
         crate::dxbc::reset_dxbc_bvh_scan_calls();
-        let (k_bvh_def, norm_bvh_def) =
-            ShaderCache::make_cache_key(&bvh_cs, ShaderStage::Compute, Some(&rs), opts_default);
-        assert_eq!(crate::dxbc::dxbc_bvh_scan_calls(), 0);
-        assert_eq!(k_bvh_def, expected_hash(&bvh_cs, None));
+        let (k_bvh_def, norm_bvh_def, is_bvh_flag) = ShaderCache::make_cache_key_with_bvh(
+            &bvh_cs,
+            ShaderStage::Compute,
+            Some(&rs),
+            opts_default,
+        );
+        assert_eq!(crate::dxbc::dxbc_bvh_scan_calls(), 1);
+        assert!(is_bvh_flag);
+        assert_eq!(k_bvh_def, expected_hash(&bvh_cs, true, None));
         assert_eq!(norm_bvh_def.bvh_float_mode, BvhFloatMode::CheckedPortable);
         assert!(!norm_bvh_def.force_bvh_stub);
 
-        // 2. Non-BVH rooted compute collapses NativeFloatPreserve and stub to CheckedPortable.
-        let (k_nb_def, _) =
-            ShaderCache::make_cache_key(&non_bvh_cs, ShaderStage::Compute, Some(&rs), opts_default);
+        // 2. Non-BVH rooted compute collapses NativeFloatPreserve and stub to CheckedPortable
+        //    and omits `SPIRV_BVH_EPOCH` with `is_bvh = false`.
+        let (k_nb_def, _, nb_is_bvh) = ShaderCache::make_cache_key_with_bvh(
+            &non_bvh_cs,
+            ShaderStage::Compute,
+            Some(&rs),
+            opts_default,
+        );
+        assert!(!nb_is_bvh);
         crate::dxbc::reset_dxbc_bvh_scan_calls();
         let (k_nb_nat, norm_nb_nat) =
             ShaderCache::make_cache_key(&non_bvh_cs, ShaderStage::Compute, Some(&rs), opts_native);
         assert_eq!(crate::dxbc::dxbc_bvh_scan_calls(), 1);
         assert_eq!(k_nb_nat, k_nb_def);
-        assert_eq!(k_nb_nat, expected_hash(&non_bvh_cs, None));
+        assert_eq!(k_nb_nat, expected_hash(&non_bvh_cs, false, None));
         assert_eq!(norm_nb_nat.bvh_float_mode, BvhFloatMode::CheckedPortable);
         assert!(!norm_nb_nat.force_bvh_stub);
 
@@ -1962,7 +2030,7 @@ mod tests {
         assert_eq!(norm_nb_stub.bvh_float_mode, BvhFloatMode::CheckedPortable);
         assert!(!norm_nb_stub.force_bvh_stub);
 
-        // 3. BVH and BVH64 compute shaders keep exact tag bytes and distinct keys.
+        // 3. BVH and BVH64 compute shaders keep exact tag bytes, `SPIRV_BVH_EPOCH`, and distinct keys.
         for bvh_blob in [&bvh_cs, &bvh64_cs] {
             let (k_def, _) = ShaderCache::make_cache_key(
                 bvh_blob,
@@ -1974,9 +2042,15 @@ mod tests {
                 ShaderCache::make_cache_key(bvh_blob, ShaderStage::Compute, Some(&rs), opts_native);
             let (k_stub, norm_stub) =
                 ShaderCache::make_cache_key(bvh_blob, ShaderStage::Compute, Some(&rs), opts_stub);
-            assert_eq!(k_def, expected_hash(bvh_blob, None));
-            assert_eq!(k_nat, expected_hash(bvh_blob, Some(b"NYXIBVH\0NATF\x01")));
-            assert_eq!(k_stub, expected_hash(bvh_blob, Some(b"NYXIBVH\0STUB\x01")));
+            assert_eq!(k_def, expected_hash(bvh_blob, true, None));
+            assert_eq!(
+                k_nat,
+                expected_hash(bvh_blob, true, Some(b"NYXIBVH\0NATF\x01"))
+            );
+            assert_eq!(
+                k_stub,
+                expected_hash(bvh_blob, true, Some(b"NYXIBVH\0STUB\x01"))
+            );
             assert_ne!(k_nat, k_def);
             assert_ne!(k_stub, k_def);
             assert_ne!(k_nat, k_stub);
@@ -1984,13 +2058,14 @@ mod tests {
             assert!(norm_stub.force_bvh_stub);
         }
 
-        // 4. Malformed DXBC fails closed and retains both salts.
-        let (k_bad_def, _) = ShaderCache::make_cache_key(
+        // 4. Malformed DXBC fails closed and retains `SPIRV_BVH_EPOCH` and both salts.
+        let (k_bad_def, _, bad_is_bvh) = ShaderCache::make_cache_key_with_bvh(
             &malformed_cs,
             ShaderStage::Compute,
             Some(&rs),
             opts_default,
         );
+        assert!(bad_is_bvh);
         let (k_bad_nat, norm_bad_nat) = ShaderCache::make_cache_key(
             &malformed_cs,
             ShaderStage::Compute,
@@ -1999,14 +2074,14 @@ mod tests {
         );
         let (k_bad_stub, norm_bad_stub) =
             ShaderCache::make_cache_key(&malformed_cs, ShaderStage::Compute, Some(&rs), opts_stub);
-        assert_eq!(k_bad_def, expected_hash(&malformed_cs, None));
+        assert_eq!(k_bad_def, expected_hash(&malformed_cs, true, None));
         assert_eq!(
             k_bad_nat,
-            expected_hash(&malformed_cs, Some(b"NYXIBVH\0NATF\x01"))
+            expected_hash(&malformed_cs, true, Some(b"NYXIBVH\0NATF\x01"))
         );
         assert_eq!(
             k_bad_stub,
-            expected_hash(&malformed_cs, Some(b"NYXIBVH\0STUB\x01"))
+            expected_hash(&malformed_cs, true, Some(b"NYXIBVH\0STUB\x01"))
         );
         assert_eq!(
             norm_bad_nat.bvh_float_mode,
@@ -2027,7 +2102,7 @@ mod tests {
         };
         let (k_nb_telem, norm_nb_telem) =
             ShaderCache::make_cache_key(&non_bvh_cs, ShaderStage::Compute, Some(&rs), opts_telem);
-        assert_eq!(k_nb_telem, expected_hash(&non_bvh_cs, None));
+        assert_eq!(k_nb_telem, expected_hash(&non_bvh_cs, false, None));
         assert!(!norm_nb_telem.bvh_telemetry);
         for bvh_blob in [&bvh_cs, &bvh64_cs] {
             let (k_def, _) = ShaderCache::make_cache_key(
@@ -2046,16 +2121,76 @@ mod tests {
             );
             assert_eq!(
                 k_telem,
-                expected_hash(bvh_blob, Some(b"NYXIBVH\0TELEM\x01"))
+                expected_hash(bvh_blob, true, Some(b"NYXIBVH\0TELEM\x01"))
             );
             assert_ne!(k_telem, k_def);
             assert!(norm_telem.bvh_telemetry);
             assert_eq!(
                 k_telem_stub,
-                expected_hash(bvh_blob, Some(b"NYXIBVH\0STUB\x01"))
+                expected_hash(bvh_blob, true, Some(b"NYXIBVH\0STUB\x01"))
             );
             assert!(!norm_telem_stub.bvh_telemetry);
         }
+
+        // 6. `F32DenormMode::HardwareFtz32` salts DXBC keys distinctly from `Software`.
+        let opts_hw_ftz = ShaderCompileOptions {
+            f32_denorm_mode: gfx10_spv::spirv::F32DenormMode::HardwareFtz32,
+            ..ShaderCompileOptions::default()
+        };
+        let (k_nb_sw, _) = ShaderCache::make_cache_key(
+            &non_bvh_cs,
+            ShaderStage::Compute,
+            Some(&rs),
+            ShaderCompileOptions::default(),
+        );
+        let (k_nb_hw, norm_nb_hw) =
+            ShaderCache::make_cache_key(&non_bvh_cs, ShaderStage::Compute, Some(&rs), opts_hw_ftz);
+        assert_eq!(k_nb_sw, expected_hash(&non_bvh_cs, false, None));
+        assert_eq!(
+            k_nb_hw,
+            expected_hash(&non_bvh_cs, false, Some(b"NYXIF32D\0HWFTZ\x01"))
+        );
+        assert_ne!(k_nb_hw, k_nb_sw);
+        assert_eq!(
+            norm_nb_hw.f32_denorm_mode,
+            gfx10_spv::spirv::F32DenormMode::HardwareFtz32
+        );
+        // Feature-off host resolution always falls back to `Software` (even with `hw_ftz` override).
+        assert_eq!(crate::nobc_fssm::parse_f32_denorm_mode_override(None), None);
+        assert_eq!(
+            crate::nobc_fssm::parse_f32_denorm_mode_override(Some(" software ")),
+            Some(gfx10_spv::spirv::F32DenormMode::Software)
+        );
+        assert_eq!(
+            crate::nobc_fssm::parse_f32_denorm_mode_override(Some(" HW_FTZ ")),
+            Some(gfx10_spv::spirv::F32DenormMode::HardwareFtz32)
+        );
+        assert_eq!(
+            crate::nobc_fssm::parse_f32_denorm_mode_override(Some("invalid")),
+            None
+        );
+        assert_eq!(
+            crate::nobc_fssm::resolve_f32_denorm_mode(None, false),
+            gfx10_spv::spirv::F32DenormMode::Software
+        );
+        assert_eq!(
+            crate::nobc_fssm::resolve_f32_denorm_mode(
+                Some(gfx10_spv::spirv::F32DenormMode::HardwareFtz32),
+                false,
+            ),
+            gfx10_spv::spirv::F32DenormMode::Software
+        );
+        assert_eq!(
+            crate::nobc_fssm::resolve_f32_denorm_mode(None, true),
+            gfx10_spv::spirv::F32DenormMode::HardwareFtz32
+        );
+        assert_eq!(
+            crate::nobc_fssm::resolve_f32_denorm_mode(
+                Some(gfx10_spv::spirv::F32DenormMode::Software),
+                true,
+            ),
+            gfx10_spv::spirv::F32DenormMode::Software
+        );
     }
 
     fn large_repetitive_spirv_words(word_count: usize, tag: u32) -> Vec<u32> {
@@ -2095,6 +2230,7 @@ mod tests {
                 key,
                 CachedShaderEntry::Compiled {
                     bucket: TranslatorBucket::Raw,
+                    is_bvh: false,
                     words: SpirvWordStore::Zstd {
                         compressed: Arc::from(b"corrupt-zstd-frame".as_slice()),
                         word_count: 2048,
@@ -2143,6 +2279,7 @@ mod tests {
                 key,
                 CachedShaderEntry::Compiled {
                     bucket: TranslatorBucket::Raw,
+                    is_bvh: false,
                     words: SpirvWordStore::Zstd {
                         compressed: Arc::from(b"corrupt-zstd-payload".as_slice()),
                         word_count: expected_words.len(),

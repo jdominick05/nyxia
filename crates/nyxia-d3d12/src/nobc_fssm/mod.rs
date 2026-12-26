@@ -48,9 +48,9 @@ use gfx10_spv::gfx10::{self, Fields, Operand};
 use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
 use gfx10_spv::spirv::{
-    BvhAddressMode, BvhFloatMode, BvhMode, BvhSpec, BvhTelemetry, EmitOptions, HeapBinding,
-    HeapKind, HelperLanePolicy, MeshOptions, MeshShape, RootBlock, RootField, RootShape,
-    SgprBinding, SpirvModule, StaticSamplerSite, VertexOptions, emit_compute_root_with,
+    BvhAddressMode, BvhFloatMode, BvhMode, BvhSpec, BvhTelemetry, EmitOptions, F32DenormMode,
+    HeapBinding, HeapKind, HelperLanePolicy, MeshOptions, MeshShape, RootBlock, RootField,
+    RootShape, SgprBinding, SpirvModule, StaticSamplerSite, VertexOptions, emit_compute_root_with,
     emit_fragment_root_with_options, emit_mesh_root_with_options, emit_vertex_root_with_options,
 };
 
@@ -76,8 +76,9 @@ pub use diag::{
     format_fssm_compute_spv_err_diag, format_fssm_exp_target_diag, format_fssm_hdr_diag,
     format_fssm_sgpr_diag, format_fssm_spv_err_diag, format_fssm_vgpr_diag,
     fssm_bvh_float_mode_requested, fssm_bvh_telemetry_enabled, fssm_emit_counters,
-    fssm_force_bvh_stub_enabled, normalize_spv_err_for_dedup, parse_bvh_float_mode,
-    parse_force_bvh_stub, resolve_bvh_float_mode,
+    fssm_f32_denorm_mode_override, fssm_force_bvh_stub_enabled, normalize_spv_err_for_dedup,
+    parse_bvh_float_mode, parse_f32_denorm_mode_override, parse_force_bvh_stub,
+    resolve_bvh_float_mode, resolve_f32_denorm_mode,
 };
 pub use isa_patch::detect_wave64;
 #[cfg(test)]
@@ -591,7 +592,8 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             // `FrontFace::Clockwise` directly. Negate `pos0.y` to preserve
             // clockwise front-face winding and `SV_Position` / scissor alignment.
             let vs_opts = EmitOptions::default()
-                .with_static_sampler_sites(static_sampler_sites.iter().copied());
+                .with_static_sampler_sites(static_sampler_sites.iter().copied())
+                .with_f32_denorm_mode(options.f32_denorm_mode);
             let module = emit_vertex_root_with_options(
                 &program,
                 &io,
@@ -609,7 +611,8 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             let has_movrel = program_needs_helper_lane_approx(&program, expected_stage);
             let frag_widths = widths.with_raw_barycentrics(true);
             let base_opts = EmitOptions::default()
-                .with_static_sampler_sites(static_sampler_sites.iter().copied());
+                .with_static_sampler_sites(static_sampler_sites.iter().copied())
+                .with_f32_denorm_mode(options.f32_denorm_mode);
             let opts = if has_movrel {
                 // `gfx10-spv` refuses `v_movrel*` in Fragment under `Strict`
                 // because preserved window registers aren't tracked as
@@ -643,7 +646,8 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                     let strict_err_str = err.to_string();
                     let approx_opts = EmitOptions::default()
                         .with_helper_lane_policy(HelperLanePolicy::Approximate)
-                        .with_static_sampler_sites(static_sampler_sites.iter().copied());
+                        .with_static_sampler_sites(static_sampler_sites.iter().copied())
+                        .with_f32_denorm_mode(options.f32_denorm_mode);
                     let module = emit_fragment_root_with_options(
                         &program,
                         &io,
@@ -699,7 +703,8 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                 lds_bytes,
             };
             let mesh_opts = EmitOptions::default()
-                .with_static_sampler_sites(static_sampler_sites.iter().copied());
+                .with_static_sampler_sites(static_sampler_sites.iter().copied())
+                .with_f32_denorm_mode(options.f32_denorm_mode);
             let module = emit_mesh_root_with_options(
                 &program,
                 &io,
@@ -746,6 +751,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                 use_bvh_software_guest_va,
                 options.bvh_float_mode,
                 bvh_telemetry,
+                options.f32_denorm_mode,
             )
             .map_err(|e| {
                 let probe_ctx = FssmComputeW64EmitCtx {

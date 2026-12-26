@@ -15,21 +15,28 @@ pub const SHADER_CACHE_MAGIC: [u8; 8] = *b"NYXSPVC\0";
 /// Incremental shader cache WAL binary magic (`"NYXSPVW\0"`).
 pub const SHADER_CACHE_WAL_MAGIC: [u8; 8] = *b"NYXSPVW\0";
 
-/// Current persistent shader cache binary format version (v5: per-bucket fingerprints).
-pub const SHADER_CACHE_FORMAT_VERSION: u32 = 5;
+/// Current persistent shader cache binary format version (v6: semantic epochs + per-entry BVH flag).
+pub const SHADER_CACHE_FORMAT_VERSION: u32 = 6;
 
-/// Serialized byte length of the v5 per-bucket fingerprint table (`5 * 32`).
+/// Serialized byte length of the v6 per-bucket fingerprint table (`5 * 32`).
 pub(super) const BUCKET_FINGERPRINTS_BYTES: usize = TRANSLATOR_BUCKET_COUNT * 32;
 
-/// Fixed byte length of the little-endian v5 file header (204 bytes).
-pub const SHADER_CACHE_HEADER_LEN: usize = 8 + 4 + BUCKET_FINGERPRINTS_BYTES + 8 + 4 + 4 + 8 + 8;
+/// High bit set on the serialized 1-byte bucket tag when an entry may use BVH lowering.
+pub const BUCKET_FLAG_BVH: u8 = 0x80;
 
-/// Fixed byte length of one v5 chunk directory record.
+/// Mask extracting the bucket index from the serialized 1-byte bucket/flag tag.
+pub const BUCKET_INDEX_MASK: u8 = 0x7F;
+
+/// Fixed byte length of the little-endian v6 file header (208 bytes).
+pub const SHADER_CACHE_HEADER_LEN: usize =
+    8 + 4 + BUCKET_FINGERPRINTS_BYTES + 4 + 8 + 4 + 4 + 8 + 8;
+
+/// Fixed byte length of one v6 chunk directory record.
 pub(super) const V5_CHUNK_DIR_ENTRY_LEN: usize = 8 + 8 + 4 + 32;
 
-/// Fixed byte length of one v5 WAL chunk header (232 bytes).
+/// Fixed byte length of one v6 WAL chunk header (236 bytes).
 pub(super) const WAL_CHUNK_HEADER_LEN: usize =
-    8 + 4 + BUCKET_FINGERPRINTS_BYTES + 8 + 4 + 8 + 8 + 32;
+    8 + 4 + BUCKET_FINGERPRINTS_BYTES + 4 + 8 + 4 + 8 + 8 + 32;
 
 /// Target uncompressed byte budget per independent v5 chunk (~3 MiB).
 pub(super) const V5_TARGET_CHUNK_UNCOMPRESSED_BYTES: usize = 3 * 1024 * 1024;
@@ -113,7 +120,7 @@ pub enum ShaderDiskCacheLoadStatus {
     Missing,
     /// File was corrupt, truncated, or had an invalid magic, zstd stream, or entry payload.
     Corrupt,
-    /// File format version did not match v5 (including legacy v1..=v4 caches).
+    /// File format version did not match v6 (including legacy v1..=v5 caches).
     VersionMismatch,
     /// Every bucket fingerprint in the header mismatched the current build.
     FingerprintMismatch,
@@ -155,7 +162,7 @@ pub struct ShaderDiskCacheLoadOutcome {
     pub loaded_failed: u64,
     /// Entries retained per translator bucket (`[raw, nyxs, dxbc, dxil, nobc_fssm]`).
     pub loaded_by_bucket: [u64; TRANSLATOR_BUCKET_COUNT],
-    /// Entries dropped per translator bucket due to mismatched bucket fingerprint.
+    /// Entries dropped per translator bucket due to mismatched bucket fingerprint or BVH epoch.
     pub dropped_by_bucket: [u64; TRANSLATOR_BUCKET_COUNT],
     /// Raw base file size in bytes (0 when missing or unreadable).
     pub file_bytes: u64,
@@ -199,10 +206,11 @@ pub struct ShaderCacheHeaderInfo {
     pub matches_current_build: bool,
 }
 
-/// Parsed v5 file header.
+/// Parsed v6 file header.
 pub(super) struct ParsedHeaderV5 {
     pub(super) format_version: u32,
     pub(super) bucket_fingerprints: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    pub(super) bvh_epoch: u32,
     pub(super) base_generation: u64,
     pub(super) entry_count: u32,
     pub(super) chunk_count: u32,
@@ -210,7 +218,7 @@ pub(super) struct ParsedHeaderV5 {
     pub(super) uncompressed_len: u64,
 }
 
-/// Parsed v5 chunk directory record.
+/// Parsed v6 chunk directory record.
 #[derive(Clone, Copy)]
 pub(super) struct ChunkDirEntry {
     pub(super) compressed_len: u64,
@@ -219,10 +227,11 @@ pub(super) struct ChunkDirEntry {
     pub(super) chunk_blake3: [u8; 32],
 }
 
-/// Parsed v5 WAL chunk header.
+/// Parsed v6 WAL chunk header.
 pub(super) struct ParsedWalHeader {
     pub(super) format_version: u32,
     pub(super) bucket_fingerprints: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    pub(super) bvh_epoch: u32,
     pub(super) base_generation: u64,
     pub(super) entry_count: u32,
     pub(super) compressed_len: u64,
@@ -256,14 +265,19 @@ pub(super) fn parse_header_v5(bytes: &[u8]) -> Result<ParsedHeaderV5, ShaderDisk
     let format_version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     let fp_end = 12 + BUCKET_FINGERPRINTS_BYTES;
     let bucket_fingerprints = read_bucket_fingerprints(&bytes[12..fp_end]);
-    let base_generation = u64::from_le_bytes(bytes[fp_end..fp_end + 8].try_into().unwrap());
-    let entry_count = u32::from_le_bytes(bytes[fp_end + 8..fp_end + 12].try_into().unwrap());
-    let chunk_count = u32::from_le_bytes(bytes[fp_end + 12..fp_end + 16].try_into().unwrap());
-    let compressed_len = u64::from_le_bytes(bytes[fp_end + 16..fp_end + 24].try_into().unwrap());
-    let uncompressed_len = u64::from_le_bytes(bytes[fp_end + 24..fp_end + 32].try_into().unwrap());
+    let bvh_epoch = u32::from_le_bytes(bytes[fp_end..fp_end + 4].try_into().unwrap());
+    let meta_off = fp_end + 4;
+    let base_generation = u64::from_le_bytes(bytes[meta_off..meta_off + 8].try_into().unwrap());
+    let entry_count = u32::from_le_bytes(bytes[meta_off + 8..meta_off + 12].try_into().unwrap());
+    let chunk_count = u32::from_le_bytes(bytes[meta_off + 12..meta_off + 16].try_into().unwrap());
+    let compressed_len =
+        u64::from_le_bytes(bytes[meta_off + 16..meta_off + 24].try_into().unwrap());
+    let uncompressed_len =
+        u64::from_le_bytes(bytes[meta_off + 24..meta_off + 32].try_into().unwrap());
     Ok(ParsedHeaderV5 {
         format_version,
         bucket_fingerprints,
+        bvh_epoch,
         base_generation,
         entry_count,
         chunk_count,
@@ -274,6 +288,7 @@ pub(super) fn parse_header_v5(bytes: &[u8]) -> Result<ParsedHeaderV5, ShaderDisk
 
 pub(super) fn format_header_v5(
     bucket_fingerprints: &[[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    bvh_epoch: u32,
     base_generation: u64,
     entry_count: u32,
     chunk_count: u32,
@@ -285,11 +300,13 @@ pub(super) fn format_header_v5(
     hdr[8..12].copy_from_slice(&SHADER_CACHE_FORMAT_VERSION.to_le_bytes());
     let fp_end = 12 + BUCKET_FINGERPRINTS_BYTES;
     write_bucket_fingerprints(&mut hdr[12..fp_end], bucket_fingerprints);
-    hdr[fp_end..fp_end + 8].copy_from_slice(&base_generation.to_le_bytes());
-    hdr[fp_end + 8..fp_end + 12].copy_from_slice(&entry_count.to_le_bytes());
-    hdr[fp_end + 12..fp_end + 16].copy_from_slice(&chunk_count.to_le_bytes());
-    hdr[fp_end + 16..fp_end + 24].copy_from_slice(&compressed_len.to_le_bytes());
-    hdr[fp_end + 24..fp_end + 32].copy_from_slice(&uncompressed_len.to_le_bytes());
+    hdr[fp_end..fp_end + 4].copy_from_slice(&bvh_epoch.to_le_bytes());
+    let meta_off = fp_end + 4;
+    hdr[meta_off..meta_off + 8].copy_from_slice(&base_generation.to_le_bytes());
+    hdr[meta_off + 8..meta_off + 12].copy_from_slice(&entry_count.to_le_bytes());
+    hdr[meta_off + 12..meta_off + 16].copy_from_slice(&chunk_count.to_le_bytes());
+    hdr[meta_off + 16..meta_off + 24].copy_from_slice(&compressed_len.to_le_bytes());
+    hdr[meta_off + 24..meta_off + 32].copy_from_slice(&uncompressed_len.to_le_bytes());
     hdr
 }
 
@@ -321,15 +338,20 @@ pub(super) fn parse_wal_header(bytes: &[u8]) -> Option<ParsedWalHeader> {
     let format_version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     let fp_end = 12 + BUCKET_FINGERPRINTS_BYTES;
     let bucket_fingerprints = read_bucket_fingerprints(&bytes[12..fp_end]);
-    let base_generation = u64::from_le_bytes(bytes[fp_end..fp_end + 8].try_into().unwrap());
-    let entry_count = u32::from_le_bytes(bytes[fp_end + 8..fp_end + 12].try_into().unwrap());
-    let compressed_len = u64::from_le_bytes(bytes[fp_end + 12..fp_end + 20].try_into().unwrap());
-    let uncompressed_len = u64::from_le_bytes(bytes[fp_end + 20..fp_end + 28].try_into().unwrap());
+    let bvh_epoch = u32::from_le_bytes(bytes[fp_end..fp_end + 4].try_into().unwrap());
+    let meta_off = fp_end + 4;
+    let base_generation = u64::from_le_bytes(bytes[meta_off..meta_off + 8].try_into().unwrap());
+    let entry_count = u32::from_le_bytes(bytes[meta_off + 8..meta_off + 12].try_into().unwrap());
+    let compressed_len =
+        u64::from_le_bytes(bytes[meta_off + 12..meta_off + 20].try_into().unwrap());
+    let uncompressed_len =
+        u64::from_le_bytes(bytes[meta_off + 20..meta_off + 28].try_into().unwrap());
     let mut chunk_blake3 = [0u8; 32];
-    chunk_blake3.copy_from_slice(&bytes[fp_end + 28..fp_end + 60]);
+    chunk_blake3.copy_from_slice(&bytes[meta_off + 28..meta_off + 60]);
     Some(ParsedWalHeader {
         format_version,
         bucket_fingerprints,
+        bvh_epoch,
         base_generation,
         entry_count,
         compressed_len,
@@ -340,6 +362,7 @@ pub(super) fn parse_wal_header(bytes: &[u8]) -> Option<ParsedWalHeader> {
 
 pub(super) fn format_wal_header(
     bucket_fingerprints: &[[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    bvh_epoch: u32,
     base_generation: u64,
     entry_count: u32,
     compressed_len: u64,
@@ -351,11 +374,13 @@ pub(super) fn format_wal_header(
     hdr[8..12].copy_from_slice(&SHADER_CACHE_FORMAT_VERSION.to_le_bytes());
     let fp_end = 12 + BUCKET_FINGERPRINTS_BYTES;
     write_bucket_fingerprints(&mut hdr[12..fp_end], bucket_fingerprints);
-    hdr[fp_end..fp_end + 8].copy_from_slice(&base_generation.to_le_bytes());
-    hdr[fp_end + 8..fp_end + 12].copy_from_slice(&entry_count.to_le_bytes());
-    hdr[fp_end + 12..fp_end + 20].copy_from_slice(&compressed_len.to_le_bytes());
-    hdr[fp_end + 20..fp_end + 28].copy_from_slice(&uncompressed_len.to_le_bytes());
-    hdr[fp_end + 28..fp_end + 60].copy_from_slice(chunk_blake3);
+    hdr[fp_end..fp_end + 4].copy_from_slice(&bvh_epoch.to_le_bytes());
+    let meta_off = fp_end + 4;
+    hdr[meta_off..meta_off + 8].copy_from_slice(&base_generation.to_le_bytes());
+    hdr[meta_off + 8..meta_off + 12].copy_from_slice(&entry_count.to_le_bytes());
+    hdr[meta_off + 12..meta_off + 20].copy_from_slice(&compressed_len.to_le_bytes());
+    hdr[meta_off + 20..meta_off + 28].copy_from_slice(&uncompressed_len.to_le_bytes());
+    hdr[meta_off + 28..meta_off + 60].copy_from_slice(chunk_blake3);
     hdr
 }
 
@@ -424,7 +449,8 @@ pub fn inspect_shader_cache_header(path: &Path) -> Option<ShaderCacheHeaderInfo>
     Some(ShaderCacheHeaderInfo {
         file_bytes: meta.len(),
         entry_count: header.entry_count,
-        matches_current_build: header.bucket_fingerprints == SHADER_CACHE_BUCKET_FINGERPRINTS,
+        matches_current_build: header.bucket_fingerprints == SHADER_CACHE_BUCKET_FINGERPRINTS
+            && header.bvh_epoch == gfx10_spv::SPIRV_BVH_EPOCH,
     })
 }
 
@@ -443,6 +469,7 @@ pub(super) fn base_header_matches(
     path: &Path,
     expected_generation: u64,
     expected_fps: &[[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    expected_bvh_epoch: u32,
 ) -> bool {
     if expected_generation == 0 {
         return false;
@@ -460,4 +487,5 @@ pub(super) fn base_header_matches(
     hdr.format_version == SHADER_CACHE_FORMAT_VERSION
         && hdr.base_generation == expected_generation
         && hdr.bucket_fingerprints == *expected_fps
+        && hdr.bvh_epoch == expected_bvh_epoch
 }

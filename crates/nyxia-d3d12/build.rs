@@ -1,8 +1,8 @@
 //! Build script computing deterministic SHA-256 per-bucket fingerprints over the
-//! shader translation sources and the `gfx10-spv` lockfile stanza so persistent
-//! `ShaderCache` v5 disk files invalidate only the affected translation family
-//! when translator logic changes. Unrelated lockfile or workspace-version
-//! changes leave every bucket fingerprint untouched.
+//! shader translation sources and `gfx10_spv::SPIRV_COMPILER_EPOCH` so persistent
+//! `ShaderCache` v6 disk files invalidate only the affected translation family
+//! when translator logic changes. Unrelated Gantry revision bumps, lockfile edits,
+//! or workspace-version changes leave every bucket fingerprint untouched.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -13,11 +13,11 @@ use std::path::{Path, PathBuf};
 mod build_fingerprint;
 use build_fingerprint::{
     BUCKET_NAMES, SOURCE_BUCKET_DOMAIN, Sha256, SourceBucket, compute_bucket_fingerprints,
-    compute_combined_fingerprint, hash_lockfile_scope,
+    compute_combined_fingerprint,
 };
 
 const TRANSLATOR_FILES: &[(&str, SourceBucket)] = &[
-    // SharedCore: hashed into every effective bucket (plus gfx10-spv Cargo.lock stanza).
+    // SharedCore: hashed into every effective bucket (plus gfx10_spv::SPIRV_COMPILER_EPOCH).
     ("src/shader.rs", SourceBucket::SharedCore),
     // RootSigTypes: root signature layout and sampler descriptor conversions.
     ("src/root_sig.rs", SourceBucket::RootSigTypes),
@@ -143,21 +143,18 @@ fn main() {
         source_digests[idx] = hasher.finalize();
     }
 
-    // Always re-run on lockfile edits, but only the gfx10-spv stanza (or, fail-closed, the
-    // whole file when it cannot be isolated) feeds SharedCore across all buckets.
-    println!("cargo:rerun-if-changed=../../Cargo.lock");
-    let lock = fs::read("../../Cargo.lock").ok();
-    let mut lock_hasher = Sha256::new();
-    hash_lockfile_scope(&mut lock_hasher, lock.as_deref());
-    let lock_digest = lock_hasher.finalize();
-
-    let bucket_fps = compute_bucket_fingerprints(&pkg_name, &source_digests, lock_digest);
+    // Cargo automatically rebuilds `build.rs` whenever the `gfx10-spv` build-dependency changes;
+    // feed only the semantic compiler epoch into SharedCore so unrelated Gantry revisions keep
+    // all 5 bucket fingerprints bit-for-bit identical. `SPIRV_BVH_EPOCH` is persisted separately
+    // in the v6 disk header and gates only BVH-flagged entries at load time.
+    let compiler_epoch = gfx10_spv::SPIRV_COMPILER_EPOCH;
+    let bucket_fps = compute_bucket_fingerprints(&pkg_name, &source_digests, compiler_epoch);
     let combined_fp = compute_combined_fingerprint(&bucket_fps);
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
     let out_path = out_dir.join("shader_cache_fingerprint.rs");
     let mut source = String::from(
-        "/// Deterministic build-time per-bucket fingerprints for v5 scoped `.spvcache` invalidation.\n",
+        "/// Deterministic build-time per-bucket fingerprints for v6 scoped `.spvcache` invalidation.\n",
     );
     source.push_str(&format!(
         "pub const SHADER_CACHE_BUCKET_FINGERPRINTS: [[u8; 32]; {}] = [\n",

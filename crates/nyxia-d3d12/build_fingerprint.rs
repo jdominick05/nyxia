@@ -7,17 +7,14 @@
 pub const FINGERPRINT_DOMAIN: &[u8] = b"nyxia-shader-cache-fp-v2\0";
 /// Domain tag for a single source-bucket digest before effective-bucket composition.
 pub const SOURCE_BUCKET_DOMAIN: &[u8] = b"nyxia-shader-cache-src-bucket-v1\0";
-/// Domain tag for each effective per-family bucket fingerprint in format v5.
-pub const EFFECTIVE_BUCKET_DOMAIN: &[u8] = b"nyxia-shader-cache-bucket-fp-v5\0";
+/// Domain tag for each effective per-family bucket fingerprint in format v6.
+pub const EFFECTIVE_BUCKET_DOMAIN: &[u8] = b"nyxia-shader-cache-bucket-fp-v6\0";
 /// Domain tag for the combined summary fingerprint derived from all effective buckets.
-pub const COMBINED_FINGERPRINT_DOMAIN: &[u8] = b"nyxia-shader-cache-combined-fp-v5\0";
-/// Domain tag for the lockfile component when only the `gfx10-spv` stanza is hashed.
-pub const LOCK_SCOPED_DOMAIN: &[u8] = b"nyxia-lock-gfx10-spv-v1\0";
-/// Domain tag for the lockfile component when the `gfx10-spv` stanza cannot be
-/// isolated unambiguously and the whole lockfile is hashed (fail-closed).
-pub const LOCK_FALLBACK_DOMAIN: &[u8] = b"nyxia-lock-full-fallback-v1\0";
+pub const COMBINED_FINGERPRINT_DOMAIN: &[u8] = b"nyxia-shader-cache-combined-fp-v6\0";
+/// Domain tag for the semantic `gfx10_spv::SPIRV_COMPILER_EPOCH` input in `SharedCore`.
+pub const COMPILER_EPOCH_DOMAIN: &[u8] = b"nyxia-gfx10-spv-compiler-epoch-v1\0";
 
-/// Number of effective translation-family buckets stored in `.spvcache` v5 headers.
+/// Number of effective translation-family buckets stored in `.spvcache` v6 headers.
 pub const BUCKET_COUNT: usize = 5;
 /// Effective bucket index for raw SPIR-V passthrough / unrecognized blobs.
 #[allow(dead_code)]
@@ -41,7 +38,7 @@ pub const BUCKET_NAMES: [&str; BUCKET_COUNT] = ["raw", "nyxs", "dxbc", "dxil", "
 /// defines the transitive set of effective `TranslatorBucket` fingerprints it feeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SourceBucket {
-    /// Shared translation types, container dispatch, and `gfx10-spv` lockfile identity.
+    /// Shared translation types, container dispatch, and `gfx10_spv::SPIRV_COMPILER_EPOCH`.
     SharedCore,
     /// Root signature layout and sampler descriptor conversions (`DXBC`/`DXIL`/`NOBC-FSSM`).
     RootSigTypes,
@@ -122,12 +119,15 @@ impl SourceBucket {
     }
 }
 
-/// Compose the 5 effective v5 bucket fingerprints from the canonical per-source-bucket
-/// digests and the scoped (or fail-closed full-file) lockfile digest.
+/// Compose the 5 effective v6 bucket fingerprints from the canonical per-source-bucket
+/// digests and the semantic `gfx10_spv::SPIRV_COMPILER_EPOCH`.
+///
+/// `SPIRV_BVH_EPOCH` is intentionally excluded here so a BVH-only epoch bump drops only
+/// BVH-flagged entries at load time instead of invalidating every `NobcFssm` shader.
 pub fn compute_bucket_fingerprints(
     pkg_name: &str,
     source_digests: &[[u8; 32]; SourceBucket::ALL.len()],
-    lock_digest: [u8; 32],
+    compiler_epoch: u32,
 ) -> [[u8; 32]; BUCKET_COUNT] {
     let mut out = [[0u8; 32]; BUCKET_COUNT];
     let mut bucket_idx = 0;
@@ -146,9 +146,9 @@ pub fn compute_bucket_fingerprints(
                 h.update(&source_digests[src.index()]);
             }
         }
-        // `gfx10-spv` lockfile identity (or full-lockfile fallback) is part of SharedCore.
-        h.update(b"lock\0");
-        h.update(&lock_digest);
+        // Semantic `gfx10_spv::SPIRV_COMPILER_EPOCH` is part of SharedCore across all buckets.
+        h.update(COMPILER_EPOCH_DOMAIN);
+        h.update(&compiler_epoch.to_le_bytes());
         out[bucket_idx] = h.finalize();
         bucket_idx += 1;
     }
@@ -166,125 +166,6 @@ pub fn compute_combined_fingerprint(bucket_fps: &[[u8; 32]; BUCKET_COUNT]) -> [u
     h.finalize()
 }
 
-const SCOPED_PACKAGE: &str = "gfx10-spv";
-
-/// Canonical identity of the `gfx10-spv` lockfile package.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScopedPackage {
-    pub name: String,
-    pub version: String,
-    pub source: Option<String>,
-    pub checksum: Option<String>,
-}
-
-/// Parse a lockfile `key = "value"` line with no escapes; `None` if the line is
-/// not exactly a plain quoted string assignment for `key`.
-fn quoted_value<'a>(line: &'a str, key: &str) -> Option<Option<&'a str>> {
-    let rest = line.strip_prefix(key)?;
-    let rest = rest.strip_prefix(" = ")?;
-    let inner = rest.strip_prefix('"').and_then(|r| r.strip_suffix('"'));
-    match inner {
-        Some(v) if !v.contains('"') && !v.contains('\\') => Some(Some(v)),
-        _ => Some(None),
-    }
-}
-
-/// Extract the single `gfx10-spv` `[[package]]` stanza's canonical fields from
-/// `Cargo.lock` text. Returns `None` when the stanza is missing, duplicated,
-/// or any of its identity lines is malformed.
-pub fn parse_scoped_package(lock: &str) -> Option<ScopedPackage> {
-    let mut stanzas: Vec<Vec<&str>> = Vec::new();
-    for line in lock.lines() {
-        if line == "[[package]]" {
-            stanzas.push(Vec::new());
-        } else if line.starts_with('[') {
-            // Any other top-level table (e.g. `[metadata]`) ends the package list.
-            break;
-        } else if let Some(cur) = stanzas.last_mut() {
-            cur.push(line);
-        }
-    }
-
-    let mut found: Option<ScopedPackage> = None;
-    for stanza in &stanzas {
-        let mut name = None;
-        let mut version = None;
-        let mut source = None;
-        let mut checksum = None;
-        for &line in stanza {
-            for (key, slot) in [
-                ("name", &mut name),
-                ("version", &mut version),
-                ("source", &mut source),
-                ("checksum", &mut checksum),
-            ] {
-                if let Some(parsed) = quoted_value(line, key) {
-                    // Malformed or duplicated identity line: refuse to scope.
-                    let value = parsed?;
-                    if slot.replace(value).is_some() {
-                        return None;
-                    }
-                }
-            }
-        }
-        if name != Some(SCOPED_PACKAGE) {
-            continue;
-        }
-        if found.is_some() {
-            return None;
-        }
-        found = Some(ScopedPackage {
-            name: SCOPED_PACKAGE.to_string(),
-            version: version?.to_string(),
-            source: source.map(str::to_string),
-            checksum: checksum.map(str::to_string),
-        });
-    }
-    found
-}
-
-fn hash_field(hasher: &mut Sha256, label: &str, value: Option<&str>) {
-    hasher.update(label.as_bytes());
-    hasher.update(b"\0");
-    match value {
-        Some(v) => {
-            hasher.update(&[1]);
-            hasher.update(&(v.len() as u64).to_le_bytes());
-            hasher.update(v.as_bytes());
-        }
-        None => hasher.update(&[0]),
-    }
-}
-
-/// Hash the lockfile's contribution to the translator fingerprint: only the
-/// canonical `gfx10-spv` identity when it can be isolated, otherwise the full
-/// lockfile bytes under a distinct fallback domain. `None` (unreadable lockfile)
-/// also takes the fallback path.
-pub fn hash_lockfile_scope(hasher: &mut Sha256, lock: Option<&[u8]>) {
-    let scoped = lock
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(parse_scoped_package);
-    match scoped {
-        Some(pkg) => {
-            hasher.update(LOCK_SCOPED_DOMAIN);
-            hash_field(hasher, "name", Some(&pkg.name));
-            hash_field(hasher, "version", Some(&pkg.version));
-            hash_field(hasher, "source", pkg.source.as_deref());
-            hash_field(hasher, "checksum", pkg.checksum.as_deref());
-        }
-        None => {
-            hasher.update(LOCK_FALLBACK_DOMAIN);
-            match lock {
-                Some(bytes) => {
-                    hasher.update(&[1]);
-                    hasher.update(&(bytes.len() as u64).to_le_bytes());
-                    hasher.update(bytes);
-                }
-                None => hasher.update(&[0]),
-            }
-        }
-    }
-}
 /// Minimal pure-std SHA-256 (FIPS 180-4) so `nyxia-d3d12` needs no extra build dependencies.
 pub struct Sha256 {
     state: [u32; 8],
