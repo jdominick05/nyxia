@@ -128,6 +128,9 @@ pub(crate) struct PassRecord {
     pub(crate) blend0_enabled: Option<bool>,
     pub(crate) write_mask0: Option<u8>,
     pub(crate) pso_ordinal: Option<u64>,
+    /// Optional 16-char lowercase hex prefix of the compute PSO's canonical shader digest
+    /// (omitted from JSON when absent, matching `rt_timestamps.top_psos[].pso_hash`).
+    pub(crate) pso_hash: Option<String>,
     pub(crate) pso_stage: Option<&'static str>,
     pub(crate) draw_count: u32,
     pub(crate) indirect_count: u32,
@@ -647,6 +650,10 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         push_json_opt_u32(&mut out, p.write_mask0.map(u32::from));
         out.push_str(",\"pso_ordinal\":");
         push_json_opt_u64(&mut out, p.pso_ordinal);
+        if let Some(ref hash) = p.pso_hash {
+            out.push_str(",\"pso_hash\":");
+            push_json_escaped(&mut out, hash);
+        }
         out.push_str(",\"pso_stage\":");
         push_json_opt_str(&mut out, p.pso_stage);
         let _ = write!(

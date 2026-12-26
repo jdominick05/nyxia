@@ -17,7 +17,7 @@ use super::config::MAX_INDIRECT_TUPLES_PER_CAPTURE;
 use super::graph::PassRecord;
 use super::harvest::ActiveCapture;
 
-/// Supported graphics indirect draw argument kinds decoded by `frame_inspect`.
+/// Supported indirect draw/dispatch argument kinds decoded by `frame_inspect`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IndirectDrawKind {
     /// `D3D12_DRAW_ARGUMENTS`: 4 `u32` words (16 bytes).
@@ -26,6 +26,8 @@ pub(crate) enum IndirectDrawKind {
     DrawIndexed,
     /// `D3D12_DISPATCH_MESH_ARGUMENTS`: 3 `u32` words (12 bytes).
     DispatchMesh,
+    /// `D3D12_DISPATCH_ARGUMENTS`: 3 `u32` words (12 bytes).
+    Dispatch,
 }
 
 impl IndirectDrawKind {
@@ -36,6 +38,7 @@ impl IndirectDrawKind {
             Self::Draw => "draw",
             Self::DrawIndexed => "draw_indexed",
             Self::DispatchMesh => "dispatch_mesh",
+            Self::Dispatch => "dispatch",
         }
     }
 
@@ -45,7 +48,7 @@ impl IndirectDrawKind {
         match self {
             Self::Draw => 4,
             Self::DrawIndexed => 5,
-            Self::DispatchMesh => 3,
+            Self::DispatchMesh | Self::Dispatch => 3,
         }
     }
 
@@ -90,6 +93,10 @@ pub(crate) struct LocalIndirectCapture {
     pub(crate) pso_ordinal: Option<u64>,
     /// 0-based `BeginRenderPass` index within the command list, if recorded inside a pass.
     pub(crate) local_pass_index: Option<u32>,
+    /// Flat replay-op index of the corresponding `Dispatch` / `DispatchIndirect` /
+    /// `DispatchIndirectEx` op within the command list (used to resolve compute captures outside
+    /// render passes).
+    pub(crate) replay_op_index: Option<u32>,
     pub(crate) max_command_count: u32,
     pub(crate) stride: u32,
     pub(crate) source: IndirectCaptureSource,
@@ -108,7 +115,7 @@ pub(crate) struct IndirectArgCaptureReport {
     pub(crate) count_word: Option<u32>,
     /// `"gpu_readback"` or `"cpu_expanded"`.
     pub(crate) source: &'static str,
-    /// Decoded argument tuples (`Draw` = 4, `DrawIndexed` = 5, `DispatchMesh` = 3 `u32` words).
+    /// Decoded argument tuples (`Draw` = 4, `DrawIndexed` = 5, `DispatchMesh`/`Dispatch` = 3 `u32` words).
     pub(crate) tuples: Vec<Vec<u32>>,
     pub(crate) truncated: bool,
     pub(crate) truncation_reason: Option<&'static str>,

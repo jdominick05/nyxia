@@ -5530,3 +5530,249 @@ fn execute_indirect_records_frame_inspect_single_and_multi_arg_captures_only_whi
         _ => panic!("expected CpuSnapshot for multi-arg CPU-expanded indirect draw"),
     }
 }
+
+#[test]
+fn execute_indirect_compute_records_single_ex_fallback_and_multi_arg_zero_group_captures() {
+    use crate::cmdlist::indirect::cmd_execute_indirect;
+    use crate::frame_inspect::{IndirectCaptureSource, IndirectDrawKind};
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _telemetry_guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let descriptors = Arc::new(DescriptorRegistry::default());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let tracker = UploadTracker::default();
+    let sig_dev = create_device(Arc::clone(&host));
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 1,
+            },
+        ]))
+        .expect("rs");
+    let cs_pso = make_mock_compute_pso(&host, rs_id);
+
+    // Upload buffer layout:
+    // - offset 0: single-arg Dispatch (4, 2, 1)
+    // - offset 16: 2x Dispatch entries stride 16: (3, 1, 1) and (5, 2, 1)
+    // - offset 64: multi-arg Constant+Dispatch stride 16:
+    //     entry 0: (0x11, 0, 1, 1)  <- zero group X!
+    //     entry 1: (0x22, 4, 1, 1)
+    let arg_buf_id = host
+        .create_buffer(
+            &BufferDesc::new(
+                128,
+                BufferUsage {
+                    indirect: true,
+                    copy_source: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("arg buf");
+    let arg_bda = host.buffer_address(arg_buf_id).expect("arg bda");
+    {
+        let mut mapped = host.map_buffer(arg_buf_id, 0, 128).expect("map");
+        for (i, w) in [4u32, 2, 1].iter().enumerate() {
+            mapped.write((i * 4) as u64, &w.to_le_bytes()).unwrap();
+        }
+        for (i, w) in [3u32, 1, 1, 0, 5, 2, 1, 0].iter().enumerate() {
+            mapped.write(16 + (i * 4) as u64, &w.to_le_bytes()).unwrap();
+        }
+        for (i, w) in [0x11u32, 0, 1, 1, 0x22, 4, 1, 1].iter().enumerate() {
+            mapped.write(64 + (i * 4) as u64, &w.to_le_bytes()).unwrap();
+        }
+        host.unmap_buffer(mapped);
+    }
+    let arg_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(arg_buf_id),
+        D3D12_RESOURCE_DESC::buffer(128, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Upload,
+        arg_bda,
+        &tracker,
+    );
+
+    let single_sig = new_command_signature(
+        sig_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 16,
+            node_mask: 0,
+            arguments: vec![IndirectArgumentDesc::Dispatch],
+            root_signature: None,
+        },
+    );
+    let multi_sig = new_command_signature(
+        sig_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 16,
+            node_mask: 0,
+            arguments: vec![
+                IndirectArgumentDesc::Constant {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 0,
+                    num_32bit_values_to_set: 1,
+                },
+                IndirectArgumentDesc::Dispatch,
+            ],
+            root_signature: None,
+        },
+    );
+
+    let cl = new_command_list(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        cs_pso.as_void_ptr(),
+    )
+    .expect("cl");
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.compute_root.bound = true;
+        rec.compute_root.params.push(RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 1,
+        });
+    }
+
+    // Must record nothing when not capturing.
+    unsafe {
+        cmd_execute_indirect(
+            cl.as_void_ptr(),
+            single_sig.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    assert!(
+        cl.state
+            .snapshot_indirect_captures_for_frame_inspect()
+            .is_empty()
+    );
+
+    let captured = crate::frame_inspect::with_capturing_phase_for_test(|| {
+        // 1. Single-arg DispatchIndirect.
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                single_sig.as_void_ptr(),
+                1,
+                arg_res.as_void_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        // 2. DispatchIndirectEx (max_command_count = 2).
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                single_sig.as_void_ptr(),
+                2,
+                arg_res.as_void_ptr(),
+                16,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        // 3. Unsupported fallback loop (one capture per entry, offset += i * stride, count = 1).
+        host_impl
+            .dispatch_indirect_ex_unsupported
+            .store(true, Ordering::SeqCst);
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                single_sig.as_void_ptr(),
+                2,
+                arg_res.as_void_ptr(),
+                16,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        host_impl
+            .dispatch_indirect_ex_unsupported
+            .store(false, Ordering::SeqCst);
+        // 4. Multi-arg CPU-expanded Constant+Dispatch with zero-group first entry.
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                multi_sig.as_void_ptr(),
+                2,
+                arg_res.as_void_ptr(),
+                64,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        cl.state.snapshot_indirect_captures_for_frame_inspect()
+    });
+
+    assert_eq!(captured.len(), 5);
+    assert!(
+        captured
+            .iter()
+            .all(|c| c.kind == IndirectDrawKind::Dispatch)
+    );
+    assert!(captured.iter().all(|c| c.local_pass_index.is_none()));
+    assert!(captured.iter().all(|c| c.replay_op_index.is_some()));
+
+    // Single-arg.
+    assert_eq!(captured[0].max_command_count, 1);
+    assert!(matches!(
+        captured[0].source,
+        IndirectCaptureSource::GpuBuffer {
+            arg_host_offset: 0,
+            ..
+        }
+    ));
+    // DispatchIndirectEx.
+    assert_eq!(captured[1].max_command_count, 2);
+    assert!(matches!(
+        captured[1].source,
+        IndirectCaptureSource::GpuBuffer {
+            arg_host_offset: 16,
+            ..
+        }
+    ));
+    // Fallback entries (offsets 16 and 32, max_command_count = 1 each).
+    assert_eq!(captured[2].max_command_count, 1);
+    assert!(matches!(
+        captured[2].source,
+        IndirectCaptureSource::GpuBuffer {
+            arg_host_offset: 16,
+            ..
+        }
+    ));
+    assert_eq!(captured[3].max_command_count, 1);
+    assert!(matches!(
+        captured[3].source,
+        IndirectCaptureSource::GpuBuffer {
+            arg_host_offset: 32,
+            ..
+        }
+    ));
+    // Multi-arg CPU-expanded preserves zero-group tuple [0, 1, 1] before [4, 1, 1].
+    match &captured[4].source {
+        IndirectCaptureSource::CpuSnapshot { tuples, .. } => {
+            assert_eq!(tuples, &vec![vec![0, 1, 1], vec![4, 1, 1]]);
+        }
+        _ => panic!("expected CpuSnapshot for multi-arg CPU-expanded indirect dispatch"),
+    }
+}

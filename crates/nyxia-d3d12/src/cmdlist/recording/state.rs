@@ -267,6 +267,24 @@ impl Recording {
         }
     }
 
+    pub(in crate::cmdlist) fn replay_op_len(&self) -> usize {
+        self.segments.iter().map(|s| s.replay_ops.len()).sum()
+    }
+
+    pub(in crate::cmdlist) fn last_replay_op_index(&self) -> Option<u32> {
+        self.replay_op_len()
+            .checked_sub(1)
+            .and_then(|n| u32::try_from(n).ok())
+    }
+
+    pub(in crate::cmdlist) fn last_replay_op_is_dispatch(&self) -> bool {
+        self.segments
+            .iter()
+            .rev()
+            .find_map(|s| s.replay_ops.last())
+            .is_some_and(|op| matches!(op, ReplayOp::Dispatch(_)))
+    }
+
     pub(in crate::cmdlist) fn current_local_pass_index(&self) -> Option<u32> {
         if !self.in_pass {
             return None;

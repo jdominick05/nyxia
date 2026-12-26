@@ -417,16 +417,22 @@ pub(super) fn harvest_into_capture_impl(
         .compute_psos
         .read()
         .unwrap_or_else(|p| p.into_inner());
+    let compute_pso_digests_guard = registries()
+        .compute_pso_digests
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
     let hkey = host_key(host);
 
     let mut cur_gfx_pso: Option<PsoInspectMeta> = None;
     let mut cur_compute_pso: Option<PsoInspectMeta> = None;
+    let mut cur_compute_pso_hash: Option<String> = None;
     let mut cur_viewport: Option<ViewportSummary> = None;
     let mut cur_scissor: Option<ScissorSummary> = None;
     let mut active_pass: Option<PassRecord> = None;
     let mut pso_cursor = PsoDrawCursor::default();
     let mut local_pass_to_global: Vec<Option<u32>> = Vec::new();
     let mut local_pass_to_vec_idx: Vec<Option<usize>> = Vec::new();
+    let mut op_to_pass_vec_idx: HashMap<u32, Option<usize>> = HashMap::new();
     let mut cur_local_pass_idx: Option<usize> = None;
     let mut active_compute_idx: Option<usize> = None;
     // Compute descriptor-table bindings by root parameter. `SetPipelineState` does not clear root
@@ -518,6 +524,10 @@ pub(super) fn harvest_into_capture_impl(
             }
             ReplayOp::BindComputePipeline(id) => {
                 cur_compute_pso = compute_psos_guard.get(&(hkey, *id)).copied();
+                cur_compute_pso_hash = compute_pso_digests_guard
+                    .get(&(hkey, *id))
+                    .copied()
+                    .map(crate::rt_control::format_pso_hash_prefix);
                 active_compute_idx = None;
                 compute_slot_snapshotted = false;
             }
@@ -623,6 +633,7 @@ pub(super) fn harvest_into_capture_impl(
                     blend0_enabled: cur_gfx_pso.and_then(|p| p.blend0_enabled),
                     write_mask0: cur_gfx_pso.and_then(|p| p.write_mask0),
                     pso_ordinal: cur_gfx_pso.and_then(|p| p.ordinal),
+                    pso_hash: None,
                     pso_stage: cur_gfx_pso.map(|p| p.stage),
                     draw_count: 0,
                     indirect_count: 0,
@@ -707,6 +718,9 @@ pub(super) fn harvest_into_capture_impl(
                 if let Some(idx) = active_compute_idx
                     && let Some(pass) = cap.passes.get_mut(idx)
                 {
+                    if let Ok(op_u32) = u32::try_from(op_idx) {
+                        op_to_pass_vec_idx.insert(op_u32, Some(idx));
+                    }
                     pass.dispatch_count = pass.dispatch_count.saturating_add(1);
                     let pass_ord = pass.pass_ordinal;
                     let writes_copy = if !compute_slot_snapshotted {
@@ -755,6 +769,7 @@ pub(super) fn harvest_into_capture_impl(
                         blend0_enabled: None,
                         write_mask0: None,
                         pso_ordinal: pso_ord,
+                        pso_hash: cur_compute_pso_hash.clone(),
                         pso_stage: cur_compute_pso.map(|p| p.stage).or(Some("compute")),
                         draw_count: 0,
                         indirect_count: 0,
@@ -779,7 +794,11 @@ pub(super) fn harvest_into_capture_impl(
                             );
                         }
                     }
-                    active_compute_idx = ord.map(|_| cap.passes.len() - 1);
+                    let vec_idx = ord.map(|_| cap.passes.len() - 1);
+                    if let Ok(op_u32) = u32::try_from(op_idx) {
+                        op_to_pass_vec_idx.insert(op_u32, vec_idx);
+                    }
+                    active_compute_idx = vec_idx;
                 }
             }
             ReplayOp::DispatchIndirect(_) | ReplayOp::DispatchIndirectEx(_) => {
@@ -816,6 +835,7 @@ pub(super) fn harvest_into_capture_impl(
                     blend0_enabled: None,
                     write_mask0: None,
                     pso_ordinal: pso_ord,
+                    pso_hash: cur_compute_pso_hash.clone(),
                     pso_stage: cur_compute_pso.map(|p| p.stage).or(Some("compute")),
                     draw_count: 0,
                     indirect_count: 1,
@@ -824,6 +844,10 @@ pub(super) fn harvest_into_capture_impl(
                     pso_draws_truncated: false,
                     indirect_args: Vec::new(),
                 });
+                let vec_idx = ord.map(|_| cap.passes.len() - 1);
+                if let Ok(op_u32) = u32::try_from(op_idx) {
+                    op_to_pass_vec_idx.insert(op_u32, vec_idx);
+                }
                 if !compute_slot_snapshotted {
                     compute_slot_snapshotted = true;
                     if watched {
@@ -873,6 +897,7 @@ pub(super) fn harvest_into_capture_impl(
                     blend0_enabled: None,
                     write_mask0: None,
                     pso_ordinal: None,
+                    pso_hash: None,
                     pso_stage: None,
                     draw_count: 0,
                     indirect_count: 0,
@@ -907,6 +932,7 @@ pub(super) fn harvest_into_capture_impl(
                             blend0_enabled: None,
                             write_mask0: None,
                             pso_ordinal: None,
+                            pso_hash: None,
                             pso_stage: None,
                             draw_count: 0,
                             indirect_count: 0,
@@ -944,6 +970,7 @@ pub(super) fn harvest_into_capture_impl(
                             blend0_enabled: None,
                             write_mask0: None,
                             pso_ordinal: None,
+                            pso_hash: None,
                             pso_stage: None,
                             draw_count: 0,
                             indirect_count: 0,
@@ -986,6 +1013,7 @@ pub(super) fn harvest_into_capture_impl(
                     blend0_enabled: None,
                     write_mask0: None,
                     pso_ordinal: None,
+                    pso_hash: None,
                     pso_stage: None,
                     draw_count: 0,
                     indirect_count: 0,
@@ -1026,6 +1054,7 @@ pub(super) fn harvest_into_capture_impl(
                     blend0_enabled: None,
                     write_mask0: None,
                     pso_ordinal: None,
+                    pso_hash: None,
                     pso_stage: None,
                     draw_count: 0,
                     indirect_count: 0,
@@ -1063,6 +1092,7 @@ pub(super) fn harvest_into_capture_impl(
                     blend0_enabled: None,
                     write_mask0: None,
                     pso_ordinal: None,
+                    pso_hash: None,
                     pso_stage: None,
                     draw_count: 0,
                     indirect_count: 0,
@@ -1100,6 +1130,7 @@ pub(super) fn harvest_into_capture_impl(
                     blend0_enabled: None,
                     write_mask0: None,
                     pso_ordinal: None,
+                    pso_hash: None,
                     pso_stage: None,
                     draw_count: 0,
                     indirect_count: 0,
@@ -1126,13 +1157,30 @@ pub(super) fn harvest_into_capture_impl(
     );
 
     if let Some(group) = boundary_group {
-        cap.bind_boundary_group(group, submission_index, &local_pass_to_global);
+        let compute_op_to_global: HashMap<u32, Option<u32>> = op_to_pass_vec_idx
+            .iter()
+            .map(|(&op_idx, &vec_idx)| {
+                let ord = vec_idx.and_then(|vi| cap.passes.get(vi).map(|p| p.pass_ordinal));
+                (op_idx, ord)
+            })
+            .collect();
+        cap.bind_boundary_group(
+            group,
+            submission_index,
+            &local_pass_to_global,
+            &compute_op_to_global,
+        );
     }
 
     for capture in local_indirects {
         let Some(pass_idx) = capture
             .local_pass_index
             .and_then(|li| local_pass_to_vec_idx.get(li as usize).copied().flatten())
+            .or_else(|| {
+                capture
+                    .replay_op_index
+                    .and_then(|op_idx| op_to_pass_vec_idx.get(&op_idx).copied().flatten())
+            })
         else {
             continue;
         };

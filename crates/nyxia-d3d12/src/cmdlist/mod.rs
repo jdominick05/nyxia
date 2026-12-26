@@ -679,7 +679,7 @@ impl CommandListState {
         inject_boundary_samples: bool,
         collect_va_uploads: bool,
     ) -> GpuResult<(Vec<CommandListId>, Option<u64>, Vec<VaTableUpload>)> {
-        let (snapshot, total_ops, empty): (Vec<(CommandListKind, Vec<ReplayOp>)>, usize, bool) = {
+        let (snapshot, total_ops, empty, boundary_heaps) = {
             let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
             if !guard.closed {
                 return Err(GpuError::InvalidArgument("command list is not closed"));
@@ -691,22 +691,32 @@ impl CommandListState {
                 .map(|s| (s.kind, s.replay_ops.clone()))
                 .collect();
             let total_ops: usize = non_empty.iter().map(|(_, ops)| ops.len()).sum();
+            let boundary_heaps = if inject_boundary_samples
+                && crate::frame_inspect::is_capturing()
+                && crate::frame_inspect::has_watched_textures()
+            {
+                Some(self.collect_heaps_for_ops(
+                    non_empty.iter().flat_map(|(_, ops)| ops.iter()),
+                    &guard,
+                ))
+            } else {
+                None
+            };
             if non_empty.is_empty() {
                 let kind = guard
                     .segments
                     .first()
                     .map(|s| s.kind)
                     .unwrap_or_else(|| default_kind_for_type(guard.list_type));
-                (vec![(kind, Vec::new())], 0, true)
+                (vec![(kind, Vec::new())], 0, true, boundary_heaps)
             } else {
-                (non_empty, total_ops, false)
+                (non_empty, total_ops, false, boundary_heaps)
             }
         };
         let host = &*self.host;
-        let mut injector = if inject_boundary_samples {
-            crate::frame_inspect::begin_boundary_injection(&self.host)
-        } else {
-            None
+        let mut injector = match boundary_heaps.as_ref() {
+            Some(heaps) => crate::frame_inspect::begin_boundary_injection(&self.host, heaps),
+            None => None,
         };
         let mut created: Vec<CommandListId> = Vec::with_capacity(snapshot.len());
         let mut va_uploads: Vec<VaTableUpload> = Vec::new();
@@ -797,26 +807,13 @@ impl CommandListState {
         guard.local_indirect_captures.clone()
     }
 
-    /// Snapshot recorded replay operations, local skip events, and the descriptor heaps referenced
-    /// by recorded `SetDescriptorTable` ops for the opt-in frame inspector.
-    ///
-    /// Callers must guard this behind [`crate::frame_inspect::is_capturing`].
-    pub(crate) fn snapshot_for_frame_inspect(
+    fn collect_heaps_for_ops<'a>(
         &self,
-    ) -> (
-        Vec<ReplayOp>,
-        Vec<crate::frame_inspect::LocalSkipEvent>,
-        crate::frame_inspect::HeapLookup,
-    ) {
-        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        let ops: Vec<ReplayOp> = guard
-            .segments
-            .iter()
-            .flat_map(|s| s.replay_ops.iter().cloned())
-            .collect();
-        let skips = guard.local_skip_events.clone();
+        ops: impl IntoIterator<Item = &'a ReplayOp>,
+        guard: &Recording,
+    ) -> crate::frame_inspect::HeapLookup {
         let mut wanted: HashSet<gantry_host_api::DescriptorHeapId> = HashSet::new();
-        for op in &ops {
+        for op in ops {
             if let ReplayOp::SetDescriptorTable { ranges, .. } = op {
                 wanted.extend(ranges.iter().map(|r| r.heap));
             }
@@ -840,6 +837,28 @@ impl CommandListState {
                 }
             }
         }
+        heaps
+    }
+
+    /// Snapshot recorded replay operations, local skip events, and the descriptor heaps referenced
+    /// by recorded `SetDescriptorTable` ops for the opt-in frame inspector.
+    ///
+    /// Callers must guard this behind [`crate::frame_inspect::is_capturing`].
+    pub(crate) fn snapshot_for_frame_inspect(
+        &self,
+    ) -> (
+        Vec<ReplayOp>,
+        Vec<crate::frame_inspect::LocalSkipEvent>,
+        crate::frame_inspect::HeapLookup,
+    ) {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        let ops: Vec<ReplayOp> = guard
+            .segments
+            .iter()
+            .flat_map(|s| s.replay_ops.iter().cloned())
+            .collect();
+        let skips = guard.local_skip_events.clone();
+        let heaps = self.collect_heaps_for_ops(ops.iter(), &guard);
         (ops, skips, heaps)
     }
 }

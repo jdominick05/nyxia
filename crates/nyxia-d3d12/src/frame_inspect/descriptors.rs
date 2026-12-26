@@ -276,3 +276,41 @@ pub(super) fn resolve_compute_bindings(
     }
     ids
 }
+
+/// Resolve watched `StorageTexture` UAV views bound through compute descriptor tables,
+/// preserving view metadata and deduplicating by backing `TextureId`.
+pub(super) fn resolve_watched_compute_uav_views(
+    hkey: usize,
+    views: &HashMap<(usize, TextureViewId), TextureViewMeta>,
+    heaps: &HeapLookup,
+    tables: &BTreeMap<u32, Vec<DescriptorRange>>,
+    watch_tex_ids: &[u64],
+) -> Vec<TextureViewMeta> {
+    let mut out: Vec<TextureViewMeta> = Vec::new();
+    if watch_tex_ids.is_empty() || tables.is_empty() {
+        return out;
+    }
+    let mut budget = MAX_SCANNED_SLOTS_PER_RESOLUTION;
+    'tables: for ranges in tables.values() {
+        for range in ranges {
+            let Some(heap) = heaps.get(&range.heap) else {
+                continue;
+            };
+            let keep_going = scan_descriptor_range(heap, range, &mut budget, &mut |desc| {
+                if let Descriptor::StorageTexture(view) = desc
+                    && let Some(vm) = views.get(&(hkey, *view))
+                    && vm.kind == TextureViewKind::Uav
+                    && watch_tex_ids.contains(&opaque_texture_id(vm.tex_id))
+                    && !out.iter().any(|m| m.tex_id == vm.tex_id)
+                {
+                    out.push(*vm);
+                }
+                out.len() < watch_tex_ids.len()
+            });
+            if !keep_going {
+                break 'tables;
+            }
+        }
+    }
+    out
+}

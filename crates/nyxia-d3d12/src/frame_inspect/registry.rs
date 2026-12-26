@@ -55,6 +55,7 @@ pub(super) struct MetadataRegistries {
     pub(super) views: RwLock<HashMap<(usize, TextureViewId), TextureViewMeta>>,
     pub(super) gfx_psos: RwLock<HashMap<(usize, GraphicsPipelineId), PsoInspectMeta>>,
     pub(super) compute_psos: RwLock<HashMap<(usize, ComputePipelineId), PsoInspectMeta>>,
+    pub(super) compute_pso_digests: RwLock<HashMap<(usize, ComputePipelineId), [u8; 32]>>,
 }
 
 impl MetadataRegistries {
@@ -80,6 +81,10 @@ impl MetadataRegistries {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        self.compute_pso_digests
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     #[cfg(test)]
@@ -101,6 +106,10 @@ impl MetadataRegistries {
             .unwrap_or_else(|p| p.into_inner())
             .retain(|&(hk, _), _| hk != hkey);
         self.compute_psos
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|&(hk, _), _| hk != hkey);
+        self.compute_pso_digests
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|&(hk, _), _| hk != hkey);
@@ -356,6 +365,33 @@ pub(crate) fn register_compute_pso_if_enabled(
             write_mask0: None,
         },
     );
+}
+
+/// Record the canonical shader digest for a bound compute pipeline while enabled.
+///
+/// Populated from `PipelineState::compute_shader_digest()` at `SetPipelineState` so
+/// `passes[].pso_hash` matches `rt_timestamps.top_psos[].pso_hash` without altering
+/// `PsoInspectMeta` or pipeline template creation sites.
+pub(crate) fn record_compute_pso_digest_if_enabled(
+    host: &Arc<dyn HostGpu>,
+    pipe_id: ComputePipelineId,
+    digest: Option<[u8; 32]>,
+) {
+    if !is_enabled() {
+        return;
+    }
+    let Some(digest) = digest else {
+        return;
+    };
+    let key = (host_key(host), pipe_id);
+    let mut map = registries()
+        .compute_pso_digests
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    if map.len() >= MAX_METADATA_REGISTRY_ENTRIES && !map.contains_key(&key) {
+        map.clear();
+    }
+    map.insert(key, digest);
 }
 
 /// Look up the PSO ordinal for a bound compute pipeline (used for skip attribution).

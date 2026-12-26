@@ -1186,6 +1186,11 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_pso_uses_va_translated_bda = meta.uses_va_translated_bda;
             rec.compute_pso_uses_bvh_software_traversal = meta.uses_bvh_software_traversal;
             rec.compute_pso_shader_digest = pso.state.compute_shader_digest();
+            crate::frame_inspect::record_compute_pso_digest_if_enabled(
+                &obj.state.host,
+                id,
+                rec.compute_pso_shader_digest,
+            );
             rec.compute_pso_va_table_root_param = meta.va_table_root_param;
             rec.compute_pso_uses_unguarded_psb_bitcast = meta.uses_unguarded_psb_bitcast;
             rec.compute_pso_uses_guarded_mutating_psb_bitcast =

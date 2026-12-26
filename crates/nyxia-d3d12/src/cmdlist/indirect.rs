@@ -456,11 +456,13 @@ fn execute_single_arg_graphics(
                     crate::frame_inspect::lookup_graphics_pso_ordinal(&obj.state.host, id)
                 });
                 let local_pass_index = rec.current_local_pass_index();
+                let replay_op_index = rec.last_replay_op_index();
                 rec.record_frame_inspect_indirect_capture(
                     crate::frame_inspect::LocalIndirectCapture {
                         kind,
                         pso_ordinal,
                         local_pass_index,
+                        replay_op_index,
                         max_command_count,
                         stride: byte_stride,
                         source: crate::frame_inspect::IndirectCaptureSource::GpuBuffer {
@@ -508,6 +510,43 @@ fn execute_single_arg_graphics(
             rec.record_err_for("ExecuteIndirect", Err(e));
         }
     }
+}
+
+fn record_compute_indirect_capture(
+    host: &Arc<dyn HostGpu>,
+    rec: &mut Recording,
+    max_command_count: u32,
+    byte_stride: u32,
+    arg: &ResolvedIndirectBuffer<'_>,
+    count: Option<&ResolvedIndirectBuffer<'_>>,
+    arg_offset_delta: u64,
+) {
+    if !crate::frame_inspect::should_record_indirect_capture() {
+        return;
+    }
+    let pso_ordinal = rec
+        .compute_pso
+        .as_ref()
+        .and_then(|p| crate::frame_inspect::lookup_compute_pso_ordinal(host, p.id()));
+    let replay_op_index = rec.last_replay_op_index();
+    rec.record_frame_inspect_indirect_capture(crate::frame_inspect::LocalIndirectCapture {
+        kind: crate::frame_inspect::IndirectDrawKind::Dispatch,
+        pso_ordinal,
+        local_pass_index: None,
+        replay_op_index,
+        max_command_count,
+        stride: byte_stride,
+        source: crate::frame_inspect::IndirectCaptureSource::GpuBuffer {
+            arg_resource: Arc::clone(arg.inner),
+            arg_buf_id: arg.buf_id,
+            arg_host_offset: arg.host_offset.saturating_add(arg_offset_delta),
+            arg_address: arg.host_addr.saturating_add(arg_offset_delta),
+            count_resource: count.map(|c| Arc::clone(c.inner)),
+            count_buf_id: count.map(|c| c.buf_id),
+            count_host_offset: count.map(|c| c.host_offset),
+            count_address: count.map(|c| c.host_addr),
+        },
+    });
 }
 
 fn execute_single_arg_dispatch(
@@ -682,6 +721,15 @@ fn execute_single_arg_dispatch(
             Ok(()) => {
                 rec.push_replay_op(ReplayOp::DispatchIndirect(final_addr));
                 rec.increment_active_segment_dispatch_count();
+                record_compute_indirect_capture(
+                    &obj.state.host,
+                    &mut rec,
+                    max_command_count,
+                    byte_stride,
+                    arg,
+                    None,
+                    0,
+                );
                 record_indirect_ok(action_kind, max_command_count, false, false);
             }
             Err(GpuError::Unsupported(_)) => {
@@ -741,6 +789,15 @@ fn execute_single_arg_dispatch(
             }
             rec.push_replay_op(ReplayOp::DispatchIndirectEx(final_args));
             rec.increment_active_segment_dispatch_count();
+            record_compute_indirect_capture(
+                &obj.state.host,
+                &mut rec,
+                max_command_count,
+                byte_stride,
+                arg,
+                count,
+                0,
+            );
             record_indirect_ok(action_kind, max_command_count, has_count_buffer, false);
         }
         Err(GpuError::Unsupported(_)) if !has_count_buffer => {
@@ -824,6 +881,15 @@ fn execute_single_arg_dispatch(
                         let actual_addr = if i == 0 { base_addr } else { entry_addr };
                         rec.push_replay_op(ReplayOp::DispatchIndirect(actual_addr));
                         rec.increment_active_segment_dispatch_count();
+                        record_compute_indirect_capture(
+                            &obj.state.host,
+                            &mut rec,
+                            1,
+                            byte_stride,
+                            arg,
+                            None,
+                            entry_off,
+                        );
                     }
                     Err(GpuError::Unsupported(_)) => {
                         if let Some(slot) = ts_slot {
@@ -1177,24 +1243,29 @@ fn execute_multi_arg_cpu_expanded(
             }
         };
 
-    let capture_multi_arg_kind =
-        if !is_compute && crate::frame_inspect::should_record_indirect_capture() {
-            match terminal {
-                IndirectArgumentDesc::Draw => Some(crate::frame_inspect::IndirectDrawKind::Draw),
-                IndirectArgumentDesc::DrawIndexed => {
-                    Some(crate::frame_inspect::IndirectDrawKind::DrawIndexed)
-                }
-                IndirectArgumentDesc::DispatchMesh => {
-                    Some(crate::frame_inspect::IndirectDrawKind::DispatchMesh)
-                }
-                _ => None,
+    let capture_multi_arg_kind = if crate::frame_inspect::should_record_indirect_capture() {
+        match terminal {
+            IndirectArgumentDesc::Draw => Some(crate::frame_inspect::IndirectDrawKind::Draw),
+            IndirectArgumentDesc::DrawIndexed => {
+                Some(crate::frame_inspect::IndirectDrawKind::DrawIndexed)
             }
-        } else {
-            None
-        };
+            IndirectArgumentDesc::DispatchMesh => {
+                Some(crate::frame_inspect::IndirectDrawKind::DispatchMesh)
+            }
+            IndirectArgumentDesc::Dispatch
+            | IndirectArgumentDesc::XboxExtAction {
+                ty: D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
+                byte_size: XBOX_EXT_105_ARGS_BYTES,
+            } => Some(crate::frame_inspect::IndirectDrawKind::Dispatch),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut captured_tuples: Vec<Vec<u32>> = Vec::new();
     let mut captured_truncated = false;
     let mut captured_truncation_reason: Option<&'static str> = None;
+    let mut first_dispatch_op_index: Option<u32> = None;
 
     let stride = byte_stride as usize;
     for cmd_idx in 0..max_command_count {
@@ -1507,9 +1578,45 @@ fn execute_multi_arg_cpu_expanded(
                         );
                         return;
                     };
+                    // Record the tuple before the zero-dimension guard so zero-group dispatches
+                    // remain visible in `indirect_args`.
+                    if capture_multi_arg_kind.is_some() {
+                        if captured_tuples.len()
+                            < crate::frame_inspect::MAX_INDIRECT_TUPLES_PER_CAPTURE as usize
+                        {
+                            captured_tuples.push(vec![x, y, z]);
+                        } else {
+                            captured_truncated = true;
+                            captured_truncation_reason.get_or_insert("tuple_cap_exceeded");
+                        }
+                    }
                     if x > 0 && y > 0 && z > 0 {
+                        let before_ops = if capture_multi_arg_kind.is_some()
+                            && first_dispatch_op_index.is_none()
+                        {
+                            Some(
+                                obj.state
+                                    .recording
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .replay_op_len(),
+                            )
+                        } else {
+                            None
+                        };
                         // SAFETY: `this` is a live `ID3D12GraphicsCommandList`.
                         unsafe { cmd_dispatch(this, x, y, z) };
+                        if let Some(before_len) = before_ops {
+                            let rec = obj
+                                .state
+                                .recording
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            if rec.replay_op_len() > before_len && rec.last_replay_op_is_dispatch()
+                            {
+                                first_dispatch_op_index = rec.last_replay_op_index();
+                            }
+                        }
                     }
                     cursor += 12;
                 }
@@ -1649,14 +1756,26 @@ fn execute_multi_arg_cpu_expanded(
                 .recording
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let pso_ordinal = rec.bound_graphics_variant.and_then(|id| {
-                crate::frame_inspect::lookup_graphics_pso_ordinal(&obj.state.host, id)
-            });
+            let pso_ordinal = if is_compute {
+                rec.compute_pso.as_ref().and_then(|p| {
+                    crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
+                })
+            } else {
+                rec.bound_graphics_variant.and_then(|id| {
+                    crate::frame_inspect::lookup_graphics_pso_ordinal(&obj.state.host, id)
+                })
+            };
             let local_pass_index = rec.current_local_pass_index();
+            let replay_op_index = if is_compute {
+                first_dispatch_op_index
+            } else {
+                rec.last_replay_op_index()
+            };
             rec.record_frame_inspect_indirect_capture(crate::frame_inspect::LocalIndirectCapture {
                 kind,
                 pso_ordinal,
                 local_pass_index,
+                replay_op_index,
                 max_command_count,
                 stride: byte_stride,
                 source: crate::frame_inspect::IndirectCaptureSource::CpuSnapshot {
