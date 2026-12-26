@@ -2129,6 +2129,7 @@ fn analyze_psb_core(
             let mut taint_calls: Vec<(u32, Vec<PsbTaint>, Vec<RootParamSet>)> = Vec::new();
             let mut ret_taint = PsbTaint::EMPTY;
             let mut ret_rp = RootParamSet::EMPTY;
+            let mut ret_saw_empty = false;
 
             for inst in &func.insts {
                 let ops = inst.ops(words);
@@ -2376,7 +2377,12 @@ fn analyze_psb_core(
                         ret_taint =
                             ret_taint.union(get_taint(&val_taints, &local_var_taints, ops[0]));
                         if !is_zero_or_undef(ops[0]) {
-                            ret_rp = ret_rp.union(get_rp(&val_rps, &local_var_rps, ops[0]));
+                            let arm_rp = get_rp(&val_rps, &local_var_rps, ops[0]);
+                            if arm_rp.is_empty() {
+                                ret_saw_empty = true;
+                            } else {
+                                ret_rp = ret_rp.union(arm_rp);
+                            }
                         }
                     }
                     _ => {
@@ -2393,6 +2399,9 @@ fn analyze_psb_core(
                 }
             }
 
+            if ret_saw_empty && !ret_rp.is_empty() {
+                ret_rp = RootParamSet::UNKNOWN;
+            }
             if func_ret_taints[idx] != ret_taint {
                 func_ret_taints[idx] = ret_taint;
                 ret_taint_changed = true;

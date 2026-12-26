@@ -4992,7 +4992,58 @@ fn mutating_psb_root_param_dataflow_covers_all_cases() {
         );
     }
 
-    // 11. Defaults fail closed to `(0, true)`.
+    // 11. Multi-return helper returning root param 2 on one arm and a non-zero constant (`u64`)
+    //     on another arm poisons return provenance to `RootParamSet::UNKNOWN`.
+    {
+        let mut next = 100u32;
+        let mut body = vec![
+            // Type 94: () -> u64; Type 93: u64 = 1 (non-zero constant)
+            spv_inst(33, &[94, 5]),
+            spv_inst(43, &[5, 93, 1, 0]),
+            // Helper fn 60: () -> u64
+            spv_inst(54, &[5, 60, 0, 94]),
+            spv_inst(248, &[61]),
+        ];
+        let cond = 62;
+        let bb_t = 63;
+        let bb_f = 64;
+        body.push(spv_inst(170, &[9, cond, 15, 16]));
+        body.push(spv_inst(250, &[cond, bb_t, bb_f]));
+        body.push(spv_inst(248, &[bb_t]));
+        let (vsharp, _, _) = emit_vsharp(&mut body, &mut next, 2);
+        let lo = next;
+        let hi = next + 1;
+        let lo64 = next + 2;
+        let hi64 = next + 3;
+        let hi_shl = next + 4;
+        let base64 = next + 5;
+        next += 6;
+        body.push(spv_inst(81, &[2, lo, vsharp, 0]));
+        body.push(spv_inst(81, &[2, hi, vsharp, 1]));
+        body.push(spv_inst(113, &[5, lo64, lo]));
+        body.push(spv_inst(113, &[5, hi64, hi]));
+        body.push(spv_inst(196, &[5, hi_shl, hi64, 30]));
+        body.push(spv_inst(197, &[5, base64, lo64, hi_shl]));
+        body.push(spv_inst(254, &[base64])); // arm 1: root param 2
+        body.push(spv_inst(248, &[bb_f]));
+        body.push(spv_inst(254, &[93])); // arm 2: non-zero constant (EMPTY!)
+        body.push(spv_inst(56, &[]));
+        // Entry main: call helper 60, bitcast, store.
+        body.push(spv_inst(54, &[98, 1, 0, 97]));
+        body.push(spv_inst(248, &[next]));
+        let res = next + 1;
+        let p = next + 2;
+        body.push(spv_inst(57, &[5, res, 60]));
+        body.push(spv_inst(124, &[8, p, res]));
+        body.push(spv_inst(62, &[p, 15, 2, 4]));
+        body.push(spv_inst(253, &[]));
+        body.push(spv_inst(56, &[]));
+        let spv = build_module(5, body);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&roots));
+        assert!(meta.mutating_unknown_root);
+    }
+
+    // 12. Defaults fail closed to `(0, true)`.
     assert_eq!(ComputeSpirvMeta::default().mutating_root_param_mask, 0);
     assert!(ComputeSpirvMeta::default().mutating_unknown_root);
     assert_eq!(GraphicsSpirvMeta::default().mutating_root_param_mask, 0);

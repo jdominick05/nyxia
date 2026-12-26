@@ -5,6 +5,7 @@ mod state;
 
 #[cfg(test)]
 pub(in crate::cmdlist) use state::derive_attachmentless_render_area;
+pub(in crate::cmdlist) use state::resolve_and_patch_psb_skip_extents;
 
 use crate::heap::{CpuDescriptorSlot, HeapEntry};
 use crate::host_handle::{OwnedComputePipeline, OwnedDescriptorHeap, OwnedRootSignature};
@@ -478,12 +479,16 @@ fn scan_table_slot_summary(
     (empty, buffer, tex, storage_tex, sampler, first_tex_slot)
 }
 
-/// Bind-time snapshot of a root descriptor's guest allocation/mapping extent provenance for
-/// address-redacted diagnostic skip attribution.
+/// Strictly internal bind-time metadata used to classify a root descriptor's guest
+/// allocation/mapping extent ONLY at guarded PSB skip-capture time (outside the `rec` mutex).
+///
+/// Never serialized, traced, or logged. `guest_va` is populated (`!= 0`) only for unclamped UMA
+/// descriptors (`is_unclamped_uma == true`); placed descriptors carry `placed_rem_src` only, and
+/// ordinary committed buffers store `None`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct GuestExtentSnapshot {
-    pub(super) source: &'static str,
-    pub(super) remaining_bytes: Option<u64>,
+pub(super) struct GuestExtentBindMeta {
+    pub(super) guest_va: u64,
+    pub(super) placed_rem_src: Option<(u64, bool)>,
 }
 
 #[derive(Default)]
@@ -496,12 +501,12 @@ pub(super) struct PhaseRootState {
     /// binding an unavailable PSO (`clear_all` / `pso_params = None`).
     pub(super) pso_params: Option<Arc<Vec<RootParamMeta>>>,
     pub(super) constants: HashMap<u32, Vec<u32>>,
-    /// Bound root descriptor entries `(host_address, size, optional_buffer_id, guest_extent)`
+    /// Bound root descriptor entries `(host_address, size, optional_buffer_id, extent_meta)`
     /// keyed by root parameter index.
     ///
-    /// The `Option<BufferId>` and `Option<GuestExtentSnapshot>` are snapshotted at bind time for
-    /// diagnostic attribution only; never stores raw guest VAs.
-    pub(super) descriptors: HashMap<u32, (u64, u64, Option<BufferId>, Option<GuestExtentSnapshot>)>,
+    /// The `Option<BufferId>` and `Option<GuestExtentBindMeta>` are strictly internal snapshots
+    /// for diagnostic attribution at skip-capture time; raw guest VAs are never serialized.
+    pub(super) descriptors: HashMap<u32, (u64, u64, Option<BufferId>, Option<GuestExtentBindMeta>)>,
     /// Bound root descriptor parameter indices whose recorded span came from an unclamped UMA
     /// auto-import / `GuestVaSync` slab (`is_uma_slab && placed_rem.is_none()` at bind time).
     pub(super) unclamped_uma_descriptors: HashSet<u32>,
@@ -526,8 +531,9 @@ impl PhaseRootState {
     }
 
     /// Record a bound root descriptor `(address, size)` together with its snapshotted UMA
-    /// provenance (`is_unclamped_uma`), optional backing [`BufferId`], and optional guest extent
-    /// snapshot, replacing any prior binding on `param`.
+    /// provenance (`is_unclamped_uma`), optional backing [`BufferId`], and optional internal
+    /// extent metadata (used only at guarded PSB skip-capture time), replacing any prior binding
+    /// on `param`.
     pub(super) fn set_descriptor(
         &mut self,
         param: u32,
@@ -535,10 +541,10 @@ impl PhaseRootState {
         size: u64,
         is_unclamped_uma: bool,
         buffer_id: Option<BufferId>,
-        guest_extent: Option<GuestExtentSnapshot>,
+        extent_meta: Option<GuestExtentBindMeta>,
     ) {
         self.descriptors
-            .insert(param, (address, size, buffer_id, guest_extent));
+            .insert(param, (address, size, buffer_id, extent_meta));
         if is_unclamped_uma {
             self.unclamped_uma_descriptors.insert(param);
         } else {

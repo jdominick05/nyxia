@@ -1689,83 +1689,81 @@ fn sparse_alias_remaining_and_guest_extent_precedence_and_gate_unchanged() {
         rec.compute_pso_mutating_unknown_root = false;
     }
 
-    // Ordinary committed buffer must NOT invoke virtual_allocation_query.
+    // Ordinary committed buffer, backing-alias placed buffer, and unclamped UMA buffer binds must
+    // ALL perform ZERO `virtual_allocation_query` calls when frame inspection is not capturing.
     unsafe {
         cmd_set_compute_root_constant_buffer_view(cl.as_void_ptr(), 0, committed_va);
-    }
-    assert_eq!(query_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
-
-    // Backing-alias placed leg -> "sparse_alias", 4096 - 256.
-    unsafe {
         cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 1, alias_dest + 256);
-    }
-    // Unclamped UMA with direct sparse alias run -> "sparse_alias", 16384 - 512.
-    unsafe {
         cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 2, sparse_dest + 512);
     }
+    assert_eq!(query_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
     {
         let rec = cl.state.recording.lock().unwrap();
         assert_eq!(rec.compute_root.descriptors.get(&0).unwrap().3, None);
         let e1 = rec.compute_root.descriptors.get(&1).unwrap().3.unwrap();
-        assert_eq!(e1.source, "sparse_alias");
-        assert_eq!(e1.remaining_bytes, Some(4096 - 256));
+        assert_eq!(e1.placed_rem_src, Some((4096 - 256, true)));
+        assert_eq!(e1.guest_va, 0);
         let e2 = rec.compute_root.descriptors.get(&2).unwrap().3.unwrap();
-        assert_eq!(e2.source, "sparse_alias");
-        assert_eq!(e2.remaining_bytes, Some(16384 - 512));
+        assert_eq!(e2.placed_rem_src, None);
+        assert_eq!(e2.guest_va, sparse_dest + 512);
     }
 
-    // virtual_region, virtual_alloc, unknown.
-    unsafe {
-        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 2, region_va + 512);
-    }
-    assert_eq!(
-        cl.state
-            .recording
-            .lock()
-            .unwrap()
-            .compute_root
-            .descriptors
-            .get(&2)
-            .unwrap()
-            .3
-            .map(|e| (e.source, e.remaining_bytes)),
-        Some(("virtual_region", Some(32 * 1024 - 512)))
-    );
-    unsafe {
-        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 2, alloc_only_va + 256);
-    }
-    assert_eq!(
-        cl.state
-            .recording
-            .lock()
-            .unwrap()
-            .compute_root
-            .descriptors
-            .get(&2)
-            .unwrap()
-            .3
-            .map(|e| (e.source, e.remaining_bytes)),
-        Some(("virtual_alloc", Some(64 * 1024 - 256)))
-    );
-    unsafe {
-        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 2, unknown_va + 256);
-    }
-    assert_eq!(
-        cl.state
-            .recording
-            .lock()
-            .unwrap()
-            .compute_root
-            .descriptors
-            .get(&2)
-            .unwrap()
-            .3
-            .map(|e| (e.source, e.remaining_bytes)),
-        Some(("unknown", None))
-    );
+    // 3. Emit skip events while capturing and resolve unclamped UMA extents OUTSIDE `rec`:
+    //    sparse_alias, virtual_region, virtual_alloc, unknown; verify >16-bit mask truncation
+    //    forces mutating_unknown_root = true; verify `xbox_compute_psb_bitcast_skip_reason` is
+    //    completely unchanged.
+    let resolve_skip_for_va = |va: u64| -> (Option<&'static str>, Option<u64>) {
+        let before = query_calls.load(std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 2, va);
+        }
+        assert_eq!(
+            query_calls.load(std::sync::atomic::Ordering::Relaxed),
+            before
+        );
+        let mut out = (None, None);
+        crate::frame_inspect::with_capturing_phase_for_test(|| {
+            let mut rec = cl.state.recording.lock().unwrap();
+            let pending = rec.record_frame_inspect_skip(
+                "unbounded_psb_bitcast_dispatches",
+                Some(99),
+                "guarded_mutating_psb_unclamped_uma",
+            );
+            drop(rec);
+            if let Some((ev_idx, probes)) = pending {
+                crate::cmdlist::recording::resolve_and_patch_psb_skip_extents(&cl, ev_idx, &probes);
+            }
+            let rec = cl.state.recording.lock().unwrap();
+            let ev = rec.local_skip_events.last().expect("skip event");
+            out = (
+                ev.bound_root_buffers[2].guest_extent_source,
+                ev.bound_root_buffers[2].guest_extent_remaining_bytes,
+            );
+        });
+        out
+    };
 
-    // 3. Emit skip event: verify truncation at 16 forces mutating_unknown_root = true, and
-    //    `xbox_psb_bitcast_skip_reason` is completely unaffected by the new provenance fields.
+    assert_eq!(
+        resolve_skip_for_va(sparse_dest + 512),
+        (Some("sparse_alias"), Some(16384 - 512))
+    );
+    assert_eq!(query_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(
+        resolve_skip_for_va(region_va + 512),
+        (Some("virtual_region"), Some(32 * 1024 - 512))
+    );
+    assert_eq!(query_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(
+        resolve_skip_for_va(alloc_only_va + 256),
+        (Some("virtual_alloc"), Some(64 * 1024 - 256))
+    );
+    assert_eq!(query_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(
+        resolve_skip_for_va(unknown_va + 256),
+        (Some("unknown"), None)
+    );
+    assert_eq!(query_calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+
     crate::frame_inspect::with_capturing_phase_for_test(|| {
         let mut rec = cl.state.recording.lock().unwrap();
         rec.is_xbox = true;
@@ -1785,7 +1783,7 @@ fn sparse_alias_remaining_and_guest_extent_precedence_and_gate_unchanged() {
         rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
         assert_eq!(rec.xbox_compute_psb_bitcast_skip_reason(), None);
         rec.is_xbox = true;
-        rec.record_frame_inspect_skip(
+        let _ = rec.record_frame_inspect_skip(
             "unbounded_psb_bitcast_dispatches",
             Some(99),
             "guarded_mutating_psb_unclamped_uma",
@@ -1796,6 +1794,15 @@ fn sparse_alias_remaining_and_guest_extent_precedence_and_gate_unchanged() {
             crate::frame_inspect::MAX_SKIP_MUTATING_ROOT_PARAMS
         );
         assert!(ev.mutating_unknown_root);
+        assert_eq!(ev.bound_root_buffers[0].guest_extent_source, None);
+        assert_eq!(
+            ev.bound_root_buffers[1].guest_extent_source,
+            Some("sparse_alias")
+        );
+        assert_eq!(
+            ev.bound_root_buffers[1].guest_extent_remaining_bytes,
+            Some(4096 - 256)
+        );
         assert_eq!(
             ev.bound_root_buffers[2].guest_extent_source,
             Some("unknown")

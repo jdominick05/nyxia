@@ -375,11 +375,17 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
             u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
             u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
         );
-        if crate::frame_inspect::is_capturing() {
+        let pending_extents = if crate::frame_inspect::is_capturing() {
             let ord = rec
                 .bound_graphics_variant
                 .and_then(|id| crate::frame_inspect::lookup_graphics_pso_ordinal(&obj.state.host, id));
-            rec.record_frame_inspect_skip("unbounded_psb_bitcast_draws", ord, reason);
+            rec.record_frame_inspect_skip("unbounded_psb_bitcast_draws", ord, reason)
+        } else {
+            None
+        };
+        drop(rec);
+        if let Some((ev_idx, probes)) = pending_extents {
+            super::recording::resolve_and_patch_psb_skip_extents(obj, ev_idx, &probes);
         }
         return;
     }
@@ -552,11 +558,17 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
             u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
             u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
         );
-        if crate::frame_inspect::is_capturing() {
+        let pending_extents = if crate::frame_inspect::is_capturing() {
             let ord = rec
                 .bound_graphics_variant
                 .and_then(|id| crate::frame_inspect::lookup_graphics_pso_ordinal(&obj.state.host, id));
-            rec.record_frame_inspect_skip("unbounded_psb_bitcast_draws", ord, reason);
+            rec.record_frame_inspect_skip("unbounded_psb_bitcast_draws", ord, reason)
+        } else {
+            None
+        };
+        drop(rec);
+        if let Some((ev_idx, probes)) = pending_extents {
+            super::recording::resolve_and_patch_psb_skip_extents(obj, ev_idx, &probes);
         }
         return;
     }
@@ -777,7 +789,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
             u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
             u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
         );
-        if crate::frame_inspect::is_capturing() {
+        let pending_extents = if crate::frame_inspect::is_capturing() {
             let ord = rec.compute_pso.as_ref().and_then(|p| {
                 crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
             });
@@ -786,7 +798,13 @@ pub(super) unsafe fn cmd_dispatch_inner(
                 ord,
                 reason,
                 [gx, gy, gz],
-            );
+            )
+        } else {
+            None
+        };
+        drop(rec);
+        if let Some((ev_idx, probes)) = pending_extents {
+            super::recording::resolve_and_patch_psb_skip_extents(obj, ev_idx, &probes);
         }
         return;
     }

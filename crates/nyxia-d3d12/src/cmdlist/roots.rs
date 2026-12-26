@@ -631,70 +631,33 @@ impl RootDescriptorKind {
 /// (whole-call no-op). When a live placed buffer covers `gpu_va`, the stored span is clamped to
 /// that placed buffer's remaining logical bytes (`logical_size - offset`); otherwise the
 /// underlying slab or buffer remainder is preserved.
-/// Classify guest allocation/mapping extent provenance for diagnostic skip attribution.
+/// Capture zero-cost internal bind-time metadata for guest extent attribution on guarded PSB skips.
 ///
-/// Mirrors the clamp precedence without exposing raw addresses:
-/// - direct `resolve_placed_remaining_with_source` hit -> `"placed"` (zero extra queries)
-/// - backing-alias leg of `resolve_placed_remaining_with_source` -> `"sparse_alias"`
-/// - non-UMA committed buffer (`!is_unclamped_uma`) -> `None` (zero extra queries)
-/// - unclamped UMA: `resolve_sparse_alias_remaining` (`"sparse_alias"`)
-///   > `virtual_allocation_query` `region_size` (`"virtual_region"`)
-///   > `virtual_allocation_query` `allocation_size` (`"virtual_alloc"`)
-///   > `"unknown"`.
-fn classify_guest_extent(
-    obj: &ID3D12GraphicsCommandList,
+/// Performs NO `resolve_sparse_alias_remaining`, `virtual_allocation_query`, or capture-state
+/// checks on the bind hot path:
+/// - direct or backing-alias `placed_rem_src` -> carries `placed_rem_src` only (`guest_va = 0`)
+/// - ordinary committed buffer (`!is_unclamped_uma`) -> `None`
+/// - unclamped UMA (`is_unclamped_uma`) -> stores `gpu_va` for lazy classification ONLY at
+///   guarded PSB skip-capture time outside the `rec` mutex.
+#[inline]
+fn capture_guest_extent_meta(
     gpu_va: u64,
     placed_rem_src: Option<(u64, bool)>,
     is_unclamped_uma: bool,
-) -> Option<super::recording::GuestExtentSnapshot> {
-    if let Some((rem, via_alias)) = placed_rem_src {
-        return Some(super::recording::GuestExtentSnapshot {
-            source: if via_alias { "sparse_alias" } else { "placed" },
-            remaining_bytes: Some(rem),
-        });
+) -> Option<super::recording::GuestExtentBindMeta> {
+    if placed_rem_src.is_some() {
+        Some(super::recording::GuestExtentBindMeta {
+            guest_va: 0,
+            placed_rem_src,
+        })
+    } else if is_unclamped_uma {
+        Some(super::recording::GuestExtentBindMeta {
+            guest_va: gpu_va,
+            placed_rem_src: None,
+        })
+    } else {
+        None
     }
-    if !is_unclamped_uma {
-        return None;
-    }
-    if let Some(rem) = obj
-        .state
-        .buffer_addrs
-        .resolve_sparse_alias_remaining(gpu_va)
-    {
-        return Some(super::recording::GuestExtentSnapshot {
-            source: "sparse_alias",
-            remaining_bytes: Some(rem),
-        });
-    }
-    if let Some(query) = obj.state.virtual_allocation_query()
-        && let Ok(addr) = usize::try_from(gpu_va)
-        && let Some(alloc) = query(addr)
-    {
-        if alloc.region_size > 0
-            && let Some(region_end) = alloc.region_base.checked_add(alloc.region_size)
-            && addr >= alloc.region_base
-            && addr < region_end
-        {
-            return Some(super::recording::GuestExtentSnapshot {
-                source: "virtual_region",
-                remaining_bytes: Some((region_end - addr) as u64),
-            });
-        }
-        if alloc.allocation_size > 0
-            && let Some(alloc_end) = alloc.allocation_base.checked_add(alloc.allocation_size)
-            && addr >= alloc.allocation_base
-            && addr < alloc_end
-        {
-            return Some(super::recording::GuestExtentSnapshot {
-                source: "virtual_alloc",
-                remaining_bytes: Some((alloc_end - addr) as u64),
-            });
-        }
-    }
-    Some(super::recording::GuestExtentSnapshot {
-        source: "unknown",
-        remaining_bytes: None,
-    })
 }
 
 fn record_root_descriptor(
@@ -731,17 +694,17 @@ fn record_root_descriptor(
     if !kind.matches(meta) {
         return;
     }
-    let (addr, size, is_unclamped_uma, buffer_id, guest_extent) =
+    let (addr, size, is_unclamped_uma, buffer_id, extent_meta) =
         if let Some((buf_id, host_addr, rem, is_uma_slab)) = translated_covering {
             let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
             let is_unclamped_uma = is_uma_slab && placed_rem.is_none();
-            let guest_extent = classify_guest_extent(obj, gpu_va, placed_rem_src, is_unclamped_uma);
+            let extent_meta = capture_guest_extent_meta(gpu_va, placed_rem_src, is_unclamped_uma);
             (
                 host_addr,
                 bounded,
                 is_unclamped_uma,
                 Some(buf_id),
-                guest_extent,
+                extent_meta,
             )
         } else if obj.state.is_xbox {
             drop(rec);
@@ -790,15 +753,15 @@ fn record_root_descriptor(
             if !kind.matches(meta) {
                 return;
             }
-            let guest_extent =
-                classify_guest_extent(obj, gpu_va, placed_rem_after_src, is_unclamped_uma);
+            let extent_meta =
+                capture_guest_extent_meta(gpu_va, placed_rem_after_src, is_unclamped_uma);
             phase.set_descriptor(
                 param_index,
                 host_addr,
                 bounded,
                 is_unclamped_uma,
                 Some(buf_id),
-                guest_extent,
+                extent_meta,
             );
             rec.ensure_recording_epoch();
             return;
@@ -815,8 +778,8 @@ fn record_root_descriptor(
             };
             let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
             let is_unclamped_uma = is_uma_slab && placed_rem.is_none();
-            let guest_extent = classify_guest_extent(obj, gpu_va, placed_rem_src, is_unclamped_uma);
-            (host_addr, bounded, is_unclamped_uma, buf_id, guest_extent)
+            let extent_meta = capture_guest_extent_meta(gpu_va, placed_rem_src, is_unclamped_uma);
+            (host_addr, bounded, is_unclamped_uma, buf_id, extent_meta)
         };
     phase.set_descriptor(
         param_index,
@@ -824,7 +787,7 @@ fn record_root_descriptor(
         size,
         is_unclamped_uma,
         buffer_id,
-        guest_extent,
+        extent_meta,
     );
     rec.ensure_recording_epoch();
 }
