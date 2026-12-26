@@ -193,7 +193,8 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// Cumulative GPU-only shadow buffer bytes allocated (`#1015`).
     #[serde(default)]
     pub(crate) diag_shadow_bytes_allocated: u64,
-    /// Number of shadow slab refreshes triggered by metadata/generation change (`#1015`).
+    /// Number of one-way guest -> shadow fills/refreshes performed (`1` on initial creation,
+    /// incremented on metadata/generation refresh, `#1015`).
     #[serde(default)]
     pub(crate) diag_shadow_refreshes: u64,
     /// Out-of-span writes detected strictly in synthetic bounded canary verification (`#1015`).

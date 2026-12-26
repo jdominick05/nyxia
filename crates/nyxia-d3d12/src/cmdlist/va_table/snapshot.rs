@@ -572,11 +572,9 @@ pub fn build_va_table_snapshot_with_overrides(
         } else {
             0
         };
-        if let Some(ov) = shadow_overrides.and_then(|map| map.get(id))
-            && ov.guest_base == *base
-            && ov.slab_size == *size
-            && ov.slab_generation == *seq
-        {
+        // Match overrides by slab `BufferId` so EVERY guest VA alias of the shadowed slab
+        // redirects consistently to the shadow chunk BDA(s), not only the newest registration.
+        if let Some(ov) = shadow_overrides.and_then(|map| map.get(id)) {
             let multi_chunk = ov.chunks.len() > 1;
             let mut eff_total = 0u64;
             for (chunk_idx, &(chunk_off, chunk_len, shadow_bda)) in ov.chunks.iter().enumerate() {

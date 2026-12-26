@@ -59,7 +59,8 @@ pub struct GpuExecutionMilestones {
     pub diag_shadow_slabs_created: AtomicU64,
     /// Cumulative GPU-only shadow buffer bytes allocated across created/refreshed slabs (`#1015`).
     pub diag_shadow_bytes_allocated: AtomicU64,
-    /// Number of shadow slab replacements/refreshes triggered by metadata/generation change (`#1015`).
+    /// Number of one-way guest -> shadow fills/refreshes performed (`1` on initial creation,
+    /// incremented on metadata/generation refresh, `#1015`).
     pub diag_shadow_refreshes: AtomicU64,
     /// Out-of-span writes detected strictly in synthetic bounded canary verification (`#1015`).
     pub diag_shadow_overshoot_writes: AtomicU64,

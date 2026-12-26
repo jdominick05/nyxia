@@ -97,6 +97,10 @@ pub(crate) enum ReplayOp {
     SetVaTableRootConstants {
         parameter: u32,
     },
+    EnsureShadowInitialFill {
+        slab_id: BufferId,
+        entry_id: u64,
+    },
     SetRootDescriptor(RootDescriptor),
     SetDescriptorTable {
         parameter: u32,
@@ -149,6 +153,7 @@ impl ReplayOp {
             ReplayOp::SetRootConstants { .. } | ReplayOp::SetVaTableRootConstants { .. } => {
                 "SetRootConstants"
             }
+            ReplayOp::EnsureShadowInitialFill { .. } => "EnsureShadowInitialFill",
             ReplayOp::SetRootDescriptor(_) => "SetRootDescriptor",
             ReplayOp::SetDescriptorTable { .. } => "SetDescriptorTable",
             ReplayOp::SetViewports(_) => "RSSetViewports",
@@ -220,6 +225,7 @@ impl ReplayOp {
                 host.set_root_constants(cmd, RootConstants::new(*parameter, data))
             }
             ReplayOp::SetVaTableRootConstants { .. } => Err(GpuError::InvalidHandle),
+            ReplayOp::EnsureShadowInitialFill { .. } => Ok(()),
             ReplayOp::SetRootDescriptor(desc) => host.set_root_descriptor(cmd, *desc),
             ReplayOp::SetDescriptorTable { parameter, ranges } => {
                 host.set_descriptor_table(cmd, DescriptorTable::new(*parameter, ranges))
@@ -642,13 +648,21 @@ impl PhaseRootState {
             } else {
                 (address, size)
             };
-            let desc = RootDescriptor {
+            let live_desc = RootDescriptor {
                 parameter: param,
                 address: eff_addr,
                 size: eff_size,
             };
-            match host.set_root_descriptor(cmd, desc) {
-                Ok(()) => replay_ops.push(ReplayOp::SetRootDescriptor(desc)),
+            // Always retain the original (pre-redirect) descriptor in `replay_ops` so replaying
+            // after shadow refresh/eviction resolves against the live shadow state instead of a
+            // baked-in retired chunk BDA (`#1015`).
+            let replay_desc = RootDescriptor {
+                parameter: param,
+                address,
+                size,
+            };
+            match host.set_root_descriptor(cmd, live_desc) {
+                Ok(()) => replay_ops.push(ReplayOp::SetRootDescriptor(replay_desc)),
                 Err(e) => {
                     crate::trace::trace_cmdlist_root_flush_err(
                         phase_name,

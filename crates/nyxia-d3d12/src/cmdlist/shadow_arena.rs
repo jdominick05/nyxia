@@ -48,8 +48,10 @@ pub struct ShadowChunk {
 }
 
 /// Retained device-scoped shadow entry for one host-imported UMA slab `BufferId`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ShadowArenaEntry {
+    /// Monotonic identifier unique to this created/refreshed shadow generation.
+    pub entry_id: u64,
     /// Backing guest slab host `BufferId`.
     pub slab_id: BufferId,
     /// Guest virtual base address of the slab at creation time.
@@ -64,6 +66,10 @@ pub struct ShadowArenaEntry {
     pub chunks: Vec<ShadowChunk>,
     /// Total shadowed byte length (`sum(chunk.size)`).
     pub total_bytes: u64,
+    /// Guards one-time creation `copy_buffer` emission when the first submit is forced through
+    /// replay materialization (e.g., watched-frame capture). Once `true`, subsequent replays never
+    /// re-emit the initial fill and never overwrite GPU-written shadow contents.
+    replay_filled: AtomicBool,
 }
 
 /// Error returned when resolving a root descriptor against [`ShadowArenaOwner`].
@@ -234,6 +240,53 @@ struct ShadowArenaState {
     retired_for_drop: bool,
 }
 
+/// Record one-way creation-time `copy_buffer` fills (`guest slab -> shadow chunks`) followed by
+/// a compute visibility barrier onto `cmd`.
+///
+/// Returns `(recorded_any_copy, result)`. Callers must retire chunks via `DeferredBufferReaper`
+/// whenever `recorded_any_copy` is `true` and `result` is `Err(_)`.
+fn record_shadow_initial_fill_and_barrier(
+    host: &dyn HostGpu,
+    slab_id: BufferId,
+    chunks: &[ShadowChunk],
+    cmd: CommandListId,
+) -> (bool, GpuResult<()>) {
+    let mut recorded_any = false;
+    for chunk in chunks {
+        let copy = BufferCopy::new(
+            BufferRange::new(slab_id, chunk.offset, chunk.size),
+            chunk.buffer_id,
+            0,
+        );
+        if let Err(err) = host.copy_buffer(cmd, &copy) {
+            return (recorded_any, Err(err));
+        }
+        recorded_any = true;
+    }
+    let barrier_res = if host.features().global_barriers {
+        let gb = GlobalBarrier {
+            before: SyncStages::COPY,
+            before_access: MemoryAccess::COPY_WRITE,
+            after: SyncStages::COMPUTE_SHADING,
+            after_access: MemoryAccess::SHADER_READ.union(MemoryAccess::SHADER_WRITE),
+        };
+        host.global_barriers(cmd, &[gb])
+    } else {
+        let barriers: Vec<Barrier> = chunks
+            .iter()
+            .map(|c| {
+                Barrier::buffer(
+                    c.buffer_id,
+                    ResourceState::CopyDest,
+                    ResourceState::UnorderedAccess,
+                )
+            })
+            .collect();
+        host.barriers(cmd, &barriers)
+    };
+    (recorded_any, barrier_res)
+}
+
 /// Device-scoped owner for retained GPU-only shadow arenas (`#1015`).
 pub struct ShadowArenaOwner {
     host: Arc<dyn HostGpu>,
@@ -241,6 +294,8 @@ pub struct ShadowArenaOwner {
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
     /// Monotonic generation bumped on every shadow creation, replacement, eviction, or teardown.
     generation: AtomicU64,
+    /// Monotonic unique ID assigned to each newly created/refreshed [`ShadowArenaEntry`].
+    next_entry_id: AtomicU64,
     /// Lock-free fast-path indicator (`false` while no shadow entries exist).
     has_shadows: AtomicBool,
     state: Mutex<ShadowArenaState>,
@@ -260,6 +315,7 @@ impl ShadowArenaOwner {
             buffer_addrs,
             deferred_buffer_reaper,
             generation: AtomicU64::new(0),
+            next_entry_id: AtomicU64::new(1),
             has_shadows: AtomicBool::new(false),
             state: Mutex::new(ShadowArenaState::default()),
         }
@@ -474,23 +530,13 @@ impl ShadowArenaOwner {
             offset += chunk_len;
         }
 
-        // One-way creation-time initial fill (`guest slab -> shadow chunk`), never pushed to
-        // `replay_ops` so resubmitting a closed command list cannot clobber later shadow writes.
-        let mut recorded_any = false;
-        let mut fill_err: Option<GpuError> = None;
-        for chunk in &chunks {
-            let copy = BufferCopy::new(
-                BufferRange::new(slab_id, chunk.offset, chunk.size),
-                chunk.buffer_id,
-                0,
-            );
-            if let Err(err) = self.host.copy_buffer(cmd, &copy) {
-                fill_err = Some(err);
-                break;
-            }
-            recorded_any = true;
-        }
-        if let Some(err) = fill_err {
+        // One-way creation-time initial fill (`guest slab -> shadow chunk`), paired with a
+        // `ReplayOp::EnsureShadowInitialFill` guard so a first submit forced through replay
+        // materialization (e.g., watched-frame capture) still fills once, while subsequent
+        // resubmissions never overwrite GPU-written shadow contents.
+        let (recorded_any, fill_res) =
+            record_shadow_initial_fill_and_barrier(&*self.host, slab_id, &chunks, cmd);
+        if let Err(err) = fill_res {
             if recorded_any {
                 for c in chunks {
                     self.deferred_buffer_reaper
@@ -504,36 +550,9 @@ impl ShadowArenaOwner {
             return Err(err);
         }
 
-        let barrier_res = if self.host.features().global_barriers {
-            let gb = GlobalBarrier {
-                before: SyncStages::COPY,
-                before_access: MemoryAccess::COPY_WRITE,
-                after: SyncStages::COMPUTE_SHADING,
-                after_access: MemoryAccess::SHADER_READ.union(MemoryAccess::SHADER_WRITE),
-            };
-            self.host.global_barriers(cmd, &[gb])
-        } else {
-            let barriers: Vec<Barrier> = chunks
-                .iter()
-                .map(|c| {
-                    Barrier::buffer(
-                        c.buffer_id,
-                        ResourceState::CopyDest,
-                        ResourceState::UnorderedAccess,
-                    )
-                })
-                .collect();
-            self.host.barriers(cmd, &barriers)
-        };
-        if let Err(err) = barrier_res {
-            for c in chunks {
-                self.deferred_buffer_reaper
-                    .retire_buffer(&*self.host, c.buffer_id, c.size);
-            }
-            return Err(err);
-        }
-
+        let entry_id = self.next_entry_id.fetch_add(1, Ordering::Relaxed);
         let new_entry = Arc::new(ShadowArenaEntry {
+            entry_id,
             slab_id,
             guest_base: raw.base,
             slab_size: raw.size,
@@ -541,6 +560,7 @@ impl ShadowArenaOwner {
             slab_host_bda,
             chunks,
             total_bytes: eff_size,
+            replay_filled: AtomicBool::new(false),
         });
 
         let mut to_retire: Vec<(BufferId, u64)> = Vec::new();
@@ -584,15 +604,46 @@ impl ShadowArenaOwner {
         };
         if installed {
             crate::trace::record_diag_shadow_slab_created(entry.total_bytes);
-            if outcome_refreshed {
-                crate::trace::record_diag_shadow_refresh();
-            }
+            // Count every one-way guest -> shadow fill (1 on initial creation, incremented on
+            // each metadata/generation refresh).
+            crate::trace::record_diag_shadow_refresh();
         }
         Ok(ShadowArenaEnsureOutcome {
             created_new: outcome_created,
             refreshed: outcome_refreshed,
             entry,
         })
+    }
+
+    /// Emit the one-way creation fill onto a replay-materialized command list `cmd` strictly once
+    /// for `(slab_id, entry_id)` (used when the first submit is forced through replay
+    /// materialization, e.g., watched-frame capture). Subsequent replays and stale/evicted entry
+    /// IDs are guaranteed no-ops so GPU-written shadow contents are never overwritten.
+    pub fn try_record_initial_fill_on_replay(
+        &self,
+        cmd: CommandListId,
+        slab_id: BufferId,
+        entry_id: u64,
+    ) -> GpuResult<()> {
+        let Some(entry) = self.get(slab_id) else {
+            return Ok(());
+        };
+        if entry.entry_id != entry_id {
+            return Ok(());
+        }
+        if entry
+            .replay_filled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let (recorded_any, res) =
+            record_shadow_initial_fill_and_barrier(&*self.host, slab_id, &entry.chunks, cmd);
+        if res.is_err() && !recorded_any {
+            entry.replay_filled.store(false, Ordering::Release);
+        }
+        res
     }
 
     /// Evict the shadow entry for `slab_id` (if present), bump the generation counter so VA tables

@@ -342,23 +342,31 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
             };
             // Drop `rec` strictly before allocating shadow buffers and recording initial fills.
             drop(rec);
+            let mut created_fills: Vec<(gantry_host_api::BufferId, u64)> = Vec::new();
             for slab_id in slab_ids {
-                if sa.ensure_shadow_on_cmd(cmd, slab_id).is_err() {
-                    let rec = obj
-                        .state
-                        .recording
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    crate::trace::record_diag_psb_uma_rejected_unknown();
-                    record_compute_psb_skip(
-                        obj,
-                        rec,
-                        "guarded_mutating_psb_unclamped_uma",
-                        gx,
-                        gy,
-                        gz,
-                    );
-                    return None;
+                match sa.ensure_shadow_on_cmd(cmd, slab_id) {
+                    Ok(outcome) => {
+                        if outcome.created_new {
+                            created_fills.push((slab_id, outcome.entry.entry_id));
+                        }
+                    }
+                    Err(_) => {
+                        let rec = obj
+                            .state
+                            .recording
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        crate::trace::record_diag_psb_uma_rejected_unknown();
+                        record_compute_psb_skip(
+                            obj,
+                            rec,
+                            "guarded_mutating_psb_unclamped_uma",
+                            gx,
+                            gy,
+                            gz,
+                        );
+                        return None;
+                    }
                 }
             }
             let mut rec = obj
@@ -370,6 +378,9 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 crate::trace::record_compute_dispatch_rejected();
                 crate::trace::trace_cmdlist_dispatch_rejected("closed");
                 return None;
+            }
+            for (slab_id, entry_id) in created_fills {
+                rec.push_replay_op(ReplayOp::EnsureShadowInitialFill { slab_id, entry_id });
             }
             if rec.compute_pso.is_none() {
                 crate::trace::record_compute_dispatch_rejected();

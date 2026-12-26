@@ -512,6 +512,7 @@ fn shadow_arena_all_readers_root_va_table_and_replay_redirection() {
         None,
         Some(shadow_arena.as_ref()),
         true,
+        false,
     )
     .expect("replay ok");
     host.destroy_command_list(replay_cl);
@@ -790,7 +791,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
     let delta_refresh =
         crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before_refresh);
     assert_eq!(delta_refresh.diag_shadow_slabs_created, 2);
-    assert_eq!(delta_refresh.diag_shadow_refreshes, 1);
+    assert_eq!(delta_refresh.diag_shadow_refreshes, 2);
     assert_eq!(delta_refresh.diag_shadow_bytes_allocated, slab_size * 2);
 }
 
@@ -820,4 +821,508 @@ fn shadow_arena_synthetic_canary_detects_overshoot_only_outside_intended_span() 
 
     let after_bad = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
     assert_eq!(after_bad.diag_shadow_overshoot_writes, 1);
+}
+
+#[test]
+fn shadow_arena_slot_73_create_command_list_x_attaches_and_admits() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let test_host = Arc::new(ReplayTestHost::new());
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    let dev = crate::device::create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        crate::device::DeviceOrigin::Xbox,
+    );
+    dev.state
+        .rt_control
+        .set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+
+    let desc_words: [u32; 4] = [D3D12_COMMAND_LIST_TYPE_DIRECT, 0, 0, 0];
+    let dummy_alloc: usize = 0x1000;
+    let mut cl_raw: *mut c_void = std::ptr::null_mut();
+    type Slot73Fn = unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *const crate::com::GUID,
+        *mut *mut c_void,
+    ) -> crate::com::HRESULT;
+    let create_hr = unsafe {
+        let slot73_ptr = *(dev.vtbl as *const usize).add(73);
+        let slot73: Slot73Fn = std::mem::transmute(slot73_ptr);
+        slot73(
+            dev.as_void_ptr(),
+            desc_words.as_ptr().cast::<c_void>(),
+            dummy_alloc as *const c_void,
+            std::ptr::null_mut(),
+            &crate::com::IID_ID3D12GRAPHICS_COMMAND_LIST,
+            &mut cl_raw,
+        )
+    };
+    assert_eq!(create_hr, crate::com::S_OK);
+    assert!(!cl_raw.is_null());
+    let cl_ptr = unsafe { ID3D12GraphicsCommandList::from_raw(cl_raw) }.expect("slot-73 cmdlist");
+    let attached = cl_ptr
+        .state
+        .shadow_arena()
+        .expect("slot-73 list must attach device shadow_arena");
+    assert!(Arc::ptr_eq(attached, &dev.state.shadow_arena));
+
+    let slab_va = 0x6600_0000u64;
+    let slab_size = 65536u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    dev.state
+        .buffer_addrs
+        .insert_uma_slab(slab_va, slab_size, slab_buf);
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &dev.state.deferred_host_handle_reaper,
+        &[gantry_host_api::pipeline::RootParameter::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+    );
+    {
+        let mut rec = cl_ptr.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(pso);
+        rec.compute_root.params = vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }];
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = 1u64 << 0;
+        rec.compute_pso_mutating_unknown_root = false;
+    }
+
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl_raw, 0, slab_va + 256);
+        cmd_dispatch_inner(cl_raw, 1, 1, 1, None);
+    }
+    let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(dev.state.shadow_arena.get(slab_buf).is_some());
+    assert_eq!(delta.diag_shadow_admitted, 1);
+    assert_eq!(delta.diag_shadow_refreshes, 1);
+    assert_eq!(delta.diag_shadow_slabs_created, 1);
+    assert_eq!(test_host.captured_dispatches.lock().unwrap().len(), 1);
+    unsafe {
+        ((*cl_ptr.vtbl).unknown.release)(cl_raw);
+    }
+}
+
+#[test]
+fn shadow_arena_replay_resolves_original_descriptor_across_refresh_evict_and_first_submit_fill() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, shadow_arena, _va, rt_control, cl) =
+        setup_shadow_harness(1024 * 1024);
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    let slab_va = 0x6700_0000u64;
+    let slab_size = 65536u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let slab_bda = host.buffer_address(slab_buf).expect("slab bda");
+
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &cl.state.deferred_host_handle_reaper,
+        &[gantry_host_api::pipeline::RootParameter::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+    );
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(pso);
+        rec.compute_root.params = vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }];
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = 1u64 << 0;
+        rec.compute_pso_mutating_unknown_root = false;
+    }
+
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, slab_va + 256);
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    let first_entry = shadow_arena.get(slab_buf).expect("first shadow");
+    let first_shadow_bda = first_entry.chunks[0].shadow_bda;
+    assert_eq!(
+        unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) },
+        crate::com::S_OK
+    );
+
+    // Recorded replay op MUST retain the ORIGINAL pre-redirect slab BDA, not the baked-in shadow BDA.
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        let mut saw_fill = false;
+        let mut saw_orig_root = false;
+        for seg in &rec.segments {
+            for op in &seg.replay_ops {
+                if let ReplayOp::EnsureShadowInitialFill { slab_id, entry_id } = op {
+                    assert_eq!(*slab_id, slab_buf);
+                    assert_eq!(*entry_id, first_entry.entry_id);
+                    saw_fill = true;
+                }
+                if let ReplayOp::SetRootDescriptor(desc) = op {
+                    assert_eq!(desc.address, slab_bda + 256);
+                    assert_ne!(desc.address, first_shadow_bda + 256);
+                    saw_orig_root = true;
+                }
+            }
+        }
+        assert!(saw_fill, "expected EnsureShadowInitialFill replay op");
+        assert!(
+            saw_orig_root,
+            "expected original slab BDA in SetRootDescriptor replay op"
+        );
+    }
+
+    // First submit forced through replay materialization (`!submitted_since_reset`) emits the
+    // creation fill ONCE onto the materialized command list and binds the live shadow BDA.
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    test_host.root_descriptor_calls.lock().unwrap().clear();
+    let mat1 = cl
+        .state
+        .materialize_replay_segments()
+        .expect("first materialize");
+    for id in mat1 {
+        host.destroy_command_list(id);
+    }
+    assert_eq!(test_host.captured_buffer_copies.lock().unwrap().len(), 1);
+    assert_eq!(
+        test_host
+            .root_descriptor_calls
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .address,
+        first_shadow_bda + 256
+    );
+
+    // Second replay materialization (simulating resubmission) MUST NOT re-execute the fill copy.
+    cl.state.mark_submitted();
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    test_host.root_descriptor_calls.lock().unwrap().clear();
+    let mat2 = cl
+        .state
+        .materialize_replay_segments()
+        .expect("second materialize");
+    for id in mat2 {
+        host.destroy_command_list(id);
+    }
+    assert_eq!(test_host.captured_buffer_copies.lock().unwrap().len(), 0);
+    assert_eq!(
+        test_host
+            .root_descriptor_calls
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .address,
+        first_shadow_bda + 256
+    );
+
+    // After shadow refresh, replay resolves to the NEW shadow chunk BDA (never the retired chunk).
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let refresh_cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(refresh_cmd).unwrap();
+    let second_entry = shadow_arena
+        .ensure_shadow_on_cmd(refresh_cmd, slab_buf)
+        .expect("refresh")
+        .entry;
+    host.end_command_list(refresh_cmd).unwrap();
+    host.destroy_command_list(refresh_cmd);
+    let second_shadow_bda = second_entry.chunks[0].shadow_bda;
+    assert_ne!(second_shadow_bda, first_shadow_bda);
+
+    test_host.root_descriptor_calls.lock().unwrap().clear();
+    let mat3 = cl
+        .state
+        .materialize_replay_segments()
+        .expect("post-refresh materialize");
+    for id in mat3 {
+        host.destroy_command_list(id);
+    }
+    assert_eq!(
+        test_host
+            .root_descriptor_calls
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .address,
+        second_shadow_bda + 256
+    );
+
+    // After shadow eviction, replay cleanly falls back to the original slab BDA (never retired BDA).
+    assert!(shadow_arena.evict_shadow(slab_buf));
+    test_host.root_descriptor_calls.lock().unwrap().clear();
+    let mat4 = cl
+        .state
+        .materialize_replay_segments()
+        .expect("post-evict materialize");
+    for id in mat4 {
+        host.destroy_command_list(id);
+    }
+    assert_eq!(
+        test_host
+            .root_descriptor_calls
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .address,
+        slab_bda + 256
+    );
+}
+
+#[test]
+fn shadow_arena_va_table_overrides_all_aliases_of_shadowed_buffer_id() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, shadow_arena, va_table, rt_control, _cl) =
+        setup_shadow_harness(1024 * 1024);
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    let slab_size = 65536u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let alias_a = 0x6800_0000u64; // lower seq
+    let alias_b = 0x6900_0000u64; // higher seq (different base, same BufferId)
+    let alias_c = 0x6A00_0000u64; // sub-range alias (smaller size, same BufferId)
+    buffer_addrs.insert_uma_slab(alias_a, slab_size, slab_buf);
+    buffer_addrs.insert_uma_slab(alias_b, slab_size, slab_buf);
+    buffer_addrs.insert_uma_slab(alias_c, 16384, slab_buf);
+
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    let entry = shadow_arena
+        .ensure_shadow_on_cmd(cmd, slab_buf)
+        .expect("shadow")
+        .entry;
+    host.end_command_list(cmd).unwrap();
+    host.destroy_command_list(cmd);
+    let shadow_bda = entry.chunks[0].shadow_bda;
+
+    va_table.sync_snapshot().expect("va sync");
+    let snap = va_table.latest_snapshot().expect("va snap");
+    for (va, off, label) in [
+        (alias_a + 512, 512u64, "alias_a (older seq)"),
+        (alias_b + 1024, 1024u64, "alias_b (newer seq)"),
+        (alias_c + 256, 256u64, "alias_c (sub-range alias)"),
+    ] {
+        match snap.lookup_guest_va(va, 16) {
+            VaLookupResult::Hit { host_bda, .. } => {
+                assert_eq!(host_bda, shadow_bda + off, "{label}");
+            }
+            other => panic!("expected shadow hit for {label}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn shadow_arena_cross_submission_coherence_preserves_gpu_writes() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, shadow_arena, va_table, rt_control, cl1) =
+        setup_shadow_harness(1024 * 1024);
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    let slab_va = 0x6B00_0000u64;
+    let slab_size = 65536u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let initial_guest_bytes = vec![0x33u8; slab_size as usize];
+    let gpu_bvh_sentinel: [u8; 16] = [
+        0xDE, 0xAD, 0xBE, 0xEF, 0x10, 0x20, 0x30, 0x40, 0x55, 0x66, 0x77, 0x88, 0xCA, 0xFE, 0xBA,
+        0xBE,
+    ];
+    {
+        let mut mapped = host.map_buffer(slab_buf, 0, slab_size).expect("map slab");
+        mapped.write(0, &initial_guest_bytes).expect("init slab");
+        host.unmap_buffer(mapped);
+    }
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let slab_bda = host.buffer_address(slab_buf).expect("slab bda");
+
+    // Simulated device-side backing storage keyed by BufferId so we can deterministically verify
+    // copy ordering, one-way isolation, and cross-submission GPU write persistence.
+    let mut sim_mem: HashMap<BufferId, Vec<u8>> = HashMap::new();
+    sim_mem.insert(slab_buf, initial_guest_bytes.clone());
+
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &cl1.state.deferred_host_handle_reaper,
+        &[
+            gantry_host_api::pipeline::RootParameter::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ],
+    );
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+
+    // Submission 1: mutating compute builder creates shadow, fills it once, and writes sentinel
+    // BVH node bytes into the shadow buffer.
+    {
+        let mut rec = cl1.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(Arc::clone(&pso));
+        rec.compute_root.params = vec![
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ];
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = 1u64 << 1;
+        rec.compute_pso_mutating_unknown_root = false;
+    }
+    unsafe {
+        cmd_set_compute_root_shader_resource_view(cl1.as_void_ptr(), 0, slab_va + 512);
+        cmd_set_compute_root_unordered_access_view(cl1.as_void_ptr(), 1, slab_va + 1024);
+        cmd_dispatch_inner(cl1.as_void_ptr(), 1, 1, 1, None);
+    }
+    let entry = shadow_arena.get(slab_buf).expect("shadow created");
+    let shadow_buf = entry.chunks[0].buffer_id;
+    let shadow_bda = entry.chunks[0].shadow_bda;
+    sim_mem.insert(shadow_buf, vec![0u8; slab_size as usize]);
+    {
+        let copies = test_host.captured_buffer_copies.lock().unwrap();
+        assert_eq!(copies.len(), 1);
+        let c = &copies[0];
+        let src_bytes = sim_mem.get(&c.src.buffer).unwrap()
+            [c.src.offset as usize..(c.src.offset + c.src.size) as usize]
+            .to_vec();
+        sim_mem.get_mut(&c.dst_buffer).unwrap()
+            [c.dst_offset as usize..c.dst_offset as usize + src_bytes.len()]
+            .copy_from_slice(&src_bytes);
+    }
+    // Simulate Submission 1 GPU dispatch writing sentinel BVH node bytes into shadow at offset 1024.
+    sim_mem.get_mut(&shadow_buf).unwrap()[1024..1040].copy_from_slice(&gpu_bvh_sentinel);
+    assert_eq!(
+        unsafe { ((*cl1.vtbl).close)(cl1.as_void_ptr()) },
+        crate::com::S_OK
+    );
+    cl1.state.mark_submitted();
+
+    // Submission 2: a fresh command list with a second mutating dispatch + non-mutating reader
+    // referencing the same shadowed slab.
+    let cl2 = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        Some(Arc::new(UmaAutoImporter::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            None,
+            None,
+            true,
+        ))),
+        None,
+        Arc::clone(&cl1.state.deferred_host_handle_reaper),
+        cl1.state.recording.lock().unwrap().device_timeline.clone(),
+        Some(Arc::clone(&va_table)),
+        Arc::clone(&rt_control),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cl2");
+    cl2.state.set_shadow_arena(Arc::clone(&shadow_arena));
+    {
+        let mut rec = cl2.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(pso);
+        rec.compute_root.params = vec![
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ];
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = 1u64 << 1;
+        rec.compute_pso_mutating_unknown_root = false;
+    }
+    test_host.root_descriptor_calls.lock().unwrap().clear();
+    unsafe {
+        cmd_set_compute_root_shader_resource_view(cl2.as_void_ptr(), 0, slab_va + 1024);
+        cmd_set_compute_root_unordered_access_view(cl2.as_void_ptr(), 1, slab_va + 2048);
+        cmd_dispatch_inner(cl2.as_void_ptr(), 1, 1, 1, None);
+    }
+
+    // Creation `copy_buffer` fill ran EXACTLY ONCE across both submissions (no overwrite!).
+    assert_eq!(test_host.captured_buffer_copies.lock().unwrap().len(), 1);
+    let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(delta.diag_shadow_slabs_created, 1);
+    assert_eq!(delta.diag_shadow_refreshes, 1);
+    assert_eq!(delta.diag_shadow_admitted, 2);
+
+    // Submission 2's root-descriptor reader AND VA-table reader both resolve to the shadow buffer
+    // containing Submission 1's GPU-written sentinel bytes.
+    let roots = test_host.root_descriptor_calls.lock().unwrap();
+    let srv_root = roots.iter().find(|r| r.parameter == 0).expect("sub2 srv");
+    assert_eq!(srv_root.address, shadow_bda + 1024);
+    assert_ne!(srv_root.address, slab_bda + 1024);
+    let shadow_off = (srv_root.address - shadow_bda) as usize;
+    assert_eq!(
+        &sim_mem.get(&shadow_buf).unwrap()[shadow_off..shadow_off + 16],
+        &gpu_bvh_sentinel
+    );
+
+    va_table.sync_snapshot().expect("va sync");
+    let snap = va_table.latest_snapshot().expect("va snap");
+    match snap.lookup_guest_va(slab_va + 1024, 16) {
+        VaLookupResult::Hit { host_bda, .. } => {
+            assert_eq!(host_bda, shadow_bda + 1024);
+            let va_off = (host_bda - shadow_bda) as usize;
+            assert_eq!(
+                &sim_mem.get(&shadow_buf).unwrap()[va_off..va_off + 16],
+                &gpu_bvh_sentinel
+            );
+        }
+        other => panic!("expected shadow VA hit, got {other:?}"),
+    }
+
+    // Original host guest slab remains 100% untouched.
+    let mut mapped = host.map_buffer(slab_buf, 0, slab_size).expect("map slab");
+    let mut guest_after = vec![0u8; slab_size as usize];
+    mapped.read(0, &mut guest_after).expect("read slab");
+    host.unmap_buffer(mapped);
+    assert_eq!(guest_after, initial_guest_bytes);
 }

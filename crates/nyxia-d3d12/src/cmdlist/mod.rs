@@ -227,6 +227,7 @@ pub(crate) fn replay_ops_with_boundary(
         None,
         None,
         false,
+        false,
     )
 }
 
@@ -241,6 +242,7 @@ fn replay_ops_with_boundary_and_va(
     mut pending_va_uploads: Option<&mut Vec<VaTableUpload>>,
     shadow_arena: Option<&ShadowArenaOwner>,
     shadow_mode: bool,
+    allow_shadow_initial_fill: bool,
 ) -> GpuResult<()> {
     host.begin_command_list(id)?;
     let mut in_pass = false;
@@ -256,6 +258,14 @@ fn replay_ops_with_boundary_and_va(
             ReplayOp::EndRenderPass => {
                 in_pass = false;
                 op.replay(host, id)?;
+            }
+            ReplayOp::EnsureShadowInitialFill { slab_id, entry_id } => {
+                if allow_shadow_initial_fill
+                    && shadow_mode
+                    && let Some(sa) = shadow_arena
+                {
+                    sa.try_record_initial_fill_on_replay(id, *slab_id, *entry_id)?;
+                }
             }
             ReplayOp::SetRootDescriptor(desc)
                 if shadow_mode
@@ -780,7 +790,7 @@ impl CommandListState {
         inject_boundary_samples: bool,
         collect_va_uploads: bool,
     ) -> GpuResult<(Vec<CommandListId>, Option<u64>, Vec<VaTableUpload>)> {
-        let (snapshot, total_ops, empty, boundary_heaps) = {
+        let (snapshot, total_ops, empty, boundary_heaps, was_submitted) = {
             let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
             if !guard.closed {
                 return Err(GpuError::InvalidArgument("command list is not closed"));
@@ -803,15 +813,22 @@ impl CommandListState {
             } else {
                 None
             };
+            let was_submitted = guard.submitted_since_reset;
             if non_empty.is_empty() {
                 let kind = guard
                     .segments
                     .first()
                     .map(|s| s.kind)
                     .unwrap_or_else(|| default_kind_for_type(guard.list_type));
-                (vec![(kind, Vec::new())], 0, true, boundary_heaps)
+                (
+                    vec![(kind, Vec::new())],
+                    0,
+                    true,
+                    boundary_heaps,
+                    was_submitted,
+                )
             } else {
-                (non_empty, total_ops, false, boundary_heaps)
+                (non_empty, total_ops, false, boundary_heaps, was_submitted)
             }
         };
         let host = &*self.host;
@@ -848,6 +865,7 @@ impl CommandListState {
                 collect_va_uploads.then_some(&mut va_uploads),
                 self.shadow_arena.get().map(Arc::as_ref),
                 shadow_mode,
+                !was_submitted,
             );
             if let Err(e) = replay_res {
                 host.destroy_command_list(id);
