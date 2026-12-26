@@ -64,6 +64,9 @@ fn create_cs_pso(
 
 #[test]
 fn cold_compute_prewarm_is_default_off_and_coalesces_with_demand_when_enabled() {
+    let _milestone_guard = GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let host = Arc::new(RecordingPipelineHost::new());
     let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
     let dev = create_device(Arc::clone(&dyn_host));
@@ -178,9 +181,11 @@ fn cold_compute_prewarm_is_default_off_and_coalesces_with_demand_when_enabled() 
     ));
     assert!(dev2.state.attach_usage_journal_unless(journal, false));
     dev2.state.set_prewarm_cold_compute(true);
-    let _milestone_guard = GPU_MILESTONE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    if !dev2.state.prewarm.enabled() {
+        // `NYXIA_PIPELINE_PREWARM_THREADS=0` in the environment: nothing to verify.
+        drop(owned_rs2);
+        return;
+    }
     let before = snapshot_gpu_execution_milestones().pso;
     let _pso_hist = create_cs_pso(&dev2, &rs2, &bytes_hist);
     assert!(dev2.state.prewarm.wait_idle(TIMEOUT));
@@ -197,5 +202,19 @@ fn cold_compute_prewarm_is_default_off_and_coalesces_with_demand_when_enabled() 
         "expected exactly one prewarm enqueue, got {}",
         after.prewarm_enqueued
     );
+    // Bind the journal-prewarmed template once so the process-global live
+    // `usage_journal_prewarmed_unused` gauge returns to its baseline for later tests.
+    let tmpl_hist = dev2
+        .state
+        .compute_pso_registry
+        .get(&ComputePsoCanonicalKey::new(
+            rs_id2,
+            raw_digest,
+            pipelines::max_host_spirv_words(),
+        ))
+        .expect("journal-matched canonical compute template registered");
+    let _ = tmpl_hist
+        .get_or_create_owned(&dyn_host, &dev2.state.deferred_host_handle_reaper)
+        .expect("bind journal-prewarmed compute template");
     drop(owned_rs2);
 }

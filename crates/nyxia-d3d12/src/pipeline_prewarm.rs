@@ -864,6 +864,9 @@ mod tests {
 
     #[test]
     fn pool_telemetry_records_worker_count_active_peak_busy_us_and_queue_depth() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let fx = Fixture::new();
         let gate = Gate::new();
         let (entered_tx, entered_rx) = mpsc::channel::<u32>();
