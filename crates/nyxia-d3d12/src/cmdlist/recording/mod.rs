@@ -488,7 +488,12 @@ pub(super) struct PhaseRootState {
     /// binding an unavailable PSO (`clear_all` / `pso_params = None`).
     pub(super) pso_params: Option<Arc<Vec<RootParamMeta>>>,
     pub(super) constants: HashMap<u32, Vec<u32>>,
-    pub(super) descriptors: HashMap<u32, (u64, u64)>,
+    /// Bound root descriptor entries `(host_address, size, optional_buffer_id)` keyed by root
+    /// parameter index.
+    ///
+    /// The `Option<BufferId>` is snapshotted directly from the host-valid resolution that
+    /// produced `host_address` for diagnostic attribution only; never stores raw guest VAs.
+    pub(super) descriptors: HashMap<u32, (u64, u64, Option<BufferId>)>,
     /// Bound root descriptor parameter indices whose recorded span came from an unclamped UMA
     /// auto-import / `GuestVaSync` slab (`is_uma_slab && placed_rem.is_none()` at bind time).
     pub(super) unclamped_uma_descriptors: HashSet<u32>,
@@ -513,15 +518,17 @@ impl PhaseRootState {
     }
 
     /// Record a bound root descriptor `(address, size)` together with its snapshotted UMA
-    /// provenance (`is_unclamped_uma`), replacing any prior binding on `param`.
+    /// provenance (`is_unclamped_uma`) and optional backing [`BufferId`], replacing any prior
+    /// binding on `param`.
     pub(super) fn set_descriptor(
         &mut self,
         param: u32,
         address: u64,
         size: u64,
         is_unclamped_uma: bool,
+        buffer_id: Option<BufferId>,
     ) {
-        self.descriptors.insert(param, (address, size));
+        self.descriptors.insert(param, (address, size, buffer_id));
         if is_unclamped_uma {
             self.unclamped_uma_descriptors.insert(param);
         } else {
@@ -577,7 +584,7 @@ impl PhaseRootState {
                 }
             }
         }
-        for (&param, &(address, size)) in &self.descriptors {
+        for (&param, &(address, size, _)) in &self.descriptors {
             let desc = RootDescriptor {
                 parameter: param,
                 address,

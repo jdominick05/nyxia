@@ -316,7 +316,24 @@ impl Recording {
         pso_ordinal: Option<u64>,
         reason: &'static str,
     ) {
-        self.record_frame_inspect_skip_inner(class, pso_ordinal, reason, None, None);
+        self.record_frame_inspect_skip_inner(class, pso_ordinal, reason, None, None, None);
+    }
+
+    pub(in crate::cmdlist) fn record_frame_inspect_skip_with_grid(
+        &mut self,
+        class: &'static str,
+        pso_ordinal: Option<u64>,
+        reason: &'static str,
+        dispatch_grid: [u32; 3],
+    ) {
+        self.record_frame_inspect_skip_inner(
+            class,
+            pso_ordinal,
+            reason,
+            None,
+            None,
+            Some(dispatch_grid),
+        );
     }
 
     pub(in crate::cmdlist) fn record_frame_inspect_rt_skip(
@@ -333,6 +350,7 @@ impl Recording {
             reason,
             Some(pso_hash),
             Some(rt_kind),
+            None,
         );
     }
 
@@ -343,7 +361,17 @@ impl Recording {
         reason: &'static str,
         pso_hash: Option<String>,
         rt_kind: Option<&'static str>,
+        dispatch_grid: Option<[u32; 3]>,
     ) {
+        fn root_param_kind_token(meta: Option<&crate::root_sig::RootParamMeta>) -> &'static str {
+            match meta {
+                Some(crate::root_sig::RootParamMeta::Cbv { .. }) => "cbv",
+                Some(crate::root_sig::RootParamMeta::Srv { .. }) => "srv",
+                Some(crate::root_sig::RootParamMeta::Uav { .. }) => "uav",
+                _ => "unknown",
+            }
+        }
+
         let local_pass_index = self.current_local_pass_index();
         if self.local_skip_events.len() < 4096 {
             let replay_op_index = u32::try_from(
@@ -353,10 +381,17 @@ impl Recording {
                     .sum::<usize>(),
             )
             .unwrap_or(u32::MAX);
-            // Compute skip guards run before `flush_compute_root` emits `SetDescriptorTable` ops,
-            // so the bound UAVs must be read from the live compute root state here.
-            let bound_uav_views = if class.ends_with("_dispatches") {
-                let mut bound: Vec<(&u32, &BoundTable)> = self.compute_root.tables.iter().collect();
+            let phase_root = if class.ends_with("_dispatches") {
+                Some(&self.compute_root)
+            } else if class.ends_with("_draws") {
+                Some(&self.graphics_root)
+            } else {
+                None
+            };
+            // Skip guards run before `flush_*_root` emits `SetDescriptorTable` ops, so bound
+            // UAVs and PSB root attribution must be read from the live phase root state here.
+            let bound_uav_views = if let Some(root) = phase_root {
+                let mut bound: Vec<(&u32, &BoundTable)> = root.tables.iter().collect();
                 bound.sort_unstable_by_key(|(param, _)| **param);
                 crate::frame_inspect::collect_bound_uav_views(
                     bound
@@ -366,6 +401,66 @@ impl Recording {
             } else {
                 Vec::new()
             };
+            let is_psb_skip = matches!(
+                reason,
+                "guarded_mutating_psb_unclamped_uma" | "unbounded_psb_bitcast"
+            );
+            let (unclamped_root_params, bound_root_buffers, bound_table_buffers) =
+                if is_psb_skip && let Some(root) = phase_root {
+                    let mut unclamped_params: Vec<u32> =
+                        root.unclamped_uma_descriptors.iter().copied().collect();
+                    unclamped_params.sort_unstable();
+                    unclamped_params.truncate(crate::frame_inspect::MAX_SKIP_UNCLAMPED_ROOT_PARAMS);
+                    let unclamped_root_params = unclamped_params
+                        .into_iter()
+                        .map(|param_index| crate::frame_inspect::SkipUnclampedRootParam {
+                            param_index,
+                            kind: root_param_kind_token(root.params.get(param_index as usize)),
+                            bound_size_bytes: root
+                                .descriptors
+                                .get(&param_index)
+                                .map_or(0, |&(_, size, _)| size),
+                        })
+                        .collect();
+
+                    let mut desc_params: Vec<u32> = root.descriptors.keys().copied().collect();
+                    desc_params.sort_unstable();
+                    desc_params.truncate(crate::frame_inspect::MAX_SKIP_BOUND_ROOT_BUFFERS);
+                    let bound_root_buffers = desc_params
+                        .into_iter()
+                        .map(|param_index| {
+                            let (size_bytes, opaque_buffer_id) = root
+                                .descriptors
+                                .get(&param_index)
+                                .map_or((0, None), |&(_, size, buf_id)| {
+                                    (size, buf_id.map(crate::trace::opaque_buffer_id))
+                                });
+                            crate::frame_inspect::SkipBoundRootBuffer {
+                                param_index,
+                                kind: root_param_kind_token(root.params.get(param_index as usize)),
+                                opaque_buffer_id,
+                                size_bytes,
+                                clamped: !root.unclamped_uma_descriptors.contains(&param_index),
+                            }
+                        })
+                        .collect();
+
+                    let mut bound: Vec<(&u32, &BoundTable)> = root.tables.iter().collect();
+                    bound.sort_unstable_by_key(|(param, _)| **param);
+                    let bound_table_buffers = crate::frame_inspect::collect_bound_table_buffers(
+                        bound
+                            .iter()
+                            .map(|(param, t)| (**param, t.heap.as_ref(), t.ranges.as_slice())),
+                    );
+
+                    (
+                        unclamped_root_params,
+                        bound_root_buffers,
+                        bound_table_buffers,
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new())
+                };
             self.local_skip_events
                 .push(crate::frame_inspect::LocalSkipEvent {
                     class,
@@ -376,6 +471,10 @@ impl Recording {
                     local_pass_index,
                     replay_op_index,
                     bound_uav_views,
+                    unclamped_root_params,
+                    bound_root_buffers,
+                    bound_table_buffers,
+                    dispatch_grid,
                 });
         }
     }

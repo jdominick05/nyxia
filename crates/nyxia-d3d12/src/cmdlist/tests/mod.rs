@@ -929,8 +929,8 @@ fn recording_draw_diag_info_snapshots_bound_state() {
     // Populate bound state: root sig with zero params still reports has_root_sig = true.
     rec.graphics_root.bound = true;
     rec.graphics_root.constants.insert(0, vec![1, 2]);
-    rec.graphics_root.descriptors.insert(1, (0x1000, 64));
-    rec.graphics_root.descriptors.insert(2, (0x2000, 128));
+    rec.graphics_root.descriptors.insert(1, (0x1000, 64, None));
+    rec.graphics_root.descriptors.insert(2, (0x2000, 128, None));
     rec.graphics_root.tables.insert(
         3,
         BoundTable {
@@ -2975,11 +2975,11 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
         assert_eq!(vbs[0].offset, 128);
         assert_eq!(
             rec.graphics_root.descriptors.get(&0),
-            Some(&(expected_bda + 256, PAGE as u64 - 256))
+            Some(&(expected_bda + 256, PAGE as u64 - 256, Some(imported_id)))
         );
         assert_eq!(
             rec.compute_root.descriptors.get(&1),
-            Some(&(expected_bda + 512, PAGE as u64 - 512))
+            Some(&(expected_bda + 512, PAGE as u64 - 512, Some(imported_id)))
         );
     }
 
@@ -3415,7 +3415,7 @@ fn xbox_cmdlist_uma_straddling_capped_window_and_span_enforcement() {
         assert_eq!(rec.index_buffer.expect("ib preserved"), ib1_again);
         assert_eq!(
             rec.graphics_root.descriptors.get(&0),
-            Some(&(explicit_bda, 64))
+            Some(&(explicit_bda, 64, Some(explicit_buf)))
         );
     }
 
@@ -6472,13 +6472,14 @@ fn uma_no_import_align_fallback_cmdlist_ib_vb_root_cbv_and_sync() {
             .iter()
             .find(|(slot, _)| *slot == 0)
             .expect("vertex buffer bound");
-        let (cbv_addr, cbv_rem) = rec
+        let (cbv_addr, cbv_rem, cbv_buf_id) = rec
             .graphics_root
             .descriptors
             .get(&0)
             .copied()
             .expect("root cbv bound");
         assert!(cbv_rem >= 256);
+        assert!(cbv_buf_id.is_some());
         (ib.buffer, ib.offset, vbs[0].buffer, vbs[0].offset, cbv_addr)
     };
     let (cbv_buf, cbv_bound_off, _) = buffer_addrs

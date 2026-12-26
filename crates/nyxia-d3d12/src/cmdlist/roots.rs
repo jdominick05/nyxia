@@ -661,10 +661,15 @@ fn record_root_descriptor(
     if !kind.matches(meta) {
         return;
     }
-    let (addr, size, is_unclamped_uma) =
-        if let Some((host_addr, rem, is_uma_slab)) = translated_covering {
+    let (addr, size, is_unclamped_uma, buffer_id) =
+        if let Some((buf_id, host_addr, rem, is_uma_slab)) = translated_covering {
             let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
-            (host_addr, bounded, is_uma_slab && placed_rem.is_none())
+            (
+                host_addr,
+                bounded,
+                is_uma_slab && placed_rem.is_none(),
+                Some(buf_id),
+            )
         } else if obj.state.is_xbox {
             drop(rec);
             let fallback = match obj.state.uma_importer.as_ref() {
@@ -681,7 +686,7 @@ fn record_root_descriptor(
                         "unmapped_va"
                     }),
             };
-            let (host_addr, rem, is_uma_slab) = match fallback {
+            let (buf_id, host_addr, rem, is_uma_slab) = match fallback {
                 Ok(res) => res,
                 Err(reason) => {
                     trace_va_translate_miss_with_span("SetRootDescriptor", reason, min_span);
@@ -708,19 +713,35 @@ fn record_root_descriptor(
             if !kind.matches(meta) {
                 return;
             }
-            phase.set_descriptor(param_index, host_addr, bounded, is_unclamped_uma);
+            phase.set_descriptor(
+                param_index,
+                host_addr,
+                bounded,
+                is_unclamped_uma,
+                Some(buf_id),
+            );
             rec.ensure_recording_epoch();
             return;
         } else {
-            let (host_addr, rem, is_uma_slab) = obj
+            let (buf_id, host_addr, rem, is_uma_slab) = match obj
                 .state
                 .buffer_addrs
                 .resolve_host_address_with_provenance(&*obj.state.host, gpu_va)
-                .unwrap_or((gpu_va, ROOT_DESC_MIN_SPAN, false));
+            {
+                Some((buf_id, host_addr, rem, is_uma_slab)) => {
+                    (Some(buf_id), host_addr, rem, is_uma_slab)
+                }
+                None => (None, gpu_va, ROOT_DESC_MIN_SPAN, false),
+            };
             let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
-            (host_addr, bounded, is_uma_slab && placed_rem.is_none())
+            (
+                host_addr,
+                bounded,
+                is_uma_slab && placed_rem.is_none(),
+                buf_id,
+            )
         };
-    phase.set_descriptor(param_index, addr, size, is_unclamped_uma);
+    phase.set_descriptor(param_index, addr, size, is_unclamped_uma, buffer_id);
     rec.ensure_recording_epoch();
 }
 

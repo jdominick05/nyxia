@@ -41,10 +41,60 @@ pub(crate) struct CapturedSkipEvent {
     /// Opaque texture IDs of UAV texture views bound at the skipped compute dispatch
     /// (descriptor tables only; capped at [`MAX_SKIP_BOUND_UAVS`]).
     pub(crate) bound_uavs: Vec<u64>,
+    /// Root parameters currently marked unclamped UMA on PSB-bitcast skips (sorted by
+    /// `param_index`, capped at [`MAX_SKIP_UNCLAMPED_ROOT_PARAMS`]).
+    pub(crate) unclamped_root_params: Vec<SkipUnclampedRootParam>,
+    /// Bound root descriptor buffer provenance on PSB-bitcast skips (sorted by `param_index`,
+    /// capped at [`MAX_SKIP_BOUND_ROOT_BUFFERS`]; opaque buffer IDs only, never raw addresses).
+    pub(crate) bound_root_buffers: Vec<SkipBoundRootBuffer>,
+    /// Capped summary of table-bound `Descriptor::Buffer` entries on PSB-bitcast skips (no raw
+    /// address and no `clamped` claim, since the gate tracks root descriptors only).
+    pub(crate) bound_table_buffers: Vec<SkipBoundTableBuffer>,
+    /// Direct `Dispatch` grid dimensions `[gx, gy, gz]`, or `None` for indirect/graphics skips.
+    pub(crate) dispatch_grid: Option<[u32; 3]>,
+}
+
+/// Diagnostic summary of one unclamped UMA root descriptor parameter on a skip event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SkipUnclampedRootParam {
+    pub(crate) param_index: u32,
+    pub(crate) kind: &'static str,
+    pub(crate) bound_size_bytes: u64,
+}
+
+/// Diagnostic summary of one bound root descriptor buffer on a skip event.
+///
+/// Uses `opaque_buffer_id` (never raw guest or host virtual addresses).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SkipBoundRootBuffer {
+    pub(crate) param_index: u32,
+    pub(crate) kind: &'static str,
+    /// Opaque host `BufferId` token, or `None` when unresolvable at bind time.
+    pub(crate) opaque_buffer_id: Option<u64>,
+    pub(crate) size_bytes: u64,
+    pub(crate) clamped: bool,
+}
+
+/// Diagnostic summary of one table-bound `Descriptor::Buffer` entry on a skip event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SkipBoundTableBuffer {
+    pub(crate) param_index: u32,
+    pub(crate) slot_index: u32,
+    pub(crate) size_bytes: u64,
+    pub(crate) stride: u32,
 }
 
 /// Maximum UAV texture IDs recorded per skip event.
 pub(crate) const MAX_SKIP_BOUND_UAVS: usize = 16;
+
+/// Maximum unclamped root parameters recorded per skip event.
+pub(crate) const MAX_SKIP_UNCLAMPED_ROOT_PARAMS: usize = 16;
+
+/// Maximum bound root descriptor buffers recorded per skip event.
+pub(crate) const MAX_SKIP_BOUND_ROOT_BUFFERS: usize = 16;
+
+/// Maximum table-bound buffer descriptors recorded per skip event.
+pub(crate) const MAX_SKIP_BOUND_TABLE_BUFFERS: usize = 16;
 
 /// Summary of one texture attachment or target reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -575,6 +625,49 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         push_json_opt_u32(&mut out, ev.preceding_pass_ordinal);
         out.push_str(",\"bound_uavs\":");
         push_json_u64_slice(&mut out, &ev.bound_uavs);
+        out.push_str(",\"unclamped_root_params\":[");
+        for (ri, rp) in ev.unclamped_root_params.iter().enumerate() {
+            if ri > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"param_index\":{},\"kind\":", rp.param_index);
+            push_json_escaped(&mut out, rp.kind);
+            let _ = write!(out, ",\"bound_size_bytes\":{}}}", rp.bound_size_bytes);
+        }
+        out.push_str("],\"bound_root_buffers\":[");
+        for (ri, rb) in ev.bound_root_buffers.iter().enumerate() {
+            if ri > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"param_index\":{},\"kind\":", rb.param_index);
+            push_json_escaped(&mut out, rb.kind);
+            if let Some(id) = rb.opaque_buffer_id {
+                let _ = write!(out, ",\"opaque_buffer_id\":{id}");
+            }
+            let _ = write!(
+                out,
+                ",\"span\":{},\"clamped\":{}}}",
+                rb.size_bytes, rb.clamped
+            );
+        }
+        out.push_str("],\"bound_table_buffers\":[");
+        for (ri, tb) in ev.bound_table_buffers.iter().enumerate() {
+            if ri > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"param_index\":{},\"slot_index\":{},\"size_bytes\":{},\"stride\":{}}}",
+                tb.param_index, tb.slot_index, tb.size_bytes, tb.stride
+            );
+        }
+        out.push_str("],\"dispatch_grid\":");
+        match ev.dispatch_grid {
+            Some([gx, gy, gz]) => {
+                let _ = write!(out, "[{gx},{gy},{gz}]");
+            }
+            None => out.push_str("null"),
+        }
         out.push('}');
     }
     if !report.skip_events.is_empty() {

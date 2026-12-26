@@ -781,7 +781,12 @@ pub(super) unsafe fn cmd_dispatch_inner(
             let ord = rec.compute_pso.as_ref().and_then(|p| {
                 crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
             });
-            rec.record_frame_inspect_skip("unbounded_psb_bitcast_dispatches", ord, reason);
+            rec.record_frame_inspect_skip_with_grid(
+                "unbounded_psb_bitcast_dispatches",
+                ord,
+                reason,
+                [gx, gy, gz],
+            );
         }
         return;
     }

@@ -697,11 +697,11 @@ impl BufferAddressRegistry {
         &self,
         host: &dyn HostGpu,
         gpu_va: u64,
-    ) -> Option<(u64, u64, bool)> {
+    ) -> Option<(BufferId, u64, u64, bool)> {
         let (buf_id, offset, rem, is_uma_slab) = self.resolve_raw_with_provenance(gpu_va)?;
         let base = host.buffer_address(buf_id).ok().filter(|&b| b != 0)?;
         base.checked_add(offset)
-            .map(|addr| (addr, rem, is_uma_slab))
+            .map(|addr| (buf_id, addr, rem, is_uma_slab))
     }
 
     pub(super) fn resolve_host_address_covering_raw_with_provenance(
@@ -709,11 +709,11 @@ impl BufferAddressRegistry {
         host: &dyn HostGpu,
         gpu_va: u64,
         min_span: u64,
-    ) -> Option<(u64, u64, bool)> {
+    ) -> Option<(BufferId, u64, u64, bool)> {
         let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        let mut best: Option<(u64, u64, u64, bool)> = None;
+        let mut best: Option<(u64, BufferId, u64, u64, bool)> = None;
         inner.for_each_covering(gpu_va, |seq, base, size, id, is_uma_slab| {
-            if best.is_some_and(|(best_seq, _, _, _)| seq <= best_seq) {
+            if best.is_some_and(|(best_seq, _, _, _, _)| seq <= best_seq) {
                 return;
             }
             let offset = gpu_va - base;
@@ -723,10 +723,10 @@ impl BufferAddressRegistry {
                 && host_base != 0
                 && let Some(addr) = host_base.checked_add(offset)
             {
-                best = Some((seq, addr, rem, is_uma_slab));
+                best = Some((seq, id, addr, rem, is_uma_slab));
             }
         });
-        best.map(|(_, addr, rem, is_uma_slab)| (addr, rem, is_uma_slab))
+        best.map(|(_, id, addr, rem, is_uma_slab)| (id, addr, rem, is_uma_slab))
     }
 
     /// Resolve a GPU virtual address to `(BufferId, offset, remaining_size)`.
@@ -742,12 +742,12 @@ impl BufferAddressRegistry {
         self.resolve_covering_raw(effective, min_span)
     }
 
-    /// Resolve a guest GPU virtual address to `(host_addr, remaining_size, is_uma_slab)`.
+    /// Resolve a guest GPU virtual address to `(BufferId, host_addr, remaining_size, is_uma_slab)`.
     pub fn resolve_host_address_with_provenance(
         &self,
         host: &dyn HostGpu,
         gpu_va: u64,
-    ) -> Option<(u64, u64, bool)> {
+    ) -> Option<(BufferId, u64, u64, bool)> {
         let effective = self.translate_lookup_va(gpu_va, 1);
         self.resolve_host_address_raw_with_provenance(host, effective)
     }
@@ -759,17 +759,17 @@ impl BufferAddressRegistry {
     /// address for the backing buffer, or `base + offset` overflows.
     pub fn resolve_host_address(&self, host: &dyn HostGpu, gpu_va: u64) -> Option<(u64, u64)> {
         self.resolve_host_address_with_provenance(host, gpu_va)
-            .map(|(addr, rem, _)| (addr, rem))
+            .map(|(_, addr, rem, _)| (addr, rem))
     }
 
-    /// Resolve a guest GPU virtual address to `(host_addr, remaining_size, is_uma_slab)`,
-    /// preferring the newest entry whose `remaining_size >= min_span`.
+    /// Resolve a guest GPU virtual address to `(BufferId, host_addr, remaining_size, is_uma_slab)`,
+    /// preferring the newest host-valid entry whose `remaining_size >= min_span`.
     pub fn resolve_host_address_covering_with_provenance(
         &self,
         host: &dyn HostGpu,
         gpu_va: u64,
         min_span: u64,
-    ) -> Option<(u64, u64, bool)> {
+    ) -> Option<(BufferId, u64, u64, bool)> {
         let effective = self.translate_lookup_va(gpu_va, min_span);
         self.resolve_host_address_covering_raw_with_provenance(host, effective, min_span)
     }
@@ -783,7 +783,7 @@ impl BufferAddressRegistry {
         min_span: u64,
     ) -> Option<(u64, u64)> {
         self.resolve_host_address_covering_with_provenance(host, gpu_va, min_span)
-            .map(|(addr, rem, _)| (addr, rem))
+            .map(|(_, addr, rem, _)| (addr, rem))
     }
 
     /// Whether the newest live backing entry covering `gpu_va` (using the same LIFO and
@@ -2332,28 +2332,28 @@ impl UmaAutoImporter {
         .map(|((id, off), rem)| (id, off, rem))
     }
 
-    /// Resolve a guest VA to `(host_device_address, remaining_size, is_uma_slab)`, auto-importing
-    /// a committed readable Xbox UMA window on miss or when a prior capped window ends before
-    /// `min_span_bytes` inside a larger committed guest region.
+    /// Resolve a guest VA to `(BufferId, host_device_address, remaining_size, is_uma_slab)`,
+    /// auto-importing a committed readable Xbox UMA window on miss or when a prior capped window
+    /// ends before `min_span_bytes` inside a larger committed guest region.
     pub fn resolve_or_auto_import_host_address_with_provenance(
         &self,
         guest_va: u64,
         min_span_bytes: u64,
-    ) -> Result<(u64, u64, bool), &'static str> {
+    ) -> Result<(BufferId, u64, u64, bool), &'static str> {
         self.ensure_imported(
             guest_va,
             min_span_bytes,
             false,
             |reg, host, va, span| {
                 reg.resolve_host_address_covering_raw_with_provenance(host, va, span)
-                    .map(|(addr, rem, is_uma)| ((addr, is_uma), rem))
+                    .map(|(id, addr, rem, is_uma)| ((id, addr, is_uma), rem))
             },
             |reg, host, va| {
                 reg.resolve_host_address_raw_with_provenance(host, va)
-                    .map(|(addr, rem, is_uma)| ((addr, is_uma), rem))
+                    .map(|(id, addr, rem, is_uma)| ((id, addr, is_uma), rem))
             },
         )
-        .map(|((addr, is_uma), rem)| (addr, rem, is_uma))
+        .map(|((id, addr, is_uma), rem)| (id, addr, rem, is_uma))
     }
 
     /// Resolve a guest VA to `(host_device_address, remaining_size)`, auto-importing a committed
@@ -2365,7 +2365,7 @@ impl UmaAutoImporter {
         min_span_bytes: u64,
     ) -> Result<(u64, u64), &'static str> {
         self.resolve_or_auto_import_host_address_with_provenance(guest_va, min_span_bytes)
-            .map(|(addr, rem, _)| (addr, rem))
+            .map(|(_, addr, rem, _)| (addr, rem))
     }
 }
 
