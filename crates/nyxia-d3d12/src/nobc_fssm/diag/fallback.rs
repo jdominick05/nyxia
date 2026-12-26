@@ -203,13 +203,20 @@ pub(in super::super) fn record_fssm_emit_success(
     }
 }
 
+/// Pure mnemonic predicate for `image_bvh*_intersect_ray` instructions, which
+/// `gfx10-spv` refuses under [`BvhMode::Refuse`] and lowers via `BvhMode::Software`
+/// / `BvhMode::StubMiss` otherwise.
+pub(in super::super) fn is_bvh_intersect_mnemonic(name: &str) -> bool {
+    matches!(
+        name,
+        "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
+    )
+}
+
 fn is_bvh_refusal(err: &gfx10_spv::ShaderError) -> bool {
     matches!(
         err,
-        gfx10_spv::ShaderError::Unsupported {
-            what: "image_bvh_intersect_ray" | "image_bvh64_intersect_ray",
-            ..
-        }
+        gfx10_spv::ShaderError::Unsupported { what, .. } if is_bvh_intersect_mnemonic(what)
     )
 }
 
@@ -269,12 +276,9 @@ pub(in super::super) fn program_needs_helper_lane_approx(
 /// [`BvhMode::Refuse`].
 pub(in super::super) fn program_needs_bvh_stub(program: &ir::Program) -> bool {
     program.blocks.iter().any(|b| {
-        b.insts.iter().any(|inst| {
-            matches!(
-                inst.name(),
-                "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
-            )
-        })
+        b.insts
+            .iter()
+            .any(|inst| is_bvh_intersect_mnemonic(inst.name()))
     })
 }
 

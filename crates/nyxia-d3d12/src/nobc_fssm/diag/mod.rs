@@ -32,8 +32,6 @@ pub use self::emit::{
     format_fssm_compute_hdr_diag, format_fssm_compute_spv_err_diag, format_fssm_exp_target_diag,
     format_fssm_hdr_diag, format_fssm_sgpr_diag, format_fssm_spv_err_diag, format_fssm_vgpr_diag,
 };
-#[allow(unused_imports)]
-pub(super) use self::fallback::program_needs_bvh_stub;
 pub use self::fallback::{
     FssmEmitCounters, MAX_FSSM_FALLBACK_DIAG_LINES, fssm_bvh_float_mode_requested,
     fssm_emit_counters, fssm_force_bvh_stub_enabled, parse_bvh_float_mode, parse_force_bvh_stub,
@@ -43,6 +41,8 @@ pub(super) use self::fallback::{
     FssmEmitMode, emit_compute_with_fallback, is_helper_lane_approx_refusal,
     program_needs_helper_lane_approx, record_fssm_emit_success,
 };
+#[allow(unused_imports)]
+pub(super) use self::fallback::{is_bvh_intersect_mnemonic, program_needs_bvh_stub};
 pub(super) use self::format::format_osg_summary;
 #[allow(unused_imports)]
 pub(super) use self::format::{

@@ -1969,6 +1969,16 @@ impl ShaderCache {
         } else {
             gfx10_spv::spirv::BvhFloatMode::CheckedPortable
         };
+        let is_dxbc = bytes[..4] == crate::dxbc::DXBC_MAGIC;
+        let would_salt_bvh = is_dxbc
+            && (effective_force_bvh_stub
+                || norm_bvh_float_mode == gfx10_spv::spirv::BvhFloatMode::NativeFloatPreserve);
+        let (effective_force_bvh_stub, norm_bvh_float_mode) =
+            if would_salt_bvh && !crate::dxbc::dxbc_compute_may_use_bvh(bytes, expected_stage) {
+                (false, gfx10_spv::spirv::BvhFloatMode::CheckedPortable)
+            } else {
+                (effective_force_bvh_stub, norm_bvh_float_mode)
+            };
         let norm_options = ShaderCompileOptions {
             force_sampler_table: norm_force,
             inline_sampler_base_offset: norm_base,
@@ -1981,7 +1991,7 @@ impl ShaderCache {
         };
         let mut hasher = blake3::Hasher::new();
         hasher.update(bytes);
-        if bytes[..4] == crate::dxbc::DXBC_MAGIC {
+        if is_dxbc {
             if let Some(rs) = root_sig {
                 rs.hash_into(&mut hasher);
             }
@@ -2804,5 +2814,215 @@ mod tests {
         .join();
         assert!(panic_res.is_err());
         assert_eq!(cache.in_flight_compiles(), 0);
+    }
+
+    fn build_test_dxbc_container(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let header = 32 + chunks.len() * 4;
+        let mut body = Vec::new();
+        let mut offsets = Vec::new();
+        for &(tag, data) in chunks {
+            offsets.push((header + body.len()) as u32);
+            body.extend_from_slice(tag);
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+        }
+        let total = (header + body.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        for off in offsets {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn build_test_nobc_dxbc(stage_kind: u32, isa_words: &[u32]) -> Vec<u8> {
+        use std::io::Write as _;
+
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+
+        let isa: Vec<u8> = isa_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code_off = crate::nobc_fssm::FSSM_MIN_HEADER_BYTES;
+        let code_size = isa.len();
+        let code_end = code_off + code_size;
+        let mut fssm = vec![0u8; code_end];
+        fssm[0x00..0x04].copy_from_slice(&crate::nobc_fssm::FSSM_MAGIC);
+        fssm[0x04..0x08].copy_from_slice(&crate::nobc_fssm::FSSM_VERSION.to_le_bytes());
+        fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
+        fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+        fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+        fssm[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+        fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+        fssm[code_off..code_end].copy_from_slice(&isa);
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&fssm).expect("zlib write");
+        let compressed = enc.finish().expect("zlib finish");
+
+        let mut xbch = vec![0u8; crate::nobc_fssm::XBCH_HEADER_BYTES + compressed.len()];
+        xbch[0x00..0x04].copy_from_slice(&crate::nobc_fssm::XBCH_MAGIC);
+        xbch[0x04..0x08].copy_from_slice(&crate::nobc_fssm::XBCH_VERSION.to_le_bytes());
+        xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+        xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+        xbch[crate::nobc_fssm::XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+        let program_version = (stage_kind << 16) | (6u32 << 4);
+        let total_dxil_len = 24 + crate::nobc_fssm::NOBC_MAGIC.len() + xbch.len();
+        let mut dxil = Vec::with_capacity(total_dxil_len);
+        dxil.extend_from_slice(&program_version.to_le_bytes());
+        dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+        dxil.extend_from_slice(b"DXIL");
+        dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        dxil.extend_from_slice(&16u32.to_le_bytes());
+        dxil.extend_from_slice(&(crate::nobc_fssm::NOBC_MAGIC.len() as u32).to_le_bytes());
+        dxil.extend_from_slice(&crate::nobc_fssm::NOBC_MAGIC);
+        dxil.extend_from_slice(&xbch);
+
+        build_test_dxbc_container(&[(b"DXIL", &dxil)])
+    }
+
+    fn build_test_root_sig() -> crate::root_sig::NyrsRootSignature {
+        crate::root_sig::NyrsRootSignature {
+            parameters: vec![crate::root_sig::RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 4,
+            }],
+            static_samplers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn make_cache_key_scopes_bvh_salts_to_bvh_shaders_lazily_and_fails_closed() {
+        use gfx10_spv::spirv::BvhFloatMode;
+
+        const S_ENDPGM: u32 = crate::nobc_fssm::S_ENDPGM;
+        const S_NOP_0: u32 = 0xBF80_0000;
+        // MIMG `image_bvh_intersect_ray v[12:15], v[1:11], s[8:11] dmask:0xf unorm r128`.
+        const IMAGE_BVH_W0: u32 = 0xF198_9F01;
+        const IMAGE_BVH_W1: u32 = 0x0002_0C01;
+        // MIMG `image_bvh64_intersect_ray` (opcode 0xE7 = 0xE6 + 1).
+        const IMAGE_BVH64_W0: u32 = 0xF19C_9F01;
+
+        let rs = build_test_root_sig();
+        let non_bvh_cs = build_test_nobc_dxbc(5, &[S_NOP_0, S_ENDPGM]);
+        let bvh_cs = build_test_nobc_dxbc(5, &[IMAGE_BVH_W0, IMAGE_BVH_W1, S_ENDPGM]);
+        let bvh64_cs = build_test_nobc_dxbc(5, &[IMAGE_BVH64_W0, IMAGE_BVH_W1, S_ENDPGM]);
+        let malformed_cs = {
+            let mut bad = vec![0u8; 32];
+            bad[..4].copy_from_slice(b"DXBC");
+            bad
+        };
+
+        let opts_default = ShaderCompileOptions {
+            fssm_bvh_software_guest_va: true,
+            ..ShaderCompileOptions::default()
+        };
+        let opts_native = ShaderCompileOptions {
+            fssm_bvh_software_guest_va: true,
+            bvh_float_mode: BvhFloatMode::NativeFloatPreserve,
+            ..ShaderCompileOptions::default()
+        };
+        let opts_stub = ShaderCompileOptions {
+            fssm_bvh_software_guest_va: true,
+            force_bvh_stub: true,
+            ..ShaderCompileOptions::default()
+        };
+
+        let expected_hash = |bytes: &[u8], salt: Option<&[u8]>| -> ShaderCacheKey {
+            let mut h = blake3::Hasher::new();
+            h.update(bytes);
+            rs.hash_into(&mut h);
+            if let Some(tag) = salt {
+                h.update(tag);
+            }
+            (*h.finalize().as_bytes(), stage_key(ShaderStage::Compute))
+        };
+
+        // 1. Default CheckedPortable path is lazy: zero BVH scans (even on BVH shaders).
+        crate::dxbc::reset_dxbc_bvh_scan_calls();
+        let (k_bvh_def, norm_bvh_def) =
+            ShaderCache::make_cache_key(&bvh_cs, ShaderStage::Compute, Some(&rs), opts_default);
+        assert_eq!(crate::dxbc::dxbc_bvh_scan_calls(), 0);
+        assert_eq!(k_bvh_def, expected_hash(&bvh_cs, None));
+        assert_eq!(norm_bvh_def.bvh_float_mode, BvhFloatMode::CheckedPortable);
+        assert!(!norm_bvh_def.force_bvh_stub);
+
+        // 2. Non-BVH rooted compute collapses NativeFloatPreserve and stub to CheckedPortable.
+        let (k_nb_def, _) =
+            ShaderCache::make_cache_key(&non_bvh_cs, ShaderStage::Compute, Some(&rs), opts_default);
+        crate::dxbc::reset_dxbc_bvh_scan_calls();
+        let (k_nb_nat, norm_nb_nat) =
+            ShaderCache::make_cache_key(&non_bvh_cs, ShaderStage::Compute, Some(&rs), opts_native);
+        assert_eq!(crate::dxbc::dxbc_bvh_scan_calls(), 1);
+        assert_eq!(k_nb_nat, k_nb_def);
+        assert_eq!(k_nb_nat, expected_hash(&non_bvh_cs, None));
+        assert_eq!(norm_nb_nat.bvh_float_mode, BvhFloatMode::CheckedPortable);
+        assert!(!norm_nb_nat.force_bvh_stub);
+
+        crate::dxbc::reset_dxbc_bvh_scan_calls();
+        let (k_nb_stub, norm_nb_stub) =
+            ShaderCache::make_cache_key(&non_bvh_cs, ShaderStage::Compute, Some(&rs), opts_stub);
+        assert_eq!(crate::dxbc::dxbc_bvh_scan_calls(), 1);
+        assert_eq!(k_nb_stub, k_nb_def);
+        assert_eq!(norm_nb_stub.bvh_float_mode, BvhFloatMode::CheckedPortable);
+        assert!(!norm_nb_stub.force_bvh_stub);
+
+        // 3. BVH and BVH64 compute shaders keep exact tag bytes and distinct keys.
+        for bvh_blob in [&bvh_cs, &bvh64_cs] {
+            let (k_def, _) = ShaderCache::make_cache_key(
+                bvh_blob,
+                ShaderStage::Compute,
+                Some(&rs),
+                opts_default,
+            );
+            let (k_nat, norm_nat) =
+                ShaderCache::make_cache_key(bvh_blob, ShaderStage::Compute, Some(&rs), opts_native);
+            let (k_stub, norm_stub) =
+                ShaderCache::make_cache_key(bvh_blob, ShaderStage::Compute, Some(&rs), opts_stub);
+            assert_eq!(k_def, expected_hash(bvh_blob, None));
+            assert_eq!(k_nat, expected_hash(bvh_blob, Some(b"NYXIBVH\0NATF\x01")));
+            assert_eq!(k_stub, expected_hash(bvh_blob, Some(b"NYXIBVH\0STUB\x01")));
+            assert_ne!(k_nat, k_def);
+            assert_ne!(k_stub, k_def);
+            assert_ne!(k_nat, k_stub);
+            assert_eq!(norm_nat.bvh_float_mode, BvhFloatMode::NativeFloatPreserve);
+            assert!(norm_stub.force_bvh_stub);
+        }
+
+        // 4. Malformed DXBC fails closed and retains both salts.
+        let (k_bad_def, _) = ShaderCache::make_cache_key(
+            &malformed_cs,
+            ShaderStage::Compute,
+            Some(&rs),
+            opts_default,
+        );
+        let (k_bad_nat, norm_bad_nat) = ShaderCache::make_cache_key(
+            &malformed_cs,
+            ShaderStage::Compute,
+            Some(&rs),
+            opts_native,
+        );
+        let (k_bad_stub, norm_bad_stub) =
+            ShaderCache::make_cache_key(&malformed_cs, ShaderStage::Compute, Some(&rs), opts_stub);
+        assert_eq!(k_bad_def, expected_hash(&malformed_cs, None));
+        assert_eq!(
+            k_bad_nat,
+            expected_hash(&malformed_cs, Some(b"NYXIBVH\0NATF\x01"))
+        );
+        assert_eq!(
+            k_bad_stub,
+            expected_hash(&malformed_cs, Some(b"NYXIBVH\0STUB\x01"))
+        );
+        assert_eq!(
+            norm_bad_nat.bvh_float_mode,
+            BvhFloatMode::NativeFloatPreserve
+        );
+        assert!(norm_bad_stub.force_bvh_stub);
     }
 }

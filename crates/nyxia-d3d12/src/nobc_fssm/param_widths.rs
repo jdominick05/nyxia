@@ -6,6 +6,7 @@ use gfx10_spv::gfx10::{self, Fields, Operand};
 
 use crate::shader::{ParamWidthsSpec, ShaderBridgeError};
 
+use super::diag::is_bvh_intersect_mnemonic;
 use super::isa_patch::detect_wave64;
 use super::unpack::unpack_nobc_fssm;
 
@@ -217,6 +218,39 @@ pub(crate) fn infer_nobc_fssm_param_widths(
     let decoded = gfx10::decode(&unpacked.isa).map_err(ShaderBridgeError::Gfx10Spv)?;
     let wave64 = detect_wave64(&decoded)?;
     infer_param_widths_from_decoded(&decoded, wave64, expected_stage)
+}
+
+/// Lightweight unpack + decode scan reporting whether a compute `NOBC`/`FSSM`
+/// DXIL payload contains `image_bvh_intersect_ray` or
+/// `image_bvh64_intersect_ray` without running IR build or SPIR-V emission.
+///
+/// Non-compute stages return `Ok(false)`. Any unpack, stage-mismatch, or decode
+/// error is returned so callers can fail closed.
+pub(crate) fn nobc_fssm_compute_uses_bvh(
+    dxil_bytes: &[u8],
+    expected_stage: ShaderStage,
+) -> Result<bool, ShaderBridgeError> {
+    if expected_stage != ShaderStage::Compute {
+        return Ok(false);
+    }
+    let unpacked = unpack_nobc_fssm(dxil_bytes)?;
+    match unpacked.stage {
+        Some(ShaderStage::Compute) => {}
+        Some(_) => {
+            return Err(ShaderBridgeError::Malformed(
+                "NOBC FSSM shader stage does not match pipeline stage",
+            ));
+        }
+        None => {
+            return Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM header has unsupported shader stage",
+            ));
+        }
+    }
+    let decoded = gfx10::decode(&unpacked.isa).map_err(ShaderBridgeError::Gfx10Spv)?;
+    Ok(decoded
+        .iter()
+        .any(|inst| inst.name().is_some_and(is_bvh_intersect_mnemonic)))
 }
 
 /// Infer a canonical [`ParamWidthsSpec`] from decoded GFX10 instructions.
