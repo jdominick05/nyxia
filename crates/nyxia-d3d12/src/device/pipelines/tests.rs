@@ -1384,6 +1384,7 @@ fn param_widths_pipeline_pairing_via_mock_host_and_depth_only() {
         None,
         None,
         None,
+        None,
         Some(Arc::new(reloaded_cache)),
         None,
         DeviceOrigin::Windows,

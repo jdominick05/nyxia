@@ -55,6 +55,41 @@ pub struct GuestVirtualAllocation {
 pub type VirtualAllocationQueryCallback =
     Arc<dyn Fn(usize) -> Option<GuestVirtualAllocation> + Send + Sync>;
 
+/// Provenance of a trustworthy guest logical extent returned by
+/// [`GuestLogicalExtentQueryCallback`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestLogicalExtentSource {
+    /// Exact `XMemAlloc` / `XMemAllocDefault` logical allocation (`requested_size`).
+    XMemAlloc,
+    /// Disjoint physical-page mapping interval (`XMemState::mappings`, `base -> len`).
+    XMemMapping,
+}
+
+impl GuestLogicalExtentSource {
+    /// Privacy-safe static token matching `frame_inspect`'s `guest_extent_source`.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::XMemAlloc => "xmem_alloc",
+            Self::XMemMapping => "xmem_mapping",
+        }
+    }
+}
+
+/// Read-only trustworthy logical extent covering a guest virtual address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestLogicalExtent {
+    /// Source table (`XMemAlloc` or `XMemMapping`).
+    pub source: GuestLogicalExtentSource,
+    /// Remaining logical bytes from the queried address to the end of the covering extent.
+    pub remaining_bytes: u64,
+}
+
+/// Optional query callback resolving a guest virtual address to its exact XMem logical extent.
+pub type GuestLogicalExtentQueryCallback =
+    Arc<dyn Fn(usize) -> Option<GuestLogicalExtent> + Send + Sync>;
+
 /// Lifetime guard returned by [`GuestMemoryPinner::pin_readable`] that prevents the backing
 /// guest virtual-memory range from being freed, decommitted, or made unreadable while live.
 pub trait GuestMemoryPin: Send + Sync {}
@@ -232,6 +267,9 @@ pub struct D3D12RuntimeContext {
     pub event_signaler: Option<EventSignalerCallback>,
     /// Optional guest virtual-allocation query used by `OpenExistingHeapFromAddress`.
     pub virtual_allocation_query: Option<VirtualAllocationQueryCallback>,
+    /// Optional read-only guest XMem logical-extent query used by `#1009` attribution and
+    /// opt-in `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` diagnostics.
+    pub guest_logical_extent_query: Option<GuestLogicalExtentQueryCallback>,
     /// Optional guest allocator used by committed-resource creation (slots 27 and 127).
     pub resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
     /// Optional guest virtual-memory pinner gating zero-copy host buffer imports.
@@ -286,6 +324,7 @@ impl D3D12RuntimeContext {
             frame_sink,
             event_signaler,
             virtual_allocation_query: None,
+            guest_logical_extent_query: None,
             resource_allocator: None,
             memory_pinner: None,
             dirty_page_tracker: None,
@@ -309,6 +348,30 @@ impl D3D12RuntimeContext {
             frame_sink: Arc::clone(&self.frame_sink),
             event_signaler: self.event_signaler.clone(),
             virtual_allocation_query: Some(query),
+            guest_logical_extent_query: self.guest_logical_extent_query.clone(),
+            resource_allocator: self.resource_allocator.clone(),
+            memory_pinner: self.memory_pinner.clone(),
+            dirty_page_tracker: self.dirty_page_tracker.clone(),
+            shader_cache: self.shader_cache.clone(),
+            xbox_vm_mapper: self.xbox_vm_mapper.clone(),
+            backing_alias_resolver: self.backing_alias_resolver.clone(),
+            usage_journal: self.usage_journal.clone(),
+        })
+    }
+
+    /// Return a new context sharing this context's existing callbacks and caches with
+    /// `query` installed for read-only XMem logical-extent lookups. Call before `enter()`.
+    #[must_use]
+    pub fn with_guest_logical_extent_query(
+        self: Arc<Self>,
+        query: GuestLogicalExtentQueryCallback,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            host: Arc::clone(&self.host),
+            frame_sink: Arc::clone(&self.frame_sink),
+            event_signaler: self.event_signaler.clone(),
+            virtual_allocation_query: self.virtual_allocation_query.clone(),
+            guest_logical_extent_query: Some(query),
             resource_allocator: self.resource_allocator.clone(),
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
@@ -332,6 +395,7 @@ impl D3D12RuntimeContext {
             frame_sink: Arc::clone(&self.frame_sink),
             event_signaler: self.event_signaler.clone(),
             virtual_allocation_query: self.virtual_allocation_query.clone(),
+            guest_logical_extent_query: self.guest_logical_extent_query.clone(),
             resource_allocator: Some(allocator),
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
@@ -355,6 +419,7 @@ impl D3D12RuntimeContext {
             frame_sink: Arc::clone(&self.frame_sink),
             event_signaler: self.event_signaler.clone(),
             virtual_allocation_query: self.virtual_allocation_query.clone(),
+            guest_logical_extent_query: self.guest_logical_extent_query.clone(),
             resource_allocator: self.resource_allocator.clone(),
             memory_pinner: Some(pinner),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
@@ -378,6 +443,7 @@ impl D3D12RuntimeContext {
             frame_sink: Arc::clone(&self.frame_sink),
             event_signaler: self.event_signaler.clone(),
             virtual_allocation_query: self.virtual_allocation_query.clone(),
+            guest_logical_extent_query: self.guest_logical_extent_query.clone(),
             resource_allocator: self.resource_allocator.clone(),
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: Some(tracker),
@@ -398,6 +464,7 @@ impl D3D12RuntimeContext {
             frame_sink: Arc::clone(&self.frame_sink),
             event_signaler: self.event_signaler.clone(),
             virtual_allocation_query: self.virtual_allocation_query.clone(),
+            guest_logical_extent_query: self.guest_logical_extent_query.clone(),
             resource_allocator: self.resource_allocator.clone(),
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
@@ -420,6 +487,7 @@ impl D3D12RuntimeContext {
             frame_sink: Arc::clone(&self.frame_sink),
             event_signaler: self.event_signaler.clone(),
             virtual_allocation_query: self.virtual_allocation_query.clone(),
+            guest_logical_extent_query: self.guest_logical_extent_query.clone(),
             resource_allocator: self.resource_allocator.clone(),
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
@@ -443,6 +511,7 @@ impl D3D12RuntimeContext {
             frame_sink: Arc::clone(&self.frame_sink),
             event_signaler: self.event_signaler.clone(),
             virtual_allocation_query: self.virtual_allocation_query.clone(),
+            guest_logical_extent_query: self.guest_logical_extent_query.clone(),
             resource_allocator: self.resource_allocator.clone(),
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
@@ -463,6 +532,7 @@ impl D3D12RuntimeContext {
             frame_sink: Arc::clone(&self.frame_sink),
             event_signaler: self.event_signaler.clone(),
             virtual_allocation_query: self.virtual_allocation_query.clone(),
+            guest_logical_extent_query: self.guest_logical_extent_query.clone(),
             resource_allocator: self.resource_allocator.clone(),
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
@@ -522,6 +592,7 @@ pub(crate) fn create_runtime_device(
         Arc::clone(&ctx.host),
         fence_signaler,
         ctx.virtual_allocation_query.clone(),
+        ctx.guest_logical_extent_query.clone(),
         ctx.resource_allocator.clone(),
         ctx.memory_pinner.clone(),
         ctx.dirty_page_tracker.clone(),

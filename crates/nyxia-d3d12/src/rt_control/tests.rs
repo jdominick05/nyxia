@@ -1186,3 +1186,108 @@ fn cmdlist_reset_and_drop_never_leak_rt_timestamp_slots_on_wait_idle_failure() {
     collector.destroy_after_quiesce();
     collector2.destroy_after_quiesce();
 }
+
+#[test]
+fn parse_diag_psb_uma_mode_fails_closed() {
+    assert_eq!(parse_diag_psb_uma_mode(None), DiagPsbUmaMode::Off);
+    assert_eq!(parse_diag_psb_uma_mode(Some("")), DiagPsbUmaMode::Off);
+    assert_eq!(parse_diag_psb_uma_mode(Some("   ")), DiagPsbUmaMode::Off);
+    assert_eq!(parse_diag_psb_uma_mode(Some("off")), DiagPsbUmaMode::Off);
+    assert_eq!(parse_diag_psb_uma_mode(Some("OFF")), DiagPsbUmaMode::Off);
+    assert_eq!(
+        parse_diag_psb_uma_mode(Some("shadow_canary")),
+        DiagPsbUmaMode::Off
+    );
+    assert_eq!(
+        parse_diag_psb_uma_mode(Some("anything")),
+        DiagPsbUmaMode::Off
+    );
+    assert_eq!(
+        parse_diag_psb_uma_mode(Some("verified_extent")),
+        DiagPsbUmaMode::VerifiedExtent
+    );
+    assert_eq!(
+        parse_diag_psb_uma_mode(Some("  VERIFIED_EXTENT  ")),
+        DiagPsbUmaMode::VerifiedExtent
+    );
+    assert_eq!(DiagPsbUmaMode::Off.as_str(), "off");
+    assert_eq!(DiagPsbUmaMode::VerifiedExtent.as_str(), "verified_extent");
+}
+
+#[test]
+fn rt_timestamps_histogram_percentiles_are_accurate_and_monotonic() {
+    use super::timestamps::{RtTimestampDispatchTag, RtTimestampsSnapshot};
+
+    let empty = RtTimestampsSnapshot::default();
+    assert_eq!(empty.builder_p50_us, 0.0);
+    assert_eq!(empty.builder_p95_us, 0.0);
+    assert_eq!(empty.builder_p99_us, 0.0);
+    assert_eq!(empty.traversal_p50_us, 0.0);
+    assert_eq!(empty.traversal_p95_us, 0.0);
+    assert_eq!(empty.traversal_p99_us, 0.0);
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let collector = RtTimestampCollector::with_capacity(Arc::clone(&host), 128, false);
+    let builder_tag = RtTimestampDispatchTag {
+        pso_hash: "aaaa000000000000".to_string(),
+        kind: RtPassKind::VaBuilder,
+        dispatch_dims: None,
+    };
+    let traversal_tag = RtTimestampDispatchTag {
+        pso_hash: "bbbb000000000000".to_string(),
+        kind: RtPassKind::BvhTraversal,
+        dispatch_dims: None,
+    };
+
+    // Record 100 uniform samples 1..=100 us for VaBuilder and bimodal samples for BvhTraversal.
+    collector.record_samples_for_test(
+        (1u64..=100).map(|us| (builder_tag.clone(), (us as f64) / 1000.0)),
+    );
+    collector.record_samples_for_test(
+        (0..90)
+            .map(|_| (traversal_tag.clone(), 0.010)) // 10 us
+            .chain((0..6).map(|_| (traversal_tag.clone(), 0.500))) // 500 us
+            .chain((0..4).map(|_| (traversal_tag.clone(), 2.000))), // 2000 us
+    );
+
+    let snap = collector.snapshot();
+    assert_eq!(snap.builder_dispatches, 100);
+    assert!(
+        (snap.builder_p50_us - 50.0).abs() <= 4.0,
+        "p50={}",
+        snap.builder_p50_us
+    );
+    assert!(
+        (snap.builder_p95_us - 95.0).abs() <= 4.0,
+        "p95={}",
+        snap.builder_p95_us
+    );
+    assert!(
+        (snap.builder_p99_us - 99.0).abs() <= 4.0,
+        "p99={}",
+        snap.builder_p99_us
+    );
+    assert!(snap.builder_p50_us <= snap.builder_p95_us);
+    assert!(snap.builder_p95_us <= snap.builder_p99_us);
+
+    assert_eq!(snap.traversal_dispatches, 100);
+    assert!((snap.traversal_p50_us - 10.0).abs() < 1e-6);
+    assert!(
+        (snap.traversal_p95_us - 500.0).abs() <= 32.0,
+        "p95={}",
+        snap.traversal_p95_us
+    );
+    assert!(
+        (snap.traversal_p99_us - 2000.0).abs() <= 128.0,
+        "p99={}",
+        snap.traversal_p99_us
+    );
+    assert!(snap.traversal_p50_us <= snap.traversal_p95_us);
+    assert!(snap.traversal_p95_us <= snap.traversal_p99_us);
+
+    // Overflow sample saturates cleanly instead of panicking or producing NaN/Inf.
+    collector.record_samples_for_test([(builder_tag, 500_000.0)]);
+    let overflow_snap = collector.snapshot();
+    assert!(overflow_snap.builder_p99_us.is_finite());
+    assert!(overflow_snap.builder_p99_us > 0.0);
+}

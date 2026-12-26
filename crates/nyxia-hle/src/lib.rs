@@ -52,7 +52,8 @@ pub use exception_dispatch::{
 };
 pub use exports::{ExportKey, ExportRegistry, normalize_module_name};
 pub use gamecore::{
-    XMemTitleHookAllocOutcome, register_gamecore_exports, xmem_alloc_guest,
+    GuestLogicalExtent, GuestLogicalExtentSource, XMemTitleHookAllocOutcome,
+    query_xmem_logical_extent, register_gamecore_exports, xmem_alloc_guest,
     xmem_alloc_through_title_hooks, xmem_free_guest,
 };
 pub use gdk::{

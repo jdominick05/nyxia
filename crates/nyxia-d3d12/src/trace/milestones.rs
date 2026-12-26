@@ -46,6 +46,13 @@ pub struct GpuExecutionMilestones {
     pub inline_va_draws_skipped: AtomicU64,
     pub unbounded_psb_bitcast_dispatches_skipped: AtomicU64,
     pub unbounded_psb_bitcast_draws_skipped: AtomicU64,
+    /// Guarded mutating PSB draws/dispatches admitted by `NYXIA_DIAG_PSB_UMA_MODE=verified_extent`.
+    pub diag_psb_uma_admitted: AtomicU64,
+    /// Guarded mutating PSB draws/dispatches rejected as unknown/coarse/unbound under
+    /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent`.
+    pub diag_psb_uma_rejected_unknown: AtomicU64,
+    /// `DeviceLost` GPU faults observed on queues carrying a `verified_extent`-admitted command list.
+    pub diag_psb_uma_gpu_faults: AtomicU64,
     pub rt_stage_gated_dispatches_skipped: AtomicU64,
     pub pso_stream_rejects: AtomicU64,
     pub pso_stream_rejects_mesh_stage: AtomicU64,
@@ -98,6 +105,9 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub inline_va_draws_skipped: u64,
     pub unbounded_psb_bitcast_dispatches_skipped: u64,
     pub unbounded_psb_bitcast_draws_skipped: u64,
+    pub diag_psb_uma_admitted: u64,
+    pub diag_psb_uma_rejected_unknown: u64,
+    pub diag_psb_uma_gpu_faults: u64,
     pub rt_stage_gated_dispatches_skipped: u64,
     pub pso_stream_rejects: u64,
     pub pso_stream_rejects_mesh_stage: u64,
@@ -195,6 +205,15 @@ impl GpuExecutionMilestonesSnapshot {
             unbounded_psb_bitcast_draws_skipped: self
                 .unbounded_psb_bitcast_draws_skipped
                 .saturating_sub(baseline.unbounded_psb_bitcast_draws_skipped),
+            diag_psb_uma_admitted: self
+                .diag_psb_uma_admitted
+                .saturating_sub(baseline.diag_psb_uma_admitted),
+            diag_psb_uma_rejected_unknown: self
+                .diag_psb_uma_rejected_unknown
+                .saturating_sub(baseline.diag_psb_uma_rejected_unknown),
+            diag_psb_uma_gpu_faults: self
+                .diag_psb_uma_gpu_faults
+                .saturating_sub(baseline.diag_psb_uma_gpu_faults),
             rt_stage_gated_dispatches_skipped: self
                 .rt_stage_gated_dispatches_skipped
                 .saturating_sub(baseline.rt_stage_gated_dispatches_skipped),
@@ -262,6 +281,9 @@ impl GpuExecutionMilestones {
             inline_va_draws_skipped: AtomicU64::new(0),
             unbounded_psb_bitcast_dispatches_skipped: AtomicU64::new(0),
             unbounded_psb_bitcast_draws_skipped: AtomicU64::new(0),
+            diag_psb_uma_admitted: AtomicU64::new(0),
+            diag_psb_uma_rejected_unknown: AtomicU64::new(0),
+            diag_psb_uma_gpu_faults: AtomicU64::new(0),
             rt_stage_gated_dispatches_skipped: AtomicU64::new(0),
             pso_stream_rejects: AtomicU64::new(0),
             pso_stream_rejects_mesh_stage: AtomicU64::new(0),
@@ -313,6 +335,11 @@ impl GpuExecutionMilestones {
             unbounded_psb_bitcast_draws_skipped: self
                 .unbounded_psb_bitcast_draws_skipped
                 .load(Ordering::Acquire),
+            diag_psb_uma_admitted: self.diag_psb_uma_admitted.load(Ordering::Acquire),
+            diag_psb_uma_rejected_unknown: self
+                .diag_psb_uma_rejected_unknown
+                .load(Ordering::Acquire),
+            diag_psb_uma_gpu_faults: self.diag_psb_uma_gpu_faults.load(Ordering::Acquire),
             rt_stage_gated_dispatches_skipped: self
                 .rt_stage_gated_dispatches_skipped
                 .load(Ordering::Acquire),
@@ -368,6 +395,10 @@ impl GpuExecutionMilestones {
             .store(0, Ordering::Release);
         self.unbounded_psb_bitcast_draws_skipped
             .store(0, Ordering::Release);
+        self.diag_psb_uma_admitted.store(0, Ordering::Release);
+        self.diag_psb_uma_rejected_unknown
+            .store(0, Ordering::Release);
+        self.diag_psb_uma_gpu_faults.store(0, Ordering::Release);
         self.rt_stage_gated_dispatches_skipped
             .store(0, Ordering::Release);
         self.pso_stream_rejects.store(0, Ordering::Release);
@@ -678,6 +709,27 @@ pub fn record_unbounded_psb_bitcast_dispatch_skipped() {
 pub fn record_unbounded_psb_bitcast_draw_skipped() {
     GPU_MILESTONES
         .unbounded_psb_bitcast_draws_skipped
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `diag_psb_uma_admitted` (`#1009`).
+pub fn record_diag_psb_uma_admitted() {
+    GPU_MILESTONES
+        .diag_psb_uma_admitted
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `diag_psb_uma_rejected_unknown` (`#1009`).
+pub fn record_diag_psb_uma_rejected_unknown() {
+    GPU_MILESTONES
+        .diag_psb_uma_rejected_unknown
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `diag_psb_uma_gpu_faults` (`#1009`).
+pub fn record_diag_psb_uma_gpu_fault() {
+    GPU_MILESTONES
+        .diag_psb_uma_gpu_faults
         .fetch_add(1, Ordering::Relaxed);
 }
 

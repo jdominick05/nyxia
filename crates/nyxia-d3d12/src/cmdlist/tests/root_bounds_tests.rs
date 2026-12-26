@@ -1810,3 +1810,406 @@ fn sparse_alias_remaining_and_guest_extent_precedence_and_gate_unchanged() {
         assert_eq!(ev.bound_root_buffers[2].guest_extent_remaining_bytes, None);
     });
 }
+
+#[test]
+fn diag_psb_uma_verified_extent_clamping_admission_and_fail_closed_invariants() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    use crate::cmdlist::roots::{
+        cmd_set_compute_root_shader_resource_view, cmd_set_compute_root_unordered_access_view,
+    };
+    use crate::exports::{
+        D3D12RuntimeContext, GuestLogicalExtent, GuestLogicalExtentQueryCallback,
+        GuestLogicalExtentSource, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+        XboxPageMappingOp,
+    };
+    use crate::rt_control::DiagPsbUmaMode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+
+    let committed_va: u64 = 0x5000_0000;
+    let sparse_dest: u64 = 0x5100_0000;
+    let xmem_alloc_va: u64 = 0x5200_0000;
+    let xmem_map_va: u64 = 0x5300_0000;
+    let coarse_region_va: u64 = 0x5400_0000;
+    let coarse_alloc_va: u64 = 0x5500_0000;
+    let backing_base: u64 = 0x5600_0000;
+    let slab_size: u64 = 65536;
+
+    let make_buf = |sz: u64| {
+        host.create_buffer(
+            &BufferDesc::new(
+                sz,
+                BufferUsage {
+                    unordered_access: true,
+                    constant: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("buf")
+    };
+    let slab_buf = make_buf(slab_size);
+    let committed_buf = make_buf(4096);
+    buffer_addrs.insert(committed_va, 4096, committed_buf);
+    buffer_addrs.insert_uma_slab(sparse_dest, slab_size, slab_buf);
+    buffer_addrs.insert_uma_slab(xmem_alloc_va, slab_size, slab_buf);
+    buffer_addrs.insert_uma_slab(xmem_map_va, slab_size, slab_buf);
+    buffer_addrs.insert_uma_slab(coarse_region_va, slab_size, slab_buf);
+    buffer_addrs.insert_uma_slab(coarse_alloc_va, slab_size, slab_buf);
+    buffer_addrs.insert_uma_slab(backing_base, slab_size, slab_buf);
+    buffer_addrs.apply_page_mapping_ops(&[XboxPageMappingOp::Map {
+        dest_va: sparse_dest,
+        backing_va: backing_base,
+        byte_len: 12288,
+    }]);
+
+    let logical_calls = Arc::new(AtomicUsize::new(0));
+    let logical_calls_cb = Arc::clone(&logical_calls);
+    let logical_query: GuestLogicalExtentQueryCallback = Arc::new(move |addr| {
+        logical_calls_cb.fetch_add(1, Ordering::Relaxed);
+        let a = addr as u64;
+        if a == xmem_alloc_va + 256 {
+            Some(GuestLogicalExtent {
+                source: GuestLogicalExtentSource::XMemAlloc,
+                remaining_bytes: 1024,
+            })
+        } else if a == xmem_map_va + 512 {
+            Some(GuestLogicalExtent {
+                source: GuestLogicalExtentSource::XMemMapping,
+                remaining_bytes: 2048,
+            })
+        } else if a == sparse_dest + 256 {
+            // Must lose to higher-precedence `sparse_alias` in skip attribution and clamping.
+            Some(GuestLogicalExtent {
+                source: GuestLogicalExtentSource::XMemAlloc,
+                remaining_bytes: 9999,
+            })
+        } else {
+            None
+        }
+    });
+
+    let va_calls = Arc::new(AtomicUsize::new(0));
+    let va_calls_cb = Arc::clone(&va_calls);
+    let va_query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        va_calls_cb.fetch_add(1, Ordering::Relaxed);
+        let a = addr as u64;
+        if a == coarse_region_va + 256 {
+            Some(GuestVirtualAllocation {
+                allocation_base: coarse_region_va as usize,
+                allocation_size: slab_size as usize,
+                region_base: coarse_region_va as usize,
+                region_size: 32768,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        } else if a == coarse_alloc_va + 256 {
+            Some(GuestVirtualAllocation {
+                allocation_base: coarse_alloc_va as usize,
+                allocation_size: slab_size as usize,
+                region_base: coarse_alloc_va as usize,
+                region_size: 0,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        } else {
+            None
+        }
+    });
+
+    let _rt_guard =
+        D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(crate::FrameSink::new()), None)
+            .with_guest_logical_extent_query(logical_query)
+            .with_virtual_allocation_query(va_query)
+            .enter();
+
+    let importer = Arc::new(UmaAutoImporter::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        None,
+        None,
+        true,
+    ));
+    let cl = new_xbox_command_list_with_uma(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        Some(importer),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cl");
+
+    let params = vec![
+        RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 1,
+            register_space: 0,
+        },
+    ];
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.is_xbox = true;
+        rec.compute_root = PhaseRootState::default();
+        rec.compute_root.params = params;
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = 1u64 << 1;
+        rec.compute_pso_mutating_unknown_root = false;
+    }
+
+    // Default `Off`: zero extra extent queries on bind and remains fail-closed.
+    assert_eq!(cl.state.rt_control.diag_psb_uma_mode(), DiagPsbUmaMode::Off);
+    let before_off = crate::trace::snapshot_gpu_execution_milestones();
+    unsafe {
+        cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 0, coarse_region_va + 256);
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, xmem_alloc_va + 256);
+    }
+    assert_eq!(logical_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(va_calls.load(Ordering::Relaxed), 0);
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        assert_eq!(
+            rec.eval_compute_psb_bitcast_skip_reason(DiagPsbUmaMode::Off),
+            Some("guarded_mutating_psb_unclamped_uma")
+        );
+        // Bind size is NOT clamped in default Off mode.
+        assert_eq!(
+            rec.compute_root.descriptors.get(&1).unwrap().1,
+            slab_size - 256
+        );
+        assert!(rec.compute_root.verified_bounded_descriptors.is_empty());
+    }
+    let after_off = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before_off);
+    assert_eq!(after_off.diag_psb_uma_admitted, 0);
+    assert_eq!(after_off.diag_psb_uma_rejected_unknown, 0);
+
+    // Enable `VerifiedExtent` without mutating process env vars.
+    cl.state
+        .rt_control
+        .set_diag_psb_uma_mode(DiagPsbUmaMode::VerifiedExtent);
+
+    // (a) Read-only unclamped SRV (param 0) + clamped/committed mutating UAV (param 1):
+    //     admitted ONLY when `!mutating_unknown_root`.
+    let before_a = crate::trace::snapshot_gpu_execution_milestones();
+    unsafe {
+        cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 0, coarse_region_va + 256);
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, committed_va);
+    }
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        assert_eq!(
+            rec.eval_compute_psb_bitcast_skip_reason(DiagPsbUmaMode::VerifiedExtent),
+            None
+        );
+        assert!(rec.diag_psb_uma_admitted_in_list);
+        // Flipping `mutating_unknown_root` forces fail-closed even though param 1 is committed.
+        rec.compute_pso_mutating_unknown_root = true;
+        assert_eq!(
+            rec.eval_compute_psb_bitcast_skip_reason(DiagPsbUmaMode::VerifiedExtent),
+            Some("guarded_mutating_psb_unclamped_uma")
+        );
+        // `uses_unguarded` always stays fail-closed as `unbounded_psb_bitcast`.
+        rec.compute_pso_mutating_unknown_root = false;
+        rec.compute_pso_uses_unguarded_psb_bitcast = true;
+        assert_eq!(
+            rec.eval_compute_psb_bitcast_skip_reason(DiagPsbUmaMode::VerifiedExtent),
+            Some("unbounded_psb_bitcast")
+        );
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+    }
+    let delta_a = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before_a);
+    assert_eq!(delta_a.diag_psb_uma_admitted, 1);
+    assert_eq!(delta_a.diag_psb_uma_rejected_unknown, 1);
+
+    // (b) Trustworthy `xmem_alloc`, `xmem_mapping`, and `sparse_alias` clamp bound size BEFORE
+    //     root block materialization and admit execution.
+    for (va, expected_rem) in [
+        (xmem_alloc_va + 256, 1024u64),
+        (xmem_map_va + 512, 2048u64),
+        (sparse_dest + 256, 12288u64 - 256),
+    ] {
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+        unsafe {
+            cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, va);
+        }
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            assert_eq!(
+                rec.compute_root.descriptors.get(&1).unwrap().1,
+                expected_rem,
+                "bound size must be clamped to trustworthy logical extent before root flush"
+            );
+            assert!(rec.compute_root.verified_bounded_descriptors.contains(&1));
+            assert_eq!(
+                rec.eval_compute_psb_bitcast_skip_reason(DiagPsbUmaMode::VerifiedExtent),
+                None
+            );
+        }
+        let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(delta.diag_psb_uma_admitted, 1);
+    }
+
+    // (c) Coarse `virtual_region` / `virtual_alloc` rebinds clear verification and fail closed;
+    //     missing/unbound mutating root param also stays fail-closed.
+    for coarse_va in [coarse_region_va + 256, coarse_alloc_va + 256] {
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+        unsafe {
+            cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, coarse_va);
+        }
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            assert!(!rec.compute_root.verified_bounded_descriptors.contains(&1));
+            assert_eq!(
+                rec.compute_root.descriptors.get(&1).unwrap().1,
+                slab_size - 256
+            );
+            assert_eq!(
+                rec.eval_compute_psb_bitcast_skip_reason(DiagPsbUmaMode::VerifiedExtent),
+                Some("guarded_mutating_psb_unclamped_uma")
+            );
+        }
+        let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(delta.diag_psb_uma_rejected_unknown, 1);
+    }
+    {
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+        let mut rec = cl.state.recording.lock().unwrap();
+        // Param 2 is unbound in `compute_root.descriptors` -> fail closed.
+        rec.compute_pso_mutating_root_param_mask = (1u64 << 1) | (1u64 << 2);
+        rec.compute_root.descriptors.remove(&2);
+        rec.compute_root
+            .set_descriptor(1, 0x1000, 1024, false, None, None);
+        assert_eq!(
+            rec.eval_compute_psb_bitcast_skip_reason(DiagPsbUmaMode::VerifiedExtent),
+            Some("guarded_mutating_psb_unclamped_uma")
+        );
+        let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(delta.diag_psb_uma_rejected_unknown, 1);
+    }
+
+    // (d) Off-bind-path attribution precedence: sparse_alias > xmem_alloc > xmem_mapping >
+    //     virtual_region > virtual_alloc > unknown.
+    let resolve_skip_source = |va: u64| -> (Option<&'static str>, Option<u64>) {
+        cl.state
+            .rt_control
+            .set_diag_psb_uma_mode(DiagPsbUmaMode::Off);
+        unsafe {
+            cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, va);
+        }
+        let mut out = (None, None);
+        crate::frame_inspect::with_capturing_phase_for_test(|| {
+            let mut rec = cl.state.recording.lock().unwrap();
+            let pending = rec.record_frame_inspect_skip(
+                "unbounded_psb_bitcast_dispatches",
+                Some(123),
+                "guarded_mutating_psb_unclamped_uma",
+            );
+            drop(rec);
+            if let Some((ev_idx, probes)) = pending {
+                crate::cmdlist::recording::resolve_and_patch_psb_skip_extents(&cl, ev_idx, &probes);
+            }
+            let rec = cl.state.recording.lock().unwrap();
+            let ev = rec.local_skip_events.last().expect("skip event");
+            out = (
+                ev.bound_root_buffers[1].guest_extent_source,
+                ev.bound_root_buffers[1].guest_extent_remaining_bytes,
+            );
+        });
+        out
+    };
+    assert_eq!(
+        resolve_skip_source(sparse_dest + 256),
+        (Some("sparse_alias"), Some(12288 - 256))
+    );
+    assert_eq!(
+        resolve_skip_source(xmem_alloc_va + 256),
+        (Some("xmem_alloc"), Some(1024))
+    );
+    assert_eq!(
+        resolve_skip_source(xmem_map_va + 512),
+        (Some("xmem_mapping"), Some(2048))
+    );
+    assert_eq!(
+        resolve_skip_source(coarse_region_va + 256),
+        (Some("virtual_region"), Some(32768 - 256))
+    );
+    assert_eq!(
+        resolve_skip_source(coarse_alloc_va + 256),
+        (Some("virtual_alloc"), Some(slab_size - 256))
+    );
+}
+
+#[test]
+fn guest_logical_extent_query_survives_worker_thread_without_runtime_context() {
+    use crate::exports::{
+        GuestLogicalExtent, GuestLogicalExtentQueryCallback, GuestLogicalExtentSource,
+    };
+
+    let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let target_va = 0x7700_0000usize;
+    let query: GuestLogicalExtentQueryCallback = Arc::new(move |addr| {
+        (addr == target_va).then_some(GuestLogicalExtent {
+            source: GuestLogicalExtentSource::XMemAlloc,
+            remaining_bytes: 512,
+        })
+    });
+    let importer = Arc::new(
+        UmaAutoImporter::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            None,
+            None,
+            true,
+        )
+        .with_guest_logical_extent_query(Some(Arc::clone(&query))),
+    );
+    let cl = new_xbox_command_list_with_uma(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        Some(importer),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cl");
+    cl.state.set_guest_logical_extent_query(Some(query));
+
+    let state = &cl.state;
+    let resolved = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                // Worker thread never enters a `D3D12RuntimeContext`; resolution must come from
+                // the callback captured on `CommandListState` / `UmaAutoImporter` (not thread-local).
+                state
+                    .guest_logical_extent_query()
+                    .and_then(|q| q(target_va))
+            })
+            .join()
+            .expect("worker thread join")
+    });
+    assert_eq!(
+        resolved,
+        Some(GuestLogicalExtent {
+            source: GuestLogicalExtentSource::XMemAlloc,
+            remaining_bytes: 512,
+        })
+    );
+}

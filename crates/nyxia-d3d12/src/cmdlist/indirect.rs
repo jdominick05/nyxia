@@ -307,7 +307,9 @@ fn execute_single_arg_graphics(
         }
         return;
     }
-    if let Some(reason) = rec.xbox_graphics_psb_bitcast_skip_reason() {
+    if let Some(reason) =
+        rec.eval_graphics_psb_bitcast_skip_reason(obj.state.rt_control.diag_psb_uma_mode())
+    {
         let op = match terminal {
             IndirectArgumentDesc::Draw => "indirect_draw",
             IndirectArgumentDesc::DrawIndexed => "indirect_draw_indexed",
@@ -614,7 +616,9 @@ fn execute_single_arg_dispatch(
         }
         return;
     }
-    if let Some(reason) = rec.xbox_compute_psb_bitcast_skip_reason() {
+    if let Some(reason) =
+        rec.eval_compute_psb_bitcast_skip_reason(obj.state.rt_control.diag_psb_uma_mode())
+    {
         record_unbounded_psb_bitcast_dispatch_skipped();
         trace_unbounded_psb_bitcast_dispatch_skipped(
             max_command_count,
@@ -1107,8 +1111,9 @@ fn execute_multi_arg_cpu_expanded(
                 }
                 return;
             }
-            if let Some(reason) = rec.xbox_compute_psb_bitcast_skip_reason()
-                && (rec.compute_pso_uses_unguarded_psb_bitcast || !sig_updates_root_descriptors)
+            if (rec.compute_pso_uses_unguarded_psb_bitcast || !sig_updates_root_descriptors)
+                && let Some(reason) = rec
+                    .eval_compute_psb_bitcast_skip_reason(obj.state.rt_control.diag_psb_uma_mode())
             {
                 record_unbounded_psb_bitcast_dispatch_skipped();
                 trace_unbounded_psb_bitcast_dispatch_skipped(
@@ -1192,8 +1197,9 @@ fn execute_multi_arg_cpu_expanded(
                 }
                 return;
             }
-            if let Some(reason) = rec.xbox_graphics_psb_bitcast_skip_reason()
-                && (rec.graphics_pso_uses_unguarded_psb_bitcast || !sig_updates_root_descriptors)
+            if (rec.graphics_pso_uses_unguarded_psb_bitcast || !sig_updates_root_descriptors)
+                && let Some(reason) = rec
+                    .eval_graphics_psb_bitcast_skip_reason(obj.state.rt_control.diag_psb_uma_mode())
             {
                 let op = match terminal {
                     IndirectArgumentDesc::Draw => "indirect_draw",
@@ -1665,7 +1671,9 @@ fn execute_multi_arg_cpu_expanded(
                         .recording
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    if let Some(reason) = rec.xbox_graphics_psb_bitcast_skip_reason() {
+                    if let Some(reason) = rec.eval_graphics_psb_bitcast_skip_reason(
+                        obj.state.rt_control.diag_psb_uma_mode(),
+                    ) {
                         crate::trace::record_mesh_draw_skipped();
                         record_unbounded_psb_bitcast_draw_skipped();
                         trace_unbounded_psb_bitcast_draw_skipped(

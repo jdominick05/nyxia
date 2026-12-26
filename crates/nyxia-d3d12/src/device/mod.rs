@@ -421,6 +421,9 @@ pub struct DeviceState {
     pub event_signaler: Option<FenceEventSignaler>,
     /// Optional guest virtual-allocation query for `ID3D12Device3::OpenExistingHeapFromAddress`.
     pub virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+    /// Optional read-only guest XMem logical-extent query captured at device creation so worker
+    /// threads recording command lists never lose it when thread-local context is absent.
+    pub guest_logical_extent_query: Option<crate::exports::GuestLogicalExtentQueryCallback>,
     /// Optional guest allocator for committed-resource creation (slots 27 and 127).
     pub resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
     /// Optional guest virtual-memory pinner gating zero-copy host buffer imports.
@@ -823,6 +826,7 @@ pub(crate) fn create_device_with_callbacks_and_origin(
         host,
         event_signaler,
         virtual_allocation_query,
+        None,
         resource_allocator,
         memory_pinner,
         dirty_page_tracker,
@@ -837,6 +841,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
     host: Arc<dyn HostGpu>,
     event_signaler: Option<FenceEventSignaler>,
     virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+    guest_logical_extent_query: Option<crate::exports::GuestLogicalExtentQueryCallback>,
     resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
     memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
     dirty_page_tracker: Option<Arc<dyn crate::exports::DirtyPageTracker>>,
@@ -873,7 +878,8 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         .with_active_host_imports(Arc::clone(&active_host_imports))
         .with_upload_tracker(Arc::clone(&upload_tracker))
         .with_device_timeline(Arc::clone(&device_timeline))
-        .with_backing_alias_resolver(backing_alias_resolver.clone()),
+        .with_backing_alias_resolver(backing_alias_resolver.clone())
+        .with_guest_logical_extent_query(guest_logical_extent_query.clone()),
     );
     let descriptors = Arc::new(DescriptorRegistry::new());
     if device_origin == DeviceOrigin::Xbox {
@@ -919,6 +925,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             root_sig_owners: Arc::new(Mutex::new(HashMap::new())),
             event_signaler: event_signaler.clone(),
             virtual_allocation_query,
+            guest_logical_extent_query,
             resource_allocator,
             memory_pinner,
             device_origin,

@@ -508,13 +508,20 @@ impl Drop for CommandQueueState {
                 worker.shutdown_and_join();
             }
             let last_ticket = tl.reaper.last_submitted_ticket();
-            if !tl.reaper.is_failed()
-                && last_ticket > tl.last_worker_ticket
-                && !tl
+            if !tl.reaper.is_failed() && last_ticket > tl.last_worker_ticket {
+                match tl
                     .reaper
-                    .wait_for_shutdown(last_ticket, COMPLETION_DROP_TIMEOUT)
-            {
-                tl.reaper.mark_failed();
+                    .wait_for_shutdown_outcome(last_ticket, COMPLETION_DROP_TIMEOUT)
+                {
+                    completion::ShutdownWaitOutcome::Completed => {}
+                    completion::ShutdownWaitOutcome::TimedOut => {
+                        tl.reaper.mark_failed_with_reason(false);
+                    }
+                    completion::ShutdownWaitOutcome::Error(err) => {
+                        tl.reaper
+                            .mark_failed_with_reason(matches!(err, GpuError::DeviceLost));
+                    }
+                }
             }
             if tl.reaper.is_failed() {
                 timeline_failed = true;

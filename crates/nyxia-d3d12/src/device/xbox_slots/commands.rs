@@ -113,6 +113,9 @@ unsafe fn xbox_create_command_list_x_inner(
     ) else {
         return E_FAIL;
     };
+    command_list
+        .state
+        .set_guest_logical_extent_query(dev.state.guest_logical_extent_query.clone());
     let mapped_riid: Option<GUID> = match riid_copy {
         Some(guid) if guid == IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST => {
             Some(IID_ID3D12GRAPHICS_COMMAND_LIST)

@@ -660,6 +660,31 @@ fn capture_guest_extent_meta(
     }
 }
 
+/// Resolve a trustworthy logical extent (`sparse_alias`, `xmem_alloc`, or `xmem_mapping`)
+/// strictly outside the `rec` mutex. Invoked ONLY when `NYXIA_DIAG_PSB_UMA_MODE=verified_extent`
+/// is active and the bound root descriptor is an unclamped UMA slab (`#1009`).
+fn resolve_trustworthy_uma_extent(
+    obj: &ID3D12GraphicsCommandList,
+    gpu_va: u64,
+) -> Option<(&'static str, u64)> {
+    if let Some(rem) = obj
+        .state
+        .buffer_addrs
+        .resolve_sparse_alias_remaining(gpu_va)
+        && rem > 0
+    {
+        return Some(("sparse_alias", rem));
+    }
+    if let Some(q) = obj.state.guest_logical_extent_query()
+        && let Ok(addr) = usize::try_from(gpu_va)
+        && let Some(ext) = q(addr)
+        && ext.remaining_bytes > 0
+    {
+        return Some((ext.source.as_str(), ext.remaining_bytes));
+    }
+    None
+}
+
 fn record_root_descriptor(
     obj: &ID3D12GraphicsCommandList,
     is_compute: bool,
@@ -678,6 +703,17 @@ fn record_root_descriptor(
         .state
         .buffer_addrs
         .resolve_host_address_covering_with_provenance(&*obj.state.host, gpu_va, min_span);
+    // In default `Off` mode, perform ZERO extra extent lookups or clamps on the bind path.
+    let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
+    let fast_verified_extent = if diag_mode == crate::rt_control::DiagPsbUmaMode::VerifiedExtent
+        && let Some((_, _, _, is_uma_slab)) = translated_covering
+        && is_uma_slab
+        && placed_rem.is_none()
+    {
+        resolve_trustworthy_uma_extent(obj, gpu_va)
+    } else {
+        None
+    };
     let mut rec = obj
         .state
         .recording
@@ -694,10 +730,16 @@ fn record_root_descriptor(
     if !kind.matches(meta) {
         return;
     }
-    let (addr, size, is_unclamped_uma, buffer_id, extent_meta) =
+    let (addr, size, is_unclamped_uma, buffer_id, extent_meta, is_verified_bounded) =
         if let Some((buf_id, host_addr, rem, is_uma_slab)) = translated_covering {
-            let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
+            let base_bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
             let is_unclamped_uma = is_uma_slab && placed_rem.is_none();
+            let (bounded, is_verified_bounded) = match fast_verified_extent {
+                Some((_, verified_rem)) if is_unclamped_uma => {
+                    (base_bounded.min(verified_rem), true)
+                }
+                _ => (base_bounded, false),
+            };
             let extent_meta = capture_guest_extent_meta(gpu_va, placed_rem_src, is_unclamped_uma);
             (
                 host_addr,
@@ -705,6 +747,7 @@ fn record_root_descriptor(
                 is_unclamped_uma,
                 Some(buf_id),
                 extent_meta,
+                is_verified_bounded,
             )
         } else if obj.state.is_xbox {
             drop(rec);
@@ -734,8 +777,17 @@ fn record_root_descriptor(
                 .buffer_addrs
                 .resolve_placed_remaining_with_source(gpu_va);
             let placed_rem_after = placed_rem_after_src.map(|(r, _)| r);
-            let bounded = placed_rem_after.map_or(rem, |logical_rem| rem.min(logical_rem));
+            let base_bounded = placed_rem_after.map_or(rem, |logical_rem| rem.min(logical_rem));
             let is_unclamped_uma = is_uma_slab && placed_rem_after.is_none();
+            let (bounded, is_verified_bounded) = if diag_mode
+                == crate::rt_control::DiagPsbUmaMode::VerifiedExtent
+                && is_unclamped_uma
+                && let Some((_, verified_rem)) = resolve_trustworthy_uma_extent(obj, gpu_va)
+            {
+                (base_bounded.min(verified_rem), true)
+            } else {
+                (base_bounded, false)
+            };
             rec = obj
                 .state
                 .recording
@@ -763,6 +815,9 @@ fn record_root_descriptor(
                 Some(buf_id),
                 extent_meta,
             );
+            if is_verified_bounded {
+                phase.mark_verified_bounded(param_index);
+            }
             rec.ensure_recording_epoch();
             return;
         } else {
@@ -776,10 +831,56 @@ fn record_root_descriptor(
                 }
                 None => (None, gpu_va, ROOT_DESC_MIN_SPAN, false),
             };
-            let bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
+            let base_bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
             let is_unclamped_uma = is_uma_slab && placed_rem.is_none();
+            if diag_mode == crate::rt_control::DiagPsbUmaMode::VerifiedExtent && is_unclamped_uma {
+                drop(rec);
+                let verified_extent = resolve_trustworthy_uma_extent(obj, gpu_va);
+                rec = obj
+                    .state
+                    .recording
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let phase = if is_compute {
+                    &mut rec.compute_root
+                } else {
+                    &mut rec.graphics_root
+                };
+                let Some(meta) = phase.params.get(param_index as usize) else {
+                    return;
+                };
+                if !kind.matches(meta) {
+                    return;
+                }
+                let (bounded, is_verified_bounded) = match verified_extent {
+                    Some((_, verified_rem)) => (base_bounded.min(verified_rem), true),
+                    None => (base_bounded, false),
+                };
+                let extent_meta =
+                    capture_guest_extent_meta(gpu_va, placed_rem_src, is_unclamped_uma);
+                phase.set_descriptor(
+                    param_index,
+                    host_addr,
+                    bounded,
+                    is_unclamped_uma,
+                    buf_id,
+                    extent_meta,
+                );
+                if is_verified_bounded {
+                    phase.mark_verified_bounded(param_index);
+                }
+                rec.ensure_recording_epoch();
+                return;
+            }
             let extent_meta = capture_guest_extent_meta(gpu_va, placed_rem_src, is_unclamped_uma);
-            (host_addr, bounded, is_unclamped_uma, buf_id, extent_meta)
+            (
+                host_addr,
+                base_bounded,
+                is_unclamped_uma,
+                buf_id,
+                extent_meta,
+                false,
+            )
         };
     phase.set_descriptor(
         param_index,
@@ -789,6 +890,9 @@ fn record_root_descriptor(
         buffer_id,
         extent_meta,
     );
+    if is_verified_bounded {
+        phase.mark_verified_bounded(param_index);
+    }
     rec.ensure_recording_epoch();
 }
 

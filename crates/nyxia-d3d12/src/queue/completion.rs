@@ -296,36 +296,53 @@ pub(crate) struct ScratchBufferReaper {
     /// Set once a `wait_fence` / `fence_value` failure or shutdown abort prevents confirming
     /// completion; blocks destroying `fence` and any potentially in-flight buffers.
     failed: AtomicBool,
+    /// Ascending timeline tickets for submissions carrying a `verified_extent`-admitted command
+    /// list (`#1009`). Retired as soon as fence completion confirms each ticket so later
+    /// unrelated queue errors or shutdown aborts never inflate `diag_psb_uma_gpu_faults`.
+    diag_psb_uma_tickets: Mutex<VecDeque<u64>>,
+    /// Lock-free fast check mirroring `!diag_psb_uma_tickets.is_empty()`.
+    diag_psb_uma_has_tickets: AtomicBool,
     /// Guards `fence` against destruction in `CommandQueueState::drop` while a `CommandListState`
     /// still holding `Arc<ScratchBufferReaper>` polls or waits on it. `true` means `fence` was
     /// confirmed complete up to `last_submitted_ticket` and destroyed.
     drained_clean: RwLock<bool>,
 }
 
+/// Outcome of polling a fence up to `target` with a bounded timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShutdownWaitOutcome {
+    /// Fence reached `target`.
+    Completed,
+    /// Deadline elapsed without a non-timeout error.
+    TimedOut,
+    /// Host returned a non-timeout error (e.g. `DeviceLost`).
+    Error(GpuError),
+}
+
 /// Poll `fence` up to `target` in [`COMPLETION_WAIT_POLL_NS`] slices until success, a
 /// non-`Timeout` error, or `total_timeout` elapses.
-pub(super) fn wait_fence_for_shutdown(
+pub(super) fn wait_fence_for_shutdown_outcome(
     host: &dyn HostGpu,
     fence: FenceId,
     target: u64,
     total_timeout: Duration,
-) -> bool {
+) -> ShutdownWaitOutcome {
     let deadline = Instant::now() + total_timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return false;
+            return ShutdownWaitOutcome::TimedOut;
         }
         let slice_ns = remaining
             .as_nanos()
             .min(u128::from(COMPLETION_WAIT_POLL_NS)) as u64;
         let poll_start = Instant::now();
         match host.wait_fence(fence, target, Some(slice_ns)) {
-            Ok(()) => return true,
+            Ok(()) => return ShutdownWaitOutcome::Completed,
             Err(GpuError::Timeout) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    return false;
+                    return ShutdownWaitOutcome::TimedOut;
                 }
                 // Avoid busy-spinning if a host returns `Timeout` earlier than `slice_ns`.
                 if now.saturating_duration_since(poll_start) < Duration::from_millis(1) {
@@ -336,9 +353,23 @@ pub(super) fn wait_fence_for_shutdown(
                     );
                 }
             }
-            Err(_) => return false,
+            Err(err) => return ShutdownWaitOutcome::Error(err),
         }
     }
+}
+
+/// Poll `fence` up to `target` in [`COMPLETION_WAIT_POLL_NS`] slices until success, a
+/// non-`Timeout` error, or `total_timeout` elapses.
+pub(super) fn wait_fence_for_shutdown(
+    host: &dyn HostGpu,
+    fence: FenceId,
+    target: u64,
+    total_timeout: Duration,
+) -> bool {
+    matches!(
+        wait_fence_for_shutdown_outcome(host, fence, target, total_timeout),
+        ShutdownWaitOutcome::Completed
+    )
 }
 
 impl ScratchBufferReaper {
@@ -350,6 +381,8 @@ impl ScratchBufferReaper {
             pending_count: AtomicUsize::new(0),
             last_submitted_ticket: AtomicU64::new(0),
             failed: AtomicBool::new(false),
+            diag_psb_uma_tickets: Mutex::new(VecDeque::new()),
+            diag_psb_uma_has_tickets: AtomicBool::new(false),
             drained_clean: RwLock::new(false),
         }
     }
@@ -362,8 +395,48 @@ impl ScratchBufferReaper {
         self.failed.load(Ordering::Acquire)
     }
 
-    pub(super) fn mark_failed(&self) {
+    /// Record that submitted timeline `ticket` carried a `verified_extent`-admitted command list.
+    pub(crate) fn record_diag_psb_uma_ticket(&self, ticket: u64) {
+        if ticket == 0 {
+            return;
+        }
+        let mut guard = self
+            .diag_psb_uma_tickets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.push_back(ticket);
+        self.diag_psb_uma_has_tickets.store(true, Ordering::Release);
+    }
+
+    fn retire_diag_psb_uma_tickets_up_to(&self, completed: u64) {
+        if !self.diag_psb_uma_has_tickets.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .diag_psb_uma_tickets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        while guard.front().is_some_and(|&t| t <= completed) {
+            guard.pop_front();
+        }
+        self.diag_psb_uma_has_tickets
+            .store(!guard.is_empty(), Ordering::Release);
+    }
+
+    pub(super) fn mark_failed_with_reason(&self, is_gpu_fault: bool) {
         self.failed.store(true, Ordering::Release);
+        if is_gpu_fault && self.diag_psb_uma_has_tickets.swap(false, Ordering::AcqRel) {
+            let mut guard = self
+                .diag_psb_uma_tickets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let has_uncompleted = !guard.is_empty();
+            guard.clear();
+            drop(guard);
+            if has_uncompleted {
+                crate::trace::record_diag_psb_uma_gpu_fault();
+            }
+        }
     }
 
     pub(crate) fn record_submitted(&self, ticket: u64) {
@@ -394,9 +467,12 @@ impl ScratchBufferReaper {
             return Ok(true);
         }
         match self.host.fence_value(self.fence) {
-            Ok(completed) => Ok(completed >= ticket),
-            Err(_) => {
-                self.mark_failed();
+            Ok(completed) => {
+                self.retire_diag_psb_uma_tickets_up_to(completed);
+                Ok(completed >= ticket)
+            }
+            Err(err) => {
+                self.mark_failed_with_reason(matches!(err, GpuError::DeviceLost));
                 Err(())
             }
         }
@@ -423,18 +499,28 @@ impl ScratchBufferReaper {
         if let Ok(completed) = self.host.fence_value(self.fence)
             && completed >= ticket
         {
+            self.retire_diag_psb_uma_tickets_up_to(completed);
             return Ok(());
         }
-        if wait_fence_for_shutdown(&*self.host, self.fence, ticket, timeout) {
-            Ok(())
-        } else {
-            self.mark_failed();
-            Err(())
+        match wait_fence_for_shutdown_outcome(&*self.host, self.fence, ticket, timeout) {
+            ShutdownWaitOutcome::Completed => {
+                self.retire_diag_psb_uma_tickets_up_to(ticket);
+                Ok(())
+            }
+            ShutdownWaitOutcome::TimedOut => {
+                self.mark_failed_with_reason(false);
+                Err(())
+            }
+            ShutdownWaitOutcome::Error(err) => {
+                self.mark_failed_with_reason(matches!(err, GpuError::DeviceLost));
+                Err(())
+            }
         }
     }
 
     pub(super) fn has_pending(&self) -> bool {
         self.pending_count.load(Ordering::Acquire) != 0
+            || self.diag_psb_uma_has_tickets.load(Ordering::Acquire)
             || crate::cmdlist::has_pending_b4g4r4a4_readbacks()
     }
 
@@ -442,6 +528,7 @@ impl ScratchBufferReaper {
         if self.is_failed() {
             return;
         }
+        self.retire_diag_psb_uma_tickets_up_to(completed);
         let ready: Vec<BufferId> = {
             let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             let mut i = 0;
@@ -489,7 +576,7 @@ impl ScratchBufferReaper {
         }
         match self.host.fence_value(self.fence) {
             Ok(completed) => self.reap_up_to_locked(completed),
-            Err(_) => self.mark_failed(),
+            Err(err) => self.mark_failed_with_reason(matches!(err, GpuError::DeviceLost)),
         }
     }
 
@@ -528,7 +615,7 @@ impl ScratchBufferReaper {
                 }
                 self.reap_up_to_locked(completed);
             }
-            Err(_) => self.mark_failed(),
+            Err(err) => self.mark_failed_with_reason(matches!(err, GpuError::DeviceLost)),
         }
     }
 
@@ -553,7 +640,7 @@ impl ScratchBufferReaper {
                 Ok(())
             }
             Err(e) => {
-                self.mark_failed();
+                self.mark_failed_with_reason(matches!(e, GpuError::DeviceLost));
                 Err(e)
             }
         }
@@ -561,8 +648,12 @@ impl ScratchBufferReaper {
 
     /// Poll `self.fence` up to `target` in [`COMPLETION_WAIT_POLL_NS`] slices until success, a
     /// non-`Timeout` error, or `total_timeout` elapses.
-    pub(super) fn wait_for_shutdown(&self, target: u64, total_timeout: Duration) -> bool {
-        wait_fence_for_shutdown(&*self.host, self.fence, target, total_timeout)
+    pub(super) fn wait_for_shutdown_outcome(
+        &self,
+        target: u64,
+        total_timeout: Duration,
+    ) -> ShutdownWaitOutcome {
+        wait_fence_for_shutdown_outcome(&*self.host, self.fence, target, total_timeout)
     }
 
     /// Called by `CommandQueueState::drop` only after completion up to `confirmed_ticket` has
@@ -580,6 +671,7 @@ impl ScratchBufferReaper {
             return;
         }
         *drained_clean = true;
+        self.retire_diag_psb_uma_tickets_up_to(confirmed_ticket);
         let pending: Vec<BufferId> = {
             let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             let mut out = Vec::new();
@@ -708,6 +800,7 @@ impl QueueCompletionWorker {
                         }
                     };
                     let mut aborted = false;
+                    let mut aborted_gpu_fault = false;
                     loop {
                         match worker_host.wait_fence(
                             fence,
@@ -724,8 +817,9 @@ impl QueueCompletionWorker {
                                     break;
                                 }
                             }
-                            Err(_) => {
+                            Err(err) => {
                                 aborted = true;
+                                aborted_gpu_fault = matches!(err, GpuError::DeviceLost);
                                 break;
                             }
                         }
@@ -734,7 +828,7 @@ impl QueueCompletionWorker {
                         // Abort remaining queued work without writing guest memory or destroying
                         // buffers on an unconfirmed fence (e.g. DeviceLost or shutdown with a
                         // stuck fence).
-                        worker_reaper.mark_failed();
+                        worker_reaper.mark_failed_with_reason(aborted_gpu_fault);
                         let (lock, _) = &*worker_shared;
                         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                         guard.queue.clear();

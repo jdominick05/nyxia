@@ -174,6 +174,16 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// cleanly skipped by the Xbox guard.
     #[serde(default)]
     pub(crate) unbounded_psb_bitcast_draws_skipped: u64,
+    /// Guarded mutating PSB draws/dispatches admitted by `NYXIA_DIAG_PSB_UMA_MODE=verified_extent`.
+    #[serde(default)]
+    pub(crate) diag_psb_uma_admitted: u64,
+    /// Guarded mutating PSB draws/dispatches rejected as unknown/coarse/unbound under
+    /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent`.
+    #[serde(default)]
+    pub(crate) diag_psb_uma_rejected_unknown: u64,
+    /// `DeviceLost` GPU faults observed on queues carrying a `verified_extent`-admitted list.
+    #[serde(default)]
+    pub(crate) diag_psb_uma_gpu_faults: u64,
     /// Number of VA-translated compute dispatches cleanly skipped by `NYXIA_RT_STAGE` /
     /// `NYXIA_RT_ALLOW_PSO` / `NYXIA_RT_DENY_PSO`.
     #[serde(default)]

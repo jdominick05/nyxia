@@ -2,7 +2,7 @@
 //! (`NYXIA_RT_ALLOW_PSO` / `NYXIA_RT_DENY_PSO`), and opt-in timestamp toggle
 //! (`NYXIA_RT_TIMESTAMPS`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// Environment variable selecting the incremental RT bringup stage (`0`/`off`, `1`/`builders`,
@@ -19,6 +19,73 @@ pub const RT_DENY_PSO_ENV: &str = "NYXIA_RT_DENY_PSO";
 
 /// Environment variable enabling internal per-pass RT GPU timestamp queries (`1`/`true`/`on`).
 pub const RT_TIMESTAMPS_ENV: &str = "NYXIA_RT_TIMESTAMPS";
+
+/// Environment variable selecting the opt-in safe PSB-UMA diagnostic execution mode (`#1009`).
+///
+/// Recognized values: `"verified_extent"`. `"off"`, empty/unset, or any unrecognized value fails
+/// closed to [`DiagPsbUmaMode::Off`].
+pub const DIAG_PSB_UMA_MODE_ENV: &str = "NYXIA_DIAG_PSB_UMA_MODE";
+
+/// Opt-in safe diagnostic execution mode for guarded mutating PSB bitcasts over UMA (`#1009`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DiagPsbUmaMode {
+    /// Default fail-closed production gate (`#923`), code-path-identical with zero extra lookups.
+    #[default]
+    Off = 0,
+    /// Opt-in diagnostic execution admitting guarded mutating PSB draws/dispatches only when
+    /// `!mutating_unknown_root` and every param in `mutating_root_param_mask` is bound and
+    /// bounded to a trustworthy logical extent (`placed`, `sparse_alias`, `xmem_alloc`,
+    /// `xmem_mapping`). Coarse classes (`virtual_region`, `virtual_alloc`, `unknown`) stay
+    /// fail-closed.
+    VerifiedExtent = 1,
+}
+
+impl DiagPsbUmaMode {
+    /// Privacy-safe static token for diagnostics and logs.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::VerifiedExtent => "verified_extent",
+        }
+    }
+
+    #[inline]
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::VerifiedExtent,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Parse `NYXIA_DIAG_PSB_UMA_MODE`. Only `"verified_extent"` enables diagnostic admission;
+/// `"off"`, unset/empty, `"shadow_canary"`, or any unrecognized value fails closed to
+/// [`DiagPsbUmaMode::Off`].
+#[must_use]
+pub fn parse_diag_psb_uma_mode(raw: Option<&str>) -> DiagPsbUmaMode {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DiagPsbUmaMode::Off;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "verified_extent" => DiagPsbUmaMode::VerifiedExtent,
+        // Fail closed on "off", deferred modes like "shadow_canary", or any unrecognized string.
+        _ => DiagPsbUmaMode::Off,
+    }
+}
+
+static ENV_DIAG_PSB_UMA_MODE: OnceLock<DiagPsbUmaMode> = OnceLock::new();
+
+/// Process-cached [`DiagPsbUmaMode`] parsed once from `NYXIA_DIAG_PSB_UMA_MODE`.
+#[inline]
+#[must_use]
+pub fn env_diag_psb_uma_mode() -> DiagPsbUmaMode {
+    *ENV_DIAG_PSB_UMA_MODE.get_or_init(|| {
+        parse_diag_psb_uma_mode(std::env::var(DIAG_PSB_UMA_MODE_ENV).ok().as_deref())
+    })
+}
 
 /// Incremental RT bringup stage gate (`#937`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -337,6 +404,7 @@ pub fn rt_timestamps_env_enabled() -> bool {
 pub struct RtControlState {
     fast_gate_active: AtomicBool,
     timestamps_enabled: AtomicBool,
+    diag_psb_uma_mode: AtomicU8,
     config: RwLock<Arc<RtControlConfig>>,
 }
 
@@ -345,21 +413,35 @@ impl RtControlState {
     #[must_use]
     pub fn from_env() -> Self {
         let cfg = Arc::clone(env_rt_control_config());
-        Self::from_arc(cfg)
+        Self::from_arc(cfg, env_diag_psb_uma_mode())
     }
 
     /// Construct with an explicit [`RtControlConfig`] (for tests and programmatic overrides).
     #[must_use]
     pub fn with_config(cfg: RtControlConfig) -> Self {
-        Self::from_arc(Arc::new(cfg))
+        Self::from_arc(Arc::new(cfg), env_diag_psb_uma_mode())
     }
 
-    fn from_arc(cfg: Arc<RtControlConfig>) -> Self {
+    fn from_arc(cfg: Arc<RtControlConfig>, diag_mode: DiagPsbUmaMode) -> Self {
         Self {
             fast_gate_active: AtomicBool::new(cfg.is_gate_active()),
             timestamps_enabled: AtomicBool::new(cfg.timestamps_enabled),
+            diag_psb_uma_mode: AtomicU8::new(diag_mode as u8),
             config: RwLock::new(cfg),
         }
+    }
+
+    /// Override the opt-in PSB-UMA diagnostic mode on this device/command-list state without
+    /// mutating process environment variables.
+    pub fn set_diag_psb_uma_mode(&self, mode: DiagPsbUmaMode) {
+        self.diag_psb_uma_mode.store(mode as u8, Ordering::Release);
+    }
+
+    /// Lock-free atomic read of the active [`DiagPsbUmaMode`].
+    #[inline]
+    #[must_use]
+    pub fn diag_psb_uma_mode(&self) -> DiagPsbUmaMode {
+        DiagPsbUmaMode::from_u8(self.diag_psb_uma_mode.load(Ordering::Acquire))
     }
 
     /// Replace the active configuration on this device/command-list state without mutating

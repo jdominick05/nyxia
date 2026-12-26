@@ -303,6 +303,10 @@ pub struct CommandListState {
     pub dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
     /// Shared Xbox UMA guest-VA auto-importer retaining pins past `DeviceState` drop.
     pub uma_importer: Option<Arc<UmaAutoImporter>>,
+    /// Optional read-only guest XMem logical-extent query captured from the owning device so
+    /// worker threads recording command lists never depend on thread-local runtime context.
+    guest_logical_extent_query:
+        std::sync::OnceLock<crate::exports::GuestLogicalExtentQueryCallback>,
     /// Optional guest allocator used by Xbox slot-148 inline command-buffer upload allocations.
     pub resource_allocator: Option<Arc<dyn crate::exports::GuestResourceAllocator>>,
     /// Device-scoped GPU VA->BDA table owner (`#933`) synchronized before VA-translated compute
@@ -596,6 +600,44 @@ impl CommandListState {
     pub(crate) fn snapshot_pending_query_resolves(&self) -> Vec<PendingQueryResolve> {
         let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         guard.pending_query_resolves.clone()
+    }
+
+    /// Install the owning device's read-only XMem logical-extent query on this command list.
+    pub(crate) fn set_guest_logical_extent_query(
+        &self,
+        query: Option<crate::exports::GuestLogicalExtentQueryCallback>,
+    ) {
+        if let Some(q) = query {
+            let _ = self.guest_logical_extent_query.set(q);
+        }
+    }
+
+    /// Resolve the active `GuestLogicalExtentQueryCallback` from this command list's owning
+    /// device, its Xbox UMA importer, or the current `D3D12RuntimeContext` as a fallback.
+    pub(crate) fn guest_logical_extent_query(
+        &self,
+    ) -> Option<crate::exports::GuestLogicalExtentQueryCallback> {
+        self.guest_logical_extent_query
+            .get()
+            .cloned()
+            .or_else(|| {
+                self.uma_importer
+                    .as_ref()
+                    .and_then(|u| u.guest_logical_extent_query().cloned())
+            })
+            .or_else(|| {
+                crate::exports::D3D12RuntimeContext::current()
+                    .and_then(|ctx| ctx.guest_logical_extent_query.clone())
+            })
+    }
+
+    /// Whether any draw/dispatch recorded since the last `Reset` was admitted via
+    /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` (`#1009`).
+    pub(crate) fn has_diag_psb_uma_admitted(&self) -> bool {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .diag_psb_uma_admitted_in_list
     }
 
     /// Resolve the active `VirtualAllocationQueryCallback` from the command list's Xbox UMA
@@ -1345,6 +1387,7 @@ fn new_command_list_with_vtbl_and_allocator(
         graphics_pso_uses_unbounded_psb_bitcast: false,
         graphics_pso_mutating_root_param_mask: 0,
         graphics_pso_mutating_unknown_root: true,
+        diag_psb_uma_admitted_in_list: false,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
         bound_graphics_variant: None,
@@ -1384,6 +1427,7 @@ fn new_command_list_with_vtbl_and_allocator(
             buffer_addrs,
             dual_depth_uav_textures,
             uma_importer,
+            guest_logical_extent_query: std::sync::OnceLock::new(),
             resource_allocator,
             va_table,
             rt_control,
@@ -1641,6 +1685,7 @@ unsafe fn cmd_reset_inner(
             rec.graphics_pso_uses_unbounded_psb_bitcast = false;
             rec.graphics_pso_mutating_root_param_mask = 0;
             rec.graphics_pso_mutating_unknown_root = true;
+            rec.diag_psb_uma_admitted_in_list = false;
             rec.unavailable_compute_pso = None;
             rec.unavailable_graphics_pso = None;
             rec.bound_graphics_variant = None;
@@ -1769,6 +1814,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.graphics_pso_uses_unbounded_psb_bitcast = false;
         rec.graphics_pso_mutating_root_param_mask = 0;
         rec.graphics_pso_mutating_unknown_root = true;
+        rec.diag_psb_uma_admitted_in_list = false;
         rec.unavailable_compute_pso = None;
         rec.unavailable_graphics_pso = None;
         rec.bound_graphics_variant = None;

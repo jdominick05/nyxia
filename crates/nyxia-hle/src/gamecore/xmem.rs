@@ -72,6 +72,24 @@ enum XMemBacking {
     },
 }
 
+/// Provenance of a read-only XMem logical extent covering a guest virtual address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestLogicalExtentSource {
+    /// Exact `XMemAlloc` / `XMemAllocDefault` logical allocation (`requested_size`).
+    XMemAlloc,
+    /// Disjoint physical-page mapping interval (`XMemState::mappings`, `base -> len`).
+    XMemMapping,
+}
+
+/// Read-only logical extent covering a guest virtual address inside `XMemState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestLogicalExtent {
+    /// Source table (`XMemAlloc` takes precedence over `XMemMapping`).
+    pub source: GuestLogicalExtentSource,
+    /// Remaining logical bytes from the queried address to the end of the covering extent.
+    pub remaining_bytes: u64,
+}
+
 struct XMemAllocationRecord {
     requested_size: usize,
     backing: XMemBacking,
@@ -193,6 +211,35 @@ pub(super) struct XMemState {
 }
 
 impl XMemState {
+    /// Resolve the read-only logical extent covering `addr`, checking exact `XMemAlloc`
+    /// `requested_size` entries before disjoint `XMemState::mappings` (`base -> len`) intervals.
+    pub(super) fn query_logical_extent(&self, addr: usize) -> Option<GuestLogicalExtent> {
+        if addr == 0 {
+            return None;
+        }
+        if let Some(remaining_bytes) = self.allocs.iter().find_map(|(&base, rec)| {
+            if rec.requested_size == 0 {
+                return None;
+            }
+            let end = base.checked_add(rec.requested_size)?;
+            (addr >= base && addr < end).then(|| (end - addr) as u64)
+        }) {
+            return Some(GuestLogicalExtent {
+                source: GuestLogicalExtentSource::XMemAlloc,
+                remaining_bytes,
+            });
+        }
+        let (&base, &len) = self.mappings.range(..=addr).next_back()?;
+        if len == 0 {
+            return None;
+        }
+        let end = base.checked_add(len)?;
+        (addr < end).then(|| GuestLogicalExtent {
+            source: GuestLogicalExtentSource::XMemMapping,
+            remaining_bytes: (end - addr) as u64,
+        })
+    }
+
     fn update_peak(&mut self) {
         let total = self
             .allocated_virtual_bytes
@@ -1681,9 +1728,122 @@ pub(super) unsafe extern "win64" fn win64_xmem_get_working_set_statistics(
 }
 }
 
+/// Query the read-only logical XMem extent (`XMemAlloc` `requested_size` or `XMemMapping`
+/// interval) covering `addr`, if any.
+#[must_use]
+pub fn query_xmem_logical_extent(addr: usize) -> Option<GuestLogicalExtent> {
+    if addr == 0 {
+        return None;
+    }
+    let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.query_logical_extent(addr)
+}
+
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn win64_xmem_is_tools_mem_available() -> i32 {
     xmem_trace(|| "XMemIsToolsMemAvailable() -> 1".to_string());
     1
 }
+}
+
+#[cfg(test)]
+mod logical_extent_tests {
+    use super::*;
+
+    #[test]
+    fn xmem_logical_extent_alloc_precedence_and_bounds() {
+        let mut state = XMemState::default();
+        let alloc_base = 0x1000_0000usize;
+        let alloc_req = 300usize; // smaller than typical 64 KiB backing granularity
+        state.allocs.insert(
+            alloc_base,
+            XMemAllocationRecord {
+                requested_size: alloc_req,
+                backing: XMemBacking::Heap {
+                    size: 4096,
+                    alignment: XMEM_ALIGNMENT,
+                },
+            },
+        );
+        // Overlapping mapping interval at the same base must lose to exact `XMemAlloc`.
+        state.mappings.insert(alloc_base, 0x2_0000);
+        // Separate disjoint mapping interval.
+        let map_base = 0x2000_0000usize;
+        let map_len = 0x1_0000usize;
+        state.mappings.insert(map_base, map_len);
+        // Zero-length entry and overflowing interval must not match.
+        state.allocs.insert(
+            0x3000_0000,
+            XMemAllocationRecord {
+                requested_size: 0,
+                backing: XMemBacking::Heap {
+                    size: 64,
+                    alignment: XMEM_ALIGNMENT,
+                },
+            },
+        );
+        state.mappings.insert(usize::MAX - 0x10, 0x100);
+
+        assert_eq!(state.query_logical_extent(0), None);
+        assert_eq!(state.query_logical_extent(alloc_base - 1), None);
+        assert_eq!(
+            state.query_logical_extent(alloc_base),
+            Some(GuestLogicalExtent {
+                source: GuestLogicalExtentSource::XMemAlloc,
+                remaining_bytes: 300,
+            })
+        );
+        assert_eq!(
+            state.query_logical_extent(alloc_base + 120),
+            Some(GuestLogicalExtent {
+                source: GuestLogicalExtentSource::XMemAlloc,
+                remaining_bytes: 180,
+            })
+        );
+        // Past `requested_size` falls through to the underlying mapping, not padding.
+        assert_eq!(
+            state.query_logical_extent(alloc_base + alloc_req),
+            Some(GuestLogicalExtent {
+                source: GuestLogicalExtentSource::XMemMapping,
+                remaining_bytes: (0x2_0000 - alloc_req) as u64,
+            })
+        );
+        // Standalone `XMemMapping` interval boundaries.
+        assert_eq!(
+            state.query_logical_extent(map_base + 0x400),
+            Some(GuestLogicalExtent {
+                source: GuestLogicalExtentSource::XMemMapping,
+                remaining_bytes: (map_len - 0x400) as u64,
+            })
+        );
+        assert_eq!(state.query_logical_extent(map_base + map_len), None);
+        assert_eq!(state.query_logical_extent(0x3000_0000), None);
+        assert_eq!(state.query_logical_extent(usize::MAX - 8), None);
+    }
+
+    #[test]
+    fn xmem_logical_extent_excludes_padding_when_unmapped() {
+        let mut state = XMemState::default();
+        let alloc_base = 0x4000_0000usize;
+        state.allocs.insert(
+            alloc_base,
+            XMemAllocationRecord {
+                requested_size: 128,
+                backing: XMemBacking::Heap {
+                    size: 4096,
+                    alignment: XMEM_ALIGNMENT,
+                },
+            },
+        );
+        assert_eq!(
+            state.query_logical_extent(alloc_base + 127),
+            Some(GuestLogicalExtent {
+                source: GuestLogicalExtentSource::XMemAlloc,
+                remaining_bytes: 1,
+            })
+        );
+        // Alignment tail beyond `requested_size` returns None when no mapping covers it.
+        assert_eq!(state.query_logical_extent(alloc_base + 128), None);
+        assert_eq!(state.query_logical_extent(alloc_base + 512), None);
+    }
 }

@@ -1035,6 +1035,10 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
         .fetch_add(21, Ordering::Relaxed);
     m.unbounded_psb_bitcast_draws_skipped
         .fetch_add(22, Ordering::Relaxed);
+    m.diag_psb_uma_admitted.fetch_add(27, Ordering::Relaxed);
+    m.diag_psb_uma_rejected_unknown
+        .fetch_add(28, Ordering::Relaxed);
+    m.diag_psb_uma_gpu_faults.fetch_add(29, Ordering::Relaxed);
     m.pso_stream_rejects.fetch_add(23, Ordering::Relaxed);
     m.pso_stream_rejects_mesh_stage
         .fetch_add(24, Ordering::Relaxed);
@@ -1067,6 +1071,9 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
     assert_eq!(base.inline_va_draws_skipped, 20);
     assert_eq!(base.unbounded_psb_bitcast_dispatches_skipped, 21);
     assert_eq!(base.unbounded_psb_bitcast_draws_skipped, 22);
+    assert_eq!(base.diag_psb_uma_admitted, 27);
+    assert_eq!(base.diag_psb_uma_rejected_unknown, 28);
+    assert_eq!(base.diag_psb_uma_gpu_faults, 29);
     assert_eq!(base.pso_stream_rejects, 23);
     assert_eq!(base.pso_stream_rejects_mesh_stage, 24);
     assert_eq!(base.pso_stream_rejects_depth_bounds, 25);
@@ -1101,6 +1108,10 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
         .fetch_add(210, Ordering::Relaxed);
     m.unbounded_psb_bitcast_draws_skipped
         .fetch_add(220, Ordering::Relaxed);
+    m.diag_psb_uma_admitted.fetch_add(270, Ordering::Relaxed);
+    m.diag_psb_uma_rejected_unknown
+        .fetch_add(280, Ordering::Relaxed);
+    m.diag_psb_uma_gpu_faults.fetch_add(290, Ordering::Relaxed);
     m.pso_stream_rejects.fetch_add(230, Ordering::Relaxed);
     m.pso_stream_rejects_mesh_stage
         .fetch_add(240, Ordering::Relaxed);
@@ -1135,6 +1146,9 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
             inline_va_draws_skipped: 200,
             unbounded_psb_bitcast_dispatches_skipped: 210,
             unbounded_psb_bitcast_draws_skipped: 220,
+            diag_psb_uma_admitted: 270,
+            diag_psb_uma_rejected_unknown: 280,
+            diag_psb_uma_gpu_faults: 290,
             pso_stream_rejects: 230,
             pso_stream_rejects_mesh_stage: 240,
             pso_stream_rejects_mesh_only: 0,

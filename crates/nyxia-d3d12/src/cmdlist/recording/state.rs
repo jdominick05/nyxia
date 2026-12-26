@@ -115,8 +115,74 @@ pub(in crate::cmdlist) fn xbox_psb_bitcast_skip_reason(
     }
 }
 
+/// Opt-in sibling diagnostic predicate for `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` (`#1009`).
+///
+/// Leaves [`xbox_psb_bitcast_skip_reason`] 100% untouched for default [`DiagPsbUmaMode::Off`].
+/// Returns `(skip_reason, admitted_via_verified_extent)`:
+/// - `mode == Off` -> `(xbox_psb_bitcast_skip_reason(...), false)` (zero extra work).
+/// - `!is_xbox` -> `(None, false)`.
+/// - `uses_unguarded` -> `(Some("unbounded_psb_bitcast"), false)` (always fail closed).
+/// - `uses_guarded_mutating && !phase_root.has_unclamped_uma_root_descriptor()` -> `(None, false)`.
+/// - `uses_guarded_mutating && phase_root.has_unclamped_uma_root_descriptor()`:
+///   admits (`(None, true)`) ONLY when `!mutating_unknown_root` AND every bit in
+///   `mutating_root_param_mask` is bound in `phase_root.descriptors` AND either logically bounded
+///   (`!unclamped_uma_descriptors.contains(&p)`) or clamped to a trustworthy logical extent
+///   (`verified_bounded_descriptors.contains(&p)`). Any unbound, missing, or coarse param stays
+///   fail-closed (`(Some("guarded_mutating_psb_unclamped_uma"), false)`).
+#[inline]
+pub(in crate::cmdlist) fn diag_xbox_psb_bitcast_skip_reason(
+    mode: crate::rt_control::DiagPsbUmaMode,
+    is_xbox: bool,
+    uses_unguarded: bool,
+    uses_guarded_mutating: bool,
+    mutating_root_param_mask: u64,
+    mutating_unknown_root: bool,
+    phase_root: &PhaseRootState,
+) -> (Option<&'static str>, bool) {
+    if mode == crate::rt_control::DiagPsbUmaMode::Off {
+        return (
+            xbox_psb_bitcast_skip_reason(
+                is_xbox,
+                uses_unguarded,
+                uses_guarded_mutating,
+                phase_root,
+            ),
+            false,
+        );
+    }
+    if !is_xbox {
+        return (None, false);
+    }
+    if uses_unguarded {
+        return (Some("unbounded_psb_bitcast"), false);
+    }
+    if !uses_guarded_mutating || !phase_root.has_unclamped_uma_root_descriptor() {
+        return (None, false);
+    }
+    if mutating_unknown_root {
+        return (Some("guarded_mutating_psb_unclamped_uma"), false);
+    }
+    let mut rem = mutating_root_param_mask;
+    while rem != 0 {
+        let param = rem.trailing_zeros();
+        rem &= rem - 1;
+        if !phase_root.descriptors.contains_key(&param) {
+            return (Some("guarded_mutating_psb_unclamped_uma"), false);
+        }
+        if phase_root.unclamped_uma_descriptors.contains(&param)
+            && !phase_root.verified_bounded_descriptors.contains(&param)
+        {
+            return (Some("guarded_mutating_psb_unclamped_uma"), false);
+        }
+    }
+    (None, true)
+}
+
 /// Resolve unclamped-UMA guest allocation/mapping extents for a guarded PSB skip event
-/// strictly outside the `rec` mutex so `virtual_allocation_query` never runs while `rec` is held.
+/// strictly outside the `rec` mutex so external callbacks never run while `rec` is held.
+///
+/// Precedence: `"placed"` (already resolved at capture time) > `"sparse_alias"` > `"xmem_alloc"`
+/// > `"xmem_mapping"` > `"virtual_region"` > `"virtual_alloc"` > `"unknown"`.
 pub(in crate::cmdlist) fn resolve_and_patch_psb_skip_extents(
     obj: &crate::cmdlist::ID3D12GraphicsCommandList,
     event_index: usize,
@@ -125,6 +191,7 @@ pub(in crate::cmdlist) fn resolve_and_patch_psb_skip_extents(
     if probes.is_empty() {
         return;
     }
+    let logical_query = obj.state.guest_logical_extent_query();
     let query = obj.state.virtual_allocation_query();
     let mut resolved: Vec<(usize, &'static str, Option<u64>)> = Vec::with_capacity(probes.len());
     for &(buf_idx, guest_va) in probes {
@@ -134,6 +201,13 @@ pub(in crate::cmdlist) fn resolve_and_patch_psb_skip_extents(
             .resolve_sparse_alias_remaining(guest_va)
         {
             resolved.push((buf_idx, "sparse_alias", Some(rem)));
+            continue;
+        }
+        if let Some(lq) = logical_query.as_ref()
+            && let Ok(addr) = usize::try_from(guest_va)
+            && let Some(ext) = lq(addr)
+        {
+            resolved.push((buf_idx, ext.source.as_str(), Some(ext.remaining_bytes)));
             continue;
         }
         if let Some(q) = query.as_ref()
@@ -195,6 +269,64 @@ impl Recording {
             self.graphics_pso_uses_guarded_mutating_psb_bitcast,
             &self.graphics_root,
         )
+    }
+
+    /// Evaluate the compute PSB-bitcast gate honoring `mode`. When `mode == Off`, delegates
+    /// identically to [`Self::xbox_compute_psb_bitcast_skip_reason`] with zero extra work or
+    /// diagnostic counter updates.
+    #[inline]
+    pub(in crate::cmdlist) fn eval_compute_psb_bitcast_skip_reason(
+        &mut self,
+        mode: crate::rt_control::DiagPsbUmaMode,
+    ) -> Option<&'static str> {
+        if mode == crate::rt_control::DiagPsbUmaMode::Off {
+            return self.xbox_compute_psb_bitcast_skip_reason();
+        }
+        let (skip, admitted_via_diag) = diag_xbox_psb_bitcast_skip_reason(
+            mode,
+            self.is_xbox,
+            self.compute_pso_uses_unguarded_psb_bitcast,
+            self.compute_pso_uses_guarded_mutating_psb_bitcast,
+            self.compute_pso_mutating_root_param_mask,
+            self.compute_pso_mutating_unknown_root,
+            &self.compute_root,
+        );
+        if admitted_via_diag {
+            self.diag_psb_uma_admitted_in_list = true;
+            crate::trace::record_diag_psb_uma_admitted();
+        } else if skip == Some("guarded_mutating_psb_unclamped_uma") {
+            crate::trace::record_diag_psb_uma_rejected_unknown();
+        }
+        skip
+    }
+
+    /// Evaluate the graphics/mesh PSB-bitcast gate honoring `mode`. When `mode == Off`, delegates
+    /// identically to [`Self::xbox_graphics_psb_bitcast_skip_reason`] with zero extra work or
+    /// diagnostic counter updates.
+    #[inline]
+    pub(in crate::cmdlist) fn eval_graphics_psb_bitcast_skip_reason(
+        &mut self,
+        mode: crate::rt_control::DiagPsbUmaMode,
+    ) -> Option<&'static str> {
+        if mode == crate::rt_control::DiagPsbUmaMode::Off {
+            return self.xbox_graphics_psb_bitcast_skip_reason();
+        }
+        let (skip, admitted_via_diag) = diag_xbox_psb_bitcast_skip_reason(
+            mode,
+            self.is_xbox,
+            self.graphics_pso_uses_unguarded_psb_bitcast,
+            self.graphics_pso_uses_guarded_mutating_psb_bitcast,
+            self.graphics_pso_mutating_root_param_mask,
+            self.graphics_pso_mutating_unknown_root,
+            &self.graphics_root,
+        );
+        if admitted_via_diag {
+            self.diag_psb_uma_admitted_in_list = true;
+            crate::trace::record_diag_psb_uma_admitted();
+        } else if skip == Some("guarded_mutating_psb_unclamped_uma") {
+            crate::trace::record_diag_psb_uma_rejected_unknown();
+        }
+        skip
     }
     pub(in crate::cmdlist) fn descriptor_heap_ids(&self) -> Vec<DescriptorHeapId> {
         self.descriptor_heaps.iter().map(|h| h.id()).collect()
@@ -559,7 +691,8 @@ impl Recording {
                             kind: root_param_kind_token(root.params.get(param_index as usize)),
                             opaque_buffer_id,
                             size_bytes,
-                            clamped: !root.unclamped_uma_descriptors.contains(&param_index),
+                            clamped: !root.unclamped_uma_descriptors.contains(&param_index)
+                                || root.verified_bounded_descriptors.contains(&param_index),
                             guest_extent_source,
                             guest_extent_remaining_bytes,
                         }

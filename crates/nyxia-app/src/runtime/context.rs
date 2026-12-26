@@ -12,7 +12,8 @@ use gantry_host_api::swapchain::PresentMode;
 use gantry_host_api::{GpuError, HostGpu};
 use nyxia_d3d12::{
     BackingAlias, BackingAliasResolver, D3D12RuntimeContext, EventSignalerCallback, FrameSink,
-    GuestAllocationOutcome, GuestMemoryPin, GuestMemoryPinner, GuestResourceAllocator,
+    GuestAllocationOutcome, GuestLogicalExtent, GuestLogicalExtentQueryCallback,
+    GuestLogicalExtentSource, GuestMemoryPin, GuestMemoryPinner, GuestResourceAllocator,
     GuestVirtualAllocation, NativeSwapchainPresenter, SessionHostGpu,
     VirtualAllocationQueryCallback, XboxPageMappingOp, XboxPageMappingOutcome,
     XboxVirtualMemoryMapper,
@@ -21,10 +22,31 @@ use nyxia_hle::kernel::{
     BackingAlias as HleBackingAlias, PhysicalPageMappingOp, PhysicalPageMappingOutcome,
 };
 use nyxia_hle::{
-    KernelContext, XMemTitleHookAllocOutcome, xmem_alloc_through_title_hooks, xmem_free_guest,
+    GuestLogicalExtentSource as HleGuestLogicalExtentSource, KernelContext,
+    XMemTitleHookAllocOutcome, xmem_alloc_through_title_hooks, xmem_free_guest,
 };
 
 use crate::upscale::FrameCapMode;
+
+/// Adapt `KernelContext`'s read-only XMem logical-extent lookup to the `nyxia-d3d12` callback.
+pub(crate) fn kernel_guest_logical_extent_query(
+    kernel: &Arc<KernelContext>,
+) -> GuestLogicalExtentQueryCallback {
+    let kernel = Arc::clone(kernel);
+    Arc::new(move |addr: usize| {
+        kernel
+            .query_guest_logical_extent(addr)
+            .map(|ext| GuestLogicalExtent {
+                source: match ext.source {
+                    HleGuestLogicalExtentSource::XMemAlloc => GuestLogicalExtentSource::XMemAlloc,
+                    HleGuestLogicalExtentSource::XMemMapping => {
+                        GuestLogicalExtentSource::XMemMapping
+                    }
+                },
+                remaining_bytes: ext.remaining_bytes,
+            })
+    })
+}
 
 /// Adapt `KernelContext`'s tracked guest virtual allocations to the `nyxia-d3d12` query callback.
 pub(crate) fn kernel_virtual_allocation_query(
@@ -192,6 +214,7 @@ pub(crate) fn build_d3d12_runtime_context(
 ) -> Arc<D3D12RuntimeContext> {
     D3D12RuntimeContext::new(host, frame_sink, event_signaler)
         .with_virtual_allocation_query(kernel_virtual_allocation_query(kernel))
+        .with_guest_logical_extent_query(kernel_guest_logical_extent_query(kernel))
         .with_guest_resource_allocator(kernel_guest_resource_allocator(kernel))
         .with_guest_memory_pinner(kernel_guest_memory_pinner(kernel))
         .with_xbox_virtual_memory_mapper(kernel_xbox_virtual_memory_mapper(kernel))

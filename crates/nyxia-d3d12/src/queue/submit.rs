@@ -399,12 +399,16 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         let any_rt_timestamps = validated_lists
             .iter()
             .any(|cl| cl.state.has_recorded_rt_timestamps());
+        let any_diag_psb_uma_admitted = validated_lists
+            .iter()
+            .any(|cl| cl.state.has_diag_psb_uma_admitted());
         let needs_worker = !pending_bop_writes.is_empty()
             || !pending_uma_copies.is_empty()
             || !pending_query_resolves.is_empty();
         let needs_timeline = any_scratch
             || any_va_uploads
             || any_rt_timestamps
+            || any_diag_psb_uma_admitted
             || needs_worker
             || !pending_rbs.is_empty()
             || obj.state.upload_tracker.has_device_timeline();
@@ -509,6 +513,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             destroy_pending_replays(pending_replays);
             match submit_res {
                 Ok(()) => {
+                    if any_diag_psb_uma_admitted {
+                        tl.reaper.record_diag_psb_uma_ticket(ticket);
+                    }
                     tl.next_ticket = tl.next_ticket.saturating_add(1);
                     tl.reaper.record_submitted(ticket);
                     for cl in &validated_lists {
@@ -594,6 +601,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 }
                 Err(error) => {
                     drop(tl_guard);
+                    if any_diag_psb_uma_admitted && matches!(error, GpuError::DeviceLost) {
+                        crate::trace::record_diag_psb_uma_gpu_fault();
+                    }
                     report_queue_diag_failure(
                         QueueDiagOperation::ExecuteCommandLists,
                         QueueDiagStage::Submit,
