@@ -23,9 +23,9 @@ use super::descriptors::{
 };
 use super::graph::{
     CapturedSkipEvent, DescriptorSlotSampleReport, MAX_PASS_PSO_DRAWS, MAX_SKIP_BOUND_ROOT_BUFFERS,
-    MAX_SKIP_BOUND_TABLE_BUFFERS, MAX_SKIP_BOUND_UAVS, MAX_SKIP_UNCLAMPED_ROOT_PARAMS,
-    PassPsoDrawSummary, PassRecord, ScissorSummary, SkipBoundRootBuffer, SkipBoundTableBuffer,
-    SkipUnclampedRootParam, TargetRef, ViewportSummary,
+    MAX_SKIP_BOUND_TABLE_BUFFERS, MAX_SKIP_BOUND_UAVS, MAX_SKIP_MUTATING_ROOT_PARAMS,
+    MAX_SKIP_UNCLAMPED_ROOT_PARAMS, PassPsoDrawSummary, PassRecord, ScissorSummary,
+    SkipBoundRootBuffer, SkipBoundTableBuffer, SkipUnclampedRootParam, TargetRef, ViewportSummary,
 };
 use super::indirect::{
     IndirectArgCaptureReport, IndirectCaptureSource, LocalIndirectCapture, PendingIndirectCapture,
@@ -57,6 +57,10 @@ pub(crate) struct LocalSkipEvent {
     pub(crate) bound_root_buffers: Vec<SkipBoundRootBuffer>,
     /// Capped summary of table-bound `Descriptor::Buffer` entries on PSB-bitcast skips.
     pub(crate) bound_table_buffers: Vec<SkipBoundTableBuffer>,
+    /// Sorted root descriptor parameter indices (`0..64`) that may reach a mutating PSB sink.
+    pub(crate) mutating_root_params: Vec<u32>,
+    /// `true` when any mutating PSB sink may derive from an unknown/truncated root or missing meta.
+    pub(crate) mutating_unknown_root: bool,
     /// Direct `Dispatch` grid dimensions `[gx, gy, gz]`, or `None` for indirect/graphics skips.
     pub(crate) dispatch_grid: Option<[u32; 3]>,
 }
@@ -1300,6 +1304,12 @@ pub(super) fn harvest_into_capture_impl(
         bound_root_buffers.truncate(MAX_SKIP_BOUND_ROOT_BUFFERS);
         let mut bound_table_buffers = skip.bound_table_buffers.clone();
         bound_table_buffers.truncate(MAX_SKIP_BOUND_TABLE_BUFFERS);
+        let mut mutating_root_params = skip.mutating_root_params.clone();
+        let mut mutating_unknown_root = skip.mutating_unknown_root;
+        if mutating_root_params.len() > MAX_SKIP_MUTATING_ROOT_PARAMS {
+            mutating_root_params.truncate(MAX_SKIP_MUTATING_ROOT_PARAMS);
+            mutating_unknown_root = true;
+        }
         cap.push_skip_event(CapturedSkipEvent {
             class: skip.class,
             pso_ordinal: skip.pso_ordinal,
@@ -1313,6 +1323,8 @@ pub(super) fn harvest_into_capture_impl(
             unclamped_root_params,
             bound_root_buffers,
             bound_table_buffers,
+            mutating_root_params,
+            mutating_unknown_root,
             dispatch_grid: skip.dispatch_grid,
         });
     }

@@ -46,6 +46,41 @@ fn collect_heap_uvec4_members(
     heap_members
 }
 
+/// Map `PushConstant` `RootBlock` `uvec4` member indices belonging to root descriptors
+/// (`Cbv` / `Srv` / `Uav`) to their `RootParamMeta` parameter index.
+///
+/// Mirrors [`collect_heap_uvec4_members`]'s exact `RootBlock::members()` cursor layout.
+/// Non-descriptor members (`Constants`, `Table`, `ResourceHeap`, `SamplerHeap`, static sampler
+/// table) and all members when `root_params` is `None` are omitted so loads from them fail closed
+/// to `unknown = true`. Parameter indices `>= 64` are retained so `RootParamSet::root` explicitly
+/// poisons `unknown = true`.
+fn collect_root_desc_uvec4_members(root_params: Option<&[RootParamMeta]>) -> HashMap<usize, u32> {
+    let mut desc_members = HashMap::new();
+    let Some(params) = root_params else {
+        return desc_members;
+    };
+    let mut cursor: usize = 0;
+    for (param_idx, param) in params.iter().enumerate() {
+        match param {
+            RootParamMeta::Constants { dword_count, .. } => {
+                cursor = cursor.saturating_add(*dword_count as usize);
+            }
+            RootParamMeta::Cbv { .. } | RootParamMeta::Srv { .. } | RootParamMeta::Uav { .. } => {
+                desc_members.insert(cursor, u32::try_from(param_idx).unwrap_or(u32::MAX));
+                cursor = cursor.saturating_add(1);
+            }
+            RootParamMeta::ResourceHeap | RootParamMeta::SamplerHeap => {
+                cursor = cursor.saturating_add(1);
+            }
+            RootParamMeta::Table { ranges, .. } => {
+                let host_ranges = crate::root_sig::coalesce_host_table_ranges(ranges);
+                cursor = cursor.saturating_add(host_ranges.len());
+            }
+        }
+    }
+    desc_members
+}
+
 /// Combined result of the entry-reachable SPIR-V `PhysicalStorageBuffer` analysis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in super::super) struct SpirvPsbFlags {
@@ -55,6 +90,12 @@ pub(in super::super) struct SpirvPsbFlags {
     pub(in super::super) uses_unguarded_psb_bitcast: bool,
     pub(in super::super) uses_guarded_mutating_psb_bitcast: bool,
     pub(in super::super) uses_unbounded_psb_bitcast: bool,
+    /// Bitmask of guest root descriptor parameters (`0..64`) that may flow into a mutating PSB
+    /// sink (`OpStore` dest, `OpCopyMemory*` dest, or mutating `OpAtomic*`).
+    pub(in super::super) mutating_root_param_mask: u64,
+    /// `true` when any mutating PSB sink may derive from an unknown/untracked/table/heap/1-hop/
+    /// VA-helper/`param_index >= 64`/non-converged source (or `root_params == None`).
+    pub(in super::super) mutating_unknown_root: bool,
 }
 
 /// Per-function unrooted PSB conversion and call-site provenance plan produced by
@@ -318,6 +359,7 @@ fn analyze_psb_core(
     }
 
     let heap_uvec4_members = collect_heap_uvec4_members(root_params);
+    let root_desc_uvec4_members = collect_root_desc_uvec4_members(root_params);
 
     // Structurally verify any `#934`/`#935` VA->BDA translation helper anchored exclusively to the
     // 8 appended private `PushConstant` VA-table header dwords past all guest `root_params`.
@@ -483,6 +525,140 @@ fn analyze_psb_core(
         }
     }
 
+    /// May-analysis provenance of guest root descriptor parameters (`0..64`) and/or formal callee
+    /// parameters (`0..64`) that an address or PSB pointer value may derive from.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct RootParamSet {
+        root_mask: u64,
+        unknown: bool,
+        fn_params: u64,
+        fn_params_overflow: bool,
+    }
+
+    impl RootParamSet {
+        const EMPTY: Self = Self {
+            root_mask: 0,
+            unknown: false,
+            fn_params: 0,
+            fn_params_overflow: false,
+        };
+        const UNKNOWN: Self = Self {
+            root_mask: 0,
+            unknown: true,
+            fn_params: 0,
+            fn_params_overflow: false,
+        };
+
+        #[inline]
+        fn root(param_idx: u32) -> Self {
+            if param_idx < 64 {
+                Self {
+                    root_mask: 1u64 << param_idx,
+                    unknown: false,
+                    fn_params: 0,
+                    fn_params_overflow: false,
+                }
+            } else {
+                Self::UNKNOWN
+            }
+        }
+
+        #[inline]
+        fn fn_param(idx: usize) -> Self {
+            if idx < 64 {
+                Self {
+                    root_mask: 0,
+                    unknown: false,
+                    fn_params: 1u64 << idx,
+                    fn_params_overflow: false,
+                }
+            } else {
+                Self {
+                    root_mask: 0,
+                    unknown: false,
+                    fn_params: 0,
+                    fn_params_overflow: true,
+                }
+            }
+        }
+
+        #[inline]
+        fn is_empty(self) -> bool {
+            self.root_mask == 0 && !self.unknown && self.fn_params == 0 && !self.fn_params_overflow
+        }
+
+        #[inline]
+        fn union(self, other: Self) -> Self {
+            Self {
+                root_mask: self.root_mask | other.root_mask,
+                unknown: self.unknown || other.unknown,
+                fn_params: self.fn_params | other.fn_params,
+                fn_params_overflow: self.fn_params_overflow || other.fn_params_overflow,
+            }
+        }
+
+        fn instantiate(self, arg_rps: &[Self]) -> Self {
+            let mut out = Self {
+                root_mask: self.root_mask,
+                unknown: self.unknown,
+                fn_params: 0,
+                fn_params_overflow: false,
+            };
+            let mut mask = self.fn_params;
+            while mask != 0 {
+                let p = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                match arg_rps.get(p).copied() {
+                    Some(arp) if !arp.is_empty() => out = out.union(arp),
+                    _ => out.unknown = true,
+                }
+            }
+            if self.fn_params_overflow {
+                for &arp in arg_rps.iter().skip(64) {
+                    if arp.is_empty() {
+                        out.unknown = true;
+                    } else {
+                        out = out.union(arp);
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    const MAX_MUTATING_RP_SINKS: usize = 64;
+    let merge_rp_sink = |sinks: &mut Vec<(PsbTaint, RootParamSet)>,
+                         overflow: &mut bool,
+                         taint: PsbTaint,
+                         rp: RootParamSet|
+     -> bool {
+        if taint.is_empty() {
+            return false;
+        }
+        let eff_rp = if rp.is_empty() {
+            RootParamSet::UNKNOWN
+        } else {
+            rp
+        };
+        if let Some(entry) = sinks.iter_mut().find(|(t, _)| *t == taint) {
+            let next = entry.1.union(eff_rp);
+            if next != entry.1 {
+                entry.1 = next;
+                true
+            } else {
+                false
+            }
+        } else if sinks.len() < MAX_MUTATING_RP_SINKS {
+            sinks.push((taint, eff_rp));
+            true
+        } else if !*overflow {
+            *overflow = true;
+            true
+        } else {
+            false
+        }
+    };
+
     // Per-function summary computed to fixed-point over return origins, then propagated across
     // `OpFunctionCall` sinks:
     // - `unrooted`: function performs a direct unrooted PSB conversion.
@@ -490,9 +666,13 @@ fn analyze_psb_core(
     //   an exact `#715` bounds check.
     // - `mutating_sink`: bitcast/param taint reaching a proven mutating memory op (`OpStore` dest,
     //   `OpCopyMemory*` dest, or mutating `OpAtomic*` pointer).
+    // - `mutating_rp_sinks`: `(taint, root_param_set)` pairs for each mutating PSB sink so
+    //   interprocedural calls only attribute root params of arguments that actually carry taint.
+    // - `mutating_rp_overflow`: `true` if `mutating_rp_sinks` exceeded its cap or failed to
+    //   converge (fails closed to `mutating_unknown_root = true`).
     // - `untracked_sink`: bitcast/param taint reaching an untracked/escaping consumer or failing
     //   convergence (always fails closed under `uses_unguarded_psb_bitcast`).
-    // - `psb_taint_calls`: `(callee_id, arg_taints)` for interprocedural sink propagation.
+    // - `psb_taint_calls`: `(callee_id, arg_taints, arg_rps)` for interprocedural sink propagation.
     // - `param_sinks`: each sink requires caller arguments satisfying `cond`.
     // - `calls`: `(callee_id, arg_origins)` for interprocedural sink propagation.
     #[derive(Default)]
@@ -502,8 +682,10 @@ fn analyze_psb_core(
         has_va_guarded_bvh_hook: bool,
         unguarded_psb_bitcast: bool,
         mutating_sink: PsbTaint,
+        mutating_rp_sinks: Vec<(PsbTaint, RootParamSet)>,
+        mutating_rp_overflow: bool,
         untracked_sink: PsbTaint,
-        psb_taint_calls: Vec<(u32, Vec<PsbTaint>)>,
+        psb_taint_calls: Vec<(u32, Vec<PsbTaint>, Vec<RootParamSet>)>,
         param_sinks: Vec<ParamSink>,
         calls: Vec<(u32, Vec<AddrOrigin>)>,
         direct_unrooted_sites: HashSet<u32>,
@@ -522,9 +704,25 @@ fn analyze_psb_core(
         .collect();
     let mut va_guarded_by_fn: Vec<HashSet<u32>> =
         (0..funcs.len()).map(|_| HashSet::new()).collect();
+    let mut va_guarded_convert_by_fn: Vec<HashSet<u32>> =
+        (0..funcs.len()).map(|_| HashSet::new()).collect();
     let mut local_vars_by_fn: Vec<std::collections::HashSet<u32>> = (0..funcs.len())
         .map(|_| std::collections::HashSet::new())
         .collect();
+    let mut pc_desc_ptr_params_by_fn: Vec<HashMap<u32, u32>> =
+        (0..funcs.len()).map(|_| HashMap::new()).collect();
+    let mut pc_all_ptr_ids_by_fn: Vec<HashSet<u32>> =
+        (0..funcs.len()).map(|_| HashSet::new()).collect();
+    let mut val_types_by_fn: Vec<HashMap<u32, u32>> =
+        (0..funcs.len()).map(|_| HashMap::new()).collect();
+    let mut carry_struct_vals_by_fn: Vec<HashSet<u32>> =
+        (0..funcs.len()).map(|_| HashSet::new()).collect();
+    let mut shl16_u64_src_by_fn: Vec<HashMap<u32, u32>> =
+        (0..funcs.len()).map(|_| HashMap::new()).collect();
+    let mut fn_undef_ids_by_fn: Vec<HashSet<u32>> =
+        (0..funcs.len()).map(|_| HashSet::new()).collect();
+    let mut fn_const_ids_by_fn: Vec<HashSet<u32>> =
+        (0..funcs.len()).map(|_| HashSet::new()).collect();
     let mut summaries: Vec<FuncSummary> =
         (0..funcs.len()).map(|_| FuncSummary::default()).collect();
 
@@ -555,6 +753,9 @@ fn analyze_psb_core(
                 std::collections::HashSet::new();
             let mut pc_ptr_tiers: HashMap<u32, RootTier> = HashMap::new();
             let mut pc_vec_ptr_tiers: HashMap<u32, RootTier> = HashMap::new();
+            let mut pc_desc_ptr_params: HashMap<u32, u32> = HashMap::new();
+            let mut pc_desc_vec_ptr_params: HashMap<u32, u32> = HashMap::new();
+            let mut pc_all_ptr_ids: HashSet<u32> = HashSet::new();
             let mut local_vars: HashMap<u32, Option<u32>> = HashMap::new();
             let mut local_stores: HashMap<u32, Vec<u32>> = HashMap::new();
             let mut fn_undef_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -619,22 +820,55 @@ fn analyze_psb_core(
                                     && let Some(&member_ty) = struct_members
                                         .get(&st_ty)
                                         .and_then(|m| m.get(member_idx as usize))
-                                    && let Some(tier) = pc_member_tier(member_idx, member_ty)
                                 {
-                                    if ops.len() == 4 {
-                                        pc_ptr_tiers.insert(res_id, tier);
-                                        pc_vec_ptr_tiers.insert(res_id, tier);
-                                    } else if ops.len() == 5
-                                        && const_u32_val(ops[4]).is_some_and(|lane| lane <= 1)
+                                    pc_all_ptr_ids.insert(res_id);
+                                    if let Some(tier) = pc_member_tier(member_idx, member_ty) {
+                                        if ops.len() == 4 {
+                                            pc_ptr_tiers.insert(res_id, tier);
+                                            pc_vec_ptr_tiers.insert(res_id, tier);
+                                        } else if ops.len() == 5
+                                            && const_u32_val(ops[4]).is_some_and(|lane| lane <= 1)
+                                        {
+                                            pc_ptr_tiers.insert(res_id, tier);
+                                        }
+                                    }
+                                    if let Some(&param_idx) =
+                                        root_desc_uvec4_members.get(&(member_idx as usize))
+                                        && vec_types.get(&member_ty).is_some_and(
+                                            |&(elem, count)| {
+                                                count == 4 && int32_types.contains_key(&elem)
+                                            },
+                                        )
+                                    {
+                                        if ops.len() == 4 {
+                                            pc_desc_ptr_params.insert(res_id, param_idx);
+                                            pc_desc_vec_ptr_params.insert(res_id, param_idx);
+                                        } else if ops.len() == 5
+                                            && const_u32_val(ops[4]).is_some_and(|lane| lane <= 1)
+                                        {
+                                            pc_desc_ptr_params.insert(res_id, param_idx);
+                                        }
+                                    }
+                                } else if pc_vars.contains_key(&base) {
+                                    pc_all_ptr_ids.insert(res_id);
+                                } else if pc_all_ptr_ids.contains(&base) {
+                                    pc_all_ptr_ids.insert(res_id);
+                                    if let Some(&tier) = pc_vec_ptr_tiers.get(&base)
+                                        && ops.len() == 4
+                                        && const_u32_val(ops[3]).is_some_and(|lane| lane <= 1)
                                     {
                                         pc_ptr_tiers.insert(res_id, tier);
                                     }
-                                } else if let Some(&tier) = pc_vec_ptr_tiers.get(&base)
-                                    && ops.len() == 4
-                                    && const_u32_val(ops[3]).is_some_and(|lane| lane <= 1)
-                                {
-                                    pc_ptr_tiers.insert(res_id, tier);
+                                    if let Some(&param_idx) = pc_desc_vec_ptr_params.get(&base)
+                                        && ops.len() == 4
+                                        && const_u32_val(ops[3]).is_some_and(|lane| lane <= 1)
+                                    {
+                                        pc_desc_ptr_params.insert(res_id, param_idx);
+                                    }
                                 }
+                            } else if pc_vars.contains_key(&base) || pc_all_ptr_ids.contains(&base)
+                            {
+                                pc_all_ptr_ids.insert(res_id);
                             }
                         }
                     }
@@ -696,6 +930,15 @@ fn analyze_psb_core(
                                 }
                                 if let Some(&tier) = pc_vec_ptr_tiers.get(&ops[2]) {
                                     pc_vec_ptr_tiers.insert(res_id, tier);
+                                }
+                                if let Some(&param_idx) = pc_desc_ptr_params.get(&ops[2]) {
+                                    pc_desc_ptr_params.insert(res_id, param_idx);
+                                }
+                                if let Some(&param_idx) = pc_desc_vec_ptr_params.get(&ops[2]) {
+                                    pc_desc_vec_ptr_params.insert(res_id, param_idx);
+                                }
+                                if pc_all_ptr_ids.contains(&ops[2]) {
+                                    pc_all_ptr_ids.insert(res_id);
                                 }
                             }
                             if psb_ptr_types.contains(&res_ty) {
@@ -1276,7 +1519,15 @@ fn analyze_psb_core(
                 );
             psb_ptr_vals_by_fn[idx] = psb_ptr_vals;
             va_guarded_by_fn[idx] = va_guarded_ids;
+            va_guarded_convert_by_fn[idx] = va_guarded_convert_ids;
             local_vars_by_fn[idx] = local_vars.into_keys().collect();
+            pc_desc_ptr_params_by_fn[idx] = pc_desc_ptr_params;
+            pc_all_ptr_ids_by_fn[idx] = pc_all_ptr_ids;
+            val_types_by_fn[idx] = val_types;
+            carry_struct_vals_by_fn[idx] = carry_struct_vals;
+            shl16_u64_src_by_fn[idx] = shl16_u64_src;
+            fn_undef_ids_by_fn[idx] = fn_undef_ids;
+            fn_const_ids_by_fn[idx] = fn_const_ids;
             let new_ret = ret_acc.unwrap_or(AddrOrigin::UNROOTED);
             if func_return_origins[idx] != new_ret {
                 func_return_origins[idx] = new_ret;
@@ -1288,6 +1539,8 @@ fn analyze_psb_core(
                 has_va_guarded_bvh_hook,
                 unguarded_psb_bitcast,
                 mutating_sink: PsbTaint::EMPTY,
+                mutating_rp_sinks: Vec::new(),
+                mutating_rp_overflow: false,
                 untracked_sink: PsbTaint::EMPTY,
                 psb_taint_calls: Vec::new(),
                 param_sinks,
@@ -1308,6 +1561,7 @@ fn analyze_psb_core(
     // bounds check, fail closed unless every derived pointer is proven read-only (`OpLoad` /
     // `OpAtomicLoad`).
     let mut func_ret_taints: Vec<PsbTaint> = vec![PsbTaint::EMPTY; funcs.len()];
+    let mut func_ret_rps: Vec<RootParamSet> = vec![RootParamSet::EMPTY; funcs.len()];
     let mut ret_taint_converged = false;
     let max_taint_ret_iters = funcs.len().min(64) + 2;
     for _ in 0..max_taint_ret_iters {
@@ -1318,11 +1572,31 @@ fn analyze_psb_core(
             }
             let psb_ptr_vals = &psb_ptr_vals_by_fn[idx];
             let va_guarded_ids = &va_guarded_by_fn[idx];
+            let va_guarded_convert_ids = &va_guarded_convert_by_fn[idx];
             let local_vars = &local_vars_by_fn[idx];
+            let pc_desc_ptr_params = &pc_desc_ptr_params_by_fn[idx];
+            let pc_all_ptr_ids = &pc_all_ptr_ids_by_fn[idx];
+            let val_types = &val_types_by_fn[idx];
+            let carry_struct_vals = &carry_struct_vals_by_fn[idx];
+            let shl16_u64_src = &shl16_u64_src_by_fn[idx];
+            let fn_undef_ids = &fn_undef_ids_by_fn[idx];
+            let fn_const_ids = &fn_const_ids_by_fn[idx];
+            let is_zero_or_undef = |id: u32| -> bool {
+                const_zero_ids.contains(&id)
+                    || undef_ids.contains(&id)
+                    || fn_undef_ids.contains(&id)
+            };
+            let is_const_expr =
+                |id: u32| -> bool { const_ids.contains(&id) || fn_const_ids.contains(&id) };
+
             let mut val_taints: HashMap<u32, PsbTaint> = HashMap::new();
             let mut local_var_taints: HashMap<u32, PsbTaint> = HashMap::new();
+            let mut val_rps: HashMap<u32, RootParamSet> = HashMap::new();
+            let mut local_var_rps: HashMap<u32, RootParamSet> = HashMap::new();
+            let mut local_var_saw_empty_store: HashSet<u32> = HashSet::new();
             for (p_idx, &(_, p_id)) in func.params.iter().enumerate() {
                 val_taints.insert(p_id, PsbTaint::param(p_idx));
+                val_rps.insert(p_id, RootParamSet::fn_param(p_idx));
             }
             let get_taint =
                 |vt: &HashMap<u32, PsbTaint>, lvt: &HashMap<u32, PsbTaint>, id: u32| -> PsbTaint {
@@ -1343,8 +1617,54 @@ fn analyze_psb_core(
                     false
                 }
             };
+            let get_rp = |vr: &HashMap<u32, RootParamSet>,
+                          lvr: &HashMap<u32, RootParamSet>,
+                          id: u32|
+             -> RootParamSet {
+                vr.get(&id)
+                    .copied()
+                    .unwrap_or_else(|| lvr.get(&id).copied().unwrap_or(RootParamSet::EMPTY))
+            };
+            let merge_rp =
+                |map: &mut HashMap<u32, RootParamSet>, id: u32, rp: RootParamSet| -> bool {
+                    if rp.is_empty() {
+                        return false;
+                    }
+                    let prev = map.get(&id).copied().unwrap_or(RootParamSet::EMPTY);
+                    let next = prev.union(rp);
+                    if next != prev {
+                        map.insert(id, next);
+                        true
+                    } else {
+                        false
+                    }
+                };
+            let union_arm_rp = |acc: RootParamSet,
+                                saw_empty: &mut bool,
+                                arm_id: u32,
+                                vr: &HashMap<u32, RootParamSet>,
+                                lvr: &HashMap<u32, RootParamSet>|
+             -> RootParamSet {
+                if is_zero_or_undef(arm_id) {
+                    return acc;
+                }
+                let arm_rp = get_rp(vr, lvr, arm_id);
+                if arm_rp.is_empty() {
+                    *saw_empty = true;
+                    acc
+                } else {
+                    acc.union(arm_rp)
+                }
+            };
 
             let mut intra_converged = false;
+            // Phase 1: monotone union propagation of known root/param/unknown provenances without
+            // prematurely poisoning loop-carried `OpPhi` back-edges or `local_var`s whose other
+            // arms/stores have not been visited yet.
+            // Phase 2: once Phase 1 stabilizes, poison any non-empty/PSB `OpPhi`/`OpSelect`,
+            // `OpBitwiseAnd`/`OpBitwiseOr`, `OpBitcast`/`OpConvertUToPtr`, or `local_var` that
+            // mixes with a non-zero/non-undef `EMPTY` operand, and propagate `UNKNOWN` to closure.
+            let mut poison_phase = false;
             for _ in 0..64 {
                 let mut changed = false;
                 for inst in &func.insts {
@@ -1354,6 +1674,14 @@ fn analyze_psb_core(
                             if ops.len() >= 4 && local_vars.contains(&ops[1]) {
                                 let t = get_taint(&val_taints, &local_var_taints, ops[3]);
                                 changed |= merge_taint(&mut local_var_taints, ops[1], t);
+                                if !is_zero_or_undef(ops[3]) {
+                                    let rp = get_rp(&val_rps, &local_var_rps, ops[3]);
+                                    if rp.is_empty() {
+                                        local_var_saw_empty_store.insert(ops[1]);
+                                    } else {
+                                        changed |= merge_rp(&mut local_var_rps, ops[1], rp);
+                                    }
+                                }
                             }
                         }
                         OP_LOAD if ops.len() >= 3 => {
@@ -1364,12 +1692,42 @@ fn analyze_psb_core(
                                     .copied()
                                     .unwrap_or(PsbTaint::EMPTY);
                                 changed |= merge_taint(&mut val_taints, ops[1], t);
+                                let mut rp = local_var_rps
+                                    .get(&ptr)
+                                    .copied()
+                                    .unwrap_or(RootParamSet::EMPTY);
+                                if poison_phase
+                                    && !rp.is_empty()
+                                    && local_var_saw_empty_store.contains(&ptr)
+                                {
+                                    rp = RootParamSet::UNKNOWN;
+                                }
+                                changed |= merge_rp(&mut val_rps, ops[1], rp);
+                            } else if let Some(&param_idx) = pc_desc_ptr_params.get(&ptr) {
+                                changed |=
+                                    merge_rp(&mut val_rps, ops[1], RootParamSet::root(param_idx));
+                            } else if pc_all_ptr_ids.contains(&ptr) || pc_vars.contains_key(&ptr) {
+                                // Root constant, descriptor table, heap, static sampler table,
+                                // VA-table header, or descriptor vec4 lane > 1.
+                                changed |= merge_rp(&mut val_rps, ops[1], RootParamSet::UNKNOWN);
+                            } else if psb_ptr_vals.contains(&ptr) && psb_ptr_types.contains(&ops[0])
+                            {
+                                // 1-hop PSB pointer load (second-order pointer chase).
+                                changed |= merge_rp(&mut val_rps, ops[1], RootParamSet::UNKNOWN);
                             }
                         }
                         OP_STORE if ops.len() >= 2 => {
                             if local_vars.contains(&ops[0]) {
                                 let t = get_taint(&val_taints, &local_var_taints, ops[1]);
                                 changed |= merge_taint(&mut local_var_taints, ops[0], t);
+                                if !is_zero_or_undef(ops[1]) {
+                                    let rp = get_rp(&val_rps, &local_var_rps, ops[1]);
+                                    if rp.is_empty() {
+                                        local_var_saw_empty_store.insert(ops[0]);
+                                    } else {
+                                        changed |= merge_rp(&mut local_var_rps, ops[0], rp);
+                                    }
+                                }
                             }
                         }
                         OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED if ops.len() >= 2 => {
@@ -1379,6 +1737,20 @@ fn analyze_psb_core(
                                     .copied()
                                     .unwrap_or(PsbTaint::EMPTY);
                                 changed |= merge_taint(&mut local_var_taints, ops[0], t);
+                                let mut rp = local_var_rps
+                                    .get(&ops[1])
+                                    .copied()
+                                    .unwrap_or(RootParamSet::EMPTY);
+                                if poison_phase
+                                    && !rp.is_empty()
+                                    && local_var_saw_empty_store.contains(&ops[1])
+                                {
+                                    rp = RootParamSet::UNKNOWN;
+                                }
+                                changed |= merge_rp(&mut local_var_rps, ops[0], rp);
+                                if local_var_saw_empty_store.contains(&ops[1]) {
+                                    local_var_saw_empty_store.insert(ops[0]);
+                                }
                             }
                         }
                         OP_ACCESS_CHAIN
@@ -1389,34 +1761,207 @@ fn analyze_psb_core(
                         {
                             let t = get_taint(&val_taints, &local_var_taints, ops[2]);
                             changed |= merge_taint(&mut val_taints, ops[1], t);
+                            let rp = get_rp(&val_rps, &local_var_rps, ops[2]);
+                            changed |= merge_rp(&mut val_rps, ops[1], rp);
                         }
                         OP_COPY_OBJECT if ops.len() == 3 => {
                             let t = get_taint(&val_taints, &local_var_taints, ops[2]);
                             changed |= merge_taint(&mut val_taints, ops[1], t);
+                            let rp = get_rp(&val_rps, &local_var_rps, ops[2]);
+                            changed |= merge_rp(&mut val_rps, ops[1], rp);
                         }
-                        OP_BITCAST if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) => {
-                            let t = if va_guarded_ids.contains(&ops[1]) {
-                                PsbTaint::EMPTY
-                            } else if !psb_ptr_vals.contains(&ops[2]) {
-                                PsbTaint::BITCAST
+                        OP_U_CONVERT | OP_S_CONVERT | OP_CONVERT_PTR_TO_U if ops.len() == 3 => {
+                            let rp = get_rp(&val_rps, &local_var_rps, ops[2]);
+                            changed |= merge_rp(&mut val_rps, ops[1], rp);
+                        }
+                        OP_CONVERT_U_TO_PTR
+                            if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) =>
+                        {
+                            let rp = if va_guarded_convert_ids.contains(&ops[1]) {
+                                RootParamSet::UNKNOWN
                             } else {
-                                get_taint(&val_taints, &local_var_taints, ops[2])
+                                let src = get_rp(&val_rps, &local_var_rps, ops[2]);
+                                if src.is_empty() && poison_phase {
+                                    RootParamSet::UNKNOWN
+                                } else {
+                                    src
+                                }
                             };
+                            changed |= merge_rp(&mut val_rps, ops[1], rp);
+                        }
+                        OP_BITCAST if ops.len() == 3 => {
+                            let src_is_vec4 = val_types
+                                .get(&ops[2])
+                                .and_then(|ty| vec_types.get(ty))
+                                .is_some_and(|&(_, count)| count == 4);
+                            let dst_is_vec4 =
+                                vec_types.get(&ops[0]).is_some_and(|&(_, count)| count == 4);
+                            if psb_ptr_types.contains(&ops[0]) {
+                                let t = if va_guarded_ids.contains(&ops[1]) {
+                                    PsbTaint::EMPTY
+                                } else if !psb_ptr_vals.contains(&ops[2]) {
+                                    PsbTaint::BITCAST
+                                } else {
+                                    get_taint(&val_taints, &local_var_taints, ops[2])
+                                };
+                                changed |= merge_taint(&mut val_taints, ops[1], t);
+                                let rp = if va_guarded_ids.contains(&ops[1]) {
+                                    // Never attribute VA-translated sinks to the appended private
+                                    // VA-table parameter.
+                                    RootParamSet::UNKNOWN
+                                } else if src_is_vec4 && !dst_is_vec4 {
+                                    RootParamSet::UNKNOWN
+                                } else if !psb_ptr_vals.contains(&ops[2]) {
+                                    let src = get_rp(&val_rps, &local_var_rps, ops[2]);
+                                    if src.is_empty() && poison_phase {
+                                        RootParamSet::UNKNOWN
+                                    } else {
+                                        src
+                                    }
+                                } else {
+                                    get_rp(&val_rps, &local_var_rps, ops[2])
+                                };
+                                changed |= merge_rp(&mut val_rps, ops[1], rp);
+                            } else if src_is_vec4 && !dst_is_vec4 {
+                                let src = get_rp(&val_rps, &local_var_rps, ops[2]);
+                                if !src.is_empty() {
+                                    changed |=
+                                        merge_rp(&mut val_rps, ops[1], RootParamSet::UNKNOWN);
+                                }
+                            } else {
+                                let rp = get_rp(&val_rps, &local_var_rps, ops[2]);
+                                changed |= merge_rp(&mut val_rps, ops[1], rp);
+                            }
+                        }
+                        OP_GROUP_NON_UNIFORM_BROADCAST
+                        | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
+                        | OP_GROUP_NON_UNIFORM_SHUFFLE
+                        | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+                        | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+                        | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
+                        | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
+                        | OP_GROUP_NON_UNIFORM_QUAD_SWAP
+                            if ops.len() >= 4 =>
+                        {
+                            let t = get_taint(&val_taints, &local_var_taints, ops[3]);
                             changed |= merge_taint(&mut val_taints, ops[1], t);
+                            let rp = get_rp(&val_rps, &local_var_rps, ops[3]);
+                            changed |= merge_rp(&mut val_rps, ops[1], rp);
+                        }
+                        OP_SHIFT_LEFT_LOGICAL | OP_SHIFT_RIGHT_LOGICAL if ops.len() == 4 => {
+                            let shift = const_shift_amount(ops[3]);
+                            let src = get_rp(&val_rps, &local_var_rps, ops[2]);
+                            let rp = if shift == Some(0)
+                                || (shift == Some(32) && int64_types.contains_key(&ops[0]))
+                            {
+                                src
+                            } else if src.is_empty() {
+                                RootParamSet::EMPTY
+                            } else {
+                                RootParamSet::UNKNOWN
+                            };
+                            changed |= merge_rp(&mut val_rps, ops[1], rp);
+                        }
+                        OP_SHIFT_RIGHT_ARITHMETIC if ops.len() == 4 => {
+                            let rp = if const_shift_amount(ops[3]) == Some(0) {
+                                get_rp(&val_rps, &local_var_rps, ops[2])
+                            } else if int64_types.contains_key(&ops[0])
+                                && const_shift_amount(ops[3]) == Some(16)
+                                && let Some(&src_id) = shl16_u64_src.get(&ops[2])
+                            {
+                                get_rp(&val_rps, &local_var_rps, src_id)
+                            } else if !get_rp(&val_rps, &local_var_rps, ops[2]).is_empty() {
+                                RootParamSet::UNKNOWN
+                            } else {
+                                RootParamSet::EMPTY
+                            };
+                            changed |= merge_rp(&mut val_rps, ops[1], rp);
+                        }
+                        OP_I_ADD | OP_I_SUB | OP_I_ADD_CARRY | OP_I_SUB_BORROW
+                            if ops.len() == 4 =>
+                        {
+                            let rp = get_rp(&val_rps, &local_var_rps, ops[2]).union(get_rp(
+                                &val_rps,
+                                &local_var_rps,
+                                ops[3],
+                            ));
+                            changed |= merge_rp(&mut val_rps, ops[1], rp);
+                        }
+                        OP_BITWISE_AND | OP_BITWISE_OR if ops.len() == 4 => {
+                            let a = ops[2];
+                            let b = ops[3];
+                            let rp = if is_const_expr(b) {
+                                get_rp(&val_rps, &local_var_rps, a)
+                            } else if is_const_expr(a) {
+                                get_rp(&val_rps, &local_var_rps, b)
+                            } else {
+                                let ra = get_rp(&val_rps, &local_var_rps, a);
+                                let rb = get_rp(&val_rps, &local_var_rps, b);
+                                if ra.is_empty() && rb.is_empty() {
+                                    RootParamSet::EMPTY
+                                } else if ra.is_empty() || rb.is_empty() {
+                                    if poison_phase {
+                                        RootParamSet::UNKNOWN
+                                    } else {
+                                        ra.union(rb)
+                                    }
+                                } else {
+                                    ra.union(rb)
+                                }
+                            };
+                            changed |= merge_rp(&mut val_rps, ops[1], rp);
                         }
                         OP_PHI if ops.len() >= 4 => {
                             let mut acc = PsbTaint::EMPTY;
+                            let mut rp_acc = RootParamSet::EMPTY;
+                            let mut saw_empty = false;
                             let mut i = 2;
                             while i + 1 < ops.len() {
                                 acc = acc.union(get_taint(&val_taints, &local_var_taints, ops[i]));
+                                rp_acc = union_arm_rp(
+                                    rp_acc,
+                                    &mut saw_empty,
+                                    ops[i],
+                                    &val_rps,
+                                    &local_var_rps,
+                                );
                                 i += 2;
                             }
                             changed |= merge_taint(&mut val_taints, ops[1], acc);
+                            if poison_phase
+                                && saw_empty
+                                && (!rp_acc.is_empty() || psb_ptr_types.contains(&ops[0]))
+                            {
+                                rp_acc = RootParamSet::UNKNOWN;
+                            }
+                            changed |= merge_rp(&mut val_rps, ops[1], rp_acc);
                         }
                         OP_SELECT if ops.len() == 5 => {
                             let acc = get_taint(&val_taints, &local_var_taints, ops[3])
                                 .union(get_taint(&val_taints, &local_var_taints, ops[4]));
                             changed |= merge_taint(&mut val_taints, ops[1], acc);
+                            let mut saw_empty = false;
+                            let mut rp_acc = union_arm_rp(
+                                RootParamSet::EMPTY,
+                                &mut saw_empty,
+                                ops[3],
+                                &val_rps,
+                                &local_var_rps,
+                            );
+                            rp_acc = union_arm_rp(
+                                rp_acc,
+                                &mut saw_empty,
+                                ops[4],
+                                &val_rps,
+                                &local_var_rps,
+                            );
+                            if poison_phase
+                                && saw_empty
+                                && (!rp_acc.is_empty() || psb_ptr_types.contains(&ops[0]))
+                            {
+                                rp_acc = RootParamSet::UNKNOWN;
+                            }
+                            changed |= merge_rp(&mut val_rps, ops[1], rp_acc);
                         }
                         OP_COMPOSITE_CONSTRUCT if ops.len() >= 3 => {
                             let mut acc = PsbTaint::EMPTY;
@@ -1424,20 +1969,107 @@ fn analyze_psb_core(
                                 acc = acc.union(get_taint(&val_taints, &local_var_taints, elem));
                             }
                             changed |= merge_taint(&mut val_taints, ops[1], acc);
+                            let is_vec4_scalars = ops.len() == 6
+                                && vec_types.get(&ops[0]).is_some_and(|&(_, count)| count == 4);
+                            let elems = if is_vec4_scalars {
+                                &ops[2..4]
+                            } else {
+                                &ops[2..]
+                            };
+                            let mut rp_acc = RootParamSet::EMPTY;
+                            for &elem in elems {
+                                rp_acc = rp_acc.union(get_rp(&val_rps, &local_var_rps, elem));
+                            }
+                            changed |= merge_rp(&mut val_rps, ops[1], rp_acc);
                         }
                         OP_COMPOSITE_INSERT if ops.len() >= 4 => {
                             let acc = get_taint(&val_taints, &local_var_taints, ops[2])
                                 .union(get_taint(&val_taints, &local_var_taints, ops[3]));
                             changed |= merge_taint(&mut val_taints, ops[1], acc);
+                            let rp_acc = get_rp(&val_rps, &local_var_rps, ops[2]).union(get_rp(
+                                &val_rps,
+                                &local_var_rps,
+                                ops[3],
+                            ));
+                            changed |= merge_rp(&mut val_rps, ops[1], rp_acc);
                         }
-                        OP_COMPOSITE_EXTRACT if ops.len() >= 3 => {
-                            let t = get_taint(&val_taints, &local_var_taints, ops[2]);
+                        OP_COMPOSITE_EXTRACT if ops.len() >= 4 => {
+                            let comp = ops[2];
+                            let idx0 = ops[3];
+                            let t = get_taint(&val_taints, &local_var_taints, comp);
                             changed |= merge_taint(&mut val_taints, ops[1], t);
+                            let src_rp = get_rp(&val_rps, &local_var_rps, comp);
+                            let rp = if carry_struct_vals.contains(&comp) {
+                                if idx0 == 0 {
+                                    src_rp
+                                } else {
+                                    RootParamSet::EMPTY
+                                }
+                            } else if val_types
+                                .get(&comp)
+                                .and_then(|ty| vec_types.get(ty))
+                                .is_some_and(|&(_, count)| count == 4)
+                            {
+                                if idx0 <= 1 {
+                                    src_rp
+                                } else if src_rp.is_empty() {
+                                    RootParamSet::EMPTY
+                                } else {
+                                    RootParamSet::UNKNOWN
+                                }
+                            } else {
+                                src_rp
+                            };
+                            changed |= merge_rp(&mut val_rps, ops[1], rp);
                         }
-                        OP_VECTOR_SHUFFLE if ops.len() >= 4 => {
-                            let acc = get_taint(&val_taints, &local_var_taints, ops[2])
-                                .union(get_taint(&val_taints, &local_var_taints, ops[3]));
+                        OP_VECTOR_SHUFFLE if ops.len() >= 5 => {
+                            let v1 = ops[2];
+                            let v2 = ops[3];
+                            let acc = get_taint(&val_taints, &local_var_taints, v1)
+                                .union(get_taint(&val_taints, &local_var_taints, v2));
                             changed |= merge_taint(&mut val_taints, ops[1], acc);
+                            let v1_len = val_types
+                                .get(&v1)
+                                .and_then(|ty| vec_types.get(ty))
+                                .map(|&(_, n)| n)
+                                .unwrap_or(0);
+                            let v2_is_vec4 = val_types
+                                .get(&v2)
+                                .and_then(|ty| vec_types.get(ty))
+                                .is_some_and(|&(_, n)| n == 4);
+                            let r1 = get_rp(&val_rps, &local_var_rps, v1);
+                            let r2 = get_rp(&val_rps, &local_var_rps, v2);
+                            let mut rp_acc = RootParamSet::EMPTY;
+                            for &sel in &ops[4..] {
+                                let lane_rp = if sel < v1_len {
+                                    if v1_len == 4 && sel > 1 {
+                                        if r1.is_empty() {
+                                            RootParamSet::EMPTY
+                                        } else {
+                                            RootParamSet::UNKNOWN
+                                        }
+                                    } else {
+                                        r1
+                                    }
+                                } else if v1_len > 0 && sel != u32::MAX {
+                                    let lane = sel - v1_len;
+                                    if v2_is_vec4 && lane > 1 {
+                                        if r2.is_empty() {
+                                            RootParamSet::EMPTY
+                                        } else {
+                                            RootParamSet::UNKNOWN
+                                        }
+                                    } else {
+                                        r2
+                                    }
+                                } else if !r1.is_empty() || !r2.is_empty() {
+                                    RootParamSet::UNKNOWN
+                                } else {
+                                    RootParamSet::EMPTY
+                                };
+                                rp_acc = rp_acc.union(lane_rp);
+                            }
+                            changed |= merge_rp(&mut val_rps, ops[1], rp_acc);
                         }
                         OP_FUNCTION_CALL if ops.len() >= 3 => {
                             if let Some(&c_idx) = fn_index.get(&ops[2]) {
@@ -1450,18 +2082,37 @@ fn analyze_psb_core(
                                     let t = callee_ret.instantiate(&arg_taints);
                                     changed |= merge_taint(&mut val_taints, ops[1], t);
                                 }
+                                let callee_ret_rp = func_ret_rps[c_idx];
+                                if !callee_ret_rp.is_empty() {
+                                    let arg_rps: Vec<RootParamSet> = ops[3..]
+                                        .iter()
+                                        .map(|&a| get_rp(&val_rps, &local_var_rps, a))
+                                        .collect();
+                                    let rp = callee_ret_rp.instantiate(&arg_rps);
+                                    changed |= merge_rp(&mut val_rps, ops[1], rp);
+                                }
+                            } else if psb_ptr_types.contains(&ops[0]) {
+                                changed |= merge_rp(&mut val_rps, ops[1], RootParamSet::UNKNOWN);
                             }
                         }
                         _ => {}
                     }
                 }
                 if !changed {
+                    if !poison_phase {
+                        poison_phase = true;
+                        continue;
+                    }
                     intra_converged = true;
                     break;
                 }
             }
 
             let mut mutating_sink = PsbTaint::EMPTY;
+            let mut mutating_rp_sinks: Vec<(PsbTaint, RootParamSet)> = Vec::new();
+            let mut mutating_rp_overflow = !intra_converged
+                && (val_taints.values().any(|t| t.bitcast)
+                    || local_var_taints.values().any(|t| t.bitcast));
             let mut untracked_sink = if !intra_converged {
                 // Fail closed into `uses_unguarded_psb_bitcast` if intraprocedural taint
                 // propagation did not converge.
@@ -1475,8 +2126,9 @@ fn analyze_psb_core(
             } else {
                 PsbTaint::EMPTY
             };
-            let mut taint_calls: Vec<(u32, Vec<PsbTaint>)> = Vec::new();
+            let mut taint_calls: Vec<(u32, Vec<PsbTaint>, Vec<RootParamSet>)> = Vec::new();
             let mut ret_taint = PsbTaint::EMPTY;
+            let mut ret_rp = RootParamSet::EMPTY;
 
             for inst in &func.insts {
                 let ops = inst.ops(words);
@@ -1522,11 +2174,15 @@ fn analyze_psb_core(
                             // Writing through a tainted PSB destination pointer is a proven
                             // mutating memory sink; storing a tainted PSB pointer *value* into
                             // non-local memory escapes the pointer to untracked storage.
-                            mutating_sink = mutating_sink.union(get_taint(
-                                &val_taints,
-                                &local_var_taints,
-                                ops[0],
-                            ));
+                            let dst_taint = get_taint(&val_taints, &local_var_taints, ops[0]);
+                            let dst_rp = get_rp(&val_rps, &local_var_rps, ops[0]);
+                            mutating_sink = mutating_sink.union(dst_taint);
+                            merge_rp_sink(
+                                &mut mutating_rp_sinks,
+                                &mut mutating_rp_overflow,
+                                dst_taint,
+                                dst_rp,
+                            );
                             untracked_sink = untracked_sink.union(get_taint(
                                 &val_taints,
                                 &local_var_taints,
@@ -1536,11 +2192,15 @@ fn analyze_psb_core(
                     }
                     OP_COPY_MEMORY if ops.len() >= 2 => {
                         if !local_vars.contains(&ops[0]) {
-                            mutating_sink = mutating_sink.union(get_taint(
-                                &val_taints,
-                                &local_var_taints,
-                                ops[0],
-                            ));
+                            let dst_taint = get_taint(&val_taints, &local_var_taints, ops[0]);
+                            let dst_rp = get_rp(&val_rps, &local_var_rps, ops[0]);
+                            mutating_sink = mutating_sink.union(dst_taint);
+                            merge_rp_sink(
+                                &mut mutating_rp_sinks,
+                                &mut mutating_rp_overflow,
+                                dst_taint,
+                                dst_rp,
+                            );
                             if local_vars.contains(&ops[1]) {
                                 untracked_sink = untracked_sink.union(
                                     local_var_taints
@@ -1553,11 +2213,15 @@ fn analyze_psb_core(
                     }
                     OP_COPY_MEMORY_SIZED if ops.len() >= 3 => {
                         if !local_vars.contains(&ops[0]) {
-                            mutating_sink = mutating_sink.union(get_taint(
-                                &val_taints,
-                                &local_var_taints,
-                                ops[0],
-                            ));
+                            let dst_taint = get_taint(&val_taints, &local_var_taints, ops[0]);
+                            let dst_rp = get_rp(&val_rps, &local_var_rps, ops[0]);
+                            mutating_sink = mutating_sink.union(dst_taint);
+                            merge_rp_sink(
+                                &mut mutating_rp_sinks,
+                                &mut mutating_rp_overflow,
+                                dst_taint,
+                                dst_rp,
+                            );
                             if local_vars.contains(&ops[1]) {
                                 untracked_sink = untracked_sink.union(
                                     local_var_taints
@@ -1621,11 +2285,15 @@ fn analyze_psb_core(
                     }
                     OP_ATOMIC_STORE | OP_ATOMIC_FLAG_CLEAR => {
                         if let Some(&ptr_id) = ops.first() {
-                            mutating_sink = mutating_sink.union(get_taint(
-                                &val_taints,
-                                &local_var_taints,
-                                ptr_id,
-                            ));
+                            let dst_taint = get_taint(&val_taints, &local_var_taints, ptr_id);
+                            let dst_rp = get_rp(&val_rps, &local_var_rps, ptr_id);
+                            mutating_sink = mutating_sink.union(dst_taint);
+                            merge_rp_sink(
+                                &mut mutating_rp_sinks,
+                                &mut mutating_rp_overflow,
+                                dst_taint,
+                                dst_rp,
+                            );
                         }
                         for &op_id in ops.iter().skip(1) {
                             untracked_sink = untracked_sink.union(get_taint(
@@ -1654,11 +2322,15 @@ fn analyze_psb_core(
                     | OP_ATOMIC_F_MAX_EXT
                     | OP_ATOMIC_F_ADD_EXT => {
                         if let Some(&ptr_id) = ops.get(2) {
-                            mutating_sink = mutating_sink.union(get_taint(
-                                &val_taints,
-                                &local_var_taints,
-                                ptr_id,
-                            ));
+                            let dst_taint = get_taint(&val_taints, &local_var_taints, ptr_id);
+                            let dst_rp = get_rp(&val_rps, &local_var_rps, ptr_id);
+                            mutating_sink = mutating_sink.union(dst_taint);
+                            merge_rp_sink(
+                                &mut mutating_rp_sinks,
+                                &mut mutating_rp_overflow,
+                                dst_taint,
+                                dst_rp,
+                            );
                         }
                         for &op_id in ops.iter().skip(3) {
                             untracked_sink = untracked_sink.union(get_taint(
@@ -1687,8 +2359,12 @@ fn analyze_psb_core(
                             .iter()
                             .map(|&a| get_taint(&val_taints, &local_var_taints, a))
                             .collect();
+                        let arg_rps: Vec<RootParamSet> = ops[3..]
+                            .iter()
+                            .map(|&a| get_rp(&val_rps, &local_var_rps, a))
+                            .collect();
                         if fn_index.contains_key(&callee) {
-                            taint_calls.push((callee, arg_taints));
+                            taint_calls.push((callee, arg_taints, arg_rps));
                         } else {
                             // Fail closed when any tainted value is passed to an unknown callee.
                             for at in arg_taints {
@@ -1699,6 +2375,9 @@ fn analyze_psb_core(
                     OP_RETURN_VALUE if ops.len() == 1 => {
                         ret_taint =
                             ret_taint.union(get_taint(&val_taints, &local_var_taints, ops[0]));
+                        if !is_zero_or_undef(ops[0]) {
+                            ret_rp = ret_rp.union(get_rp(&val_rps, &local_var_rps, ops[0]));
+                        }
                     }
                     _ => {
                         // Any other/unhandled opcode consuming a tainted ID fails closed into
@@ -1718,7 +2397,13 @@ fn analyze_psb_core(
                 func_ret_taints[idx] = ret_taint;
                 ret_taint_changed = true;
             }
+            if func_ret_rps[idx] != ret_rp {
+                func_ret_rps[idx] = ret_rp;
+                ret_taint_changed = true;
+            }
             summaries[idx].mutating_sink = mutating_sink;
+            summaries[idx].mutating_rp_sinks = mutating_rp_sinks;
+            summaries[idx].mutating_rp_overflow = mutating_rp_overflow;
             summaries[idx].untracked_sink = untracked_sink;
             summaries[idx].psb_taint_calls = taint_calls;
         }
@@ -1730,6 +2415,7 @@ fn analyze_psb_core(
     if !ret_taint_converged {
         for summary in &mut summaries {
             summary.untracked_sink.bitcast = true;
+            summary.mutating_rp_overflow = true;
         }
     }
 
@@ -1742,7 +2428,9 @@ fn analyze_psb_core(
             let mut new_unrooted = summaries[idx].unrooted;
             let mut new_mutating_sink = summaries[idx].mutating_sink;
             let mut new_untracked_sink = summaries[idx].untracked_sink;
+            let mut new_rp_overflow = summaries[idx].mutating_rp_overflow;
             let mut add_sinks: Vec<ParamSink> = Vec::new();
+            let mut add_rp_sinks: Vec<(PsbTaint, RootParamSet)> = Vec::new();
             for (callee_id, arg_origins) in &summaries[idx].calls {
                 let Some(&c_idx) = fn_index.get(callee_id) else {
                     continue;
@@ -1766,13 +2454,24 @@ fn analyze_psb_core(
                     }
                 }
             }
-            for (callee_id, arg_taints) in &summaries[idx].psb_taint_calls {
+            for (callee_id, arg_taints, arg_rps) in &summaries[idx].psb_taint_calls {
                 let Some(&c_idx) = fn_index.get(callee_id) else {
                     continue;
                 };
                 let callee_mut = summaries[c_idx].mutating_sink;
                 if !callee_mut.is_empty() {
-                    new_mutating_sink = new_mutating_sink.union(callee_mut.instantiate(arg_taints));
+                    let inst_mut = callee_mut.instantiate(arg_taints);
+                    new_mutating_sink = new_mutating_sink.union(inst_mut);
+                    if !inst_mut.is_empty() && summaries[c_idx].mutating_rp_overflow {
+                        new_rp_overflow = true;
+                    }
+                }
+                for &(sink_taint, sink_rp) in &summaries[c_idx].mutating_rp_sinks {
+                    let inst_taint = sink_taint.instantiate(arg_taints);
+                    if !inst_taint.is_empty() {
+                        let inst_rp = sink_rp.instantiate(arg_rps);
+                        add_rp_sinks.push((inst_taint, inst_rp));
+                    }
                 }
                 let callee_untracked = summaries[c_idx].untracked_sink;
                 if !callee_untracked.is_empty() {
@@ -1792,6 +2491,19 @@ fn analyze_psb_core(
                 summaries[idx].untracked_sink = new_untracked_sink;
                 changed = true;
             }
+            if new_rp_overflow && !summaries[idx].mutating_rp_overflow {
+                summaries[idx].mutating_rp_overflow = true;
+                changed = true;
+            }
+            let cur = &mut summaries[idx];
+            for (taint, rp) in add_rp_sinks {
+                changed |= merge_rp_sink(
+                    &mut cur.mutating_rp_sinks,
+                    &mut cur.mutating_rp_overflow,
+                    taint,
+                    rp,
+                );
+            }
             if !add_sinks.is_empty() {
                 summaries[idx].param_sinks.extend(add_sinks);
                 changed = true;
@@ -1806,6 +2518,7 @@ fn analyze_psb_core(
         for summary in &mut summaries {
             if !summary.psb_taint_calls.is_empty() {
                 summary.untracked_sink.bitcast = true;
+                summary.mutating_rp_overflow = true;
             }
         }
     }
@@ -1821,6 +2534,8 @@ fn analyze_psb_core(
     //   consumer OR non-converged analysis (dominates `uses_guarded_mutating_psb_bitcast`).
     // - `uses_guarded_mutating_psb_bitcast`: `!uses_unguarded_psb_bitcast` AND any reachable
     //   proven mutating memory sink (`OpStore` dest, `OpCopyMemory*` dest, mutating `OpAtomic*`).
+    // - `mutating_root_param_mask` / `mutating_unknown_root`: unioned across all reachable
+    //   mutating PSB sinks even when `uses_unguarded_psb_bitcast` dominates.
     let mut visited = vec![false; summaries.len()];
     let mut stack: Vec<usize> = entry_ids
         .iter()
@@ -1830,6 +2545,8 @@ fn analyze_psb_core(
     let mut has_mutating_psb_bitcast = false;
     let mut has_va_guarded_bitcast = false;
     let mut has_va_guarded_bvh_hook = false;
+    let mut mutating_root_param_mask: u64 = 0;
+    let mut mutating_unknown_root = false;
     while let Some(idx) = stack.pop() {
         if visited[idx] {
             continue;
@@ -1843,10 +2560,26 @@ fn analyze_psb_core(
         }
         if summaries[idx].unguarded_psb_bitcast || summaries[idx].untracked_sink.bitcast {
             uses_unguarded_psb_bitcast = true;
-            break;
         }
         if summaries[idx].mutating_sink.bitcast {
             has_mutating_psb_bitcast = true;
+            if summaries[idx].mutating_rp_overflow {
+                mutating_unknown_root = true;
+            }
+            let mut matched_rp = false;
+            for &(taint, rp) in &summaries[idx].mutating_rp_sinks {
+                if taint.bitcast {
+                    matched_rp = true;
+                    mutating_root_param_mask |= rp.root_mask;
+                    mutating_unknown_root |= rp.unknown;
+                    if rp.root_mask == 0 && !rp.unknown {
+                        mutating_unknown_root = true;
+                    }
+                }
+            }
+            if !matched_rp {
+                mutating_unknown_root = true;
+            }
         }
         for (callee_id, _) in &summaries[idx].calls {
             if let Some(&c_idx) = fn_index.get(callee_id)
@@ -1862,6 +2595,12 @@ fn analyze_psb_core(
     let uses_guarded_mutating_psb_bitcast = !uses_unguarded_psb_bitcast && has_mutating_psb_bitcast;
     let uses_unbounded_psb_bitcast =
         uses_unguarded_psb_bitcast || uses_guarded_mutating_psb_bitcast;
+    if uses_guarded_mutating_psb_bitcast
+        && (root_params.is_none() || (mutating_root_param_mask == 0 && !mutating_unknown_root))
+    {
+        mutating_root_param_mask = 0;
+        mutating_unknown_root = true;
+    }
 
     let flags = SpirvPsbFlags {
         uses_unrooted_bda,
@@ -1870,6 +2609,8 @@ fn analyze_psb_core(
         uses_unguarded_psb_bitcast,
         uses_guarded_mutating_psb_bitcast,
         uses_unbounded_psb_bitcast,
+        mutating_root_param_mask,
+        mutating_unknown_root,
     };
     let site_plan = if build_site_plan {
         let mut reachable = vec![false; funcs.len()];

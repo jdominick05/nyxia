@@ -246,20 +246,29 @@ fn xbox_root_descriptor_clamps_to_placed_buffer_logical_remainder_and_restores_o
     {
         let rec = cl.state.recording.lock().unwrap();
         assert_eq!(
-            rec.compute_root.descriptors.get(&2),
-            Some(&(slab_bda + PLACED_OFFSET, PLACED_SIZE, Some(slab_buf_id)))
+            rec.compute_root
+                .descriptors
+                .get(&2)
+                .map(|&(a, s, id, _)| (a, s, id)),
+            Some((slab_bda + PLACED_OFFSET, PLACED_SIZE, Some(slab_buf_id)))
         );
         assert_eq!(
-            rec.compute_root.descriptors.get(&1),
-            Some(&(
+            rec.compute_root
+                .descriptors
+                .get(&1)
+                .map(|&(a, s, id, _)| (a, s, id)),
+            Some((
                 slab_bda + PLACED_OFFSET + 4000,
                 PLACED_SIZE - 4000,
                 Some(slab_buf_id)
             ))
         );
         assert_eq!(
-            rec.compute_root.descriptors.get(&0),
-            Some(&(
+            rec.compute_root
+                .descriptors
+                .get(&0)
+                .map(|&(a, s, id, _)| (a, s, id)),
+            Some((
                 slab_bda + PLACED_OFFSET + PLACED_SIZE,
                 (SLAB_SIZE as u64) - (PLACED_OFFSET + PLACED_SIZE),
                 Some(slab_buf_id)
@@ -274,8 +283,11 @@ fn xbox_root_descriptor_clamps_to_placed_buffer_logical_remainder_and_restores_o
     {
         let rec = cl.state.recording.lock().unwrap();
         assert_eq!(
-            rec.compute_root.descriptors.get(&2),
-            Some(&(
+            rec.compute_root
+                .descriptors
+                .get(&2)
+                .map(|&(a, s, id, _)| (a, s, id)),
+            Some((
                 slab_bda + PLACED_OFFSET + 512,
                 PLACED_SIZE - 512,
                 Some(slab_buf_id)
@@ -295,8 +307,11 @@ fn xbox_root_descriptor_clamps_to_placed_buffer_logical_remainder_and_restores_o
     {
         let rec = cl.state.recording.lock().unwrap();
         assert_eq!(
-            rec.compute_root.descriptors.get(&2),
-            Some(&(
+            rec.compute_root
+                .descriptors
+                .get(&2)
+                .map(|&(a, s, id, _)| (a, s, id)),
+            Some((
                 slab_bda + PLACED_OFFSET,
                 (SLAB_SIZE as u64) - PLACED_OFFSET,
                 Some(slab_buf_id)
@@ -398,12 +413,18 @@ fn xbox_root_descriptor_fallback_auto_import_clamps_placed_and_preserves_unplace
     {
         let rec = cl.state.recording.lock().unwrap();
         assert_eq!(
-            rec.compute_root.descriptors.get(&2),
-            Some(&(bda_a + 256, PLACED_SIZE - 256, Some(imported[0].0)))
+            rec.compute_root
+                .descriptors
+                .get(&2)
+                .map(|&(a, s, id, _)| (a, s, id)),
+            Some((bda_a + 256, PLACED_SIZE - 256, Some(imported[0].0)))
         );
         assert_eq!(
-            rec.compute_root.descriptors.get(&1),
-            Some(&(bda_b + 512, (SLAB_SIZE as u64) - 512, Some(imported[1].0)))
+            rec.compute_root
+                .descriptors
+                .get(&1)
+                .map(|&(a, s, id, _)| (a, s, id)),
+            Some((bda_b + 512, (SLAB_SIZE as u64) - 512, Some(imported[1].0)))
         );
     }
 
@@ -936,6 +957,8 @@ fn xbox_guarded_mutating_psb_bitcast_gate_matrix_and_provenance_reset() {
                 opaque_buffer_id: Some(slab_oid),
                 size_bytes: 65536 - 4096,
                 clamped: false,
+                guest_extent_source: Some("unknown"),
+                guest_extent_remaining_bytes: None,
             },
             crate::frame_inspect::SkipBoundRootBuffer {
                 param_index: 1,
@@ -943,6 +966,8 @@ fn xbox_guarded_mutating_psb_bitcast_gate_matrix_and_provenance_reset() {
                 opaque_buffer_id: Some(slab_oid),
                 size_bytes: 2048 - 256,
                 clamped: true,
+                guest_extent_source: Some("placed"),
+                guest_extent_remaining_bytes: Some(2048 - 256),
             },
             crate::frame_inspect::SkipBoundRootBuffer {
                 param_index: 2,
@@ -950,6 +975,8 @@ fn xbox_guarded_mutating_psb_bitcast_gate_matrix_and_provenance_reset() {
                 opaque_buffer_id: Some(committed_oid),
                 size_bytes: 4096,
                 clamped: true,
+                guest_extent_source: None,
+                guest_extent_remaining_bytes: None,
             },
         ]
     );
@@ -998,6 +1025,8 @@ fn xbox_guarded_mutating_psb_bitcast_gate_matrix_and_provenance_reset() {
             opaque_buffer_id: Some(committed_oid),
             size_bytes: 4096,
             clamped: true,
+            guest_extent_source: None,
+            guest_extent_remaining_bytes: None,
         }]
     );
 
@@ -1019,6 +1048,8 @@ fn xbox_guarded_mutating_psb_bitcast_gate_matrix_and_provenance_reset() {
             opaque_buffer_id: Some(slab_oid),
             size_bytes: 65536 - 4096,
             clamped: false,
+            guest_extent_source: Some("unknown"),
+            guest_extent_remaining_bytes: None,
         }]
     );
 
@@ -1029,7 +1060,7 @@ fn xbox_guarded_mutating_psb_bitcast_gate_matrix_and_provenance_reset() {
             rec.compute_root
                 .descriptors
                 .values()
-                .any(|&(_, _, id)| id.is_some())
+                .any(|&(_, _, id, _)| id.is_some())
         );
         rec.compute_root.clear();
         assert!(rec.compute_root.descriptors.is_empty());
@@ -1091,11 +1122,11 @@ fn skip_event_psb_attribution_selects_phase_root_and_falls_back_to_unknown() {
         register_space: 0,
     }];
     rec.graphics_root
-        .set_descriptor(0, 0x1000, 1024, true, Some(buf_a));
+        .set_descriptor(0, 0x1000, 1024, true, Some(buf_a), None);
     // Param 1 has no entry in `params` -> kind must fall back to `"unknown"`, and `None` buffer
     // ID must emit no `opaque_buffer_id`.
     rec.graphics_root
-        .set_descriptor(1, 0x2000, 512, false, None);
+        .set_descriptor(1, 0x2000, 512, false, None, None);
 
     rec.compute_root = PhaseRootState::default();
     rec.compute_root.params = vec![RootParamMeta::Uav {
@@ -1103,7 +1134,7 @@ fn skip_event_psb_attribution_selects_phase_root_and_falls_back_to_unknown() {
         register_space: 0,
     }];
     rec.compute_root
-        .set_descriptor(0, 0x3000, 2048, true, Some(buf_b));
+        .set_descriptor(0, 0x3000, 2048, true, Some(buf_b), None);
 
     rec.record_frame_inspect_skip(
         "unbounded_psb_bitcast_draws",
@@ -1139,6 +1170,8 @@ fn skip_event_psb_attribution_selects_phase_root_and_falls_back_to_unknown() {
                 opaque_buffer_id: Some(crate::trace::opaque_buffer_id(buf_a)),
                 size_bytes: 1024,
                 clamped: false,
+                guest_extent_source: None,
+                guest_extent_remaining_bytes: None,
             },
             crate::frame_inspect::SkipBoundRootBuffer {
                 param_index: 1,
@@ -1146,6 +1179,8 @@ fn skip_event_psb_attribution_selects_phase_root_and_falls_back_to_unknown() {
                 opaque_buffer_id: None,
                 size_bytes: 512,
                 clamped: true,
+                guest_extent_source: None,
+                guest_extent_remaining_bytes: None,
             },
         ]
     );
@@ -1172,10 +1207,11 @@ fn skip_event_psb_attribution_selects_phase_root_and_falls_back_to_unknown() {
     assert_eq!(non_psb.dispatch_grid, None);
 
     // Replacing param 0 with `buffer_id = None` removes the stale `BufferId`.
-    rec.compute_root.set_descriptor(0, 0x4000, 256, false, None);
+    rec.compute_root
+        .set_descriptor(0, 0x4000, 256, false, None, None);
     assert_eq!(
         rec.compute_root.descriptors.get(&0),
-        Some(&(0x4000, 256, None))
+        Some(&(0x4000, 256, None, None))
     );
 }
 
@@ -1246,12 +1282,18 @@ fn root_descriptor_buffer_id_matches_host_valid_covering_winner() {
 
     let mut rec = cl.state.recording.lock().unwrap();
     assert_eq!(
-        rec.compute_root.descriptors.get(&0),
-        Some(&(valid_bda, 4096, Some(valid_buf)))
+        rec.compute_root
+            .descriptors
+            .get(&0)
+            .map(|&(a, s, id, _)| (a, s, id)),
+        Some((valid_bda, 4096, Some(valid_buf)))
     );
     assert_eq!(
-        rec.compute_root.descriptors.get(&1),
-        Some(&(valid_bda, 4096, Some(valid_buf)))
+        rec.compute_root
+            .descriptors
+            .get(&1)
+            .map(|&(a, s, id, _)| (a, s, id)),
+        Some((valid_bda, 4096, Some(valid_buf)))
     );
 
     rec.record_frame_inspect_skip(
@@ -1477,4 +1519,287 @@ fn xbox_slot_70_and_71_guest_va_buffer_views_clamp_to_placed_extent() {
     dev.state.buffer_addrs.remove_placed_extent(placed_tok);
     dev.state.buffer_addrs.remove_by_id(slab_buf);
     drop(heap_com);
+}
+
+#[test]
+fn sparse_alias_remaining_and_guest_extent_precedence_and_gate_unchanged() {
+    use crate::cmdlist::roots::{
+        cmd_set_compute_root_constant_buffer_view, cmd_set_compute_root_shader_resource_view,
+        cmd_set_compute_root_unordered_access_view,
+    };
+    use crate::exports::{
+        BackingAlias, BackingAliasResolver, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+        XboxPageMappingOp,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    // 1. Point lookup `resolve_sparse_alias_remaining` across map/boundary/unmap.
+    let reg = BufferAddressRegistry::default();
+    assert_eq!(reg.resolve_sparse_alias_remaining(0), None);
+    assert_eq!(reg.resolve_sparse_alias_remaining(0x2000_0000), None);
+    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Map {
+        dest_va: 0x2000_0000,
+        backing_va: 0x3000_0000,
+        byte_len: 128 * 1024,
+    }]);
+    assert_eq!(
+        reg.resolve_sparse_alias_remaining(0x2000_0000),
+        Some(128 * 1024)
+    );
+    assert_eq!(
+        reg.resolve_sparse_alias_remaining(0x2000_4000),
+        Some(112 * 1024)
+    );
+    assert_eq!(reg.resolve_sparse_alias_remaining(0x2002_0000), None);
+    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Unmap {
+        dest_va: 0x2000_0000,
+        byte_len: 64 * 1024,
+    }]);
+    assert_eq!(reg.resolve_sparse_alias_remaining(0x2000_4000), None);
+    assert_eq!(
+        reg.resolve_sparse_alias_remaining(0x2001_0000),
+        Some(64 * 1024)
+    );
+
+    // 2. Bind-time extent precedence:
+    //    placed > backing-alias placed ("sparse_alias") > non-UMA None
+    //    unclamped UMA: sparse_alias > virtual_region > virtual_alloc > unknown.
+    let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+    let backing_base = 0x5000_0000u64;
+    let alias_dest = 0x6000_0000u64;
+    let sparse_dest = 0x7000_0000u64;
+    let region_va = 0x8000_0000u64;
+    let alloc_only_va = 0x9000_0000u64;
+    let unknown_va = 0xA000_0000u64;
+    let committed_va = 0xB000_0000u64;
+
+    let alias_resolver: BackingAliasResolver = Arc::new(move |va, _| {
+        if (alias_dest..alias_dest + 65536).contains(&va) {
+            BackingAlias::ContiguousBacking {
+                backing_va: backing_base + (va - alias_dest),
+            }
+        } else {
+            BackingAlias::NotAliased
+        }
+    });
+    let buffer_addrs = Arc::new(BufferAddressRegistry::with_backing_alias_resolver(Some(
+        alias_resolver,
+    )));
+
+    let make_buf = |sz: u64| {
+        host.create_buffer(
+            &BufferDesc::new(
+                sz,
+                BufferUsage {
+                    unordered_access: true,
+                    constant: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("buf")
+    };
+    let slab_buf = make_buf(65536);
+    let committed_buf = make_buf(4096);
+    buffer_addrs.insert_uma_slab(backing_base, 65536, slab_buf);
+    buffer_addrs.insert_uma_slab(sparse_dest, 65536, slab_buf);
+    buffer_addrs.insert_uma_slab(region_va, 65536, slab_buf);
+    buffer_addrs.insert_uma_slab(alloc_only_va, 65536, slab_buf);
+    buffer_addrs.insert_uma_slab(unknown_va, 65536, slab_buf);
+    buffer_addrs.insert(committed_va, 4096, committed_buf);
+    // Backing-alias placed extent -> classifies as "sparse_alias".
+    let _backing_placed = buffer_addrs
+        .insert_placed_extent(backing_base, 4096)
+        .expect("tok");
+    // Direct sparse alias run on unclamped UMA.
+    buffer_addrs.apply_page_mapping_ops(&[XboxPageMappingOp::Map {
+        dest_va: sparse_dest,
+        backing_va: backing_base + 0x2000,
+        byte_len: 16384,
+    }]);
+
+    let query_calls = Arc::new(AtomicUsize::new(0));
+    let query_calls_cb = Arc::clone(&query_calls);
+    let va_query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        query_calls_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let a = addr as u64;
+        if a == region_va + 512 {
+            Some(GuestVirtualAllocation {
+                allocation_base: region_va as usize,
+                allocation_size: 256 * 1024,
+                region_base: region_va as usize,
+                region_size: 32 * 1024,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        } else if a == alloc_only_va + 256 {
+            Some(GuestVirtualAllocation {
+                allocation_base: alloc_only_va as usize,
+                allocation_size: 64 * 1024,
+                region_base: alloc_only_va as usize,
+                region_size: 0, // unusable region_size -> fallback to virtual_alloc
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        } else {
+            None
+        }
+    });
+    let importer = Arc::new(UmaAutoImporter::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Some(va_query),
+        None,
+        true,
+    ));
+    let cl = new_xbox_command_list_with_uma(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        Some(importer),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cl");
+
+    let params = vec![
+        RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+    ];
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.compute_root = PhaseRootState::default();
+        rec.compute_root.params = params;
+        // Over 16 bits in mask -> cap at 16 AND force mutating_unknown_root = true.
+        rec.compute_pso_mutating_root_param_mask = (1u64 << 20) - 1;
+        rec.compute_pso_mutating_unknown_root = false;
+    }
+
+    // Ordinary committed buffer must NOT invoke virtual_allocation_query.
+    unsafe {
+        cmd_set_compute_root_constant_buffer_view(cl.as_void_ptr(), 0, committed_va);
+    }
+    assert_eq!(query_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    // Backing-alias placed leg -> "sparse_alias", 4096 - 256.
+    unsafe {
+        cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 1, alias_dest + 256);
+    }
+    // Unclamped UMA with direct sparse alias run -> "sparse_alias", 16384 - 512.
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 2, sparse_dest + 512);
+    }
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert_eq!(rec.compute_root.descriptors.get(&0).unwrap().3, None);
+        let e1 = rec.compute_root.descriptors.get(&1).unwrap().3.unwrap();
+        assert_eq!(e1.source, "sparse_alias");
+        assert_eq!(e1.remaining_bytes, Some(4096 - 256));
+        let e2 = rec.compute_root.descriptors.get(&2).unwrap().3.unwrap();
+        assert_eq!(e2.source, "sparse_alias");
+        assert_eq!(e2.remaining_bytes, Some(16384 - 512));
+    }
+
+    // virtual_region, virtual_alloc, unknown.
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 2, region_va + 512);
+    }
+    assert_eq!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .compute_root
+            .descriptors
+            .get(&2)
+            .unwrap()
+            .3
+            .map(|e| (e.source, e.remaining_bytes)),
+        Some(("virtual_region", Some(32 * 1024 - 512)))
+    );
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 2, alloc_only_va + 256);
+    }
+    assert_eq!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .compute_root
+            .descriptors
+            .get(&2)
+            .unwrap()
+            .3
+            .map(|e| (e.source, e.remaining_bytes)),
+        Some(("virtual_alloc", Some(64 * 1024 - 256)))
+    );
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 2, unknown_va + 256);
+    }
+    assert_eq!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .compute_root
+            .descriptors
+            .get(&2)
+            .unwrap()
+            .3
+            .map(|e| (e.source, e.remaining_bytes)),
+        Some(("unknown", None))
+    );
+
+    // 3. Emit skip event: verify truncation at 16 forces mutating_unknown_root = true, and
+    //    `xbox_psb_bitcast_skip_reason` is completely unaffected by the new provenance fields.
+    crate::frame_inspect::with_capturing_phase_for_test(|| {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.is_xbox = true;
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        assert_eq!(
+            rec.xbox_compute_psb_bitcast_skip_reason(),
+            Some("guarded_mutating_psb_unclamped_uma")
+        );
+        rec.compute_pso_uses_unguarded_psb_bitcast = true;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
+        assert_eq!(
+            rec.xbox_compute_psb_bitcast_skip_reason(),
+            Some("unbounded_psb_bitcast")
+        );
+        rec.is_xbox = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        assert_eq!(rec.xbox_compute_psb_bitcast_skip_reason(), None);
+        rec.is_xbox = true;
+        rec.record_frame_inspect_skip(
+            "unbounded_psb_bitcast_dispatches",
+            Some(99),
+            "guarded_mutating_psb_unclamped_uma",
+        );
+        let ev = rec.local_skip_events.last().expect("skip event");
+        assert_eq!(
+            ev.mutating_root_params.len(),
+            crate::frame_inspect::MAX_SKIP_MUTATING_ROOT_PARAMS
+        );
+        assert!(ev.mutating_unknown_root);
+        assert_eq!(
+            ev.bound_root_buffers[2].guest_extent_source,
+            Some("unknown")
+        );
+        assert_eq!(ev.bound_root_buffers[2].guest_extent_remaining_bytes, None);
+    });
 }

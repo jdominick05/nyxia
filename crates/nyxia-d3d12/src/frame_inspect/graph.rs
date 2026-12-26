@@ -50,6 +50,13 @@ pub(crate) struct CapturedSkipEvent {
     /// Capped summary of table-bound `Descriptor::Buffer` entries on PSB-bitcast skips (no raw
     /// address and no `clamped` claim, since the gate tracks root descriptors only).
     pub(crate) bound_table_buffers: Vec<SkipBoundTableBuffer>,
+    /// Sorted guest root descriptor parameter indices (`0..64`) proven able to reach a mutating
+    /// PSB sink on PSB-bitcast skips (capped at [`MAX_SKIP_MUTATING_ROOT_PARAMS`]; sets
+    /// `mutating_unknown_root = true` on truncation).
+    pub(crate) mutating_root_params: Vec<u32>,
+    /// `true` when any mutating PSB sink may derive from an unknown/untracked/table/heap/1-hop/
+    /// VA-helper/`>= 64`/non-converged/truncated root, or when metadata is absent.
+    pub(crate) mutating_unknown_root: bool,
     /// Direct `Dispatch` grid dimensions `[gx, gy, gz]`, or `None` for indirect/graphics skips.
     pub(crate) dispatch_grid: Option<[u32; 3]>,
 }
@@ -73,6 +80,12 @@ pub(crate) struct SkipBoundRootBuffer {
     pub(crate) opaque_buffer_id: Option<u64>,
     pub(crate) size_bytes: u64,
     pub(crate) clamped: bool,
+    /// Optional bind-time guest extent source (`"placed" | "sparse_alias" | "virtual_region" |
+    /// "virtual_alloc" | "unknown"`).
+    pub(crate) guest_extent_source: Option<&'static str>,
+    /// Optional remaining bytes from the bound address within `guest_extent_source` (never a raw
+    /// virtual address).
+    pub(crate) guest_extent_remaining_bytes: Option<u64>,
 }
 
 /// Diagnostic summary of one table-bound `Descriptor::Buffer` entry on a skip event.
@@ -95,6 +108,9 @@ pub(crate) const MAX_SKIP_BOUND_ROOT_BUFFERS: usize = 16;
 
 /// Maximum table-bound buffer descriptors recorded per skip event.
 pub(crate) const MAX_SKIP_BOUND_TABLE_BUFFERS: usize = 16;
+
+/// Maximum mutating root descriptor parameter indices recorded per skip event.
+pub(crate) const MAX_SKIP_MUTATING_ROOT_PARAMS: usize = 16;
 
 /// Summary of one texture attachment or target reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -646,9 +662,17 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
             }
             let _ = write!(
                 out,
-                ",\"span\":{},\"clamped\":{}}}",
+                ",\"span\":{},\"clamped\":{}",
                 rb.size_bytes, rb.clamped
             );
+            if let Some(src) = rb.guest_extent_source {
+                out.push_str(",\"guest_extent_source\":");
+                push_json_escaped(&mut out, src);
+            }
+            if let Some(rem) = rb.guest_extent_remaining_bytes {
+                let _ = write!(out, ",\"guest_extent_remaining_bytes\":{rem}");
+            }
+            out.push('}');
         }
         out.push_str("],\"bound_table_buffers\":[");
         for (ri, tb) in ev.bound_table_buffers.iter().enumerate() {
@@ -661,7 +685,13 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
                 tb.param_index, tb.slot_index, tb.size_bytes, tb.stride
             );
         }
-        out.push_str("],\"dispatch_grid\":");
+        out.push_str("],\"mutating_root_params\":");
+        push_json_u32_slice(&mut out, &ev.mutating_root_params);
+        let _ = write!(
+            out,
+            ",\"mutating_unknown_root\":{},\"dispatch_grid\":",
+            ev.mutating_unknown_root
+        );
         match ev.dispatch_grid {
             Some([gx, gy, gz]) => {
                 let _ = write!(out, "[{gx},{gy},{gz}]");

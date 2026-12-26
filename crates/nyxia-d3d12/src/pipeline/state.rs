@@ -68,6 +68,12 @@ pub struct PipelineState {
     pub(crate) uses_guarded_mutating_psb_bitcast: bool,
     /// Legacy union (`uses_unguarded_psb_bitcast || uses_guarded_mutating_psb_bitcast`).
     pub(crate) uses_unbounded_psb_bitcast: bool,
+    /// Bitmask of guest root descriptor parameters (`0..64`) that may flow into a mutating PSB
+    /// sink.
+    pub(crate) mutating_root_param_mask: u64,
+    /// `true` when any mutating PSB sink may derive from an unknown/untracked root, when
+    /// `root_params` is absent, or when metadata is unavailable.
+    pub(crate) mutating_unknown_root: bool,
 }
 
 /// Normalize caller-supplied PSB bitcast flags so a legacy caller setting only
@@ -83,6 +89,21 @@ const fn normalize_psb_bitcast_flags(
     let eff_guarded_mutating = !eff_unguarded && guarded_mutating;
     let eff_unbounded = eff_unguarded || eff_guarded_mutating;
     (eff_unguarded, eff_guarded_mutating, eff_unbounded)
+}
+
+/// Normalize mutating-root provenance fail-closed: if `uses_guarded_mutating_psb_bitcast` is set
+/// with neither a proven root bit nor `unknown`, force `(0, true)`.
+#[inline]
+const fn normalize_mutating_root_provenance(
+    guarded_mutating: bool,
+    mask: u64,
+    unknown: bool,
+) -> (u64, bool) {
+    if guarded_mutating && mask == 0 && !unknown {
+        (0, true)
+    } else {
+        (mask, unknown)
+    }
 }
 
 impl PipelineState {
@@ -110,6 +131,8 @@ impl PipelineState {
             uses_unguarded_psb_bitcast: self.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: self.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: self.uses_unbounded_psb_bitcast,
+            mutating_root_param_mask: self.mutating_root_param_mask,
+            mutating_unknown_root: self.mutating_unknown_root,
         }
     }
 
@@ -152,6 +175,8 @@ impl PipelineState {
             uses_unguarded_psb_bitcast: self.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: self.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: self.uses_unbounded_psb_bitcast,
+            mutating_root_param_mask: self.mutating_root_param_mask,
+            mutating_unknown_root: self.mutating_unknown_root,
         }
     }
 }
@@ -219,6 +244,11 @@ pub fn new_compute_pipeline_with_meta(
             meta.uses_guarded_mutating_psb_bitcast,
             meta.uses_unbounded_psb_bitcast,
         );
+    let (mutating_root_param_mask, mutating_unknown_root) = normalize_mutating_root_provenance(
+        uses_guarded_mutating_psb_bitcast,
+        meta.mutating_root_param_mask,
+        meta.mutating_unknown_root,
+    );
     let owned_compute = Arc::new(OwnedComputePipeline::new_detached(Arc::clone(&host), id));
     ComObject::new(
         &PSO_VTBL,
@@ -241,6 +271,8 @@ pub fn new_compute_pipeline_with_meta(
             uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast,
+            mutating_root_param_mask,
+            mutating_unknown_root,
         },
     )
 }
@@ -323,6 +355,11 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             meta.uses_guarded_mutating_psb_bitcast,
             meta.uses_unbounded_psb_bitcast,
         );
+    let (mutating_root_param_mask, mutating_unknown_root) = normalize_mutating_root_provenance(
+        uses_guarded_mutating_psb_bitcast,
+        meta.mutating_root_param_mask,
+        meta.mutating_unknown_root,
+    );
     let owned_root_signature = template.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
@@ -342,6 +379,8 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast,
+            mutating_root_param_mask,
+            mutating_unknown_root,
         },
     )
 }
@@ -361,6 +400,11 @@ pub fn new_graphics_pipeline(
         },
         None => GraphicsSpirvMeta::default(),
     };
+    let (mutating_root_param_mask, mutating_unknown_root) = normalize_mutating_root_provenance(
+        meta.uses_guarded_mutating_psb_bitcast,
+        meta.mutating_root_param_mask,
+        meta.mutating_unknown_root,
+    );
     let owned_root_signature = template.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
@@ -379,6 +423,8 @@ pub fn new_graphics_pipeline(
             uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
+            mutating_root_param_mask,
+            mutating_unknown_root,
         },
     )
 }
@@ -416,6 +462,11 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
         },
         None => GraphicsSpirvMeta::default(),
     };
+    let (mutating_root_param_mask, mutating_unknown_root) = normalize_mutating_root_provenance(
+        meta.uses_guarded_mutating_psb_bitcast,
+        meta.mutating_root_param_mask,
+        meta.mutating_unknown_root,
+    );
     let owned_root_signature = template.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
@@ -434,6 +485,8 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
             uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
+            mutating_root_param_mask,
+            mutating_unknown_root,
         },
     )
 }
@@ -499,6 +552,11 @@ fn new_mesh_pipeline_with_flags(
             meta.uses_guarded_mutating_psb_bitcast,
             meta.uses_unbounded_psb_bitcast,
         );
+    let (mutating_root_param_mask, mutating_unknown_root) = normalize_mutating_root_provenance(
+        uses_guarded_mutating_psb_bitcast,
+        meta.mutating_root_param_mask,
+        meta.mutating_unknown_root,
+    );
     let owned_root_signature = mesh.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
@@ -517,6 +575,8 @@ fn new_mesh_pipeline_with_flags(
             uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast,
+            mutating_root_param_mask,
+            mutating_unknown_root,
         },
     )
 }
@@ -543,6 +603,8 @@ pub fn new_unavailable_pipeline(
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
+            mutating_root_param_mask: 0,
+            mutating_unknown_root: true,
         },
     )
 }

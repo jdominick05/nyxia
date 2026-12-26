@@ -859,11 +859,15 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         compute_pso_uses_unguarded_psb_bitcast: false,
         compute_pso_uses_guarded_mutating_psb_bitcast: false,
         compute_pso_uses_unbounded_psb_bitcast: false,
+        compute_pso_mutating_root_param_mask: 0,
+        compute_pso_mutating_unknown_root: true,
         graphics_pso: None,
         graphics_pso_uses_unrooted_bda: false,
         graphics_pso_uses_unguarded_psb_bitcast: false,
         graphics_pso_uses_guarded_mutating_psb_bitcast: false,
         graphics_pso_uses_unbounded_psb_bitcast: false,
+        graphics_pso_mutating_root_param_mask: 0,
+        graphics_pso_mutating_unknown_root: true,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
         bound_graphics_variant: None,
@@ -929,8 +933,12 @@ fn recording_draw_diag_info_snapshots_bound_state() {
     // Populate bound state: root sig with zero params still reports has_root_sig = true.
     rec.graphics_root.bound = true;
     rec.graphics_root.constants.insert(0, vec![1, 2]);
-    rec.graphics_root.descriptors.insert(1, (0x1000, 64, None));
-    rec.graphics_root.descriptors.insert(2, (0x2000, 128, None));
+    rec.graphics_root
+        .descriptors
+        .insert(1, (0x1000, 64, None, None));
+    rec.graphics_root
+        .descriptors
+        .insert(2, (0x2000, 128, None, None));
     rec.graphics_root.tables.insert(
         3,
         BoundTable {
@@ -2974,12 +2982,18 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
         assert_eq!(vbs[0].buffer, imported_id);
         assert_eq!(vbs[0].offset, 128);
         assert_eq!(
-            rec.graphics_root.descriptors.get(&0),
-            Some(&(expected_bda + 256, PAGE as u64 - 256, Some(imported_id)))
+            rec.graphics_root
+                .descriptors
+                .get(&0)
+                .map(|&(a, s, id, _)| (a, s, id)),
+            Some((expected_bda + 256, PAGE as u64 - 256, Some(imported_id)))
         );
         assert_eq!(
-            rec.compute_root.descriptors.get(&1),
-            Some(&(expected_bda + 512, PAGE as u64 - 512, Some(imported_id)))
+            rec.compute_root
+                .descriptors
+                .get(&1)
+                .map(|&(a, s, id, _)| (a, s, id)),
+            Some((expected_bda + 512, PAGE as u64 - 512, Some(imported_id)))
         );
     }
 
@@ -3414,8 +3428,11 @@ fn xbox_cmdlist_uma_straddling_capped_window_and_span_enforcement() {
         let rec = cl.state.recording.lock().unwrap();
         assert_eq!(rec.index_buffer.expect("ib preserved"), ib1_again);
         assert_eq!(
-            rec.graphics_root.descriptors.get(&0),
-            Some(&(explicit_bda, 64, Some(explicit_buf)))
+            rec.graphics_root
+                .descriptors
+                .get(&0)
+                .map(|&(a, s, id, _)| (a, s, id)),
+            Some((explicit_bda, 64, Some(explicit_buf)))
         );
     }
 
@@ -6472,7 +6489,7 @@ fn uma_no_import_align_fallback_cmdlist_ib_vb_root_cbv_and_sync() {
             .iter()
             .find(|(slot, _)| *slot == 0)
             .expect("vertex buffer bound");
-        let (cbv_addr, cbv_rem, cbv_buf_id) = rec
+        let (cbv_addr, cbv_rem, cbv_buf_id, _) = rec
             .graphics_root
             .descriptors
             .get(&0)
@@ -10453,6 +10470,8 @@ fn xbox_deferred_mesh_bda_and_psb_guards_use_resolved_metadata() {
                 uses_unguarded_psb_bitcast: true,
                 uses_guarded_mutating_psb_bitcast: false,
                 uses_unbounded_psb_bitcast: true,
+                mutating_root_param_mask: 0,
+                mutating_unknown_root: false,
             }
         );
     }
@@ -10824,6 +10843,8 @@ fn xbox_deferred_graphics_bda_and_psb_guards_use_resolved_metadata() {
                 uses_unguarded_psb_bitcast: true,
                 uses_guarded_mutating_psb_bitcast: false,
                 uses_unbounded_psb_bitcast: true,
+                mutating_root_param_mask: 0,
+                mutating_unknown_root: false,
             }
         );
     }

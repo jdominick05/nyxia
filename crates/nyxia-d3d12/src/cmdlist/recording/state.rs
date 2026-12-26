@@ -405,6 +405,35 @@ impl Recording {
                 reason,
                 "guarded_mutating_psb_unclamped_uma" | "unbounded_psb_bitcast"
             );
+            let (mutating_root_params, mutating_unknown_root) = if is_psb_skip {
+                let (mask, mut unknown) = if class.ends_with("_dispatches") {
+                    (
+                        self.compute_pso_mutating_root_param_mask,
+                        self.compute_pso_mutating_unknown_root,
+                    )
+                } else if class.ends_with("_draws") {
+                    (
+                        self.graphics_pso_mutating_root_param_mask,
+                        self.graphics_pso_mutating_unknown_root,
+                    )
+                } else {
+                    (0, true)
+                };
+                let mut rem = mask;
+                let mut params = Vec::new();
+                while rem != 0 && params.len() < crate::frame_inspect::MAX_SKIP_MUTATING_ROOT_PARAMS
+                {
+                    let bit = rem.trailing_zeros();
+                    params.push(bit);
+                    rem &= rem - 1;
+                }
+                if rem != 0 {
+                    unknown = true;
+                }
+                (params, unknown)
+            } else {
+                (Vec::new(), false)
+            };
             let (unclamped_root_params, bound_root_buffers, bound_table_buffers) =
                 if is_psb_skip && let Some(root) = phase_root {
                     let mut unclamped_params: Vec<u32> =
@@ -419,7 +448,7 @@ impl Recording {
                             bound_size_bytes: root
                                 .descriptors
                                 .get(&param_index)
-                                .map_or(0, |&(_, size, _)| size),
+                                .map_or(0, |&(_, size, _, _)| size),
                         })
                         .collect();
 
@@ -429,18 +458,30 @@ impl Recording {
                     let bound_root_buffers = desc_params
                         .into_iter()
                         .map(|param_index| {
-                            let (size_bytes, opaque_buffer_id) = root
-                                .descriptors
-                                .get(&param_index)
-                                .map_or((0, None), |&(_, size, buf_id)| {
-                                    (size, buf_id.map(crate::trace::opaque_buffer_id))
-                                });
+                            let (
+                                size_bytes,
+                                opaque_buffer_id,
+                                guest_extent_source,
+                                guest_extent_remaining_bytes,
+                            ) = root.descriptors.get(&param_index).map_or(
+                                (0, None, None, None),
+                                |&(_, size, buf_id, extent)| {
+                                    (
+                                        size,
+                                        buf_id.map(crate::trace::opaque_buffer_id),
+                                        extent.map(|e| e.source),
+                                        extent.and_then(|e| e.remaining_bytes),
+                                    )
+                                },
+                            );
                             crate::frame_inspect::SkipBoundRootBuffer {
                                 param_index,
                                 kind: root_param_kind_token(root.params.get(param_index as usize)),
                                 opaque_buffer_id,
                                 size_bytes,
                                 clamped: !root.unclamped_uma_descriptors.contains(&param_index),
+                                guest_extent_source,
+                                guest_extent_remaining_bytes,
                             }
                         })
                         .collect();
@@ -474,6 +515,8 @@ impl Recording {
                     unclamped_root_params,
                     bound_root_buffers,
                     bound_table_buffers,
+                    mutating_root_params,
+                    mutating_unknown_root,
                     dispatch_grid,
                 });
         }
@@ -760,6 +803,9 @@ impl Recording {
                                 meta.uses_guarded_mutating_psb_bitcast;
                             self.graphics_pso_uses_unbounded_psb_bitcast =
                                 meta.uses_unbounded_psb_bitcast;
+                            self.graphics_pso_mutating_root_param_mask =
+                                meta.mutating_root_param_mask;
+                            self.graphics_pso_mutating_unknown_root = meta.mutating_unknown_root;
                         }
                         if self.bound_graphics_variant != Some(pipe_id) {
                             let r = host.bind_graphics_pipeline(cmd, pipe_id);
@@ -793,6 +839,9 @@ impl Recording {
                                 meta.uses_guarded_mutating_psb_bitcast;
                             self.graphics_pso_uses_unbounded_psb_bitcast =
                                 meta.uses_unbounded_psb_bitcast;
+                            self.graphics_pso_mutating_root_param_mask =
+                                meta.mutating_root_param_mask;
+                            self.graphics_pso_mutating_unknown_root = meta.mutating_unknown_root;
                         }
                         if self.bound_graphics_variant != Some(pipe_id) {
                             let r = host.bind_graphics_pipeline(cmd, pipe_id);
@@ -840,6 +889,8 @@ impl Recording {
             self.graphics_pso_uses_unguarded_psb_bitcast = false;
             self.graphics_pso_uses_guarded_mutating_psb_bitcast = false;
             self.graphics_pso_uses_unbounded_psb_bitcast = false;
+            self.graphics_pso_mutating_root_param_mask = 0;
+            self.graphics_pso_mutating_unknown_root = true;
             self.graphics_root.pso_params = None;
             self.bound_graphics_variant = None;
         }
@@ -866,6 +917,8 @@ impl Recording {
             self.compute_pso_uses_unguarded_psb_bitcast = false;
             self.compute_pso_uses_guarded_mutating_psb_bitcast = false;
             self.compute_pso_uses_unbounded_psb_bitcast = false;
+            self.compute_pso_mutating_root_param_mask = 0;
+            self.compute_pso_mutating_unknown_root = true;
             self.compute_root.pso_params = None;
         }
     }
@@ -887,6 +940,8 @@ impl Recording {
                 self.compute_pso_uses_unguarded_psb_bitcast = false;
                 self.compute_pso_uses_guarded_mutating_psb_bitcast = false;
                 self.compute_pso_uses_unbounded_psb_bitcast = false;
+                self.compute_pso_mutating_root_param_mask = 0;
+                self.compute_pso_mutating_unknown_root = true;
                 self.compute_root.pso_params = None;
             }
             PsoTraceStage::Vertex | PsoTraceStage::Pixel | PsoTraceStage::Mesh => {
@@ -896,6 +951,8 @@ impl Recording {
                 self.graphics_pso_uses_unguarded_psb_bitcast = false;
                 self.graphics_pso_uses_guarded_mutating_psb_bitcast = false;
                 self.graphics_pso_uses_unbounded_psb_bitcast = false;
+                self.graphics_pso_mutating_root_param_mask = 0;
+                self.graphics_pso_mutating_unknown_root = true;
                 self.graphics_root.pso_params = None;
                 self.bound_graphics_variant = None;
             }

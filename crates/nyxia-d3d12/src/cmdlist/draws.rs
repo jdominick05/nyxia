@@ -1214,6 +1214,8 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_pso_uses_guarded_mutating_psb_bitcast =
                 meta.uses_guarded_mutating_psb_bitcast;
             rec.compute_pso_uses_unbounded_psb_bitcast = meta.uses_unbounded_psb_bitcast;
+            rec.compute_pso_mutating_root_param_mask = meta.mutating_root_param_mask;
+            rec.compute_pso_mutating_unknown_root = meta.mutating_unknown_root;
             let changed = rec.compute_pso.as_ref().map(|p| p.id()) != Some(id);
             if changed {
                 rec.compute_pso = Some(Arc::clone(&owned));
@@ -1290,6 +1292,8 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.graphics_pso_uses_guarded_mutating_psb_bitcast =
                 guard_meta.uses_guarded_mutating_psb_bitcast;
             rec.graphics_pso_uses_unbounded_psb_bitcast = guard_meta.uses_unbounded_psb_bitcast;
+            rec.graphics_pso_mutating_root_param_mask = guard_meta.mutating_root_param_mask;
+            rec.graphics_pso_mutating_unknown_root = guard_meta.mutating_unknown_root;
             if pso_changed {
                 rec.graphics_pso = Some(BoundGraphicsPso::Vertex(Arc::clone(tmpl)));
             }
@@ -1360,6 +1364,8 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.graphics_pso_uses_guarded_mutating_psb_bitcast =
                 guard_meta.uses_guarded_mutating_psb_bitcast;
             rec.graphics_pso_uses_unbounded_psb_bitcast = guard_meta.uses_unbounded_psb_bitcast;
+            rec.graphics_pso_mutating_root_param_mask = guard_meta.mutating_root_param_mask;
+            rec.graphics_pso_mutating_unknown_root = guard_meta.mutating_unknown_root;
             if pso_changed {
                 rec.graphics_pso = Some(BoundGraphicsPso::Mesh(Arc::clone(mesh)));
             }

@@ -478,6 +478,14 @@ fn scan_table_slot_summary(
     (empty, buffer, tex, storage_tex, sampler, first_tex_slot)
 }
 
+/// Bind-time snapshot of a root descriptor's guest allocation/mapping extent provenance for
+/// address-redacted diagnostic skip attribution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GuestExtentSnapshot {
+    pub(super) source: &'static str,
+    pub(super) remaining_bytes: Option<u64>,
+}
+
 #[derive(Default)]
 pub(super) struct PhaseRootState {
     pub(super) bound: bool,
@@ -488,12 +496,12 @@ pub(super) struct PhaseRootState {
     /// binding an unavailable PSO (`clear_all` / `pso_params = None`).
     pub(super) pso_params: Option<Arc<Vec<RootParamMeta>>>,
     pub(super) constants: HashMap<u32, Vec<u32>>,
-    /// Bound root descriptor entries `(host_address, size, optional_buffer_id)` keyed by root
-    /// parameter index.
+    /// Bound root descriptor entries `(host_address, size, optional_buffer_id, guest_extent)`
+    /// keyed by root parameter index.
     ///
-    /// The `Option<BufferId>` is snapshotted directly from the host-valid resolution that
-    /// produced `host_address` for diagnostic attribution only; never stores raw guest VAs.
-    pub(super) descriptors: HashMap<u32, (u64, u64, Option<BufferId>)>,
+    /// The `Option<BufferId>` and `Option<GuestExtentSnapshot>` are snapshotted at bind time for
+    /// diagnostic attribution only; never stores raw guest VAs.
+    pub(super) descriptors: HashMap<u32, (u64, u64, Option<BufferId>, Option<GuestExtentSnapshot>)>,
     /// Bound root descriptor parameter indices whose recorded span came from an unclamped UMA
     /// auto-import / `GuestVaSync` slab (`is_uma_slab && placed_rem.is_none()` at bind time).
     pub(super) unclamped_uma_descriptors: HashSet<u32>,
@@ -518,8 +526,8 @@ impl PhaseRootState {
     }
 
     /// Record a bound root descriptor `(address, size)` together with its snapshotted UMA
-    /// provenance (`is_unclamped_uma`) and optional backing [`BufferId`], replacing any prior
-    /// binding on `param`.
+    /// provenance (`is_unclamped_uma`), optional backing [`BufferId`], and optional guest extent
+    /// snapshot, replacing any prior binding on `param`.
     pub(super) fn set_descriptor(
         &mut self,
         param: u32,
@@ -527,8 +535,10 @@ impl PhaseRootState {
         size: u64,
         is_unclamped_uma: bool,
         buffer_id: Option<BufferId>,
+        guest_extent: Option<GuestExtentSnapshot>,
     ) {
-        self.descriptors.insert(param, (address, size, buffer_id));
+        self.descriptors
+            .insert(param, (address, size, buffer_id, guest_extent));
         if is_unclamped_uma {
             self.unclamped_uma_descriptors.insert(param);
         } else {
@@ -584,7 +594,7 @@ impl PhaseRootState {
                 }
             }
         }
-        for (&param, &(address, size, _)) in &self.descriptors {
+        for (&param, &(address, size, _, _)) in &self.descriptors {
             let desc = RootDescriptor {
                 parameter: param,
                 address,
@@ -1047,6 +1057,12 @@ pub(super) struct Recording {
     pub(super) compute_pso_uses_guarded_mutating_psb_bitcast: bool,
     /// Legacy union (`unguarded || guarded_mutating`).
     pub(super) compute_pso_uses_unbounded_psb_bitcast: bool,
+    /// Bitmask of guest root descriptor parameters (`0..64`) that may flow into a mutating PSB
+    /// sink for `compute_pso`.
+    pub(super) compute_pso_mutating_root_param_mask: u64,
+    /// `true` when `compute_pso`'s mutating PSB sink may derive from an unknown root or metadata
+    /// is absent.
+    pub(super) compute_pso_mutating_unknown_root: bool,
     pub(super) graphics_pso: Option<BoundGraphicsPso>,
     /// Whether `graphics_pso`'s vertex/mesh or fragment `"main"` entry converts unrooted addresses
     /// to `PhysicalStorageBuffer`.
@@ -1058,6 +1074,12 @@ pub(super) struct Recording {
     pub(super) graphics_pso_uses_guarded_mutating_psb_bitcast: bool,
     /// Legacy union (`unguarded || guarded_mutating`).
     pub(super) graphics_pso_uses_unbounded_psb_bitcast: bool,
+    /// Bitmask of guest root descriptor parameters (`0..64`) that may flow into a mutating PSB
+    /// sink for `graphics_pso`.
+    pub(super) graphics_pso_mutating_root_param_mask: u64,
+    /// `true` when `graphics_pso`'s mutating PSB sink may derive from an unknown root or metadata
+    /// is absent.
+    pub(super) graphics_pso_mutating_unknown_root: bool,
     pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
     pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,
     pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,

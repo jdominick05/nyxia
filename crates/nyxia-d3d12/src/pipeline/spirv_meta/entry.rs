@@ -5,7 +5,7 @@ use super::psb_analysis::{SpirvPsbFlags, analyze_psb_in_entries};
 use crate::root_sig::RootParamMeta;
 
 /// BDA/PSB guard flags of a graphics-family (mesh) pipeline, unioned over its stage modules.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GraphicsSpirvMeta {
     /// Whether any stage converts an unrooted address to a `PhysicalStorageBuffer` pointer.
     pub uses_unrooted_bda: bool,
@@ -20,6 +20,25 @@ pub struct GraphicsSpirvMeta {
     pub uses_guarded_mutating_psb_bitcast: bool,
     /// Legacy union (`uses_unguarded_psb_bitcast || uses_guarded_mutating_psb_bitcast`).
     pub uses_unbounded_psb_bitcast: bool,
+    /// Bitmask of guest root descriptor parameters (`0..64`) that may flow into a mutating PSB
+    /// sink across any stage (including when `uses_unguarded_psb_bitcast` dominates).
+    pub mutating_root_param_mask: u64,
+    /// `true` when any stage's mutating PSB sink may derive from an unknown/untracked root, when
+    /// `root_params` is absent, or when metadata is unavailable.
+    pub mutating_unknown_root: bool,
+}
+
+impl Default for GraphicsSpirvMeta {
+    fn default() -> Self {
+        Self {
+            uses_unrooted_bda: false,
+            uses_unguarded_psb_bitcast: false,
+            uses_guarded_mutating_psb_bitcast: false,
+            uses_unbounded_psb_bitcast: false,
+            mutating_root_param_mask: 0,
+            mutating_unknown_root: true,
+        }
+    }
 }
 
 /// Parsed compute-pipeline metadata scanned directly from compiled SPIR-V words.
@@ -71,6 +90,12 @@ pub struct ComputeSpirvMeta {
     pub uses_guarded_mutating_psb_bitcast: bool,
     /// Legacy union (`uses_unguarded_psb_bitcast || uses_guarded_mutating_psb_bitcast`).
     pub uses_unbounded_psb_bitcast: bool,
+    /// Bitmask of guest root descriptor parameters (`0..64`) that may flow into a mutating PSB
+    /// sink (`OpStore` dest, `OpCopyMemory*` dest, or mutating `OpAtomic*`).
+    pub mutating_root_param_mask: u64,
+    /// `true` when any mutating PSB sink may derive from an unknown/untracked root, when
+    /// `root_params` is absent, or when metadata is unavailable.
+    pub mutating_unknown_root: bool,
 }
 
 impl Default for ComputeSpirvMeta {
@@ -84,6 +109,8 @@ impl Default for ComputeSpirvMeta {
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
+            mutating_root_param_mask: 0,
+            mutating_unknown_root: true,
         }
     }
 }
@@ -210,6 +237,15 @@ pub fn parse_compute_spirv_meta_with_roots(
     let uses_bvh_software_traversal =
         uses_va_translated_bda && psb_flags.uses_bvh_software_traversal;
 
+    let mut mutating_root_param_mask = psb_flags.mutating_root_param_mask;
+    let mut mutating_unknown_root = psb_flags.mutating_unknown_root;
+    if psb_flags.uses_guarded_mutating_psb_bitcast
+        && (root_params.is_none() || (mutating_root_param_mask == 0 && !mutating_unknown_root))
+    {
+        mutating_root_param_mask = 0;
+        mutating_unknown_root = true;
+    }
+
     ComputeSpirvMeta {
         workgroup_size,
         uses_unrooted_bda: psb_flags.uses_unrooted_bda,
@@ -219,6 +255,8 @@ pub fn parse_compute_spirv_meta_with_roots(
         uses_unguarded_psb_bitcast: psb_flags.uses_unguarded_psb_bitcast,
         uses_guarded_mutating_psb_bitcast: psb_flags.uses_guarded_mutating_psb_bitcast,
         uses_unbounded_psb_bitcast: psb_flags.uses_unbounded_psb_bitcast,
+        mutating_root_param_mask,
+        mutating_unknown_root,
     }
 }
 
@@ -232,15 +270,28 @@ pub(crate) fn parse_graphics_spirv_meta_with_roots(
     stage_words: &[&[u32]],
     root_params: Option<&[RootParamMeta]>,
 ) -> GraphicsSpirvMeta {
-    let mut meta = GraphicsSpirvMeta::default();
+    let mut meta = GraphicsSpirvMeta {
+        mutating_root_param_mask: 0,
+        mutating_unknown_root: false,
+        ..GraphicsSpirvMeta::default()
+    };
     for words in stage_words {
         let flags = parse_spirv_psb_flags(words, root_params);
         meta.uses_unrooted_bda |= flags.uses_unrooted_bda;
         meta.uses_unguarded_psb_bitcast |= flags.uses_unguarded_psb_bitcast;
         meta.uses_guarded_mutating_psb_bitcast |= flags.uses_guarded_mutating_psb_bitcast;
+        meta.mutating_root_param_mask |= flags.mutating_root_param_mask;
+        meta.mutating_unknown_root |= flags.mutating_unknown_root;
     }
     if meta.uses_unguarded_psb_bitcast {
         meta.uses_guarded_mutating_psb_bitcast = false;
+    }
+    if meta.uses_guarded_mutating_psb_bitcast
+        && (root_params.is_none()
+            || (meta.mutating_root_param_mask == 0 && !meta.mutating_unknown_root))
+    {
+        meta.mutating_root_param_mask = 0;
+        meta.mutating_unknown_root = true;
     }
     meta.uses_unbounded_psb_bitcast =
         meta.uses_unguarded_psb_bitcast || meta.uses_guarded_mutating_psb_bitcast;

@@ -583,6 +583,8 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             unclamped_root_params: Vec::new(),
             bound_root_buffers: Vec::new(),
             bound_table_buffers: Vec::new(),
+            mutating_root_params: Vec::new(),
+            mutating_unknown_root: false,
             dispatch_grid: None,
         }],
         passes,
@@ -1652,6 +1654,8 @@ fn harvest_attributes_pass_ordinal_and_local_skips() {
         unclamped_root_params: Vec::new(),
         bound_root_buffers: Vec::new(),
         bound_table_buffers: Vec::new(),
+        mutating_root_params: Vec::new(),
+        mutating_unknown_root: false,
         dispatch_grid: None,
     }];
 
@@ -2055,6 +2059,8 @@ fn skip_events_record_submission_preceding_pass_and_bound_uavs() {
         unclamped_root_params: Vec::new(),
         bound_root_buffers: Vec::new(),
         bound_table_buffers: Vec::new(),
+        mutating_root_params: Vec::new(),
+        mutating_unknown_root: false,
         dispatch_grid: None,
     };
     let ops = [dispatch_op(), ReplayOp::EndRenderPass, dispatch_op()];
@@ -2136,8 +2142,8 @@ fn collect_bound_uav_views_caps_and_bounds_scan() {
 fn guarded_psb_skip_event_json_and_table_buffer_scan_are_redacted_and_bounded() {
     use super::graph::{
         FrameInspectReport, MAX_SKIP_BOUND_ROOT_BUFFERS, MAX_SKIP_BOUND_TABLE_BUFFERS,
-        MAX_SKIP_UNCLAMPED_ROOT_PARAMS, SkipBoundRootBuffer, SkipBoundTableBuffer,
-        SkipUnclampedRootParam,
+        MAX_SKIP_MUTATING_ROOT_PARAMS, MAX_SKIP_UNCLAMPED_ROOT_PARAMS, SkipBoundRootBuffer,
+        SkipBoundTableBuffer, SkipUnclampedRootParam,
     };
 
     // 1. Table buffer scan: capped at MAX_SKIP_BOUND_TABLE_BUFFERS and records exact slot_index,
@@ -2205,6 +2211,8 @@ fn guarded_psb_skip_event_json_and_table_buffer_scan_are_redacted_and_bounded() 
                 opaque_buffer_id: if i == 0 { Some(999) } else { None },
                 size_bytes: 2048,
                 clamped: i != 0,
+                guest_extent_source: if i == 0 { Some("virtual_region") } else { None },
+                guest_extent_remaining_bytes: if i == 0 { Some(8192) } else { None },
             })
             .collect(),
         bound_table_buffers: (0..(MAX_SKIP_BOUND_TABLE_BUFFERS + 4) as u32)
@@ -2215,6 +2223,8 @@ fn guarded_psb_skip_event_json_and_table_buffer_scan_are_redacted_and_bounded() 
                 stride: 8,
             })
             .collect(),
+        mutating_root_params: (0..(MAX_SKIP_MUTATING_ROOT_PARAMS + 4) as u32).collect(),
+        mutating_unknown_root: false,
         dispatch_grid: Some([4, 2, 1]),
     };
     let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
@@ -2238,6 +2248,14 @@ fn guarded_psb_skip_event_json_and_table_buffer_scan_are_redacted_and_bounded() 
     assert_eq!(
         harvested.bound_table_buffers.len(),
         MAX_SKIP_BOUND_TABLE_BUFFERS
+    );
+    assert_eq!(
+        harvested.mutating_root_params.len(),
+        MAX_SKIP_MUTATING_ROOT_PARAMS
+    );
+    assert!(
+        harvested.mutating_unknown_root,
+        "truncating mutating_root_params must fail closed with mutating_unknown_root = true"
     );
     assert_eq!(harvested.dispatch_grid, Some([4, 2, 1]));
 
@@ -2274,6 +2292,8 @@ fn guarded_psb_skip_event_json_and_table_buffer_scan_are_redacted_and_bounded() 
                     opaque_buffer_id: Some(777),
                     size_bytes: 61_440,
                     clamped: false,
+                    guest_extent_source: Some("virtual_region"),
+                    guest_extent_remaining_bytes: Some(131_072),
                 },
                 SkipBoundRootBuffer {
                     param_index: 1,
@@ -2281,6 +2301,8 @@ fn guarded_psb_skip_event_json_and_table_buffer_scan_are_redacted_and_bounded() 
                     opaque_buffer_id: None,
                     size_bytes: 1_792,
                     clamped: true,
+                    guest_extent_source: Some("placed"),
+                    guest_extent_remaining_bytes: Some(1_792),
                 },
             ],
             bound_table_buffers: vec![SkipBoundTableBuffer {
@@ -2289,6 +2311,8 @@ fn guarded_psb_skip_event_json_and_table_buffer_scan_are_redacted_and_bounded() 
                 size_bytes: 1024,
                 stride: 16,
             }],
+            mutating_root_params: vec![2, 5],
+            mutating_unknown_root: false,
             dispatch_grid: Some([4, 2, 1]),
         }],
         passes: Vec::new(),
@@ -2305,11 +2329,12 @@ fn guarded_psb_skip_event_json_and_table_buffer_scan_are_redacted_and_bounded() 
         "\"unclamped_root_params\":[{\"param_index\":0,\"kind\":\"cbv\",\"bound_size_bytes\":61440}]"
     ));
     assert!(json.contains(
-        "\"bound_root_buffers\":[{\"param_index\":0,\"kind\":\"cbv\",\"opaque_buffer_id\":777,\"span\":61440,\"clamped\":false},{\"param_index\":1,\"kind\":\"srv\",\"span\":1792,\"clamped\":true}]"
+        "\"bound_root_buffers\":[{\"param_index\":0,\"kind\":\"cbv\",\"opaque_buffer_id\":777,\"span\":61440,\"clamped\":false,\"guest_extent_source\":\"virtual_region\",\"guest_extent_remaining_bytes\":131072},{\"param_index\":1,\"kind\":\"srv\",\"span\":1792,\"clamped\":true,\"guest_extent_source\":\"placed\",\"guest_extent_remaining_bytes\":1792}]"
     ));
     assert!(json.contains(
         "\"bound_table_buffers\":[{\"param_index\":3,\"slot_index\":2,\"size_bytes\":1024,\"stride\":16}]"
     ));
+    assert!(json.contains("\"mutating_root_params\":[2,5],\"mutating_unknown_root\":false"));
     assert!(json.contains("\"dispatch_grid\":[4,2,1]"));
 }
 
