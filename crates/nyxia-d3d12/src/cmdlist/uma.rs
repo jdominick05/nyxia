@@ -671,6 +671,41 @@ impl BufferAddressRegistry {
         best.map(|(_, id, offset, rem, is_uma_slab)| (id, offset, rem, is_uma_slab))
     }
 
+    /// Look up the newest live backing entry registered for `id` (O(1) in the common case).
+    pub(crate) fn lookup_backing_by_id(&self, id: BufferId) -> Option<RawBackingEntry> {
+        let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let locations = inner.by_id.get(&id)?;
+        let mut best: Option<RawBackingEntry> = None;
+        for &(base, is_large) in locations {
+            if is_large {
+                for &(seq, lbase, size, entry_id, is_uma_slab) in &inner.large {
+                    if entry_id == id && lbase == base && best.is_none_or(|prev| seq > prev.seq) {
+                        best = Some(RawBackingEntry {
+                            seq,
+                            base: lbase,
+                            size,
+                            id: entry_id,
+                            is_uma_slab,
+                        });
+                    }
+                }
+            } else if let Some(bucket) = inner.by_base.get(&base) {
+                for &(seq, size, entry_id, is_uma_slab) in bucket {
+                    if entry_id == id && best.is_none_or(|prev| seq > prev.seq) {
+                        best = Some(RawBackingEntry {
+                            seq,
+                            base,
+                            size,
+                            id: entry_id,
+                            is_uma_slab,
+                        });
+                    }
+                }
+            }
+        }
+        best
+    }
+
     pub(super) fn resolve_raw(&self, address: u64) -> Option<(BufferId, u64, u64)> {
         self.resolve_raw_with_provenance(address)
             .map(|(id, offset, rem, _)| (id, offset, rem))

@@ -159,6 +159,11 @@ pub(in crate::cmdlist) fn diag_xbox_psb_bitcast_skip_reason(
     if !uses_guarded_mutating || !phase_root.has_unclamped_uma_root_descriptor() {
         return (None, false);
     }
+    // Graphics draws/dispatches stay strictly fail-closed in `shadow_arena` mode because
+    // vertex/index paths are separate from the compute root path (`#1015`).
+    if mode == crate::rt_control::DiagPsbUmaMode::ShadowArena {
+        return (Some("guarded_mutating_psb_unclamped_uma"), false);
+    }
     if mutating_unknown_root {
         return (Some("guarded_mutating_psb_unclamped_uma"), false);
     }
@@ -176,6 +181,298 @@ pub(in crate::cmdlist) fn diag_xbox_psb_bitcast_skip_reason(
         }
     }
     (None, true)
+}
+
+/// Pure Phase-1 / Phase-2 admission decision for `NYXIA_DIAG_PSB_UMA_MODE=shadow_arena` compute
+/// dispatches (`#1015`).
+pub(in crate::cmdlist) enum DiagComputePsbDecision {
+    /// Admit immediately (not guarded-mutating, already bounded, or trustworthy `verified_extent`).
+    Admit { via_diag: bool },
+    /// Admit via live GPU-only shadow arena; record the listed mutating root subranges for `#1016`.
+    AdmitShadow {
+        mutating_refs: Vec<(gantry_host_api::BufferId, u64, u64)>,
+    },
+    /// Release `rec`, ensure shadow buffer(s) exist for these slab `BufferId`s, then re-validate.
+    NeedsShadows(Vec<gantry_host_api::BufferId>),
+    /// Fail closed with the given `frame_inspect` skip reason.
+    Skip(&'static str),
+}
+
+/// Evaluate the pure `shadow_arena` compute admission predicate under `rec` without allocating
+/// buffers or emitting host commands (`#1015`).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
+    is_xbox: bool,
+    uses_unguarded: bool,
+    uses_guarded_mutating: bool,
+    mutating_root_param_mask: u64,
+    mutating_unknown_root: bool,
+    phase_root: &PhaseRootState,
+    shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
+) -> DiagComputePsbDecision {
+    if !is_xbox {
+        return DiagComputePsbDecision::Admit { via_diag: false };
+    }
+    if uses_unguarded {
+        return DiagComputePsbDecision::Skip("unbounded_psb_bitcast");
+    }
+    if !uses_guarded_mutating || !phase_root.has_unclamped_uma_root_descriptor() {
+        return DiagComputePsbDecision::Admit { via_diag: false };
+    }
+    if mutating_unknown_root {
+        return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+    }
+    let mut missing_shadows: Vec<gantry_host_api::BufferId> = Vec::new();
+    let mut mutating_refs: Vec<(gantry_host_api::BufferId, u64, u64)> = Vec::new();
+    let mut rem = mutating_root_param_mask;
+    while rem != 0 {
+        let param = rem.trailing_zeros();
+        rem &= rem - 1;
+        let Some(&(host_addr, size, buf_id_opt, _)) = phase_root.descriptors.get(&param) else {
+            return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+        };
+        if phase_root.unclamped_uma_descriptors.contains(&param)
+            && !phase_root.verified_bounded_descriptors.contains(&param)
+        {
+            let Some(slab_id) = buf_id_opt else {
+                return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+            };
+            let Some(sa) = shadow_arena else {
+                return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+            };
+            if !sa.has_current_shadow(slab_id) {
+                if !missing_shadows.contains(&slab_id) {
+                    missing_shadows.push(slab_id);
+                }
+                continue;
+            }
+            match sa.resolve_root_descriptor(slab_id, host_addr, size) {
+                Ok(_) => mutating_refs.push((slab_id, host_addr, size)),
+                Err(super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
+                    return DiagComputePsbDecision::Skip("shadow_chunk_crossing");
+                }
+                Err(_) => {
+                    return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+                }
+            }
+        }
+    }
+    if !missing_shadows.is_empty() {
+        return DiagComputePsbDecision::NeedsShadows(missing_shadows);
+    }
+    if mutating_refs.is_empty() {
+        DiagComputePsbDecision::Admit { via_diag: true }
+    } else {
+        DiagComputePsbDecision::AdmitShadow { mutating_refs }
+    }
+}
+
+/// Two-phase compute PSB-bitcast admission guard shared by `Dispatch`/`DispatchX` and
+/// `ExecuteIndirect(Dispatch)` (`#923`, `#1009`, `#1015`).
+///
+/// Returns `Some(rec)` when the dispatch is admitted (holding the recording mutex), or `None`
+/// when skipped (counters, trace, and optional `frame_inspect` skip event already recorded).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
+    obj: &'a crate::cmdlist::ID3D12GraphicsCommandList,
+    mut rec: std::sync::MutexGuard<'a, Recording>,
+    mode: crate::rt_control::DiagPsbUmaMode,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+) -> Option<std::sync::MutexGuard<'a, Recording>> {
+    if mode != crate::rt_control::DiagPsbUmaMode::ShadowArena {
+        let Some(reason) = rec.eval_compute_psb_bitcast_skip_reason(mode) else {
+            return Some(rec);
+        };
+        record_compute_psb_skip(obj, rec, reason, gx, gy, gz);
+        return None;
+    }
+
+    let sa = obj.state.shadow_arena();
+    let decision = diag_compute_psb_shadow_decision(
+        rec.is_xbox,
+        rec.compute_pso_uses_unguarded_psb_bitcast,
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast,
+        rec.compute_pso_mutating_root_param_mask,
+        rec.compute_pso_mutating_unknown_root,
+        &rec.compute_root,
+        sa.map(Arc::as_ref),
+    );
+    match decision {
+        DiagComputePsbDecision::Admit { via_diag } => {
+            if via_diag {
+                rec.diag_psb_uma_admitted_in_list = true;
+                crate::trace::record_diag_psb_uma_admitted();
+            }
+            Some(rec)
+        }
+        DiagComputePsbDecision::AdmitShadow { mutating_refs } => {
+            rec.diag_psb_uma_admitted_in_list = true;
+            crate::trace::record_diag_psb_uma_admitted();
+            crate::trace::record_diag_shadow_admitted();
+            if let Some(sa) = sa {
+                for (slab_id, orig_addr, bound_size) in mutating_refs {
+                    sa.record_mutating_subrange(slab_id, orig_addr, bound_size);
+                }
+            }
+            Some(rec)
+        }
+        DiagComputePsbDecision::Skip(reason) => {
+            if matches!(
+                reason,
+                "guarded_mutating_psb_unclamped_uma" | "shadow_chunk_crossing"
+            ) {
+                crate::trace::record_diag_psb_uma_rejected_unknown();
+            }
+            record_compute_psb_skip(obj, rec, reason, gx, gy, gz);
+            None
+        }
+        DiagComputePsbDecision::NeedsShadows(slab_ids) => {
+            let Some(sa) = sa else {
+                crate::trace::record_diag_psb_uma_rejected_unknown();
+                record_compute_psb_skip(obj, rec, "guarded_mutating_psb_unclamped_uma", gx, gy, gz);
+                return None;
+            };
+            rec.end_pass_if_active(&*obj.state.host);
+            let Some(cmd) = rec.ensure_compute_segment_for_dispatch(&*obj.state.host) else {
+                crate::trace::record_compute_dispatch_rejected();
+                crate::trace::trace_cmdlist_dispatch_rejected("ensure_segment_failed");
+                return None;
+            };
+            // Drop `rec` strictly before allocating shadow buffers and recording initial fills.
+            drop(rec);
+            let mut created_fills: Vec<(gantry_host_api::BufferId, u64)> = Vec::new();
+            for slab_id in slab_ids {
+                match sa.ensure_shadow_on_cmd(cmd, slab_id) {
+                    Ok(outcome) => {
+                        if outcome.created_new {
+                            created_fills.push((slab_id, outcome.entry.entry_id));
+                        }
+                    }
+                    Err(_) => {
+                        let rec = obj
+                            .state
+                            .recording
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        crate::trace::record_diag_psb_uma_rejected_unknown();
+                        record_compute_psb_skip(
+                            obj,
+                            rec,
+                            "guarded_mutating_psb_unclamped_uma",
+                            gx,
+                            gy,
+                            gz,
+                        );
+                        return None;
+                    }
+                }
+            }
+            let mut rec = obj
+                .state
+                .recording
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if rec.closed {
+                crate::trace::record_compute_dispatch_rejected();
+                crate::trace::trace_cmdlist_dispatch_rejected("closed");
+                return None;
+            }
+            for (slab_id, entry_id) in created_fills {
+                rec.push_replay_op(ReplayOp::EnsureShadowInitialFill { slab_id, entry_id });
+            }
+            if rec.compute_pso.is_none() {
+                crate::trace::record_compute_dispatch_rejected();
+                crate::trace::trace_cmdlist_dispatch_rejected("no_compute_pipeline");
+                return None;
+            }
+            // Phase 2: strictly single re-validation (never loops).
+            match diag_compute_psb_shadow_decision(
+                rec.is_xbox,
+                rec.compute_pso_uses_unguarded_psb_bitcast,
+                rec.compute_pso_uses_guarded_mutating_psb_bitcast,
+                rec.compute_pso_mutating_root_param_mask,
+                rec.compute_pso_mutating_unknown_root,
+                &rec.compute_root,
+                Some(sa.as_ref()),
+            ) {
+                DiagComputePsbDecision::Admit { via_diag } => {
+                    if via_diag {
+                        rec.diag_psb_uma_admitted_in_list = true;
+                        crate::trace::record_diag_psb_uma_admitted();
+                    }
+                    Some(rec)
+                }
+                DiagComputePsbDecision::AdmitShadow { mutating_refs } => {
+                    rec.diag_psb_uma_admitted_in_list = true;
+                    crate::trace::record_diag_psb_uma_admitted();
+                    crate::trace::record_diag_shadow_admitted();
+                    for (slab_id, orig_addr, bound_size) in mutating_refs {
+                        sa.record_mutating_subrange(slab_id, orig_addr, bound_size);
+                    }
+                    Some(rec)
+                }
+                DiagComputePsbDecision::NeedsShadows(_) => {
+                    crate::trace::record_diag_psb_uma_rejected_unknown();
+                    record_compute_psb_skip(
+                        obj,
+                        rec,
+                        "guarded_mutating_psb_unclamped_uma",
+                        gx,
+                        gy,
+                        gz,
+                    );
+                    None
+                }
+                DiagComputePsbDecision::Skip(reason) => {
+                    if matches!(
+                        reason,
+                        "guarded_mutating_psb_unclamped_uma" | "shadow_chunk_crossing"
+                    ) {
+                        crate::trace::record_diag_psb_uma_rejected_unknown();
+                    }
+                    record_compute_psb_skip(obj, rec, reason, gx, gy, gz);
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn record_compute_psb_skip(
+    obj: &crate::cmdlist::ID3D12GraphicsCommandList,
+    mut rec: std::sync::MutexGuard<'_, Recording>,
+    reason: &'static str,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+) {
+    crate::trace::record_unbounded_psb_bitcast_dispatch_skipped();
+    crate::trace::trace_unbounded_psb_bitcast_dispatch_skipped(
+        gx,
+        gy,
+        gz,
+        u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
+        u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
+    );
+    let pending_extents = if crate::frame_inspect::is_capturing() {
+        let ord = rec.compute_pso.as_ref().and_then(|p| {
+            crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
+        });
+        rec.record_frame_inspect_skip_with_grid(
+            "unbounded_psb_bitcast_dispatches",
+            ord,
+            reason,
+            [gx, gy, gz],
+        )
+    } else {
+        None
+    };
+    drop(rec);
+    if let Some((ev_idx, probes)) = pending_extents {
+        resolve_and_patch_psb_skip_extents(obj, ev_idx, &probes);
+    }
 }
 
 /// Resolve unclamped-UMA guest allocation/mapping extents for a guarded PSB skip event
@@ -594,7 +891,9 @@ impl Recording {
             };
             let is_psb_skip = matches!(
                 reason,
-                "guarded_mutating_psb_unclamped_uma" | "unbounded_psb_bitcast"
+                "guarded_mutating_psb_unclamped_uma"
+                    | "unbounded_psb_bitcast"
+                    | "shadow_chunk_crossing"
             );
             let (mutating_root_params, mutating_unknown_root) = if is_psb_skip {
                 let (mask, mut unknown) = if class.ends_with("_dispatches") {
@@ -876,6 +1175,7 @@ impl Recording {
             &mut ops,
             Some(&mut self.bound_table_ranges),
             pso_ordinal,
+            None,
         );
         if let Some(seg) = self.segments.last_mut() {
             seg.replay_ops.extend(ops);
@@ -894,12 +1194,35 @@ impl Recording {
         &mut self,
         host: &Arc<dyn HostGpu>,
         cmd: CommandListId,
+        shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
+        shadow_mode: bool,
     ) -> Result<(), &'static str> {
         if self.compute_pso.is_none() {
             return Err("no_compute_pipeline");
         }
-        if !self.compute_root.dirty {
+        let active_shadow = if shadow_mode { shadow_arena } else { None };
+        let shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
+        let shadow_changed = active_shadow.is_some() && shadow_gen != self.last_shadow_generation;
+        if !self.compute_root.dirty && !shadow_changed {
             return Ok(());
+        }
+        // Pre-validate every bound root descriptor against live shadows before emitting any host
+        // call so a chunk-crossing descriptor fails closed with zero partial root state flushed.
+        if let Some(sa) = active_shadow.filter(|sa| sa.has_any()) {
+            for &(address, size, buf_id_opt, _) in self.compute_root.descriptors.values() {
+                if let Some(buf_id) = buf_id_opt {
+                    match sa.resolve_root_descriptor(buf_id, address, size) {
+                        Ok(_)
+                        | Err(super::super::shadow_arena::ShadowResolveError::NotShadowed) => {}
+                        Err(
+                            super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary,
+                        ) => return Err("shadow_chunk_crossing"),
+                        Err(super::super::shadow_arena::ShadowResolveError::InvalidOffset) => {
+                            return Err("invalid_shadow_offset");
+                        }
+                    }
+                }
+            }
         }
         let pso_ordinal = if crate::trace::d3d12_trace_enabled() {
             self.compute_pso
@@ -916,12 +1239,18 @@ impl Recording {
             &mut ops,
             Some(&mut self.bound_table_ranges),
             pso_ordinal,
+            active_shadow,
         );
         if let Some(seg) = self.segments.last_mut() {
             seg.replay_ops.extend(ops);
         }
         match res {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if active_shadow.is_some() {
+                    self.last_shadow_generation = shadow_gen;
+                }
+                Ok(())
+            }
             Err(e) => {
                 let reason = crate::trace::classify_host_pipeline_error(&e);
                 self.record_err_for("FlushComputeRoot", Err(e));
@@ -951,8 +1280,10 @@ impl Recording {
             return Err("missing_va_table_owner");
         };
         let current_gen = buffer_addrs.mutation_generation();
+        let current_shadow_gen = va_owner.active_shadow_generation();
         let binding = if let Some(last) = self.last_va_table_binding
             && last.mutation_generation == current_gen
+            && last.shadow_generation == current_shadow_gen
         {
             last
         } else {

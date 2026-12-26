@@ -705,7 +705,7 @@ fn record_root_descriptor(
         .resolve_host_address_covering_with_provenance(&*obj.state.host, gpu_va, min_span);
     // In default `Off` mode, perform ZERO extra extent lookups or clamps on the bind path.
     let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
-    let fast_verified_extent = if diag_mode == crate::rt_control::DiagPsbUmaMode::VerifiedExtent
+    let fast_verified_extent = if diag_mode.uses_verified_extent()
         && let Some((_, _, _, is_uma_slab)) = translated_covering
         && is_uma_slab
         && placed_rem.is_none()
@@ -779,8 +779,7 @@ fn record_root_descriptor(
             let placed_rem_after = placed_rem_after_src.map(|(r, _)| r);
             let base_bounded = placed_rem_after.map_or(rem, |logical_rem| rem.min(logical_rem));
             let is_unclamped_uma = is_uma_slab && placed_rem_after.is_none();
-            let (bounded, is_verified_bounded) = if diag_mode
-                == crate::rt_control::DiagPsbUmaMode::VerifiedExtent
+            let (bounded, is_verified_bounded) = if diag_mode.uses_verified_extent()
                 && is_unclamped_uma
                 && let Some((_, verified_rem)) = resolve_trustworthy_uma_extent(obj, gpu_va)
             {
@@ -833,7 +832,7 @@ fn record_root_descriptor(
             };
             let base_bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
             let is_unclamped_uma = is_uma_slab && placed_rem.is_none();
-            if diag_mode == crate::rt_control::DiagPsbUmaMode::VerifiedExtent && is_unclamped_uma {
+            if diag_mode.uses_verified_extent() && is_unclamped_uma {
                 drop(rec);
                 let verified_extent = resolve_trustworthy_uma_extent(obj, gpu_va);
                 rec = obj

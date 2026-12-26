@@ -1,6 +1,7 @@
 mod indirect_tests;
 mod pointer_validation_tests;
 mod root_bounds_tests;
+mod shadow_arena_tests;
 mod uma_sparse_tests;
 mod xbox_slots_tests;
 
@@ -869,6 +870,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         graphics_pso_mutating_root_param_mask: 0,
         graphics_pso_mutating_unknown_root: true,
         diag_psb_uma_admitted_in_list: false,
+        last_shadow_generation: 0,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
         bound_graphics_variant: None,
@@ -1164,6 +1166,11 @@ impl ReplayTestHost {
 
     fn with_depth_bounds_feature(mut self, enabled: bool) -> Self {
         self.features.depth_bounds = enabled;
+        self
+    }
+
+    fn with_max_buffer_bytes(mut self, max_buffer_bytes: u64) -> Self {
+        self.features.max_buffer_bytes = max_buffer_bytes;
         self
     }
 

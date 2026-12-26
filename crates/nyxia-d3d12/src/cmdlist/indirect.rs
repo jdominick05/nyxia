@@ -616,31 +616,12 @@ fn execute_single_arg_dispatch(
         }
         return;
     }
-    if let Some(reason) =
-        rec.eval_compute_psb_bitcast_skip_reason(obj.state.rt_control.diag_psb_uma_mode())
-    {
-        record_unbounded_psb_bitcast_dispatch_skipped();
-        trace_unbounded_psb_bitcast_dispatch_skipped(
-            max_command_count,
-            0,
-            0,
-            u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
-            u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
-        );
-        let pending_extents = if crate::frame_inspect::is_capturing() {
-            let ord = rec.compute_pso.as_ref().and_then(|p| {
-                crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
-            });
-            rec.record_frame_inspect_skip("unbounded_psb_bitcast_dispatches", ord, reason)
-        } else {
-            None
-        };
-        drop(rec);
-        if let Some((ev_idx, probes)) = pending_extents {
-            super::recording::resolve_and_patch_psb_skip_extents(obj, ev_idx, &probes);
-        }
+    let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
+    let Some(mut rec) =
+        super::recording::admit_compute_psb_two_phase(obj, rec, diag_mode, max_command_count, 0, 0)
+    else {
         return;
-    }
+    };
     if rec.compute_pso_uses_va_translated_bda
         && let crate::rt_control::RtGateDecision::Skip {
             kind,
@@ -685,7 +666,16 @@ fn execute_single_arg_dispatch(
         );
         return;
     };
-    if let Err(reason) = rec.flush_compute_root(&obj.state.host, cmd) {
+    let shadow_mode = diag_mode == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+    if let Err(reason) = rec.flush_compute_root(
+        &obj.state.host,
+        cmd,
+        obj.state.shadow_arena().map(Arc::as_ref),
+        shadow_mode,
+    ) {
+        if reason == "shadow_chunk_crossing" {
+            crate::trace::record_diag_psb_uma_rejected_unknown();
+        }
         reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
         return;
     }
@@ -1111,31 +1101,66 @@ fn execute_multi_arg_cpu_expanded(
                 }
                 return;
             }
-            if (rec.compute_pso_uses_unguarded_psb_bitcast || !sig_updates_root_descriptors)
-                && let Some(reason) = rec
-                    .eval_compute_psb_bitcast_skip_reason(obj.state.rt_control.diag_psb_uma_mode())
-            {
-                record_unbounded_psb_bitcast_dispatch_skipped();
-                trace_unbounded_psb_bitcast_dispatch_skipped(
-                    max_command_count,
-                    0,
-                    0,
-                    u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
-                    u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
-                );
-                let pending_extents = if crate::frame_inspect::is_capturing() {
-                    let ord = rec.compute_pso.as_ref().and_then(|p| {
-                        crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
-                    });
-                    rec.record_frame_inspect_skip("unbounded_psb_bitcast_dispatches", ord, reason)
+            if rec.compute_pso_uses_unguarded_psb_bitcast || !sig_updates_root_descriptors {
+                let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
+                let early_skip = if diag_mode == crate::rt_control::DiagPsbUmaMode::ShadowArena {
+                    match super::recording::diag_compute_psb_shadow_decision(
+                        rec.is_xbox,
+                        rec.compute_pso_uses_unguarded_psb_bitcast,
+                        rec.compute_pso_uses_guarded_mutating_psb_bitcast,
+                        rec.compute_pso_mutating_root_param_mask,
+                        rec.compute_pso_mutating_unknown_root,
+                        &rec.compute_root,
+                        obj.state.shadow_arena().map(Arc::as_ref),
+                    ) {
+                        super::recording::DiagComputePsbDecision::Skip(reason) => {
+                            if matches!(
+                                reason,
+                                "guarded_mutating_psb_unclamped_uma" | "shadow_chunk_crossing"
+                            ) {
+                                crate::trace::record_diag_psb_uma_rejected_unknown();
+                            }
+                            Some(reason)
+                        }
+                        // Defer `NeedsShadows` / `AdmitShadow` / `Admit` to the expanded
+                        // `cmd_dispatch` calls so zero-count indirects never allocate shadows.
+                        super::recording::DiagComputePsbDecision::NeedsShadows(_)
+                        | super::recording::DiagComputePsbDecision::AdmitShadow { .. }
+                        | super::recording::DiagComputePsbDecision::Admit { .. } => None,
+                    }
                 } else {
-                    None
+                    rec.eval_compute_psb_bitcast_skip_reason(diag_mode)
                 };
-                drop(rec);
-                if let Some((ev_idx, probes)) = pending_extents {
-                    super::recording::resolve_and_patch_psb_skip_extents(obj, ev_idx, &probes);
+                if let Some(reason) = early_skip {
+                    record_unbounded_psb_bitcast_dispatch_skipped();
+                    trace_unbounded_psb_bitcast_dispatch_skipped(
+                        max_command_count,
+                        0,
+                        0,
+                        u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
+                        u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
+                    );
+                    let pending_extents = if crate::frame_inspect::is_capturing() {
+                        let ord = rec.compute_pso.as_ref().and_then(|p| {
+                            crate::frame_inspect::lookup_compute_pso_ordinal(
+                                &obj.state.host,
+                                p.id(),
+                            )
+                        });
+                        rec.record_frame_inspect_skip(
+                            "unbounded_psb_bitcast_dispatches",
+                            ord,
+                            reason,
+                        )
+                    } else {
+                        None
+                    };
+                    drop(rec);
+                    if let Some((ev_idx, probes)) = pending_extents {
+                        super::recording::resolve_and_patch_psb_skip_extents(obj, ev_idx, &probes);
+                    }
+                    return;
                 }
-                return;
             }
         } else {
             if let Some(info) = rec.unavailable_graphics_pso {
