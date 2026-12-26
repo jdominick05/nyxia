@@ -80,10 +80,10 @@ pub use diag::{
     resolve_bvh_float_mode,
 };
 pub use isa_patch::detect_wave64;
-pub(crate) use param_widths::infer_nobc_fssm_param_widths;
 #[cfg(test)]
 use param_widths::infer_param_widths_from_decoded;
 use param_widths::infer_param_widths_from_fields;
+pub(crate) use param_widths::{infer_nobc_fssm_param_widths, nobc_fssm_compute_uses_bvh};
 pub use unpack::{
     FssmTable1Entry, FssmUserDataEntry, UnpackedFssm, has_xbch_tail, is_nobc_dxil,
     unpack_nobc_fssm, unpack_nobc_fssm_with_limit, unpack_xbch_zlib,

@@ -303,3 +303,131 @@ fn parse_dxbc_psv0_mesh_info_valid_and_fail_closed_cases() {
     let parsed = parse_dxbc_container(&container_bytes).expect("parse DXBC with PSV0");
     assert_eq!(parsed.psv0_bytes, Some(tri.as_slice()));
 }
+
+fn build_nobc_dxbc_for_stage(stage_kind: u32, isa_words: &[u32]) -> Vec<u8> {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+
+    let isa: Vec<u8> = isa_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let code_off = crate::nobc_fssm::FSSM_MIN_HEADER_BYTES;
+    let code_size = isa.len();
+    let code_end = code_off + code_size;
+    let mut fssm = vec![0u8; code_end];
+    fssm[0x00..0x04].copy_from_slice(&crate::nobc_fssm::FSSM_MAGIC);
+    fssm[0x04..0x08].copy_from_slice(&crate::nobc_fssm::FSSM_VERSION.to_le_bytes());
+    fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
+    fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+    fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    fssm[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    fssm[code_off..code_end].copy_from_slice(&isa);
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&fssm).expect("zlib write");
+    let compressed = enc.finish().expect("zlib finish");
+
+    let mut xbch = vec![0u8; crate::nobc_fssm::XBCH_HEADER_BYTES + compressed.len()];
+    xbch[0x00..0x04].copy_from_slice(&crate::nobc_fssm::XBCH_MAGIC);
+    xbch[0x04..0x08].copy_from_slice(&crate::nobc_fssm::XBCH_VERSION.to_le_bytes());
+    xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+    xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+    xbch[crate::nobc_fssm::XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+    let program_version = (stage_kind << 16) | (6u32 << 4);
+    let total_dxil_len = 24 + crate::nobc_fssm::NOBC_MAGIC.len() + xbch.len();
+    let mut dxil = Vec::with_capacity(total_dxil_len);
+    dxil.extend_from_slice(&program_version.to_le_bytes());
+    dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+    dxil.extend_from_slice(b"DXIL");
+    dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    dxil.extend_from_slice(&16u32.to_le_bytes());
+    dxil.extend_from_slice(&(crate::nobc_fssm::NOBC_MAGIC.len() as u32).to_le_bytes());
+    dxil.extend_from_slice(&crate::nobc_fssm::NOBC_MAGIC);
+    dxil.extend_from_slice(&xbch);
+
+    build_container(&[(b"DXIL", &dxil)])
+}
+
+#[test]
+fn dxbc_compute_may_use_bvh_classifies_and_fails_closed() {
+    use super::dxbc_compute_may_use_bvh;
+
+    const S_ENDPGM: u32 = crate::nobc_fssm::S_ENDPGM;
+    const S_NOP_0: u32 = 0xBF80_0000;
+    const IMAGE_BVH_W0: u32 = 0xF198_9F01;
+    const IMAGE_BVH_W1: u32 = 0x0002_0C01;
+    const IMAGE_BVH64_W0: u32 = 0xF19C_9F01;
+
+    // BVH and BVH64 NOBC compute return true.
+    let bvh_cs = build_nobc_dxbc_for_stage(5, &[IMAGE_BVH_W0, IMAGE_BVH_W1, S_ENDPGM]);
+    let bvh64_cs = build_nobc_dxbc_for_stage(5, &[IMAGE_BVH64_W0, IMAGE_BVH_W1, S_ENDPGM]);
+    assert!(dxbc_compute_may_use_bvh(&bvh_cs, ShaderStage::Compute));
+    assert!(dxbc_compute_may_use_bvh(&bvh64_cs, ShaderStage::Compute));
+
+    // Non-BVH NOBC compute returns false.
+    let plain_cs = build_nobc_dxbc_for_stage(5, &[S_NOP_0, S_ENDPGM]);
+    assert!(!dxbc_compute_may_use_bvh(&plain_cs, ShaderStage::Compute));
+
+    // Non-compute stage always returns false even for BVH/malformed inputs.
+    assert!(!dxbc_compute_may_use_bvh(&bvh_cs, ShaderStage::Fragment));
+    assert!(!dxbc_compute_may_use_bvh(&[], ShaderStage::Vertex));
+
+    // Non-NOBC DXIL compute returns false.
+    let bitcode = b"BC\xC0\xDE\x00\x00\x00\x00";
+    let total_dxil_len = 24 + bitcode.len();
+    let mut real_dxil = Vec::with_capacity(total_dxil_len);
+    real_dxil.extend_from_slice(&((5u32 << 16) | (6u32 << 4)).to_le_bytes());
+    real_dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+    real_dxil.extend_from_slice(b"DXIL");
+    real_dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    real_dxil.extend_from_slice(&16u32.to_le_bytes());
+    real_dxil.extend_from_slice(&(bitcode.len() as u32).to_le_bytes());
+    real_dxil.extend_from_slice(bitcode);
+    let dxil_cs = build_container(&[(b"DXIL", &real_dxil)]);
+    assert!(!dxbc_compute_may_use_bvh(&dxil_cs, ShaderStage::Compute));
+
+    // SM4/5 compute (SHEX, no DXIL chunk) returns false.
+    let shex = build_shex(5, 5, 0, &[]);
+    let sm5_cs = build_container(&[(b"SHEX", &shex)]);
+    assert!(!dxbc_compute_may_use_bvh(&sm5_cs, ShaderStage::Compute));
+
+    // Fail closed on malformed/truncated containers, missing chunks, stage mismatch, and corrupt XBCH/ISA.
+    assert!(dxbc_compute_may_use_bvh(&[], ShaderStage::Compute));
+    assert!(dxbc_compute_may_use_bvh(b"DXBC", ShaderStage::Compute));
+    let empty_dxbc = build_container(&[]);
+    assert!(dxbc_compute_may_use_bvh(&empty_dxbc, ShaderStage::Compute));
+    assert!(dxbc_compute_may_use_bvh(
+        &bvh_cs[..bvh_cs.len() / 2],
+        ShaderStage::Compute
+    ));
+    let bad_dxil_chunk = build_container(&[(b"DXIL", b"short")]);
+    assert!(dxbc_compute_may_use_bvh(
+        &bad_dxil_chunk,
+        ShaderStage::Compute
+    ));
+    // Valid NOBC header with missing XBCH envelope.
+    let mut nobc_no_xbch = Vec::new();
+    nobc_no_xbch.extend_from_slice(&((5u32 << 16) | (6u32 << 4)).to_le_bytes());
+    nobc_no_xbch.extend_from_slice(&7u32.to_le_bytes());
+    nobc_no_xbch.extend_from_slice(b"DXIL");
+    nobc_no_xbch.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    nobc_no_xbch.extend_from_slice(&16u32.to_le_bytes());
+    nobc_no_xbch.extend_from_slice(&4u32.to_le_bytes());
+    nobc_no_xbch.extend_from_slice(&crate::nobc_fssm::NOBC_MAGIC);
+    let nobc_no_xbch_dxbc = build_container(&[(b"DXIL", &nobc_no_xbch)]);
+    assert!(dxbc_compute_may_use_bvh(
+        &nobc_no_xbch_dxbc,
+        ShaderStage::Compute
+    ));
+    // Stage mismatch: vertex header queried as Compute.
+    let vs_nobc = build_nobc_dxbc_for_stage(1, &[S_NOP_0, S_ENDPGM]);
+    assert!(dxbc_compute_may_use_bvh(&vs_nobc, ShaderStage::Compute));
+    // Truncated/corrupt ISA word inside valid FSSM.
+    let corrupt_isa_cs = build_nobc_dxbc_for_stage(5, &[IMAGE_BVH_W0]);
+    assert!(dxbc_compute_may_use_bvh(
+        &corrupt_isa_cs,
+        ShaderStage::Compute
+    ));
+}

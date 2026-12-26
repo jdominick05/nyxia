@@ -45,6 +45,7 @@ pub fn compile_dxbc_to_spirv_with_root_meta(
 #[cfg(test)]
 thread_local! {
     static INFER_DXBC_PARAM_WIDTHS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DXBC_BVH_SCAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -55,6 +56,16 @@ pub(crate) fn reset_infer_param_widths_calls() {
 #[cfg(test)]
 pub(crate) fn infer_param_widths_calls() -> usize {
     INFER_DXBC_PARAM_WIDTHS_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_dxbc_bvh_scan_calls() {
+    DXBC_BVH_SCAN_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn dxbc_bvh_scan_calls() -> usize {
+    DXBC_BVH_SCAN_CALLS.with(std::cell::Cell::get)
 }
 
 /// Infer the canonical [`crate::shader::ParamWidthsSpec`] for a DXBC shader
@@ -77,6 +88,40 @@ pub(crate) fn infer_dxbc_param_widths(
         return crate::nobc_fssm::infer_nobc_fssm_param_widths(dxil_bytes, expected_stage);
     }
     Ok(crate::shader::ParamWidthsSpec::default())
+}
+
+/// Returns whether a compute DXBC container may execute
+/// `image_bvh_intersect_ray` or `image_bvh64_intersect_ray` without running IR
+/// build or SPIR-V emission.
+///
+/// Non-compute stages and valid non-`NOBC` containers (real DXIL or SM4/5)
+/// return `false`. Any container parse, DXIL header parse, `XBCH`/FSSM unpack,
+/// stage mismatch, or GFX10 decode error fails closed and returns `true` so
+/// callers preserve conservative cache salting.
+pub(crate) fn dxbc_compute_may_use_bvh(bytes: &[u8], expected_stage: ShaderStage) -> bool {
+    #[cfg(test)]
+    DXBC_BVH_SCAN_CALLS.with(|c| c.set(c.get() + 1));
+
+    if expected_stage != ShaderStage::Compute {
+        return false;
+    }
+    let Ok(container) = parse_dxbc_container(bytes) else {
+        return true;
+    };
+    if let Some(dxil_bytes) = container.dxil_bytes {
+        let Ok((_, bitcode)) = crate::dxil::parse_dxil_program_header_raw(dxil_bytes) else {
+            return true;
+        };
+        if bitcode.starts_with(&crate::nobc_fssm::NOBC_MAGIC) {
+            return crate::nobc_fssm::nobc_fssm_compute_uses_bvh(dxil_bytes, expected_stage)
+                .unwrap_or(true);
+        }
+        return false;
+    }
+    if container.has_dxil || container.shader_bytes.is_none() {
+        return true;
+    }
+    false
 }
 
 /// Compile a DXBC (`b"DXBC"`) shader container into Vulkan 1.3 SPIR-V 1.6 words
