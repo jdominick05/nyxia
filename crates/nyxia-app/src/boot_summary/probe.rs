@@ -8,6 +8,7 @@ use super::core::{
 };
 use super::dstorage::{DStorageSummary, XboxExtSlotSummary};
 use super::execute_indirect::ExecuteIndirectSummary;
+use super::frame_times::FrameTimeStatsSummary;
 use super::resources::{
     FssmShaderCompilationSummary, HostResourcesSummary, ResourceMemoryProfileSummary,
     UploadFlushSummary,
@@ -135,6 +136,10 @@ pub(crate) struct BootProbeSummary {
     /// Opt-in internal per-pass RT GPU timestamp summary (`NYXIA_RT_TIMESTAMPS=1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rt_timestamps: Option<RtTimestampsSummary>,
+    /// Opt-in per-present frame-time P50/P95/P99 split into streaming/warmup and steady-state
+    /// intervals (`--probe-summary-json` runs only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) frame_time_stats: Option<FrameTimeStatsSummary>,
 }
 
 impl BootProbeSummary {
@@ -187,6 +192,7 @@ impl BootProbeSummary {
             time_to_first_3d: None,
             phase_timers: None,
             rt_timestamps: None,
+            frame_time_stats: None,
         }
     }
 }

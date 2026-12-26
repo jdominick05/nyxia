@@ -171,6 +171,7 @@ fn run_boot_probe_with_facts_and_dump(
     let mut time_to_first_3d_outcome = None;
     let mut phase_timers_outcome = None;
     let mut rt_timestamps_outcome = None;
+    let mut frame_time_stats_outcome = None;
     let mut late_dump_outcome = LateFrameDumpOutcome::default();
     run_boot_probe_with_facts_and_dump_inner(
         path,
@@ -187,6 +188,7 @@ fn run_boot_probe_with_facts_and_dump(
         None,
         None,
         None,
+        false,
         std::time::Instant::now(),
         dump_outcome,
         nonblack_dump_outcome,
@@ -201,6 +203,7 @@ fn run_boot_probe_with_facts_and_dump(
         &mut time_to_first_3d_outcome,
         &mut phase_timers_outcome,
         &mut rt_timestamps_outcome,
+        &mut frame_time_stats_outcome,
         #[cfg(test)]
         None,
         #[cfg(test)]
@@ -224,6 +227,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     pipeline_cache: Option<&Path>,
     shader_cache: Option<&Path>,
     save_slot_paths: Option<&SaveSlotPaths>,
+    enable_frame_time_stats: bool,
     session_started_at: std::time::Instant,
     dump_outcome: &mut FirstFrameDumpOutcome,
     nonblack_dump_outcome: &mut FirstNonBlackFrameDumpOutcome,
@@ -238,6 +242,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     time_to_first_3d_outcome: &mut Option<TimeToFirst3dSummary>,
     phase_timers_outcome: &mut Option<PhaseTimersSummary>,
     rt_timestamps_outcome: &mut Option<crate::boot_summary::RtTimestampsSummary>,
+    frame_time_stats_outcome: &mut Option<crate::boot_summary::FrameTimeStatsSummary>,
     #[cfg(test)] injected_host: Option<Arc<dyn HostGpu>>,
     #[cfg(test)] injected_frame_sink: Option<Arc<FrameSink>>,
 ) -> Result<(String, BootProbeFacts)> {
@@ -328,6 +333,12 @@ fn run_boot_probe_with_facts_and_dump_inner(
             ))
         }),
         out: time_to_first_3d_outcome,
+        finalized: false,
+    };
+    let mut frame_time_guard = super::summary::FrameTimeStatsGuard {
+        tracker: (capture_telemetry && enable_frame_time_stats)
+            .then(|| Arc::new(crate::boot_summary::FrameTimeStatsTracker::new())),
+        out: frame_time_stats_outcome,
         finalized: false,
     };
 
@@ -454,6 +465,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
         if let Some(sink) = frame_sink.as_ref() {
             tl.attach_to_frame_sink(sink);
         }
+    }
+    if let (Some(tracker), Some(sink)) = (frame_time_guard.tracker(), frame_sink.as_ref()) {
+        tracker.attach_to_frame_sink(sink);
     }
     let first_frame_dumper = match (frame_sink.as_ref(), dump_first_frame) {
         (Some(sink), Some(out_path)) => {
@@ -1135,6 +1149,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let phase_timers = phase_timers_guard.finalize();
     let rt_timestamps = rt_timestamps_guard.finalize();
     let time_to_first_3d = timeline_guard.finalize();
+    let frame_time_stats = frame_time_guard.finalize();
     if let Some(summary) = shader_cache_slot
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1164,6 +1179,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         time_to_first_3d,
         phase_timers,
         rt_timestamps,
+        frame_time_stats,
     };
     Ok((out, facts))
 }
@@ -1203,6 +1219,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
     let mut time_to_first_3d_outcome = None;
     let mut phase_timers_outcome = None;
     let mut rt_timestamps_outcome = None;
+    let mut frame_time_stats_outcome = None;
     // Headless `--boot-probe` stays ephemeral unless `--save-dir` or `NYXIA_SAVE_DIR`
     // is explicitly provided, and always maps onto the deterministic flat default slot
     // (`<root>/{gamesave,console}`) rather than inheriting a GUI user's active slot from
@@ -1228,6 +1245,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
         opts.pipeline_cache,
         opts.shader_cache,
         resolved_save_slot_paths.as_ref(),
+        opts.summary_json.is_some(),
         started,
         &mut dump_outcome,
         &mut nonblack_dump_outcome,
@@ -1242,6 +1260,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
         &mut time_to_first_3d_outcome,
         &mut phase_timers_outcome,
         &mut rt_timestamps_outcome,
+        &mut frame_time_stats_outcome,
         #[cfg(test)]
         injected_host,
         #[cfg(test)]
@@ -1294,6 +1313,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 time_to_first_3d: facts.time_to_first_3d,
                 phase_timers: facts.phase_timers,
                 rt_timestamps: facts.rt_timestamps,
+                frame_time_stats: facts.frame_time_stats,
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
@@ -1377,6 +1397,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.time_to_first_3d = time_to_first_3d_outcome;
             summary.phase_timers = phase_timers_outcome;
             summary.rt_timestamps = rt_timestamps_outcome;
+            summary.frame_time_stats = frame_time_stats_outcome;
             let mut err = err;
             if let Some(dump_err) = &dump_outcome.error {
                 err = err.context(format!("non-fatal --dump-first-frame error: {dump_err}"));

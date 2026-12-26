@@ -195,6 +195,7 @@ pub(crate) struct BootProbeFacts {
     pub(super) time_to_first_3d: Option<TimeToFirst3dSummary>,
     pub(super) phase_timers: Option<PhaseTimersSummary>,
     pub(super) rt_timestamps: Option<RtTimestampsSummary>,
+    pub(super) frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
 }
 
 /// Aggregated Wave 67 telemetry outcomes populated by RAII delta guards during a boot probe.
@@ -760,6 +761,34 @@ impl TimeToFirst3dGuard<'_> {
 }
 
 impl Drop for TimeToFirst3dGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(super) struct FrameTimeStatsGuard<'a> {
+    pub(super) tracker: Option<Arc<crate::boot_summary::FrameTimeStatsTracker>>,
+    pub(super) out: &'a mut Option<crate::boot_summary::FrameTimeStatsSummary>,
+    pub(super) finalized: bool,
+}
+
+impl FrameTimeStatsGuard<'_> {
+    pub(super) fn tracker(&self) -> Option<&Arc<crate::boot_summary::FrameTimeStatsTracker>> {
+        self.tracker.as_ref()
+    }
+
+    pub(super) fn finalize(&mut self) -> Option<crate::boot_summary::FrameTimeStatsSummary> {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(tracker) = self.tracker.as_ref() {
+                *self.out = Some(tracker.snapshot());
+            }
+        }
+        *self.out
+    }
+}
+
+impl Drop for FrameTimeStatsGuard<'_> {
     fn drop(&mut self) {
         let _ = self.finalize();
     }

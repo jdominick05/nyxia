@@ -3,6 +3,7 @@
 mod core;
 mod dstorage;
 mod execute_indirect;
+mod frame_times;
 mod io;
 mod probe;
 mod render;
@@ -25,6 +26,11 @@ pub(crate) use self::dstorage::{
 #[allow(unused_imports)]
 pub(crate) use self::execute_indirect::{
     ExecuteIndirectKindSummary, ExecuteIndirectSummary, format_execute_indirect_summary,
+};
+#[allow(unused_imports)]
+pub(crate) use self::frame_times::{
+    FRAME_TIME_WARMUP_INTERVALS, FrameTimeBucketSummary, FrameTimeStatsSummary,
+    FrameTimeStatsTracker,
 };
 pub(crate) use self::io::{ends_with_path_separator, write_bytes_atomic, write_summary_json};
 pub(crate) use self::probe::{BootProbeSummary, FrameAtDumpSummary};

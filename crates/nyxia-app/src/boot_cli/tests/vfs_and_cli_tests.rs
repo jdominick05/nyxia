@@ -709,6 +709,7 @@ fn boot_probe_summary_status_mapping_renders_all_terminal_states() {
         time_to_first_3d: None,
         phase_timers: None,
         rt_timestamps: None,
+        frame_time_stats: None,
     };
 
     let init = build(

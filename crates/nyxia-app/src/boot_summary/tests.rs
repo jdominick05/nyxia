@@ -61,6 +61,7 @@ fn sample_summary(
         time_to_first_3d: None,
         phase_timers: None,
         rt_timestamps: None,
+        frame_time_stats: None,
     }
 }
 
@@ -1895,4 +1896,86 @@ fn rt_stage_gate_and_timestamps_summary_serde_defaults_and_roundtrip() {
     let roundtrip: BootProbeSummary =
         serde_json::from_str(&pop_json).expect("round-trip populated RT summary");
     assert_eq!(roundtrip, populated);
+}
+
+#[test]
+fn frame_time_stats_json_roundtrip_legacy_decode_and_frame_sink_attach() {
+    use std::sync::Arc;
+
+    let base = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(0),
+        Some("bin/app.exe"),
+    );
+    let base_json = render_boot_summary_json(&base).expect("serialize base");
+    let base_val: serde_json::Value = serde_json::from_str(&base_json).expect("parse base");
+    assert_eq!(base_val["schema_version"], BOOT_SUMMARY_SCHEMA_VERSION);
+    assert!(base_val.get("frame_time_stats").is_none());
+
+    // Legacy schema without `frame_time_stats` decodes cleanly to `None`.
+    let legacy: BootProbeSummary =
+        serde_json::from_str(&base_json).expect("deserialize legacy without frame_time_stats");
+    assert_eq!(legacy.frame_time_stats, None);
+
+    // Populated `frame_time_stats` preserves exact schema shape and round-trips cleanly.
+    let mut populated = base;
+    populated.frame_time_stats = Some(FrameTimeStatsSummary {
+        warmup_frames: FRAME_TIME_WARMUP_INTERVALS,
+        streaming: FrameTimeBucketSummary {
+            count: 60,
+            p50_ms: 16.5,
+            p95_ms: 33.25,
+            p99_ms: 50.0,
+            max_ms: 66.75,
+        },
+        steady_state: FrameTimeBucketSummary {
+            count: 120,
+            p50_ms: 8.25,
+            p95_ms: 16.0,
+            p99_ms: 17.5,
+            max_ms: 21.0,
+        },
+        peak_host_commit_bytes: Some(512_000_000),
+    });
+    let pop_json = render_boot_summary_json(&populated).expect("serialize populated");
+    let pop_val: serde_json::Value = serde_json::from_str(&pop_json).expect("parse populated");
+    assert_eq!(pop_val["schema_version"], 1);
+    assert_eq!(pop_val["frame_time_stats"]["warmup_frames"], 60);
+    assert_eq!(pop_val["frame_time_stats"]["streaming"]["count"], 60);
+    assert_eq!(pop_val["frame_time_stats"]["streaming"]["p50_ms"], 16.5);
+    assert_eq!(pop_val["frame_time_stats"]["streaming"]["p95_ms"], 33.25);
+    assert_eq!(pop_val["frame_time_stats"]["streaming"]["p99_ms"], 50.0);
+    assert_eq!(pop_val["frame_time_stats"]["streaming"]["max_ms"], 66.75);
+    assert_eq!(pop_val["frame_time_stats"]["steady_state"]["count"], 120);
+    assert_eq!(pop_val["frame_time_stats"]["steady_state"]["p50_ms"], 8.25);
+    assert_eq!(pop_val["frame_time_stats"]["steady_state"]["p95_ms"], 16.0);
+    assert_eq!(pop_val["frame_time_stats"]["steady_state"]["p99_ms"], 17.5);
+    assert_eq!(pop_val["frame_time_stats"]["steady_state"]["max_ms"], 21.0);
+    assert_eq!(
+        pop_val["frame_time_stats"]["peak_host_commit_bytes"],
+        512_000_000
+    );
+    let decoded: BootProbeSummary =
+        serde_json::from_str(&pop_json).expect("round-trip frame_time_stats");
+    assert_eq!(decoded, populated);
+
+    // End-to-end `FrameSink` attachment covers both zero-readback and readback paths.
+    let sink = nyxia_d3d12::FrameSink::new();
+    let tracker = Arc::new(FrameTimeStatsTracker::with_params(2, 16));
+    tracker.attach_to_frame_sink(&sink);
+    sink.advance_without_readback();
+    sink.publish(nyxia_d3d12::PresentedFrame {
+        width: 1,
+        height: 1,
+        rgba8: vec![0, 0, 0, 255],
+        frame_index: 1,
+        elapsed_ms: 1.0,
+    });
+    sink.advance_without_readback();
+    sink.advance_without_readback();
+    let snap = tracker.snapshot();
+    assert_eq!(snap.warmup_frames, 2);
+    assert_eq!(snap.streaming.count, 2);
+    assert_eq!(snap.steady_state.count, 1);
 }

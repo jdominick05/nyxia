@@ -497,6 +497,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             }
             let ticket = tl.next_ticket;
             let fence = tl.reaper.fence();
+            // Record the `verified_extent`-admitted ticket BEFORE `submit` so concurrent
+            // `reap_completed` / `is_ticket_completed` / `mark_failed_with_reason` calls cannot
+            // miss it in the submit->record window (`#1014`).
+            if any_diag_psb_uma_admitted {
+                tl.reaper.record_diag_psb_uma_ticket(ticket);
+            }
             for cl in &validated_lists {
                 cl.state.mark_submitted();
             }
@@ -513,9 +519,6 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             destroy_pending_replays(pending_replays);
             match submit_res {
                 Ok(()) => {
-                    if any_diag_psb_uma_admitted {
-                        tl.reaper.record_diag_psb_uma_ticket(ticket);
-                    }
                     tl.next_ticket = tl.next_ticket.saturating_add(1);
                     tl.reaper.record_submitted(ticket);
                     for cl in &validated_lists {
@@ -600,8 +603,11 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     );
                 }
                 Err(error) => {
+                    let count_diag_fault = any_diag_psb_uma_admitted
+                        && tl.reaper.remove_diag_psb_uma_ticket(ticket)
+                        && matches!(error, GpuError::DeviceLost);
                     drop(tl_guard);
-                    if any_diag_psb_uma_admitted && matches!(error, GpuError::DeviceLost) {
+                    if count_diag_fault {
                         crate::trace::record_diag_psb_uma_gpu_fault();
                     }
                     report_queue_diag_failure(

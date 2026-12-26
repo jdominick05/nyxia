@@ -296,6 +296,10 @@ pub(crate) struct ScratchBufferReaper {
     /// Set once a `wait_fence` / `fence_value` failure or shutdown abort prevents confirming
     /// completion; blocks destroying `fence` and any potentially in-flight buffers.
     failed: AtomicBool,
+    /// Set under `diag_psb_uma_tickets` when a GPU fault (`is_gpu_fault == true`) has been latched
+    /// on this reaper so late `record_diag_psb_uma_ticket` calls count immediately instead of
+    /// stranding.
+    diag_psb_uma_failed_gpu_fault: AtomicBool,
     /// Ascending timeline tickets for submissions carrying a `verified_extent`-admitted command
     /// list (`#1009`). Retired as soon as fence completion confirms each ticket so later
     /// unrelated queue errors or shutdown aborts never inflate `diag_psb_uma_gpu_faults`.
@@ -381,6 +385,7 @@ impl ScratchBufferReaper {
             pending_count: AtomicUsize::new(0),
             last_submitted_ticket: AtomicU64::new(0),
             failed: AtomicBool::new(false),
+            diag_psb_uma_failed_gpu_fault: AtomicBool::new(false),
             diag_psb_uma_tickets: Mutex::new(VecDeque::new()),
             diag_psb_uma_has_tickets: AtomicBool::new(false),
             drained_clean: RwLock::new(false),
@@ -395,17 +400,54 @@ impl ScratchBufferReaper {
         self.failed.load(Ordering::Acquire)
     }
 
-    /// Record that submitted timeline `ticket` carried a `verified_extent`-admitted command list.
+    /// Record that timeline `ticket` is about to be submitted with a `verified_extent`-admitted
+    /// command list.
+    ///
+    /// Serialized with removal and [`Self::mark_failed_with_reason`] on `diag_psb_uma_tickets`:
+    /// if the reaper has already failed due to a GPU fault, the fault is counted immediately
+    /// instead of stranding the ticket in the queue.
     pub(crate) fn record_diag_psb_uma_ticket(&self, ticket: u64) {
         if ticket == 0 {
             return;
+        }
+        let fault_now = {
+            let mut guard = self
+                .diag_psb_uma_tickets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if self.failed.load(Ordering::Acquire) {
+                self.diag_psb_uma_failed_gpu_fault.load(Ordering::Acquire)
+            } else {
+                guard.push_back(ticket);
+                self.diag_psb_uma_has_tickets.store(true, Ordering::Release);
+                false
+            }
+        };
+        if fault_now {
+            crate::trace::record_diag_psb_uma_gpu_fault();
+        }
+    }
+
+    /// Remove a previously recorded `ticket` after `HostGpu::submit` returns an error.
+    ///
+    /// Returns `true` only if `ticket` was still pending (neither retired by fence completion nor
+    /// already consumed by [`Self::mark_failed_with_reason`]), preventing both under- and
+    /// double-counting across submit/reaper races.
+    pub(crate) fn remove_diag_psb_uma_ticket(&self, ticket: u64) -> bool {
+        if ticket == 0 {
+            return false;
         }
         let mut guard = self
             .diag_psb_uma_tickets
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        guard.push_back(ticket);
-        self.diag_psb_uma_has_tickets.store(true, Ordering::Release);
+        let Some(pos) = guard.iter().position(|&t| t == ticket) else {
+            return false;
+        };
+        guard.remove(pos);
+        self.diag_psb_uma_has_tickets
+            .store(!guard.is_empty(), Ordering::Release);
+        true
     }
 
     fn retire_diag_psb_uma_tickets_up_to(&self, completed: u64) {
@@ -423,20 +465,63 @@ impl ScratchBufferReaper {
             .store(!guard.is_empty(), Ordering::Release);
     }
 
-    pub(super) fn mark_failed_with_reason(&self, is_gpu_fault: bool) {
-        self.failed.store(true, Ordering::Release);
-        if is_gpu_fault && self.diag_psb_uma_has_tickets.swap(false, Ordering::AcqRel) {
+    /// Mark the reaper failed when the caller already holds `drained_clean.read()` (so `self.fence`
+    /// is known live for re-querying `fence_value`).
+    fn mark_failed_with_reason_while_fence_live(&self, is_gpu_fault: bool) {
+        let count_fault = {
             let mut guard = self
                 .diag_psb_uma_tickets
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let has_uncompleted = !guard.is_empty();
-            guard.clear();
-            drop(guard);
-            if has_uncompleted {
-                crate::trace::record_diag_psb_uma_gpu_fault();
+            self.failed.store(true, Ordering::Release);
+            if !is_gpu_fault {
+                false
+            } else {
+                self.diag_psb_uma_failed_gpu_fault
+                    .store(true, Ordering::Release);
+                if guard.is_empty() {
+                    self.diag_psb_uma_has_tickets
+                        .store(false, Ordering::Release);
+                    false
+                } else {
+                    // Re-query the fence while serialized on `diag_psb_uma_tickets` so tickets
+                    // that actually completed before this failure never inflate gpu_faults.
+                    if let Ok(completed) = self.host.fence_value(self.fence) {
+                        while guard.front().is_some_and(|&t| t <= completed) {
+                            guard.pop_front();
+                        }
+                    }
+                    let has_uncompleted = !guard.is_empty();
+                    guard.clear();
+                    self.diag_psb_uma_has_tickets
+                        .store(false, Ordering::Release);
+                    has_uncompleted
+                }
             }
+        };
+        if count_fault {
+            crate::trace::record_diag_psb_uma_gpu_fault();
         }
+    }
+
+    pub(super) fn mark_failed_with_reason(&self, is_gpu_fault: bool) {
+        let drained_clean = self.drained_clean.read().unwrap_or_else(|p| p.into_inner());
+        if *drained_clean {
+            let mut guard = self
+                .diag_psb_uma_tickets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.failed.store(true, Ordering::Release);
+            if is_gpu_fault {
+                self.diag_psb_uma_failed_gpu_fault
+                    .store(true, Ordering::Release);
+            }
+            guard.clear();
+            self.diag_psb_uma_has_tickets
+                .store(false, Ordering::Release);
+            return;
+        }
+        self.mark_failed_with_reason_while_fence_live(is_gpu_fault);
     }
 
     pub(crate) fn record_submitted(&self, ticket: u64) {
@@ -472,7 +557,7 @@ impl ScratchBufferReaper {
                 Ok(completed >= ticket)
             }
             Err(err) => {
-                self.mark_failed_with_reason(matches!(err, GpuError::DeviceLost));
+                self.mark_failed_with_reason_while_fence_live(matches!(err, GpuError::DeviceLost));
                 Err(())
             }
         }
@@ -508,11 +593,11 @@ impl ScratchBufferReaper {
                 Ok(())
             }
             ShutdownWaitOutcome::TimedOut => {
-                self.mark_failed_with_reason(false);
+                self.mark_failed_with_reason_while_fence_live(false);
                 Err(())
             }
             ShutdownWaitOutcome::Error(err) => {
-                self.mark_failed_with_reason(matches!(err, GpuError::DeviceLost));
+                self.mark_failed_with_reason_while_fence_live(matches!(err, GpuError::DeviceLost));
                 Err(())
             }
         }
@@ -576,7 +661,9 @@ impl ScratchBufferReaper {
         }
         match self.host.fence_value(self.fence) {
             Ok(completed) => self.reap_up_to_locked(completed),
-            Err(err) => self.mark_failed_with_reason(matches!(err, GpuError::DeviceLost)),
+            Err(err) => {
+                self.mark_failed_with_reason_while_fence_live(matches!(err, GpuError::DeviceLost))
+            }
         }
     }
 
@@ -615,7 +702,9 @@ impl ScratchBufferReaper {
                 }
                 self.reap_up_to_locked(completed);
             }
-            Err(err) => self.mark_failed_with_reason(matches!(err, GpuError::DeviceLost)),
+            Err(err) => {
+                self.mark_failed_with_reason_while_fence_live(matches!(err, GpuError::DeviceLost))
+            }
         }
     }
 
@@ -640,7 +729,7 @@ impl ScratchBufferReaper {
                 Ok(())
             }
             Err(e) => {
-                self.mark_failed_with_reason(matches!(e, GpuError::DeviceLost));
+                self.mark_failed_with_reason_while_fence_live(matches!(e, GpuError::DeviceLost));
                 Err(e)
             }
         }
