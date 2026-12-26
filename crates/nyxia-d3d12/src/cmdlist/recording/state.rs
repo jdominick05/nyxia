@@ -312,8 +312,14 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
             crate::trace::record_diag_psb_uma_admitted();
             crate::trace::record_diag_shadow_admitted();
             if let Some(sa) = sa {
+                let record_per_list = obj.state.rt_control.diag_validate_enabled();
                 for (slab_id, orig_addr, bound_size) in mutating_refs {
-                    sa.record_mutating_subrange(slab_id, orig_addr, bound_size);
+                    if let Some(sub) =
+                        sa.record_and_resolve_mutating_subrange(slab_id, orig_addr, bound_size)
+                        && record_per_list
+                    {
+                        record_subrange_on_list(&mut rec, sub);
+                    }
                 }
             }
             Some(rec)
@@ -408,8 +414,14 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                     rec.diag_psb_uma_admitted_in_list = true;
                     crate::trace::record_diag_psb_uma_admitted();
                     crate::trace::record_diag_shadow_admitted();
+                    let record_per_list = obj.state.rt_control.diag_validate_enabled();
                     for (slab_id, orig_addr, bound_size) in mutating_refs {
-                        sa.record_mutating_subrange(slab_id, orig_addr, bound_size);
+                        if let Some(sub) =
+                            sa.record_and_resolve_mutating_subrange(slab_id, orig_addr, bound_size)
+                            && record_per_list
+                        {
+                            record_subrange_on_list(&mut rec, sub);
+                        }
                     }
                     Some(rec)
                 }
@@ -437,6 +449,27 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 }
             }
         }
+    }
+}
+
+fn record_subrange_on_list(
+    rec: &mut Recording,
+    sub: super::super::shadow_arena::MutatingShadowSubrange,
+) {
+    if rec.recorded_mutating_shadow_subranges.len()
+        >= super::super::shadow_arena::MAX_RECORDED_MUTATING_SHADOW_SUBRANGES
+    {
+        return;
+    }
+    let exists = rec.recorded_mutating_shadow_subranges.iter().any(|r| {
+        r.slab_id == sub.slab_id
+            && r.chunk_buffer_id == sub.chunk_buffer_id
+            && r.slab_offset == sub.slab_offset
+            && r.chunk_offset == sub.chunk_offset
+            && r.len == sub.len
+    });
+    if !exists {
+        rec.recorded_mutating_shadow_subranges.push(sub);
     }
 }
 

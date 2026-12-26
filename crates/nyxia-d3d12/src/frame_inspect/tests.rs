@@ -623,6 +623,7 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
         descriptor_slot_samples: Vec::new(),
         buffer_samples: Vec::new(),
         rt_timestamps: None,
+        bvh_validation: None,
     };
     let json = serialize_report_json(&report);
     assert!(json.contains("\"pso_draws\":[]"));
@@ -2322,6 +2323,7 @@ fn guarded_psb_skip_event_json_and_table_buffer_scan_are_redacted_and_bounded() 
         descriptor_slot_samples: Vec::new(),
         buffer_samples: Vec::new(),
         rt_timestamps: None,
+        bvh_validation: None,
     };
     let json = serialize_report_json(&report);
     assert!(json.contains("\"schema_version\": 1"));
@@ -3106,6 +3108,7 @@ fn report_with(
         descriptor_slot_samples: Vec::new(),
         buffer_samples: Vec::new(),
         rt_timestamps: None,
+        bvh_validation: None,
     }
 }
 
@@ -5165,6 +5168,7 @@ fn compute_pso_hash_emitted_on_dispatch_and_indirect_and_omitted_when_absent_or_
         descriptor_slot_samples: Vec::new(),
         buffer_samples: Vec::new(),
         rt_timestamps: None,
+        bvh_validation: None,
     };
     let json = serialize_report_json(&report);
     assert!(json.contains("\"schema_version\": 1"));
@@ -5610,4 +5614,56 @@ fn compute_boundary_injection_restores_unordered_access_and_binds_pass_ordinals(
     );
     let _ = std::fs::remove_dir_all(&dir);
     registries().clear_host(hkey);
+}
+
+#[test]
+fn frame_inspect_bvh_validation_json_omitted_and_emitted() {
+    let mut report = FrameInspectReport {
+        start_frame: 1,
+        end_frame: 1,
+        truncated: false,
+        bytes_used: 0,
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets_limit: 0,
+        png_exports_written: 0,
+        skip_deltas: SkipCounterDeltas::default(),
+        skip_events: Vec::new(),
+        passes: Vec::new(),
+        graph: Vec::new(),
+        targets: Vec::new(),
+        pass_boundary_samples: Vec::new(),
+        descriptor_slot_samples: Vec::new(),
+        buffer_samples: Vec::new(),
+        rt_timestamps: None,
+        bvh_validation: None,
+    };
+
+    // Absent by default when disabled.
+    let base_json = serialize_report_json(&report);
+    assert!(!base_json.contains("\"bvh_validation\""));
+    assert!(!base_json.contains("\"rt_timestamps\""));
+
+    // Emitted cleanly alone.
+    report.bvh_validation = Some(crate::rt_control::BvhValidationSnapshot {
+        subranges_checked: 2,
+        subranges_unchecked: 1,
+        mutated_bytes: 128,
+        populated_granules: 3,
+        nonzero_after_bytes: 96,
+        box16_child_ptrs: 4,
+        box32_child_ptrs: 2,
+        tri_child_ptrs: 5,
+        valid_child_ptrs: 10,
+        invalid_child_ptrs: 1,
+    });
+    let only_bvh = serialize_report_json(&report);
+    assert!(only_bvh.contains("\"bvh_validation\": {\"subranges_checked\":2,\"subranges_unchecked\":1,\"mutated_bytes\":128,\"populated_granules\":3,\"nonzero_after_bytes\":96,\"box16_child_ptrs\":4,\"box32_child_ptrs\":2,\"tri_child_ptrs\":5,\"valid_child_ptrs\":10,\"invalid_child_ptrs\":1}"));
+    assert!(only_bvh.contains("],\n  \"bvh_validation\": {"));
+
+    // Emitted cleanly alongside `rt_timestamps` with a valid JSON comma separator.
+    report.rt_timestamps = Some(crate::rt_control::RtTimestampsSnapshot::default());
+    let both = serialize_report_json(&report);
+    assert!(both.contains("\"rt_timestamps\": {"));
+    assert!(both.contains("},\n  \"bvh_validation\": {"));
+    assert!(both.ends_with("}\n}\n"));
 }

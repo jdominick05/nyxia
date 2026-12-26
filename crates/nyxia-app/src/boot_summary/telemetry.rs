@@ -369,6 +369,63 @@ impl RtTimestampsSummary {
     }
 }
 
+/// Opt-in bounded BVH shadow-subrange validation summary (`NYXIA_RT_DIAG_VALIDATE=1`, `#1016`).
+///
+/// First-64KiB granule occupancy and pointer sanity summary over mutated shadow subranges using
+/// `gfx10_spv::BvhSpec::rdna2_public_spec()` (tags `6`/`7` count as invalid; `empty_child` is
+/// neither valid nor invalid; no undocumented header layout assumptions).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BvhValidationSummary {
+    /// Bounded shadow subranges successfully read back (pre + post) and validated.
+    #[serde(default)]
+    pub(crate) subranges_checked: u64,
+    /// Bounded shadow subranges whose readback failed cleanly without failing submission.
+    #[serde(default)]
+    pub(crate) subranges_unchecked: u64,
+    /// Bytes differing between pre- and post-submission readbacks.
+    #[serde(default)]
+    pub(crate) mutated_bytes: u64,
+    /// Non-zero 64-byte granules observed in post-submission readbacks.
+    #[serde(default)]
+    pub(crate) populated_granules: u64,
+    /// Non-zero bytes observed across post-submission readbacks.
+    #[serde(default)]
+    pub(crate) nonzero_after_bytes: u64,
+    /// Child pointers decoded with `box16` tag (`4`).
+    #[serde(default)]
+    pub(crate) box16_child_ptrs: u64,
+    /// Child pointers decoded with `box32` tag (`5`).
+    #[serde(default)]
+    pub(crate) box32_child_ptrs: u64,
+    /// Child pointers decoded with `triangle` tags (`0..=3`).
+    #[serde(default)]
+    pub(crate) tri_child_ptrs: u64,
+    /// Valid in-bounds child pointers with known tags (`0..=5`).
+    #[serde(default)]
+    pub(crate) valid_child_ptrs: u64,
+    /// Invalid child pointers (out-of-bounds, overflow, or tags `6`/`7`).
+    #[serde(default)]
+    pub(crate) invalid_child_ptrs: u64,
+}
+
+impl BvhValidationSummary {
+    /// Construct a JSON-serializable summary from [`nyxia_d3d12::BvhValidationSnapshot`].
+    pub(crate) fn from_snapshot(snap: &nyxia_d3d12::BvhValidationSnapshot) -> Self {
+        Self {
+            subranges_checked: snap.subranges_checked,
+            subranges_unchecked: snap.subranges_unchecked,
+            mutated_bytes: snap.mutated_bytes,
+            populated_granules: snap.populated_granules,
+            nonzero_after_bytes: snap.nonzero_after_bytes,
+            box16_child_ptrs: snap.box16_child_ptrs,
+            box32_child_ptrs: snap.box32_child_ptrs,
+            tri_child_ptrs: snap.tri_child_ptrs,
+            valid_child_ptrs: snap.valid_child_ptrs,
+            invalid_child_ptrs: snap.invalid_child_ptrs,
+        }
+    }
+}
+
 /// Privacy-safe summary of persistent SPIR-V `ShaderCache` loading, runtime hits/misses, and save.
 ///
 /// Intentionally contains no host file paths.

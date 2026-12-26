@@ -108,6 +108,8 @@ pub(super) struct ActiveCapture {
     /// Optional RAII guard for the per-capture RT GPU timestamp delta window (`#937`),
     /// armed by [`ActiveCapture::begin_rt_timestamps_capture`] in `MachineAction::Start`.
     pub(super) rt_timestamps_guard: Option<crate::rt_control::RtTimestampCaptureGuard>,
+    /// Optional baseline guard for the per-capture BVH shadow-subrange validation delta (`#1016`).
+    pub(super) bvh_validation_guard: Option<crate::rt_control::BvhValidationCaptureGuard>,
 }
 
 impl ActiveCapture {
@@ -133,6 +135,7 @@ impl ActiveCapture {
             indirect_captures_total: 0,
             pending_indirect_captures: Vec::new(),
             rt_timestamps_guard: None,
+            bvh_validation_guard: None,
         }
     }
 
@@ -140,6 +143,12 @@ impl ActiveCapture {
     /// `frame_inspect` capture started at `MachineAction::Start`.
     pub(super) fn begin_rt_timestamps_capture(&mut self) {
         self.rt_timestamps_guard = Some(crate::rt_control::RtTimestampCaptureGuard::begin());
+    }
+
+    /// Arm the process-global per-capture BVH validation baseline (`#1016`) for a live
+    /// `frame_inspect` capture started at `MachineAction::Start`.
+    pub(super) fn begin_bvh_validation_capture(&mut self) {
+        self.bvh_validation_guard = Some(crate::rt_control::BvhValidationCaptureGuard::begin());
     }
 
     pub(super) fn set_watches(&mut self, config: &FrameInspectConfig) {

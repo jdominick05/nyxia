@@ -161,6 +161,7 @@ fn rt_stage_gate_and_allow_deny_precedence() {
         allow_pso: Some(vec!["aaaa".to_string(), "bbbb".to_string()]),
         deny_pso: vec!["bbbb44".to_string()],
         timestamps_enabled: false,
+        diag_validate_enabled: false,
     };
     assert_eq!(
         cfg_filter.evaluate_va_compute(false, Some(builder_digest)),
@@ -209,9 +210,24 @@ fn rt_control_state_override_updates_fast_atomics() {
         allow_pso: None,
         deny_pso: Vec::new(),
         timestamps_enabled: true,
+        diag_validate_enabled: false,
     });
     assert!(state.is_gate_active());
     assert!(state.timestamps_enabled());
+    assert!(!state.diag_validate_enabled());
+
+    state.set_diag_validate_enabled(true);
+    assert!(state.diag_validate_enabled());
+    state.set_config(RtControlConfig {
+        stage: RtStage::All,
+        allow_pso: None,
+        deny_pso: Vec::new(),
+        timestamps_enabled: false,
+        diag_validate_enabled: true,
+    });
+    assert!(!state.is_gate_active());
+    assert!(!state.timestamps_enabled());
+    assert!(state.diag_validate_enabled());
 }
 
 /// Custom `HostGpu` wrapper around `MockHost` enabling timestamp queries with deterministic
@@ -1302,4 +1318,813 @@ fn rt_timestamps_histogram_percentiles_are_accurate_and_monotonic() {
     let overflow_snap = collector.snapshot();
     assert!(overflow_snap.builder_p99_us.is_finite());
     assert!(overflow_snap.builder_p99_us > 0.0);
+}
+
+#[test]
+fn parse_rt_diag_validate_enabled_variants_and_fail_closed() {
+    assert!(!parse_rt_diag_validate_enabled(None));
+    assert!(!parse_rt_diag_validate_enabled(Some("")));
+    assert!(!parse_rt_diag_validate_enabled(Some("   ")));
+    assert!(!parse_rt_diag_validate_enabled(Some("0")));
+    assert!(!parse_rt_diag_validate_enabled(Some("false")));
+    assert!(!parse_rt_diag_validate_enabled(Some("off")));
+    assert!(!parse_rt_diag_validate_enabled(Some("invalid")));
+    assert!(!parse_rt_diag_validate_enabled(Some("2")));
+    assert!(parse_rt_diag_validate_enabled(Some("1")));
+    assert!(parse_rt_diag_validate_enabled(Some("true")));
+    assert!(parse_rt_diag_validate_enabled(Some("TRUE")));
+    assert!(parse_rt_diag_validate_enabled(Some("yes")));
+    assert!(parse_rt_diag_validate_enabled(Some(" on ")));
+
+    let cfg = RtControlConfig::from_lookup(|k| match k {
+        RT_DIAG_VALIDATE_ENV => Some("1".to_string()),
+        _ => None,
+    });
+    assert!(cfg.diag_validate_enabled);
+    assert!(!cfg.timestamps_enabled);
+}
+
+/// Custom `HostGpu` wrapper around `MockHost` backing buffers with real byte storage so
+/// `copy_buffer` executes deterministically on `submit`, synthetic GPU mutations can be injected
+/// on `dispatch`, and readback failures can be triggered on demand.
+struct BvhValidateTestHost {
+    inner: MockHost,
+    storage: Mutex<HashMap<BufferId, Vec<u8>>>,
+    pending_copies: Mutex<HashMap<CommandListId, Vec<gantry_host_api::command::BufferCopy>>>,
+    pending_dispatches: Mutex<HashMap<CommandListId, usize>>,
+    on_dispatch_write: Mutex<Option<(BufferId, usize, Vec<u8>)>>,
+    copy_buffer_calls: AtomicUsize,
+    staging_buffers_created: AtomicUsize,
+    fence_values: Mutex<HashMap<FenceId, u64>>,
+    fail_copy_readback: AtomicBool,
+    fail_dispatch_submit: AtomicBool,
+}
+
+impl BvhValidateTestHost {
+    fn new() -> Self {
+        Self {
+            inner: MockHost::new(),
+            storage: Mutex::new(HashMap::new()),
+            pending_copies: Mutex::new(HashMap::new()),
+            pending_dispatches: Mutex::new(HashMap::new()),
+            on_dispatch_write: Mutex::new(None),
+            copy_buffer_calls: AtomicUsize::new(0),
+            staging_buffers_created: AtomicUsize::new(0),
+            fence_values: Mutex::new(HashMap::new()),
+            fail_copy_readback: AtomicBool::new(false),
+            fail_dispatch_submit: AtomicBool::new(false),
+        }
+    }
+
+    fn set_buffer_bytes(&self, id: BufferId, offset: usize, bytes: &[u8]) {
+        let mut storage = self.storage.lock().unwrap();
+        let buf = storage.entry(id).or_default();
+        if buf.len() < offset + bytes.len() {
+            buf.resize(offset + bytes.len(), 0);
+        }
+        buf[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn get_buffer_bytes(&self, id: BufferId, offset: usize, len: usize) -> Vec<u8> {
+        let storage = self.storage.lock().unwrap();
+        let buf = storage.get(&id).expect("backing buffer");
+        buf[offset..offset + len].to_vec()
+    }
+}
+
+impl HostGpu for BvhValidateTestHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &Features {
+        self.inner.features()
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        if desc.memory == MemoryClass::Readback {
+            if self.fail_copy_readback.load(Ordering::Acquire) {
+                return Err(GpuError::OutOfMemory);
+            }
+            self.staging_buffers_created.fetch_add(1, Ordering::Relaxed);
+        }
+        let id = self.inner.create_buffer(desc)?;
+        self.storage
+            .lock()
+            .unwrap()
+            .insert(id, vec![0u8; desc.size as usize]);
+        Ok(id)
+    }
+    fn destroy_buffer(&self, id: BufferId) {
+        self.storage.lock().unwrap().remove(&id);
+        self.inner.destroy_buffer(id);
+    }
+    fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(id)
+    }
+    fn buffer_address(&self, id: BufferId) -> GpuResult<GpuAddress> {
+        self.inner.buffer_address(id)
+    }
+    fn map_buffer(&self, id: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        self.inner.map_buffer(id, offset, size)
+    }
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, id: TextureId) {
+        self.inner.destroy_texture(id);
+    }
+    fn texture_desc(&self, id: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(id)
+    }
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, id: TextureViewId) {
+        self.inner.destroy_texture_view(id);
+    }
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, id: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(id);
+    }
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first_slot: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first_slot, descriptors)
+    }
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, id: RootSignatureId) {
+        self.inner.destroy_root_signature(id);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(id);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(id);
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, id: CommandListId) {
+        self.pending_copies.lock().unwrap().remove(&id);
+        self.pending_dispatches.lock().unwrap().remove(&id);
+        self.inner.destroy_command_list(id);
+    }
+    fn reset_command_list(&self, id: CommandListId) -> GpuResult<()> {
+        self.pending_copies.lock().unwrap().remove(&id);
+        self.pending_dispatches.lock().unwrap().remove(&id);
+        self.inner.reset_command_list(id)
+    }
+    fn begin_command_list(&self, id: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(id)
+    }
+    fn end_command_list(&self, id: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(id)
+    }
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn global_barriers(&self, list: CommandListId, barriers: &[GlobalBarrier]) -> GpuResult<()> {
+        self.inner.global_barriers(list, barriers)
+    }
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.copy_buffer_calls.fetch_add(1, Ordering::Relaxed);
+        self.pending_copies
+            .lock()
+            .unwrap()
+            .entry(list)
+            .or_default()
+            .push(*copy);
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn fill_buffer(&self, list: CommandListId, fill: &BufferFill) -> GpuResult<()> {
+        self.inner.fill_buffer(list, fill)
+    }
+    fn clear_color_texture(
+        &self,
+        list: CommandListId,
+        texture: TextureId,
+        subresource: SubresourceRange,
+        color: ClearColor,
+    ) -> GpuResult<()> {
+        self.inner
+            .clear_color_texture(list, texture, subresource, color)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn resolve_texture(&self, list: CommandListId, resolve: &TextureResolve) -> GpuResult<()> {
+        self.inner.resolve_texture(list, resolve)
+    }
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_descriptor_heaps(
+        &self,
+        list: CommandListId,
+        heaps: &[DescriptorHeapId],
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_heaps(list, heaps)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+    fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        *self
+            .pending_dispatches
+            .lock()
+            .unwrap()
+            .entry(list)
+            .or_default() += 1;
+        self.inner.dispatch(list, args)
+    }
+    fn draw_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.inner.draw_indirect(list, args)
+    }
+    fn draw_indexed_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.inner.draw_indexed_indirect(list, args)
+    }
+    fn dispatch_indirect(&self, list: CommandListId, address: GpuAddress) -> GpuResult<()> {
+        self.inner.dispatch_indirect(list, address)
+    }
+    fn create_query_heap(&self, desc: &QueryHeapDesc) -> GpuResult<QueryHeapId> {
+        self.inner.create_query_heap(desc)
+    }
+    fn destroy_query_heap(&self, heap: QueryHeapId) {
+        self.inner.destroy_query_heap(heap);
+    }
+    fn reset_queries(&self, list: CommandListId, range: QueryRange) -> GpuResult<()> {
+        self.inner.reset_queries(list, range)
+    }
+    fn write_timestamp(&self, list: CommandListId, heap: QueryHeapId, index: u32) -> GpuResult<()> {
+        self.inner.write_timestamp(list, heap, index)
+    }
+    fn resolve_queries(
+        &self,
+        list: CommandListId,
+        range: QueryRange,
+        destination: GpuAddress,
+    ) -> GpuResult<()> {
+        self.inner.resolve_queries(list, range, destination)
+    }
+    fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+        let f = self.inner.create_fence(initial)?;
+        self.fence_values.lock().unwrap().insert(f, initial);
+        Ok(f)
+    }
+    fn destroy_fence(&self, id: FenceId) {
+        self.fence_values.lock().unwrap().remove(&id);
+        self.inner.destroy_fence(id);
+    }
+    fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+        Ok(self
+            .fence_values
+            .lock()
+            .unwrap()
+            .get(&id)
+            .copied()
+            .unwrap_or(0))
+    }
+    fn wait_fence(&self, id: FenceId, value: u64, _timeout_ns: Option<u64>) -> GpuResult<()> {
+        if self.fence_value(id)? >= value {
+            Ok(())
+        } else {
+            Err(GpuError::Timeout)
+        }
+    }
+    fn submit(&self, submit: &SubmitDesc<'_>) -> GpuResult<()> {
+        if self.fail_dispatch_submit.load(Ordering::Acquire)
+            && submit.command_lists.iter().any(|cmd| {
+                self.pending_dispatches
+                    .lock()
+                    .unwrap()
+                    .get(cmd)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+            })
+        {
+            return Err(GpuError::DeviceLost);
+        }
+        self.inner.submit(submit)?;
+        for &cmd in submit.command_lists {
+            let copies = self
+                .pending_copies
+                .lock()
+                .unwrap()
+                .get(&cmd)
+                .cloned()
+                .unwrap_or_default();
+            for c in copies {
+                let bytes = {
+                    let storage = self.storage.lock().unwrap();
+                    let src = storage.get(&c.src.buffer).expect("copy src");
+                    src[c.src.offset as usize..(c.src.offset + c.src.size) as usize].to_vec()
+                };
+                if let Ok(desc) = self.inner.buffer_desc(c.dst_buffer)
+                    && desc.memory == MemoryClass::Readback
+                {
+                    if let Ok(mut mapped) =
+                        self.inner
+                            .map_buffer(c.dst_buffer, c.dst_offset, c.src.size)
+                    {
+                        let _ = mapped.write(0, &bytes);
+                        self.inner.unmap_buffer(mapped);
+                    }
+                }
+                let mut storage = self.storage.lock().unwrap();
+                let dst = storage.get_mut(&c.dst_buffer).expect("copy dst");
+                dst[c.dst_offset as usize..c.dst_offset as usize + bytes.len()]
+                    .copy_from_slice(&bytes);
+            }
+            let dispatches = self
+                .pending_dispatches
+                .lock()
+                .unwrap()
+                .get(&cmd)
+                .copied()
+                .unwrap_or(0);
+            if dispatches > 0
+                && let Some((buf_id, offset, ref bytes)) = *self.on_dispatch_write.lock().unwrap()
+            {
+                let mut storage = self.storage.lock().unwrap();
+                if let Some(dst) = storage.get_mut(&buf_id) {
+                    dst[offset..offset + bytes.len()].copy_from_slice(bytes);
+                }
+            }
+        }
+        if let Some(sig) = submit.signal {
+            self.fence_values
+                .lock()
+                .unwrap()
+                .insert(sig.fence, sig.value);
+        }
+        Ok(())
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, id: SwapchainId) {
+        self.inner.destroy_swapchain(id);
+    }
+    fn swapchain_info(&self, id: SwapchainId) -> GpuResult<SwapchainInfo> {
+        self.inner.swapchain_info(id)
+    }
+    fn resize_swapchain(
+        &self,
+        id: SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<SwapchainInfo> {
+        self.inner.resize_swapchain(id, width, height)
+    }
+    fn acquire_next_image(
+        &self,
+        id: SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<AcquiredImage> {
+        self.inner.acquire_next_image(id, timeout_ns)
+    }
+    fn present(&self, id: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        self.inner.present(id, image)
+    }
+}
+
+#[test]
+fn bvh_validate_shadow_arena_disabled_zero_cost_and_enabled_end_to_end() {
+    use crate::cmdlist::shadow_arena::ShadowArenaOwner;
+    use crate::cmdlist::{
+        UmaAutoImporter, new_xbox_command_list_with_uma_allocator_reaper_and_timeline,
+    };
+    use crate::host_handle::DeferredHostHandleReaper;
+    use crate::pipeline::new_compute_pipeline_with_root_params_and_meta;
+    use crate::queue::new_command_queue_for_device;
+    use crate::resource::{DeferredBufferReaper, DeviceTimeline, UploadTracker};
+    use crate::root_sig::{RootParamMeta, new_root_signature};
+    use crate::types::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC};
+    use gantry_host_api::resource::BufferUsage;
+    use std::sync::RwLock;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _bvh_guard = super::bvh_validate::GLOBAL_BVH_VALIDATION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    begin_bvh_validation_session();
+
+    let test_host = Arc::new(BvhValidateTestHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&test_host) as Arc<dyn HostGpu>;
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let buf_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let handle_reaper = Arc::new(DeferredHostHandleReaper::new());
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig::default()));
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    let shadow_arena = Arc::new(ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&buf_reaper),
+    ));
+
+    let slab_va = 0x7000_0000u64;
+    let slab_size = 4096u64;
+    let slab_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                slab_size,
+                BufferUsage {
+                    shader_read: true,
+                    unordered_access: true,
+                    constant: true,
+                    copy_source: true,
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .unwrap();
+    let initial_slab = vec![0x5Au8; slab_size as usize];
+    test_host.set_buffer_bytes(slab_buf, 0, &initial_slab);
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+
+    let rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(&[
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ]))
+        .unwrap();
+    let root_params = vec![RootParamMeta::Uav {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    let rs = new_root_signature(Arc::clone(&host), rs_id, root_params.clone(), Vec::new());
+    let spirv: [u32; 5] = [0x0723_0203, 0x0001_0500, 0, 1, 0];
+    let pso_id = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&spirv), "main"),
+        ))
+        .unwrap();
+    let mut meta = ComputeSpirvMeta::default();
+    meta.uses_unguarded_psb_bitcast = false;
+    meta.uses_guarded_mutating_psb_bitcast = true;
+    meta.mutating_root_param_mask = 1u64;
+    meta.mutating_unknown_root = false;
+    let pso = new_compute_pipeline_with_root_params_and_meta(
+        Arc::clone(&host),
+        pso_id,
+        root_params,
+        meta,
+    );
+
+    let make_cl = || {
+        let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+            Arc::clone(&host),
+            Arc::clone(&descriptors),
+            Arc::clone(&buffer_addrs),
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(Arc::new(UmaAutoImporter::new(
+                Arc::clone(&host),
+                Arc::clone(&buffer_addrs),
+                None,
+                None,
+                true,
+            ))),
+            None,
+            Arc::clone(&handle_reaper),
+            Some(Arc::clone(&timeline)),
+            None,
+            Arc::clone(&rt_control),
+            None,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        cl.state.set_shadow_arena(Arc::clone(&shadow_arena));
+        unsafe {
+            let xvt = &*(cl.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+            (xvt.set_compute_root_signature)(cl.as_void_ptr(), rs.as_void_ptr());
+            (xvt.set_pipeline_state)(cl.as_void_ptr(), pso.as_void_ptr());
+        }
+        cl
+    };
+
+    let q = new_command_queue_for_device(
+        Arc::clone(&host),
+        Arc::new(UploadTracker::with_dirty_page_tracker(None)),
+        Arc::clone(&descriptors),
+        D3D12_COMMAND_QUEUE_DESC::default(),
+        crate::device::DeviceOrigin::Xbox,
+        None,
+        Some(Arc::clone(&buffer_addrs)),
+        None,
+    );
+
+    // 1. Disabled mode (`diag_validate_enabled == false`): ZERO staging buffers, ZERO extra copies.
+    let cl0 = make_cl();
+    unsafe {
+        let xvt = &*(cl0.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.set_compute_root_unordered_access_view)(cl0.as_void_ptr(), 0, slab_va + 512);
+        (xvt.dispatch)(cl0.as_void_ptr(), 1, 1, 1);
+        assert_eq!((xvt.close)(cl0.as_void_ptr()), S_OK);
+        let ptrs = [cl0.as_void_ptr()];
+        ((*q.vtbl).execute_command_lists)(q.as_void_ptr(), 1, ptrs.as_ptr());
+    }
+    assert_eq!(test_host.staging_buffers_created.load(Ordering::Relaxed), 0);
+    // Exactly 1 copy_buffer for the one-time shadow creation fill, zero for readbacks.
+    assert_eq!(test_host.copy_buffer_calls.load(Ordering::Relaxed), 1);
+    assert!(rt_control.bvh_validation_snapshot().is_empty());
+    assert!(snapshot_global_bvh_validation().is_empty());
+
+    // 2. Enabled mode (`diag_validate_enabled == true`): mutating dispatch writes a valid BVH
+    //    into the shadow buffer at offset 512 (without touching host slab or overwriting shadow).
+    let shadow_entry = shadow_arena.get(slab_buf).expect("shadow exists");
+    let shadow_buf = shadow_entry.chunks[0].buffer_id;
+    let mut bvh = vec![0u8; 320];
+    let put = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    put(&mut bvh, 0, (1u32 << 3) | 4); // box16 @ granule 1 (offset 64)
+    put(&mut bvh, 4, (2u32 << 3) | 5); // box32 @ granule 2 (offset 128, 128 B)
+    put(&mut bvh, 8, u32::MAX);
+    put(&mut bvh, 12, u32::MAX);
+    put(&mut bvh, 64, (4u32 << 3) | 0); // tri @ granule 4 (offset 256)
+    put(&mut bvh, 68, (4u32 << 3) | 1); // tri @ granule 4 (offset 256)
+    put(&mut bvh, 72, u32::MAX);
+    put(&mut bvh, 76, u32::MAX);
+    put(&mut bvh, 128, u32::MAX);
+    put(&mut bvh, 132, u32::MAX);
+    put(&mut bvh, 136, u32::MAX);
+    put(&mut bvh, 140, u32::MAX);
+    put(&mut bvh, 256, 0x3F80_0000);
+    *test_host.on_dispatch_write.lock().unwrap() = Some((shadow_buf, 512, bvh));
+
+    rt_control.set_diag_validate_enabled(true);
+    let cl1 = make_cl();
+    unsafe {
+        let xvt = &*(cl1.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.set_compute_root_unordered_access_view)(cl1.as_void_ptr(), 0, slab_va + 512);
+        (xvt.dispatch)(cl1.as_void_ptr(), 1, 1, 1);
+        assert_eq!((xvt.close)(cl1.as_void_ptr()), S_OK);
+        let ptrs = [cl1.as_void_ptr()];
+        ((*q.vtbl).execute_command_lists)(q.as_void_ptr(), 1, ptrs.as_ptr());
+    }
+    assert!(test_host.staging_buffers_created.load(Ordering::Relaxed) >= 2);
+    // Original host slab must remain completely untouched.
+    assert_eq!(
+        test_host.get_buffer_bytes(slab_buf, 0, slab_size as usize),
+        initial_slab
+    );
+    // Shadow buffer must retain the written BVH nodes.
+    assert_eq!(
+        test_host.get_buffer_bytes(shadow_buf, 512, 4),
+        (12u32).to_le_bytes()
+    );
+
+    let snap = rt_control.bvh_validation_snapshot();
+    assert_eq!(snap.subranges_checked, 1);
+    assert_eq!(snap.subranges_unchecked, 0);
+    assert!(snap.mutated_bytes > 0);
+    assert!(snap.populated_granules > 0);
+    assert_eq!(snap.box16_child_ptrs, 1);
+    assert_eq!(snap.box32_child_ptrs, 1);
+    assert_eq!(snap.tri_child_ptrs, 2);
+    assert_eq!(snap.valid_child_ptrs, 4);
+    assert_eq!(snap.invalid_child_ptrs, 0);
+    assert_eq!(snapshot_global_bvh_validation(), snap);
+
+    // 3. Readback failure increments `subranges_unchecked` cleanly without failing submission.
+    test_host.fail_copy_readback.store(true, Ordering::Release);
+    *test_host.on_dispatch_write.lock().unwrap() = None;
+    let cl2 = make_cl();
+    unsafe {
+        let xvt = &*(cl2.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.set_compute_root_unordered_access_view)(cl2.as_void_ptr(), 0, slab_va + 512);
+        (xvt.dispatch)(cl2.as_void_ptr(), 1, 1, 1);
+        assert_eq!((xvt.close)(cl2.as_void_ptr()), S_OK);
+        let ptrs = [cl2.as_void_ptr()];
+        ((*q.vtbl).execute_command_lists)(q.as_void_ptr(), 1, ptrs.as_ptr());
+    }
+    let after_fail = rt_control.bvh_validation_snapshot();
+    assert_eq!(after_fail.subranges_checked, 1);
+    assert_eq!(after_fail.subranges_unchecked, 1);
+
+    // 4. Per-batch scoping regression test:
+    //    - Batch A (`slab_va + 512`) was already submitted above (arena list holds A).
+    //    - Keep an OPEN unsubmitted command list recording subrange C (`slab_va + 2048`).
+    //    - Submit Batch B (`slab_va + 1024`).
+    //    - Verify Batch B checks strictly 1 subrange (B only: neither recounting A nor C!).
+    test_host.fail_copy_readback.store(false, Ordering::Release);
+    let cl_unsubmitted = make_cl();
+    unsafe {
+        let xvt =
+            &*(cl_unsubmitted.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.set_compute_root_unordered_access_view)(
+            cl_unsubmitted.as_void_ptr(),
+            0,
+            slab_va + 2048,
+        );
+        (xvt.dispatch)(cl_unsubmitted.as_void_ptr(), 1, 1, 1);
+        // Intentionally left open & unsubmitted.
+    }
+    let cl_batch_b = make_cl();
+    let mut bvh_b = vec![0u8; 64];
+    put(&mut bvh_b, 0, u32::MAX);
+    put(&mut bvh_b, 4, u32::MAX);
+    put(&mut bvh_b, 8, u32::MAX);
+    put(&mut bvh_b, 12, u32::MAX);
+    *test_host.on_dispatch_write.lock().unwrap() = Some((shadow_buf, 1024, bvh_b));
+    unsafe {
+        let xvt = &*(cl_batch_b.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.set_compute_root_unordered_access_view)(cl_batch_b.as_void_ptr(), 0, slab_va + 1024);
+        (xvt.dispatch)(cl_batch_b.as_void_ptr(), 1, 1, 1);
+        assert_eq!((xvt.close)(cl_batch_b.as_void_ptr()), S_OK);
+        let ptrs = [cl_batch_b.as_void_ptr()];
+        ((*q.vtbl).execute_command_lists)(q.as_void_ptr(), 1, ptrs.as_ptr());
+    }
+    let after_batch_b = rt_control.bvh_validation_snapshot();
+    // Exactly +1 checked subrange (B only), NOT +3 (A, B, C)!
+    assert_eq!(after_batch_b.subranges_checked, 2);
+    assert_eq!(after_batch_b.subranges_unchecked, 1);
+
+    // 5. Non-shadow batch performs ZERO validation staging readbacks and changes no counters.
+    let staging_before_empty = test_host.staging_buffers_created.load(Ordering::Relaxed);
+    let cl_empty = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        None,
+        None,
+        Arc::clone(&handle_reaper),
+        Some(Arc::clone(&timeline)),
+        None,
+        Arc::clone(&rt_control),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    cl_empty.state.set_shadow_arena(Arc::clone(&shadow_arena));
+    unsafe {
+        let xvt = &*(cl_empty.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        assert_eq!((xvt.close)(cl_empty.as_void_ptr()), S_OK);
+        let ptrs = [cl_empty.as_void_ptr()];
+        ((*q.vtbl).execute_command_lists)(q.as_void_ptr(), 1, ptrs.as_ptr());
+    }
+    assert_eq!(
+        test_host.staging_buffers_created.load(Ordering::Relaxed),
+        staging_before_empty
+    );
+    assert_eq!(rt_control.bvh_validation_snapshot(), after_batch_b);
+
+    // 6. `submit()` returning `Err(DeviceLost)` increments `subranges_unchecked` cleanly.
+    test_host
+        .fail_dispatch_submit
+        .store(true, Ordering::Release);
+    *test_host.on_dispatch_write.lock().unwrap() = None;
+    let cl_submit_err = make_cl();
+    unsafe {
+        let xvt =
+            &*(cl_submit_err.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.set_compute_root_unordered_access_view)(
+            cl_submit_err.as_void_ptr(),
+            0,
+            slab_va + 1536,
+        );
+        (xvt.dispatch)(cl_submit_err.as_void_ptr(), 1, 1, 1);
+        assert_eq!((xvt.close)(cl_submit_err.as_void_ptr()), S_OK);
+        let ptrs = [cl_submit_err.as_void_ptr()];
+        ((*q.vtbl).execute_command_lists)(q.as_void_ptr(), 1, ptrs.as_ptr());
+    }
+    let after_submit_err = rt_control.bvh_validation_snapshot();
+    assert_eq!(after_submit_err.subranges_checked, 2);
+    assert_eq!(after_submit_err.subranges_unchecked, 2);
+    drop(cl_unsubmitted);
 }
