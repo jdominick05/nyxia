@@ -799,7 +799,7 @@ pub(in super::super) fn maybe_emit_fssm_spv_err_diag(
         return;
     }
     let err_offset = spv_err_offset(err);
-    let op_win = extract_spv_err_op_window(&unpacked.isa, err_offset);
+    let op_win = extract_spv_err_op_window(&unpacked.isa, err_offset, compiled_wave64);
     let err_op_sig = err_op_name_for_sig(op_win.as_ref().map(|w| w.err_op.as_str()));
     let err_str = err.to_string();
     let sanitized_err = sanitize_diag_error_with_cap(&err_str, MAX_FSSM_SPV_ERR_CHARS);
@@ -878,7 +878,11 @@ pub(in super::super) fn maybe_emit_fssm_spv_err_diag(
         let _ = write!(line, " err_op={} err_win=[{}]", win.err_op, win.err_win);
         if phase != "decode" {
             let err_inst = format_inst_operand_summary(&win.center_inst, compiled_wave64);
-            let _ = write!(line, " err_inst={err_inst}");
+            let _ = write!(
+                line,
+                " err_win_ops=[{}] err_inst={err_inst}",
+                win.err_win_ops
+            );
         }
     }
     if let Some(prog) = program

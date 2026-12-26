@@ -18,6 +18,9 @@ pub(super) const MAX_FSSM_SPV_ERR_CHARS: usize = 128;
 /// Maximum character length of `err_inst=...` in `fssm_spv_err_diag`.
 const MAX_FSSM_SPV_ERR_INST_CHARS: usize = 160;
 
+/// Maximum character length of `err_win_ops=[...]` in `fssm_spv_err_diag`.
+pub(in super::super) const MAX_FSSM_SPV_ERR_WIN_OPS_CHARS: usize = 1024;
+
 pub(in super::super) fn stage_label(stage: Option<ShaderStage>) -> &'static str {
     match stage {
         Some(ShaderStage::Vertex) => "vertex",
@@ -322,6 +325,13 @@ pub(super) fn format_diag_operand(op: Operand) -> String {
     }
 }
 
+pub(super) fn format_diag_operand_redacted(op: Operand) -> String {
+    match op {
+        Operand::Literal(_) => "lit".to_string(),
+        other => format_diag_operand(other),
+    }
+}
+
 pub(super) fn truncate_diag_ascii(mut s: String, max_chars: usize) -> String {
     if s.len() <= max_chars {
         return s;
@@ -342,8 +352,8 @@ pub(super) fn truncate_diag_ascii(mut s: String, max_chars: usize) -> String {
 /// Format a bounded, privacy-safe operand summary for a single decoded GFX10 instruction.
 ///
 /// Mirrors the exhaustive `Fields` match in `isa_patch.rs`. Avoids spaces, path
-/// separators, and raw instruction words (only explicit `lit(0x...)` immediate operands
-/// are printed).
+/// separators, raw instruction words, and raw 32-bit literal payloads (non-inline
+/// `Operand::Literal(_)` values are redacted as `lit`).
 pub(in super::super) fn format_inst_operand_summary(
     inst: &gfx10::Instruction,
     wave64: bool,
@@ -357,9 +367,9 @@ pub(in super::super) fn format_inst_operand_summary(
     match inst.fields(wave64) {
         Fields::Sop { dst, src, imm } => {
             if let Some(d) = dst {
-                dsts.push(format_diag_operand(d));
+                dsts.push(format_diag_operand_redacted(d));
             }
-            srcs.extend(src.into_iter().map(format_diag_operand));
+            srcs.extend(src.into_iter().map(format_diag_operand_redacted));
             if let Some(v) = imm {
                 srcs.push(format!("imm(0x{v:04x})"));
             }
@@ -375,38 +385,38 @@ pub(in super::super) fn format_inst_operand_summary(
             ..
         } => {
             if let Some(d) = data {
-                dsts.push(format_diag_operand(d));
+                dsts.push(format_diag_operand_redacted(d));
             }
-            srcs.push(format_diag_operand(base));
-            srcs.push(format_diag_operand(soffset));
+            srcs.push(format_diag_operand_redacted(base));
+            srcs.push(format_diag_operand_redacted(soffset));
             if offset != 0 {
                 srcs.push(format!("off({offset})"));
             }
         }
         Fields::Valu(v) => {
             if let Some(d) = v.dst {
-                dsts.push(format_diag_operand(d));
+                dsts.push(format_diag_operand_redacted(d));
             }
             if let Some(c) = v.carry {
-                dsts.push(format_diag_operand(c));
+                dsts.push(format_diag_operand_redacted(c));
             }
-            srcs.extend(v.src.into_iter().map(format_diag_operand));
+            srcs.extend(v.src.into_iter().map(format_diag_operand_redacted));
         }
         Fields::Vintrp { dst, src, attr } => {
-            dsts.push(format_diag_operand(dst));
-            srcs.push(format_diag_operand(src));
-            srcs.push(format_diag_operand(attr));
+            dsts.push(format_diag_operand_redacted(dst));
+            srcs.push(format_diag_operand_redacted(src));
+            srcs.push(format_diag_operand_redacted(attr));
         }
         Fields::Ds {
             dst, addr, data, ..
         } => {
             if let Some(d) = dst {
-                dsts.push(format_diag_operand(d));
+                dsts.push(format_diag_operand_redacted(d));
             }
             if let Some(a) = addr {
-                srcs.push(format_diag_operand(a));
+                srcs.push(format_diag_operand_redacted(a));
             }
-            srcs.extend(data.into_iter().map(format_diag_operand));
+            srcs.extend(data.into_iter().map(format_diag_operand_redacted));
         }
         Fields::Buffer {
             data,
@@ -416,11 +426,11 @@ pub(in super::super) fn format_inst_operand_summary(
             ..
         } => {
             if let Some(d) = data {
-                dsts.push(format_diag_operand(d));
+                dsts.push(format_diag_operand_redacted(d));
             }
-            srcs.push(format_diag_operand(addr));
-            srcs.push(format_diag_operand(rsrc));
-            srcs.push(format_diag_operand(soffset));
+            srcs.push(format_diag_operand_redacted(addr));
+            srcs.push(format_diag_operand_redacted(rsrc));
+            srcs.push(format_diag_operand_redacted(soffset));
         }
         Fields::Image {
             data,
@@ -429,11 +439,11 @@ pub(in super::super) fn format_inst_operand_summary(
             sampler,
             ..
         } => {
-            dsts.push(format_diag_operand(data));
-            srcs.extend(addr.into_iter().map(format_diag_operand));
-            srcs.push(format_diag_operand(rsrc));
+            dsts.push(format_diag_operand_redacted(data));
+            srcs.extend(addr.into_iter().map(format_diag_operand_redacted));
+            srcs.push(format_diag_operand_redacted(rsrc));
             if let Some(s) = sampler {
-                srcs.push(format_diag_operand(s));
+                srcs.push(format_diag_operand_redacted(s));
             }
         }
         Fields::Flat {
@@ -444,22 +454,22 @@ pub(in super::super) fn format_inst_operand_summary(
             ..
         } => {
             if let Some(d) = dst {
-                dsts.push(format_diag_operand(d));
+                dsts.push(format_diag_operand_redacted(d));
             }
             if let Some(a) = addr {
-                srcs.push(format_diag_operand(a));
+                srcs.push(format_diag_operand_redacted(a));
             }
             if let Some(d) = data {
-                srcs.push(format_diag_operand(d));
+                srcs.push(format_diag_operand_redacted(d));
             }
             if let Some(sa) = saddr {
-                srcs.push(format_diag_operand(sa));
+                srcs.push(format_diag_operand_redacted(sa));
             }
         }
         Fields::Exp { target, src, .. } => {
             dsts.push(format!("exp{target}"));
             for op in src.into_iter().flatten() {
-                srcs.push(format_diag_operand(op));
+                srcs.push(format_diag_operand_redacted(op));
             }
         }
     }
@@ -470,6 +480,43 @@ pub(in super::super) fn format_inst_operand_summary(
         (true, true) => mnemonic,
     };
     truncate_diag_ascii(summary, MAX_FSSM_SPV_ERR_INST_CHARS)
+}
+
+/// Format a bounded, semicolon-delimited symbolic operand window for `err_win_ops=[...]`.
+///
+/// Each entry uses [`format_inst_operand_summary`] (redacting non-inline literals as
+/// `lit`) followed by `@0x<offset>`, with a leading `*` marking `center_in_window`.
+pub(in super::super) fn format_spv_err_win_ops_with_cap(
+    window: &[gfx10::Instruction],
+    center_in_window: usize,
+    wave64: bool,
+    max_chars: usize,
+) -> String {
+    let mut out = String::new();
+    for (i, inst) in window.iter().enumerate() {
+        if i > 0 {
+            out.push(';');
+        }
+        if i == center_in_window {
+            out.push('*');
+        }
+        let summary = format_inst_operand_summary(inst, wave64);
+        let _ = write!(out, "{summary}@0x{:x}", inst.offset);
+    }
+    truncate_diag_ascii(out, max_chars)
+}
+
+pub(super) fn format_spv_err_win_ops(
+    window: &[gfx10::Instruction],
+    center_in_window: usize,
+    wave64: bool,
+) -> String {
+    format_spv_err_win_ops_with_cap(
+        window,
+        center_in_window,
+        wave64,
+        MAX_FSSM_SPV_ERR_WIN_OPS_CHARS,
+    )
 }
 
 pub(in super::super) fn sanitize_diag_error(err: &str) -> String {
