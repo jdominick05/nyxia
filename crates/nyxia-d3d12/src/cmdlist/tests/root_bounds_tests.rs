@@ -900,12 +900,262 @@ fn xbox_guarded_mutating_psb_bitcast_gate_matrix_and_provenance_reset() {
         ]
     );
 
+    let slab_oid = crate::trace::opaque_buffer_id(slab_buf);
+    let committed_oid = crate::trace::opaque_buffer_id(committed_buf);
+
+    // Skip 0: pre-registered unclamped slab bound at param 0 (CBV), param 1 (SRV placed clamped),
+    // param 2 (UAV committed clamped), direct dispatch (4, 1, 1).
+    assert_eq!(skips[0].dispatch_grid, Some([4, 1, 1]));
+    assert_eq!(
+        skips[0].unclamped_root_params,
+        vec![crate::frame_inspect::SkipUnclampedRootParam {
+            param_index: 0,
+            kind: "cbv",
+            bound_size_bytes: 65536 - 4096,
+        }]
+    );
+    assert_eq!(
+        skips[0].bound_root_buffers,
+        vec![
+            crate::frame_inspect::SkipBoundRootBuffer {
+                param_index: 0,
+                kind: "cbv",
+                opaque_buffer_id: Some(slab_oid),
+                size_bytes: 65536 - 4096,
+                clamped: false,
+            },
+            crate::frame_inspect::SkipBoundRootBuffer {
+                param_index: 1,
+                kind: "srv",
+                opaque_buffer_id: Some(slab_oid),
+                size_bytes: 2048 - 256,
+                clamped: true,
+            },
+            crate::frame_inspect::SkipBoundRootBuffer {
+                param_index: 2,
+                kind: "uav",
+                opaque_buffer_id: Some(committed_oid),
+                size_bytes: 4096,
+                clamped: true,
+            },
+        ]
+    );
+
+    // Skip 1: GuestVaSync fallback bound at param 2 (UAV), param 0 rebound to committed clamped,
+    // param 1 still placed clamped, direct dispatch (6, 1, 1).
+    assert_eq!(skips[1].dispatch_grid, Some([6, 1, 1]));
+    assert_eq!(skips[1].unclamped_root_params.len(), 1);
+    assert_eq!(skips[1].unclamped_root_params[0].param_index, 2);
+    assert_eq!(skips[1].unclamped_root_params[0].kind, "uav");
+    assert!(skips[1].unclamped_root_params[0].bound_size_bytes > 0);
+    assert_eq!(skips[1].bound_root_buffers.len(), 3);
+    assert_eq!(skips[1].bound_root_buffers[0].param_index, 0);
+    assert_eq!(
+        skips[1].bound_root_buffers[0].opaque_buffer_id,
+        Some(committed_oid)
+    );
+    assert!(skips[1].bound_root_buffers[0].clamped);
+    assert_eq!(skips[1].bound_root_buffers[1].param_index, 1);
+    assert_eq!(
+        skips[1].bound_root_buffers[1].opaque_buffer_id,
+        Some(slab_oid)
+    );
+    assert!(skips[1].bound_root_buffers[1].clamped);
+    assert_eq!(skips[1].bound_root_buffers[2].param_index, 2);
+    assert_eq!(skips[1].bound_root_buffers[2].kind, "uav");
+    assert!(!skips[1].bound_root_buffers[2].clamped);
+    assert!(
+        skips[1].bound_root_buffers[2].opaque_buffer_id.is_some(),
+        "GuestVaSync fallback should resolve an opaque BufferId"
+    );
+    assert_ne!(
+        skips[1].bound_root_buffers[2].opaque_buffer_id,
+        Some(gvs_va + 256),
+        "opaque_buffer_id must never leak the raw guest VA"
+    );
+
+    // Skip 2: unguarded PSO after ClearState with committed root UAV on param 2, dispatch (8, 1, 1).
+    assert_eq!(skips[2].dispatch_grid, Some([8, 1, 1]));
+    assert!(skips[2].unclamped_root_params.is_empty());
+    assert_eq!(
+        skips[2].bound_root_buffers,
+        vec![crate::frame_inspect::SkipBoundRootBuffer {
+            param_index: 2,
+            kind: "uav",
+            opaque_buffer_id: Some(committed_oid),
+            size_bytes: 4096,
+            clamped: true,
+        }]
+    );
+
+    // Skip 3: multi-arg indirect cmd 1 rebinds param 2 to unclamped slab and dispatches (11, 1, 1).
+    assert_eq!(skips[3].dispatch_grid, Some([11, 1, 1]));
+    assert_eq!(
+        skips[3].unclamped_root_params,
+        vec![crate::frame_inspect::SkipUnclampedRootParam {
+            param_index: 2,
+            kind: "uav",
+            bound_size_bytes: 65536 - 4096,
+        }]
+    );
+    assert_eq!(
+        skips[3].bound_root_buffers,
+        vec![crate::frame_inspect::SkipBoundRootBuffer {
+            param_index: 2,
+            kind: "uav",
+            opaque_buffer_id: Some(slab_oid),
+            size_bytes: 65536 - 4096,
+            clamped: false,
+        }]
+    );
+
+    // `clear()` clears `descriptor_buffer_ids` alongside `descriptors` and `unclamped_uma_descriptors`.
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        assert!(!rec.compute_root.descriptor_buffer_ids.is_empty());
+        rec.compute_root.clear();
+        assert!(rec.compute_root.descriptor_buffer_ids.is_empty());
+        assert!(rec.compute_root.unclamped_uma_descriptors.is_empty());
+    }
+
     buffer_addrs.remove_placed_extent(placed_tok);
     buffer_addrs.remove_by_id(slab_buf);
     buffer_addrs.remove_by_id(committed_buf);
     drop(heap_com);
     drop(arg_res);
     drop(gvs_backing);
+}
+
+#[test]
+fn skip_event_psb_attribution_selects_phase_root_and_falls_back_to_unknown() {
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let buf_a = host_dyn
+        .create_buffer(
+            &BufferDesc::new(
+                1024,
+                BufferUsage {
+                    shader_read: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("buf_a");
+    let buf_b = host_dyn
+        .create_buffer(
+            &BufferDesc::new(
+                2048,
+                BufferUsage {
+                    unordered_access: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("buf_b");
+
+    let cl = new_xbox_command_list_with_uma(
+        Arc::clone(&host_dyn),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(RwLock::new(HashMap::new())),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cl");
+
+    let mut rec = cl.state.recording.lock().unwrap();
+    rec.graphics_root = PhaseRootState::default();
+    rec.graphics_root.params = vec![RootParamMeta::Srv {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    rec.graphics_root
+        .set_descriptor(0, 0x1000, 1024, true, Some(buf_a));
+    // Param 1 has no entry in `params` -> kind must fall back to `"unknown"`, and `None` buffer
+    // ID must emit no `opaque_buffer_id`.
+    rec.graphics_root
+        .set_descriptor(1, 0x2000, 512, false, None);
+
+    rec.compute_root = PhaseRootState::default();
+    rec.compute_root.params = vec![RootParamMeta::Uav {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    rec.compute_root
+        .set_descriptor(0, 0x3000, 2048, true, Some(buf_b));
+
+    rec.record_frame_inspect_skip(
+        "unbounded_psb_bitcast_draws",
+        Some(10),
+        "guarded_mutating_psb_unclamped_uma",
+    );
+    rec.record_frame_inspect_skip_with_grid(
+        "unbounded_psb_bitcast_dispatches",
+        Some(20),
+        "guarded_mutating_psb_unclamped_uma",
+        [3, 5, 7],
+    );
+    // Non-PSB skip must not populate PSB attribution fields.
+    rec.record_frame_inspect_skip("unavailable_pso_dispatches", Some(30), "unsupported_shader");
+
+    assert_eq!(rec.local_skip_events.len(), 3);
+    let draw_skip = &rec.local_skip_events[0];
+    assert_eq!(draw_skip.dispatch_grid, None);
+    assert_eq!(
+        draw_skip.unclamped_root_params,
+        vec![crate::frame_inspect::SkipUnclampedRootParam {
+            param_index: 0,
+            kind: "srv",
+            bound_size_bytes: 1024,
+        }]
+    );
+    assert_eq!(
+        draw_skip.bound_root_buffers,
+        vec![
+            crate::frame_inspect::SkipBoundRootBuffer {
+                param_index: 0,
+                kind: "srv",
+                opaque_buffer_id: Some(crate::trace::opaque_buffer_id(buf_a)),
+                size_bytes: 1024,
+                clamped: false,
+            },
+            crate::frame_inspect::SkipBoundRootBuffer {
+                param_index: 1,
+                kind: "unknown",
+                opaque_buffer_id: None,
+                size_bytes: 512,
+                clamped: true,
+            },
+        ]
+    );
+
+    let disp_skip = &rec.local_skip_events[1];
+    assert_eq!(disp_skip.dispatch_grid, Some([3, 5, 7]));
+    assert_eq!(
+        disp_skip.unclamped_root_params,
+        vec![crate::frame_inspect::SkipUnclampedRootParam {
+            param_index: 0,
+            kind: "uav",
+            bound_size_bytes: 2048,
+        }]
+    );
+    assert_eq!(
+        disp_skip.bound_root_buffers[0].opaque_buffer_id,
+        Some(crate::trace::opaque_buffer_id(buf_b))
+    );
+
+    let non_psb = &rec.local_skip_events[2];
+    assert!(non_psb.unclamped_root_params.is_empty());
+    assert!(non_psb.bound_root_buffers.is_empty());
+    assert!(non_psb.bound_table_buffers.is_empty());
+    assert_eq!(non_psb.dispatch_grid, None);
+
+    // Replacing param 0 with `buffer_id = None` removes the stale `BufferId`.
+    rec.compute_root.set_descriptor(0, 0x4000, 256, false, None);
+    assert!(!rec.compute_root.descriptor_buffer_ids.contains_key(&0));
 }
 
 #[test]

@@ -42,9 +42,13 @@ pub(crate) use config::{
     MAX_INDIRECT_TUPLES_PER_CAPTURE, MAX_WATCH_DESC_SLOTS, MAX_WATCH_PSOS, MAX_WATCH_TEX_IDS,
     parse_frame_inspect_config, parse_watch_desc_slots, parse_watch_psos, parse_watch_tex_ids,
 };
-pub(crate) use descriptors::{HeapLookup, collect_bound_uav_views};
+pub(crate) use descriptors::{HeapLookup, collect_bound_table_buffers, collect_bound_uav_views};
 #[allow(unused_imports)]
 pub(crate) use finalize::decode_buffer_words;
+pub(crate) use graph::{
+    MAX_SKIP_BOUND_ROOT_BUFFERS, MAX_SKIP_UNCLAMPED_ROOT_PARAMS, SkipBoundRootBuffer,
+    SkipUnclampedRootParam,
+};
 pub(crate) use harvest::{LocalSkipEvent, harvest_submitted_command_list_with_boundary};
 #[allow(unused_imports)]
 pub(crate) use indirect::{

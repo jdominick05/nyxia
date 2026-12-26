@@ -22,8 +22,10 @@ use super::descriptors::{
     snapshot_watched_slots,
 };
 use super::graph::{
-    CapturedSkipEvent, DescriptorSlotSampleReport, MAX_PASS_PSO_DRAWS, MAX_SKIP_BOUND_UAVS,
-    PassPsoDrawSummary, PassRecord, ScissorSummary, TargetRef, ViewportSummary,
+    CapturedSkipEvent, DescriptorSlotSampleReport, MAX_PASS_PSO_DRAWS, MAX_SKIP_BOUND_ROOT_BUFFERS,
+    MAX_SKIP_BOUND_TABLE_BUFFERS, MAX_SKIP_BOUND_UAVS, MAX_SKIP_UNCLAMPED_ROOT_PARAMS,
+    PassPsoDrawSummary, PassRecord, ScissorSummary, SkipBoundRootBuffer, SkipBoundTableBuffer,
+    SkipUnclampedRootParam, TargetRef, ViewportSummary,
 };
 use super::indirect::{
     IndirectArgCaptureReport, IndirectCaptureSource, LocalIndirectCapture, PendingIndirectCapture,
@@ -45,10 +47,18 @@ pub(crate) struct LocalSkipEvent {
     /// Number of replay ops already recorded on the command list when the skip occurred, i.e.
     /// the index of the next op. Orders the skip against emitted passes at harvest time.
     pub(crate) replay_op_index: u32,
-    /// UAV texture views bound through compute descriptor tables when a compute dispatch was
-    /// skipped. Captured at record time because skip guards run before the compute root state
-    /// is flushed into replay ops. Empty for non-compute skips or when nothing is bound.
+    /// UAV texture views bound through descriptor tables when a draw/dispatch was skipped.
+    /// Captured at record time because skip guards run before root state is flushed into replay
+    /// ops. Empty when nothing is bound.
     pub(crate) bound_uav_views: Vec<TextureViewId>,
+    /// Unclamped UMA root descriptor parameters on PSB-bitcast skips.
+    pub(crate) unclamped_root_params: Vec<SkipUnclampedRootParam>,
+    /// Bound root descriptor buffers on PSB-bitcast skips (opaque IDs only, never raw addresses).
+    pub(crate) bound_root_buffers: Vec<SkipBoundRootBuffer>,
+    /// Capped summary of table-bound `Descriptor::Buffer` entries on PSB-bitcast skips.
+    pub(crate) bound_table_buffers: Vec<SkipBoundTableBuffer>,
+    /// Direct `Dispatch` grid dimensions `[gx, gy, gz]`, or `None` for indirect/graphics skips.
+    pub(crate) dispatch_grid: Option<[u32; 3]>,
 }
 
 /// Snapshot of one texture retained strongly from capture time until end-of-frame readback.
@@ -1284,6 +1294,12 @@ pub(super) fn harvest_into_capture_impl(
                 push_unique_u64(&mut bound_uavs, opaque_texture_id(vm.tex_id));
             }
         }
+        let mut unclamped_root_params = skip.unclamped_root_params.clone();
+        unclamped_root_params.truncate(MAX_SKIP_UNCLAMPED_ROOT_PARAMS);
+        let mut bound_root_buffers = skip.bound_root_buffers.clone();
+        bound_root_buffers.truncate(MAX_SKIP_BOUND_ROOT_BUFFERS);
+        let mut bound_table_buffers = skip.bound_table_buffers.clone();
+        bound_table_buffers.truncate(MAX_SKIP_BOUND_TABLE_BUFFERS);
         cap.push_skip_event(CapturedSkipEvent {
             class: skip.class,
             pso_ordinal: skip.pso_ordinal,
@@ -1294,6 +1310,10 @@ pub(super) fn harvest_into_capture_impl(
             submission_index,
             preceding_pass_ordinal,
             bound_uavs,
+            unclamped_root_params,
+            bound_root_buffers,
+            bound_table_buffers,
+            dispatch_grid: skip.dispatch_grid,
         });
     }
 }

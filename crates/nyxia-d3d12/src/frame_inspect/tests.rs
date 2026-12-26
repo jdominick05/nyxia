@@ -580,6 +580,10 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             submission_index: 3,
             preceding_pass_ordinal: Some(0),
             bound_uavs: vec![11, 12],
+            unclamped_root_params: Vec::new(),
+            bound_root_buffers: Vec::new(),
+            bound_table_buffers: Vec::new(),
+            dispatch_grid: None,
         }],
         passes,
         graph,
@@ -1645,6 +1649,10 @@ fn harvest_attributes_pass_ordinal_and_local_skips() {
         local_pass_index: Some(0),
         replay_op_index: 3,
         bound_uav_views: Vec::new(),
+        unclamped_root_params: Vec::new(),
+        bound_root_buffers: Vec::new(),
+        bound_table_buffers: Vec::new(),
+        dispatch_grid: None,
     }];
 
     // Guarded directly via `harvest_into_capture` so parallel tests never fight over global PHASE.
@@ -2044,6 +2052,10 @@ fn skip_events_record_submission_preceding_pass_and_bound_uavs() {
         local_pass_index: None,
         replay_op_index: idx,
         bound_uav_views: views,
+        unclamped_root_params: Vec::new(),
+        bound_root_buffers: Vec::new(),
+        bound_table_buffers: Vec::new(),
+        dispatch_grid: None,
     };
     let ops = [dispatch_op(), ReplayOp::EndRenderPass, dispatch_op()];
     let skips = [
@@ -2118,6 +2130,187 @@ fn collect_bound_uav_views_caps_and_bounds_scan() {
     let empty = super::collect_bound_uav_views(std::iter::empty());
     assert!(empty.is_empty());
     compute_test_cleanup(&host, &views);
+}
+
+#[test]
+fn guarded_psb_skip_event_json_and_table_buffer_scan_are_redacted_and_bounded() {
+    use super::graph::{
+        FrameInspectReport, MAX_SKIP_BOUND_ROOT_BUFFERS, MAX_SKIP_BOUND_TABLE_BUFFERS,
+        MAX_SKIP_UNCLAMPED_ROOT_PARAMS, SkipBoundRootBuffer, SkipBoundTableBuffer,
+        SkipUnclampedRootParam,
+    };
+
+    // 1. Table buffer scan: capped at MAX_SKIP_BOUND_TABLE_BUFFERS and records exact slot_index,
+    //    size_bytes, and stride without exposing raw device addresses.
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let mut descs = Vec::new();
+    for i in 0..(MAX_SKIP_BOUND_TABLE_BUFFERS + 5) {
+        descs.push(Descriptor::Buffer(
+            gantry_host_api::descriptor::BufferView {
+                address: 0xDEAD_BEEF_0000_0000 + (i as u64) * 256,
+                size: 1024 + i as u64,
+                stride: 16,
+                format: None,
+            },
+        ));
+    }
+    let (_id, entry, _heaps) = compute_test_heap(&host, &descs);
+    let ranges = [DescriptorRange::new(
+        entry.host_heap_id().unwrap(),
+        0,
+        u32::MAX,
+    )];
+    let table_bufs = super::collect_bound_table_buffers([(3, &*entry, &ranges[..])]);
+    assert_eq!(table_bufs.len(), MAX_SKIP_BOUND_TABLE_BUFFERS);
+    assert_eq!(
+        table_bufs[0],
+        SkipBoundTableBuffer {
+            param_index: 3,
+            slot_index: 0,
+            size_bytes: 1024,
+            stride: 16,
+        }
+    );
+    assert_eq!(
+        table_bufs[MAX_SKIP_BOUND_TABLE_BUFFERS - 1],
+        SkipBoundTableBuffer {
+            param_index: 3,
+            slot_index: (MAX_SKIP_BOUND_TABLE_BUFFERS - 1) as u32,
+            size_bytes: 1024 + (MAX_SKIP_BOUND_TABLE_BUFFERS - 1) as u64,
+            stride: 16,
+        }
+    );
+
+    // 2. Harvest enforces defensive caps on all three new vectors and forwards dispatch_grid.
+    let oversized_skip = LocalSkipEvent {
+        class: "unbounded_psb_bitcast_dispatches",
+        pso_ordinal: Some(42),
+        reason: "guarded_mutating_psb_unclamped_uma",
+        pso_hash: None,
+        rt_kind: None,
+        local_pass_index: None,
+        replay_op_index: 0,
+        bound_uav_views: Vec::new(),
+        unclamped_root_params: (0..(MAX_SKIP_UNCLAMPED_ROOT_PARAMS + 4) as u32)
+            .map(|i| SkipUnclampedRootParam {
+                param_index: i,
+                kind: "uav",
+                bound_size_bytes: 4096,
+            })
+            .collect(),
+        bound_root_buffers: (0..(MAX_SKIP_BOUND_ROOT_BUFFERS + 4) as u32)
+            .map(|i| SkipBoundRootBuffer {
+                param_index: i,
+                kind: "cbv",
+                opaque_buffer_id: if i == 0 { Some(999) } else { None },
+                size_bytes: 2048,
+                clamped: i != 0,
+            })
+            .collect(),
+        bound_table_buffers: (0..(MAX_SKIP_BOUND_TABLE_BUFFERS + 4) as u32)
+            .map(|i| SkipBoundTableBuffer {
+                param_index: 3,
+                slot_index: i,
+                size_bytes: 512,
+                stride: 8,
+            })
+            .collect(),
+        dispatch_grid: Some([4, 2, 1]),
+    };
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    harvest_into_capture(
+        &mut cap,
+        &host,
+        &[],
+        &[oversized_skip],
+        &super::HeapLookup::new(),
+    );
+    assert_eq!(cap.skip_events.len(), 1);
+    let harvested = &cap.skip_events[0];
+    assert_eq!(
+        harvested.unclamped_root_params.len(),
+        MAX_SKIP_UNCLAMPED_ROOT_PARAMS
+    );
+    assert_eq!(
+        harvested.bound_root_buffers.len(),
+        MAX_SKIP_BOUND_ROOT_BUFFERS
+    );
+    assert_eq!(
+        harvested.bound_table_buffers.len(),
+        MAX_SKIP_BOUND_TABLE_BUFFERS
+    );
+    assert_eq!(harvested.dispatch_grid, Some([4, 2, 1]));
+
+    // 3. JSON serialization preserves schema_version 1, omits opaque_buffer_id when None, omits
+    //    `clamped` on bound_table_buffers, and never leaks raw addresses.
+    let report = FrameInspectReport {
+        start_frame: 1,
+        end_frame: 1,
+        truncated: false,
+        bytes_used: 0,
+        max_bytes: 4096,
+        png_targets_limit: 0,
+        png_exports_written: 0,
+        skip_deltas: SkipCounterDeltas::default(),
+        skip_events: vec![CapturedSkipEvent {
+            class: "unbounded_psb_bitcast_dispatches",
+            pso_ordinal: Some(42),
+            reason: "guarded_mutating_psb_unclamped_uma",
+            pso_hash: None,
+            rt_kind: None,
+            enclosing_pass_ordinal: None,
+            submission_index: 0,
+            preceding_pass_ordinal: None,
+            bound_uavs: Vec::new(),
+            unclamped_root_params: vec![SkipUnclampedRootParam {
+                param_index: 0,
+                kind: "cbv",
+                bound_size_bytes: 61_440,
+            }],
+            bound_root_buffers: vec![
+                SkipBoundRootBuffer {
+                    param_index: 0,
+                    kind: "cbv",
+                    opaque_buffer_id: Some(777),
+                    size_bytes: 61_440,
+                    clamped: false,
+                },
+                SkipBoundRootBuffer {
+                    param_index: 1,
+                    kind: "srv",
+                    opaque_buffer_id: None,
+                    size_bytes: 1_792,
+                    clamped: true,
+                },
+            ],
+            bound_table_buffers: vec![SkipBoundTableBuffer {
+                param_index: 3,
+                slot_index: 2,
+                size_bytes: 1024,
+                stride: 16,
+            }],
+            dispatch_grid: Some([4, 2, 1]),
+        }],
+        passes: Vec::new(),
+        graph: Vec::new(),
+        targets: Vec::new(),
+        pass_boundary_samples: Vec::new(),
+        descriptor_slot_samples: Vec::new(),
+        buffer_samples: Vec::new(),
+        rt_timestamps: None,
+    };
+    let json = serialize_report_json(&report);
+    assert!(json.contains("\"schema_version\": 1"));
+    assert!(json.contains(
+        "\"unclamped_root_params\":[{\"param_index\":0,\"kind\":\"cbv\",\"bound_size_bytes\":61440}]"
+    ));
+    assert!(json.contains(
+        "\"bound_root_buffers\":[{\"param_index\":0,\"kind\":\"cbv\",\"opaque_buffer_id\":777,\"span\":61440,\"clamped\":false},{\"param_index\":1,\"kind\":\"srv\",\"span\":1792,\"clamped\":true}]"
+    ));
+    assert!(json.contains(
+        "\"bound_table_buffers\":[{\"param_index\":3,\"slot_index\":2,\"size_bytes\":1024,\"stride\":16}]"
+    ));
+    assert!(json.contains("\"dispatch_grid\":[4,2,1]"));
 }
 
 // ---------------------------------------------------------------------------------------------

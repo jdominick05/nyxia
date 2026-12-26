@@ -14,7 +14,10 @@ use super::config::{
     MAX_SCANNED_SLOTS_PER_RESOLUTION,
 };
 use super::decode::format_token;
-use super::graph::{DescriptorSlotSampleReport, MAX_SKIP_BOUND_UAVS};
+use super::graph::{
+    DescriptorSlotSampleReport, MAX_SKIP_BOUND_TABLE_BUFFERS, MAX_SKIP_BOUND_UAVS,
+    SkipBoundTableBuffer,
+};
 use super::harvest::ActiveCapture;
 use super::registry::{TextureViewKind, TextureViewMeta};
 
@@ -75,6 +78,51 @@ pub(crate) fn collect_bound_uav_views<'a>(
             if !keep_going {
                 break 'tables;
             }
+        }
+    }
+    out
+}
+
+/// Collect `Descriptor::Buffer` entries reachable through the given bound descriptor tables,
+/// capped at [`MAX_SKIP_BOUND_TABLE_BUFFERS`] and bounded in slots inspected.
+///
+/// Emits byte size and stride only (no raw device address and no `clamped` claim, since the
+/// unclamped UMA gate tracks root descriptors only). Called only while capturing.
+pub(crate) fn collect_bound_table_buffers<'a>(
+    tables: impl IntoIterator<Item = (u32, &'a HeapEntry, &'a [DescriptorRange])>,
+) -> Vec<SkipBoundTableBuffer> {
+    let mut out: Vec<SkipBoundTableBuffer> = Vec::new();
+    let mut budget = MAX_SCANNED_SLOTS_PER_RESOLUTION;
+    'tables: for (param_index, heap, ranges) in tables {
+        let mut table_slot = 0u32;
+        for range in ranges {
+            if budget == 0 || out.len() >= MAX_SKIP_BOUND_TABLE_BUFFERS {
+                break 'tables;
+            }
+            let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+            let start = range.first as usize;
+            let want = (range.count as usize)
+                .min(MAX_SCANNED_SLOTS_PER_RANGE)
+                .min(budget);
+            let end = start.saturating_add(want).min(slots.len());
+            if start < end {
+                budget -= end - start;
+                for (offset, slot) in slots[start..end].iter().enumerate() {
+                    if let CpuDescriptorSlot::Shader(Descriptor::Buffer(bv)) = slot {
+                        out.push(SkipBoundTableBuffer {
+                            param_index,
+                            slot_index: table_slot
+                                .saturating_add(u32::try_from(offset).unwrap_or(u32::MAX)),
+                            size_bytes: bv.size,
+                            stride: bv.stride,
+                        });
+                        if out.len() >= MAX_SKIP_BOUND_TABLE_BUFFERS {
+                            break 'tables;
+                        }
+                    }
+                }
+            }
+            table_slot = table_slot.saturating_add(range.count);
         }
     }
     out

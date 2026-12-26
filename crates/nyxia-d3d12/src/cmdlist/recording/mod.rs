@@ -492,6 +492,10 @@ pub(super) struct PhaseRootState {
     /// Bound root descriptor parameter indices whose recorded span came from an unclamped UMA
     /// auto-import / `GuestVaSync` slab (`is_uma_slab && placed_rem.is_none()` at bind time).
     pub(super) unclamped_uma_descriptors: HashSet<u32>,
+    /// Snapshotted backing [`BufferId`] for each bound root descriptor parameter when resolvable
+    /// via `BufferAddressRegistry::resolve_covering` at bind time. Diagnostic-only; never stores
+    /// raw guest or host addresses.
+    pub(super) descriptor_buffer_ids: HashMap<u32, BufferId>,
     pub(super) tables: HashMap<u32, BoundTable>,
     pub(super) dirty: bool,
 }
@@ -503,6 +507,7 @@ impl PhaseRootState {
         self.constants.clear();
         self.descriptors.clear();
         self.unclamped_uma_descriptors.clear();
+        self.descriptor_buffer_ids.clear();
         self.tables.clear();
         self.dirty = false;
     }
@@ -513,19 +518,29 @@ impl PhaseRootState {
     }
 
     /// Record a bound root descriptor `(address, size)` together with its snapshotted UMA
-    /// provenance (`is_unclamped_uma`), replacing any prior binding on `param`.
+    /// provenance (`is_unclamped_uma`) and optional backing [`BufferId`], replacing any prior
+    /// binding on `param`.
     pub(super) fn set_descriptor(
         &mut self,
         param: u32,
         address: u64,
         size: u64,
         is_unclamped_uma: bool,
+        buffer_id: Option<BufferId>,
     ) {
         self.descriptors.insert(param, (address, size));
         if is_unclamped_uma {
             self.unclamped_uma_descriptors.insert(param);
         } else {
             self.unclamped_uma_descriptors.remove(&param);
+        }
+        match buffer_id {
+            Some(id) => {
+                self.descriptor_buffer_ids.insert(param, id);
+            }
+            None => {
+                self.descriptor_buffer_ids.remove(&param);
+            }
         }
         self.dirty = true;
     }
