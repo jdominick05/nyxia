@@ -3,9 +3,15 @@
 mod draw_dispatch;
 mod state;
 
+pub(in crate::cmdlist) use state::{
+    DiagComputePsbDecision, admit_compute_psb_two_phase, diag_compute_psb_shadow_decision,
+    resolve_and_patch_psb_skip_extents,
+};
 #[cfg(test)]
-pub(in crate::cmdlist) use state::derive_attachmentless_render_area;
-pub(in crate::cmdlist) use state::resolve_and_patch_psb_skip_extents;
+pub(in crate::cmdlist) use state::{
+    derive_attachmentless_render_area, diag_xbox_psb_bitcast_skip_reason,
+    xbox_psb_bitcast_skip_reason,
+};
 
 use crate::heap::{CpuDescriptorSlot, HeapEntry};
 use crate::host_handle::{OwnedComputePipeline, OwnedDescriptorHeap, OwnedRootSignature};
@@ -582,9 +588,10 @@ impl PhaseRootState {
         phase_name: &'static str,
         replay_ops: &mut Vec<ReplayOp>,
     ) -> GpuResult<()> {
-        self.replay_with_bound_tables(host, cmd, phase_name, replay_ops, None, None)
+        self.replay_with_bound_tables(host, cmd, phase_name, replay_ops, None, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn replay_with_bound_tables(
         &mut self,
         host: &dyn HostGpu,
@@ -593,6 +600,7 @@ impl PhaseRootState {
         replay_ops: &mut Vec<ReplayOp>,
         mut bound_table_ranges: Option<&mut Vec<(Arc<HeapEntry>, u32, u32)>>,
         pso_ordinal: Option<u64>,
+        shadow_arena: Option<&super::shadow_arena::ShadowArenaOwner>,
     ) -> GpuResult<()> {
         let mut first_err: Option<gantry_host_api::GpuError> = None;
         for (&param, words) in &self.constants {
@@ -614,11 +622,30 @@ impl PhaseRootState {
                 }
             }
         }
-        for (&param, &(address, size, _, _)) in &self.descriptors {
+        let shadow_active = shadow_arena.filter(|sa| sa.has_any());
+        for (&param, &(address, size, buffer_id, _)) in &self.descriptors {
+            let (eff_addr, eff_size) = if let Some(sa) = shadow_active
+                && let Some(buf_id) = buffer_id
+            {
+                match sa.resolve_root_descriptor(buf_id, address, size) {
+                    Ok((shadow_bda, shadow_size, _)) => (shadow_bda, shadow_size),
+                    Err(super::shadow_arena::ShadowResolveError::NotShadowed) => (address, size),
+                    Err(super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
+                        return Err(GpuError::OutOfRange);
+                    }
+                    Err(super::shadow_arena::ShadowResolveError::InvalidOffset) => {
+                        return Err(GpuError::InvalidArgument(
+                            "shadow descriptor offset out of range",
+                        ));
+                    }
+                }
+            } else {
+                (address, size)
+            };
             let desc = RootDescriptor {
                 parameter: param,
-                address,
-                size,
+                address: eff_addr,
+                size: eff_size,
             };
             match host.set_root_descriptor(cmd, desc) {
                 Ok(()) => replay_ops.push(ReplayOp::SetRootDescriptor(desc)),
@@ -1101,8 +1128,12 @@ pub(super) struct Recording {
     /// is absent.
     pub(super) graphics_pso_mutating_unknown_root: bool,
     /// `true` when at least one draw/dispatch on this command list was admitted via
-    /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` (`#1009`). Cleared on `Reset`.
+    /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` or `shadow_arena` (`#1009`, `#1015`).
+    /// Cleared on `Reset` and `ClearState`.
     pub(super) diag_psb_uma_admitted_in_list: bool,
+    /// Last `ShadowArenaOwner::generation()` flushed to compute root descriptors on this
+    /// recording (`#1015`). Cleared on `Reset` and `ClearState`.
+    pub(super) last_shadow_generation: u64,
     pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
     pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,
     pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,

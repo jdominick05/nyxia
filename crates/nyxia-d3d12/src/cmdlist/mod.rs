@@ -8,6 +8,7 @@ mod queries;
 mod readback;
 mod recording;
 mod roots;
+pub mod shadow_arena;
 mod uma;
 pub mod va_table;
 mod vtable;
@@ -95,6 +96,12 @@ pub(crate) use readback::{
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use recording::COMPUTE_SEGMENT_MAX_DISPATCHES;
 pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy, ReplayOp};
+pub use shadow_arena::{
+    MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES, MAX_RECORDED_MUTATING_SHADOW_SUBRANGES,
+    MutatingShadowSubrange, ShadowArenaEnsureOutcome, ShadowArenaEntry, ShadowArenaOwner,
+    ShadowChunk, ShadowResolveError, ShadowVaOverride, SyntheticCanaryCheck,
+    verify_synthetic_canary_span,
+};
 #[cfg(test)]
 pub(crate) use uma::compute_uma_auto_import_window;
 pub use uma::{BufferAddressRegistry, BufferAddressRegistryTelemetry, UmaAutoImporter};
@@ -218,9 +225,12 @@ pub(crate) fn replay_ops_with_boundary(
         injector,
         None,
         None,
+        None,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_ops_with_boundary_and_va(
     host: &dyn HostGpu,
     id: CommandListId,
@@ -229,13 +239,48 @@ fn replay_ops_with_boundary_and_va(
     injector: &mut Option<crate::frame_inspect::BoundaryInjector>,
     va_owner: Option<&GpuVaTableOwner>,
     mut pending_va_uploads: Option<&mut Vec<VaTableUpload>>,
+    shadow_arena: Option<&ShadowArenaOwner>,
+    shadow_mode: bool,
 ) -> GpuResult<()> {
     host.begin_command_list(id)?;
+    let mut in_pass = false;
     for op in ops {
         if let Some(inj) = injector.as_mut() {
             inj.before_replay(id, op)?;
         }
         match op {
+            ReplayOp::BeginRenderPass { .. } => {
+                in_pass = true;
+                op.replay(host, id)?;
+            }
+            ReplayOp::EndRenderPass => {
+                in_pass = false;
+                op.replay(host, id)?;
+            }
+            ReplayOp::SetRootDescriptor(desc)
+                if shadow_mode
+                    && !in_pass
+                    && let Some(sa) = shadow_arena
+                    && sa.has_any() =>
+            {
+                match sa.resolve_by_slab_bda(desc.address, desc.size) {
+                    Ok(Some((shadow_bda, shadow_size))) => {
+                        host.set_root_descriptor(
+                            id,
+                            gantry_host_api::command::RootDescriptor {
+                                parameter: desc.parameter,
+                                address: shadow_bda,
+                                size: shadow_size,
+                            },
+                        )?;
+                    }
+                    Ok(None) => op.replay(host, id)?,
+                    Err(ShadowResolveError::CrossesChunkBoundary) => {
+                        return Err(GpuError::OutOfRange);
+                    }
+                    Err(_) => return Err(GpuError::InvalidHandle),
+                }
+            }
             ReplayOp::SetVaTableRootConstants { parameter } => {
                 let Some(owner) = va_owner else {
                     return Err(GpuError::InvalidHandle);
@@ -316,6 +361,8 @@ pub struct CommandListState {
     pub rt_control: Arc<crate::rt_control::RtControlState>,
     /// Optional device-scoped internal RT GPU timestamp collector (`#937`).
     pub rt_timestamps: Option<Arc<crate::rt_control::RtTimestampCollector>>,
+    /// Device-scoped retained GPU-only shadow arena owner (`#1015`), attached by `DeviceState`.
+    shadow_arena: std::sync::OnceLock<Arc<ShadowArenaOwner>>,
     /// True for Xbox-origin command lists (fail-closed guest-VA translation).
     is_xbox: bool,
     recording: Mutex<Recording>,
@@ -612,6 +659,18 @@ impl CommandListState {
         }
     }
 
+    /// Install the owning device's retained [`ShadowArenaOwner`] on this command list (`#1015`).
+    pub(crate) fn set_shadow_arena(&self, owner: Arc<ShadowArenaOwner>) {
+        let _ = self.shadow_arena.set(owner);
+    }
+
+    /// Access the owning device's retained [`ShadowArenaOwner`], if attached (`#1015`).
+    #[inline]
+    #[must_use]
+    pub fn shadow_arena(&self) -> Option<&Arc<ShadowArenaOwner>> {
+        self.shadow_arena.get()
+    }
+
     /// Resolve the active `GuestLogicalExtentQueryCallback` from this command list's owning
     /// device, its Xbox UMA importer, or the current `D3D12RuntimeContext` as a fallback.
     pub(crate) fn guest_logical_extent_query(
@@ -777,6 +836,8 @@ impl CommandListState {
                     return Err(e);
                 }
             };
+            let shadow_mode = self.rt_control.diag_psb_uma_mode()
+                == crate::rt_control::DiagPsbUmaMode::ShadowArena;
             let replay_res = replay_ops_with_boundary_and_va(
                 host,
                 id,
@@ -785,6 +846,8 @@ impl CommandListState {
                 &mut injector,
                 self.va_table.as_deref(),
                 collect_va_uploads.then_some(&mut va_uploads),
+                self.shadow_arena.get().map(Arc::as_ref),
+                shadow_mode,
             );
             if let Err(e) = replay_res {
                 host.destroy_command_list(id);
@@ -1388,6 +1451,7 @@ fn new_command_list_with_vtbl_and_allocator(
         graphics_pso_mutating_root_param_mask: 0,
         graphics_pso_mutating_unknown_root: true,
         diag_psb_uma_admitted_in_list: false,
+        last_shadow_generation: 0,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
         bound_graphics_variant: None,
@@ -1432,6 +1496,7 @@ fn new_command_list_with_vtbl_and_allocator(
             va_table,
             rt_control,
             rt_timestamps,
+            shadow_arena: std::sync::OnceLock::new(),
             is_xbox,
             recording: Mutex::new(rec),
             com_this: AtomicUsize::new(0),
@@ -1686,6 +1751,7 @@ unsafe fn cmd_reset_inner(
             rec.graphics_pso_mutating_root_param_mask = 0;
             rec.graphics_pso_mutating_unknown_root = true;
             rec.diag_psb_uma_admitted_in_list = false;
+            rec.last_shadow_generation = 0;
             rec.unavailable_compute_pso = None;
             rec.unavailable_graphics_pso = None;
             rec.bound_graphics_variant = None;
@@ -1815,6 +1881,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.graphics_pso_mutating_root_param_mask = 0;
         rec.graphics_pso_mutating_unknown_root = true;
         rec.diag_psb_uma_admitted_in_list = false;
+        rec.last_shadow_generation = 0;
         rec.unavailable_compute_pso = None;
         rec.unavailable_graphics_pso = None;
         rec.bound_graphics_variant = None;

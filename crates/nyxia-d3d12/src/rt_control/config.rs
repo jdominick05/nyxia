@@ -20,13 +20,13 @@ pub const RT_DENY_PSO_ENV: &str = "NYXIA_RT_DENY_PSO";
 /// Environment variable enabling internal per-pass RT GPU timestamp queries (`1`/`true`/`on`).
 pub const RT_TIMESTAMPS_ENV: &str = "NYXIA_RT_TIMESTAMPS";
 
-/// Environment variable selecting the opt-in safe PSB-UMA diagnostic execution mode (`#1009`).
+/// Environment variable selecting the opt-in safe PSB-UMA diagnostic execution mode (`#1009`, `#1015`).
 ///
-/// Recognized values: `"verified_extent"`. `"off"`, empty/unset, or any unrecognized value fails
-/// closed to [`DiagPsbUmaMode::Off`].
+/// Recognized values: `"verified_extent"`, `"shadow_arena"`. `"off"`, empty/unset, or any
+/// unrecognized value fails closed to [`DiagPsbUmaMode::Off`].
 pub const DIAG_PSB_UMA_MODE_ENV: &str = "NYXIA_DIAG_PSB_UMA_MODE";
 
-/// Opt-in safe diagnostic execution mode for guarded mutating PSB bitcasts over UMA (`#1009`).
+/// Opt-in safe diagnostic execution mode for guarded mutating PSB bitcasts over UMA (`#1009`, `#1015`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum DiagPsbUmaMode {
@@ -39,6 +39,13 @@ pub enum DiagPsbUmaMode {
     /// `xmem_mapping`). Coarse classes (`virtual_region`, `virtual_alloc`, `unknown`) stay
     /// fail-closed.
     VerifiedExtent = 1,
+    /// Opt-in diagnostic execution isolating coarse host-imported `virtual_region` UMA slabs
+    /// behind GPU-only shadow `VkBuffer`s with creation-only one-way guest -> shadow fill and
+    /// presence-based all-readers redirection (root descriptors + GPU VA->BDA table).
+    /// Trustworthy-extent params keep the `verified_extent` path; `uses_unguarded`,
+    /// `mutating_unknown_root`, unbound/table-bound mutating params, chunk-crossing rooted
+    /// descriptors, and graphics draws/dispatches stay fail-closed (`#1015`).
+    ShadowArena = 2,
 }
 
 impl DiagPsbUmaMode {
@@ -49,21 +56,30 @@ impl DiagPsbUmaMode {
         match self {
             Self::Off => "off",
             Self::VerifiedExtent => "verified_extent",
+            Self::ShadowArena => "shadow_arena",
         }
+    }
+
+    /// Whether bind-time trustworthy logical-extent clamping (`#1009`) is active.
+    #[inline]
+    #[must_use]
+    pub const fn uses_verified_extent(self) -> bool {
+        matches!(self, Self::VerifiedExtent | Self::ShadowArena)
     }
 
     #[inline]
     const fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::VerifiedExtent,
+            2 => Self::ShadowArena,
             _ => Self::Off,
         }
     }
 }
 
-/// Parse `NYXIA_DIAG_PSB_UMA_MODE`. Only `"verified_extent"` enables diagnostic admission;
-/// `"off"`, unset/empty, `"shadow_canary"`, or any unrecognized value fails closed to
-/// [`DiagPsbUmaMode::Off`].
+/// Parse `NYXIA_DIAG_PSB_UMA_MODE`. Only `"verified_extent"` and `"shadow_arena"` enable
+/// diagnostic admission; `"off"`, unset/empty, `"shadow_canary"`, or any unrecognized value fails
+/// closed to [`DiagPsbUmaMode::Off`].
 #[must_use]
 pub fn parse_diag_psb_uma_mode(raw: Option<&str>) -> DiagPsbUmaMode {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -71,6 +87,7 @@ pub fn parse_diag_psb_uma_mode(raw: Option<&str>) -> DiagPsbUmaMode {
     };
     match s.to_ascii_lowercase().as_str() {
         "verified_extent" => DiagPsbUmaMode::VerifiedExtent,
+        "shadow_arena" => DiagPsbUmaMode::ShadowArena,
         // Fail closed on "off", deferred modes like "shadow_canary", or any unrecognized string.
         _ => DiagPsbUmaMode::Off,
     }

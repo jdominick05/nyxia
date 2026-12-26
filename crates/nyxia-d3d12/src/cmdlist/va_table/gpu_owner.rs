@@ -2,18 +2,20 @@
 //! transfer -> shader-read visibility barrier, and timeline-deferred buffer retirement via
 //! [`DeferredBufferReaper`] (`#932`).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind};
 use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
 
-use super::snapshot::{VaTableBuildStats, VaTableSnapshot, build_va_table_snapshot};
+use super::snapshot::{VaTableBuildStats, VaTableSnapshot, build_va_table_snapshot_with_overrides};
 use super::{VA_SENTINEL_ALLOC_BYTES, VaTableBinding, VaTableHeader};
+use crate::cmdlist::shadow_arena::{ShadowArenaOwner, ShadowVaOverride};
 use crate::cmdlist::uma::BufferAddressRegistry;
 use crate::enhanced_barriers::adapt_global_barrier_for_kind;
 use crate::resource::DeferredBufferReaper;
+use crate::rt_control::{DiagPsbUmaMode, RtControlState};
 
 /// Canonical transfer -> shader-read [`GlobalBarrier`] making newly uploaded GPU VA->BDA table
 /// bytes visible to all shader stages (`Compute`, `Vertex`, `Pixel`) before dependent dispatches
@@ -194,6 +196,7 @@ pub struct GpuVaTableOwner {
     host: Arc<dyn HostGpu>,
     buffer_addrs: Arc<BufferAddressRegistry>,
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
+    shadow_arena: OnceLock<(Arc<ShadowArenaOwner>, Arc<RtControlState>)>,
     state: Arc<Mutex<GpuVaTableOwnerState>>,
 }
 
@@ -210,8 +213,54 @@ impl GpuVaTableOwner {
             host,
             buffer_addrs,
             deferred_buffer_reaper,
+            shadow_arena: OnceLock::new(),
             state: Arc::new(Mutex::new(GpuVaTableOwnerState::default())),
         }
+    }
+
+    /// Attach the device-scoped [`ShadowArenaOwner`] and [`RtControlState`] so `ShadowArena`
+    /// mode overrides shadowed slab entries in the GPU VA->BDA table and bumps the cache key on
+    /// shadow creation/eviction (`#1015`).
+    pub fn attach_shadow_arena(
+        &self,
+        shadow_arena: Arc<ShadowArenaOwner>,
+        rt_control: Arc<RtControlState>,
+    ) {
+        let _ = self.shadow_arena.set((shadow_arena, rt_control));
+    }
+
+    /// Active shadow-arena generation governing VA-table snapshot caching (`0` when `Off`,
+    /// unattached, or before any shadow has been created).
+    #[inline]
+    #[must_use]
+    pub fn active_shadow_generation(&self) -> u64 {
+        let Some((sa, rt)) = self.shadow_arena.get() else {
+            return 0;
+        };
+        if rt.diag_psb_uma_mode() == DiagPsbUmaMode::ShadowArena {
+            sa.generation()
+        } else {
+            0
+        }
+    }
+
+    fn snapshot_active_shadow_overrides(
+        &self,
+    ) -> (
+        u64,
+        Option<std::collections::HashMap<BufferId, ShadowVaOverride>>,
+    ) {
+        let Some((sa, rt)) = self.shadow_arena.get() else {
+            return (0, None);
+        };
+        if rt.diag_psb_uma_mode() != DiagPsbUmaMode::ShadowArena {
+            return (0, None);
+        }
+        let shadow_gen = sa.generation();
+        if !sa.has_any() {
+            return (shadow_gen, None);
+        }
+        (shadow_gen, Some(sa.snapshot_va_overrides()))
     }
 
     /// Return the latest committed, read-only [`VaTableBinding`] for `#934`/`#935` private root
@@ -354,11 +403,13 @@ impl GpuVaTableOwner {
 
     fn sync_upload_impl(&self, force: bool) -> GpuResult<VaTableBinding> {
         let current_gen = self.buffer_addrs.mutation_generation();
+        let current_shadow_gen = self.active_shadow_generation();
         {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if !force
                 && let Some(binding) = state.active_binding
                 && binding.mutation_generation == current_gen
+                && binding.shadow_generation == current_shadow_gen
             {
                 return Ok(binding);
             }
@@ -366,7 +417,14 @@ impl GpuVaTableOwner {
 
         // Build CPU snapshot and populate the immutable host-visible buffer OUTSIDE `self.state`
         // so concurrent readers (`current_va_table_binding()`) never stall behind snapshot builds.
-        let mut snapshot = build_va_table_snapshot(&self.buffer_addrs, &*self.host, 0);
+        let (shadow_gen, shadow_overrides) = self.snapshot_active_shadow_overrides();
+        let mut snapshot = build_va_table_snapshot_with_overrides(
+            &self.buffer_addrs,
+            &*self.host,
+            0,
+            self.host.features().max_buffer_bytes,
+            shadow_overrides.as_ref(),
+        );
         let payload = snapshot.to_gpu_bytes();
         let byte_size = payload.len() as u64;
 
@@ -419,6 +477,7 @@ impl GpuVaTableOwner {
             if !force
                 && let Some(existing) = state.active_binding
                 && existing.mutation_generation >= snapshot.mutation_generation
+                && existing.shadow_generation == shadow_gen
             {
                 // A concurrent sync already published an equal-or-newer generation; destroy our
                 // never-published buffer cleanly outside the lock.
@@ -443,6 +502,7 @@ impl GpuVaTableOwner {
                 zero_sentinel_buffer: sentinels.zero_buf,
                 sink_sentinel_buffer: sentinels.sink_buf,
                 mutation_generation: snapshot.mutation_generation,
+                shadow_generation: shadow_gen,
             };
             if let Some(prev) = state.active_binding.replace(binding) {
                 retired_buf = Some((prev.table_buffer, prev.table_byte_size));
@@ -481,11 +541,13 @@ impl GpuVaTableOwner {
         cmd_kind: CommandListKind,
     ) -> GpuResult<VaTableUpload> {
         let current_gen = self.buffer_addrs.mutation_generation();
+        let current_shadow_gen = self.active_shadow_generation();
         {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if state.active_storage == Some(TableStorageKind::DeviceLocal)
                 && let Some(binding) = state.active_binding
                 && binding.mutation_generation == current_gen
+                && binding.shadow_generation == current_shadow_gen
             {
                 return Ok(VaTableUpload {
                     binding,
@@ -498,7 +560,14 @@ impl GpuVaTableOwner {
         }
 
         // Build CPU snapshot outside `self.state`.
-        let mut snapshot = build_va_table_snapshot(&self.buffer_addrs, &*self.host, 0);
+        let (shadow_gen, shadow_overrides) = self.snapshot_active_shadow_overrides();
+        let mut snapshot = build_va_table_snapshot_with_overrides(
+            &self.buffer_addrs,
+            &*self.host,
+            0,
+            self.host.features().max_buffer_bytes,
+            shadow_overrides.as_ref(),
+        );
         let payload = snapshot.to_gpu_bytes();
         let byte_size = payload.len() as u64;
 
@@ -509,6 +578,7 @@ impl GpuVaTableOwner {
             if state.active_storage == Some(TableStorageKind::DeviceLocal)
                 && let Some(existing) = state.active_binding
                 && existing.mutation_generation >= snapshot.mutation_generation
+                && existing.shadow_generation == shadow_gen
             {
                 return Ok(VaTableUpload {
                     binding: existing,
@@ -625,6 +695,7 @@ impl GpuVaTableOwner {
             zero_sentinel_buffer: sentinels.zero_buf,
             sink_sentinel_buffer: sentinels.sink_buf,
             mutation_generation: snapshot.mutation_generation,
+            shadow_generation: shadow_gen,
         };
 
         Ok(VaTableUpload {

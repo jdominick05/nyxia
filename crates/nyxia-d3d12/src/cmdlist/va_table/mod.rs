@@ -50,7 +50,7 @@ pub use gpu_owner::{
 };
 pub use snapshot::{
     VaLookupResult, VaTableBuildStats, VaTableSnapshot, build_va_table_snapshot,
-    build_va_table_snapshot_with_cap,
+    build_va_table_snapshot_with_cap, build_va_table_snapshot_with_overrides,
 };
 
 /// Exact byte stride of one GPU [`VaTableEntry`] record in both Rust and SPIR-V.
@@ -220,6 +220,8 @@ pub struct VaTableBinding {
     pub sink_sentinel_buffer: BufferId,
     /// `BufferAddressRegistry::mutation_generation()` captured by this snapshot.
     pub mutation_generation: u64,
+    /// `ShadowArenaOwner::generation()` captured by this snapshot (`0` when `Off` or unattached).
+    pub shadow_generation: u64,
 }
 
 /// Compute the safe 16-byte-aligned read-only zero-sentinel address for an OOB/unmapped load.

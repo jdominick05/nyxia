@@ -53,6 +53,16 @@ pub struct GpuExecutionMilestones {
     pub diag_psb_uma_rejected_unknown: AtomicU64,
     /// `DeviceLost` GPU faults observed on queues carrying a `verified_extent`-admitted command list.
     pub diag_psb_uma_gpu_faults: AtomicU64,
+    /// Guarded mutating compute dispatches admitted via isolated GPU shadow arena (`#1015`).
+    pub diag_shadow_admitted: AtomicU64,
+    /// Total GPU-only shadow slab entries created across the process (`#1015`).
+    pub diag_shadow_slabs_created: AtomicU64,
+    /// Cumulative GPU-only shadow buffer bytes allocated across created/refreshed slabs (`#1015`).
+    pub diag_shadow_bytes_allocated: AtomicU64,
+    /// Number of shadow slab replacements/refreshes triggered by metadata/generation change (`#1015`).
+    pub diag_shadow_refreshes: AtomicU64,
+    /// Out-of-span writes detected strictly in synthetic bounded canary verification (`#1015`).
+    pub diag_shadow_overshoot_writes: AtomicU64,
     pub rt_stage_gated_dispatches_skipped: AtomicU64,
     pub pso_stream_rejects: AtomicU64,
     pub pso_stream_rejects_mesh_stage: AtomicU64,
@@ -108,6 +118,11 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub diag_psb_uma_admitted: u64,
     pub diag_psb_uma_rejected_unknown: u64,
     pub diag_psb_uma_gpu_faults: u64,
+    pub diag_shadow_admitted: u64,
+    pub diag_shadow_slabs_created: u64,
+    pub diag_shadow_bytes_allocated: u64,
+    pub diag_shadow_refreshes: u64,
+    pub diag_shadow_overshoot_writes: u64,
     pub rt_stage_gated_dispatches_skipped: u64,
     pub pso_stream_rejects: u64,
     pub pso_stream_rejects_mesh_stage: u64,
@@ -214,6 +229,21 @@ impl GpuExecutionMilestonesSnapshot {
             diag_psb_uma_gpu_faults: self
                 .diag_psb_uma_gpu_faults
                 .saturating_sub(baseline.diag_psb_uma_gpu_faults),
+            diag_shadow_admitted: self
+                .diag_shadow_admitted
+                .saturating_sub(baseline.diag_shadow_admitted),
+            diag_shadow_slabs_created: self
+                .diag_shadow_slabs_created
+                .saturating_sub(baseline.diag_shadow_slabs_created),
+            diag_shadow_bytes_allocated: self
+                .diag_shadow_bytes_allocated
+                .saturating_sub(baseline.diag_shadow_bytes_allocated),
+            diag_shadow_refreshes: self
+                .diag_shadow_refreshes
+                .saturating_sub(baseline.diag_shadow_refreshes),
+            diag_shadow_overshoot_writes: self
+                .diag_shadow_overshoot_writes
+                .saturating_sub(baseline.diag_shadow_overshoot_writes),
             rt_stage_gated_dispatches_skipped: self
                 .rt_stage_gated_dispatches_skipped
                 .saturating_sub(baseline.rt_stage_gated_dispatches_skipped),
@@ -284,6 +314,11 @@ impl GpuExecutionMilestones {
             diag_psb_uma_admitted: AtomicU64::new(0),
             diag_psb_uma_rejected_unknown: AtomicU64::new(0),
             diag_psb_uma_gpu_faults: AtomicU64::new(0),
+            diag_shadow_admitted: AtomicU64::new(0),
+            diag_shadow_slabs_created: AtomicU64::new(0),
+            diag_shadow_bytes_allocated: AtomicU64::new(0),
+            diag_shadow_refreshes: AtomicU64::new(0),
+            diag_shadow_overshoot_writes: AtomicU64::new(0),
             rt_stage_gated_dispatches_skipped: AtomicU64::new(0),
             pso_stream_rejects: AtomicU64::new(0),
             pso_stream_rejects_mesh_stage: AtomicU64::new(0),
@@ -340,6 +375,11 @@ impl GpuExecutionMilestones {
                 .diag_psb_uma_rejected_unknown
                 .load(Ordering::Acquire),
             diag_psb_uma_gpu_faults: self.diag_psb_uma_gpu_faults.load(Ordering::Acquire),
+            diag_shadow_admitted: self.diag_shadow_admitted.load(Ordering::Acquire),
+            diag_shadow_slabs_created: self.diag_shadow_slabs_created.load(Ordering::Acquire),
+            diag_shadow_bytes_allocated: self.diag_shadow_bytes_allocated.load(Ordering::Acquire),
+            diag_shadow_refreshes: self.diag_shadow_refreshes.load(Ordering::Acquire),
+            diag_shadow_overshoot_writes: self.diag_shadow_overshoot_writes.load(Ordering::Acquire),
             rt_stage_gated_dispatches_skipped: self
                 .rt_stage_gated_dispatches_skipped
                 .load(Ordering::Acquire),
@@ -399,6 +439,12 @@ impl GpuExecutionMilestones {
         self.diag_psb_uma_rejected_unknown
             .store(0, Ordering::Release);
         self.diag_psb_uma_gpu_faults.store(0, Ordering::Release);
+        self.diag_shadow_admitted.store(0, Ordering::Release);
+        self.diag_shadow_slabs_created.store(0, Ordering::Release);
+        self.diag_shadow_bytes_allocated.store(0, Ordering::Release);
+        self.diag_shadow_refreshes.store(0, Ordering::Release);
+        self.diag_shadow_overshoot_writes
+            .store(0, Ordering::Release);
         self.rt_stage_gated_dispatches_skipped
             .store(0, Ordering::Release);
         self.pso_stream_rejects.store(0, Ordering::Release);
@@ -730,6 +776,37 @@ pub fn record_diag_psb_uma_rejected_unknown() {
 pub fn record_diag_psb_uma_gpu_fault() {
     GPU_MILESTONES
         .diag_psb_uma_gpu_faults
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `diag_shadow_admitted` (`#1015`).
+pub fn record_diag_shadow_admitted() {
+    GPU_MILESTONES
+        .diag_shadow_admitted
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `diag_shadow_slabs_created` and add `bytes` to `diag_shadow_bytes_allocated` (`#1015`).
+pub fn record_diag_shadow_slab_created(bytes: u64) {
+    GPU_MILESTONES
+        .diag_shadow_slabs_created
+        .fetch_add(1, Ordering::Relaxed);
+    GPU_MILESTONES
+        .diag_shadow_bytes_allocated
+        .fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Increment `diag_shadow_refreshes` (`#1015`).
+pub fn record_diag_shadow_refresh() {
+    GPU_MILESTONES
+        .diag_shadow_refreshes
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `diag_shadow_overshoot_writes` (`#1015`, synthetic bounded verification only).
+pub fn record_diag_shadow_overshoot_write() {
+    GPU_MILESTONES
+        .diag_shadow_overshoot_writes
         .fetch_add(1, Ordering::Relaxed);
 }
 

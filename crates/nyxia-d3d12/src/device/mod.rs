@@ -501,6 +501,8 @@ pub struct DeviceState {
     /// Lazily-allocated GPU-readable Guest-VA -> Host-BDA translation table owner and dedicated
     /// read-only zero / writable scratch-sink OOB sentinel buffers (`#933`).
     pub va_table: Arc<GpuVaTableOwner>,
+    /// Device-scoped retained GPU-only shadow arena owner (`#1015`).
+    pub shadow_arena: Arc<crate::cmdlist::ShadowArenaOwner>,
     /// Device-scoped RT bringup stage gate, PSO allow/deny filter, and timestamp enable flag (`#937`).
     pub rt_control: Arc<crate::rt_control::RtControlState>,
     /// Lazily-allocated bounded internal RT GPU timestamp query ring (`#937`).
@@ -531,6 +533,7 @@ impl Drop for DeviceState {
         inline_root_sigs.clear();
         drop(inline_root_sigs);
         self.va_table.retire_all_for_device_drop();
+        self.shadow_arena.retire_all_for_device_drop();
         let deferred_views = self.deferred_view_reaper.take_for_device_drop();
         let deferred_textures = self.deferred_texture_reaper.take_for_device_drop();
         let deferred_buffers = self.deferred_buffer_reaper.take_for_device_drop();
@@ -896,12 +899,18 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         Arc::clone(&deferred_host_handle_reaper),
         crate::pipeline_prewarm::PrewarmConfig::from_env(),
     );
+    let shadow_arena = Arc::new(crate::cmdlist::ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&deferred_buffer_reaper),
+    ));
     let va_table = Arc::new(GpuVaTableOwner::new(
         Arc::clone(&host),
         Arc::clone(&buffer_addrs),
         Arc::clone(&deferred_buffer_reaper),
     ));
     let rt_control = Arc::new(crate::rt_control::RtControlState::from_env());
+    va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
     let rt_timestamps = crate::rt_control::RtTimestampCollector::new(Arc::clone(&host));
     let dev = ComObject::new(
         vtbl,
@@ -956,6 +965,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             eager_translation: AtomicBool::new(pipelines::eager_translation_from_env()),
             usage_journal: std::sync::OnceLock::new(),
             va_table,
+            shadow_arena,
             rt_control,
             rt_timestamps,
             com_this: AtomicUsize::new(0),

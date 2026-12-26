@@ -2395,6 +2395,11 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             Arc::clone(&buffer_addrs),
             Arc::clone(&deferred_buffer_reaper),
         ));
+        let shadow_arena = Arc::new(crate::cmdlist::ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&deferred_buffer_reaper),
+        ));
         let prewarm_host = Arc::clone(&host);
         let rt_timestamps = crate::rt_control::RtTimestampCollector::new(Arc::clone(&host));
         DeviceState {
@@ -2451,6 +2456,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             eager_translation: std::sync::atomic::AtomicBool::new(false),
             usage_journal: std::sync::OnceLock::new(),
             va_table,
+            shadow_arena,
             rt_control: Arc::new(crate::rt_control::RtControlState::from_env()),
             rt_timestamps,
             com_this: AtomicUsize::new(0),

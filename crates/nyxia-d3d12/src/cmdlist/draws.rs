@@ -784,36 +784,12 @@ pub(super) unsafe fn cmd_dispatch_inner(
         }
         return;
     }
-    if let Some(reason) =
-        rec.eval_compute_psb_bitcast_skip_reason(obj.state.rt_control.diag_psb_uma_mode())
-    {
-        crate::trace::record_unbounded_psb_bitcast_dispatch_skipped();
-        crate::trace::trace_unbounded_psb_bitcast_dispatch_skipped(
-            gx,
-            gy,
-            gz,
-            u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
-            u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
-        );
-        let pending_extents = if crate::frame_inspect::is_capturing() {
-            let ord = rec.compute_pso.as_ref().and_then(|p| {
-                crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
-            });
-            rec.record_frame_inspect_skip_with_grid(
-                "unbounded_psb_bitcast_dispatches",
-                ord,
-                reason,
-                [gx, gy, gz],
-            )
-        } else {
-            None
-        };
-        drop(rec);
-        if let Some((ev_idx, probes)) = pending_extents {
-            super::recording::resolve_and_patch_psb_skip_extents(obj, ev_idx, &probes);
-        }
+    let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
+    let Some(mut rec) =
+        super::recording::admit_compute_psb_two_phase(obj, rec, diag_mode, gx, gy, gz)
+    else {
         return;
-    }
+    };
     if rec.compute_pso_uses_va_translated_bda
         && let crate::rt_control::RtGateDecision::Skip {
             kind,
@@ -854,7 +830,16 @@ pub(super) unsafe fn cmd_dispatch_inner(
         crate::trace::trace_cmdlist_dispatch_rejected("ensure_segment_failed");
         return;
     };
-    if let Err(reason) = rec.flush_compute_root(&obj.state.host, cmd) {
+    let shadow_mode = diag_mode == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+    if let Err(reason) = rec.flush_compute_root(
+        &obj.state.host,
+        cmd,
+        obj.state.shadow_arena().map(Arc::as_ref),
+        shadow_mode,
+    ) {
+        if reason == "shadow_chunk_crossing" {
+            crate::trace::record_diag_psb_uma_rejected_unknown();
+        }
         crate::trace::record_compute_dispatch_rejected();
         crate::trace::trace_cmdlist_dispatch_rejected(reason);
         return;

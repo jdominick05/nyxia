@@ -184,6 +184,21 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// `DeviceLost` GPU faults observed on queues carrying a `verified_extent`-admitted list.
     #[serde(default)]
     pub(crate) diag_psb_uma_gpu_faults: u64,
+    /// Guarded mutating compute dispatches admitted via isolated GPU shadow arena (`#1015`).
+    #[serde(default)]
+    pub(crate) diag_shadow_admitted: u64,
+    /// Total GPU-only shadow slab entries created (`#1015`).
+    #[serde(default)]
+    pub(crate) diag_shadow_slabs_created: u64,
+    /// Cumulative GPU-only shadow buffer bytes allocated (`#1015`).
+    #[serde(default)]
+    pub(crate) diag_shadow_bytes_allocated: u64,
+    /// Number of shadow slab refreshes triggered by metadata/generation change (`#1015`).
+    #[serde(default)]
+    pub(crate) diag_shadow_refreshes: u64,
+    /// Out-of-span writes detected strictly in synthetic bounded canary verification (`#1015`).
+    #[serde(default)]
+    pub(crate) diag_shadow_overshoot_writes: u64,
     /// Number of VA-translated compute dispatches cleanly skipped by `NYXIA_RT_STAGE` /
     /// `NYXIA_RT_ALLOW_PSO` / `NYXIA_RT_DENY_PSO`.
     #[serde(default)]

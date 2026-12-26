@@ -1210,8 +1210,20 @@ fn parse_diag_psb_uma_mode_fails_closed() {
         parse_diag_psb_uma_mode(Some("  VERIFIED_EXTENT  ")),
         DiagPsbUmaMode::VerifiedExtent
     );
+    assert_eq!(
+        parse_diag_psb_uma_mode(Some("shadow_arena")),
+        DiagPsbUmaMode::ShadowArena
+    );
+    assert_eq!(
+        parse_diag_psb_uma_mode(Some("  SHADOW_ARENA  ")),
+        DiagPsbUmaMode::ShadowArena
+    );
     assert_eq!(DiagPsbUmaMode::Off.as_str(), "off");
     assert_eq!(DiagPsbUmaMode::VerifiedExtent.as_str(), "verified_extent");
+    assert_eq!(DiagPsbUmaMode::ShadowArena.as_str(), "shadow_arena");
+    assert!(!DiagPsbUmaMode::Off.uses_verified_extent());
+    assert!(DiagPsbUmaMode::VerifiedExtent.uses_verified_extent());
+    assert!(DiagPsbUmaMode::ShadowArena.uses_verified_extent());
 }
 
 #[test]

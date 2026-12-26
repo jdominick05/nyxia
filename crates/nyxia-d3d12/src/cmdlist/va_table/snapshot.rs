@@ -530,6 +530,20 @@ pub fn build_va_table_snapshot_with_cap(
     version: u64,
     chunk_cap_bytes: u64,
 ) -> VaTableSnapshot {
+    build_va_table_snapshot_with_overrides(registry, host, version, chunk_cap_bytes, None)
+}
+
+/// Same as [`build_va_table_snapshot_with_cap`] with optional per-slab shadow-arena BDA overrides
+/// (`#1015`) so VA-translated readers (including software BVH traversal) resolve shadowed slabs
+/// to their GPU-only shadow chunk BDA(s).
+#[must_use]
+pub fn build_va_table_snapshot_with_overrides(
+    registry: &BufferAddressRegistry,
+    host: &dyn HostGpu,
+    version: u64,
+    chunk_cap_bytes: u64,
+    shadow_overrides: Option<&HashMap<BufferId, crate::cmdlist::shadow_arena::ShadowVaOverride>>,
+) -> VaTableSnapshot {
     let start_time = Instant::now();
     let raw = registry.snapshot_raw_state();
     let live_input_entries = raw.entries.len();
@@ -551,6 +565,55 @@ pub fn build_va_table_snapshot_with_cap(
     } in &raw.entries
     {
         if *base == 0 || *size == 0 {
+            continue;
+        }
+        let flags = if *is_uma_slab {
+            VA_ENTRY_FLAG_UMA_SLAB
+        } else {
+            0
+        };
+        if let Some(ov) = shadow_overrides.and_then(|map| map.get(id))
+            && ov.guest_base == *base
+            && ov.slab_size == *size
+            && ov.slab_generation == *seq
+        {
+            let multi_chunk = ov.chunks.len() > 1;
+            let mut eff_total = 0u64;
+            for (chunk_idx, &(chunk_off, chunk_len, shadow_bda)) in ov.chunks.iter().enumerate() {
+                if shadow_bda == 0 || chunk_len == 0 || chunk_off >= *size {
+                    continue;
+                }
+                let Some(guest_start) = base.checked_add(chunk_off) else {
+                    continue;
+                };
+                let mut eff_len = chunk_len.min(*size - chunk_off);
+                let max_guest = u64::MAX - guest_start;
+                let max_host = u64::MAX - shadow_bda;
+                eff_len = eff_len.min(max_guest).min(max_host);
+                if eff_len == 0 {
+                    continue;
+                }
+                eff_total = eff_total.saturating_add(eff_len);
+                let chunk_flags = if multi_chunk {
+                    flags | VA_ENTRY_FLAG_CHUNK_SPLIT
+                } else {
+                    flags
+                };
+                // Mix `chunk_idx` into `coalesce_key` so separate shadow `VkBuffer` chunks can
+                // never merge into a single interval even if their BDAs happen to be adjacent.
+                let coalesce_key = seq.wrapping_add(((chunk_idx as u64) + 1).rotate_left(40));
+                backing_weighted.push(WeightedInterval {
+                    priority: *seq,
+                    start: guest_start,
+                    end: guest_start + eff_len,
+                    host_bda_start: shadow_bda,
+                    flags: chunk_flags,
+                    coalesce_key,
+                });
+            }
+            if chunk_cap_bytes > 0 && eff_total > chunk_cap_bytes {
+                entries_exceeding_max_buffer_bytes += 1;
+            }
             continue;
         }
         let resolved = *resolved_ids.entry(*id).or_insert_with(|| {
@@ -576,11 +639,6 @@ pub fn build_va_table_snapshot_with_cap(
         if chunk_cap_bytes > 0 && eff_size > chunk_cap_bytes {
             entries_exceeding_max_buffer_bytes += 1;
         }
-        let flags = if *is_uma_slab {
-            VA_ENTRY_FLAG_UMA_SLAB
-        } else {
-            0
-        };
         backing_weighted.push(WeightedInterval {
             priority: *seq,
             start: *base,
