@@ -9483,3 +9483,130 @@ fn fragment_inline_sq_img_samp_s_brev_b32_builds_point_filtered_w2() {
         "single inline static sampler must only index binding 1 slot 0: {binding1_const_indices:?}"
     );
 }
+
+// --- Issue #1001: Gantry 76a73ed regressions (gantry#214 EXEC phi, gantry#213 s_mov_b64 const_u32) ---
+
+#[test]
+fn compute_exec_phi_coerces_u32_arm_wave32_and_wave64() {
+    // gantry#214 (0b00786): in compute shaders, an EXEC phi must stay pinned to
+    // Ty::Bool and coerce Ty::U32 incoming edges in both Wave32 and Wave64.
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let t1_records = [[0, 0, 2, 0, 0]]; // s[0:1] = root constants (Ty::U32)
+
+    let cases = [
+        (
+            "wave32",
+            32u32,
+            vec![
+                0xBF06_8000,          // [0] s_cmp_eq_u32 s0, 0
+                0xBF84_0003,          // [1] s_cbranch_scc0 +3 -> [5] (else)
+                0x7D88_0084,          // [2] v_cmp_gt_u32 vcc, 4, v0
+                sop1(0x3C, 12, 0x6A), // [3] s_and_saveexec_b32 s12, vcc (Ty::Bool arm)
+                0xBF82_0001,          // [4] s_branch +1 -> [6] (merge)
+                sop1(0x03, 0x7E, 0),  // [5] s_mov_b32 exec_lo, s0 (Ty::U32 source into EXEC phi)
+                vop1(1, 2, 0x81),     // [6] v_mov_b32 v2, 1 (keeps EXEC live at merge)
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "wave64",
+            64u32,
+            vec![
+                0xBF06_8000,          // [0] s_cmp_eq_u32 s0, 0
+                0xBF84_0003,          // [1] s_cbranch_scc0 +3 -> [5] (else)
+                0x7D88_0084,          // [2] v_cmp_gt_u32 vcc, 4, v0
+                sop1(0x24, 12, 0x6A), // [3] s_and_saveexec_b64 s[12:13], vcc (Ty::Bool arm)
+                0xBF82_0001,          // [4] s_branch +1 -> [6] (merge)
+                sop1(0x04, 0x7E, 0),  // [5] s_mov_b64 exec, s[0:1] (Ty::U32 sources into EXEC phi)
+                vop1(1, 2, 0x81),     // [6] v_mov_b32 v2, 1 (keeps EXEC live at merge)
+                S_ENDPGM,
+            ],
+        ),
+    ];
+
+    for (label, threads_x, isa) in cases {
+        let fssm = build_compute_fssm_image(0x008A, threads_x, &isa, &t1_records);
+        let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+        let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse compute EXEC phi DXBC");
+
+        let compiled = compile_nobc_fssm_to_spirv_with_meta(
+            &container,
+            &dxil,
+            ShaderStage::Compute,
+            Some(&rs),
+        )
+        .unwrap_or_else(|e| panic!("{label} compute EXEC phi must compile: {e:?}"));
+        assert_eq!(compiled.words[0], SPIRV_MAGIC);
+        assert_eq!(
+            validate_with_spirv_val(&compiled.words),
+            None,
+            "{label} compute EXEC phi spirv-val"
+        );
+    }
+}
+
+#[test]
+fn compute_s_mov_b64_table_ptr_const_hi_propagates_across_phi() {
+    // gantry#213 (76a73ed): collect_const_u32 propagates lo/hi halves of s_mov_b64
+    // independently, preserving a constant high word (0) alongside a non-constant
+    // TablePtr32 low word across a branch/phi join.
+    let rs = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange {
+                    kind: DescriptorKind::ConstantBufferView,
+                    count: 1,
+                }],
+            },
+            RootParamMeta::Constants {
+                shader_register: 1,
+                register_space: 0,
+                dword_count: 1,
+            },
+        ],
+        static_samplers: Vec::new(),
+    };
+    let t1_records = [
+        [3, 0x00, 1, 0, 0],            // s0 = TablePtr32 (param 0, range 0, non-const lo)
+        [0, 0x00, 1, 0, (1 << 8) | 1], // s1 = root constant (param 1, predicate)
+    ];
+    let mut isa = vec![
+        s_mov_b32(2, 0),    // [0] s2 = s0 (TablePtr32 lo, non-const)
+        s_mov_b32(6, 0),    // [1] s6 = s0 (TablePtr32 lo, non-const)
+        0xBF06_8001,        // [2] s_cmp_eq_u32 s1, 0
+        0xBF84_0003,        // [3] s_cbranch_scc0 +3 -> [7] (else)
+        s_mov_b32(3, 0x80), // [4] s3 = 0 (const hi, branch-local)
+        sop1(0x04, 4, 2),   // [5] s_mov_b64 s[4:5], s[2:3] (arm A)
+        0xBF82_0002,        // [6] s_branch +2 -> [9] (merge)
+        s_mov_b32(7, 0x80), // [7] s7 = 0 (const hi, branch-local)
+        sop1(0x04, 4, 6),   // [8] s_mov_b64 s[4:5], s[6:7] (arm B)
+    ];
+    isa.extend_from_slice(&s_load_dwordx4(8, 4, 0)); // [9..10] load via joined s[4:5]
+    isa.push(vop1(1, 0, 8)); // [11] keep loaded value live
+    isa.push(S_ENDPGM);
+
+    let fssm = build_compute_fssm_image(0x0000, 32, &isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse s_mov_b64 TablePtr32 phi DXBC");
+
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("s_mov_b64 TablePtr32 non-const lo + const hi phi must compile");
+    assert_eq!(compiled.words[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&compiled.words),
+        None,
+        "s_mov_b64 TablePtr32 const hi phi spirv-val"
+    );
+}
