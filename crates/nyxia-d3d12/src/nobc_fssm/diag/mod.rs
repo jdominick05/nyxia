@@ -46,8 +46,8 @@ pub(super) use self::fallback::{is_bvh_intersect_mnemonic, program_needs_bvh_stu
 pub(super) use self::format::format_osg_summary;
 #[allow(unused_imports)]
 pub(super) use self::format::{
-    MAX_FSSM_DIAG_ERR_CHARS, format_inst_operand_summary, format_mapped_vgprs_summary,
-    sanitize_diag_error, stage_label,
+    MAX_FSSM_DIAG_ERR_CHARS, MAX_FSSM_SPV_ERR_WIN_OPS_CHARS, format_inst_operand_summary,
+    format_mapped_vgprs_summary, format_spv_err_win_ops_with_cap, sanitize_diag_error, stage_label,
 };
 pub use self::header::FssmDiagHeader;
 pub(super) use self::header::{FSSM_T1_COUNT_OFFSET, is_recognized_preamble_hdr};

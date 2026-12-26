@@ -1,14 +1,17 @@
 use super::super::*;
 use super::format::{
-    format_diag_operand, format_scalar_operand, format_sgpr_list, format_vector_operand,
-    format_vgpr_list, sanitize_diag_error,
+    format_diag_operand, format_scalar_operand, format_sgpr_list, format_spv_err_win_ops,
+    format_vector_operand, format_vgpr_list, sanitize_diag_error,
 };
 
 /// Maximum number of unique instruction mnemonics formatted in `fssm_sgpr_diag`.
 pub(in super::super) const MAX_FSSM_DIAG_INSTS: usize = 6;
 
-/// Number of instructions captured before and after the failing opcode in `err_win=[...]`.
-const FSSM_SPV_ERR_OP_WINDOW_RADIUS: usize = 4;
+/// Number of instructions captured before the failing opcode in `err_win=[...]` and `err_win_ops=[...]`.
+const FSSM_SPV_ERR_OP_WINDOW_BEFORE: usize = 8;
+
+/// Number of instructions captured after the failing opcode in `err_win=[...]` and `err_win_ops=[...]`.
+const FSSM_SPV_ERR_OP_WINDOW_AFTER: usize = 4;
 
 /// Maximum number of decoded instruction mnemonics formatted in `code_head=[...]`.
 const MAX_FSSM_CODE_HEAD_INSTS: usize = 16;
@@ -464,6 +467,7 @@ fn format_inst_mnemonic_or_tag(inst: &gfx10::Instruction) -> String {
 pub(in super::super) struct FssmErrOpWindow {
     pub(in super::super) err_op: String,
     pub(in super::super) err_win: String,
+    pub(in super::super) err_win_ops: String,
     pub(in super::super) center_inst: gfx10::Instruction,
 }
 
@@ -485,6 +489,7 @@ pub(super) fn err_op_name_for_sig(err_op: Option<&str>) -> String {
 pub(in super::super) fn extract_spv_err_op_window_from_decoded(
     decoded: &[gfx10::Instruction],
     offset: usize,
+    wave64: bool,
 ) -> Option<FssmErrOpWindow> {
     let center = decoded.iter().position(|inst| {
         let byte_len = inst.words.len().saturating_mul(4);
@@ -492,21 +497,24 @@ pub(in super::super) fn extract_spv_err_op_window_from_decoded(
         offset >= inst.offset && offset < end
     })?;
     let err_op = format_inst_mnemonic_or_tag(&decoded[center]);
-    let start = center.saturating_sub(FSSM_SPV_ERR_OP_WINDOW_RADIUS);
+    let start = center.saturating_sub(FSSM_SPV_ERR_OP_WINDOW_BEFORE);
     let end = center
-        .saturating_add(FSSM_SPV_ERR_OP_WINDOW_RADIUS)
+        .saturating_add(FSSM_SPV_ERR_OP_WINDOW_AFTER)
         .saturating_add(1)
         .min(decoded.len());
+    let window = &decoded[start..end];
     let mut err_win = String::new();
-    for (i, inst) in decoded[start..end].iter().enumerate() {
+    for (i, inst) in window.iter().enumerate() {
         if i > 0 {
             err_win.push(',');
         }
         err_win.push_str(&format_inst_mnemonic_or_tag(inst));
     }
+    let err_win_ops = format_spv_err_win_ops(window, center - start, wave64);
     Some(FssmErrOpWindow {
         err_op,
         err_win,
+        err_win_ops,
         center_inst: decoded[center].clone(),
     })
 }
@@ -514,10 +522,11 @@ pub(in super::super) fn extract_spv_err_op_window_from_decoded(
 pub(in super::super) fn extract_spv_err_op_window(
     isa: &[u8],
     offset: Option<usize>,
+    wave64: bool,
 ) -> Option<FssmErrOpWindow> {
     let off = offset?;
     let decoded = gfx10::decode(isa).ok()?;
-    extract_spv_err_op_window_from_decoded(&decoded, off)
+    extract_spv_err_op_window_from_decoded(&decoded, off, wave64)
 }
 
 pub(super) fn format_fssm_code_head_mnemonics(decoded: &[gfx10::Instruction]) -> String {

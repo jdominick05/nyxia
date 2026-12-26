@@ -4407,31 +4407,138 @@ fn extract_spv_err_op_window_center_and_boundary_edges() {
     assert_eq!(decoded.len(), 12);
 
     // Start boundary (center 0): [0..=4] -> 5 entries.
-    let w0 = extract_spv_err_op_window_from_decoded(&decoded, decoded[0].offset).unwrap();
+    let w0 = extract_spv_err_op_window_from_decoded(&decoded, decoded[0].offset, false).unwrap();
     assert_eq!(w0.err_op, "s_nop@0x0");
     assert_eq!(w0.err_win.split(',').count(), 5);
     assert!(w0.err_win.starts_with("s_nop@0x0,"));
+    let w0_ops: Vec<&str> = w0.err_win_ops.split(';').collect();
+    assert_eq!(w0_ops.len(), 5);
+    assert!(w0_ops[0].starts_with("*s_nop(") && w0_ops[0].ends_with("@0x0"));
+    assert_eq!(w0_ops.iter().filter(|s| s.starts_with('*')).count(), 1);
 
-    // Middle + interior byte of 8-byte exp instruction (center 5): [1..=9] -> 9 entries.
-    let w5 = extract_spv_err_op_window_from_decoded(&decoded, exp_off + 4).unwrap();
+    // Middle + interior byte of 8-byte exp instruction (center 5): [0..=9] -> 10 entries.
+    let w5 = extract_spv_err_op_window_from_decoded(&decoded, exp_off + 4, false).unwrap();
     assert_eq!(w5.err_op, format!("exp@0x{exp_off:x}"));
     assert_eq!(w5.center_inst.offset, exp_off);
     let w5_items: Vec<&str> = w5.err_win.split(',').collect();
-    assert_eq!(w5_items.len(), 9);
-    assert_eq!(w5_items[4], w5.err_op);
+    assert_eq!(w5_items.len(), 10);
+    assert_eq!(w5_items[5], w5.err_op);
+    let w5_ops: Vec<&str> = w5.err_win_ops.split(';').collect();
+    assert_eq!(w5_ops.len(), 10);
+    assert!(
+        w5_ops[5].starts_with("*exp(") && w5_ops[5].ends_with(&format!("@0x{exp_off:x}")),
+        "unexpected center entry: {}",
+        w5_ops[5]
+    );
+    assert_eq!(w5_ops.iter().filter(|s| s.starts_with('*')).count(), 1);
 
-    // End boundary (center 11): [7..=11] -> 5 entries.
+    // End boundary (center 11): [3..=11] -> 9 entries.
     let last_off = decoded[11].offset;
-    let w11 = extract_spv_err_op_window(&isa, Some(last_off)).unwrap();
+    let w11 = extract_spv_err_op_window(&isa, Some(last_off), false).unwrap();
     assert_eq!(w11.err_op, format!("s_endpgm@0x{last_off:x}"));
     assert_eq!(w11.center_inst.offset, last_off);
     let w11_items: Vec<&str> = w11.err_win.split(',').collect();
-    assert_eq!(w11_items.len(), 5);
+    assert_eq!(w11_items.len(), 9);
     assert_eq!(*w11_items.last().unwrap(), w11.err_op);
+    let w11_ops: Vec<&str> = w11.err_win_ops.split(';').collect();
+    assert_eq!(w11_ops.len(), 9);
+    assert!(
+        w11_ops[8].starts_with("*s_endpgm(") && w11_ops[8].ends_with(&format!("@0x{last_off:x}")),
+        "unexpected end center entry: {}",
+        w11_ops[8]
+    );
+    assert_eq!(w11_ops.iter().filter(|s| s.starts_with('*')).count(), 1);
 
     // Out-of-bounds offset and None yield None.
-    assert!(extract_spv_err_op_window(&isa, Some(isa.len() + 4)).is_none());
-    assert!(extract_spv_err_op_window(&isa, None).is_none());
+    assert!(extract_spv_err_op_window(&isa, Some(isa.len() + 4), false).is_none());
+    assert!(extract_spv_err_op_window(&isa, None, false).is_none());
+}
+
+#[test]
+fn extract_spv_err_op_window_operands_redaction_cap_and_wave_width() {
+    let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+    let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+    };
+    let words = [
+        S_NOP_0,                 // 0
+        S_NOP_0 + 1,             // 1
+        S_NOP_0 + 2,             // 2 (window start for center 10)
+        sop1(0x03, 0, 1),        // 3: s_mov_b32 s0, s1
+        sop1(0x03, 126, 255),    // 4: s_mov_b32 exec_lo, lit(0x12345678)
+        0x1234_5678u32,          //    literal payload — must never appear
+        0x7D88_0084u32,          // 5: v_cmp_gt_u32 vcc/vcc_lo, 4, v0
+        sop1(0x03, 124, 129),    // 6: s_mov_b32 m0, 1
+        sop1(0x04, 106, 126),    // 7: s_mov_b64 vcc, exec
+        sop2(0x15, 106, 126, 2), // 8: s_andn2_b64 vcc, exec, s[2:3]
+        S_NOP_0 + 3,             // 9
+        sop1(0x03, 2, 3),        // 10 (center): s_mov_b32 s2, s3
+        S_NOP_0 + 4,             // 11
+        S_NOP_0 + 5,             // 12
+        S_NOP_0 + 6,             // 13
+        S_NOP_0 + 7,             // 14 (window end for center 10)
+        S_ENDPGM,                // 15 (outside window)
+    ];
+    let isa: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let decoded = gfx10::decode(&isa).expect("decode 16 insts");
+    assert_eq!(decoded.len(), 16);
+
+    let center_off = decoded[10].offset;
+    let w32 = extract_spv_err_op_window_from_decoded(&decoded, center_off, false).unwrap();
+    let w64 = extract_spv_err_op_window_from_decoded(&decoded, center_off, true).unwrap();
+
+    // Asymmetric [-8..+4] window around index 10 -> [2..=14] = 13 entries, center at slot 8.
+    let items32: Vec<&str> = w32.err_win_ops.split(';').collect();
+    assert_eq!(w32.err_win.split(',').count(), 13);
+    assert_eq!(items32.len(), 13);
+    assert_eq!(
+        items32[8],
+        format!("*s_mov_b32(s2<-s3)@0x{center_off:x}"),
+        "ops={}",
+        w32.err_win_ops
+    );
+    assert_eq!(items32.iter().filter(|s| s.starts_with('*')).count(), 1);
+    assert!(
+        !w32.err_win_ops
+            .contains(&format!("@0x{:x}", decoded[1].offset))
+    );
+    assert!(
+        !w32.err_win_ops
+            .contains(&format!("@0x{:x}", decoded[15].offset))
+    );
+
+    // Strict literal redaction: raw 32-bit payload must never appear anywhere.
+    for ops in [&w32.err_win_ops, &w64.err_win_ops] {
+        assert!(ops.contains("s_mov_b32(exec_lo<-lit)"), "ops={ops}");
+        assert!(!ops.contains("12345678"), "literal leaked in {ops}");
+        assert!(ops.len() <= MAX_FSSM_SPV_ERR_WIN_OPS_CHARS);
+        assert!(
+            !ops.contains(' ') && !ops.contains('/') && !ops.contains('\\') && !ops.contains('\n'),
+            "privacy invariant violated in {ops}"
+        );
+    }
+    let lit_inst = format_inst_operand_summary(&decoded[4], false);
+    assert_eq!(lit_inst, "s_mov_b32(exec_lo<-lit)");
+    assert!(!lit_inst.contains("12345678"));
+
+    // Wave32 vs Wave64 operand widths on v_cmp_gt_u32 (index 5 -> window slot 3).
+    let items64: Vec<&str> = w64.err_win_ops.split(';').collect();
+    assert!(
+        items32[3].contains("v_cmp_gt_u32(vcc_lo<-"),
+        "w32={}",
+        items32[3]
+    );
+    assert!(
+        items64[3].contains("v_cmp_gt_u32(vcc<-"),
+        "w64={}",
+        items64[3]
+    );
+
+    // Deterministic total-length cap using truncate_diag_ascii.
+    let capped = format_spv_err_win_ops_with_cap(&decoded[2..=14], 8, false, 64);
+    assert!(capped.len() <= 64, "len={}: {capped}", capped.len());
+    assert!(capped.ends_with("..."), "expected ellipsis: {capped}");
+    assert!(!capped.contains("12345678"), "literal leaked in {capped}");
 }
 
 #[test]
@@ -4792,7 +4899,7 @@ fn format_inst_operand_summary_covers_scalar_mask_valu_literal_and_attr() {
     );
     assert_eq!(
         format_inst_operand_summary(&decoded[2], false),
-        "s_mov_b32(exec_lo<-lit(0x12345678))"
+        "s_mov_b32(exec_lo<-lit)"
     );
     assert_eq!(
         format_inst_operand_summary(&decoded[3], false),

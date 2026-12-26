@@ -6644,13 +6644,14 @@ fn fssm_spv_err_diag_trace_emits_deduped_sanitized_lines() {
     }
     assert!(
         err_lines[0].contains("stage=fragment phase=ir_build err=GFX10 code at 0x0: s_movrels_b32 is not supported hdr={")
-            && err_lines[0].contains(" err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] err_inst=s_movrels_b32(s0<-s1) sig_sample="),
+            && err_lines[0].contains(" err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] err_win_ops=[*s_movrels_b32(s0<-s1)@0x0;s_endpgm(<-imm(0x0000))@0x4] err_inst=s_movrels_b32(s0<-s1) sig_sample="),
         "unexpected ir_build line: {}",
         err_lines[0]
     );
     assert!(
         err_lines[1].contains("stage=fragment phase=decode err=GFX10 code at 0x0:")
             && !err_lines[1].contains(" err_op=")
+            && !err_lines[1].contains(" err_win_ops=")
             && !err_lines[1].contains(" err_inst=")
             && !err_lines[1].contains(" cfg="),
         "unexpected decode line: {}",
@@ -6721,6 +6722,8 @@ fn fssm_spv_err_cfg_diag_trace_emits_cfg_summary() {
     assert!(
         line.contains("stage=compute phase=emit_compute ")
             && line.contains("loop without one exit")
+            && line
+                .contains(" err_win_ops=[s_nop(<-imm(0x0000))@0x0;*s_branch(<-imm(0xffff))@0x4]")
             && line.contains(" err_inst=s_branch(<-imm(0xffff))")
             && line.contains(" cfg=blocks=2 err_b=1 [b0@0x0p0->1; *b1@0x4p2->1] sig_sample="),
         "unexpected CFG diag line: {line}"
@@ -7479,7 +7482,7 @@ fn fssm_compute_spv_err_diag_trace_emits_w64_probe_and_no_isa_dwords() {
         err_lines[0].contains("stage=compute phase=ir_build ")
             && err_lines[0].contains("local=[64,1,1] rsrc2=0x0000008a w64_ir=err(")
             && err_lines[0].contains(
-                " err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] err_inst=s_movrels_b32(s0<-s1) sig_sample="
+                " err_op=s_movrels_b32@0x0 err_win=[s_movrels_b32@0x0,s_endpgm@0x4] err_win_ops=[*s_movrels_b32(s0<-s1)@0x0;s_endpgm(<-imm(0x0000))@0x4] err_inst=s_movrels_b32(s0<-s1) sig_sample="
             ),
         "unexpected compute ir_build line: {}",
         err_lines[0]
