@@ -640,6 +640,14 @@ impl CommandListState {
             .diag_psb_uma_admitted_in_list
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_diag_psb_uma_admitted_for_test(&self, admitted: bool) {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .diag_psb_uma_admitted_in_list = admitted;
+    }
+
     /// Resolve the active `VirtualAllocationQueryCallback` from the command list's Xbox UMA
     /// importer or the current `D3D12RuntimeContext`.
     pub(crate) fn virtual_allocation_query(

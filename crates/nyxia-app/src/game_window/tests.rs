@@ -1289,6 +1289,7 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
             ..crate::boot_summary::TimeToFirst3dSummary::default()
         }),
         Some(crate::boot_summary::PhaseTimersSummary::default()),
+        None,
     );
     assert_eq!(ok.stage, BootStage::Entry);
     assert_eq!(ok.status, BootProbeStatus::Exited);
@@ -1359,6 +1360,7 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
         DStorageSummary::default(),
         None,
         None,
+        None,
     );
     assert_eq!(timed_out.status, BootProbeStatus::Timeout);
 
@@ -1382,6 +1384,7 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
         ExecuteIndirectSummary::default(),
         Vec::new(),
         DStorageSummary::default(),
+        None,
         None,
         None,
     );
@@ -1409,6 +1412,7 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
         ExecuteIndirectSummary::default(),
         Vec::new(),
         DStorageSummary::default(),
+        None,
         None,
         None,
     );

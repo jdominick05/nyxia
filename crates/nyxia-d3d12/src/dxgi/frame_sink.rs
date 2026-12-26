@@ -79,6 +79,7 @@ pub enum FrameSinkMilestone {
 }
 
 type FrameSinkMilestoneObserver = Arc<dyn Fn(FrameSinkMilestone, Instant) + Send + Sync>;
+type FrameSinkPresentObserver = Arc<dyn Fn(u64, Instant) + Send + Sync>;
 
 pub(super) struct FrameSinkInner {
     latest: Option<PresentedFrame>,
@@ -95,6 +96,7 @@ pub(super) struct FrameSinkInner {
     first_frame_with_draws_or_dispatches_at: Option<Instant>,
     first_nonblack_at: Option<Instant>,
     milestone_observer: Option<FrameSinkMilestoneObserver>,
+    present_observer: Option<FrameSinkPresentObserver>,
 }
 
 /// Thread-safe cross-platform frame sink receiving presented swapchain frames.
@@ -102,6 +104,7 @@ pub struct FrameSink {
     pub(super) inner: Mutex<FrameSinkInner>,
     native_presenter: Mutex<Option<Arc<NativeSwapchainPresenter>>>,
     has_native_presenter: AtomicBool,
+    has_present_observer: AtomicBool,
     cv: Condvar,
     stop_requested: AtomicBool,
     readback_demand: AtomicU8,
@@ -133,9 +136,11 @@ impl FrameSink {
                 first_frame_with_draws_or_dispatches_at: None,
                 first_nonblack_at: None,
                 milestone_observer: None,
+                present_observer: None,
             }),
             native_presenter: Mutex::new(None),
             has_native_presenter: AtomicBool::new(false),
+            has_present_observer: AtomicBool::new(false),
             cv: Condvar::new(),
             stop_requested: AtomicBool::new(false),
             readback_demand: AtomicU8::new(0),
@@ -263,25 +268,39 @@ impl FrameSink {
         }
     }
 
+    /// Register (or clear) an opt-in per-present observer invoked with `(frame_index, timestamp)`
+    /// on both zero-readback ([`Self::advance_without_readback`]) and readback
+    /// (`publish_with_meta`) presentation paths.
+    ///
+    /// Disabled by default so normal gameplay incurs no per-present timestamp or callback cost.
+    pub fn set_present_observer(&self, observer: Option<Arc<dyn Fn(u64, Instant) + Send + Sync>>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.has_present_observer
+            .store(observer.is_some(), Ordering::Release);
+        guard.present_observer = observer;
+    }
+
     /// Advance the presented frame count and wake waiting consumers without GPU readback.
     ///
     /// Used on the zero-readback fast path when [`Self::needs_readback`] is `false`.
     pub fn advance_without_readback(&self) {
         let mut fired: [Option<(FrameSinkMilestone, Instant)>; 2] = [None; 2];
         let mut fired_len = 0usize;
-        let observer = {
+        let (observer, present_event) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            guard.count = guard.count.saturating_add(1);
+            let prev_count = guard.count;
+            guard.count = prev_count.saturating_add(1);
             // If first-frame capture raced after frame 0 started bypassing readback, avoid leaving
             // the one-shot demand bit permanently set.
             if guard.count > 0 || guard.first_frame.is_some() {
                 self.readback_demand
                     .fetch_and(!READBACK_DEMAND_FIRST_FRAME, Ordering::Release);
             }
+            let mut now_opt: Option<Instant> = None;
             if guard.first_presented_at.is_none()
                 || guard.first_frame_with_draws_or_dispatches_at.is_none()
             {
-                let now = Instant::now();
+                let now = *now_opt.get_or_insert_with(Instant::now);
                 if guard.first_presented_at.is_none() {
                     guard.first_presented_at = Some(now);
                     fired[fired_len] = Some((FrameSinkMilestone::FirstPresented, now));
@@ -297,17 +316,29 @@ impl FrameSink {
                     fired_len += 1;
                 }
             }
+            let present_event = if self.has_present_observer.load(Ordering::Acquire) {
+                guard.present_observer.clone().map(|obs| {
+                    let now = *now_opt.get_or_insert_with(Instant::now);
+                    (obs, prev_count, now)
+                })
+            } else {
+                None
+            };
             self.cv.notify_all();
-            if fired_len > 0 {
+            let milestone_obs = if fired_len > 0 {
                 guard.milestone_observer.clone()
             } else {
                 None
-            }
+            };
+            (milestone_obs, present_event)
         };
         if let Some(obs) = observer {
             for item in fired.into_iter().take(fired_len).flatten() {
                 obs(item.0, item.1);
             }
+        }
+        if let Some((obs, frame_index, ts)) = present_event {
+            obs(frame_index, ts);
         }
     }
 
@@ -500,7 +531,7 @@ impl FrameSink {
         );
         let mut fired: [Option<(FrameSinkMilestone, Instant)>; 3] = [None; 3];
         let mut fired_len = 0usize;
-        let observer = {
+        let (observer, present_event) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let prev_count = guard.count;
             let mut captured: Option<Arc<PresentedFrame>> = None;
@@ -523,11 +554,12 @@ impl FrameSink {
                 let arc = captured.unwrap_or_else(|| Arc::new(frame.clone()));
                 guard.first_nonblack_frame = Some((prev_count, arc));
             }
+            let mut now_opt: Option<Instant> = None;
             if guard.first_presented_at.is_none()
                 || guard.first_frame_with_draws_or_dispatches_at.is_none()
                 || record_nonblack_milestone
             {
-                let now = Instant::now();
+                let now = *now_opt.get_or_insert_with(Instant::now);
                 if guard.first_presented_at.is_none() {
                     guard.first_presented_at = Some(now);
                     fired[fired_len] = Some((FrameSinkMilestone::FirstPresented, now));
@@ -548,6 +580,14 @@ impl FrameSink {
                     fired_len += 1;
                 }
             }
+            let present_event = if self.has_present_observer.load(Ordering::Acquire) {
+                guard.present_observer.clone().map(|obs| {
+                    let now = *now_opt.get_or_insert_with(Instant::now);
+                    (obs, prev_count, now)
+                })
+            } else {
+                None
+            };
             let mut clear_mask = 0u8;
             if guard.first_frame.is_some() || prev_count > 0 || !guard.retain_first_frame {
                 clear_mask |= READBACK_DEMAND_FIRST_FRAME;
@@ -562,16 +602,20 @@ impl FrameSink {
             guard.latest = Some(frame);
             guard.count = prev_count.saturating_add(1);
             self.cv.notify_all();
-            if fired_len > 0 {
+            let milestone_obs = if fired_len > 0 {
                 guard.milestone_observer.clone()
             } else {
                 None
-            }
+            };
+            (milestone_obs, present_event)
         };
         if let Some(obs) = observer {
             for item in fired.into_iter().take(fired_len).flatten() {
                 obs(item.0, item.1);
             }
+        }
+        if let Some((obs, frame_index, ts)) = present_event {
+            obs(frame_index, ts);
         }
     }
 

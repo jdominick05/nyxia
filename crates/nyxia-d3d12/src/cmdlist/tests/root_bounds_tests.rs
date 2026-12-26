@@ -2156,7 +2156,64 @@ fn diag_psb_uma_verified_extent_clamping_admission_and_fail_closed_invariants() 
 }
 
 #[test]
-fn guest_logical_extent_query_survives_worker_thread_without_runtime_context() {
+fn guest_logical_extent_query_setter_survives_worker_thread_without_importer_query() {
+    use crate::exports::{
+        GuestLogicalExtent, GuestLogicalExtentQueryCallback, GuestLogicalExtentSource,
+    };
+
+    let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let target_va = 0x7700_0000usize;
+    let query: GuestLogicalExtentQueryCallback = Arc::new(move |addr| {
+        (addr == target_va).then_some(GuestLogicalExtent {
+            source: GuestLogicalExtentSource::XMemAlloc,
+            remaining_bytes: 512,
+        })
+    });
+    let importer = Arc::new(UmaAutoImporter::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        None,
+        None,
+        true,
+    ));
+    assert!(importer.guest_logical_extent_query().is_none());
+    let cl = new_xbox_command_list_with_uma(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        Some(importer),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cl");
+    cl.state.set_guest_logical_extent_query(Some(query));
+
+    let state = &cl.state;
+    let resolved = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                // Worker thread never enters a `D3D12RuntimeContext`; resolution must come from
+                // the callback installed via `set_guest_logical_extent_query` alone.
+                state
+                    .guest_logical_extent_query()
+                    .and_then(|q| q(target_va))
+            })
+            .join()
+            .expect("worker thread join")
+    });
+    assert_eq!(
+        resolved,
+        Some(GuestLogicalExtent {
+            source: GuestLogicalExtentSource::XMemAlloc,
+            remaining_bytes: 512,
+        })
+    );
+}
+
+#[test]
+fn guest_logical_extent_query_importer_fallback_survives_worker_thread_without_setter() {
     use crate::exports::{
         GuestLogicalExtent, GuestLogicalExtentQueryCallback, GuestLogicalExtentSource,
     };
@@ -2178,7 +2235,7 @@ fn guest_logical_extent_query_survives_worker_thread_without_runtime_context() {
             None,
             true,
         )
-        .with_guest_logical_extent_query(Some(Arc::clone(&query))),
+        .with_guest_logical_extent_query(Some(query)),
     );
     let cl = new_xbox_command_list_with_uma(
         Arc::clone(&host),
@@ -2190,14 +2247,14 @@ fn guest_logical_extent_query_survives_worker_thread_without_runtime_context() {
         std::ptr::null_mut(),
     )
     .expect("cl");
-    cl.state.set_guest_logical_extent_query(Some(query));
+    // Fresh command list: never call `set_guest_logical_extent_query`, exercising the
+    // `UmaAutoImporter` fallback at `cmdlist/mod.rs`.
+    assert!(cl.state.guest_logical_extent_query.get().is_none());
 
     let state = &cl.state;
     let resolved = std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                // Worker thread never enters a `D3D12RuntimeContext`; resolution must come from
-                // the callback captured on `CommandListState` / `UmaAutoImporter` (not thread-local).
                 state
                     .guest_logical_extent_query()
                     .and_then(|q| q(target_va))

@@ -53,6 +53,7 @@ pub struct CliLaunchState {
     baseline_execute_indirect: nyxia_d3d12::trace::ExecuteIndirectTelemetrySnapshot,
     baseline_xbox_ext_slots: Vec<nyxia_d3d12::cmdlist::XboxExtSlotStat>,
     baseline_dstorage: nyxia_hle::dstorage::DStorageTelemetrySnapshot,
+    frame_time_tracker: Option<Arc<crate::boot_summary::FrameTimeStatsTracker>>,
     finalized: bool,
 }
 
@@ -88,6 +89,14 @@ impl CliLaunchState {
             }
         }
 
+        let frame_time_tracker = if req.probe_summary_json.is_some() {
+            let tracker = Arc::new(crate::boot_summary::FrameTimeStatsTracker::new());
+            tracker.attach_to_frame_sink(&frame_sink);
+            Some(tracker)
+        } else {
+            None
+        };
+
         nyxia_d3d12::begin_rt_timestamps_session();
 
         Self {
@@ -106,6 +115,7 @@ impl CliLaunchState {
             baseline_execute_indirect: nyxia_d3d12::trace::snapshot_execute_indirect_telemetry(),
             baseline_xbox_ext_slots: nyxia_d3d12::cmdlist::snapshot_xbox_cmdlist_ext_slot_stats(),
             baseline_dstorage: nyxia_hle::dstorage::dstorage_telemetry_snapshot(),
+            frame_time_tracker,
             finalized: false,
         }
     }
@@ -134,6 +144,7 @@ pub(crate) fn build_launch_probe_summary(
     dstorage: DStorageSummary,
     time_to_first_3d: Option<TimeToFirst3dSummary>,
     phase_timers: Option<PhaseTimersSummary>,
+    frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
 ) -> BootProbeSummary {
     let status = if timed_out {
         BootProbeStatus::Timeout
@@ -199,6 +210,7 @@ pub(crate) fn build_launch_probe_summary(
             (!snap.is_empty() || nyxia_d3d12::rt_timestamps_env_enabled())
                 .then(|| crate::boot_summary::RtTimestampsSummary::from_snapshot(&snap))
         },
+        frame_time_stats,
     }
 }
 
@@ -315,6 +327,7 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
             let dstorage = DStorageSummary::from_snapshot(&delta_dstorage);
             let time_to_first_3d = Some(win.session.time_to_first_3d_snapshot());
             let phase_timers = Some(win.session.phase_timers_delta());
+            let frame_time_stats = cli_state.frame_time_tracker.as_ref().map(|t| t.snapshot());
             let recent_calls_retained = nyxia_hle::recent_hle_calls(usize::MAX).len();
             let summary = build_launch_probe_summary(
                 timed_out,
@@ -337,6 +350,7 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
                 dstorage,
                 time_to_first_3d,
                 phase_timers,
+                frame_time_stats,
             );
             if write_summary_json(summary_path, &summary).is_err() {
                 eprintln!("[nyxia-launch] warning: failed to write --probe-summary-json");

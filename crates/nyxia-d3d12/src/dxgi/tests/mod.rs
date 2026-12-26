@@ -647,3 +647,43 @@ fn readback_slot_transitions_match_tracked_texture_state() {
     assert_eq!(h.tex_id, rt_tex);
     assert_eq!(h.tex_state, ResourceState::RenderTarget);
 }
+
+#[test]
+fn frame_sink_present_observer_covers_both_paths_and_is_opt_in() {
+    let sink = Arc::new(FrameSink::new());
+    let seen = Arc::new(Mutex::new(Vec::<(u64, std::time::Instant)>::new()));
+
+    // Disabled by default: both paths succeed and emit zero observer events.
+    sink.advance_without_readback();
+    sink.publish_with_meta(sample_frame(1, [10, 20, 30, 255]), None, None);
+    assert_eq!(sink.frame_count(), 2);
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Opt in: both `advance_without_readback` and `publish_with_meta` invoke the observer with
+    // advancing 0-based frame indices and non-decreasing timestamps, with the sink lock released.
+    let sink_cb = Arc::clone(&sink);
+    let seen_cb = Arc::clone(&seen);
+    sink.set_present_observer(Some(Arc::new(move |frame_index, ts| {
+        let _ = sink_cb.frame_count();
+        seen_cb.lock().unwrap().push((frame_index, ts));
+    })));
+    sink.advance_without_readback();
+    sink.publish_with_meta(sample_frame(3, [10, 20, 30, 255]), None, None);
+    sink.advance_without_readback();
+
+    let events = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(events.len(), 3);
+    assert_eq!(
+        events.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
+        vec![2, 3, 4]
+    );
+    assert!(events[1].1 >= events[0].1);
+    assert!(events[2].1 >= events[1].1);
+
+    // Clearing observer restores zero-invocation behavior.
+    sink.set_present_observer(None);
+    sink.advance_without_readback();
+    sink.publish_with_meta(sample_frame(6, [10, 20, 30, 255]), None, None);
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(sink.frame_count(), 7);
+}
