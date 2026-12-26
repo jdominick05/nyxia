@@ -134,8 +134,14 @@ struct AllocatedBuffers {
 struct BufferInner {
     buffers: Option<AllocatedBuffers>,
     init_failed: bool,
+    readback_wait_failed: bool,
     destroyed: bool,
     session_epoch: u64,
+}
+
+struct ReadbackOutcome {
+    snapshot: Option<BvhTelemetrySnapshot>,
+    fence_wait_failed: bool,
 }
 
 /// Global session tracking state (mirrors `GLOBAL_RT_TIMESTAMPS`).
@@ -246,6 +252,7 @@ impl BvhTelemetryBuffer {
             inner: Mutex::new(BufferInner {
                 buffers: None,
                 init_failed: false,
+                readback_wait_failed: false,
                 destroyed: false,
                 session_epoch: BVH_TELEMETRY_SESSION_EPOCH.load(Ordering::Acquire),
             }),
@@ -313,12 +320,16 @@ impl BvhTelemetryBuffer {
         if !self.has_allocated_host_resources() {
             return None;
         }
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.destroyed {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.destroyed || inner.readback_wait_failed {
             return None;
         }
         let bufs = inner.buffers.as_ref()?;
-        readback_buffers(&*self.host, bufs)
+        let outcome = readback_buffers(&*self.host, bufs);
+        if outcome.fence_wait_failed {
+            inner.readback_wait_failed = true;
+        }
+        outcome.snapshot
     }
 
     /// Capture the final cumulative snapshot (when matching the current session epoch) and destroy
@@ -331,13 +342,32 @@ impl BvhTelemetryBuffer {
             }
             inner.destroyed = true;
             self.cached_bda.store(0, Ordering::Release);
-            let snap = inner
-                .buffers
-                .as_ref()
-                .and_then(|bufs| readback_buffers(&*self.host, bufs));
+            let outcome = if inner.readback_wait_failed {
+                ReadbackOutcome {
+                    snapshot: None,
+                    fence_wait_failed: true,
+                }
+            } else {
+                inner.buffers.as_ref().map_or(
+                    ReadbackOutcome {
+                        snapshot: None,
+                        fence_wait_failed: false,
+                    },
+                    |bufs| readback_buffers(&*self.host, bufs),
+                )
+            };
+            if outcome.fence_wait_failed {
+                inner.readback_wait_failed = true;
+            }
             let bufs = inner.buffers.take();
             self.has_buffers.store(false, Ordering::Release);
-            (snap, inner.session_epoch, bufs)
+            if outcome.fence_wait_failed {
+                // Fail closed: readback submission did not confirm completion; do not destroy
+                // `counter_buf` or `staging_buf` while the GPU may still touch them.
+                (None, inner.session_epoch, None)
+            } else {
+                (outcome.snapshot, inner.session_epoch, bufs)
+            }
         };
         if let Some(snap) = final_snap {
             let mut global = global_bvh_telemetry()
@@ -363,6 +393,19 @@ impl BvhTelemetryBuffer {
         inner.buffers = None;
         self.cached_bda.store(0, Ordering::Release);
         self.has_buffers.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for BvhTelemetryBuffer {
+    fn drop(&mut self) {
+        if !self.has_allocated_host_resources() {
+            return;
+        }
+        if self.host.wait_idle().is_ok() {
+            self.destroy_after_quiesce();
+        } else {
+            self.fail_closed_on_quiesce_failure();
+        }
     }
 }
 
@@ -430,9 +473,11 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Option<AllocatedBuffers> {
         })
         .is_ok();
 
+    let mut submitted_ok = false;
+    let mut wait_ok = false;
     let init_ok = zero_written && {
         match (
-            host.create_command_list(CommandListKind::Copy),
+            host.create_command_list(CommandListKind::Compute),
             host.create_fence(0),
         ) {
             (Ok(cmd), Ok(fence)) => {
@@ -441,17 +486,41 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Option<AllocatedBuffers> {
                     dst_buffer: counter_buf,
                     dst_offset: 0,
                 };
-                let ok = host.begin_command_list(cmd).is_ok()
+                let recorded = host.begin_command_list(cmd).is_ok()
                     && host.copy_buffer(cmd, &copy).is_ok()
-                    && host.end_command_list(cmd).is_ok()
-                    && {
-                        let cmds = [cmd];
-                        let submit = SubmitDesc::new(&cmds).signalling(fence, 1);
-                        host.submit(&submit).is_ok() && host.wait_fence(fence, 1, None).is_ok()
-                    };
-                host.destroy_command_list(cmd);
-                host.destroy_fence(fence);
-                ok
+                    && if host.features().global_barriers {
+                        let barrier = [GlobalBarrier::new(
+                            SyncStages::COPY,
+                            MemoryAccess::COPY_WRITE,
+                            SyncStages::COMPUTE_SHADING,
+                            MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+                        )];
+                        host.global_barriers(cmd, &barrier).is_ok()
+                    } else {
+                        let barrier = [Barrier::buffer(
+                            counter_buf,
+                            ResourceState::CopyDest,
+                            ResourceState::UnorderedAccess,
+                        )];
+                        host.barriers(cmd, &barrier).is_ok()
+                    }
+                    && host.end_command_list(cmd).is_ok();
+                if recorded {
+                    let cmds = [cmd];
+                    let submit = SubmitDesc::new(&cmds).signalling(fence, 1);
+                    if host.submit(&submit).is_ok() {
+                        submitted_ok = true;
+                        wait_ok = host.wait_fence(fence, 1, None).is_ok();
+                    }
+                }
+                if submitted_ok && !wait_ok {
+                    // Fail closed: copy may still be in flight; do not destroy cmd or fence.
+                    false
+                } else {
+                    host.destroy_command_list(cmd);
+                    host.destroy_fence(fence);
+                    submitted_ok && wait_ok
+                }
             }
             (cmd_res, fence_res) => {
                 if let Ok(cmd) = cmd_res {
@@ -464,6 +533,11 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Option<AllocatedBuffers> {
             }
         }
     };
+    if submitted_ok && !wait_ok {
+        // Fail closed: do NOT destroy zero_buf, staging_buf, or counter_buf while the
+        // submitted init copy may still be in flight on the GPU.
+        return None;
+    }
     host.destroy_buffer(zero_buf);
 
     if !init_ok {
@@ -479,13 +553,21 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Option<AllocatedBuffers> {
     })
 }
 
-fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> Option<BvhTelemetrySnapshot> {
-    let cmd = host.create_command_list(CommandListKind::Compute).ok()?;
+fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutcome {
+    let Ok(cmd) = host.create_command_list(CommandListKind::Compute) else {
+        return ReadbackOutcome {
+            snapshot: None,
+            fence_wait_failed: false,
+        };
+    };
     let fence = match host.create_fence(0) {
         Ok(f) => f,
         Err(_) => {
             host.destroy_command_list(cmd);
-            return None;
+            return ReadbackOutcome {
+                snapshot: None,
+                fence_wait_failed: false,
+            };
         }
     };
     let copy = BufferCopy {
@@ -493,7 +575,7 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> Option<BvhTe
         dst_buffer: bufs.staging_buf,
         dst_offset: 0,
     };
-    let submitted = host.begin_command_list(cmd).is_ok()
+    let recorded = host.begin_command_list(cmd).is_ok()
         && if host.features().global_barriers {
             let barrier = [GlobalBarrier::new(
                 SyncStages::COMPUTE_SHADING,
@@ -511,16 +593,31 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> Option<BvhTe
             host.barriers(cmd, &barrier).is_ok()
         }
         && host.copy_buffer(cmd, &copy).is_ok()
-        && host.end_command_list(cmd).is_ok()
-        && {
-            let cmds = [cmd];
-            let submit = SubmitDesc::new(&cmds).signalling(fence, 1);
-            host.submit(&submit).is_ok() && host.wait_fence(fence, 1, None).is_ok()
+        && host.end_command_list(cmd).is_ok();
+    let mut submitted_ok = false;
+    let mut wait_ok = false;
+    if recorded {
+        let cmds = [cmd];
+        let submit = SubmitDesc::new(&cmds).signalling(fence, 1);
+        if host.submit(&submit).is_ok() {
+            submitted_ok = true;
+            wait_ok = host.wait_fence(fence, 1, None).is_ok();
+        }
+    }
+    if submitted_ok && !wait_ok {
+        // Fail closed: readback submission did not confirm completion; do not destroy cmd or fence.
+        return ReadbackOutcome {
+            snapshot: None,
+            fence_wait_failed: true,
         };
+    }
     host.destroy_command_list(cmd);
     host.destroy_fence(fence);
-    if !submitted {
-        return None;
+    if !submitted_ok {
+        return ReadbackOutcome {
+            snapshot: None,
+            fence_wait_failed: false,
+        };
     }
     let mut raw = [0u8; BVH_TELEMETRY_BUFFER_BYTES as usize];
     let read_ok = host
@@ -531,5 +628,8 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> Option<BvhTe
             r
         })
         .is_ok();
-    read_ok.then(|| BvhTelemetrySnapshot::from_le_bytes(&raw))
+    ReadbackOutcome {
+        snapshot: read_ok.then(|| BvhTelemetrySnapshot::from_le_bytes(&raw)),
+        fence_wait_failed: false,
+    }
 }

@@ -552,7 +552,8 @@ impl Drop for DeviceState {
         let drain_uma_here =
             Arc::strong_count(&self.uma_importer) == 1 && self.uma_importer.has_pending_imports();
         let drain_rt_timestamps = self.rt_timestamps.has_allocated_host_resources();
-        let drain_bvh_telemetry = self.bvh_telemetry.has_allocated_host_resources();
+        let drain_bvh_telemetry = Arc::strong_count(&self.bvh_telemetry) == 1
+            && self.bvh_telemetry.has_allocated_host_resources();
         if !deferred_views.is_empty()
             || !deferred_textures.is_empty()
             || !deferred_buffers.is_empty()
@@ -720,6 +721,10 @@ impl DeviceState {
     /// Override the device's incremental RT stage gate, PSO allow/deny filter, and timestamp
     /// collection toggle without mutating process environment variables (for tests and tooling).
     pub fn set_rt_control(&self, cfg: crate::rt_control::RtControlConfig) {
+        let was_enabled = self.rt_control.bvh_telemetry_enabled();
+        if !was_enabled && cfg.bvh_telemetry_enabled {
+            let _ = self.bvh_telemetry.ensure_bda(true);
+        }
         self.rt_control.set_config(cfg);
     }
 
@@ -930,6 +935,9 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
     va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
     let rt_timestamps = crate::rt_control::RtTimestampCollector::new(Arc::clone(&host));
     let bvh_telemetry = crate::rt_control::BvhTelemetryBuffer::new(Arc::clone(&host));
+    if rt_control.bvh_telemetry_enabled() {
+        let _ = bvh_telemetry.ensure_bda(true);
+    }
     let dev = ComObject::new(
         vtbl,
         DeviceState {

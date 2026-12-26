@@ -1371,9 +1371,7 @@ impl Recording {
             return;
         };
         let bda = if rt_control.bvh_telemetry_enabled() {
-            bvh_telemetry
-                .and_then(|buf| buf.ensure_bda(true))
-                .unwrap_or(0)
+            bvh_telemetry.map_or(0, |buf| buf.bda_if_allocated())
         } else {
             0
         };
