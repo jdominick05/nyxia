@@ -16,12 +16,13 @@
 //! [`finalize_boundary_samples`] after the GPU has gone idle; a failed submission discards its
 //! still-pending groups through [`PendingBoundaryGuard`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
 use gantry_host_api::command::{
     Barrier, BarrierTarget, BufferTextureCopy, ColorAttachment, TextureSubresource,
 };
+use gantry_host_api::descriptor::DescriptorRange;
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect,
 };
@@ -30,6 +31,7 @@ use gantry_host_api::{BufferId, CommandListId, GpuResult, HostGpu, TextureId};
 use super::decode::{
     FormatClass, PatchRegion, decode_region_stats, inspect_format_spec, sample_patch_regions,
 };
+use super::descriptors::{HeapLookup, resolve_watched_compute_uav_views};
 use super::graph::PassBoundarySampleReport;
 use super::{
     ACTIVE_CAPTURE, ActiveCapture, TextureViewMeta, host_key, inspect_config, is_capturing,
@@ -76,12 +78,15 @@ pub(crate) fn has_watched_textures() -> bool {
 
 /// Begin boundary injection for one command-list materialization using the process-wide
 /// configuration. Returns `None` (no extra host work at all) unless a watched capture is active.
-pub(crate) fn begin_boundary_injection(host: &Arc<dyn HostGpu>) -> Option<BoundaryInjector> {
+pub(crate) fn begin_boundary_injection(
+    host: &Arc<dyn HostGpu>,
+    heaps: &HeapLookup,
+) -> Option<BoundaryInjector> {
     if !is_capturing() {
         return None;
     }
     let cfg = inspect_config()?;
-    BoundaryInjector::begin(host, &cfg.watch_tex_ids, cfg.max_bytes)
+    BoundaryInjector::begin_with_heaps(host, &cfg.watch_tex_ids, cfg.max_bytes, heaps.clone())
 }
 
 /// Staged patch awaiting end-of-frame decode.
@@ -98,12 +103,30 @@ enum RecordOutcome {
     Staged(StagedPatch),
 }
 
+/// How a boundary sample maps back to a harvested timeline pass.
+#[derive(Clone, Copy, Debug)]
+enum BoundaryTarget {
+    /// 0-based `BeginRenderPass` index within the command list.
+    GraphicsPass(u32),
+    /// Flat replay-op index of a `Dispatch` / `DispatchIndirect` / `DispatchIndirectEx` op.
+    ComputeOp(u32),
+}
+
+#[cfg(test)]
+impl BoundaryTarget {
+    fn raw_index(self) -> u32 {
+        match self {
+            Self::GraphicsPass(i) | Self::ComputeOp(i) => i,
+        }
+    }
+}
+
 /// One registered pre/post sample (or skip) not yet bound to a harvested pass.
 #[derive(Clone, Copy, Debug)]
 struct BoundaryRecord {
     group: u64,
     host_key: usize,
-    local_pass_index: u32,
+    target: BoundaryTarget,
     tex_id: u64,
     phase: &'static str,
     patch: &'static str,
@@ -164,7 +187,7 @@ impl BoundaryState {
         self.reserved.bytes
     }
 
-    /// `(local_pass_index, phase, skip_reason)` of every pending record, in FIFO order.
+    /// `(local_pass_index_or_op_index, phase, skip_reason)` of every pending record, in FIFO order.
     pub(super) fn pending_view(&self) -> Vec<(u32, &'static str, Option<&'static str>)> {
         self.pending
             .iter()
@@ -173,7 +196,7 @@ impl BoundaryState {
                     RecordOutcome::Skipped(reason) => Some(reason),
                     RecordOutcome::Staged(_) => None,
                 };
-                (r.local_pass_index, r.phase, reason)
+                (r.target.raw_index(), r.phase, reason)
             })
             .collect()
     }
@@ -198,15 +221,20 @@ impl ActiveCapture {
         group: u64,
         submission_index: u32,
         local_pass_to_global: &[Option<u32>],
+        compute_op_to_global: &HashMap<u32, Option<u32>>,
     ) {
         let state = &mut self.boundary;
         let pending = std::mem::take(&mut state.pending);
         for rec in pending {
             if rec.group == group {
-                let pass_ordinal = local_pass_to_global
-                    .get(rec.local_pass_index as usize)
-                    .copied()
-                    .flatten();
+                let pass_ordinal = match rec.target {
+                    BoundaryTarget::GraphicsPass(li) => {
+                        local_pass_to_global.get(li as usize).copied().flatten()
+                    }
+                    BoundaryTarget::ComputeOp(op_idx) => {
+                        compute_op_to_global.get(&op_idx).copied().flatten()
+                    }
+                };
                 state.bound.push(BoundRecord {
                     rec,
                     pass_ordinal,
@@ -249,7 +277,7 @@ struct OpenAttachment {
 }
 
 struct OpenPass {
-    local_index: u32,
+    target: BoundaryTarget,
     attachments: Vec<OpenAttachment>,
 }
 
@@ -264,7 +292,15 @@ pub(crate) struct BoundaryInjector {
     watch: Vec<u64>,
     max_bytes: u64,
     next_local_pass: u32,
+    cur_op_index: u32,
+    /// Mirrors `harvest.rs`'s `active_pass.is_some()` so unwatched render passes still keep
+    /// graphics descriptor tables out of `compute_tables`.
+    in_render_pass: bool,
+    heaps: HeapLookup,
+    compute_tables: BTreeMap<u32, Vec<DescriptorRange>>,
+    watched_compute_uavs: Option<Vec<TextureViewMeta>>,
     open: Option<OpenPass>,
+    open_compute: Option<OpenPass>,
     /// Effective texture state of watched textures, tracked across replayed `Barriers` ops.
     tex_state: HashMap<TextureId, ResourceState>,
     records: Vec<BoundaryRecord>,
@@ -274,11 +310,24 @@ pub(crate) struct BoundaryInjector {
 }
 
 impl BoundaryInjector {
-    /// Start injection for one command-list materialization.
+    /// Start injection for one command-list materialization without descriptor-heap lookup
+    /// (graphics render passes only).
     ///
     /// Returns `None` when `watch` is empty or no capture is active, so callers add zero host
     /// operations in those cases.
+    #[cfg(test)]
     pub(crate) fn begin(host: &Arc<dyn HostGpu>, watch: &[u64], max_bytes: u64) -> Option<Self> {
+        Self::begin_with_heaps(host, watch, max_bytes, HeapLookup::new())
+    }
+
+    /// Start injection for one command-list materialization with descriptor-heap lookup so
+    /// compute dispatches writing watched `StorageTexture` UAVs are also sampled.
+    pub(crate) fn begin_with_heaps(
+        host: &Arc<dyn HostGpu>,
+        watch: &[u64],
+        max_bytes: u64,
+        heaps: HeapLookup,
+    ) -> Option<Self> {
         if watch.is_empty() {
             return None;
         }
@@ -301,7 +350,13 @@ impl BoundaryInjector {
             watch: watch.to_vec(),
             max_bytes,
             next_local_pass: 0,
+            cur_op_index: 0,
+            in_render_pass: false,
+            heaps,
+            compute_tables: BTreeMap::new(),
+            watched_compute_uavs: None,
             open: None,
+            open_compute: None,
             tex_state,
             records: Vec::new(),
             created_buffers: Vec::new(),
@@ -311,23 +366,63 @@ impl BoundaryInjector {
     }
 
     /// Observe `op` immediately before it is replayed. Emits the `before` samples when `op` is a
-    /// `BeginRenderPass` (so the copy lands outside the render pass) and tracks watched-texture
-    /// state across `Barriers`.
+    /// `BeginRenderPass` (so the copy lands outside the render pass) or a compute dispatch writing
+    /// a watched UAV, tracks compute descriptor tables outside render passes, and tracks
+    /// watched-texture state across `Barriers`.
     pub(crate) fn before_replay(&mut self, cmd: CommandListId, op: &ReplayOp) -> GpuResult<()> {
         match op {
             ReplayOp::Barriers(barriers) => self.observe_barriers(barriers),
-            ReplayOp::BeginRenderPass { colors, .. } => self.begin_pass(cmd, colors)?,
+            ReplayOp::SetDescriptorTable { parameter, ranges } => {
+                if !self.in_render_pass {
+                    let changed = self
+                        .compute_tables
+                        .get(parameter)
+                        .is_none_or(|old| old.as_slice() != ranges.as_slice());
+                    if changed {
+                        self.compute_tables.insert(*parameter, ranges.clone());
+                        self.watched_compute_uavs = None;
+                    }
+                }
+            }
+            ReplayOp::BeginRenderPass { colors, .. } => {
+                self.in_render_pass = true;
+                self.begin_pass(cmd, colors)?;
+            }
+            ReplayOp::Dispatch(_)
+            | ReplayOp::DispatchIndirect(_)
+            | ReplayOp::DispatchIndirectEx(_) => {
+                self.in_render_pass = false;
+                self.begin_compute_dispatch(cmd)?;
+            }
+            ReplayOp::ClearColorTexture { .. }
+            | ReplayOp::CopyTexture(_)
+            | ReplayOp::ResolveTexture(_)
+            | ReplayOp::CopyBufferToTexture(_)
+            | ReplayOp::CopyTextureToBuffer(_) => {
+                self.abandon_open_pass();
+                self.in_render_pass = false;
+            }
             _ => {}
         }
         Ok(())
     }
 
     /// Observe `op` immediately after it is replayed. Emits the `after` samples when `op` is an
-    /// `EndRenderPass`.
+    /// `EndRenderPass` or a compute dispatch with watched UAVs.
     pub(crate) fn after_replay(&mut self, cmd: CommandListId, op: &ReplayOp) -> GpuResult<()> {
-        if matches!(op, ReplayOp::EndRenderPass) {
-            self.end_pass(cmd)?;
+        match op {
+            ReplayOp::EndRenderPass => {
+                self.in_render_pass = false;
+                self.end_pass(cmd)?;
+            }
+            ReplayOp::Dispatch(_)
+            | ReplayOp::DispatchIndirect(_)
+            | ReplayOp::DispatchIndirectEx(_) => {
+                self.end_compute_dispatch(cmd)?;
+            }
+            _ => {}
         }
+        self.cur_op_index = self.cur_op_index.saturating_add(1);
         Ok(())
     }
 
@@ -335,6 +430,7 @@ impl BoundaryInjector {
     /// [`super::harvest_submitted_command_list_with_boundary`] binds to harvested passes.
     pub(crate) fn finish(mut self) -> u64 {
         self.abandon_open_pass();
+        self.abandon_open_compute();
         self.finished = true;
         let mut guard = ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner());
         let mut used: Vec<BufferId> = Vec::new();
@@ -403,13 +499,14 @@ impl BoundaryInjector {
         if matched.is_empty() {
             return Ok(());
         }
+        let target = BoundaryTarget::GraphicsPass(local_index);
         self.open = Some(OpenPass {
-            local_index,
+            target,
             attachments: Vec::new(),
         });
         for vm in matched {
             let att = self.plan_attachment(&vm);
-            self.emit_phase(cmd, local_index, &att, PHASE_BEFORE)?;
+            self.emit_phase(cmd, target, &att, PHASE_BEFORE)?;
             if let Some(open) = self.open.as_mut() {
                 open.attachments.push(att);
             }
@@ -422,7 +519,56 @@ impl BoundaryInjector {
             return Ok(());
         };
         for att in &open.attachments {
-            self.emit_phase(cmd, open.local_index, att, PHASE_AFTER)?;
+            self.emit_phase(cmd, open.target, att, PHASE_AFTER)?;
+        }
+        Ok(())
+    }
+
+    fn begin_compute_dispatch(&mut self, cmd: CommandListId) -> GpuResult<()> {
+        self.abandon_open_pass();
+        self.abandon_open_compute();
+        if self.heaps.is_empty() || self.compute_tables.is_empty() {
+            return Ok(());
+        }
+        let matched = match &self.watched_compute_uavs {
+            Some(cached) => cached.clone(),
+            None => {
+                let views = registries().views.read().unwrap_or_else(|p| p.into_inner());
+                let resolved = resolve_watched_compute_uav_views(
+                    self.hkey,
+                    &views,
+                    &self.heaps,
+                    &self.compute_tables,
+                    &self.watch,
+                );
+                self.watched_compute_uavs = Some(resolved.clone());
+                resolved
+            }
+        };
+        if matched.is_empty() {
+            return Ok(());
+        }
+        let target = BoundaryTarget::ComputeOp(self.cur_op_index);
+        self.open_compute = Some(OpenPass {
+            target,
+            attachments: Vec::new(),
+        });
+        for vm in matched {
+            let att = self.plan_attachment(&vm);
+            self.emit_phase(cmd, target, &att, PHASE_BEFORE)?;
+            if let Some(open) = self.open_compute.as_mut() {
+                open.attachments.push(att);
+            }
+        }
+        Ok(())
+    }
+
+    fn end_compute_dispatch(&mut self, cmd: CommandListId) -> GpuResult<()> {
+        let Some(open) = self.open_compute.take() else {
+            return Ok(());
+        };
+        for att in &open.attachments {
+            self.emit_phase(cmd, open.target, att, PHASE_AFTER)?;
         }
         Ok(())
     }
@@ -435,7 +581,7 @@ impl BoundaryInjector {
         for att in &open.attachments {
             for patch in &att.patches {
                 self.push_record(
-                    open.local_index,
+                    open.target,
                     att,
                     patch,
                     PHASE_AFTER,
@@ -445,9 +591,26 @@ impl BoundaryInjector {
         }
     }
 
+    fn abandon_open_compute(&mut self) {
+        let Some(open) = self.open_compute.take() else {
+            return;
+        };
+        for att in &open.attachments {
+            for patch in &att.patches {
+                self.push_record(
+                    open.target,
+                    att,
+                    patch,
+                    PHASE_AFTER,
+                    RecordOutcome::Skipped("dispatch_not_closed"),
+                );
+            }
+        }
+    }
+
     fn push_record(
         &mut self,
-        local_pass_index: u32,
+        target: BoundaryTarget,
         att: &OpenAttachment,
         patch: &OpenPatch,
         phase: &'static str,
@@ -456,7 +619,7 @@ impl BoundaryInjector {
         self.records.push(BoundaryRecord {
             group: self.group,
             host_key: self.hkey,
-            local_pass_index,
+            target,
             tex_id: att.opaque,
             phase,
             patch: patch.name,
@@ -668,20 +831,14 @@ impl BoundaryInjector {
     fn emit_phase(
         &mut self,
         cmd: CommandListId,
-        local_index: u32,
+        target: BoundaryTarget,
         att: &OpenAttachment,
         phase: &'static str,
     ) -> GpuResult<()> {
         for patch in &att.patches {
             match patch.plan {
                 AttachmentPlan::Skip(reason) => {
-                    self.push_record(
-                        local_index,
-                        att,
-                        patch,
-                        phase,
-                        RecordOutcome::Skipped(reason),
-                    );
+                    self.push_record(target, att, patch, phase, RecordOutcome::Skipped(reason));
                 }
                 AttachmentPlan::Copy {
                     buffer_before,
@@ -696,7 +853,7 @@ impl BoundaryInjector {
                     };
                     self.emit_copy(cmd, att, patch, buffer, row_pitch, slice_pitch)?;
                     self.push_record(
-                        local_index,
+                        target,
                         att,
                         patch,
                         phase,

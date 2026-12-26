@@ -483,6 +483,7 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             blend0_enabled: Some(false),
             write_mask0: Some(0xF),
             pso_ordinal: Some(7),
+            pso_hash: None,
             pso_stage: Some("graphics"),
             draw_count: 3,
             indirect_count: 1,
@@ -506,6 +507,7 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             blend0_enabled: None,
             write_mask0: None,
             pso_ordinal: None,
+            pso_hash: None,
             pso_stage: None,
             draw_count: 0,
             indirect_count: 0,
@@ -529,6 +531,7 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
             blend0_enabled: None,
             write_mask0: None,
             pso_ordinal: None,
+            pso_hash: None,
             pso_stage: None,
             draw_count: 0,
             indirect_count: 0,
@@ -1059,7 +1062,30 @@ impl HostGpu for TrackingMockHost {
         id: CommandListId,
         args: gantry_host_api::command::DispatchArgs,
     ) -> GpuResult<()> {
+        self.events.lock().unwrap().push("dispatch".to_string());
         self.inner.dispatch(id, args)
+    }
+    fn dispatch_indirect(
+        &self,
+        id: CommandListId,
+        addr: gantry_host_api::GpuAddress,
+    ) -> GpuResult<()> {
+        self.events
+            .lock()
+            .unwrap()
+            .push("dispatch_indirect".to_string());
+        self.inner.dispatch_indirect(id, addr)
+    }
+    fn dispatch_indirect_ex(
+        &self,
+        _id: CommandListId,
+        _args: gantry_host_api::command::IndirectArgs,
+    ) -> GpuResult<()> {
+        self.events
+            .lock()
+            .unwrap()
+            .push("dispatch_indirect_ex".to_string());
+        Ok(())
     }
     fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
         self.inner.create_fence(initial)
@@ -1370,6 +1396,7 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
         blend0_enabled: Some(false),
         write_mask0: Some(0xF),
         pso_ordinal: Some(1),
+        pso_hash: None,
         pso_stage: Some("graphics"),
         draw_count: 1,
         indirect_count: 0,
@@ -2643,6 +2670,7 @@ fn compute_written_integer_and_shared_exponent_uavs_are_inspected_end_to_end() {
         blend0_enabled: None,
         write_mask0: None,
         pso_ordinal: Some(1),
+        pso_hash: None,
         pso_stage: Some("compute"),
         draw_count: 0,
         indirect_count: 0,
@@ -3101,6 +3129,7 @@ fn watch_tex_ids_parser_dedupes_trims_skips_invalid_and_caps() {
 
 struct BoundaryTexOpts {
     copy_source: bool,
+    unordered_access: bool,
     msaa: bool,
     dimension_3d: bool,
     handle_format: Format,
@@ -3110,6 +3139,7 @@ impl Default for BoundaryTexOpts {
     fn default() -> Self {
         Self {
             copy_source: true,
+            unordered_access: false,
             msaa: false,
             dimension_3d: false,
             handle_format: Format::R8G8B8A8Unorm,
@@ -3137,6 +3167,7 @@ fn make_boundary_tex(
         Format::R8G8B8A8Unorm,
         TextureUsage {
             render_target: true,
+            unordered_access: opts.unordered_access,
             copy_source: opts.copy_source,
             copy_dest: true,
             ..TextureUsage::NONE
@@ -4589,6 +4620,7 @@ fn indirect_args_gpu_readback_count_clamp_budget_cap_and_json_serialization() {
             kind: IndirectDrawKind::DrawIndexed,
             pso_ordinal: Some(91),
             local_pass_index: Some(0),
+            replay_op_index: None,
             max_command_count: 3,
             stride: 24,
             source: IndirectCaptureSource::GpuBuffer {
@@ -4607,6 +4639,7 @@ fn indirect_args_gpu_readback_count_clamp_budget_cap_and_json_serialization() {
             kind: IndirectDrawKind::DrawIndexed,
             pso_ordinal: Some(91),
             local_pass_index: Some(0),
+            replay_op_index: None,
             max_command_count: 1,
             stride: 16,
             source: IndirectCaptureSource::GpuBuffer {
@@ -4625,6 +4658,7 @@ fn indirect_args_gpu_readback_count_clamp_budget_cap_and_json_serialization() {
             kind: IndirectDrawKind::Draw,
             pso_ordinal: Some(91),
             local_pass_index: Some(0),
+            replay_op_index: None,
             max_command_count: 1,
             stride: 16,
             source: IndirectCaptureSource::GpuBuffer {
@@ -4643,6 +4677,7 @@ fn indirect_args_gpu_readback_count_clamp_budget_cap_and_json_serialization() {
             kind: IndirectDrawKind::DispatchMesh,
             pso_ordinal: Some(91),
             local_pass_index: Some(0),
+            replay_op_index: None,
             max_command_count: 2,
             stride: 28,
             source: IndirectCaptureSource::CpuSnapshot {
@@ -4658,6 +4693,7 @@ fn indirect_args_gpu_readback_count_clamp_budget_cap_and_json_serialization() {
             kind: IndirectDrawKind::Draw,
             pso_ordinal: Some(92),
             local_pass_index: Some(1),
+            replay_op_index: None,
             max_command_count: 1,
             stride: 16,
             source: IndirectCaptureSource::GpuBuffer {
@@ -4773,6 +4809,7 @@ fn indirect_args_gpu_readback_count_clamp_budget_cap_and_json_serialization() {
             kind: IndirectDrawKind::Draw,
             pso_ordinal: Some(91),
             local_pass_index: Some(0),
+            replay_op_index: None,
             max_command_count: 1,
             stride: 16,
             source: IndirectCaptureSource::CpuSnapshot {
@@ -4801,4 +4838,558 @@ fn indirect_args_gpu_readback_count_clamp_budget_cap_and_json_serialization() {
     assert!(cap_many.truncated);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compute_pso_hash_emitted_on_dispatch_and_indirect_and_omitted_when_absent_or_graphics() {
+    use super::registry::record_compute_pso_digest_if_enabled;
+    use super::{host_key, with_capturing_phase_for_test};
+    use crate::rt_control::format_pso_hash_prefix;
+
+    let _lock = ACTIVE_CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let hkey = host_key(&host);
+    registries().clear_host(hkey);
+
+    let rs = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let cs_spv = [0x0723_0203u32, 0x0001_0300, 0, 1, 0];
+    let make_cs = || {
+        host.create_compute_pipeline(&gantry_host_api::pipeline::ComputePipelineDesc::new(
+            rs,
+            gantry_host_api::pipeline::ShaderDesc::new(
+                gantry_host_api::pipeline::ShaderStage::Compute,
+                gantry_host_api::pipeline::ShaderCode::Spirv(&cs_spv),
+                "main",
+            ),
+        ))
+        .expect("cs")
+    };
+    let cs_with_digest = make_cs();
+    let cs_without_digest = make_cs();
+    let gfx_pso = mock_gfx_pipeline(&host, rs);
+
+    let digest: [u8; 32] = [
+        0xde, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54,
+        0x76, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let expected_hash = format_pso_hash_prefix(digest);
+
+    // Must not record while inspector is Off.
+    record_compute_pso_digest_if_enabled(&host, cs_with_digest, Some(digest));
+    assert!(
+        !registries()
+            .compute_pso_digests
+            .read()
+            .unwrap()
+            .contains_key(&(hkey, cs_with_digest))
+    );
+
+    with_capturing_phase_for_test(|| {
+        record_compute_pso_digest_if_enabled(&host, cs_with_digest, Some(digest));
+        record_compute_pso_digest_if_enabled(&host, cs_without_digest, None);
+    });
+    registries().compute_psos.write().unwrap().insert(
+        (hkey, cs_with_digest),
+        PsoInspectMeta {
+            ordinal: Some(201),
+            stage: "compute",
+            depth_test: None,
+            depth_write: None,
+            blend0_enabled: None,
+            write_mask0: None,
+        },
+    );
+    register_gfx_meta(hkey, gfx_pso, Some(202), (true, true), false, 0xF);
+
+    let ops = vec![
+        ReplayOp::BindComputePipeline(cs_with_digest),
+        dispatch_op(),
+        ReplayOp::DispatchIndirect(0x1000),
+        ReplayOp::BindComputePipeline(cs_without_digest),
+        dispatch_op(),
+        empty_begin_pass_op(),
+        ReplayOp::BindGraphicsPipeline(gfx_pso),
+        ReplayOp::EndRenderPass,
+    ];
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    harvest_into_capture(&mut cap, &host, &ops, &[], &HeapLookup::new());
+
+    assert_eq!(cap.passes.len(), 4);
+    assert_eq!(
+        cap.passes[0].pso_hash.as_deref(),
+        Some(expected_hash.as_str())
+    );
+    assert_eq!(
+        cap.passes[1].pso_hash.as_deref(),
+        Some(expected_hash.as_str())
+    );
+    assert_eq!(cap.passes[2].pso_hash, None);
+    assert_eq!(cap.passes[3].pso_hash, None);
+
+    let report = FrameInspectReport {
+        start_frame: 0,
+        end_frame: 1,
+        truncated: false,
+        bytes_used: 0,
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets_limit: 0,
+        png_exports_written: 0,
+        skip_deltas: SkipCounterDeltas::default(),
+        skip_events: Vec::new(),
+        passes: cap.passes,
+        graph: Vec::new(),
+        targets: Vec::new(),
+        pass_boundary_samples: Vec::new(),
+        descriptor_slot_samples: Vec::new(),
+        buffer_samples: Vec::new(),
+        rt_timestamps: None,
+    };
+    let json = serialize_report_json(&report);
+    assert!(json.contains("\"schema_version\": 1"));
+    assert_eq!(
+        json.matches(&format!("\"pso_hash\":\"{expected_hash}\""))
+            .count(),
+        2
+    );
+    assert!(!json.contains("0000000000000000"));
+    registries().clear_host(hkey);
+}
+
+#[test]
+fn indirect_dispatch_plan_decode_harvest_and_cap_enforcement() {
+    use super::indirect::{
+        IndirectCaptureSource, IndirectDrawKind, LocalIndirectCapture, decode_indirect_tuples,
+        plan_indirect_tuples,
+    };
+    use super::{MAX_INDIRECT_ARG_CAPTURES, harvest_into_capture_with_indirect, host_key};
+    use crate::types::D3D12_HEAP_TYPE_DEFAULT;
+
+    let _lock = ACTIVE_CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    assert_eq!(IndirectDrawKind::Dispatch.as_str(), "dispatch");
+    assert_eq!(IndirectDrawKind::Dispatch.word_count(), 3);
+    assert_eq!(IndirectDrawKind::Dispatch.record_bytes(), 12);
+
+    assert_eq!(
+        plan_indirect_tuples(IndirectDrawKind::Dispatch, 8, 1, None, 64, 16),
+        Err("stride_smaller_than_record")
+    );
+    assert_eq!(
+        plan_indirect_tuples(IndirectDrawKind::Dispatch, 14, 1, None, 64, 16),
+        Err("unaligned_stride")
+    );
+    let plan = plan_indirect_tuples(IndirectDrawKind::Dispatch, 16, 4, None, 32, 16).expect("plan");
+    assert_eq!(plan.tuple_count, 2);
+    assert_eq!(plan.read_bytes, 28);
+    assert!(plan.truncated);
+    assert_eq!(plan.truncation_reason, Some("buffer_bounds_clamped"));
+
+    let mut raw = vec![0u8; 32];
+    for (i, w) in [4u32, 2, 1, 0xdead_beef, 0, 1, 1, 0].iter().enumerate() {
+        raw[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    assert_eq!(
+        decode_indirect_tuples(IndirectDrawKind::Dispatch, 16, 2, &raw),
+        vec![vec![4, 2, 1], vec![0, 1, 1]]
+    );
+
+    let tracking = Arc::new(TrackingMockHost::new());
+    let host: Arc<dyn HostGpu> = tracking.clone();
+    let hkey = host_key(&host);
+    registries().clear_host(hkey);
+    let arg_buf = host
+        .create_buffer(
+            &gantry_host_api::resource::BufferDesc::new(
+                64,
+                gantry_host_api::resource::BufferUsage {
+                    indirect: true,
+                    copy_source: true,
+                    ..Default::default()
+                },
+            )
+            .in_memory(MemoryClass::Device),
+        )
+        .expect("arg buf");
+    let arg_bda = host.buffer_address(arg_buf).expect("arg bda");
+    tracking
+        .buffer_fixtures
+        .lock()
+        .unwrap()
+        .insert(arg_buf, raw.clone());
+    let tracker = UploadTracker::default();
+    let arg_com = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(arg_buf),
+        D3D12_RESOURCE_DESC::buffer(64, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        arg_bda,
+        &tracker,
+    );
+    let arg_res = Arc::clone(&arg_com.state.inner);
+    let rs = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let cs_spv = [0x0723_0203u32, 0x0001_0300, 0, 1, 0];
+    let cs_pso = host
+        .create_compute_pipeline(&gantry_host_api::pipeline::ComputePipelineDesc::new(
+            rs,
+            gantry_host_api::pipeline::ShaderDesc::new(
+                gantry_host_api::pipeline::ShaderStage::Compute,
+                gantry_host_api::pipeline::ShaderCode::Spirv(&cs_spv),
+                "main",
+            ),
+        ))
+        .expect("cs");
+    registries().compute_psos.write().unwrap().insert(
+        (hkey, cs_pso),
+        PsoInspectMeta {
+            ordinal: Some(301),
+            stage: "compute",
+            depth_test: None,
+            depth_write: None,
+            blend0_enabled: None,
+            write_mask0: None,
+        },
+    );
+
+    // Consecutive `Dispatch` ops (indices 1 & 2) merge into pass 0; `DispatchIndirect` (index 3)
+    // becomes pass 1.
+    let ops = vec![
+        ReplayOp::BindComputePipeline(cs_pso),
+        dispatch_op(),
+        dispatch_op(),
+        ReplayOp::DispatchIndirect(arg_bda),
+    ];
+    let local_indirects = vec![
+        LocalIndirectCapture {
+            kind: IndirectDrawKind::Dispatch,
+            pso_ordinal: Some(301),
+            local_pass_index: None,
+            replay_op_index: Some(2),
+            max_command_count: 2,
+            stride: 16,
+            source: IndirectCaptureSource::CpuSnapshot {
+                arg_address: arg_bda,
+                arg_host_offset: 0,
+                tuples: vec![vec![0, 1, 1], vec![4, 1, 1]],
+                truncated: false,
+                truncation_reason: None,
+            },
+        },
+        LocalIndirectCapture {
+            kind: IndirectDrawKind::Dispatch,
+            pso_ordinal: Some(301),
+            local_pass_index: None,
+            replay_op_index: Some(3),
+            max_command_count: 2,
+            stride: 16,
+            source: IndirectCaptureSource::GpuBuffer {
+                arg_resource: Arc::clone(&arg_res),
+                arg_buf_id: arg_buf,
+                arg_host_offset: 0,
+                arg_address: arg_bda,
+                count_resource: None,
+                count_buf_id: None,
+                count_host_offset: None,
+                count_address: None,
+            },
+        },
+    ];
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    cap.watch_psos = vec![301];
+    harvest_into_capture_with_indirect(
+        &mut cap,
+        &host,
+        &ops,
+        &[],
+        &local_indirects,
+        &HeapLookup::new(),
+    );
+    let dir = unique_temp_dir("indirect_dispatch_capture");
+    let cfg = FrameInspectConfig {
+        out_dir: dir.to_string_lossy().into_owned(),
+        trigger_file: None,
+        trigger_frame: Some(0),
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets: 0,
+        exit_after_capture: false,
+        watch_tex_ids: Vec::new(),
+        watch_desc_slots: Vec::new(),
+        watch_psos: vec![301],
+    };
+    let report = finalize_capture(&host, &cfg, cap, 1, None);
+    assert_eq!(report.passes.len(), 2);
+    assert_eq!(report.passes[0].dispatch_count, 2);
+    assert_eq!(report.passes[0].indirect_args.len(), 1);
+    assert_eq!(report.passes[0].indirect_args[0].kind, "dispatch");
+    assert_eq!(
+        report.passes[0].indirect_args[0].tuples,
+        vec![vec![0, 1, 1], vec![4, 1, 1]]
+    );
+    assert_eq!(report.passes[1].indirect_args.len(), 1);
+    assert_eq!(report.passes[1].indirect_args[0].kind, "dispatch");
+    assert_eq!(report.passes[1].indirect_args[0].source, "gpu_readback");
+    assert_eq!(
+        report.passes[1].indirect_args[0].tuples,
+        vec![vec![4, 2, 1], vec![0, 1, 1]]
+    );
+
+    // Frame cap enforcement for compute captures.
+    let many: Vec<LocalIndirectCapture> = (0..66)
+        .map(|_| LocalIndirectCapture {
+            kind: IndirectDrawKind::Dispatch,
+            pso_ordinal: Some(301),
+            local_pass_index: None,
+            replay_op_index: Some(3),
+            max_command_count: 1,
+            stride: 12,
+            source: IndirectCaptureSource::CpuSnapshot {
+                arg_address: arg_bda,
+                arg_host_offset: 0,
+                tuples: vec![vec![1, 1, 1]],
+                truncated: false,
+                truncation_reason: None,
+            },
+        })
+        .collect();
+    let mut cap_many = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    cap_many.watch_psos = vec![301];
+    harvest_into_capture_with_indirect(&mut cap_many, &host, &ops, &[], &many, &HeapLookup::new());
+    assert_eq!(
+        cap_many.passes[1].indirect_args.len(),
+        MAX_INDIRECT_ARG_CAPTURES
+    );
+    assert!(cap_many.truncated);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    registries().clear_host(hkey);
+}
+
+#[test]
+fn compute_boundary_injection_restores_unordered_access_and_binds_pass_ordinals() {
+    use super::{host_key, register_shader_view_if_enabled, with_capturing_phase_for_test};
+    use crate::heap::{CpuDescriptorSlot, new_test_heap_entry};
+    use gantry_host_api::command::IndirectArgs;
+    use gantry_host_api::descriptor::{Descriptor, DescriptorRange};
+
+    let _lock = ACTIVE_CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let tracking = Arc::new(TrackingMockHost::new());
+    let host: Arc<dyn HostGpu> = tracking.clone();
+    let hkey = host_key(&host);
+    registries().clear_host(hkey);
+    let tracker = UploadTracker::default();
+
+    let uav_opts = BoundaryTexOpts {
+        unordered_access: true,
+        ..Default::default()
+    };
+    let uav_tex = make_boundary_tex(&host, &tracker, 32, ResourceState::Common, uav_opts);
+    tracking
+        .fixtures
+        .lock()
+        .unwrap()
+        .insert(uav_tex.tex, solid_rgba8(32, [10, 20, 30, 255]));
+    with_capturing_phase_for_test(|| {
+        register_shader_view_if_enabled(
+            &host,
+            uav_tex.view,
+            uav_tex.tex,
+            32,
+            32,
+            Format::R8G8B8A8Unorm,
+            0,
+            0,
+            true,
+        );
+    });
+
+    let other_tex = make_boundary_tex(
+        &host,
+        &tracker,
+        16,
+        ResourceState::Common,
+        BoundaryTexOpts {
+            unordered_access: true,
+            ..Default::default()
+        },
+    );
+
+    let heap = new_test_heap_entry(&host, 1);
+    heap.slots.write().unwrap()[0] =
+        CpuDescriptorSlot::Shader(Descriptor::StorageTexture(uav_tex.view));
+    let heap_id = heap.host_heap_id().expect("heap id");
+    host.write_descriptors(heap_id, 0, &[Descriptor::StorageTexture(uav_tex.view)])
+        .expect("write uav descriptor");
+    let mut heaps = HeapLookup::new();
+    heaps.insert(heap_id, Arc::clone(&heap));
+
+    // Distinct unwatched graphics table heap to prove unwatched render passes do not clobber
+    // `compute_tables`.
+    let gfx_heap = new_test_heap_entry(&host, 1);
+    let gfx_heap_id = gfx_heap.host_heap_id().expect("gfx heap id");
+    host.write_descriptors(
+        gfx_heap_id,
+        0,
+        &[Descriptor::StorageTexture(other_tex.view)],
+    )
+    .expect("write gfx descriptor");
+    heaps.insert(gfx_heap_id, Arc::clone(&gfx_heap));
+
+    let rs = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let cs_spv = [0x0723_0203u32, 0x0001_0300, 0, 1, 0];
+    let cs_pso = host
+        .create_compute_pipeline(&gantry_host_api::pipeline::ComputePipelineDesc::new(
+            rs,
+            gantry_host_api::pipeline::ShaderDesc::new(
+                gantry_host_api::pipeline::ShaderStage::Compute,
+                gantry_host_api::pipeline::ShaderCode::Spirv(&cs_spv),
+                "main",
+            ),
+        ))
+        .expect("cs");
+
+    let indirect_buf = host
+        .create_buffer(
+            &gantry_host_api::resource::BufferDesc::new(
+                64,
+                gantry_host_api::resource::BufferUsage {
+                    indirect: true,
+                    ..Default::default()
+                },
+            )
+            .in_memory(MemoryClass::Device),
+        )
+        .expect("indirect buf");
+    let indirect_bda = host.buffer_address(indirect_buf).expect("indirect bda");
+
+    let ops = vec![
+        // 0: barrier Common -> UnorderedAccess
+        tex_barrier(
+            uav_tex.tex,
+            ResourceState::Common,
+            ResourceState::UnorderedAccess,
+        ),
+        // 1: compute descriptor table binding watched UAV on param 0
+        ReplayOp::SetDescriptorTable {
+            parameter: 0,
+            ranges: vec![DescriptorRange::new(heap_id, 0, 1)],
+        },
+        // 2: unwatched render pass whose table on param 0 must NOT overwrite compute_tables
+        begin_pass_for(other_tex.view),
+        ReplayOp::SetDescriptorTable {
+            parameter: 0,
+            ranges: vec![DescriptorRange::new(gfx_heap_id, 0, 1)],
+        },
+        ReplayOp::EndRenderPass,
+        // 5: BindComputePipeline must preserve compute_tables
+        ReplayOp::BindComputePipeline(cs_pso),
+        // 6: Dispatch (compute pass 1)
+        dispatch_op(),
+        // 7: DispatchIndirectEx (compute pass 2)
+        ReplayOp::DispatchIndirectEx(IndirectArgs::dispatches(indirect_bda, 2, 16)),
+        // 8: final transition
+        tex_barrier(
+            uav_tex.tex,
+            ResourceState::UnorderedAccess,
+            ResourceState::ShaderResource,
+        ),
+    ];
+
+    install_test_capture();
+    let mut injector = BoundaryInjector::begin_with_heaps(
+        &host,
+        &[uav_tex.opaque],
+        DEFAULT_MAX_BYTES,
+        heaps.clone(),
+    );
+    assert!(injector.is_some());
+    // Replay as two segments (Graphics for ops[..5], Compute for ops[5..]), mirroring
+    // `materialize_replay_segments_impl` sharing one `BoundaryInjector` across segments.
+    replay_for_test(&host, &ops[..5], &mut injector).expect("replay graphics segment");
+    let compute_cmd = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("compute cmdlist");
+    let compute_res =
+        crate::cmdlist::replay_ops_with_boundary(&*host, compute_cmd, &ops[5..], &mut injector);
+    host.destroy_command_list(compute_cmd);
+    compute_res.expect("replay compute segment");
+    let group = injector.take().expect("injector").finish();
+
+    let copy_cycle = |state: &str| {
+        [
+            format!("barriers:{state}->CopySource"),
+            "copy_t2b".to_string(),
+            format!("barriers:CopySource->{state}"),
+        ]
+    };
+    let mut expected: Vec<String> = vec![
+        "barriers:Common->UnorderedAccess".to_string(),
+        "begin_pass".to_string(),
+        "end_pass".to_string(),
+    ];
+    // 32x32 produces two patches (`center` and `outer_top`), both before and after each dispatch.
+    expected.extend(copy_cycle("UnorderedAccess"));
+    expected.extend(copy_cycle("UnorderedAccess"));
+    expected.push("dispatch".to_string());
+    expected.extend(copy_cycle("UnorderedAccess"));
+    expected.extend(copy_cycle("UnorderedAccess"));
+    expected.extend(copy_cycle("UnorderedAccess"));
+    expected.extend(copy_cycle("UnorderedAccess"));
+    expected.push("dispatch_indirect_ex".to_string());
+    expected.extend(copy_cycle("UnorderedAccess"));
+    expected.extend(copy_cycle("UnorderedAccess"));
+    expected.push("barriers:UnorderedAccess->ShaderResource".to_string());
+    assert_eq!(events_of(&tracking), expected);
+
+    let mut cap = take_test_capture();
+    harvest_into_capture_impl(&mut cap, &host, &ops, &[], &[], &heaps, Some(group));
+    // Pass 0: unwatched graphics pass; Pass 1: Dispatch; Pass 2: DispatchIndirectEx.
+    assert_eq!(cap.passes.len(), 3);
+    assert_eq!(cap.passes[1].kind, "compute");
+    assert_eq!(cap.passes[2].kind, "compute");
+
+    let dir = unique_temp_dir("compute_boundary_e2e");
+    let cfg = FrameInspectConfig {
+        out_dir: dir.to_string_lossy().into_owned(),
+        trigger_file: None,
+        trigger_frame: Some(0),
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets: 0,
+        exit_after_capture: false,
+        watch_tex_ids: vec![uav_tex.opaque],
+        watch_desc_slots: Vec::new(),
+        watch_psos: Vec::new(),
+    };
+    let report = finalize_capture(&host, &cfg, cap, 1, None);
+    // 2 dispatches * 2 phases * 2 patches = 8 samples.
+    assert_eq!(report.pass_boundary_samples.len(), 8);
+    assert!(
+        report.pass_boundary_samples[..4]
+            .iter()
+            .all(|s| s.pass_ordinal == Some(1))
+    );
+    assert!(
+        report.pass_boundary_samples[4..]
+            .iter()
+            .all(|s| s.pass_ordinal == Some(2))
+    );
+    assert!(
+        report
+            .pass_boundary_samples
+            .iter()
+            .all(|s| s.skip_reason.is_none())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    registries().clear_host(hkey);
 }

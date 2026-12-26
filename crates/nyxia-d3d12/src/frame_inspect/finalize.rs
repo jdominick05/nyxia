@@ -425,6 +425,7 @@ pub(super) fn finalize_capture(
             blend0_enabled: None,
             write_mask0: None,
             pso_ordinal: None,
+            pso_hash: None,
             pso_stage: None,
             draw_count: 0,
             indirect_count: 0,

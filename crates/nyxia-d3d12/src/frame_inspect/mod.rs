@@ -53,9 +53,9 @@ pub(crate) use indirect::{
 };
 pub(crate) use registry::{
     PsoInspectMeta, alias_graphics_pso_variant_if_enabled, lookup_compute_pso_ordinal,
-    lookup_graphics_pso_ordinal, register_buffer_if_enabled, register_compute_pso_if_enabled,
-    register_graphics_pso_if_enabled, register_shader_view_if_enabled, register_texture_if_enabled,
-    register_texture_view_if_enabled,
+    lookup_graphics_pso_ordinal, record_compute_pso_digest_if_enabled, register_buffer_if_enabled,
+    register_compute_pso_if_enabled, register_graphics_pso_if_enabled,
+    register_shader_view_if_enabled, register_texture_if_enabled, register_texture_view_if_enabled,
 };
 #[cfg(test)]
 pub(crate) use state::with_capturing_phase_for_test;
