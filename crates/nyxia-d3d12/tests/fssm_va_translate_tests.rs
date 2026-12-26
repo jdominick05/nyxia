@@ -2642,3 +2642,94 @@ fn clauseset_dnf_overflow_fails_closed() {
         ),
     }
 }
+
+#[test]
+fn bvh64_fssm_telemetry_counters_at_wave32_and_wave64_with_va_rewrite() {
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let telem_opts = ShaderCompileOptions {
+        bvh_telemetry: true,
+        ..ShaderCompileOptions::default()
+    };
+
+    // Wave32: default-off SPIR-V must be byte-identical across repeated compiles and distinct from
+    // telemetry-on SPIR-V.
+    let isa_w32 = build_bvh64_fssm_isa();
+    let (dxbc_w32, dxil_w32) = build_fssm_compute_dxbc(&isa_w32, 1, 4, &[(0, 4, 0, 0)]);
+    let container_w32 = parse_dxbc_container(&dxbc_w32).expect("parse w32 dxbc");
+    let off_a = compile_nobc_fssm_to_spirv_with_options_meta(
+        &container_w32,
+        &dxil_w32,
+        ShaderStage::Compute,
+        Some(&rs),
+        ShaderCompileOptions::default(),
+    )
+    .expect("w32 off a");
+    let off_b = compile_nobc_fssm_to_spirv_with_options_meta(
+        &container_w32,
+        &dxil_w32,
+        ShaderStage::Compute,
+        Some(&rs),
+        ShaderCompileOptions::default(),
+    )
+    .expect("w32 off b");
+    assert_eq!(
+        off_a.words, off_b.words,
+        "default-off SPIR-V must be byte-identical"
+    );
+    let off_meta = parse_compute_spirv_meta_with_roots(&off_a.words, Some(&rs.parameters));
+    assert_eq!(off_meta.bvh_telemetry_root_param, None);
+
+    let on_w32 = compile_nobc_fssm_to_spirv_with_options_meta(
+        &container_w32,
+        &dxil_w32,
+        ShaderStage::Compute,
+        Some(&rs),
+        telem_opts,
+    )
+    .expect("w32 telemetry on");
+    validate_spirv_if_available("bvh64_w32_telemetry_va_rewritten", &on_w32.words);
+    assert_ne!(on_w32.words, off_a.words);
+    let w32_meta = parse_compute_spirv_meta_with_roots(&on_w32.words, Some(&rs.parameters));
+    assert!(!w32_meta.uses_unrooted_bda);
+    assert!(!w32_meta.uses_unguarded_psb_bitcast);
+    assert!(w32_meta.uses_va_translated_bda);
+    assert!(w32_meta.uses_bvh_software_traversal);
+    assert_eq!(w32_meta.va_table_root_param, Some(1));
+    assert_eq!(w32_meta.bvh_telemetry_root_param, Some(2));
+
+    // Wave64: trigger real Wave64 mask lowering (`required_subgroup_size == Some(64)`).
+    let mut isa_w64 = vec![
+        0x7D88_0084u32, // v_cmp_gt_u32 vcc, 4, v0
+        0xBE88_246Au32, // s_and_saveexec_b64 s[8:9], vcc
+        0x8A8A_6A08u32, // s_andn2_b64 s[10:11], s[8:9], vcc
+        0xBF85_0001u32, // s_cbranch_scc1 +1
+        0x7E02_0281u32, // v_mov_b32 v1, 1
+        0xBEFE_0408u32, // s_mov_b64 exec, s[8:9]
+    ];
+    isa_w64.extend_from_slice(&build_bvh64_fssm_isa());
+    let (dxbc_w64, dxil_w64) = build_fssm_compute_dxbc(&isa_w64, 64, 4, &[(0, 4, 0, 0)]);
+    let container_w64 = parse_dxbc_container(&dxbc_w64).expect("parse w64 dxbc");
+    let on_w64 = compile_nobc_fssm_to_spirv_with_options_meta(
+        &container_w64,
+        &dxil_w64,
+        ShaderStage::Compute,
+        Some(&rs),
+        telem_opts,
+    )
+    .expect("w64 telemetry on");
+    assert_eq!(on_w64.required_subgroup_size, Some(64));
+    validate_spirv_if_available("bvh64_w64_telemetry_va_rewritten", &on_w64.words);
+    let w64_meta = parse_compute_spirv_meta_with_roots(&on_w64.words, Some(&rs.parameters));
+    assert!(!w64_meta.uses_unrooted_bda);
+    assert!(!w64_meta.uses_unguarded_psb_bitcast);
+    assert!(w64_meta.uses_va_translated_bda);
+    assert!(w64_meta.uses_bvh_software_traversal);
+    assert_eq!(w64_meta.va_table_root_param, Some(1));
+    assert_eq!(w64_meta.bvh_telemetry_root_param, Some(2));
+}

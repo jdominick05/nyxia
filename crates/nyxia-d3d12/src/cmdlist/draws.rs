@@ -854,6 +854,12 @@ pub(super) unsafe fn cmd_dispatch_inner(
         crate::trace::trace_cmdlist_dispatch_rejected(reason);
         return;
     }
+    rec.bind_bvh_telemetry_for_compute(
+        &obj.state.rt_control,
+        obj.state.bvh_telemetry(),
+        &*obj.state.host,
+        cmd,
+    );
     let ts_slot = rec.begin_rt_dispatch_timestamp(
         &obj.state.rt_control,
         obj.state.rt_timestamps.as_ref(),
@@ -1219,6 +1225,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 rec.compute_pso_shader_digest,
             );
             rec.compute_pso_va_table_root_param = meta.va_table_root_param;
+            rec.compute_pso_bvh_telemetry_root_param = meta.bvh_telemetry_root_param;
             rec.compute_pso_uses_unguarded_psb_bitcast = meta.uses_unguarded_psb_bitcast;
             rec.compute_pso_uses_guarded_mutating_psb_bitcast =
                 meta.uses_guarded_mutating_psb_bitcast;

@@ -99,6 +99,7 @@ impl CliLaunchState {
 
         nyxia_d3d12::begin_rt_timestamps_session();
         nyxia_d3d12::begin_bvh_validation_session();
+        nyxia_d3d12::begin_bvh_telemetry_session();
 
         Self {
             timeout_ms: req.timeout_ms,
@@ -211,6 +212,8 @@ pub(crate) fn build_launch_probe_summary(
             (!snap.is_empty() || nyxia_d3d12::rt_timestamps_env_enabled())
                 .then(|| crate::boot_summary::RtTimestampsSummary::from_snapshot(&snap))
         },
+        bvh_telemetry: nyxia_d3d12::snapshot_global_bvh_telemetry()
+            .map(crate::boot_summary::BvhTelemetrySummary::from_snapshot),
         bvh_validation: {
             let snap = nyxia_d3d12::snapshot_global_bvh_validation();
             (!snap.is_empty() || nyxia_d3d12::rt_diag_validate_env_enabled())

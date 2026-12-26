@@ -35,6 +35,15 @@ pub fn fssm_force_bvh_stub_enabled() -> bool {
     })
 }
 
+/// Process-cached compile-time check for opt-in `NYXIA_RT_BVH_TELEMETRY=1`, sharing the single
+/// [`crate::rt_control::env_rt_control_config`] cache so compile-time and default dispatch-time
+/// settings stay aligned.
+#[inline]
+#[must_use]
+pub fn fssm_bvh_telemetry_enabled() -> bool {
+    crate::rt_control::rt_bvh_telemetry_env_enabled()
+}
+
 /// Parse the diagnostic `NYXIA_BVH_FLOAT_MODE` environment variable.
 ///
 /// `"native"` (case-insensitive, whitespace trimmed) requests
@@ -293,6 +302,7 @@ pub(in super::super) fn emit_compute_with_fallback(
     static_sampler_sites: &[StaticSamplerSite],
     use_bvh_software_guest_va: bool,
     bvh_float_mode: BvhFloatMode,
+    bvh_telemetry: BvhTelemetry,
 ) -> Result<(SpirvModule, FssmEmitMode, Option<String>), gfx10_spv::ShaderError> {
     let mut opts =
         EmitOptions::default().with_static_sampler_sites(static_sampler_sites.iter().copied());
@@ -302,7 +312,8 @@ pub(in super::super) fn emit_compute_with_fallback(
             opts = opts
                 .with_bvh_mode(BvhMode::Software(BvhSpec::rdna2_public_spec()))
                 .with_bvh_address_mode(BvhAddressMode::GuestVaHook)
-                .with_bvh_float_mode(bvh_float_mode);
+                .with_bvh_float_mode(bvh_float_mode)
+                .with_bvh_telemetry(bvh_telemetry);
         } else {
             opts = opts.with_bvh_mode(BvhMode::StubMiss);
             first_strict_err = Some("bvh_stub_preselect".to_string());
@@ -333,7 +344,8 @@ pub(in super::super) fn emit_compute_with_fallback(
                         opts = opts
                             .with_bvh_mode(BvhMode::Software(BvhSpec::rdna2_public_spec()))
                             .with_bvh_address_mode(BvhAddressMode::GuestVaHook)
-                            .with_bvh_float_mode(bvh_float_mode);
+                            .with_bvh_float_mode(bvh_float_mode)
+                            .with_bvh_telemetry(bvh_telemetry);
                     } else {
                         if first_strict_err.is_none() {
                             first_strict_err = Some(err.to_string());

@@ -838,6 +838,7 @@ pub(super) fn finalize_capture(
         .unwrap_or_default();
     let rt_timestamps = (!rt_ts_delta.is_empty() || crate::rt_control::rt_timestamps_env_enabled())
         .then_some(rt_ts_delta);
+    let bvh_telemetry = crate::rt_control::snapshot_global_bvh_telemetry();
     let bvh_val_delta = cap
         .bvh_validation_guard
         .map(crate::rt_control::BvhValidationCaptureGuard::finish)
@@ -862,6 +863,7 @@ pub(super) fn finalize_capture(
         descriptor_slot_samples,
         buffer_samples,
         rt_timestamps,
+        bvh_telemetry,
         bvh_validation,
     };
 

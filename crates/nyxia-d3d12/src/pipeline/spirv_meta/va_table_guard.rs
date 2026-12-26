@@ -150,8 +150,13 @@ pub(super) fn find_va_table_pc_member_base(
         if !members[va_base..end].iter().all(|&m| is_u32(m)) {
             continue;
         }
-        let trailing_ok =
-            members.len() == end || (members.len() == end + 1 && is_uvec2(members[end]));
+        let trailing_ok = members.len() == end
+            || (members.len() == end + 1 && is_uvec2(members[end]))
+            || (members.len() == end + 2 && is_u32(members[end]) && is_u32(members[end + 1]))
+            || (members.len() == end + 3
+                && is_u32(members[end])
+                && is_u32(members[end + 1])
+                && is_uvec2(members[end + 2]));
         if !trailing_ok {
             continue;
         }
@@ -162,6 +167,359 @@ pub(super) fn find_va_table_pc_member_base(
         found = Some((pc_var, va_base));
     }
     found
+}
+
+/// Locate AND structurally verify the dedicated trailing 2-dword `#1019` software BVH telemetry
+/// counter-BDA pair `(pc_var, telem_lo_member_idx)` strictly past all guest `root_params` (and
+/// past the 8-dword private VA-table header when present, before any optional trailing
+/// `sampler_table` `uvec2`).
+///
+/// Never relies on debug names (`OpName`). Fail-closed: returns `None` unless the module contains
+/// a verified `DontInline` `guarded_phys_atomic_helper(u64, u32, bool) -> u32` executing only a
+/// `cond`-guarded Device-scope relaxed `OpAtomicIAdd` AND every reachable load of `(telem_lo,
+/// telem_hi)` is strictly confined to building `u64(lo) | (u64(hi) << 32)` and passing it to a
+/// helper that uses it exclusively for `bda != 0` checks and `bda + offset` (`offset` in
+/// `{0,4,8,12,16,20}`) calls into that atomic helper with constant addend `1`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_bvh_telemetry_pc_members(
+    words: &[u32],
+    funcs: &[SpirvFunc],
+    entry_ids: &[u32],
+    root_params: Option<&[RootParamMeta]>,
+    pc_vars: &HashMap<u32, u32>,
+    struct_members: &HashMap<u32, Vec<u32>>,
+    bool_types: &HashSet<u32>,
+    int32_types: &HashMap<u32, u32>,
+    int64_types: &HashMap<u32, u32>,
+    vec_types: &HashMap<u32, (u32, u32)>,
+    psb_ptr_types: &HashSet<u32>,
+    const_u32_words: &HashMap<u32, (u32, u32)>,
+    const_u64_words: &HashMap<u32, (u32, u64)>,
+) -> Option<(u32, usize)> {
+    let params = root_params?;
+    let guest_end = count_guest_root_block_members(params);
+    let va_need = VA_TABLE_SHADER_BINDING_DWORDS as usize;
+    let telem_need = crate::rt_control::BVH_TELEMETRY_BINDING_DWORDS as usize;
+    let is_u32 = |ty: u32| int32_types.get(&ty) == Some(&0);
+    let is_u64 = |ty: u32| int64_types.get(&ty) == Some(&0);
+    let is_uvec2 = |ty: u32| {
+        vec_types
+            .get(&ty)
+            .is_some_and(|&(elem, count)| count == 2 && is_u32(elem))
+    };
+    let const_u32_val = |id: u32| -> Option<u32> {
+        let &(ty, raw) = const_u32_words.get(&id)?;
+        is_u32(ty).then_some(raw)
+    };
+    let const_u64_val = |id: u32| -> Option<u64> {
+        let &(ty, raw) = const_u64_words.get(&id)?;
+        is_u64(ty).then_some(raw)
+    };
+
+    // 1. Candidate structural slot strictly past guest params.
+    let mut candidate: Option<(u32, usize)> = None;
+    for (&pc_var, &st_ty) in pc_vars {
+        let Some(members) = struct_members.get(&st_ty) else {
+            continue;
+        };
+        let trailing_ok = |idx: usize| -> bool {
+            members.len() == idx || (members.len() == idx + 1 && is_uvec2(members[idx]))
+        };
+        let telem_lo = if members.len() >= guest_end + telem_need
+            && members[guest_end..guest_end + telem_need]
+                .iter()
+                .all(|&m| is_u32(m))
+            && trailing_ok(guest_end + telem_need)
+        {
+            guest_end
+        } else if members.len() >= guest_end + va_need + telem_need
+            && members[guest_end..guest_end + va_need + telem_need]
+                .iter()
+                .all(|&m| is_u32(m))
+            && trailing_ok(guest_end + va_need + telem_need)
+        {
+            guest_end + va_need
+        } else {
+            continue;
+        };
+        if candidate.is_some() {
+            return None;
+        }
+        candidate = Some((pc_var, telem_lo));
+    }
+    let (pc_var, telem_lo) = candidate?;
+    let telem_hi = telem_lo + 1;
+
+    // 2. Locate verified `DontInline` `guarded_phys_atomic_helper(u64, u32, bool) -> u32`
+    //    performing strictly one `allowed`-guarded Device(1)/Relaxed(0) `OpAtomicIAdd`.
+    let mut telem_atomic_fns: HashSet<u32> = HashSet::new();
+    for f in funcs {
+        if entry_ids.contains(&f.id)
+            || (f.func_control & FUNC_CONTROL_DONT_INLINE) == 0
+            || f.params.len() != 3
+            || !is_u64(f.params[0].0)
+            || !is_u32(f.params[1].0)
+            || !bool_types.contains(&f.params[2].0)
+            || !is_u32(f.return_type)
+        {
+            continue;
+        }
+        let p_addr = f.params[0].1;
+        let p_val = f.params[1].1;
+        let p_allowed = f.params[2].1;
+        let mut saw_convert = None;
+        let mut saw_atomic = false;
+        let mut saw_guard = false;
+        let mut clean = true;
+        for inst in &f.insts {
+            let ops = inst.ops(words);
+            match inst.opcode {
+                OP_LABEL | OP_BRANCH | OP_RETURN_VALUE | OP_PHI => {}
+                OP_SELECTION_MERGE => {}
+                OP_BRANCH_CONDITIONAL if ops.len() >= 3 && ops[0] == p_allowed => {
+                    saw_guard = true;
+                }
+                OP_CONVERT_U_TO_PTR
+                    if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) && ops[2] == p_addr =>
+                {
+                    if saw_convert.is_some() {
+                        clean = false;
+                        break;
+                    }
+                    saw_convert = Some(ops[1]);
+                }
+                OP_ATOMIC_I_ADD
+                    if ops.len() == 6
+                        && is_u32(ops[0])
+                        && Some(ops[2]) == saw_convert
+                        && const_u32_val(ops[3]) == Some(1)
+                        && const_u32_val(ops[4]) == Some(0)
+                        && ops[5] == p_val =>
+                {
+                    if saw_atomic || !saw_guard {
+                        clean = false;
+                        break;
+                    }
+                    saw_atomic = true;
+                }
+                _ => {
+                    clean = false;
+                    break;
+                }
+            }
+        }
+        if clean && saw_convert.is_some() && saw_atomic && saw_guard {
+            telem_atomic_fns.insert(f.id);
+        }
+    }
+    if telem_atomic_fns.is_empty() {
+        return None;
+    }
+
+    // 3. Verify every access to `(pc_var, telem_lo)` and `(pc_var, telem_hi)` in every function
+    //    only feeds `telem_bda = u64(lo) | (u64(hi) << 32)` passed to a helper whose parameter
+    //    only feeds `!= 0`, `param + offset` (`offset` in `{0,4,8,12,16,20}` or `OpSelect` of
+    //    two such constants), and calls to `telem_atomic_fns` with constant addend `1`.
+    let func_by_id: HashMap<u32, &SpirvFunc> = funcs.iter().map(|f| (f.id, f)).collect();
+    let is_telem_off =
+        |id: u32| -> bool { matches!(const_u64_val(id), Some(0 | 4 | 8 | 12 | 16 | 20)) };
+    let mut saw_any_telem_access = false;
+    let mut checked_helper_params: HashSet<(u32, usize)> = HashSet::new();
+
+    for f in funcs {
+        let mut lo_ptrs: HashSet<u32> = HashSet::new();
+        let mut hi_ptrs: HashSet<u32> = HashSet::new();
+        let mut lo_vals: HashSet<u32> = HashSet::new();
+        let mut hi_vals: HashSet<u32> = HashSet::new();
+        let mut lo64_vals: HashSet<u32> = HashSet::new();
+        let mut hi64_vals: HashSet<u32> = HashSet::new();
+        let mut hi_shifted_vals: HashSet<u32> = HashSet::new();
+        let mut bda_vals: HashSet<u32> = HashSet::new();
+        let mut tracked: HashSet<u32> = HashSet::new();
+
+        for inst in &f.insts {
+            let ops = inst.ops(words);
+            if matches!(inst.opcode, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN)
+                && ops.len() >= 4
+                && ops[2] == pc_var
+                && let Some(m) = const_u32_val(ops[3]).map(|v| v as usize)
+                && (m == telem_lo || m == telem_hi)
+            {
+                if ops.len() != 4 {
+                    return None;
+                }
+                saw_any_telem_access = true;
+                tracked.insert(ops[1]);
+                if m == telem_lo {
+                    lo_ptrs.insert(ops[1]);
+                } else {
+                    hi_ptrs.insert(ops[1]);
+                }
+            }
+        }
+        if tracked.is_empty() {
+            continue;
+        }
+
+        for inst in &f.insts {
+            let ops = inst.ops(words);
+            let uses_slice = match inst.opcode {
+                OP_LOAD
+                | OP_U_CONVERT
+                | OP_SHIFT_LEFT_LOGICAL
+                | OP_BITWISE_OR
+                | OP_FUNCTION_CALL
+                    if ops.len() >= 2 =>
+                {
+                    &ops[2..]
+                }
+                _ => ops,
+            };
+            if !uses_slice.iter().any(|id| tracked.contains(id)) {
+                continue;
+            }
+            match inst.opcode {
+                OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN
+                    if ops.len() == 4
+                        && ops[2] == pc_var
+                        && (lo_ptrs.contains(&ops[1]) || hi_ptrs.contains(&ops[1])) => {}
+                OP_LOAD if ops.len() == 3 && is_u32(ops[0]) => {
+                    if lo_ptrs.contains(&ops[2]) {
+                        lo_vals.insert(ops[1]);
+                        tracked.insert(ops[1]);
+                    } else if hi_ptrs.contains(&ops[2]) {
+                        hi_vals.insert(ops[1]);
+                        tracked.insert(ops[1]);
+                    } else {
+                        return None;
+                    }
+                }
+                OP_U_CONVERT if ops.len() == 3 && is_u64(ops[0]) => {
+                    if lo_vals.contains(&ops[2]) {
+                        lo64_vals.insert(ops[1]);
+                        tracked.insert(ops[1]);
+                    } else if hi_vals.contains(&ops[2]) {
+                        hi64_vals.insert(ops[1]);
+                        tracked.insert(ops[1]);
+                    } else {
+                        return None;
+                    }
+                }
+                OP_SHIFT_LEFT_LOGICAL
+                    if ops.len() == 4
+                        && is_u64(ops[0])
+                        && hi64_vals.contains(&ops[2])
+                        && const_u64_val(ops[3]) == Some(32) =>
+                {
+                    hi_shifted_vals.insert(ops[1]);
+                    tracked.insert(ops[1]);
+                }
+                OP_BITWISE_OR
+                    if ops.len() == 4
+                        && is_u64(ops[0])
+                        && ((lo64_vals.contains(&ops[2]) && hi_shifted_vals.contains(&ops[3]))
+                            || (lo64_vals.contains(&ops[3])
+                                && hi_shifted_vals.contains(&ops[2]))) =>
+                {
+                    bda_vals.insert(ops[1]);
+                    tracked.insert(ops[1]);
+                }
+                OP_FUNCTION_CALL if ops.len() >= 4 => {
+                    let callee_id = ops[2];
+                    let args = &ops[3..];
+                    for (arg_idx, arg_id) in args.iter().enumerate() {
+                        if !tracked.contains(arg_id) {
+                            continue;
+                        }
+                        if !bda_vals.contains(arg_id) {
+                            return None;
+                        }
+                        if telem_atomic_fns.contains(&callee_id) {
+                            return None;
+                        }
+                        checked_helper_params.insert((callee_id, arg_idx));
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    if !saw_any_telem_access || checked_helper_params.is_empty() {
+        return None;
+    }
+
+    // 4. Verify each callee receiving `telem_bda` uses that parameter strictly for `!= 0`,
+    //    `param + {0,4,8,12,16,20}`, and calls to `telem_atomic_fns` with constant addend `1`.
+    for (callee_id, param_idx) in checked_helper_params {
+        let callee = func_by_id.get(&callee_id)?;
+        let &(param_ty, param_id) = callee.params.get(param_idx)?;
+        if !is_u64(param_ty) {
+            return None;
+        }
+        let mut allowed_offs: HashSet<u32> = HashSet::new();
+        let mut addr_vals: HashSet<u32> = HashSet::new();
+        let mut saw_atomic_call = false;
+        for inst in &callee.insts {
+            let ops = inst.ops(words);
+            if inst.opcode == OP_SELECT
+                && ops.len() == 5
+                && is_u64(ops[0])
+                && is_telem_off(ops[3])
+                && is_telem_off(ops[4])
+            {
+                allowed_offs.insert(ops[1]);
+            }
+        }
+        for inst in &callee.insts {
+            let ops = inst.ops(words);
+            let uses_slice = match inst.opcode {
+                OP_I_NOT_EQUAL | OP_I_ADD | OP_FUNCTION_CALL if ops.len() >= 2 => &ops[2..],
+                _ => ops,
+            };
+            let uses_param = uses_slice.contains(&param_id);
+            let uses_addr = uses_slice.iter().any(|id| addr_vals.contains(id));
+            if !uses_param && !uses_addr {
+                continue;
+            }
+            match inst.opcode {
+                OP_I_NOT_EQUAL
+                    if uses_param
+                        && !uses_addr
+                        && ops.len() == 4
+                        && bool_types.contains(&ops[0])
+                        && ((ops[2] == param_id && const_u64_val(ops[3]) == Some(0))
+                            || (ops[3] == param_id && const_u64_val(ops[2]) == Some(0))) => {}
+                OP_I_ADD
+                    if uses_param
+                        && !uses_addr
+                        && ops.len() == 4
+                        && is_u64(ops[0])
+                        && ((ops[2] == param_id
+                            && (is_telem_off(ops[3]) || allowed_offs.contains(&ops[3])))
+                            || (ops[3] == param_id
+                                && (is_telem_off(ops[2]) || allowed_offs.contains(&ops[2])))) =>
+                {
+                    addr_vals.insert(ops[1]);
+                }
+                OP_FUNCTION_CALL
+                    if uses_addr
+                        && !uses_param
+                        && ops.len() == 6
+                        && telem_atomic_fns.contains(&ops[2])
+                        && addr_vals.contains(&ops[3])
+                        && const_u32_val(ops[4]) == Some(1) =>
+                {
+                    saw_atomic_call = true;
+                }
+                _ => return None,
+            }
+        }
+        if !saw_atomic_call {
+            return None;
+        }
+    }
+
+    Some((pc_var, telem_lo))
 }
 
 fn is_atomic_op(op: u32) -> bool {

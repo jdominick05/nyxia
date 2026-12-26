@@ -609,6 +609,23 @@ impl NyrsRootSignature {
         (augmented, param_idx)
     }
 
+    /// Return a copy of this root signature with the private 2-dword `#1019` software BVH
+    /// telemetry counter BDA `Constants` root parameter appended strictly after all preceding
+    /// parameters (guest params and optional `#934`/`#935` VA-table param), together with the
+    /// appended parameter index.
+    #[must_use]
+    pub(crate) fn with_appended_bvh_telemetry_param(&self) -> (Self, u32) {
+        let mut augmented = self.clone();
+        let param_idx = augmented.parameters.len() as u32;
+        let space = self.pick_synthetic_va_table_cbv_space();
+        augmented.parameters.push(RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: space,
+            dword_count: crate::rt_control::BVH_TELEMETRY_BINDING_DWORDS,
+        });
+        (augmented, param_idx)
+    }
+
     /// Pick a `register_space` unused by any existing static sampler or sampler table.
     fn pick_synthetic_sampler_space(&self) -> u32 {
         let mut used_spaces = HashSet::new();

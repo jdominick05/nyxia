@@ -4,8 +4,8 @@ use super::bounds_guard::has_unguarded_psb_bitcast;
 use super::parse::SpirvFunc;
 use super::provenance::{AddrOrigin, ClauseSet, RootTier};
 use super::va_table_guard::{
-    collect_va_guarded_bitcasts_in_caller, find_va_table_pc_member_base, is_verified_bvh_va_hook,
-    is_verified_va_translate_helper,
+    collect_va_guarded_bitcasts_in_caller, find_bvh_telemetry_pc_members,
+    find_va_table_pc_member_base, is_verified_bvh_va_hook, is_verified_va_translate_helper,
 };
 use crate::root_sig::RootParamMeta;
 
@@ -87,6 +87,7 @@ pub(in super::super) struct SpirvPsbFlags {
     pub(in super::super) uses_unrooted_bda: bool,
     pub(in super::super) uses_va_translated_bda: bool,
     pub(in super::super) uses_bvh_software_traversal: bool,
+    pub(in super::super) uses_bvh_telemetry: bool,
     pub(in super::super) uses_unguarded_psb_bitcast: bool,
     pub(in super::super) uses_guarded_mutating_psb_bitcast: bool,
     pub(in super::super) uses_unbounded_psb_bitcast: bool,
@@ -360,6 +361,21 @@ fn analyze_psb_core(
 
     let heap_uvec4_members = collect_heap_uvec4_members(root_params);
     let root_desc_uvec4_members = collect_root_desc_uvec4_members(root_params);
+    let bvh_telemetry_pc_pair = find_bvh_telemetry_pc_members(
+        words,
+        funcs,
+        entry_ids,
+        root_params,
+        pc_vars,
+        struct_members,
+        bool_types,
+        int32_types,
+        int64_types,
+        vec_types,
+        psb_ptr_types,
+        const_u32_words,
+        const_u64_words,
+    );
 
     // Structurally verify any `#934`/`#935` VA->BDA translation helper anchored exclusively to the
     // 8 appended private `PushConstant` VA-table header dwords past all guest `root_params`.
@@ -822,7 +838,18 @@ fn analyze_psb_core(
                                         .and_then(|m| m.get(member_idx as usize))
                                 {
                                     pc_all_ptr_ids.insert(res_id);
-                                    if let Some(tier) = pc_member_tier(member_idx, member_ty) {
+                                    if let Some((telem_pc, telem_lo)) = bvh_telemetry_pc_pair
+                                        && base == telem_pc
+                                        && (member_idx as usize == telem_lo
+                                            || member_idx as usize == telem_lo + 1)
+                                        && ops.len() == 4
+                                        && int32_types.get(&member_ty) == Some(&0)
+                                    {
+                                        // Host-injected trailing 2-dword BvhTelemetry counter BDA
+                                        // (`NYXIA_RT_BVH_TELEMETRY=1`, `#1019`).
+                                        pc_ptr_tiers.insert(res_id, RootTier::Buffer);
+                                    } else if let Some(tier) = pc_member_tier(member_idx, member_ty)
+                                    {
                                         if ops.len() == 4 {
                                             pc_ptr_tiers.insert(res_id, tier);
                                             pc_vec_ptr_tiers.insert(res_id, tier);
@@ -2615,6 +2642,7 @@ fn analyze_psb_core(
         uses_unrooted_bda,
         uses_va_translated_bda,
         uses_bvh_software_traversal,
+        uses_bvh_telemetry: bvh_telemetry_pc_pair.is_some(),
         uses_unguarded_psb_bitcast,
         uses_guarded_mutating_psb_bitcast,
         uses_unbounded_psb_bitcast,

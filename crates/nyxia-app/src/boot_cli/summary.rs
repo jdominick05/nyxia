@@ -4,12 +4,12 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::boot_summary::{
-    BootFaultSummary, BootGpuMilestonesSummary, BootProbeStatus, BvhValidationSummary,
-    DStorageSummary, ExecuteIndirectSummary, FssmShaderCompilationSummary, GpuRuntimeKind,
-    HostResourcesSummary, PhaseTimersSummary, PipelineCacheSummary, ResourceCounterSummary,
-    ResourceMemoryProfileSummary, RtTimestampsSummary, ShaderCacheSummary, TimeToFirst3dSummary,
-    TimeToFirst3dTracker, UploadFlushSummary, VkPipelineFeedbackSummary, Wave67StderrTelemetry,
-    XboxExtSlotSummary, dstorage_telemetry_delta, xbox_ext_slot_stats_delta,
+    BootFaultSummary, BootGpuMilestonesSummary, BootProbeStatus, BvhTelemetrySummary,
+    BvhValidationSummary, DStorageSummary, ExecuteIndirectSummary, FssmShaderCompilationSummary,
+    GpuRuntimeKind, HostResourcesSummary, PhaseTimersSummary, PipelineCacheSummary,
+    ResourceCounterSummary, ResourceMemoryProfileSummary, RtTimestampsSummary, ShaderCacheSummary,
+    TimeToFirst3dSummary, TimeToFirst3dTracker, UploadFlushSummary, VkPipelineFeedbackSummary,
+    Wave67StderrTelemetry, XboxExtSlotSummary, dstorage_telemetry_delta, xbox_ext_slot_stats_delta,
     xbox_ext_slot_summaries_from_stats,
 };
 use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver, UsageJournalSaver};
@@ -196,6 +196,7 @@ pub(crate) struct BootProbeFacts {
     pub(super) time_to_first_3d: Option<TimeToFirst3dSummary>,
     pub(super) phase_timers: Option<PhaseTimersSummary>,
     pub(super) rt_timestamps: Option<RtTimestampsSummary>,
+    pub(super) bvh_telemetry: Option<BvhTelemetrySummary>,
     pub(super) bvh_validation: Option<BvhValidationSummary>,
     pub(super) frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
 }
@@ -740,6 +741,31 @@ impl RtTimestampsGuard<'_> {
 }
 
 impl Drop for RtTimestampsGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(super) struct BvhTelemetryGuard<'a> {
+    pub(super) enabled: bool,
+    pub(super) out: &'a mut Option<BvhTelemetrySummary>,
+    pub(super) finalized: bool,
+}
+
+impl BvhTelemetryGuard<'_> {
+    pub(super) fn finalize(&mut self) -> Option<BvhTelemetrySummary> {
+        if !self.finalized {
+            self.finalized = true;
+            if self.enabled {
+                *self.out = nyxia_d3d12::snapshot_global_bvh_telemetry()
+                    .map(BvhTelemetrySummary::from_snapshot);
+            }
+        }
+        *self.out
+    }
+}
+
+impl Drop for BvhTelemetryGuard<'_> {
     fn drop(&mut self) {
         let _ = self.finalize();
     }

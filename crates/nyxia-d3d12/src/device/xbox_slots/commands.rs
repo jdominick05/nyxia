@@ -119,6 +119,9 @@ unsafe fn xbox_create_command_list_x_inner(
     command_list
         .state
         .set_shadow_arena(Arc::clone(&dev.state.shadow_arena));
+    command_list
+        .state
+        .set_bvh_telemetry(Arc::clone(&dev.state.bvh_telemetry));
     let mapped_riid: Option<GUID> = match riid_copy {
         Some(guid) if guid == IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST => {
             Some(IID_ID3D12GRAPHICS_COMMAND_LIST)

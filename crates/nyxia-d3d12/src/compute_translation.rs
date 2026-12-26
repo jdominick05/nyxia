@@ -204,6 +204,7 @@ pub(crate) fn translate_compute(
     let compile_options = ShaderCompileOptions {
         force_bvh_stub: crate::nobc_fssm::fssm_force_bvh_stub_enabled(),
         bvh_float_mode,
+        bvh_telemetry: crate::nobc_fssm::fssm_bvh_telemetry_enabled(),
         ..ShaderCompileOptions::default()
     };
     let compiled = match ctx
@@ -259,12 +260,21 @@ pub(crate) fn translate_compute(
     translate_timer.stop();
     let meta =
         parse_compute_spirv_meta_with_roots(&compiled.words, Some(&pending.rs_meta.parameters));
-    let (va_rs_meta, force_augment) = if meta.uses_va_translated_bda {
-        let (aug, _va_param) = pending.rs_meta.with_appended_va_table_param();
-        (Some(aug), true)
-    } else {
-        (None, false)
-    };
+    let (va_rs_meta, force_augment) =
+        if meta.uses_va_translated_bda || meta.bvh_telemetry_root_param.is_some() {
+            let mut aug = pending.rs_meta.clone();
+            if meta.uses_va_translated_bda {
+                let (with_va, _va_param) = aug.with_appended_va_table_param();
+                aug = with_va;
+            }
+            if meta.bvh_telemetry_root_param.is_some() {
+                let (with_telem, _telem_param) = aug.with_appended_bvh_telemetry_param();
+                aug = with_telem;
+            }
+            (Some(aug), true)
+        } else {
+            (None, false)
+        };
     let effective_rs_meta = va_rs_meta.as_ref().unwrap_or(&pending.rs_meta);
     let (effective_root_signature, augmented_rs) =
         match get_or_create_augmented_root_signature_with_force_in(

@@ -78,6 +78,12 @@ pub struct ComputeSpirvMeta {
     /// payload (`Some(guest_root_params.len() as u32)`) whenever `uses_va_translated_bda` is
     /// `true`; `None` otherwise.
     pub va_table_root_param: Option<u32>,
+    /// Appended private root-parameter index carrying the 2-dword `#1019` software BVH telemetry
+    /// counter BDA (`[lo, hi]`) when compiled with `BvhTelemetry::CountersAt`; `None` otherwise.
+    ///
+    /// Placed immediately after `va_table_root_param` when VA translation is active, or directly
+    /// after guest root parameters otherwise.
+    pub bvh_telemetry_root_param: Option<u32>,
     /// `true` when any function reachable from `"main"` executes a non-PSB ->
     /// `PhysicalStorageBuffer` (`5349`) `OpBitcast` that lacks an exact `#715` overflow-safe V#
     /// byte-size bounds check, reaches an untracked/escaping consumer, or fails taint convergence.
@@ -106,6 +112,7 @@ impl Default for ComputeSpirvMeta {
             uses_va_translated_bda: false,
             uses_bvh_software_traversal: false,
             va_table_root_param: None,
+            bvh_telemetry_root_param: None,
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,
@@ -236,6 +243,15 @@ pub fn parse_compute_spirv_meta_with_roots(
     let uses_va_translated_bda = va_table_root_param.is_some();
     let uses_bvh_software_traversal =
         uses_va_translated_bda && psb_flags.uses_bvh_software_traversal;
+    let bvh_telemetry_root_param = psb_flags
+        .uses_bvh_telemetry
+        .then(|| {
+            root_params.and_then(|p| {
+                let idx = p.len() + usize::from(uses_va_translated_bda);
+                u32::try_from(idx).ok()
+            })
+        })
+        .flatten();
 
     let mut mutating_root_param_mask = psb_flags.mutating_root_param_mask;
     let mut mutating_unknown_root = psb_flags.mutating_unknown_root;
@@ -252,6 +268,7 @@ pub fn parse_compute_spirv_meta_with_roots(
         uses_va_translated_bda,
         uses_bvh_software_traversal,
         va_table_root_param,
+        bvh_telemetry_root_param,
         uses_unguarded_psb_bitcast: psb_flags.uses_unguarded_psb_bitcast,
         uses_guarded_mutating_psb_bitcast: psb_flags.uses_guarded_mutating_psb_bitcast,
         uses_unbounded_psb_bitcast: psb_flags.uses_unbounded_psb_bitcast,

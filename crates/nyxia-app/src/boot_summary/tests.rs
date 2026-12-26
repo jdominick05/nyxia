@@ -61,6 +61,7 @@ fn sample_summary(
         time_to_first_3d: None,
         phase_timers: None,
         rt_timestamps: None,
+        bvh_telemetry: None,
         bvh_validation: None,
         frame_time_stats: None,
     }
@@ -1989,6 +1990,50 @@ fn frame_time_stats_json_roundtrip_legacy_decode_and_frame_sink_attach() {
     assert_eq!(snap.warmup_frames, 2);
     assert_eq!(snap.streaming.count, 2);
     assert_eq!(snap.steady_state.count, 1);
+}
+
+#[test]
+fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
+    let base = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(0),
+        Some("bin/app.exe"),
+    );
+    let json = render_boot_summary_json(&base).expect("serialize base");
+    let val: serde_json::Value = serde_json::from_str(&json).expect("parse base");
+    assert_eq!(val["schema_version"], 1);
+    assert!(val.get("bvh_telemetry").is_none());
+
+    // Legacy decode with `bvh_telemetry` absent yields `None`.
+    let legacy: BootProbeSummary = serde_json::from_str(&json).expect("decode legacy");
+    assert_eq!(legacy.bvh_telemetry, None);
+
+    let mut populated = base;
+    populated.bvh_telemetry = Some(BvhTelemetrySummary::from_snapshot(
+        nyxia_d3d12::BvhTelemetrySnapshot {
+            box16_tests: 12,
+            box32_tests: 34,
+            tri_tests: 56,
+            tri_hits: 7,
+            box_hits: 18,
+            invalid_nodes: 2,
+            reserved0: 0,
+            reserved1: 0,
+        },
+    ));
+    let pop_json = render_boot_summary_json(&populated).expect("serialize populated");
+    let pop_val: serde_json::Value = serde_json::from_str(&pop_json).expect("parse populated");
+    assert_eq!(pop_val["schema_version"], 1);
+    assert_eq!(pop_val["bvh_telemetry"]["box16_tests"], 12);
+    assert_eq!(pop_val["bvh_telemetry"]["box32_tests"], 34);
+    assert_eq!(pop_val["bvh_telemetry"]["tri_tests"], 56);
+    assert_eq!(pop_val["bvh_telemetry"]["tri_hits"], 7);
+    assert_eq!(pop_val["bvh_telemetry"]["box_hits"], 18);
+    assert_eq!(pop_val["bvh_telemetry"]["invalid_nodes"], 2);
+    let decoded: BootProbeSummary =
+        serde_json::from_str(&pop_json).expect("round-trip bvh_telemetry");
+    assert_eq!(decoded, populated);
 }
 
 #[test]

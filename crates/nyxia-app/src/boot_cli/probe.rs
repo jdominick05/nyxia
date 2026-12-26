@@ -171,6 +171,7 @@ fn run_boot_probe_with_facts_and_dump(
     let mut time_to_first_3d_outcome = None;
     let mut phase_timers_outcome = None;
     let mut rt_timestamps_outcome = None;
+    let mut bvh_telemetry_outcome = None;
     let mut bvh_validation_outcome = None;
     let mut frame_time_stats_outcome = None;
     let mut late_dump_outcome = LateFrameDumpOutcome::default();
@@ -204,6 +205,7 @@ fn run_boot_probe_with_facts_and_dump(
         &mut time_to_first_3d_outcome,
         &mut phase_timers_outcome,
         &mut rt_timestamps_outcome,
+        &mut bvh_telemetry_outcome,
         &mut bvh_validation_outcome,
         &mut frame_time_stats_outcome,
         #[cfg(test)]
@@ -244,6 +246,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     time_to_first_3d_outcome: &mut Option<TimeToFirst3dSummary>,
     phase_timers_outcome: &mut Option<PhaseTimersSummary>,
     rt_timestamps_outcome: &mut Option<crate::boot_summary::RtTimestampsSummary>,
+    bvh_telemetry_outcome: &mut Option<crate::boot_summary::BvhTelemetrySummary>,
     bvh_validation_outcome: &mut Option<crate::boot_summary::BvhValidationSummary>,
     frame_time_stats_outcome: &mut Option<crate::boot_summary::FrameTimeStatsSummary>,
     #[cfg(test)] injected_host: Option<Arc<dyn HostGpu>>,
@@ -322,11 +325,17 @@ fn run_boot_probe_with_facts_and_dump_inner(
     };
     if capture_telemetry {
         nyxia_d3d12::begin_rt_timestamps_session();
+        nyxia_d3d12::begin_bvh_telemetry_session();
         nyxia_d3d12::begin_bvh_validation_session();
     }
     let mut rt_timestamps_guard = super::summary::RtTimestampsGuard {
         enabled: capture_telemetry,
         out: rt_timestamps_outcome,
+        finalized: false,
+    };
+    let mut bvh_telemetry_guard = super::summary::BvhTelemetryGuard {
+        enabled: capture_telemetry,
+        out: bvh_telemetry_outcome,
         finalized: false,
     };
     let mut bvh_validation_guard = super::summary::BvhValidationGuard {
@@ -1157,6 +1166,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let dstorage = dstorage_guard.finalize();
     let phase_timers = phase_timers_guard.finalize();
     let rt_timestamps = rt_timestamps_guard.finalize();
+    let bvh_telemetry = bvh_telemetry_guard.finalize();
     let bvh_validation = bvh_validation_guard.finalize();
     let time_to_first_3d = timeline_guard.finalize();
     let frame_time_stats = frame_time_guard.finalize();
@@ -1189,6 +1199,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         time_to_first_3d,
         phase_timers,
         rt_timestamps,
+        bvh_telemetry,
         bvh_validation,
         frame_time_stats,
     };
@@ -1230,6 +1241,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
     let mut time_to_first_3d_outcome = None;
     let mut phase_timers_outcome = None;
     let mut rt_timestamps_outcome = None;
+    let mut bvh_telemetry_outcome = None;
     let mut bvh_validation_outcome = None;
     let mut frame_time_stats_outcome = None;
     // Headless `--boot-probe` stays ephemeral unless `--save-dir` or `NYXIA_SAVE_DIR`
@@ -1272,6 +1284,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
         &mut time_to_first_3d_outcome,
         &mut phase_timers_outcome,
         &mut rt_timestamps_outcome,
+        &mut bvh_telemetry_outcome,
         &mut bvh_validation_outcome,
         &mut frame_time_stats_outcome,
         #[cfg(test)]
@@ -1326,6 +1339,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 time_to_first_3d: facts.time_to_first_3d,
                 phase_timers: facts.phase_timers,
                 rt_timestamps: facts.rt_timestamps,
+                bvh_telemetry: facts.bvh_telemetry,
                 bvh_validation: facts.bvh_validation,
                 frame_time_stats: facts.frame_time_stats,
             };
@@ -1411,6 +1425,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.time_to_first_3d = time_to_first_3d_outcome;
             summary.phase_timers = phase_timers_outcome;
             summary.rt_timestamps = rt_timestamps_outcome;
+            summary.bvh_telemetry = bvh_telemetry_outcome;
             summary.bvh_validation = bvh_validation_outcome;
             summary.frame_time_stats = frame_time_stats_outcome;
             let mut err = err;

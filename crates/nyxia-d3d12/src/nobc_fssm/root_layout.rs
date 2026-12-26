@@ -24,6 +24,37 @@ pub(super) fn root_block_with_sampler_table(
     Ok(RootBlock::layout(&shapes, true)?)
 }
 
+/// Append a dedicated trailing 2-dword `RootShape::Constants(2)` field for opt-in
+/// `BvhTelemetry::CountersAt` (`#1019`), preserving any trailing `sampler_table` flag.
+/// Returns `(augmented_block, field_index)`.
+pub(super) fn root_block_with_bvh_telemetry(
+    block: &RootBlock,
+) -> Result<(RootBlock, u32), ShaderBridgeError> {
+    let mut shapes = Vec::with_capacity(block.fields.len() + 1);
+    for f in &block.fields {
+        let shape = match *f {
+            RootField::Constants { count, .. } => RootShape::Constants(count),
+            RootField::Descriptor { .. } => RootShape::Descriptor,
+            RootField::Table { ranges, .. } => RootShape::Table(ranges),
+            RootField::Heap { kind, .. } => RootShape::Heap(kind),
+            _ => {
+                return Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM unsupported root field kind",
+                ));
+            }
+        };
+        shapes.push(shape);
+    }
+    let field_idx = u32::try_from(shapes.len()).map_err(|_| {
+        ShaderBridgeError::Unsupported("NOBC FSSM BVH telemetry field index overflow")
+    })?;
+    shapes.push(RootShape::Constants(
+        crate::rt_control::BVH_TELEMETRY_BINDING_DWORDS,
+    ));
+    let augmented = RootBlock::layout(&shapes, block.sampler_table.is_some())?;
+    Ok((augmented, field_idx))
+}
+
 fn root_block_from_nyrs(rs: &NyrsRootSignature) -> Result<RootBlock, ShaderBridgeError> {
     let mut shapes = Vec::with_capacity(rs.parameters.len());
     for param in &rs.parameters {

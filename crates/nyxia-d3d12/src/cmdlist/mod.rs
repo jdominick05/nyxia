@@ -373,6 +373,9 @@ pub struct CommandListState {
     pub rt_timestamps: Option<Arc<crate::rt_control::RtTimestampCollector>>,
     /// Device-scoped retained GPU-only shadow arena owner (`#1015`), attached by `DeviceState`.
     shadow_arena: std::sync::OnceLock<Arc<ShadowArenaOwner>>,
+    /// Device-scoped lazy `u32[8]` software BVH telemetry counter buffer (`#1019`), attached by
+    /// `DeviceState`.
+    bvh_telemetry: std::sync::OnceLock<Arc<crate::rt_control::BvhTelemetryBuffer>>,
     /// True for Xbox-origin command lists (fail-closed guest-VA translation).
     is_xbox: bool,
     recording: Mutex<Recording>,
@@ -679,6 +682,18 @@ impl CommandListState {
     #[must_use]
     pub fn shadow_arena(&self) -> Option<&Arc<ShadowArenaOwner>> {
         self.shadow_arena.get()
+    }
+
+    /// Install the owning device's lazy [`crate::rt_control::BvhTelemetryBuffer`] (`#1019`).
+    pub(crate) fn set_bvh_telemetry(&self, owner: Arc<crate::rt_control::BvhTelemetryBuffer>) {
+        let _ = self.bvh_telemetry.set(owner);
+    }
+
+    /// Access the owning device's lazy [`crate::rt_control::BvhTelemetryBuffer`], if attached.
+    #[inline]
+    #[must_use]
+    pub fn bvh_telemetry(&self) -> Option<&Arc<crate::rt_control::BvhTelemetryBuffer>> {
+        self.bvh_telemetry.get()
     }
 
     /// Resolve the active `GuestLogicalExtentQueryCallback` from this command list's owning
@@ -1472,6 +1487,7 @@ fn new_command_list_with_vtbl_and_allocator(
         compute_pso_uses_bvh_software_traversal: false,
         compute_pso_shader_digest: None,
         compute_pso_va_table_root_param: None,
+        compute_pso_bvh_telemetry_root_param: None,
         recorded_rt_timestamps: Vec::new(),
         pending_va_table_uploads: Vec::new(),
         last_va_table_binding: None,
@@ -1536,6 +1552,7 @@ fn new_command_list_with_vtbl_and_allocator(
             rt_control,
             rt_timestamps,
             shadow_arena: std::sync::OnceLock::new(),
+            bvh_telemetry: std::sync::OnceLock::new(),
             is_xbox,
             recording: Mutex::new(rec),
             com_this: AtomicUsize::new(0),
@@ -1776,6 +1793,7 @@ unsafe fn cmd_reset_inner(
             rec.compute_pso_uses_bvh_software_traversal = false;
             rec.compute_pso_shader_digest = None;
             rec.compute_pso_va_table_root_param = None;
+            rec.compute_pso_bvh_telemetry_root_param = None;
             rec.bound_va_table_state = None;
             rec.compute_pso_uses_unguarded_psb_bitcast = false;
             rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
@@ -1907,6 +1925,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.compute_pso_uses_bvh_software_traversal = false;
         rec.compute_pso_shader_digest = None;
         rec.compute_pso_va_table_root_param = None;
+        rec.compute_pso_bvh_telemetry_root_param = None;
         rec.bound_va_table_state = None;
         rec.compute_pso_uses_unguarded_psb_bitcast = false;
         rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;

@@ -15872,6 +15872,7 @@ fn vk_bridge_rt_stage_gate_and_timestamps_e2e() {
                 allow_pso: None,
                 deny_pso: Vec::new(),
                 timestamps_enabled: false,
+                bvh_telemetry_enabled: false,
                 diag_validate_enabled: false,
             },
         );
@@ -15916,6 +15917,7 @@ fn vk_bridge_rt_stage_gate_and_timestamps_e2e() {
                 allow_pso: None,
                 deny_pso: Vec::new(),
                 timestamps_enabled: false,
+                bvh_telemetry_enabled: false,
                 diag_validate_enabled: false,
             },
         );
@@ -15946,6 +15948,7 @@ fn vk_bridge_rt_stage_gate_and_timestamps_e2e() {
                 allow_pso: None,
                 deny_pso: vec![traverser_hash[..8].to_string()],
                 timestamps_enabled: false,
+                bvh_telemetry_enabled: false,
                 diag_validate_enabled: false,
             },
         );
@@ -15967,6 +15970,7 @@ fn vk_bridge_rt_stage_gate_and_timestamps_e2e() {
                 allow_pso: None,
                 deny_pso: Vec::new(),
                 timestamps_enabled: true,
+                bvh_telemetry_enabled: false,
                 diag_validate_enabled: false,
             },
         );
@@ -16674,6 +16678,7 @@ fn fssm_multilevel_rt_load_and_bvh_e2e() {
             allow_pso: None,
             deny_pso: Vec::new(),
             timestamps_enabled: true,
+            bvh_telemetry_enabled: false,
             diag_validate_enabled: false,
         });
 

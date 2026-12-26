@@ -20,6 +20,10 @@ pub const RT_DENY_PSO_ENV: &str = "NYXIA_RT_DENY_PSO";
 /// Environment variable enabling internal per-pass RT GPU timestamp queries (`1`/`true`/`on`).
 pub const RT_TIMESTAMPS_ENV: &str = "NYXIA_RT_TIMESTAMPS";
 
+/// Environment variable enabling opt-in Gantry software BVH intersection telemetry counters
+/// (`1`/`true`/`yes`/`on`; default `false`, fail-closed on invalid values).
+pub const RT_BVH_TELEMETRY_ENV: &str = "NYXIA_RT_BVH_TELEMETRY";
+
 /// Environment variable enabling opt-in bounded BVH shadow-subrange validation readbacks
 /// (`1`/`true`/`yes`/`on`; default `false`, `#1016`).
 pub const RT_DIAG_VALIDATE_ENV: &str = "NYXIA_RT_DIAG_VALIDATE";
@@ -304,6 +308,16 @@ pub fn parse_rt_timestamps_enabled(raw: Option<&str>) -> bool {
     matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
+/// Parse `NYXIA_RT_BVH_TELEMETRY` (`1`/`true`/`yes`/`on` enables; default `false`, fail-closed
+/// on unrecognized values).
+#[must_use]
+pub fn parse_rt_bvh_telemetry_enabled(raw: Option<&str>) -> bool {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
 /// Parse `NYXIA_RT_DIAG_VALIDATE` (`1`/`true`/`yes`/`on` enables; default `false`, fails closed on
 /// unrecognized values).
 #[must_use]
@@ -314,7 +328,7 @@ pub fn parse_rt_diag_validate_enabled(raw: Option<&str>) -> bool {
     matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
-/// Immutable diagnostic control configuration for incremental RT bringup (`#937`, `#1016`).
+/// Immutable diagnostic control configuration for incremental RT bringup (`#937`, `#1016`, `#1019`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RtControlConfig {
     /// Active stage gate (`All` by default).
@@ -326,6 +340,8 @@ pub struct RtControlConfig {
     pub deny_pso: Vec<String>,
     /// Whether opt-in internal per-pass RT GPU timestamp queries are enabled.
     pub timestamps_enabled: bool,
+    /// Whether opt-in software BVH intersection telemetry counters are enabled (`#1019`).
+    pub bvh_telemetry_enabled: bool,
     /// Whether opt-in bounded BVH shadow-subrange validation readbacks are enabled (`#1016`).
     pub diag_validate_enabled: bool,
 }
@@ -339,6 +355,8 @@ impl RtControlConfig {
         let deny_pso =
             parse_pso_hex_prefix_list(lookup(RT_DENY_PSO_ENV).as_deref()).unwrap_or_default();
         let timestamps_enabled = parse_rt_timestamps_enabled(lookup(RT_TIMESTAMPS_ENV).as_deref());
+        let bvh_telemetry_enabled =
+            parse_rt_bvh_telemetry_enabled(lookup(RT_BVH_TELEMETRY_ENV).as_deref());
         let diag_validate_enabled =
             parse_rt_diag_validate_enabled(lookup(RT_DIAG_VALIDATE_ENV).as_deref());
         Self {
@@ -346,6 +364,7 @@ impl RtControlConfig {
             allow_pso,
             deny_pso,
             timestamps_enabled,
+            bvh_telemetry_enabled,
             diag_validate_enabled,
         }
     }
@@ -435,6 +454,13 @@ pub fn rt_timestamps_env_enabled() -> bool {
     env_rt_control_config().timestamps_enabled
 }
 
+/// Whether `NYXIA_RT_BVH_TELEMETRY` is enabled in the process environment.
+#[inline]
+#[must_use]
+pub fn rt_bvh_telemetry_env_enabled() -> bool {
+    env_rt_control_config().bvh_telemetry_enabled
+}
+
 /// Whether `NYXIA_RT_DIAG_VALIDATE` is enabled in the process environment.
 #[inline]
 #[must_use]
@@ -447,6 +473,7 @@ pub fn rt_diag_validate_env_enabled() -> bool {
 pub struct RtControlState {
     fast_gate_active: AtomicBool,
     timestamps_enabled: AtomicBool,
+    bvh_telemetry_enabled: AtomicBool,
     diag_validate_enabled: AtomicBool,
     diag_psb_uma_mode: AtomicU8,
     config: RwLock<Arc<RtControlConfig>>,
@@ -471,6 +498,7 @@ impl RtControlState {
         Self {
             fast_gate_active: AtomicBool::new(cfg.is_gate_active()),
             timestamps_enabled: AtomicBool::new(cfg.timestamps_enabled),
+            bvh_telemetry_enabled: AtomicBool::new(cfg.bvh_telemetry_enabled),
             diag_validate_enabled: AtomicBool::new(cfg.diag_validate_enabled),
             diag_psb_uma_mode: AtomicU8::new(diag_mode as u8),
             config: RwLock::new(cfg),
@@ -533,10 +561,13 @@ impl RtControlState {
     pub fn set_config(&self, cfg: RtControlConfig) {
         let gate_active = cfg.is_gate_active();
         let ts_enabled = cfg.timestamps_enabled;
+        let bvh_telem_enabled = cfg.bvh_telemetry_enabled;
         let validate_enabled = cfg.diag_validate_enabled;
         *self.config.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(cfg);
         self.fast_gate_active.store(gate_active, Ordering::Release);
         self.timestamps_enabled.store(ts_enabled, Ordering::Release);
+        self.bvh_telemetry_enabled
+            .store(bvh_telem_enabled, Ordering::Release);
         self.diag_validate_enabled
             .store(validate_enabled, Ordering::Release);
     }
@@ -559,6 +590,13 @@ impl RtControlState {
     #[must_use]
     pub fn timestamps_enabled(&self) -> bool {
         self.timestamps_enabled.load(Ordering::Acquire)
+    }
+
+    /// Single relaxed-atomic fast check: `false` when software BVH telemetry counters are disabled.
+    #[inline]
+    #[must_use]
+    pub fn bvh_telemetry_enabled(&self) -> bool {
+        self.bvh_telemetry_enabled.load(Ordering::Acquire)
     }
 
     /// Evaluate the RT dispatch gate for a `uses_va_translated_bda` compute dispatch.

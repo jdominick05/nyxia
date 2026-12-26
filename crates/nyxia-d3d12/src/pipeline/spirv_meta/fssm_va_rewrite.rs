@@ -654,20 +654,32 @@ impl SpirvEditor {
             if parsed.int32_types.contains_key(&ty) {
                 const_u32_vals.insert(cid, val);
                 if parsed.int32_types.get(&ty) == Some(&0) {
-                    u32_consts.entry(val).or_insert(cid);
+                    u32_consts
+                        .entry(val)
+                        .and_modify(|cur| *cur = (*cur).min(cid))
+                        .or_insert(cid);
                 }
             }
             if val == 0 {
-                zero_consts_by_ty.entry(ty).or_insert(cid);
+                zero_consts_by_ty
+                    .entry(ty)
+                    .and_modify(|cur| *cur = (*cur).min(cid))
+                    .or_insert(cid);
             }
         }
         let mut u64_consts: HashMap<u64, u32> = HashMap::new();
         for (&cid, &(ty, val)) in &parsed.const_u64_words {
             if parsed.int64_types.get(&ty) == Some(&0) {
-                u64_consts.entry(val).or_insert(cid);
+                u64_consts
+                    .entry(val)
+                    .and_modify(|cur| *cur = (*cur).min(cid))
+                    .or_insert(cid);
             }
             if val == 0 {
-                zero_consts_by_ty.entry(ty).or_insert(cid);
+                zero_consts_by_ty
+                    .entry(ty)
+                    .and_modify(|cur| *cur = (*cur).min(cid))
+                    .or_insert(cid);
             }
         }
         for inst in &types_consts_vars {
@@ -927,8 +939,17 @@ impl SpirvEditor {
         };
 
         let existing_members = self.struct_members.get(&push_type)?.clone();
-        let has_trailing_sampler =
-            existing_members.len() == va_base + 1 && is_uvec2(existing_members[va_base]);
+        let telem_need = crate::rt_control::BVH_TELEMETRY_BINDING_DWORDS as usize;
+        let has_trailing_telem = existing_members.len() >= va_base + telem_need
+            && existing_members[va_base..va_base + telem_need]
+                .iter()
+                .all(|&m| is_u32(m))
+            && (existing_members.len() == va_base + telem_need
+                || (existing_members.len() == va_base + telem_need + 1
+                    && is_uvec2(existing_members[va_base + telem_need])));
+        let telem_offset_in_tail = if has_trailing_telem { telem_need } else { 0 };
+        let has_trailing_sampler = existing_members.len() == va_base + telem_offset_in_tail + 1
+            && is_uvec2(existing_members[va_base + telem_offset_in_tail]);
         let is_empty_root_dummy =
             va_base == 0 && existing_members.len() == 1 && is_u32(existing_members[0]);
 
@@ -944,28 +965,47 @@ impl SpirvEditor {
                     }
                 }
             }
-        } else if !has_trailing_sampler && existing_members.len() != va_base {
+        } else if !has_trailing_telem && !has_trailing_sampler && existing_members.len() != va_base
+        {
             return None;
         }
 
-        // Build new member list for `OpTypeStruct %push_type ...`.
-        let mut new_members: Vec<u32> = Vec::with_capacity(va_base + need + 1);
+        // Build new member list for `OpTypeStruct %push_type ...`:
+        // `[guest..., va_table[8], bvh_telemetry[2]?, sampler_table?]`.
+        let mut new_members: Vec<u32> = Vec::with_capacity(
+            va_base + need + telem_offset_in_tail + usize::from(has_trailing_sampler),
+        );
         if !is_empty_root_dummy {
             new_members.extend_from_slice(&existing_members[..va_base]);
         }
         for _ in 0..need {
             new_members.push(self.ty_u32);
         }
-        let shifted_sampler_offset = if has_trailing_sampler {
-            new_members.push(existing_members[va_base]);
-            Some(
-                va_base_byte_offset
-                    .checked_add(32)?
-                    .checked_next_multiple_of(8)?,
-            )
+        // `(old_member_idx, new_member_idx, new_byte_offset)` applied in a single pass so shifts
+        // never collide with each other.
+        let mut shifts: Vec<(u32, u32, u32)> = Vec::new();
+        let va_end_byte_offset = va_base_byte_offset.checked_add(32)?;
+        let after_telem_byte_offset = if has_trailing_telem {
+            for i in 0..telem_need {
+                let old_idx = u32::try_from(va_base + i).ok()?;
+                let new_idx = u32::try_from(va_base + need + i).ok()?;
+                let new_off = va_end_byte_offset.checked_add((i as u32) * 4)?;
+                new_members.push(existing_members[va_base + i]);
+                shifts.push((old_idx, new_idx, new_off));
+            }
+            va_end_byte_offset.checked_add((telem_need as u32) * 4)?
         } else {
-            None
+            va_end_byte_offset
         };
+        if has_trailing_sampler {
+            let old_sampler_pos = va_base + telem_offset_in_tail;
+            let new_sampler_pos = va_base + need + telem_offset_in_tail;
+            let old_idx = u32::try_from(old_sampler_pos).ok()?;
+            let new_idx = u32::try_from(new_sampler_pos).ok()?;
+            let new_sampler_off = after_telem_byte_offset.checked_next_multiple_of(8)?;
+            new_members.push(existing_members[old_sampler_pos]);
+            shifts.push((old_idx, new_idx, new_sampler_off));
+        }
 
         // Patch `OpTypeStruct %push_type` in place.
         let mut patched_struct = false;
@@ -993,18 +1033,18 @@ impl SpirvEditor {
                     && inst.ops()[1] == 0
                     && inst.ops()[2] == DECORATION_OFFSET)
             });
-        } else if let Some(new_sampler_off) = shifted_sampler_offset {
-            let old_idx = u32::try_from(va_base).ok()?;
-            let new_idx = u32::try_from(va_base + need).ok()?;
+        } else if !shifts.is_empty() {
             for inst in &mut self.annots {
                 if inst.opcode() == OP_MEMBER_DECORATE
                     && inst.ops().len() >= 3
                     && inst.ops()[0] == push_type
-                    && inst.ops()[1] == old_idx
+                    && let Some(&(_, new_idx, new_off)) = shifts
+                        .iter()
+                        .find(|&&(old_idx, _, _)| old_idx == inst.ops()[1])
                 {
                     inst.ops_mut()[1] = new_idx;
                     if inst.ops()[2] == DECORATION_OFFSET && inst.ops().len() == 4 {
-                        inst.ops_mut()[3] = new_sampler_off;
+                        inst.ops_mut()[3] = new_off;
                     }
                 }
             }
@@ -1012,23 +1052,35 @@ impl SpirvEditor {
                 if inst.opcode() == OP_MEMBER_NAME
                     && inst.ops().len() >= 2
                     && inst.ops()[0] == push_type
-                    && inst.ops()[1] == old_idx
+                    && let Some(&(_, new_idx, _)) = shifts
+                        .iter()
+                        .find(|&&(old_idx, _, _)| old_idx == inst.ops()[1])
                 {
                     inst.ops_mut()[1] = new_idx;
                 }
             }
-            // Rewrite any `OpAccessChain` / `OpInBoundsAccessChain` targeting `(pc_var, va_base)`
-            // to use `const_u32(va_base + 8)`.
-            let shifted_idx_const = self.get_u32_const(new_idx);
-            let old_idx_u32 = old_idx;
+            for &(old_idx, _, _) in &shifts {
+                self.member_offsets.remove(&(push_type, old_idx));
+            }
+            for &(_, new_idx, new_off) in &shifts {
+                self.member_offsets.insert((push_type, new_idx), new_off);
+            }
+            // Rewrite any `OpAccessChain` / `OpInBoundsAccessChain` targeting shifted members on
+            // `pc_var` in a single pass. Pre-allocate constant IDs before iterating `self.funcs`.
+            let idx_remap: Vec<(u32, u32)> = shifts
+                .iter()
+                .map(|&(old_idx, new_idx, _)| (old_idx, self.get_u32_const(new_idx)))
+                .collect();
             for f in &mut self.funcs {
                 for inst in &mut f.body {
                     if matches!(inst.opcode(), OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN)
                         && inst.ops().len() >= 4
                         && inst.ops()[2] == pc_var
-                        && self.const_u32_vals.get(&inst.ops()[3]) == Some(&old_idx_u32)
+                        && let Some(&cur_idx) = self.const_u32_vals.get(&inst.ops()[3])
+                        && let Some(&(_, new_const_id)) =
+                            idx_remap.iter().find(|&&(old_idx, _)| old_idx == cur_idx)
                     {
-                        inst.ops_mut()[3] = shifted_idx_const;
+                        inst.ops_mut()[3] = new_const_id;
                     }
                 }
             }

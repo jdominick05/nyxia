@@ -360,6 +360,10 @@ pub(crate) struct FrameInspectReport {
     pub(crate) buffer_samples: Vec<BufferSampleReport>,
     /// Opt-in internal RT GPU timestamp summary when `NYXIA_RT_TIMESTAMPS=1` is active.
     pub(crate) rt_timestamps: Option<crate::rt_control::RtTimestampsSnapshot>,
+    /// Opt-in cumulative software BVH telemetry counters since device creation when
+    /// `NYXIA_RT_BVH_TELEMETRY=1` is active (`#1019`). Counters are `u32` device-scope atomics
+    /// and may wrap on very long runs.
+    pub(crate) bvh_telemetry: Option<crate::rt_control::BvhTelemetrySnapshot>,
     /// Opt-in bounded BVH shadow-subrange validation summary when `NYXIA_RT_DIAG_VALIDATE=1` is
     /// active (`#1016`).
     pub(crate) bvh_validation: Option<crate::rt_control::BvhValidationSnapshot>,
@@ -1097,6 +1101,20 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
             out.push('}');
         }
         out.push_str("]}");
+    }
+    if let Some(ref bvh_telem) = report.bvh_telemetry {
+        out.push_str(",\n  \"bvh_telemetry\": {");
+        let _ = write!(
+            out,
+            "\"box16_tests\":{},\"box32_tests\":{},\"tri_tests\":{},\"tri_hits\":{},\"box_hits\":{},\"invalid_nodes\":{}",
+            bvh_telem.box16_tests,
+            bvh_telem.box32_tests,
+            bvh_telem.tri_tests,
+            bvh_telem.tri_hits,
+            bvh_telem.box_hits,
+            bvh_telem.invalid_nodes
+        );
+        out.push('}');
     }
     if let Some(ref bvh_val) = report.bvh_validation {
         let _ = write!(

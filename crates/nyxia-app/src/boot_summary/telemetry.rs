@@ -482,3 +482,38 @@ impl ShaderCacheSummary {
         }
     }
 }
+
+/// Opt-in cumulative software BVH intersection telemetry counters since device creation
+/// (`NYXIA_RT_BVH_TELEMETRY=1`, `#1019`).
+///
+/// Matches upstream `gfx10-spv` `BvhTelemetry::CountersAt` slot layout. Per-device counters are
+/// cumulative `u32` device-scope atomics since device creation and may wrap on very long runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BvhTelemetrySummary {
+    /// Non-empty `box16` child slab tests (empty `u32::MAX` slots skipped).
+    pub(crate) box16_tests: u32,
+    /// Non-empty `box32` child slab tests (empty `u32::MAX` slots skipped).
+    pub(crate) box32_tests: u32,
+    /// Triangle node tests entered (including bad-ray entries).
+    pub(crate) tri_tests: u32,
+    /// Triangle node tests where `hit` is true.
+    pub(crate) tri_hits: u32,
+    /// Non-empty box child slab tests that hit.
+    pub(crate) box_hits: u32,
+    /// Active lanes reaching `invalid_blk` or `GuestVaHook` returning `0`.
+    pub(crate) invalid_nodes: u32,
+}
+
+impl BvhTelemetrySummary {
+    /// Convert from a `nyxia_d3d12::BvhTelemetrySnapshot`.
+    pub(crate) const fn from_snapshot(snap: nyxia_d3d12::BvhTelemetrySnapshot) -> Self {
+        Self {
+            box16_tests: snap.box16_tests,
+            box32_tests: snap.box32_tests,
+            tri_tests: snap.tri_tests,
+            tri_hits: snap.tri_hits,
+            box_hits: snap.box_hits,
+            invalid_nodes: snap.invalid_nodes,
+        }
+    }
+}

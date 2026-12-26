@@ -895,6 +895,7 @@ fn wave67_telemetry_json_roundtrip_includes_all_fields_and_seven_execute_indirec
         time_to_first_3d: None,
         phase_timers: None,
         rt_timestamps: None,
+        bvh_telemetry: None,
         bvh_validation: None,
         frame_time_stats: None,
     };
