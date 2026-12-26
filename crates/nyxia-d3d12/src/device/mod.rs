@@ -507,6 +507,9 @@ pub struct DeviceState {
     pub rt_control: Arc<crate::rt_control::RtControlState>,
     /// Lazily-allocated bounded internal RT GPU timestamp query ring (`#937`).
     pub rt_timestamps: Arc<crate::rt_control::RtTimestampCollector>,
+    /// Lazily-allocated device-scoped `u32[8]` software BVH telemetry counter buffer (`#1019`).
+    /// Zero host buffers are allocated unless `bvh_telemetry_enabled` is true.
+    pub bvh_telemetry: Arc<crate::rt_control::BvhTelemetryBuffer>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -549,6 +552,7 @@ impl Drop for DeviceState {
         let drain_uma_here =
             Arc::strong_count(&self.uma_importer) == 1 && self.uma_importer.has_pending_imports();
         let drain_rt_timestamps = self.rt_timestamps.has_allocated_host_resources();
+        let drain_bvh_telemetry = self.bvh_telemetry.has_allocated_host_resources();
         if !deferred_views.is_empty()
             || !deferred_textures.is_empty()
             || !deferred_buffers.is_empty()
@@ -557,10 +561,14 @@ impl Drop for DeviceState {
             || !inline_textures.is_empty()
             || drain_uma_here
             || drain_rt_timestamps
+            || drain_bvh_telemetry
         {
             if self.host.wait_idle().is_ok() {
                 if drain_rt_timestamps {
                     self.rt_timestamps.destroy_after_quiesce();
+                }
+                if drain_bvh_telemetry {
+                    self.bvh_telemetry.destroy_after_quiesce();
                 }
                 for view in deferred_views {
                     self.host.destroy_texture_view(view);
@@ -610,6 +618,9 @@ impl Drop for DeviceState {
                 }
                 if drain_rt_timestamps {
                     self.rt_timestamps.fail_closed_on_quiesce_failure();
+                }
+                if drain_bvh_telemetry {
+                    self.bvh_telemetry.fail_closed_on_quiesce_failure();
                 }
             }
         } else {
@@ -716,6 +727,12 @@ impl DeviceState {
     #[must_use]
     pub fn rt_timestamps_snapshot(&self) -> crate::rt_control::RtTimestampsSnapshot {
         self.rt_timestamps.snapshot()
+    }
+
+    /// Read back cumulative software BVH telemetry counters since device creation (`#1019`).
+    #[must_use]
+    pub fn bvh_telemetry_snapshot(&self) -> Option<crate::rt_control::BvhTelemetrySnapshot> {
+        self.bvh_telemetry.readback()
     }
 
     /// Attach the persistent usage journal. Only the first attach wins, and nothing is attached
@@ -912,6 +929,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
     let rt_control = Arc::new(crate::rt_control::RtControlState::from_env());
     va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
     let rt_timestamps = crate::rt_control::RtTimestampCollector::new(Arc::clone(&host));
+    let bvh_telemetry = crate::rt_control::BvhTelemetryBuffer::new(Arc::clone(&host));
     let dev = ComObject::new(
         vtbl,
         DeviceState {
@@ -968,6 +986,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             shadow_arena,
             rt_control,
             rt_timestamps,
+            bvh_telemetry,
             com_this: AtomicUsize::new(0),
         },
     );

@@ -781,6 +781,7 @@ fn probe_compute_w64_emit(
         &static_sampler_sites,
         ctx.use_bvh_software_guest_va,
         ctx.bvh_float_mode,
+        BvhTelemetry::Off,
     )
     .map(|_| ())
     .map_err(|e| e.to_string())

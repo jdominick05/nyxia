@@ -2402,6 +2402,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
         ));
         let prewarm_host = Arc::clone(&host);
         let rt_timestamps = crate::rt_control::RtTimestampCollector::new(Arc::clone(&host));
+        let bvh_telemetry = crate::rt_control::BvhTelemetryBuffer::new(Arc::clone(&host));
         DeviceState {
             xbox_inline_null_cbv_va: AtomicU64::new(0),
             xbox_out_of_line_flags: std::array::from_fn(|i| AtomicU32::new(u32::from(i == 0))),
@@ -2459,6 +2460,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             shadow_arena,
             rt_control: Arc::new(crate::rt_control::RtControlState::from_env()),
             rt_timestamps,
+            bvh_telemetry,
             com_this: AtomicUsize::new(0),
         }
     };

@@ -171,6 +171,7 @@ fn run_boot_probe_with_facts_and_dump(
     let mut time_to_first_3d_outcome = None;
     let mut phase_timers_outcome = None;
     let mut rt_timestamps_outcome = None;
+    let mut bvh_telemetry_outcome = None;
     let mut frame_time_stats_outcome = None;
     let mut late_dump_outcome = LateFrameDumpOutcome::default();
     run_boot_probe_with_facts_and_dump_inner(
@@ -203,6 +204,7 @@ fn run_boot_probe_with_facts_and_dump(
         &mut time_to_first_3d_outcome,
         &mut phase_timers_outcome,
         &mut rt_timestamps_outcome,
+        &mut bvh_telemetry_outcome,
         &mut frame_time_stats_outcome,
         #[cfg(test)]
         None,
@@ -242,6 +244,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     time_to_first_3d_outcome: &mut Option<TimeToFirst3dSummary>,
     phase_timers_outcome: &mut Option<PhaseTimersSummary>,
     rt_timestamps_outcome: &mut Option<crate::boot_summary::RtTimestampsSummary>,
+    bvh_telemetry_outcome: &mut Option<crate::boot_summary::BvhTelemetrySummary>,
     frame_time_stats_outcome: &mut Option<crate::boot_summary::FrameTimeStatsSummary>,
     #[cfg(test)] injected_host: Option<Arc<dyn HostGpu>>,
     #[cfg(test)] injected_frame_sink: Option<Arc<FrameSink>>,
@@ -319,10 +322,16 @@ fn run_boot_probe_with_facts_and_dump_inner(
     };
     if capture_telemetry {
         nyxia_d3d12::begin_rt_timestamps_session();
+        nyxia_d3d12::begin_bvh_telemetry_session();
     }
     let mut rt_timestamps_guard = super::summary::RtTimestampsGuard {
         enabled: capture_telemetry,
         out: rt_timestamps_outcome,
+        finalized: false,
+    };
+    let mut bvh_telemetry_guard = super::summary::BvhTelemetryGuard {
+        enabled: capture_telemetry,
+        out: bvh_telemetry_outcome,
         finalized: false,
     };
     let mut timeline_guard = TimeToFirst3dGuard {
@@ -1148,6 +1157,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let dstorage = dstorage_guard.finalize();
     let phase_timers = phase_timers_guard.finalize();
     let rt_timestamps = rt_timestamps_guard.finalize();
+    let bvh_telemetry = bvh_telemetry_guard.finalize();
     let time_to_first_3d = timeline_guard.finalize();
     let frame_time_stats = frame_time_guard.finalize();
     if let Some(summary) = shader_cache_slot
@@ -1179,6 +1189,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         time_to_first_3d,
         phase_timers,
         rt_timestamps,
+        bvh_telemetry,
         frame_time_stats,
     };
     Ok((out, facts))
@@ -1219,6 +1230,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
     let mut time_to_first_3d_outcome = None;
     let mut phase_timers_outcome = None;
     let mut rt_timestamps_outcome = None;
+    let mut bvh_telemetry_outcome = None;
     let mut frame_time_stats_outcome = None;
     // Headless `--boot-probe` stays ephemeral unless `--save-dir` or `NYXIA_SAVE_DIR`
     // is explicitly provided, and always maps onto the deterministic flat default slot
@@ -1260,6 +1272,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
         &mut time_to_first_3d_outcome,
         &mut phase_timers_outcome,
         &mut rt_timestamps_outcome,
+        &mut bvh_telemetry_outcome,
         &mut frame_time_stats_outcome,
         #[cfg(test)]
         injected_host,
@@ -1313,6 +1326,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 time_to_first_3d: facts.time_to_first_3d,
                 phase_timers: facts.phase_timers,
                 rt_timestamps: facts.rt_timestamps,
+                bvh_telemetry: facts.bvh_telemetry,
                 frame_time_stats: facts.frame_time_stats,
             };
             if let Some(path) = opts.summary_json {
@@ -1397,6 +1411,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.time_to_first_3d = time_to_first_3d_outcome;
             summary.phase_timers = phase_timers_outcome;
             summary.rt_timestamps = rt_timestamps_outcome;
+            summary.bvh_telemetry = bvh_telemetry_outcome;
             summary.frame_time_stats = frame_time_stats_outcome;
             let mut err = err;
             if let Some(dump_err) = &dump_outcome.error {

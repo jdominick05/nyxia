@@ -61,6 +61,9 @@ pub struct PipelineState {
     /// Private appended root-parameter index carrying the 8-dword `VaTableHeader` push constants
     /// when `uses_va_translated_bda` is `true`.
     pub(crate) va_table_root_param: Option<u32>,
+    /// Appended private root-parameter index carrying the 2-dword `#1019` software BVH telemetry
+    /// counter BDA (`[lo, hi]`) when compiled with `BvhTelemetry::CountersAt`.
+    pub(crate) bvh_telemetry_root_param: Option<u32>,
     /// Whether the pipeline has an unguarded / untracked / non-converged non-PSB -> PSB bitcast.
     pub(crate) uses_unguarded_psb_bitcast: bool,
     /// Whether `!uses_unguarded_psb_bitcast` and a `#715`-guarded PSB bitcast reaches a proven
@@ -128,6 +131,7 @@ impl PipelineState {
             uses_va_translated_bda: self.uses_va_translated_bda,
             uses_bvh_software_traversal: self.uses_bvh_software_traversal,
             va_table_root_param: self.va_table_root_param,
+            bvh_telemetry_root_param: self.bvh_telemetry_root_param,
             uses_unguarded_psb_bitcast: self.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: self.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: self.uses_unbounded_psb_bitcast,
@@ -268,6 +272,7 @@ pub fn new_compute_pipeline_with_meta(
                 && meta.uses_bvh_software_traversal,
             compute_shader_digest_override: None,
             va_table_root_param: meta.va_table_root_param,
+            bvh_telemetry_root_param: meta.bvh_telemetry_root_param,
             uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast,
@@ -376,6 +381,7 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
                 && meta.uses_bvh_software_traversal,
             compute_shader_digest_override: None,
             va_table_root_param: meta.va_table_root_param,
+            bvh_telemetry_root_param: meta.bvh_telemetry_root_param,
             uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast,
@@ -420,6 +426,7 @@ pub fn new_graphics_pipeline(
             uses_bvh_software_traversal: false,
             compute_shader_digest_override: None,
             va_table_root_param: None,
+            bvh_telemetry_root_param: None,
             uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
@@ -482,6 +489,7 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
             uses_bvh_software_traversal: false,
             compute_shader_digest_override: None,
             va_table_root_param: None,
+            bvh_telemetry_root_param: None,
             uses_unguarded_psb_bitcast: meta.uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast: meta.uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
@@ -572,6 +580,7 @@ fn new_mesh_pipeline_with_flags(
             uses_bvh_software_traversal: false,
             compute_shader_digest_override: None,
             va_table_root_param: None,
+            bvh_telemetry_root_param: None,
             uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast,
             uses_unbounded_psb_bitcast,
@@ -600,6 +609,7 @@ pub fn new_unavailable_pipeline(
             uses_bvh_software_traversal: false,
             compute_shader_digest_override: None,
             va_table_root_param: None,
+            bvh_telemetry_root_param: None,
             uses_unguarded_psb_bitcast: false,
             uses_guarded_mutating_psb_bitcast: false,
             uses_unbounded_psb_bitcast: false,

@@ -838,6 +838,7 @@ pub(super) fn finalize_capture(
         .unwrap_or_default();
     let rt_timestamps = (!rt_ts_delta.is_empty() || crate::rt_control::rt_timestamps_env_enabled())
         .then_some(rt_ts_delta);
+    let bvh_telemetry = crate::rt_control::snapshot_global_bvh_telemetry();
     let report = FrameInspectReport {
         start_frame: cap.start_frame,
         end_frame,
@@ -855,6 +856,7 @@ pub(super) fn finalize_capture(
         descriptor_slot_samples,
         buffer_samples,
         rt_timestamps,
+        bvh_telemetry,
     };
 
     if dir_ok {

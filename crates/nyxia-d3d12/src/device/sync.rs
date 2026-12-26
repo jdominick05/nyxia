@@ -159,6 +159,8 @@ pub(super) unsafe extern "win64" fn dev_create_command_list(
         .set_guest_logical_extent_query(dev.state.guest_logical_extent_query.clone());
     cl.state
         .set_shadow_arena(Arc::clone(&dev.state.shadow_arena));
+    cl.state
+        .set_bvh_telemetry(Arc::clone(&dev.state.bvh_telemetry));
     return_com_interface(cl, riid, pp_command_list)
 }
 }

@@ -161,6 +161,7 @@ fn rt_stage_gate_and_allow_deny_precedence() {
         allow_pso: Some(vec!["aaaa".to_string(), "bbbb".to_string()]),
         deny_pso: vec!["bbbb44".to_string()],
         timestamps_enabled: false,
+        bvh_telemetry_enabled: false,
     };
     assert_eq!(
         cfg_filter.evaluate_va_compute(false, Some(builder_digest)),
@@ -209,6 +210,7 @@ fn rt_control_state_override_updates_fast_atomics() {
         allow_pso: None,
         deny_pso: Vec::new(),
         timestamps_enabled: true,
+        bvh_telemetry_enabled: false,
     });
     assert!(state.is_gate_active());
     assert!(state.timestamps_enabled());
@@ -1302,4 +1304,498 @@ fn rt_timestamps_histogram_percentiles_are_accurate_and_monotonic() {
     let overflow_snap = collector.snapshot();
     assert!(overflow_snap.builder_p99_us.is_finite());
     assert!(overflow_snap.builder_p99_us > 0.0);
+}
+
+#[test]
+fn bvh_telemetry_env_parser_and_control_state() {
+    assert!(!parse_rt_bvh_telemetry_enabled(None));
+    assert!(!parse_rt_bvh_telemetry_enabled(Some("")));
+    assert!(!parse_rt_bvh_telemetry_enabled(Some("  ")));
+    assert!(!parse_rt_bvh_telemetry_enabled(Some("0")));
+    assert!(!parse_rt_bvh_telemetry_enabled(Some("false")));
+    assert!(!parse_rt_bvh_telemetry_enabled(Some("bogus")));
+    assert!(parse_rt_bvh_telemetry_enabled(Some("1")));
+    assert!(parse_rt_bvh_telemetry_enabled(Some("true")));
+    assert!(parse_rt_bvh_telemetry_enabled(Some("YES")));
+    assert!(parse_rt_bvh_telemetry_enabled(Some(" On ")));
+
+    let cfg =
+        RtControlConfig::from_lookup(|k| (k == RT_BVH_TELEMETRY_ENV).then(|| "1".to_string()));
+    assert!(cfg.bvh_telemetry_enabled);
+    assert!(!cfg.timestamps_enabled);
+
+    let state = RtControlState::with_config(RtControlConfig::default());
+    assert!(!state.bvh_telemetry_enabled());
+    state.set_config(cfg);
+    assert!(state.bvh_telemetry_enabled());
+}
+
+struct MockBvhTelemetryHost {
+    inner: MockHost,
+    created_buffers: AtomicUsize,
+    pushed_constants: Mutex<Vec<(u32, Vec<u32>)>>,
+    fail_readback_copy: AtomicBool,
+    inject_words: Mutex<Option<[u32; 8]>>,
+    last_counter_buf: Mutex<Option<BufferId>>,
+    pending_readback_dst: Mutex<Option<(BufferId, u64)>>,
+}
+
+impl MockBvhTelemetryHost {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: MockHost::new(),
+            created_buffers: AtomicUsize::new(0),
+            pushed_constants: Mutex::new(Vec::new()),
+            fail_readback_copy: AtomicBool::new(false),
+            inject_words: Mutex::new(None),
+            last_counter_buf: Mutex::new(None),
+            pending_readback_dst: Mutex::new(None),
+        })
+    }
+}
+
+impl HostGpu for MockBvhTelemetryHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &Features {
+        self.inner.features()
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.created_buffers.fetch_add(1, Ordering::Relaxed);
+        let id = self.inner.create_buffer(desc)?;
+        if desc.memory == MemoryClass::Device && desc.size == BVH_TELEMETRY_BUFFER_BYTES {
+            *self.last_counter_buf.lock().unwrap() = Some(id);
+        }
+        Ok(id)
+    }
+    fn destroy_buffer(&self, id: BufferId) {
+        self.inner.destroy_buffer(id);
+    }
+    fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(id)
+    }
+    fn buffer_address(&self, id: BufferId) -> GpuResult<GpuAddress> {
+        self.inner.buffer_address(id)
+    }
+    fn map_buffer(&self, id: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        self.inner.map_buffer(id, offset, size)
+    }
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, id: TextureId) {
+        self.inner.destroy_texture(id);
+    }
+    fn texture_desc(&self, id: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(id)
+    }
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, id: TextureViewId) {
+        self.inner.destroy_texture_view(id);
+    }
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, id: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(id);
+    }
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first_slot: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first_slot, descriptors)
+    }
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, id: RootSignatureId) {
+        self.inner.destroy_root_signature(id);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(id);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(id);
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, id: CommandListId) {
+        self.inner.destroy_command_list(id);
+    }
+    fn reset_command_list(&self, id: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(id)
+    }
+    fn begin_command_list(&self, id: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(id)
+    }
+    fn end_command_list(&self, id: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(id)
+    }
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn global_barriers(&self, list: CommandListId, barriers: &[GlobalBarrier]) -> GpuResult<()> {
+        self.inner.global_barriers(list, barriers)
+    }
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        if self.fail_readback_copy.load(Ordering::Relaxed)
+            && *self.last_counter_buf.lock().unwrap() == Some(copy.src.buffer)
+        {
+            return Err(GpuError::DeviceLost);
+        }
+        let res = self.inner.copy_buffer(list, copy);
+        if res.is_ok() && *self.last_counter_buf.lock().unwrap() == Some(copy.src.buffer) {
+            *self.pending_readback_dst.lock().unwrap() = Some((copy.dst_buffer, copy.dst_offset));
+        }
+        res
+    }
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn fill_buffer(&self, list: CommandListId, fill: &BufferFill) -> GpuResult<()> {
+        self.inner.fill_buffer(list, fill)
+    }
+    fn clear_color_texture(
+        &self,
+        list: CommandListId,
+        texture: TextureId,
+        subresource: SubresourceRange,
+        color: ClearColor,
+    ) -> GpuResult<()> {
+        self.inner
+            .clear_color_texture(list, texture, subresource, color)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn resolve_texture(&self, list: CommandListId, resolve: &TextureResolve) -> GpuResult<()> {
+        self.inner.resolve_texture(list, resolve)
+    }
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_descriptor_heaps(
+        &self,
+        list: CommandListId,
+        heaps: &[DescriptorHeapId],
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_heaps(list, heaps)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.pushed_constants
+            .lock()
+            .unwrap()
+            .push((constants.parameter, constants.data.to_vec()));
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+    fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        self.inner.dispatch(list, args)
+    }
+    fn draw_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.inner.draw_indirect(list, args)
+    }
+    fn draw_indexed_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.inner.draw_indexed_indirect(list, args)
+    }
+    fn dispatch_indirect(&self, list: CommandListId, address: GpuAddress) -> GpuResult<()> {
+        self.inner.dispatch_indirect(list, address)
+    }
+    fn create_query_heap(&self, desc: &QueryHeapDesc) -> GpuResult<QueryHeapId> {
+        self.inner.create_query_heap(desc)
+    }
+    fn destroy_query_heap(&self, heap: QueryHeapId) {
+        self.inner.destroy_query_heap(heap);
+    }
+    fn reset_queries(&self, list: CommandListId, range: QueryRange) -> GpuResult<()> {
+        self.inner.reset_queries(list, range)
+    }
+    fn write_timestamp(&self, list: CommandListId, heap: QueryHeapId, index: u32) -> GpuResult<()> {
+        self.inner.write_timestamp(list, heap, index)
+    }
+    fn resolve_queries(
+        &self,
+        list: CommandListId,
+        range: QueryRange,
+        destination: GpuAddress,
+    ) -> GpuResult<()> {
+        self.inner.resolve_queries(list, range, destination)
+    }
+    fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+        self.inner.create_fence(initial)
+    }
+    fn destroy_fence(&self, id: FenceId) {
+        self.inner.destroy_fence(id);
+    }
+    fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+        self.inner.fence_value(id)
+    }
+    fn wait_fence(&self, id: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.inner.wait_fence(id, value, timeout_ns)
+    }
+    fn submit(&self, submit: &SubmitDesc<'_>) -> GpuResult<()> {
+        let res = self.inner.submit(submit);
+        if res.is_ok()
+            && let Some((dst, off)) = self.pending_readback_dst.lock().unwrap().take()
+            && let Some(words) = *self.inject_words.lock().unwrap()
+        {
+            let mut bytes = [0u8; 32];
+            for (i, w) in words.into_iter().enumerate() {
+                bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            if let Ok(mut mapped) = self.inner.map_buffer(dst, off, 32) {
+                let _ = mapped.write(0, &bytes);
+                self.inner.unmap_buffer(mapped);
+            }
+        }
+        res
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, id: SwapchainId) {
+        self.inner.destroy_swapchain(id);
+    }
+    fn swapchain_info(&self, id: SwapchainId) -> GpuResult<SwapchainInfo> {
+        self.inner.swapchain_info(id)
+    }
+    fn resize_swapchain(
+        &self,
+        id: SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<SwapchainInfo> {
+        self.inner.resize_swapchain(id, width, height)
+    }
+    fn acquire_next_image(
+        &self,
+        id: SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<AcquiredImage> {
+        self.inner.acquire_next_image(id, timeout_ns)
+    }
+    fn present(&self, id: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        self.inner.present(id, image)
+    }
+}
+
+#[test]
+fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host = MockBvhTelemetryHost::new();
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+    let buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&host_dyn));
+
+    // Default-off: zero host buffer allocations.
+    assert!(!buf.has_allocated_host_resources());
+    assert_eq!(buf.ensure_bda(false), None);
+    assert_eq!(host.created_buffers.load(Ordering::Relaxed), 0);
+    assert_eq!(buf.readback(), None);
+
+    // Dispatch with compile-time telemetry slot but dispatch-time disabled -> fails safe to BDA 0.
+    let rs = host_dyn
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let pso_id = host_dyn
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .expect("pso");
+    let pso = new_compute_pipeline_with_meta(
+        Arc::clone(&host_dyn),
+        pso_id,
+        ComputeSpirvMeta {
+            bvh_telemetry_root_param: Some(2),
+            ..ComputeSpirvMeta::default()
+        },
+    );
+    let cmd_obj = new_command_list(
+        Arc::clone(&host_dyn),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        pso.as_void_ptr(),
+    )
+    .expect("cmdlist");
+    cmd_obj.state.set_bvh_telemetry(Arc::clone(&buf));
+    cmd_obj
+        .state
+        .rt_control
+        .set_config(RtControlConfig::default());
+
+    let vtbl = unsafe { &*(*cmd_obj.as_ptr()).vtbl };
+    unsafe { (vtbl.dispatch)(cmd_obj.as_void_ptr(), 1, 1, 1) };
+    assert_eq!(
+        host.created_buffers.load(Ordering::Relaxed),
+        0,
+        "mismatch with dispatch-time disabled must not allocate"
+    );
+    assert_eq!(
+        host.pushed_constants.lock().unwrap().as_slice(),
+        &[(2, vec![0, 0])]
+    );
+
+    // Enable at dispatch-time: allocates once, pushes non-zero [lo, hi] BDA into param 2.
+    cmd_obj.state.rt_control.set_config(RtControlConfig {
+        bvh_telemetry_enabled: true,
+        ..Default::default()
+    });
+    host.pushed_constants.lock().unwrap().clear();
+    unsafe { (vtbl.dispatch)(cmd_obj.as_void_ptr(), 1, 1, 1) };
+    let bda = buf.bda_if_allocated();
+    assert_ne!(bda, 0);
+    assert_eq!(
+        host.pushed_constants.lock().unwrap().as_slice(),
+        &[(2, vec![bda as u32, (bda >> 32) as u32])]
+    );
+
+    // Decode all 8 counter slots cleanly from GPU readback.
+    *host.inject_words.lock().unwrap() = Some([11, 22, 33, 14, 19, 3, 7, 9]);
+    let snap = buf.readback().expect("readback ok");
+    assert_eq!(
+        snap,
+        BvhTelemetrySnapshot {
+            box16_tests: 11,
+            box32_tests: 22,
+            tri_tests: 33,
+            tri_hits: 14,
+            box_hits: 19,
+            invalid_nodes: 3,
+            reserved0: 7,
+            reserved1: 9,
+        }
+    );
+
+    // Readback failure returns None without panicking.
+    host.fail_readback_copy.store(true, Ordering::Relaxed);
+    assert_eq!(buf.readback(), None);
+
+    buf.destroy_after_quiesce();
+    assert!(!buf.has_allocated_host_resources());
+    assert_eq!(buf.bda_if_allocated(), 0);
 }

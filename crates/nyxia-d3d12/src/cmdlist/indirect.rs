@@ -688,6 +688,7 @@ fn execute_single_arg_dispatch(
         reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
         return;
     }
+    rec.bind_bvh_telemetry_for_compute(&obj.state.rt_control, obj.state.bvh_telemetry(), host, cmd);
 
     let ts_slot = rec.begin_rt_dispatch_timestamp(
         &obj.state.rt_control,

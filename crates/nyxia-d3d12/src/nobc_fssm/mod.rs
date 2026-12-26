@@ -48,9 +48,9 @@ use gfx10_spv::gfx10::{self, Fields, Operand};
 use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
 use gfx10_spv::spirv::{
-    BvhAddressMode, BvhFloatMode, BvhMode, BvhSpec, EmitOptions, HeapBinding, HeapKind,
-    HelperLanePolicy, MeshOptions, MeshShape, RootBlock, RootField, RootShape, SgprBinding,
-    SpirvModule, StaticSamplerSite, VertexOptions, emit_compute_root_with,
+    BvhAddressMode, BvhFloatMode, BvhMode, BvhSpec, BvhTelemetry, EmitOptions, HeapBinding,
+    HeapKind, HelperLanePolicy, MeshOptions, MeshShape, RootBlock, RootField, RootShape,
+    SgprBinding, SpirvModule, StaticSamplerSite, VertexOptions, emit_compute_root_with,
     emit_fragment_root_with_options, emit_mesh_root_with_options, emit_vertex_root_with_options,
 };
 
@@ -75,9 +75,9 @@ pub use diag::{
     collect_uncovered_sgpr_insts_from_isa, format_fssm_compute_hdr_diag,
     format_fssm_compute_spv_err_diag, format_fssm_exp_target_diag, format_fssm_hdr_diag,
     format_fssm_sgpr_diag, format_fssm_spv_err_diag, format_fssm_vgpr_diag,
-    fssm_bvh_float_mode_requested, fssm_emit_counters, fssm_force_bvh_stub_enabled,
-    normalize_spv_err_for_dedup, parse_bvh_float_mode, parse_force_bvh_stub,
-    resolve_bvh_float_mode,
+    fssm_bvh_float_mode_requested, fssm_bvh_telemetry_enabled, fssm_emit_counters,
+    fssm_force_bvh_stub_enabled, normalize_spv_err_for_dedup, parse_bvh_float_mode,
+    parse_force_bvh_stub, resolve_bvh_float_mode,
 };
 pub use isa_patch::detect_wave64;
 #[cfg(test)]
@@ -127,7 +127,7 @@ use isa_patch::{
 };
 use root_layout::{
     build_root_layout_and_bindings, build_root_layout_and_bindings_with_scratch,
-    root_block_with_sampler_table,
+    root_block_with_bvh_telemetry, root_block_with_sampler_table,
 };
 #[cfg(test)]
 use stage_io::derive_stage_inputs_with_hw_vgprs;
@@ -720,16 +720,32 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             let use_bvh_software_guest_va = root_sig.is_some()
                 && !options.force_bvh_stub
                 && (options.fssm_bvh_software_guest_va || !fssm_force_bvh_stub_enabled());
+            let want_bvh_telemetry = use_bvh_software_guest_va
+                && options.bvh_telemetry
+                && diag::program_needs_bvh_stub(&program);
+            let (compute_root_block, bvh_telemetry) = if want_bvh_telemetry {
+                let (aug_block, telem_field) = root_block_with_bvh_telemetry(&root_block)?;
+                (
+                    aug_block,
+                    BvhTelemetry::CountersAt {
+                        field: telem_field,
+                        lo_dword: 0,
+                    },
+                )
+            } else {
+                (root_block, BvhTelemetry::Off)
+            };
             let (mut module, mode, strict_err) = emit_compute_with_fallback(
                 &program,
                 &io,
-                &root_block,
+                &compute_root_block,
                 &bindings,
                 meta.local_size,
                 lds_bytes,
                 &static_sampler_sites,
                 use_bvh_software_guest_va,
                 options.bvh_float_mode,
+                bvh_telemetry,
             )
             .map_err(|e| {
                 let probe_ctx = FssmComputeW64EmitCtx {

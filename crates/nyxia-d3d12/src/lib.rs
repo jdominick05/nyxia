@@ -112,12 +112,15 @@ pub use renderdoc::{
     register_renderdoc_vulkan_target,
 };
 pub use rt_control::{
-    DEFAULT_RT_TIMESTAMP_RING_SLOTS, DIAG_PSB_UMA_MODE_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV,
-    RT_DENY_PSO_ENV, RT_STAGE_ENV, RT_TIMESTAMP_TOP_PSOS_LIMIT, RT_TIMESTAMPS_ENV, RtControlConfig,
-    RtControlState, RtGateDecision, RtGateSkipReason, RtPassKind, RtStage, RtTimestampCollector,
-    RtTimestampDispatchTag, RtTimestampPsoStats, RtTimestampsSnapshot, begin_rt_timestamps_session,
-    env_diag_psb_uma_mode, parse_diag_psb_uma_mode, rt_timestamps_env_enabled,
-    snapshot_global_rt_timestamps,
+    BVH_TELEMETRY_BINDING_DWORDS, BVH_TELEMETRY_BUFFER_BYTES, BVH_TELEMETRY_COUNTER_COUNT,
+    BvhTelemetryBuffer, BvhTelemetrySnapshot, DEFAULT_RT_TIMESTAMP_RING_SLOTS,
+    DIAG_PSB_UMA_MODE_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV, RT_BVH_TELEMETRY_ENV, RT_DENY_PSO_ENV,
+    RT_STAGE_ENV, RT_TIMESTAMP_TOP_PSOS_LIMIT, RT_TIMESTAMPS_ENV, RtControlConfig, RtControlState,
+    RtGateDecision, RtGateSkipReason, RtPassKind, RtStage, RtTimestampCollector,
+    RtTimestampDispatchTag, RtTimestampPsoStats, RtTimestampsSnapshot, begin_bvh_telemetry_session,
+    begin_rt_timestamps_session, env_diag_psb_uma_mode, parse_diag_psb_uma_mode,
+    parse_rt_bvh_telemetry_enabled, rt_bvh_telemetry_env_enabled, rt_timestamps_env_enabled,
+    snapshot_global_bvh_telemetry, snapshot_global_rt_timestamps,
 };
 pub use session_host::{ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats};
 pub use shader::{

@@ -360,6 +360,10 @@ pub(crate) struct FrameInspectReport {
     pub(crate) buffer_samples: Vec<BufferSampleReport>,
     /// Opt-in internal RT GPU timestamp summary when `NYXIA_RT_TIMESTAMPS=1` is active.
     pub(crate) rt_timestamps: Option<crate::rt_control::RtTimestampsSnapshot>,
+    /// Opt-in cumulative software BVH telemetry counters since device creation when
+    /// `NYXIA_RT_BVH_TELEMETRY=1` is active (`#1019`). Counters are `u32` device-scope atomics
+    /// and may wrap on very long runs.
+    pub(crate) bvh_telemetry: Option<crate::rt_control::BvhTelemetrySnapshot>,
 }
 
 fn push_json_escaped(out: &mut String, s: &str) {
@@ -1047,8 +1051,9 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
     if !report.buffer_samples.is_empty() {
         out.push_str("\n  ");
     }
+    out.push(']');
     if let Some(ref rt_ts) = report.rt_timestamps {
-        out.push_str("],\n  \"rt_timestamps\": {");
+        out.push_str(",\n  \"rt_timestamps\": {");
         let _ = write!(out, "\"builder_dispatches\":{},", rt_ts.builder_dispatches);
         out.push_str("\"builder_gpu_ms_total\":");
         push_json_f64(&mut out, rt_ts.builder_gpu_ms_total);
@@ -1092,9 +1097,22 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
             push_json_f64(&mut out, p.gpu_ms_max);
             out.push('}');
         }
-        out.push_str("]}\n}\n");
-    } else {
-        out.push_str("]\n}\n");
+        out.push_str("]}");
     }
+    if let Some(ref bvh_telem) = report.bvh_telemetry {
+        out.push_str(",\n  \"bvh_telemetry\": {");
+        let _ = write!(
+            out,
+            "\"box16_tests\":{},\"box32_tests\":{},\"tri_tests\":{},\"tri_hits\":{},\"box_hits\":{},\"invalid_nodes\":{}",
+            bvh_telem.box16_tests,
+            bvh_telem.box32_tests,
+            bvh_telem.tri_tests,
+            bvh_telem.tri_hits,
+            bvh_telem.box_hits,
+            bvh_telem.invalid_nodes
+        );
+        out.push('}');
+    }
+    out.push_str("\n}\n");
     out
 }

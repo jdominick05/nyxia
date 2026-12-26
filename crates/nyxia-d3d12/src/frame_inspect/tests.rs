@@ -623,6 +623,7 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
         descriptor_slot_samples: Vec::new(),
         buffer_samples: Vec::new(),
         rt_timestamps: None,
+        bvh_telemetry: None,
     };
     let json = serialize_report_json(&report);
     assert!(json.contains("\"pso_draws\":[]"));
@@ -2322,6 +2323,7 @@ fn guarded_psb_skip_event_json_and_table_buffer_scan_are_redacted_and_bounded() 
         descriptor_slot_samples: Vec::new(),
         buffer_samples: Vec::new(),
         rt_timestamps: None,
+        bvh_telemetry: None,
     };
     let json = serialize_report_json(&report);
     assert!(json.contains("\"schema_version\": 1"));
@@ -3106,6 +3108,7 @@ fn report_with(
         descriptor_slot_samples: Vec::new(),
         buffer_samples: Vec::new(),
         rt_timestamps: None,
+        bvh_telemetry: None,
     }
 }
 
@@ -5165,6 +5168,7 @@ fn compute_pso_hash_emitted_on_dispatch_and_indirect_and_omitted_when_absent_or_
         descriptor_slot_samples: Vec::new(),
         buffer_samples: Vec::new(),
         rt_timestamps: None,
+        bvh_telemetry: None,
     };
     let json = serialize_report_json(&report);
     assert!(json.contains("\"schema_version\": 1"));
@@ -5610,4 +5614,61 @@ fn compute_boundary_injection_restores_unordered_access_and_binds_pass_ordinals(
     );
     let _ = std::fs::remove_dir_all(&dir);
     registries().clear_host(hkey);
+}
+
+#[test]
+fn frame_inspect_bvh_telemetry_json_serialization() {
+    let make_report = |rt_timestamps, bvh_telemetry| FrameInspectReport {
+        start_frame: 0,
+        end_frame: 1,
+        truncated: false,
+        bytes_used: 0,
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets_limit: 0,
+        png_exports_written: 0,
+        skip_deltas: SkipCounterDeltas::default(),
+        skip_events: Vec::new(),
+        passes: Vec::new(),
+        graph: Vec::new(),
+        targets: Vec::new(),
+        pass_boundary_samples: Vec::new(),
+        descriptor_slot_samples: Vec::new(),
+        buffer_samples: Vec::new(),
+        rt_timestamps,
+        bvh_telemetry,
+    };
+
+    let json_none = serialize_report_json(&make_report(None, None));
+    assert!(json_none.contains("\"schema_version\": 1"));
+    assert!(!json_none.contains("\"rt_timestamps\""));
+    assert!(!json_none.contains("\"bvh_telemetry\""));
+    assert!(json_none.contains("\"buffer_samples\": [\n  ]\n}\n") || json_none.ends_with("]\n}\n"));
+
+    let bvh = crate::rt_control::BvhTelemetrySnapshot {
+        box16_tests: 10,
+        box32_tests: 20,
+        tri_tests: 30,
+        tri_hits: 4,
+        box_hits: 15,
+        invalid_nodes: 1,
+        reserved0: 0,
+        reserved1: 0,
+    };
+    let json_bvh_only = serialize_report_json(&make_report(None, Some(bvh)));
+    assert!(!json_bvh_only.contains("\"rt_timestamps\""));
+    assert!(json_bvh_only.contains(
+        "\"bvh_telemetry\": {\"box16_tests\":10,\"box32_tests\":20,\"tri_tests\":30,\"tri_hits\":4,\"box_hits\":15,\"invalid_nodes\":1}"
+    ));
+    assert!(json_bvh_only.ends_with("}\n}\n"));
+
+    let json_both = serialize_report_json(&make_report(
+        Some(crate::rt_control::RtTimestampsSnapshot::default()),
+        Some(bvh),
+    ));
+    assert!(json_both.contains("\"rt_timestamps\": {"));
+    assert!(json_both.contains("]},\n  \"bvh_telemetry\": {"));
+    assert!(json_both.contains(
+        "\"bvh_telemetry\": {\"box16_tests\":10,\"box32_tests\":20,\"tri_tests\":30,\"tri_hits\":4,\"box_hits\":15,\"invalid_nodes\":1}"
+    ));
+    assert!(json_both.ends_with("}\n}\n"));
 }

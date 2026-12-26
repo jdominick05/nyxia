@@ -1322,6 +1322,42 @@ impl Recording {
         Ok(())
     }
 
+    /// Inject the 64-bit counter-buffer BDA into the trailing 2-dword `#1019` `BvhTelemetry`
+    /// root-constant slot for compute PSOs compiled with `BvhTelemetry::CountersAt`.
+    ///
+    /// Any compile-time vs dispatch-time mismatch or missing/unallocated buffer fails safe to
+    /// writing BDA `0` (`[0, 0]`), which upstream Gantry treats as a strict no-op.
+    pub(in crate::cmdlist) fn bind_bvh_telemetry_for_compute(
+        &mut self,
+        rt_control: &crate::rt_control::RtControlState,
+        bvh_telemetry: Option<&Arc<crate::rt_control::BvhTelemetryBuffer>>,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+    ) {
+        let Some(telem_param) = self.compute_pso_bvh_telemetry_root_param else {
+            return;
+        };
+        let bda = if rt_control.bvh_telemetry_enabled() {
+            bvh_telemetry
+                .and_then(|buf| buf.ensure_bda(true))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let dwords = [bda as u32, (bda >> 32) as u32];
+        match host.set_root_constants(cmd, RootConstants::new(telem_param, &dwords)) {
+            Ok(()) => {
+                self.push_replay_op(ReplayOp::SetRootConstants {
+                    parameter: telem_param,
+                    data: dwords.to_vec(),
+                });
+            }
+            Err(e) => {
+                self.record_err_for("BindBvhTelemetryRootConstants", Err(e));
+            }
+        }
+    }
+
     /// Bind the variant of the current graphics PSO for the effective topology.
     ///
     /// Returns `false` when deferred host materialization failed (the error is latched and the
@@ -1463,6 +1499,7 @@ impl Recording {
             self.compute_pso_uses_bvh_software_traversal = false;
             self.compute_pso_shader_digest = None;
             self.compute_pso_va_table_root_param = None;
+            self.compute_pso_bvh_telemetry_root_param = None;
             self.bound_va_table_state = None;
             self.compute_pso_uses_unguarded_psb_bitcast = false;
             self.compute_pso_uses_guarded_mutating_psb_bitcast = false;
@@ -1486,6 +1523,7 @@ impl Recording {
                 self.compute_pso_uses_bvh_software_traversal = false;
                 self.compute_pso_shader_digest = None;
                 self.compute_pso_va_table_root_param = None;
+                self.compute_pso_bvh_telemetry_root_param = None;
                 self.bound_va_table_state = None;
                 self.compute_pso_uses_unguarded_psb_bitcast = false;
                 self.compute_pso_uses_guarded_mutating_psb_bitcast = false;

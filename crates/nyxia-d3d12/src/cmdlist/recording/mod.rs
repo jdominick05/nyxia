@@ -1096,6 +1096,9 @@ pub(super) struct Recording {
     /// Appended private root-parameter index carrying the 8-dword `VaTableHeader` push-constant
     /// payload when `compute_pso_uses_va_translated_bda` is `true`.
     pub(super) compute_pso_va_table_root_param: Option<u32>,
+    /// Appended private root-parameter index carrying the 2-dword `#1019` software BVH telemetry
+    /// counter BDA (`[lo, hi]`) when compiled with `BvhTelemetry::CountersAt`.
+    pub(super) compute_pso_bvh_telemetry_root_param: Option<u32>,
     /// Opt-in internal RT timestamp slots recorded on this command list awaiting queue submission
     /// (drained into `InFlight` on submit, or released back to `Free` on unsubmitted `Reset`/`Drop`).
     pub(super) recorded_rt_timestamps: Vec<crate::rt_control::RecordedRtTimestamp>,

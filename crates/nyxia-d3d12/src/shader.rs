@@ -984,6 +984,12 @@ pub struct ShaderCompileOptions {
     /// [`gfx10_spv::spirv::BvhFloatMode::NativeFloatPreserve`] must gate it on
     /// `HostGpu::features().shader_signed_zero_inf_nan_preserve_float32 == true`.
     pub bvh_float_mode: gfx10_spv::spirv::BvhFloatMode,
+    /// Opt-in software BVH intersection telemetry (`BvhTelemetry::CountersAt`,
+    /// `NYXIA_RT_BVH_TELEMETRY=1`, `#1019`).
+    ///
+    /// Normalized to `false` for non-compute, unrooted, stub-forced, and non-BVH shaders so
+    /// default cache keys never churn and default SPIR-V remains byte-identical.
+    pub bvh_telemetry: bool,
 }
 
 /// Compiled SPIR-V 1.6 words paired with optional required subgroup size,
@@ -1969,15 +1975,26 @@ impl ShaderCache {
         } else {
             gfx10_spv::spirv::BvhFloatMode::CheckedPortable
         };
+        let norm_bvh_telemetry =
+            compute_with_rs && !effective_force_bvh_stub && options.bvh_telemetry;
         let is_dxbc = bytes[..4] == crate::dxbc::DXBC_MAGIC;
         let would_salt_bvh = is_dxbc
             && (effective_force_bvh_stub
-                || norm_bvh_float_mode == gfx10_spv::spirv::BvhFloatMode::NativeFloatPreserve);
-        let (effective_force_bvh_stub, norm_bvh_float_mode) =
+                || norm_bvh_float_mode == gfx10_spv::spirv::BvhFloatMode::NativeFloatPreserve
+                || norm_bvh_telemetry);
+        let (effective_force_bvh_stub, norm_bvh_float_mode, norm_bvh_telemetry) =
             if would_salt_bvh && !crate::dxbc::dxbc_compute_may_use_bvh(bytes, expected_stage) {
-                (false, gfx10_spv::spirv::BvhFloatMode::CheckedPortable)
+                (
+                    false,
+                    gfx10_spv::spirv::BvhFloatMode::CheckedPortable,
+                    false,
+                )
             } else {
-                (effective_force_bvh_stub, norm_bvh_float_mode)
+                (
+                    effective_force_bvh_stub,
+                    norm_bvh_float_mode,
+                    norm_bvh_telemetry,
+                )
             };
         let norm_options = ShaderCompileOptions {
             force_sampler_table: norm_force,
@@ -1988,6 +2005,7 @@ impl ShaderCache {
                 && options.fssm_bvh_software_guest_va,
             force_bvh_stub: effective_force_bvh_stub,
             bvh_float_mode: norm_bvh_float_mode,
+            bvh_telemetry: norm_bvh_telemetry,
         };
         let mut hasher = blake3::Hasher::new();
         hasher.update(bytes);
@@ -2020,6 +2038,9 @@ impl ShaderCache {
                 == gfx10_spv::spirv::BvhFloatMode::NativeFloatPreserve
             {
                 hasher.update(b"NYXIBVH\0NATF\x01");
+            }
+            if norm_options.bvh_telemetry {
+                hasher.update(b"NYXIBVH\0TELEM\x01");
             }
         }
         let digest: [u8; 32] = *hasher.finalize().as_bytes();
@@ -3024,5 +3045,48 @@ mod tests {
             BvhFloatMode::NativeFloatPreserve
         );
         assert!(norm_bad_stub.force_bvh_stub);
+
+        // 5. `bvh_telemetry` salts BVH/BVH64 compute keys distinctly while keeping non-BVH and
+        //    stub-forced keys unchanged.
+        let opts_telem = ShaderCompileOptions {
+            bvh_telemetry: true,
+            ..ShaderCompileOptions::default()
+        };
+        let opts_telem_stub = ShaderCompileOptions {
+            bvh_telemetry: true,
+            force_bvh_stub: true,
+            ..ShaderCompileOptions::default()
+        };
+        let (k_nb_telem, norm_nb_telem) =
+            ShaderCache::make_cache_key(&non_bvh_cs, ShaderStage::Compute, Some(&rs), opts_telem);
+        assert_eq!(k_nb_telem, expected_hash(&non_bvh_cs, None));
+        assert!(!norm_nb_telem.bvh_telemetry);
+        for bvh_blob in [&bvh_cs, &bvh64_cs] {
+            let (k_def, _) = ShaderCache::make_cache_key(
+                bvh_blob,
+                ShaderStage::Compute,
+                Some(&rs),
+                opts_default,
+            );
+            let (k_telem, norm_telem) =
+                ShaderCache::make_cache_key(bvh_blob, ShaderStage::Compute, Some(&rs), opts_telem);
+            let (k_telem_stub, norm_telem_stub) = ShaderCache::make_cache_key(
+                bvh_blob,
+                ShaderStage::Compute,
+                Some(&rs),
+                opts_telem_stub,
+            );
+            assert_eq!(
+                k_telem,
+                expected_hash(bvh_blob, Some(b"NYXIBVH\0TELEM\x01"))
+            );
+            assert_ne!(k_telem, k_def);
+            assert!(norm_telem.bvh_telemetry);
+            assert_eq!(
+                k_telem_stub,
+                expected_hash(bvh_blob, Some(b"NYXIBVH\0STUB\x01"))
+            );
+            assert!(!norm_telem_stub.bvh_telemetry);
+        }
     }
 }

@@ -1,18 +1,25 @@
 //! Incremental RT bringup stage gating, PSO allow/deny filtering, and opt-in internal per-pass
 //! GPU timestamp ring (`#937`).
 
+mod bvh_telemetry;
 mod config;
 mod timestamps;
 
 #[cfg(test)]
 mod tests;
 
+pub use bvh_telemetry::{
+    BVH_TELEMETRY_BINDING_DWORDS, BVH_TELEMETRY_BUFFER_BYTES, BVH_TELEMETRY_COUNTER_COUNT,
+    BvhTelemetryBuffer, BvhTelemetrySnapshot, begin_bvh_telemetry_session,
+    snapshot_global_bvh_telemetry,
+};
 pub use config::{
-    DIAG_PSB_UMA_MODE_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV, RT_DENY_PSO_ENV, RT_STAGE_ENV,
-    RT_TIMESTAMPS_ENV, RtControlConfig, RtControlState, RtGateDecision, RtGateSkipReason,
-    RtPassKind, RtStage, digest_matches_hex_prefix, env_diag_psb_uma_mode, env_rt_control_config,
-    format_pso_hash_prefix, parse_diag_psb_uma_mode, parse_pso_hex_prefix_list, parse_rt_stage,
-    parse_rt_timestamps_enabled, rt_timestamps_env_enabled,
+    DIAG_PSB_UMA_MODE_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV, RT_BVH_TELEMETRY_ENV, RT_DENY_PSO_ENV,
+    RT_STAGE_ENV, RT_TIMESTAMPS_ENV, RtControlConfig, RtControlState, RtGateDecision,
+    RtGateSkipReason, RtPassKind, RtStage, digest_matches_hex_prefix, env_diag_psb_uma_mode,
+    env_rt_control_config, format_pso_hash_prefix, parse_diag_psb_uma_mode,
+    parse_pso_hex_prefix_list, parse_rt_bvh_telemetry_enabled, parse_rt_stage,
+    parse_rt_timestamps_enabled, rt_bvh_telemetry_env_enabled, rt_timestamps_env_enabled,
 };
 pub(crate) use timestamps::{
     AcquiredRtTimestampSlot, RecordedRtTimestamp, RtTimestampCaptureGuard,
