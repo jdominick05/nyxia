@@ -888,11 +888,11 @@ mod tests {
     };
     use crate::resource::{
         ActiveHostImportRegistry, DEFAULT_PENDING_TILED_BUDGET_BYTES, DeferredTextureReaper,
-        GuestVaSync, PARALLEL_TEXTURE_PREPARE_MAX_WORKERS, PARALLEL_TEXTURE_PREPARE_MIN_BYTES,
-        PARALLEL_TEXTURE_PREPARE_MIN_COUNT, ResourceHandle, RetiredTexture, UploadTracker,
-        XboxTextureGuestBacking, compute_xbox_texture_layout, new_resource_with_guest_va_sync,
-        new_resource_with_xbox_texture_backing, parallel_texture_prepare_workers,
-        parse_upload_pending_budget_bytes,
+        GuestVaSync, LINEAR_COLD_STREAK_THRESHOLD, PARALLEL_TEXTURE_PREPARE_MAX_WORKERS,
+        PARALLEL_TEXTURE_PREPARE_MIN_BYTES, PARALLEL_TEXTURE_PREPARE_MIN_COUNT, ResourceHandle,
+        RetiredTexture, UploadTracker, XboxTextureGuestBacking, compute_xbox_texture_layout,
+        new_resource_with_guest_va_sync, new_resource_with_xbox_texture_backing,
+        parallel_texture_prepare_workers, parse_upload_pending_budget_bytes,
     };
     use crate::types::{
         D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
@@ -1692,6 +1692,167 @@ mod tests {
         tracker.flush_all_mapped().unwrap();
         assert!(!pb1.has_pending_unpopulated() && !pb2.has_pending_unpopulated());
         drop((p1, p2, pm));
+
+        // Combined hot + cold pending budget on a fresh tracker:
+        // hot gets priority, cold receives only the remainder, at most ONE oversized entry is
+        // admitted across hot+cold combined per submit, cold oversized runs when hot is empty,
+        // and cursors advance strictly by admitted count with zero starvation.
+        let tiled_layout = compute_xbox_texture_layout(&tiled_rd).unwrap();
+        let tiled_size = tiled_layout.total_size as u64;
+        let make_pending_on = |trk: &UploadTracker, fill: u8| {
+            let mut guest = vec![fill; tiled_layout.total_size];
+            let base = guest.as_mut_ptr() as usize;
+            let query = make_query_for_box(base, guest.len());
+            let tex_id = host
+                .create_texture(&TextureDesc::texture_2d(
+                    64,
+                    64,
+                    Format::R8G8B8A8Unorm,
+                    TextureUsage {
+                        copy_dest: true,
+                        sampled: true,
+                        ..TextureUsage::NONE
+                    },
+                ))
+                .unwrap();
+            let backing = Arc::new(XboxTextureGuestBacking::new_with_reaper(
+                base,
+                tiled_layout.clone(),
+                query,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                Format::R8G8B8A8Unorm,
+                tex_id,
+                GpuResourceState::Common,
+                Arc::clone(trk.staging_reaper()),
+            ));
+            backing.mark_pending_for_test(vec![0]);
+            let res = new_resource_with_xbox_texture_backing(
+                Arc::clone(&host_dyn),
+                ResourceHandle::Texture {
+                    id: tex_id,
+                    format: Format::R8G8B8A8Unorm,
+                },
+                tiled_rd,
+                D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                D3D12_HEAP_FLAG_NONE,
+                MemoryClass::Device,
+                base as u64,
+                trk,
+                Arc::clone(&backing),
+                Box::new(|| {}),
+            );
+            (res, backing, guest)
+        };
+
+        // 1) Hot priority with cold receiving only the remainder.
+        let budget_trk = UploadTracker::with_host_and_dirty_page_tracker(&host_dyn, None);
+        budget_trk.set_pending_budget_bytes(tiled_size * 4);
+        let (cr1, cb1, mut cg1) = make_pending_on(&budget_trk, 0);
+        let (cr2, cb2, mut cg2) = make_pending_on(&budget_trk, 0);
+        for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+            budget_trk.flush_all_mapped().unwrap();
+        }
+        assert!(cb1.has_pending_unpopulated() && cb2.has_pending_unpopulated());
+        cg1[0] = 0x11;
+        cg2[0] = 0x22;
+        let (hr1, hb1, _hg1) = make_pending_on(&budget_trk, 0x33);
+        budget_trk.set_pending_budget_bytes(tiled_size * 2);
+        budget_trk.flush_all_mapped().unwrap();
+        assert!(
+            !hb1.has_pending_unpopulated(),
+            "hot pending texture must be admitted first"
+        );
+        assert_eq!(
+            usize::from(cb1.has_pending_unpopulated()) + usize::from(cb2.has_pending_unpopulated()),
+            1,
+            "cold queue receives only the remaining budget (1 of 2 textures)"
+        );
+        // Next submit picks up the remaining cold texture.
+        budget_trk.flush_all_mapped().unwrap();
+        assert!(!cb1.has_pending_unpopulated() && !cb2.has_pending_unpopulated());
+        drop((cr1, cr2, hr1));
+
+        // 2) Full hot budget leaves cold waiting until next submit.
+        let (cr3, cb3, mut cg3) = make_pending_on(&budget_trk, 0);
+        budget_trk.set_pending_budget_bytes(tiled_size * 4);
+        for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+            budget_trk.flush_all_mapped().unwrap();
+        }
+        cg3[0] = 0x44;
+        let (hr2, hb2, _hg2) = make_pending_on(&budget_trk, 0x55);
+        let (hr3, hb3, _hg3) = make_pending_on(&budget_trk, 0x66);
+        budget_trk.set_pending_budget_bytes(tiled_size * 2);
+        budget_trk.flush_all_mapped().unwrap();
+        assert!(!hb2.has_pending_unpopulated() && !hb3.has_pending_unpopulated());
+        assert!(
+            cb3.has_pending_unpopulated(),
+            "cold must not spend beyond the shared budget when hot fills it"
+        );
+        budget_trk.flush_all_mapped().unwrap();
+        assert!(!cb3.has_pending_unpopulated());
+        drop((cr3, hr2, hr3));
+
+        // 3) Single oversized admission across hot + cold combined, and cold oversized when hot
+        // is empty.
+        let (oc1, ocb1, mut ocg1) = make_pending_on(&budget_trk, 0);
+        budget_trk.set_pending_budget_bytes(tiled_size * 4);
+        for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+            budget_trk.flush_all_mapped().unwrap();
+        }
+        ocg1[0] = 0x77;
+        let (oh1, ohb1, _ohg1) = make_pending_on(&budget_trk, 0x88);
+        budget_trk.set_pending_budget_bytes(1024); // smaller than 1 tiled texture
+        budget_trk.flush_all_mapped().unwrap();
+        assert!(
+            !ohb1.has_pending_unpopulated(),
+            "hot oversized entry admitted first"
+        );
+        assert!(
+            ocb1.has_pending_unpopulated(),
+            "at most one oversized entry may be admitted across hot+cold combined"
+        );
+        // Hot is now empty: cold oversized entry must be admitted for guaranteed forward progress.
+        budget_trk.flush_all_mapped().unwrap();
+        assert!(
+            !ocb1.has_pending_unpopulated(),
+            "cold oversized entry must be admitted when hot is empty"
+        );
+        drop((oc1, oh1));
+
+        // 4) Cursor no-starvation across successive submits with a hot blocker and a persistent
+        // zero cold entry.
+        let rr_trk = UploadTracker::with_host_and_dirty_page_tracker(&host_dyn, None);
+        rr_trk.set_pending_budget_bytes(tiled_size * 4);
+        let (sc0, scb0, _scg0) = make_pending_on(&rr_trk, 0);
+        let (sc1, scb1, mut scg1) = make_pending_on(&rr_trk, 0);
+        let (sc2, scb2, mut scg2) = make_pending_on(&rr_trk, 0);
+        for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+            rr_trk.flush_all_mapped().unwrap();
+        }
+        scg1[0] = 0x99;
+        scg2[0] = 0xAA;
+        let (sh0, shb0, _shg0) = make_pending_on(&rr_trk, 0xBB);
+        rr_trk.set_pending_budget_bytes(tiled_size);
+        // Submit 1: hot takes the full budget; cold cursor must NOT advance.
+        rr_trk.flush_all_mapped().unwrap();
+        assert!(!shb0.has_pending_unpopulated());
+        assert!(scb1.has_pending_unpopulated() && scb2.has_pending_unpopulated());
+        // Submit 2..=5: cold round-robin reaches every entry despite sc0 remaining unpopulated
+        // and the queue shrinking from 3 to 2 after sc1 flushes.
+        for _ in 0..4 {
+            rr_trk.flush_all_mapped().unwrap();
+        }
+        assert!(scb0.has_pending_unpopulated());
+        assert!(
+            !scb1.has_pending_unpopulated() && !scb2.has_pending_unpopulated(),
+            "cold round-robin cursor must advance strictly by admitted count without starvation"
+        );
+        drop((sc0, sc1, sc2, sh0));
+        assert_eq!(
+            budget_trk.prepare_pool_worker_count(),
+            0,
+            "pending budget flushes below parallel threshold must not spawn prepare workers"
+        );
     }
 
     #[repr(C, align(4096))]
@@ -2936,7 +3097,14 @@ mod tests {
                     .collect()
             };
 
+            assert_eq!(tracker.prepare_pool_worker_count(), 0);
             let pass1_skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+            let expected_bg = if worker_override > 1 {
+                worker_override - 1
+            } else {
+                0
+            };
+            assert_eq!(tracker.prepare_pool_worker_count(), expected_bg);
             let pass1_submits = host.submits.load(Ordering::Acquire);
             let pass1_copies = normalize(host.take_recorded_tex_copies());
 
@@ -2953,6 +3121,11 @@ mod tests {
             // Retry must upload all 4 mutated/newly-populated textures cleanly in deterministic order.
             let retry_skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
             let retry_copies = normalize(host.take_recorded_tex_copies());
+            assert_eq!(
+                tracker.prepare_pool_worker_count(),
+                expected_bg,
+                "repeated flushes reuse the persistent prepare pool without spawning extra threads"
+            );
 
             // Follow-up clean pass performs ZERO detiles across all mapped textures.
             let detiles_before_clean: usize = backings.iter().map(|b| b.detile_count()).sum();
