@@ -112,12 +112,15 @@ pub use renderdoc::{
     register_renderdoc_vulkan_target,
 };
 pub use rt_control::{
-    DEFAULT_RT_TIMESTAMP_RING_SLOTS, DIAG_PSB_UMA_MODE_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV,
-    RT_DENY_PSO_ENV, RT_STAGE_ENV, RT_TIMESTAMP_TOP_PSOS_LIMIT, RT_TIMESTAMPS_ENV, RtControlConfig,
-    RtControlState, RtGateDecision, RtGateSkipReason, RtPassKind, RtStage, RtTimestampCollector,
-    RtTimestampDispatchTag, RtTimestampPsoStats, RtTimestampsSnapshot, begin_rt_timestamps_session,
-    env_diag_psb_uma_mode, parse_diag_psb_uma_mode, rt_timestamps_env_enabled,
-    snapshot_global_rt_timestamps,
+    BvhValidationSnapshot, DEFAULT_RT_TIMESTAMP_RING_SLOTS, DIAG_PSB_UMA_MODE_ENV, DiagPsbUmaMode,
+    RT_ALLOW_PSO_ENV, RT_DENY_PSO_ENV, RT_DIAG_VALIDATE_ENV, RT_STAGE_ENV,
+    RT_TIMESTAMP_TOP_PSOS_LIMIT, RT_TIMESTAMPS_ENV, RtControlConfig, RtControlState,
+    RtGateDecision, RtGateSkipReason, RtPassKind, RtStage, RtTimestampCollector,
+    RtTimestampDispatchTag, RtTimestampPsoStats, RtTimestampsSnapshot,
+    begin_bvh_validation_session, begin_rt_timestamps_session, env_diag_psb_uma_mode,
+    parse_diag_psb_uma_mode, parse_rt_diag_validate_enabled, rt_diag_validate_env_enabled,
+    rt_timestamps_env_enabled, snapshot_global_bvh_validation, snapshot_global_rt_timestamps,
+    validate_bvh_subrange,
 };
 pub use session_host::{ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats};
 pub use shader::{

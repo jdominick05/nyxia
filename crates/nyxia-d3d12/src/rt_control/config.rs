@@ -3,7 +3,7 @@
 //! (`NYXIA_RT_TIMESTAMPS`).
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Environment variable selecting the incremental RT bringup stage (`0`/`off`, `1`/`builders`,
 /// `all`/`4`, or unset). Unrecognized non-empty values fail closed to [`RtStage::Off`].
@@ -19,6 +19,10 @@ pub const RT_DENY_PSO_ENV: &str = "NYXIA_RT_DENY_PSO";
 
 /// Environment variable enabling internal per-pass RT GPU timestamp queries (`1`/`true`/`on`).
 pub const RT_TIMESTAMPS_ENV: &str = "NYXIA_RT_TIMESTAMPS";
+
+/// Environment variable enabling opt-in bounded BVH shadow-subrange validation readbacks
+/// (`1`/`true`/`yes`/`on`; default `false`, `#1016`).
+pub const RT_DIAG_VALIDATE_ENV: &str = "NYXIA_RT_DIAG_VALIDATE";
 
 /// Environment variable selecting the opt-in safe PSB-UMA diagnostic execution mode (`#1009`, `#1015`).
 ///
@@ -300,7 +304,17 @@ pub fn parse_rt_timestamps_enabled(raw: Option<&str>) -> bool {
     matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
-/// Immutable diagnostic control configuration for incremental RT bringup (`#937`).
+/// Parse `NYXIA_RT_DIAG_VALIDATE` (`1`/`true`/`yes`/`on` enables; default `false`, fails closed on
+/// unrecognized values).
+#[must_use]
+pub fn parse_rt_diag_validate_enabled(raw: Option<&str>) -> bool {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+/// Immutable diagnostic control configuration for incremental RT bringup (`#937`, `#1016`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RtControlConfig {
     /// Active stage gate (`All` by default).
@@ -312,6 +326,8 @@ pub struct RtControlConfig {
     pub deny_pso: Vec<String>,
     /// Whether opt-in internal per-pass RT GPU timestamp queries are enabled.
     pub timestamps_enabled: bool,
+    /// Whether opt-in bounded BVH shadow-subrange validation readbacks are enabled (`#1016`).
+    pub diag_validate_enabled: bool,
 }
 
 impl RtControlConfig {
@@ -323,11 +339,14 @@ impl RtControlConfig {
         let deny_pso =
             parse_pso_hex_prefix_list(lookup(RT_DENY_PSO_ENV).as_deref()).unwrap_or_default();
         let timestamps_enabled = parse_rt_timestamps_enabled(lookup(RT_TIMESTAMPS_ENV).as_deref());
+        let diag_validate_enabled =
+            parse_rt_diag_validate_enabled(lookup(RT_DIAG_VALIDATE_ENV).as_deref());
         Self {
             stage,
             allow_pso,
             deny_pso,
             timestamps_enabled,
+            diag_validate_enabled,
         }
     }
 
@@ -416,13 +435,22 @@ pub fn rt_timestamps_env_enabled() -> bool {
     env_rt_control_config().timestamps_enabled
 }
 
+/// Whether `NYXIA_RT_DIAG_VALIDATE` is enabled in the process environment.
+#[inline]
+#[must_use]
+pub fn rt_diag_validate_env_enabled() -> bool {
+    env_rt_control_config().diag_validate_enabled
+}
+
 /// Device-scoped RT diagnostic control holder supporting lock-free hot-path checks and
 /// race-free per-device test overrides (`DeviceState::set_rt_control`).
 pub struct RtControlState {
     fast_gate_active: AtomicBool,
     timestamps_enabled: AtomicBool,
+    diag_validate_enabled: AtomicBool,
     diag_psb_uma_mode: AtomicU8,
     config: RwLock<Arc<RtControlConfig>>,
+    bvh_validation: Mutex<super::bvh_validate::BvhValidationSnapshot>,
 }
 
 impl RtControlState {
@@ -443,8 +471,10 @@ impl RtControlState {
         Self {
             fast_gate_active: AtomicBool::new(cfg.is_gate_active()),
             timestamps_enabled: AtomicBool::new(cfg.timestamps_enabled),
+            diag_validate_enabled: AtomicBool::new(cfg.diag_validate_enabled),
             diag_psb_uma_mode: AtomicU8::new(diag_mode as u8),
             config: RwLock::new(cfg),
+            bvh_validation: Mutex::new(super::bvh_validate::BvhValidationSnapshot::default()),
         }
     }
 
@@ -461,14 +491,54 @@ impl RtControlState {
         DiagPsbUmaMode::from_u8(self.diag_psb_uma_mode.load(Ordering::Acquire))
     }
 
+    /// Override the opt-in BVH shadow-subrange validator toggle on this device/command-list state
+    /// without mutating process environment variables.
+    pub fn set_diag_validate_enabled(&self, enabled: bool) {
+        self.diag_validate_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Single lock-free atomic fast check: `false` when `NYXIA_RT_DIAG_VALIDATE` is disabled.
+    #[inline]
+    #[must_use]
+    pub fn diag_validate_enabled(&self) -> bool {
+        self.diag_validate_enabled.load(Ordering::Acquire)
+    }
+
+    /// Merge a BVH validation delta into this device state and the process-global accumulator.
+    pub fn record_bvh_validation(&self, delta: &super::bvh_validate::BvhValidationSnapshot) {
+        if delta.is_empty() {
+            return;
+        }
+        {
+            let mut accum = self
+                .bvh_validation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            accum.merge(delta);
+        }
+        super::bvh_validate::record_global_bvh_validation(delta);
+    }
+
+    /// Snapshot the accumulated [`super::bvh_validate::BvhValidationSnapshot`] on this device.
+    #[must_use]
+    pub fn bvh_validation_snapshot(&self) -> super::bvh_validate::BvhValidationSnapshot {
+        *self
+            .bvh_validation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Replace the active configuration on this device/command-list state without mutating
     /// process environment variables.
     pub fn set_config(&self, cfg: RtControlConfig) {
         let gate_active = cfg.is_gate_active();
         let ts_enabled = cfg.timestamps_enabled;
+        let validate_enabled = cfg.diag_validate_enabled;
         *self.config.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(cfg);
         self.fast_gate_active.store(gate_active, Ordering::Release);
         self.timestamps_enabled.store(ts_enabled, Ordering::Release);
+        self.diag_validate_enabled
+            .store(validate_enabled, Ordering::Release);
     }
 
     /// Snapshot the current [`RtControlConfig`].

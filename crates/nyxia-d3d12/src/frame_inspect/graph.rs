@@ -360,6 +360,9 @@ pub(crate) struct FrameInspectReport {
     pub(crate) buffer_samples: Vec<BufferSampleReport>,
     /// Opt-in internal RT GPU timestamp summary when `NYXIA_RT_TIMESTAMPS=1` is active.
     pub(crate) rt_timestamps: Option<crate::rt_control::RtTimestampsSnapshot>,
+    /// Opt-in bounded BVH shadow-subrange validation summary when `NYXIA_RT_DIAG_VALIDATE=1` is
+    /// active (`#1016`).
+    pub(crate) bvh_validation: Option<crate::rt_control::BvhValidationSnapshot>,
 }
 
 fn push_json_escaped(out: &mut String, s: &str) {
@@ -1047,8 +1050,9 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
     if !report.buffer_samples.is_empty() {
         out.push_str("\n  ");
     }
+    out.push(']');
     if let Some(ref rt_ts) = report.rt_timestamps {
-        out.push_str("],\n  \"rt_timestamps\": {");
+        out.push_str(",\n  \"rt_timestamps\": {");
         let _ = write!(out, "\"builder_dispatches\":{},", rt_ts.builder_dispatches);
         out.push_str("\"builder_gpu_ms_total\":");
         push_json_f64(&mut out, rt_ts.builder_gpu_ms_total);
@@ -1092,9 +1096,24 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
             push_json_f64(&mut out, p.gpu_ms_max);
             out.push('}');
         }
-        out.push_str("]}\n}\n");
-    } else {
-        out.push_str("]\n}\n");
+        out.push_str("]}");
     }
+    if let Some(ref bvh_val) = report.bvh_validation {
+        let _ = write!(
+            out,
+            ",\n  \"bvh_validation\": {{\"subranges_checked\":{},\"subranges_unchecked\":{},\"mutated_bytes\":{},\"populated_granules\":{},\"nonzero_after_bytes\":{},\"box16_child_ptrs\":{},\"box32_child_ptrs\":{},\"tri_child_ptrs\":{},\"valid_child_ptrs\":{},\"invalid_child_ptrs\":{}}}",
+            bvh_val.subranges_checked,
+            bvh_val.subranges_unchecked,
+            bvh_val.mutated_bytes,
+            bvh_val.populated_granules,
+            bvh_val.nonzero_after_bytes,
+            bvh_val.box16_child_ptrs,
+            bvh_val.box32_child_ptrs,
+            bvh_val.tri_child_ptrs,
+            bvh_val.valid_child_ptrs,
+            bvh_val.invalid_child_ptrs,
+        );
+    }
+    out.push_str("\n}\n");
     out
 }

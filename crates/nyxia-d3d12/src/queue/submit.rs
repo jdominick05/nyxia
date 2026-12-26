@@ -402,6 +402,46 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         let any_diag_psb_uma_admitted = validated_lists
             .iter()
             .any(|cl| cl.state.has_diag_psb_uma_admitted());
+        // Opt-in BVH shadow-subrange validator (`#1016`): strictly zero staging allocations,
+        // zero `copy_buffer` calls, and zero fence waits when `NYXIA_RT_DIAG_VALIDATE` is off.
+        struct PendingBvhValidateTarget {
+            rt_control: Arc<crate::rt_control::RtControlState>,
+            subranges: Vec<crate::cmdlist::MutatingShadowSubrange>,
+            before_reads: Vec<Option<Vec<u8>>>,
+        }
+        let mut bvh_validate_targets: Vec<PendingBvhValidateTarget> = Vec::new();
+        if any_diag_psb_uma_admitted {
+            let mut seen_owners: Vec<usize> = Vec::new();
+            for cl in &validated_lists {
+                if !cl.state.has_diag_psb_uma_admitted()
+                    || !cl.state.rt_control.diag_validate_enabled()
+                {
+                    continue;
+                }
+                let Some(sa) = cl.state.shadow_arena() else {
+                    continue;
+                };
+                if !sa.has_any() {
+                    continue;
+                }
+                let key = Arc::as_ptr(sa) as usize;
+                if seen_owners.contains(&key) {
+                    continue;
+                }
+                seen_owners.push(key);
+                let subranges = sa.recorded_mutating_subranges();
+                if !subranges.is_empty() {
+                    let _ = obj.state.host.wait_idle();
+                    let before_reads =
+                        crate::rt_control::read_shadow_subranges(&*obj.state.host, &subranges);
+                    bvh_validate_targets.push(PendingBvhValidateTarget {
+                        rt_control: Arc::clone(&cl.state.rt_control),
+                        subranges,
+                        before_reads,
+                    });
+                }
+            }
+        }
         let needs_worker = !pending_bop_writes.is_empty()
             || !pending_uma_copies.is_empty()
             || !pending_query_resolves.is_empty();
@@ -593,6 +633,28 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     reaper.reap_completed();
                     obj.state.harvest_rt_timestamps();
                     obj.state.upload_tracker.reap_deferred(&*obj.state.host);
+                    if !bvh_validate_targets.is_empty() {
+                        let wait_ok = obj
+                            .state
+                            .host
+                            .wait_fence(reaper.fence(), ticket, None)
+                            .is_ok();
+                        for target in bvh_validate_targets {
+                            let after_reads = if wait_ok {
+                                crate::rt_control::read_shadow_subranges(
+                                    &*obj.state.host,
+                                    &target.subranges,
+                                )
+                            } else {
+                                vec![None; target.subranges.len()]
+                            };
+                            let _ = crate::rt_control::validate_and_record_subranges(
+                                &target.rt_control,
+                                &target.before_reads,
+                                &after_reads,
+                            );
+                        }
+                    }
                     crate::trace::record_completed_gpu_submission();
                     trace_queue_submit_ok(
                         QueueDiagOperation::ExecuteCommandLists,

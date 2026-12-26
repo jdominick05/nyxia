@@ -1,18 +1,27 @@
-//! Incremental RT bringup stage gating, PSO allow/deny filtering, and opt-in internal per-pass
-//! GPU timestamp ring (`#937`).
+//! Incremental RT bringup stage gating, PSO allow/deny filtering, opt-in internal per-pass
+//! GPU timestamp ring (`#937`), and opt-in bounded BVH shadow-subrange validator (`#1016`).
 
+mod bvh_validate;
 mod config;
 mod timestamps;
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use bvh_validate::{
+    BvhValidationCaptureGuard, read_shadow_subranges, validate_and_record_subranges,
+};
+pub use bvh_validate::{
+    BvhValidationSnapshot, begin_bvh_validation_session, snapshot_global_bvh_validation,
+    validate_bvh_subrange,
+};
 pub use config::{
-    DIAG_PSB_UMA_MODE_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV, RT_DENY_PSO_ENV, RT_STAGE_ENV,
-    RT_TIMESTAMPS_ENV, RtControlConfig, RtControlState, RtGateDecision, RtGateSkipReason,
-    RtPassKind, RtStage, digest_matches_hex_prefix, env_diag_psb_uma_mode, env_rt_control_config,
-    format_pso_hash_prefix, parse_diag_psb_uma_mode, parse_pso_hex_prefix_list, parse_rt_stage,
-    parse_rt_timestamps_enabled, rt_timestamps_env_enabled,
+    DIAG_PSB_UMA_MODE_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV, RT_DENY_PSO_ENV, RT_DIAG_VALIDATE_ENV,
+    RT_STAGE_ENV, RT_TIMESTAMPS_ENV, RtControlConfig, RtControlState, RtGateDecision,
+    RtGateSkipReason, RtPassKind, RtStage, digest_matches_hex_prefix, env_diag_psb_uma_mode,
+    env_rt_control_config, format_pso_hash_prefix, parse_diag_psb_uma_mode,
+    parse_pso_hex_prefix_list, parse_rt_diag_validate_enabled, parse_rt_stage,
+    parse_rt_timestamps_enabled, rt_diag_validate_env_enabled, rt_timestamps_env_enabled,
 };
 pub(crate) use timestamps::{
     AcquiredRtTimestampSlot, RecordedRtTimestamp, RtTimestampCaptureGuard,

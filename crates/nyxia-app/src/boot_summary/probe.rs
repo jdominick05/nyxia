@@ -14,7 +14,8 @@ use super::resources::{
     UploadFlushSummary,
 };
 use super::telemetry::{
-    PipelineCacheSummary, RtTimestampsSummary, ShaderCacheSummary, VkPipelineFeedbackSummary,
+    BvhValidationSummary, PipelineCacheSummary, RtTimestampsSummary, ShaderCacheSummary,
+    VkPipelineFeedbackSummary,
 };
 use super::timeline::{PhaseTimersSummary, TimeToFirst3dSummary};
 
@@ -136,6 +137,9 @@ pub(crate) struct BootProbeSummary {
     /// Opt-in internal per-pass RT GPU timestamp summary (`NYXIA_RT_TIMESTAMPS=1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rt_timestamps: Option<RtTimestampsSummary>,
+    /// Opt-in bounded BVH shadow-subrange validation summary (`NYXIA_RT_DIAG_VALIDATE=1`, `#1016`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bvh_validation: Option<BvhValidationSummary>,
     /// Opt-in per-present frame-time P50/P95/P99 split into streaming/warmup and steady-state
     /// intervals (`--probe-summary-json` runs only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +196,7 @@ impl BootProbeSummary {
             time_to_first_3d: None,
             phase_timers: None,
             rt_timestamps: None,
+            bvh_validation: None,
             frame_time_stats: None,
         }
     }
