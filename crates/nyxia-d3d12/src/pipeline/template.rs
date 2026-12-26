@@ -25,8 +25,9 @@ use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplat
 use crate::pipeline_flight::{FlightRole, SingleFlightMap, is_deterministic_pipeline_error};
 use crate::pipeline_usage::{UsageTracker, note_usage_event, topology_code};
 use crate::trace::{
-    PsoPhaseTimer, PsoStageKind, PsoTraceStage, record_vertex_subgroup_fallback,
-    trace_pso_vertex_subgroup_fallback,
+    HostCreateInflightGuard, PsoMaterializeKind, PsoPhaseTimer, PsoStageKind, PsoTraceStage,
+    record_vertex_subgroup_fallback, trace_pso_vertex_subgroup_fallback,
+    trace_slow_pipeline_if_enabled,
 };
 
 use super::GraphicsSpirvMeta;
@@ -177,13 +178,28 @@ pub(crate) struct CreatedGraphicsPipeline {
 /// wave-width-independent vertex work; fallback occurrences are counted via
 /// [`record_vertex_subgroup_fallback`] and trace-logged (capped, address-free)
 /// so regressions in wave-width detection remain observable.
+fn shader_code_words(code: ShaderCode<'_>) -> usize {
+    match code {
+        ShaderCode::Spirv(words) => words.len(),
+        _ => 0,
+    }
+}
+
 pub(crate) fn create_host_graphics_pipeline(
     host: &dyn HostGpu,
     desc: &GraphicsPipelineDesc<'_>,
     vertex_subgroup_size: Option<u32>,
     fragment_subgroup_size: Option<u32>,
+    kind: MaterializeKind,
+    translate_us: u64,
 ) -> GpuResult<CreatedGraphicsPipeline> {
-    let attempt = |vs_sg: Option<u32>, ps_sg: Option<u32>| -> GpuResult<GraphicsPipelineId> {
+    let trace_kind = kind.to_trace_kind();
+    let mut peak_entry_inflight_total = 0u64;
+    let mut peak_entry_inflight_stage = 0u64;
+    let mut attempt = |vs_sg: Option<u32>, ps_sg: Option<u32>| -> GpuResult<GraphicsPipelineId> {
+        let inflight = HostCreateInflightGuard::new(PsoStageKind::Graphics);
+        peak_entry_inflight_total = peak_entry_inflight_total.max(inflight.entry_inflight_total());
+        peak_entry_inflight_stage = peak_entry_inflight_stage.max(inflight.entry_inflight_stage());
         if vs_sg.is_none() && ps_sg.is_none() {
             return host.create_graphics_pipeline(desc);
         }
@@ -197,7 +213,7 @@ pub(crate) fn create_host_graphics_pipeline(
         host.create_graphics_pipeline_ex(&ex)
     };
 
-    let host_timer = PsoPhaseTimer::host_create(PsoStageKind::Graphics);
+    let host_timer = PsoPhaseTimer::host_create_for_kind(PsoStageKind::Graphics, trace_kind);
     let result = match attempt(vertex_subgroup_size, fragment_subgroup_size) {
         Ok(id) => Ok(CreatedGraphicsPipeline {
             id,
@@ -219,9 +235,21 @@ pub(crate) fn create_host_graphics_pipeline(
         }
         Err(err) => Err(err),
     };
+    let host_create_us = host_timer.elapsed_us();
     host_timer.stop();
+    let spirv_words =
+        shader_code_words(desc.vertex.code).saturating_add(shader_code_words(desc.fragment.code));
+    trace_slow_pipeline_if_enabled(
+        PsoStageKind::Graphics,
+        trace_kind,
+        spirv_words,
+        translate_us,
+        host_create_us,
+        peak_entry_inflight_total,
+        peak_entry_inflight_stage,
+    );
     if result.is_ok() {
-        crate::trace::record_pso_materialized(PsoStageKind::Graphics);
+        crate::trace::record_pso_materialized_for_kind(PsoStageKind::Graphics, trace_kind);
     }
     result
 }
@@ -237,6 +265,17 @@ pub(crate) enum MaterializeKind {
     /// Background prewarm job: same single-flight path as a demand bind, but no guest thread
     /// waits on it, so it never records a stall.
     Prewarm,
+}
+
+impl MaterializeKind {
+    #[inline]
+    pub(crate) const fn to_trace_kind(self) -> PsoMaterializeKind {
+        match self {
+            Self::Eager => PsoMaterializeKind::Eager,
+            Self::Demand => PsoMaterializeKind::Demand,
+            Self::Prewarm => PsoMaterializeKind::Prewarm,
+        }
+    }
 }
 
 /// Count and trace one **fresh** deferred host materialization failure.
@@ -400,6 +439,7 @@ impl GraphicsPipelineTemplate {
             ps_cache_hit: false,
             vs_duration_us: None,
             ps_duration_us: None,
+            translate_us: 0,
         });
         Self {
             variants,
@@ -744,7 +784,7 @@ impl GraphicsPipelineTemplate {
                 None => (fallback_host, fallback_reaper),
             };
             let created = self
-                .create_variant(host, &resolved, topology)
+                .create_variant(host, &resolved, topology, kind)
                 .inspect_err(|err| note_fresh_deferred_failure(kind, PsoTraceStage::Vertex, err))?;
             self.variants.register_materialized(owner_host, created.id);
             Ok(Arc::new(OwnedGraphicsPipeline::new(
@@ -789,6 +829,7 @@ impl GraphicsPipelineTemplate {
         host: &dyn HostGpu,
         resolved: &ResolvedGraphics,
         topology: PrimitiveTopology,
+        kind: MaterializeKind,
     ) -> GpuResult<CreatedGraphicsPipeline> {
         let vs_sg = if self.vertex_subgroup_fallback.load(Ordering::Acquire) {
             None
@@ -815,7 +856,14 @@ impl GraphicsPipelineTemplate {
             raster: self.raster,
             sample_count: self.sample_count,
         };
-        let created = create_host_graphics_pipeline(host, &desc, vs_sg, resolved.ps_subgroup_size)?;
+        let created = create_host_graphics_pipeline(
+            host,
+            &desc,
+            vs_sg,
+            resolved.ps_subgroup_size,
+            kind,
+            resolved.translate_us,
+        )?;
         if created.vertex_subgroup_fallback_used {
             self.vertex_subgroup_fallback.store(true, Ordering::Release);
         }
@@ -844,7 +892,10 @@ pub(crate) fn create_host_mesh_pipeline(
     desc: &MeshPipelineDesc<'_>,
     mesh_subgroup_size: Option<u32>,
     fragment_subgroup_size: Option<u32>,
+    kind: MaterializeKind,
+    translate_us: u64,
 ) -> GpuResult<GraphicsPipelineId> {
+    let trace_kind = kind.to_trace_kind();
     let mut ex = MeshPipelineDescEx::new(*desc);
     if let Some(size) = mesh_subgroup_size {
         ex = ex.with_subgroup_size(size);
@@ -856,15 +907,34 @@ pub(crate) fn create_host_mesh_pipeline(
         && ex.fragment_subgroup_size.is_none()
         && ex.depth_bias == gantry_host_api::pipeline::DepthBias::NONE
         && ex.render_target_slots.is_none();
-    let host_timer = PsoPhaseTimer::host_create(PsoStageKind::Mesh);
+    let host_timer = PsoPhaseTimer::host_create_for_kind(PsoStageKind::Mesh, trace_kind);
+    let inflight = HostCreateInflightGuard::new(PsoStageKind::Mesh);
+    let entry_inflight_total = inflight.entry_inflight_total();
+    let entry_inflight_stage = inflight.entry_inflight_stage();
     let result = if uses_default_ex {
         host.create_mesh_pipeline(desc)
     } else {
         host.create_mesh_pipeline_ex(&ex)
     };
+    drop(inflight);
+    let host_create_us = host_timer.elapsed_us();
     host_timer.stop();
+    let spirv_words = desc
+        .task
+        .map_or(0, |t| shader_code_words(t.code))
+        .saturating_add(shader_code_words(desc.mesh.code))
+        .saturating_add(shader_code_words(desc.fragment.code));
+    trace_slow_pipeline_if_enabled(
+        PsoStageKind::Mesh,
+        trace_kind,
+        spirv_words,
+        translate_us,
+        host_create_us,
+        entry_inflight_total,
+        entry_inflight_stage,
+    );
     if result.is_ok() {
-        crate::trace::record_pso_materialized(PsoStageKind::Mesh);
+        crate::trace::record_pso_materialized_for_kind(PsoStageKind::Mesh, trace_kind);
     }
     result
 }

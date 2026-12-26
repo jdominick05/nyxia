@@ -478,6 +478,10 @@ pub struct DeviceState {
     /// `true` when `NYXIA_PREWARM_MESH=1` asks every newly created canonical mesh PSO to be
     /// prewarmed in the background (A/B experiment hook; the default is demand-only).
     pub(crate) prewarm_mesh: AtomicBool,
+    /// `true` when `NYXIA_PREWARM_COLD_COMPUTE=1` asks every newly created canonical compute PSO
+    /// without a usage-journal record to be prewarmed at `RANK_BACKGROUND` (opt-in experiment
+    /// hook; the default is demand-only).
+    pub(crate) prewarm_cold_compute: AtomicBool,
     /// `true` when `NYXIA_EAGER_PIPELINES=1` requested diagnostic eager host pipeline creation
     /// inside `CreateGraphicsPipelineState` instead of deferred demand materialization at the
     /// first bind/draw.
@@ -655,6 +659,12 @@ impl DeviceState {
     /// Override the `NYXIA_PREWARM_MESH` experiment hook for this device (diagnostics and tests).
     pub fn set_prewarm_mesh(&self, prewarm: bool) {
         self.prewarm_mesh.store(prewarm, Ordering::Relaxed);
+    }
+
+    /// Override the `NYXIA_PREWARM_COLD_COMPUTE` experiment hook for this device (diagnostics and
+    /// tests).
+    pub fn set_prewarm_cold_compute(&self, prewarm: bool) {
+        self.prewarm_cold_compute.store(prewarm, Ordering::Relaxed);
     }
 
     /// The attached persistent usage journal, if any.
@@ -918,6 +928,11 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             prewarm_mesh: AtomicBool::new(crate::pipeline_prewarm::parse_prewarm_mesh(
                 std::env::var("NYXIA_PREWARM_MESH").ok().as_deref(),
             )),
+            prewarm_cold_compute: AtomicBool::new(
+                crate::pipeline_prewarm::parse_prewarm_cold_compute(
+                    std::env::var("NYXIA_PREWARM_COLD_COMPUTE").ok().as_deref(),
+                ),
+            ),
             eager_pipelines: AtomicBool::new(pipelines::eager_pipelines_from_env()),
             eager_translation: AtomicBool::new(pipelines::eager_translation_from_env()),
             usage_journal: std::sync::OnceLock::new(),

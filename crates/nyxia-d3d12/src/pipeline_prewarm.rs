@@ -152,15 +152,25 @@ pub(crate) fn parse_prewarm_queue_capacity(raw: Option<&str>) -> usize {
         .unwrap_or(DEFAULT_QUEUE_CAPACITY)
 }
 
-/// Parse the optional `NYXIA_PREWARM_MESH` experiment flag (explicit truthy values only).
-#[must_use]
-pub(crate) fn parse_prewarm_mesh(raw: Option<&str>) -> bool {
+fn parse_truthy_env(raw: Option<&str>) -> bool {
     raw.is_some_and(|text| {
         matches!(
             text.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         )
     })
+}
+
+/// Parse the optional `NYXIA_PREWARM_MESH` experiment flag (explicit truthy values only).
+#[must_use]
+pub(crate) fn parse_prewarm_mesh(raw: Option<&str>) -> bool {
+    parse_truthy_env(raw)
+}
+
+/// Parse the optional `NYXIA_PREWARM_COLD_COMPUTE` experiment flag (explicit truthy values only).
+#[must_use]
+pub(crate) fn parse_prewarm_cold_compute(raw: Option<&str>) -> bool {
+    parse_truthy_env(raw)
 }
 
 struct Queue {
@@ -197,6 +207,9 @@ impl Shared {
             }
             if let Some((_, job)) = q.jobs.pop_first() {
                 q.in_flight += 1;
+                let active = q.in_flight as u64;
+                drop(q);
+                crate::trace::record_pso_prewarm_active_workers(active);
                 return Some(job);
             }
             q = self.work.wait(q).unwrap_or_else(|p| p.into_inner());
@@ -212,8 +225,11 @@ impl Shared {
     }
 
     fn run_job(&self, job: PrewarmTarget) {
+        let started = std::time::Instant::now();
         let outcome =
             std::panic::catch_unwind(AssertUnwindSafe(|| job.run(&self.host, &self.reaper)));
+        let busy_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        crate::trace::record_pso_prewarm_worker_busy_us(busy_us);
         match outcome {
             Ok(Ok(FlightRole::Led)) => crate::trace::record_pso_prewarm_completed(),
             Ok(Ok(FlightRole::Hit | FlightRole::Waited)) => {
@@ -250,6 +266,7 @@ impl PipelinePrewarmPool {
         reaper: Arc<DeferredHostHandleReaper>,
         config: PrewarmConfig,
     ) -> Self {
+        crate::trace::record_pso_prewarm_worker_count(config.threads as u64);
         Self {
             shared: Arc::new(Shared {
                 queue: Mutex::new(Queue {
@@ -289,7 +306,7 @@ impl PipelinePrewarmPool {
             crate::trace::record_pso_prewarm_dropped();
             return EnqueueOutcome::Dropped;
         }
-        let (outcome, evicted) = {
+        let (outcome, evicted, depth) = {
             let mut q = self.shared.lock();
             if q.shutdown {
                 drop(q);
@@ -313,8 +330,10 @@ impl PipelinePrewarmPool {
                 }
             }
             q.jobs.insert((rank, seq), target);
-            (outcome, evicted)
+            let depth = q.jobs.len() as u64;
+            (outcome, evicted, depth)
         };
+        crate::trace::record_pso_prewarm_queue_depth(depth);
         crate::trace::record_pso_prewarm_enqueued();
         if evicted.is_some() {
             crate::trace::record_pso_prewarm_dropped();
@@ -433,6 +452,13 @@ mod tests {
         assert!(!parse_prewarm_mesh(Some("0")));
         assert!(parse_prewarm_mesh(Some(" TRUE ")));
         assert!(parse_prewarm_mesh(Some("1")));
+        assert!(!parse_prewarm_cold_compute(None));
+        assert!(!parse_prewarm_cold_compute(Some("0")));
+        assert!(!parse_prewarm_cold_compute(Some("false")));
+        assert!(parse_prewarm_cold_compute(Some("1")));
+        assert!(parse_prewarm_cold_compute(Some(" true ")));
+        assert!(parse_prewarm_cold_compute(Some("Yes")));
+        assert!(parse_prewarm_cold_compute(Some("on")));
     }
 
     use std::sync::mpsc;
@@ -834,5 +860,56 @@ mod tests {
         );
         releaser.join().unwrap();
         assert!(tmpl.is_materialized(), "the running job finished");
+    }
+
+    #[test]
+    fn pool_telemetry_records_worker_count_active_peak_busy_us_and_queue_depth() {
+        let fx = Fixture::new();
+        let gate = Gate::new();
+        let (entered_tx, entered_rx) = mpsc::channel::<u32>();
+        let entered_tx = Mutex::new(entered_tx);
+        let hook_gate = Arc::clone(&gate);
+        *fx.host.compute_create_hook.lock().unwrap() = Some(Arc::new(move |marker| {
+            if marker == 1 || marker == 2 {
+                let _ = entered_tx.lock().unwrap().send(marker);
+                hook_gate.wait();
+            }
+        }));
+        let before = crate::trace::snapshot_gpu_execution_milestones().pso;
+        let pool = PipelinePrewarmPool::new(
+            Arc::clone(&fx.host_arc),
+            Arc::clone(&fx.reaper),
+            PrewarmConfig {
+                threads: 2,
+                queue_capacity: 16,
+            },
+        );
+        // Enqueue 2 blocking jobs so both workers stay active, then 3 queued jobs to drive depth.
+        assert_eq!(pool.enqueue(0, compute_job(&fx, 1)), EnqueueOutcome::Queued);
+        assert_eq!(pool.enqueue(0, compute_job(&fx, 2)), EnqueueOutcome::Queued);
+        entered_rx
+            .recv_timeout(TIMEOUT)
+            .expect("first worker parked");
+        entered_rx
+            .recv_timeout(TIMEOUT)
+            .expect("second worker parked");
+        for marker in 3..=5 {
+            assert_eq!(
+                pool.enqueue(1, compute_job(&fx, marker)),
+                EnqueueOutcome::Queued
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        gate.release();
+        assert!(pool.wait_idle(TIMEOUT));
+        let delta = crate::trace::snapshot_gpu_execution_milestones()
+            .pso
+            .saturating_sub(before);
+        assert!(delta.prewarm_active_workers_peak >= 2);
+        assert!(delta.prewarm_queue_depth_peak >= 3);
+        assert!(delta.prewarm_worker_busy_us_total >= 15_000);
+        // Configured gauge matches the pool we created (unless another parallel test overwrote it
+        // after `new`, so just verify it is non-zero).
+        assert!(delta.prewarm_worker_count > 0);
     }
 }

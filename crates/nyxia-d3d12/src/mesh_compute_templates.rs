@@ -46,7 +46,10 @@ use crate::pipeline::{
 };
 use crate::pipeline_flight::{FlightRole, SingleFlightMap, is_deterministic_pipeline_error};
 use crate::pipeline_usage::{UsageDigestBuilder, UsageStage, UsageTracker, note_usage_event};
-use crate::trace::{PsoPhaseTimer, PsoStageKind, PsoTraceStage};
+use crate::trace::{
+    HostCreateInflightGuard, PsoPhaseTimer, PsoStageKind, PsoTraceStage,
+    trace_slow_pipeline_if_enabled,
+};
 
 /// Record the caller-observed stall of a demand materialization that had to compile or wait.
 ///
@@ -275,6 +278,7 @@ impl MeshPipelineTemplate {
             ps_cache_hit: false,
             ms_duration_us: None,
             ps_duration_us: None,
+            translate_us: 0,
         });
         Self {
             flight: SingleFlightMap::new(),
@@ -631,7 +635,7 @@ impl MeshPipelineTemplate {
                 None => (fallback_host, fallback_reaper),
             };
             let id = self
-                .create_host_pipeline(host, &resolved)
+                .create_host_pipeline(host, &resolved, kind)
                 .inspect_err(|err| {
                     note_fresh_deferred_failure(kind, PsoTraceStage::Mesh, err);
                 })?;
@@ -661,6 +665,7 @@ impl MeshPipelineTemplate {
         &self,
         host: &dyn HostGpu,
         resolved: &ResolvedMesh,
+        kind: MaterializeKind,
     ) -> GpuResult<GraphicsPipelineId> {
         let desc = MeshPipelineDesc {
             root_signature: resolved.root_signature,
@@ -686,6 +691,8 @@ impl MeshPipelineTemplate {
             &desc,
             resolved.ms_subgroup_size,
             resolved.ps_subgroup_size,
+            kind,
+            resolved.translate_us,
         )
     }
 }
@@ -818,6 +825,7 @@ impl ComputePipelineTemplate {
             cs_subgroup_size,
             meta: None,
             cache_hit: false,
+            translate_us: 0,
         });
         Self {
             flight: SingleFlightMap::new(),
@@ -1094,7 +1102,7 @@ impl ComputePipelineTemplate {
                 None => (host, reaper),
             };
             let id = self
-                .create_host_pipeline(host.as_ref(), &resolved)
+                .create_host_pipeline(host.as_ref(), &resolved, kind)
                 .inspect_err(|err| {
                     note_fresh_deferred_failure(kind, PsoTraceStage::Compute, err);
                 })?;
@@ -1121,7 +1129,9 @@ impl ComputePipelineTemplate {
         &self,
         host: &dyn HostGpu,
         resolved: &ResolvedCompute,
+        kind: MaterializeKind,
     ) -> GpuResult<ComputePipelineId> {
+        let trace_kind = kind.to_trace_kind();
         let mut desc = ComputePipelineDesc::new(
             resolved.root_signature,
             ShaderDesc::new(
@@ -1133,11 +1143,25 @@ impl ComputePipelineTemplate {
         if let Some(size) = resolved.cs_subgroup_size {
             desc = desc.with_subgroup_size(size);
         }
-        let host_timer = PsoPhaseTimer::host_create(PsoStageKind::Compute);
+        let host_timer = PsoPhaseTimer::host_create_for_kind(PsoStageKind::Compute, trace_kind);
+        let inflight = HostCreateInflightGuard::new(PsoStageKind::Compute);
+        let entry_inflight_total = inflight.entry_inflight_total();
+        let entry_inflight_stage = inflight.entry_inflight_stage();
         let result = host.create_compute_pipeline(&desc);
+        drop(inflight);
+        let host_create_us = host_timer.elapsed_us();
         host_timer.stop();
+        trace_slow_pipeline_if_enabled(
+            PsoStageKind::Compute,
+            trace_kind,
+            resolved.cs_words.len(),
+            resolved.translate_us,
+            host_create_us,
+            entry_inflight_total,
+            entry_inflight_stage,
+        );
         if result.is_ok() {
-            crate::trace::record_pso_materialized(PsoStageKind::Compute);
+            crate::trace::record_pso_materialized_for_kind(PsoStageKind::Compute, trace_kind);
         }
         result
     }
@@ -1628,5 +1652,86 @@ pub(crate) mod tests {
             .expect("hit");
         assert_eq!(again.id(), id);
         assert_eq!(fx.host.compute_create_markers().len(), before);
+    }
+
+    #[test]
+    fn concurrent_host_creates_record_inflight_peak_overlaps_and_leader_only_kind_counts() {
+        let fx = Fixture::new();
+        let gate = Gate::new();
+        let (entered_tx, entered_rx) = mpsc::channel::<u32>();
+        let entered_tx = Mutex::new(entered_tx);
+        let hook_gate = Arc::clone(&gate);
+        *fx.host.compute_create_hook.lock().unwrap() = Some(Arc::new(move |marker| {
+            let _ = entered_tx.lock().unwrap().send(marker);
+            hook_gate.wait();
+        }));
+
+        let t1 = Arc::new(fx.compute(701, None));
+        let t2 = Arc::new(fx.compute(702, None));
+        let before = crate::trace::snapshot_gpu_execution_milestones().pso;
+        let prewarm_idx = crate::trace::PsoMaterializeKind::Prewarm as usize;
+        let demand_idx = crate::trace::PsoMaterializeKind::Demand as usize;
+        let compute_idx = PsoStageKind::Compute as usize;
+
+        let h1 = {
+            let t = Arc::clone(&t1);
+            let host = Arc::clone(&fx.host_arc);
+            let reaper = Arc::clone(&fx.reaper);
+            std::thread::spawn(move || {
+                t.materialize_owned(&host, &reaper, MaterializeKind::Prewarm)
+                    .expect("t1 prewarm")
+            })
+        };
+        let h2 = {
+            let t = Arc::clone(&t2);
+            let host = Arc::clone(&fx.host_arc);
+            let reaper = Arc::clone(&fx.reaper);
+            std::thread::spawn(move || {
+                t.materialize_owned(&host, &reaper, MaterializeKind::Demand)
+                    .expect("t2 demand")
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first entered");
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("second entered");
+
+        // Join a waiter onto `t1` as Demand: it must wait and NOT recount materialized_by_kind.
+        let waiter = {
+            let t = Arc::clone(&t1);
+            let host = Arc::clone(&fx.host_arc);
+            let reaper = Arc::clone(&fx.reaper);
+            std::thread::spawn(move || {
+                t.materialize_owned(&host, &reaper, MaterializeKind::Demand)
+                    .expect("t1 waited")
+                    .1
+            })
+        };
+        std::thread::sleep(Duration::from_millis(25));
+        gate.release();
+
+        let (_, role1) = h1.join().unwrap();
+        let (_, role2) = h2.join().unwrap();
+        let waiter_role = waiter.join().unwrap();
+        assert_eq!(role1, FlightRole::Led);
+        assert_eq!(role2, FlightRole::Led);
+        assert_ne!(waiter_role, FlightRole::Led);
+
+        let delta = crate::trace::snapshot_gpu_execution_milestones()
+            .pso
+            .saturating_sub(before);
+        assert!(delta.host_create_inflight_peak_total >= 2);
+        assert!(delta.host_create_inflight_peak[compute_idx] >= 2);
+        assert!(delta.host_create_overlapping_calls[compute_idx] >= 1);
+        assert!(delta.host_create_duration_us_max[compute_idx] >= 15_000);
+        let hist_sum: u64 = delta.host_create_duration_hist.iter().sum();
+        assert!(hist_sum >= 2);
+        assert!(delta.materialized_by_kind[prewarm_idx][compute_idx] >= 1);
+        assert!(delta.materialized_by_kind[demand_idx][compute_idx] >= 1);
+        assert!(delta.host_create_us_by_kind[prewarm_idx][compute_idx] >= 15_000);
+        assert!(delta.host_create_us_by_kind[demand_idx][compute_idx] >= 15_000);
+        assert_eq!(fx.host.compute_create_markers().len(), 2);
     }
 }
