@@ -19,6 +19,7 @@ use crate::shader::{
     CachedGfx10Error, CachedShaderEntry, CachedShaderErrorKind, InlineStaticSampler,
     ParamWidthsSpec, SPIRV_MAGIC, ShaderBridgeError, ShaderCache, ShaderCacheKey,
 };
+use crate::shader_word_store::SpirvWordStore;
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
@@ -528,7 +529,13 @@ fn param_widths_presence_fidelity_none_vs_empty_vs_half() {
         (
             k_none,
             CachedShaderEntry::Compiled {
-                words: Arc::new(vec![SPIRV_MAGIC, 0x0001_0600, 0, 1, 0]),
+                words: SpirvWordStore::from_words(Arc::new(vec![
+                    SPIRV_MAGIC,
+                    0x0001_0600,
+                    0,
+                    1,
+                    0,
+                ])),
                 required_subgroup_size: None,
                 inline_static_samplers: Arc::new(Vec::new()),
                 param_widths: CachedShaderEntry::new_param_widths_slot(None),
@@ -537,7 +544,13 @@ fn param_widths_presence_fidelity_none_vs_empty_vs_half() {
         (
             k_empty,
             CachedShaderEntry::Compiled {
-                words: Arc::new(vec![SPIRV_MAGIC, 0x0001_0600, 0, 2, 0]),
+                words: SpirvWordStore::from_words(Arc::new(vec![
+                    SPIRV_MAGIC,
+                    0x0001_0600,
+                    0,
+                    2,
+                    0,
+                ])),
                 required_subgroup_size: None,
                 inline_static_samplers: Arc::new(Vec::new()),
                 param_widths: CachedShaderEntry::new_param_widths_slot(Some(
@@ -548,7 +561,13 @@ fn param_widths_presence_fidelity_none_vs_empty_vs_half() {
         (
             k_half,
             CachedShaderEntry::Compiled {
-                words: Arc::new(vec![SPIRV_MAGIC, 0x0001_0600, 0, 3, 0]),
+                words: SpirvWordStore::from_words(Arc::new(vec![
+                    SPIRV_MAGIC,
+                    0x0001_0600,
+                    0,
+                    3,
+                    0,
+                ])),
                 required_subgroup_size: Some(32),
                 inline_static_samplers: Arc::new(Vec::new()),
                 param_widths: CachedShaderEntry::new_param_widths_slot(Some(half_spec)),
@@ -557,7 +576,13 @@ fn param_widths_presence_fidelity_none_vs_empty_vs_half() {
         (
             k_memo,
             CachedShaderEntry::Compiled {
-                words: Arc::new(vec![SPIRV_MAGIC, 0x0001_0600, 0, 4, 0]),
+                words: SpirvWordStore::from_words(Arc::new(vec![
+                    SPIRV_MAGIC,
+                    0x0001_0600,
+                    0,
+                    4,
+                    0,
+                ])),
                 required_subgroup_size: None,
                 inline_static_samplers: Arc::new(Vec::new()),
                 param_widths: memo_slot,
@@ -607,7 +632,7 @@ fn v3_read_migration_loads_seamlessly_and_upgrades_to_v4_on_checkpoint() {
     let v3_entries = vec![(
         k1,
         CachedShaderEntry::Compiled {
-            words: Arc::new(words1.clone()),
+            words: SpirvWordStore::from_words(Arc::new(words1.clone())),
             required_subgroup_size: Some(64),
             inline_static_samplers: Arc::new(inline_samplers.clone()),
             param_widths: CachedShaderEntry::new_param_widths_slot(None),
@@ -636,7 +661,10 @@ fn v3_read_migration_loads_seamlessly_and_upgrades_to_v4_on_checkpoint() {
             inline_static_samplers: got_samplers,
             param_widths,
         } => {
-            assert_eq!(words.as_slice(), words1.as_slice());
+            assert_eq!(
+                words.materialize().expect("materialize").as_slice(),
+                words1.as_slice()
+            );
             assert_eq!(*required_subgroup_size, Some(64));
             assert_eq!(got_samplers.as_slice(), inline_samplers.as_slice());
             assert_eq!(param_widths.get().copied(), None);
@@ -680,7 +708,7 @@ fn multi_chunk_parallel_round_trip_and_corrupt_chunk_fail_closed() {
         entries.push((
             (key, 2u8),
             CachedShaderEntry::Compiled {
-                words: Arc::new(words),
+                words: SpirvWordStore::from_words(Arc::new(words)),
                 required_subgroup_size: None,
                 inline_static_samplers: Arc::new(Vec::new()),
                 param_widths: CachedShaderEntry::new_param_widths_slot(Some(
@@ -731,7 +759,13 @@ fn multi_chunk_parallel_round_trip_and_corrupt_chunk_fail_closed() {
             } => (words, param_widths.get().copied()),
             _ => unreachable!(),
         };
-        assert_eq!(got_words.as_slice(), orig_words.as_slice());
+        assert_eq!(
+            got_words.materialize().expect("materialize got").as_slice(),
+            orig_words
+                .materialize()
+                .expect("materialize orig")
+                .as_slice()
+        );
         assert_eq!(got_pw, orig_pw);
     }
 
@@ -863,7 +897,7 @@ fn wal_incremental_append_tail_recovery_stale_gen_and_compaction() {
     let b_stale = repetitive_spirv_bytes(64, 99);
     let stale_key = (*blake3::hash(&b_stale).as_bytes(), 2u8);
     let stale_entry = CachedShaderEntry::Compiled {
-        words: Arc::new(vec![SPIRV_MAGIC, 0x0001_0600, 99, 1, 0]),
+        words: SpirvWordStore::from_words(Arc::new(vec![SPIRV_MAGIC, 0x0001_0600, 99, 1, 0])),
         required_subgroup_size: None,
         inline_static_samplers: Arc::new(Vec::new()),
         param_widths: CachedShaderEntry::new_param_widths_slot(None),
@@ -1305,4 +1339,104 @@ mod runtime_wiring_tests {
 
         let _ = unsafe { crate::com::ComPtr::from_raw_owned(raw_dev.cast::<ID3D12Device>()) };
     }
+}
+
+#[test]
+fn v4_and_wal_round_trip_compressed_raw_and_incompressible_entries_byte_identical() {
+    let dir = unique_temp_dir("zstd-store-roundtrip");
+    let path = dir.join("store.spvcache");
+
+    let small_raw = spirv_bytes(64); // 256 B (< 4 KiB -> Raw)
+    let large_rep = repetitive_spirv_bytes(4096, 11); // 16 KiB (>= 4 KiB -> Zstd)
+    let large_inc = pseudo_random_spirv_bytes(2048, 77); // 8 KiB (>= 4 KiB, incompressible -> Raw)
+    let wal_rep = repetitive_spirv_bytes(2048, 22); // 8 KiB via WAL (>= 4 KiB -> Zstd)
+
+    let cache = ShaderCache::new();
+    let r_small = cache
+        .get_or_compile_with_root_info(&small_raw, ShaderStage::Compute, None)
+        .expect("small raw");
+    let r_rep = cache
+        .get_or_compile_with_root_info(&large_rep, ShaderStage::Vertex, None)
+        .expect("large rep");
+    let r_inc = cache
+        .get_or_compile_with_root_info(&large_inc, ShaderStage::Fragment, None)
+        .expect("large inc");
+
+    let base_outcome = cache.checkpoint_to_path(&path).expect("save v4 base");
+    assert!(base_outcome.saved);
+    assert_eq!(base_outcome.saved_entries, 3);
+    let base_bytes_1 = fs::read(&path).expect("read base v4");
+
+    // Append a large compressible entry via WAL (base stays untouched).
+    let r_wal = cache
+        .get_or_compile_with_root_info(&wal_rep, ShaderStage::Compute, None)
+        .expect("wal rep");
+    let wal_outcome = cache.checkpoint_to_path(&path).expect("append wal");
+    assert!(wal_outcome.saved);
+    assert_eq!(wal_outcome.saved_entries, 1);
+    let wal_bytes_1 = fs::read(sibling_shader_cache_wal_path(&path)).expect("read wal");
+    assert_eq!(fs::read(&path).expect("base unchanged"), base_bytes_1);
+
+    // Reload from disk (parallel chunk decode compresses entries in worker threads).
+    let (reloaded, load_outcome) = ShaderCache::load_from_path(&path);
+    assert_eq!(load_outcome.status, ShaderDiskCacheLoadStatus::Loaded);
+    assert_eq!(load_outcome.loaded_compiled, 4);
+    let stats = reloaded.stats();
+    assert!(
+        stats.in_memory_compressed_bytes < stats.in_memory_uncompressed_bytes,
+        "reloaded cache should retain compressed entries: {} / {}",
+        stats.in_memory_compressed_bytes,
+        stats.in_memory_uncompressed_bytes
+    );
+
+    // Verify all 4 entries round-trip bit-identically.
+    assert_eq!(
+        reloaded
+            .get_or_compile_with_root_info(&small_raw, ShaderStage::Compute, None)
+            .unwrap()
+            .words,
+        r_small.words
+    );
+    assert_eq!(
+        reloaded
+            .get_or_compile_with_root_info(&large_rep, ShaderStage::Vertex, None)
+            .unwrap()
+            .words,
+        r_rep.words
+    );
+    assert_eq!(
+        reloaded
+            .get_or_compile_with_root_info(&large_inc, ShaderStage::Fragment, None)
+            .unwrap()
+            .words,
+        r_inc.words
+    );
+    assert_eq!(
+        reloaded
+            .get_or_compile_with_root_info(&wal_rep, ShaderStage::Compute, None)
+            .unwrap()
+            .words,
+        r_wal.words
+    );
+
+    // Re-encoding the reloaded base entries produces byte-identical v4 payload bytes
+    // (same chunk directory and compressed payload frames).
+    let (_, base_only_entries) = reloaded.snapshot_entries_with_gen();
+    let wal_key = (*blake3::hash(&wal_rep).as_bytes(), 2u8);
+    let base_only: Vec<_> = base_only_entries
+        .into_iter()
+        .filter(|(k, _)| *k != wal_key)
+        .collect();
+    let (reencoded_base, _) = encode_shader_cache_entries(
+        &base_only,
+        SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+        MAX_SHADER_CACHE_BYTES,
+    )
+    .expect("reencode base");
+    // Skip base_generation (bytes 44..52) which increments per save.
+    assert_eq!(&reencoded_base[..44], &base_bytes_1[..44]);
+    assert_eq!(&reencoded_base[52..], &base_bytes_1[52..]);
+    assert!(!wal_bytes_1.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
 }

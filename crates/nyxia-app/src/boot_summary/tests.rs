@@ -1393,6 +1393,8 @@ fn shader_cache_summary_json_is_backward_compatible_and_privacy_safe() {
         budget_hits: 1,
         entries: 10,
         dirty: false,
+        in_memory_compressed_bytes: 0,
+        in_memory_uncompressed_bytes: 0,
     };
     let save = nyxia_d3d12::ShaderDiskCacheSaveOutcome {
         saved: true,

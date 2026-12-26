@@ -41,7 +41,7 @@ Verified against `main` (`crates/nyxia-d3d12`). For pinned `gfx10-spv` IR/root/p
 
 ## `ShaderCache` vs `ID3D12ShaderCacheSession`
 
-- **Distinct APIs.** `ShaderCache` (`shader.rs`) is Nyxia's internal compile cache, persisted via `shader_disk_cache.rs` (v2 binary format: magic `b"NYXSPVC\0"`, zstd level 1, checksummed, atomic write). Public `ID3D12ShaderCacheSession` (`shader_cache.rs`, 12 vtable slots) exposes `FindValue`, `StoreValue`, void `SetDeleteOnDestroy`, and dual-convention-sret `GetDesc` (no `OpenValue`/`SetDeleteOnClose`).
+- **Distinct APIs.** `ShaderCache` (`shader.rs`) is Nyxia's internal compile cache, persisted via `shader_disk_cache/` (v4 chunked binary format + append-only `.wal`: magic `b"NYXSPVC\0"` / `b"NYXSPVW\0"`, zstd level 1, BLAKE3-checksummed, atomic write). Compiled SPIR-V payloads in memory are stored in `SpirvWordStore` (`shader_word_store.rs`, intentionally outside `TRANSLATOR_FILES` in `build.rs` so storage-only tweaks do not invalidate `.spvcache`): modules >= 4 KiB that shrink under level-1 zstd are held compressed (`Arc<[u8]>` + `word_count`); smaller or incompressible modules stay `Raw(Arc<Vec<u32>>)`. Budget checks use `word_count` without decompressing, decompression runs outside `modules`/`in_flight` locks with fail-closed eviction and recompile on corruption, and `ShaderCacheStats` reports `in_memory_compressed_bytes` / `in_memory_uncompressed_bytes` directly from the map. Public `ID3D12ShaderCacheSession` (`shader_cache.rs`, 12 vtable slots) exposes `FindValue`, `StoreValue`, void `SetDeleteOnDestroy`, and dual-convention-sret `GetDesc` (no `OpenValue`/`SetDeleteOnClose`).
 
 ## SPIR-V Validation
 

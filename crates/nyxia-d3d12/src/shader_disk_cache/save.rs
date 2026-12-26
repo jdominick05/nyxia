@@ -58,7 +58,7 @@ fn write_encoded_entry(
     (digest, stage): &ShaderCacheKey,
     entry: &CachedShaderEntry,
     include_param_widths: bool,
-) {
+) -> std::io::Result<()> {
     out.clear();
     out.extend_from_slice(digest);
     out.push(*stage);
@@ -103,9 +103,12 @@ fn write_encoded_entry(
                     }
                 }
             }
-            let word_count = u32::try_from(words.len()).unwrap_or(u32::MAX);
+            let materialized = words
+                .materialize()
+                .map_err(|reason| std::io::Error::new(ErrorKind::InvalidData, reason))?;
+            let word_count = u32::try_from(materialized.len()).unwrap_or(u32::MAX);
             out.extend_from_slice(&word_count.to_le_bytes());
-            push_u32_slice_le(out, words);
+            push_u32_slice_le(out, &materialized);
         }
         CachedShaderEntry::ExceededBudget { word_count } => {
             out.push(TAG_EXCEEDED_BUDGET);
@@ -119,6 +122,7 @@ fn write_encoded_entry(
             out.extend_from_slice(msg_bytes);
         }
     }
+    Ok(())
 }
 
 struct BoundedVecWriter {
@@ -169,7 +173,7 @@ pub(super) fn compress_entries_bounded(
     let mut entry_buf = Vec::new();
     let mut uncompressed_len = 0u64;
     for (key, entry) in entries {
-        write_encoded_entry(&mut entry_buf, key, entry, include_param_widths);
+        write_encoded_entry(&mut entry_buf, key, entry, include_param_widths)?;
         match encoder.write_all(&entry_buf) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::WriteZero => return Ok(None),
@@ -475,7 +479,8 @@ fn encoded_entry_len(entry: &CachedShaderEntry, include_param_widths: bool) -> O
             param_widths,
             ..
         } => {
-            if u32::try_from(words.len()).is_err()
+            let word_count = words.word_count();
+            if u32::try_from(word_count).is_err()
                 || inline_static_samplers.len() > MAX_INLINE_STATIC_SAMPLERS
             {
                 return None;
@@ -492,7 +497,7 @@ fn encoded_entry_len(entry: &CachedShaderEntry, include_param_widths: bool) -> O
             } else {
                 0
             };
-            let word_bytes = words.len().checked_mul(4)?;
+            let word_bytes = word_count.checked_mul(4)?;
             base.checked_add(1 + 4 + 4 + 4)?
                 .checked_add(inline_bytes)?
                 .checked_add(pw_bytes)?

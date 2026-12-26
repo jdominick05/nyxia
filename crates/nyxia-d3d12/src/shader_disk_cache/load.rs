@@ -9,6 +9,7 @@ use crate::shader::{
     CachedGfx10Error, CachedShaderEntry, CachedShaderErrorKind, InlineStaticSampler,
     ParamWidthsSpec, ShaderCache, ShaderCacheKey, WalFileState,
 };
+use crate::shader_word_store::SpirvWordStore;
 
 use super::SHADER_CACHE_TRANSLATOR_FINGERPRINT;
 use super::format::{
@@ -849,7 +850,7 @@ fn decode_chunk_entries(
                 }
                 copy_le_bytes_to_u32_vec(word_bytes, word_count, &mut words);
                 CachedShaderEntry::Compiled {
-                    words: Arc::new(words),
+                    words: SpirvWordStore::from_words(Arc::new(words)),
                     required_subgroup_size,
                     inline_static_samplers: Arc::new(inline_static_samplers),
                     param_widths: CachedShaderEntry::new_param_widths_slot(param_widths),
