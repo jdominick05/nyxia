@@ -1,11 +1,12 @@
 //! Versioned, chunked zstd-compressed, checksummed, atomic disk persistence and append-only WAL
 //! checkpoints for [`ShaderCache`].
 //!
-//! Binary format v4 (little-endian):
-//! - Header (76 bytes):
+//! Binary format v5 (little-endian):
+//! - Header (204 bytes):
 //!   - `magic: [u8; 8]` = `b"NYXSPVC\0"`
-//!   - `format_version: u32` = `4`
-//!   - `translator_fingerprint: [u8; 32]` (build-time fingerprint over translator sources & lockfile)
+//!   - `format_version: u32` = `5`
+//!   - `bucket_fingerprints: [[u8; 32]; 5]` (per-bucket fingerprints:
+//!     `[raw, nyxs, dxbc, dxil, nobc_fssm]`)
 //!   - `base_generation: u64` (unique non-zero id linking the base file to its `.wal` sibling)
 //!   - `entry_count: u32`
 //!   - `chunk_count: u32`
@@ -21,9 +22,10 @@
 //!   target each), decompressed and parsed in parallel across `std::thread::scope` workers.
 //!   Entries are ordered by priority tier (Tier 0: `ExceededBudget` and `Failed`, Tier 1:
 //!   `Compiled`; deterministic key order within each tier) across chunk boundaries.
-//! - Entry layout inside each v4/WAL chunk:
+//! - Entry layout inside each v5/WAL chunk:
 //!   - `digest: [u8; 32]`
 //!   - `stage: u8`
+//!   - `bucket: u8` (`0 = Raw`, `1 = Nyxs`, `2 = Dxbc`, `3 = Dxil`, `4 = NobcFssm`)
 //!   - `tag: u8`:
 //!     - `0` (`Compiled`): `has_subgroup: u8`, `subgroup_size: u32`, `inline_sampler_count: u32`,
 //!       `inline_samplers: [([u32; 4], u8); inline_sampler_count]`, `has_param_widths: u8`
@@ -32,20 +34,20 @@
 //!     - `1` (`ExceededBudget`): `word_count: u64`
 //!     - `2` (`Failed`): `error_kind: u8`, `message_len: u32`, `message: [u8; message_len]`
 //!
-//! Legacy v3 files (single 96-byte header + single zstd frame, without `ParamWidthsSpec`) are
-//! automatically read-migrated on load and upgraded to v4 on the next save.
+//! Format v5 is a clean migration: earlier formats (v1..=v4) carry no per-bucket fingerprint
+//! table or per-entry bucket tag and are discarded cleanly as `VersionMismatch`.
 //!
 //! Incremental WAL format (`<path>.wal`):
-//! Sequence of self-contained checksummed chunks, each with a 104-byte header:
+//! Sequence of self-contained checksummed chunks, each with a 232-byte header:
 //! - `magic: [u8; 8]` = `b"NYXSPVW\0"`
-//! - `format_version: u32` = `4`
-//! - `translator_fingerprint: [u8; 32]`
+//! - `format_version: u32` = `5`
+//! - `bucket_fingerprints: [[u8; 32]; 5]`
 //! - `base_generation: u64`
 //! - `entry_count: u32`
 //! - `compressed_len: u64`
 //! - `uncompressed_len: u64`
 //! - `chunk_blake3: [u8; 32]`
-//! followed by a single zstd level-1 frame of v4-encoded entries.
+//! followed by a single zstd level-1 frame of v5-encoded entries.
 
 #[cfg(doc)]
 use crate::shader::ShaderCache;
@@ -69,19 +71,19 @@ pub use load::load_shader_cache_from_path;
 pub use save::{checkpoint_shader_cache_to_path, save_shader_cache_to_path};
 
 #[allow(unused_imports)]
-pub(crate) use load::load_shader_cache_from_path_with_caps_and_fp;
+pub(crate) use load::load_shader_cache_from_path_with_caps_and_fps;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use load::{
     decode_shader_cache_bytes, decode_shader_cache_bytes_with_caps,
-    load_shader_cache_from_path_with_cap_and_fp,
+    load_shader_cache_from_path_with_cap_and_fps,
 };
 #[allow(unused_imports)]
 pub(crate) use save::{
-    checkpoint_shader_cache_to_path_with_threshold, save_shader_cache_to_path_with_caps_and_fp,
+    checkpoint_shader_cache_to_path_with_threshold, save_shader_cache_to_path_with_caps_and_fps,
 };
 #[cfg(test)]
 pub(crate) use save::{
     encode_shader_cache_entries, encode_shader_cache_entries_with_chunk_target,
-    save_shader_cache_to_path_with_cap_and_fp,
+    save_shader_cache_to_path_with_cap_and_fps,
 };

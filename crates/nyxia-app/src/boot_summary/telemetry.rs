@@ -440,6 +440,12 @@ pub(crate) struct ShaderCacheSummary {
     pub(crate) loaded_exceeded_budget: u64,
     /// Number of compilation-failure negative entries loaded from disk.
     pub(crate) loaded_failed: u64,
+    /// Entries loaded per translator bucket (`[raw, nyxs, dxbc, dxil, nobc_fssm]`).
+    #[serde(default, skip_serializing_if = "is_all_zero_buckets")]
+    pub(crate) loaded_by_bucket: [u64; nyxia_d3d12::TRANSLATOR_BUCKET_COUNT],
+    /// Entries dropped due to bucket fingerprint mismatch (`[raw, nyxs, dxbc, dxil, nobc_fssm]`).
+    #[serde(default, skip_serializing_if = "is_all_zero_buckets")]
+    pub(crate) dropped_by_bucket: [u64; nyxia_d3d12::TRANSLATOR_BUCKET_COUNT],
     /// Total cache hits recorded during the session.
     pub(crate) hits: u64,
     /// Total cache misses recorded during the session.
@@ -454,6 +460,10 @@ pub(crate) struct ShaderCacheSummary {
     pub(crate) saved_entries: u64,
     /// Total bytes written when saved.
     pub(crate) saved_bytes: u64,
+}
+
+fn is_all_zero_buckets(buckets: &[u64; nyxia_d3d12::TRANSLATOR_BUCKET_COUNT]) -> bool {
+    buckets.iter().all(|&v| v == 0)
 }
 
 impl ShaderCacheSummary {
@@ -472,6 +482,8 @@ impl ShaderCacheSummary {
             loaded_compiled: load.loaded_compiled,
             loaded_exceeded_budget: load.loaded_exceeded_budget,
             loaded_failed: load.loaded_failed,
+            loaded_by_bucket: load.loaded_by_bucket,
+            dropped_by_bucket: load.dropped_by_bucket,
             hits: stats.hits,
             misses: stats.misses,
             negative_hits: stats.negative_hits,

@@ -1,50 +1,105 @@
-//! Build script computing a deterministic SHA-256 fingerprint over the shader
-//! translation sources and the `gfx10-spv` lockfile stanza so persistent
-//! `ShaderCache` disk files automatically invalidate whenever translator logic or
-//! the pinned Gantry translator changes. Unrelated lockfile or workspace-version
-//! changes leave the fingerprint untouched.
+//! Build script computing deterministic SHA-256 per-bucket fingerprints over the
+//! shader translation sources and the `gfx10-spv` lockfile stanza so persistent
+//! `ShaderCache` v5 disk files invalidate only the affected translation family
+//! when translator logic changes. Unrelated lockfile or workspace-version
+//! changes leave every bucket fingerprint untouched.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 #[path = "build_fingerprint.rs"]
 mod build_fingerprint;
-use build_fingerprint::{FINGERPRINT_DOMAIN, Sha256, hash_lockfile_scope};
+use build_fingerprint::{
+    BUCKET_NAMES, SOURCE_BUCKET_DOMAIN, Sha256, SourceBucket, compute_bucket_fingerprints,
+    compute_combined_fingerprint, hash_lockfile_scope,
+};
 
-const TRANSLATOR_FILES: &[&str] = &[
-    "src/shader.rs",
-    "src/nobc_fssm",
-    "src/pipeline/spirv_meta/bounds_guard.rs",
-    "src/pipeline/spirv_meta/entry.rs",
-    "src/pipeline/spirv_meta/fssm_va_rewrite.rs",
-    "src/pipeline/spirv_meta/parse.rs",
-    "src/pipeline/spirv_meta/provenance.rs",
-    "src/pipeline/spirv_meta/psb_analysis.rs",
-    "src/pipeline/spirv_meta/va_table_guard.rs",
-    "src/dxbc",
-    "src/dxil",
-    "src/dxil_cfg",
-    "src/dxil_console_alu.rs",
-    "src/dxil_console_mem.rs",
-    "src/dxil_i64.rs",
-    "src/dxil_ops.rs",
-    "src/dxil_scan.rs",
-    "src/root_sig.rs",
-    "src/types/root_sig.rs",
-    "src/types/sampler.rs",
+const TRANSLATOR_FILES: &[(&str, SourceBucket)] = &[
+    // SharedCore: hashed into every effective bucket (plus gfx10-spv Cargo.lock stanza).
+    ("src/shader.rs", SourceBucket::SharedCore),
+    // RootSigTypes: root signature layout and sampler descriptor conversions.
+    ("src/root_sig.rs", SourceBucket::RootSigTypes),
+    ("src/types/root_sig.rs", SourceBucket::RootSigTypes),
+    ("src/types/sampler.rs", SourceBucket::RootSigTypes),
+    // DxbcShared: DXBC container parser and family dispatcher.
+    ("src/dxbc/compile.rs", SourceBucket::DxbcShared),
+    ("src/dxbc/consts.rs", SourceBucket::DxbcShared),
+    ("src/dxbc/container.rs", SourceBucket::DxbcShared),
+    ("src/dxbc/mod.rs", SourceBucket::DxbcShared),
+    // DxbcSpvBuilder: SPIR-V builder shared by SM4/5 DXBC and DXIL emitters.
+    ("src/dxbc/spv_builder.rs", SourceBucket::DxbcSpvBuilder),
+    // DxbcSm45: SM4/5 DXBC bytecode decoder and emitter only.
+    ("src/dxbc/decode.rs", SourceBucket::DxbcSm45),
+    ("src/dxbc/emit.rs", SourceBucket::DxbcSm45),
+    ("src/dxbc/tests.rs", SourceBucket::DxbcSm45),
+    // DxilHeader: DXIL program header parser shared by DXIL and NOBC/FSSM.
+    ("src/dxil/mod.rs", SourceBucket::DxilHeader),
+    // Dxil: DXIL bitcode parser, IR, lowering, CFG, console ALU/mem, and scanner.
+    ("src/dxil/audit.rs", SourceBucket::Dxil),
+    ("src/dxil/bitcode", SourceBucket::Dxil),
+    ("src/dxil/cfg.rs", SourceBucket::Dxil),
+    ("src/dxil/consts.rs", SourceBucket::Dxil),
+    ("src/dxil/emit", SourceBucket::Dxil),
+    ("src/dxil/inline.rs", SourceBucket::Dxil),
+    ("src/dxil/ir.rs", SourceBucket::Dxil),
+    ("src/dxil/tests", SourceBucket::Dxil),
+    ("src/dxil/values.rs", SourceBucket::Dxil),
+    ("src/dxil_cfg", SourceBucket::Dxil),
+    ("src/dxil_console_alu.rs", SourceBucket::Dxil),
+    ("src/dxil_console_mem.rs", SourceBucket::Dxil),
+    ("src/dxil_i64.rs", SourceBucket::Dxil),
+    ("src/dxil_ops.rs", SourceBucket::Dxil),
+    ("src/dxil_scan.rs", SourceBucket::Dxil),
+    // NobcFssm: console NOBC/FSSM unpacking, ISA patching, and VA rewrite passes.
+    ("src/nobc_fssm", SourceBucket::NobcFssm),
+    (
+        "src/pipeline/spirv_meta/bounds_guard.rs",
+        SourceBucket::NobcFssm,
+    ),
+    ("src/pipeline/spirv_meta/entry.rs", SourceBucket::NobcFssm),
+    (
+        "src/pipeline/spirv_meta/fssm_va_rewrite.rs",
+        SourceBucket::NobcFssm,
+    ),
+    ("src/pipeline/spirv_meta/parse.rs", SourceBucket::NobcFssm),
+    (
+        "src/pipeline/spirv_meta/provenance.rs",
+        SourceBucket::NobcFssm,
+    ),
+    (
+        "src/pipeline/spirv_meta/psb_analysis.rs",
+        SourceBucket::NobcFssm,
+    ),
+    (
+        "src/pipeline/spirv_meta/va_table_guard.rs",
+        SourceBucket::NobcFssm,
+    ),
 ];
 
 fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_PKG_NAME");
 
-    let mut hasher = Sha256::new();
     let pkg_name = env::var("CARGO_PKG_NAME").unwrap_or_default();
-    hasher.update(FINGERPRINT_DOMAIN);
-    hasher.update(pkg_name.as_bytes());
-    hasher.update(b"\0");
+    let mut source_hashers: Vec<Sha256> = SourceBucket::ALL
+        .iter()
+        .map(|bucket| {
+            let mut h = Sha256::new();
+            h.update(SOURCE_BUCKET_DOMAIN);
+            h.update(bucket.label().as_bytes());
+            h.update(b"\0");
+            h
+        })
+        .collect();
+    let mut seen_entries = BTreeSet::new();
 
-    for &rel in TRANSLATOR_FILES {
+    for &(rel, bucket) in TRANSLATOR_FILES {
+        assert!(
+            seen_entries.insert(rel),
+            "duplicate TRANSLATOR_FILES entry: {rel}"
+        );
+        let hasher = &mut source_hashers[bucket.index()];
         let path = Path::new(rel);
         match fs::metadata(path) {
             Ok(meta) if meta.is_dir() => {
@@ -68,12 +123,12 @@ fn main() {
                 norm_files.sort_by(|a, b| a.0.cmp(&b.0));
                 for (norm, file_path) in norm_files {
                     println!("cargo:rerun-if-changed={norm}");
-                    hash_file(&mut hasher, &norm, &file_path);
+                    hash_file(hasher, &norm, &file_path);
                 }
             }
             Ok(_) => {
                 println!("cargo:rerun-if-changed={rel}");
-                hash_file(&mut hasher, rel, path);
+                hash_file(hasher, rel, path);
             }
             Err(_) => {
                 println!("cargo:rerun-if-changed={rel}");
@@ -83,20 +138,50 @@ fn main() {
         }
     }
 
+    let mut source_digests = [[0u8; 32]; SourceBucket::ALL.len()];
+    for (idx, hasher) in source_hashers.into_iter().enumerate() {
+        source_digests[idx] = hasher.finalize();
+    }
+
     // Always re-run on lockfile edits, but only the gfx10-spv stanza (or, fail-closed, the
-    // whole file when it cannot be isolated) feeds the fingerprint.
+    // whole file when it cannot be isolated) feeds SharedCore across all buckets.
     println!("cargo:rerun-if-changed=../../Cargo.lock");
     let lock = fs::read("../../Cargo.lock").ok();
-    hash_lockfile_scope(&mut hasher, lock.as_deref());
+    let mut lock_hasher = Sha256::new();
+    hash_lockfile_scope(&mut lock_hasher, lock.as_deref());
+    let lock_digest = lock_hasher.finalize();
 
-    let digest = hasher.finalize();
+    let bucket_fps = compute_bucket_fingerprints(&pkg_name, &source_digests, lock_digest);
+    let combined_fp = compute_combined_fingerprint(&bucket_fps);
+
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
     let out_path = out_dir.join("shader_cache_fingerprint.rs");
     let mut source = String::from(
-        "/// Deterministic build-time fingerprint of the shader translation sources and lockfile.\n",
+        "/// Deterministic build-time per-bucket fingerprints for v5 scoped `.spvcache` invalidation.\n",
+    );
+    source.push_str(&format!(
+        "pub const SHADER_CACHE_BUCKET_FINGERPRINTS: [[u8; 32]; {}] = [\n",
+        bucket_fps.len()
+    ));
+    for (idx, digest) in bucket_fps.iter().enumerate() {
+        source.push_str(&format!(
+            "    // bucket {idx}: {}\n    [\n        ",
+            BUCKET_NAMES[idx]
+        ));
+        for (i, byte) in digest.iter().enumerate() {
+            if i > 0 && i % 8 == 0 {
+                source.push_str("\n        ");
+            }
+            source.push_str(&format!("0x{byte:02x}, "));
+        }
+        source.push_str("\n    ],\n");
+    }
+    source.push_str("];\n\n");
+    source.push_str(
+        "/// Combined build-time fingerprint derived from all effective bucket fingerprints.\n",
     );
     source.push_str("pub const SHADER_CACHE_TRANSLATOR_FINGERPRINT: [u8; 32] = [\n    ");
-    for (i, byte) in digest.iter().enumerate() {
+    for (i, byte) in combined_fp.iter().enumerate() {
         if i > 0 && i % 8 == 0 {
             source.push_str("\n    ");
         }

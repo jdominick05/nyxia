@@ -4,16 +4,18 @@ use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::shader::{CachedShaderEntry, ShaderCache, ShaderCacheKey, WalFileState};
+use crate::shader::{
+    CachedShaderEntry, ShaderCache, ShaderCacheKey, TRANSLATOR_BUCKET_COUNT, WalFileState,
+};
 
-use super::SHADER_CACHE_TRANSLATOR_FINGERPRINT;
+use super::SHADER_CACHE_BUCKET_FINGERPRINTS;
 use super::format::{
     ChunkDirEntry, INLINE_SAMPLER_RECORD_BYTES, MAX_CACHED_ERROR_MSG_BYTES,
     MAX_INLINE_STATIC_SAMPLERS, MAX_SHADER_CACHE_BYTES, MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
     PARAM_WIDTHS_BODY_BYTES, SHADER_CACHE_HEADER_LEN, SHADER_CACHE_WAL_COMPACT_THRESHOLD_BYTES,
     ShaderDiskCacheSaveOutcome, TAG_COMPILED, TAG_EXCEEDED_BUDGET, TAG_FAILED,
-    V4_CHUNK_DIR_ENTRY_LEN, V4_TARGET_CHUNK_UNCOMPRESSED_BYTES, WAL_CHUNK_HEADER_LEN,
-    ZSTD_COMPRESSION_LEVEL, base_header_matches, format_header_v4, format_wal_header,
+    V5_CHUNK_DIR_ENTRY_LEN, V5_TARGET_CHUNK_UNCOMPRESSED_BYTES, WAL_CHUNK_HEADER_LEN,
+    ZSTD_COMPRESSION_LEVEL, base_header_matches, format_header_v5, format_wal_header,
     is_valid_cache_file_path, next_base_generation, sibling_shader_cache_wal_path,
     write_chunk_dir_entry,
 };
@@ -57,17 +59,18 @@ fn write_encoded_entry(
     out: &mut Vec<u8>,
     (digest, stage): &ShaderCacheKey,
     entry: &CachedShaderEntry,
-    include_param_widths: bool,
 ) -> std::io::Result<()> {
     out.clear();
     out.extend_from_slice(digest);
     out.push(*stage);
+    out.push(entry.bucket() as u8);
     match entry {
         CachedShaderEntry::Compiled {
             words,
             required_subgroup_size,
             inline_static_samplers,
             param_widths,
+            ..
         } => {
             out.push(TAG_COMPILED);
             match required_subgroup_size {
@@ -90,17 +93,15 @@ fn write_encoded_entry(
                 }
                 out.push(u8::from(s.is_compare));
             }
-            if include_param_widths {
-                match param_widths.get().copied() {
-                    Some(spec) => {
-                        let canon = spec.canonicalized();
-                        out.push(1);
-                        out.extend_from_slice(&canon.present_mask.to_le_bytes());
-                        out.extend_from_slice(&canon.rows);
-                    }
-                    None => {
-                        out.push(0);
-                    }
+            match param_widths.get().copied() {
+                Some(spec) => {
+                    let canon = spec.canonicalized();
+                    out.push(1);
+                    out.extend_from_slice(&canon.present_mask.to_le_bytes());
+                    out.extend_from_slice(&canon.rows);
+                }
+                None => {
+                    out.push(0);
                 }
             }
             let materialized = words
@@ -110,7 +111,7 @@ fn write_encoded_entry(
             out.extend_from_slice(&word_count.to_le_bytes());
             push_u32_slice_le(out, &materialized);
         }
-        CachedShaderEntry::ExceededBudget { word_count } => {
+        CachedShaderEntry::ExceededBudget { word_count, .. } => {
             out.push(TAG_EXCEEDED_BUDGET);
             out.extend_from_slice(&(*word_count as u64).to_le_bytes());
         }
@@ -164,7 +165,6 @@ impl Write for BoundedVecWriter {
 pub(super) fn compress_entries_bounded(
     entries: &[&(ShaderCacheKey, CachedShaderEntry)],
     max_compressed_bytes: usize,
-    include_param_widths: bool,
 ) -> std::io::Result<Option<(Vec<u8>, u64)>> {
     let mut encoder = zstd::stream::write::Encoder::new(
         BoundedVecWriter::new(max_compressed_bytes),
@@ -173,7 +173,7 @@ pub(super) fn compress_entries_bounded(
     let mut entry_buf = Vec::new();
     let mut uncompressed_len = 0u64;
     for (key, entry) in entries {
-        write_encoded_entry(&mut entry_buf, key, entry, include_param_widths)?;
+        write_encoded_entry(&mut entry_buf, key, entry)?;
         match encoder.write_all(&entry_buf) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::WriteZero => return Ok(None),
@@ -199,7 +199,7 @@ fn partition_into_chunks<'a>(
     let mut start = 0usize;
     let mut chunk_bytes = 0usize;
     for (i, item) in entries.iter().enumerate() {
-        let len = encoded_entry_len(&item.1, true).unwrap_or(0);
+        let len = encoded_entry_len(&item.1).unwrap_or(0);
         if i > start && chunk_bytes.saturating_add(len) > target_chunk_bytes {
             chunks.push(&entries[start..i]);
             start = i;
@@ -213,7 +213,7 @@ fn partition_into_chunks<'a>(
     chunks
 }
 
-struct EncodedV4Bundle {
+struct EncodedV5Bundle {
     header: [u8; SHADER_CACHE_HEADER_LEN],
     dir_bytes: Vec<u8>,
     chunks: Vec<Vec<u8>>,
@@ -221,13 +221,13 @@ struct EncodedV4Bundle {
     outcome: ShaderDiskCacheSaveOutcome,
 }
 
-fn encode_v4_chunks_bounded(
+fn encode_v5_chunks_bounded(
     entries: &[&(ShaderCacheKey, CachedShaderEntry)],
     max_bytes: usize,
     target_chunk_bytes: usize,
 ) -> std::io::Result<Option<(Vec<ChunkDirEntry>, Vec<Vec<u8>>, u64, u64)>> {
     let chunk_slices = partition_into_chunks(entries, target_chunk_bytes);
-    let dir_total = chunk_slices.len().saturating_mul(V4_CHUNK_DIR_ENTRY_LEN);
+    let dir_total = chunk_slices.len().saturating_mul(V5_CHUNK_DIR_ENTRY_LEN);
     let Some(fixed_overhead) = SHADER_CACHE_HEADER_LEN.checked_add(dir_total) else {
         return Ok(None);
     };
@@ -247,7 +247,7 @@ fn encode_v4_chunks_bounded(
     let compressed_chunks: Vec<std::io::Result<Option<(Vec<u8>, u64)>>> = if worker_count == 1 {
         chunk_slices
             .iter()
-            .map(|slice| compress_entries_bounded(slice, max_payload, true))
+            .map(|slice| compress_entries_bounded(slice, max_payload))
             .collect()
     } else {
         let next_idx = AtomicUsize::new(0);
@@ -266,7 +266,7 @@ fn encode_v4_chunks_bounded(
                         if idx >= slices_ref.len() {
                             break;
                         }
-                        let res = compress_entries_bounded(slices_ref[idx], max_payload, true);
+                        let res = compress_entries_bounded(slices_ref[idx], max_payload);
                         *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                     }
                 });
@@ -316,14 +316,14 @@ fn encode_v4_chunks_bounded(
     )))
 }
 
-fn encode_v4_bundle(
+fn encode_v5_bundle(
     entries: &[(ShaderCacheKey, CachedShaderEntry)],
-    fingerprint: [u8; 32],
+    bucket_fps: &[[u8; 32]; TRANSLATOR_BUCKET_COUNT],
     prev_base_generation: u64,
     max_bytes: usize,
     max_uncompressed_bytes: usize,
     target_chunk_bytes: usize,
-) -> std::io::Result<EncodedV4Bundle> {
+) -> std::io::Result<EncodedV5Bundle> {
     let mut ordered: Vec<&(ShaderCacheKey, CachedShaderEntry)> = entries.iter().collect();
     ordered.sort_unstable_by_key(|(k, entry)| (entry_priority_tier(entry), *k));
 
@@ -332,7 +332,7 @@ fn encode_v4_bundle(
     let mut uncomp_so_far = 0usize;
     let mut truncated_at_cap = false;
     for item in ordered {
-        let Some(entry_len) = encoded_entry_len(&item.1, true) else {
+        let Some(entry_len) = encoded_entry_len(&item.1) else {
             truncated_at_cap = true;
             continue;
         };
@@ -353,7 +353,7 @@ fn encode_v4_bundle(
     }
 
     let (saved_count, dirs, chunks, compressed_len, uncompressed_len) =
-        match encode_v4_chunks_bounded(&encodable, max_bytes, target_chunk_bytes)? {
+        match encode_v5_chunks_bounded(&encodable, max_bytes, target_chunk_bytes)? {
             Some((dirs, chunks, comp_len, uncomp_len)) => {
                 (encodable.len(), dirs, chunks, comp_len, uncomp_len)
             }
@@ -362,7 +362,7 @@ fn encode_v4_bundle(
                 if max_bytes < SHADER_CACHE_HEADER_LEN {
                     return Err(std::io::Error::new(
                         ErrorKind::InvalidInput,
-                        "shader cache max_bytes cap is too small for v4 header",
+                        "shader cache max_bytes cap is too small for v5 header",
                     ));
                 }
                 let mut best = (0usize, Vec::new(), Vec::new(), 0u64, 0u64);
@@ -370,7 +370,7 @@ fn encode_v4_bundle(
                 let mut hi = encodable.len().saturating_sub(1);
                 while lo <= hi {
                     let mid = lo + (hi - lo) / 2;
-                    match encode_v4_chunks_bounded(
+                    match encode_v5_chunks_bounded(
                         &encodable[..mid],
                         max_bytes,
                         target_chunk_bytes,
@@ -392,13 +392,13 @@ fn encode_v4_bundle(
         };
 
     let base_generation = next_base_generation(prev_base_generation);
-    let mut dir_bytes = vec![0u8; dirs.len() * V4_CHUNK_DIR_ENTRY_LEN];
+    let mut dir_bytes = vec![0u8; dirs.len() * V5_CHUNK_DIR_ENTRY_LEN];
     for (i, d) in dirs.iter().enumerate() {
-        let start = i * V4_CHUNK_DIR_ENTRY_LEN;
-        write_chunk_dir_entry(&mut dir_bytes[start..start + V4_CHUNK_DIR_ENTRY_LEN], d);
+        let start = i * V5_CHUNK_DIR_ENTRY_LEN;
+        write_chunk_dir_entry(&mut dir_bytes[start..start + V5_CHUNK_DIR_ENTRY_LEN], d);
     }
-    let header = format_header_v4(
-        fingerprint,
+    let header = format_header_v5(
+        bucket_fps,
         base_generation,
         saved_count as u32,
         dirs.len() as u32,
@@ -406,7 +406,7 @@ fn encode_v4_bundle(
         uncompressed_len,
     );
     let saved_bytes = (SHADER_CACHE_HEADER_LEN + dir_bytes.len()) as u64 + compressed_len;
-    Ok(EncodedV4Bundle {
+    Ok(EncodedV5Bundle {
         header,
         dir_bytes,
         chunks,
@@ -420,21 +420,21 @@ fn encode_v4_bundle(
     })
 }
 
-/// Encode `entries` into the v4 persistent binary format, ordering Tier-0 negative entries before
+/// Encode `entries` into the v5 persistent binary format, ordering Tier-0 negative entries before
 /// Tier-1 compiled entries and stopping cleanly if exceeding `max_bytes`.
 #[cfg(test)]
 pub(crate) fn encode_shader_cache_entries(
     entries: &[(ShaderCacheKey, CachedShaderEntry)],
-    fingerprint: [u8; 32],
+    bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
     max_bytes: usize,
 ) -> std::io::Result<(Vec<u8>, ShaderDiskCacheSaveOutcome)> {
-    let bundle = encode_v4_bundle(
+    let bundle = encode_v5_bundle(
         entries,
-        fingerprint,
+        &bucket_fps,
         0,
         max_bytes,
         MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
-        V4_TARGET_CHUNK_UNCOMPRESSED_BYTES,
+        V5_TARGET_CHUNK_UNCOMPRESSED_BYTES,
     )?;
     let mut out = Vec::with_capacity(bundle.outcome.saved_bytes as usize);
     out.extend_from_slice(&bundle.header);
@@ -448,13 +448,13 @@ pub(crate) fn encode_shader_cache_entries(
 #[cfg(test)]
 pub(crate) fn encode_shader_cache_entries_with_chunk_target(
     entries: &[(ShaderCacheKey, CachedShaderEntry)],
-    fingerprint: [u8; 32],
+    bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
     max_bytes: usize,
     target_chunk_bytes: usize,
 ) -> std::io::Result<(Vec<u8>, ShaderDiskCacheSaveOutcome)> {
-    let bundle = encode_v4_bundle(
+    let bundle = encode_v5_bundle(
         entries,
-        fingerprint,
+        &bucket_fps,
         0,
         max_bytes,
         MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
@@ -469,9 +469,9 @@ pub(crate) fn encode_shader_cache_entries_with_chunk_target(
     Ok((out, bundle.outcome))
 }
 
-fn encoded_entry_len(entry: &CachedShaderEntry, include_param_widths: bool) -> Option<usize> {
-    // digest (32) + stage (1) + tag (1)
-    let base = 34usize;
+fn encoded_entry_len(entry: &CachedShaderEntry) -> Option<usize> {
+    // digest (32) + stage (1) + bucket (1) + tag (1)
+    let base = 35usize;
     match entry {
         CachedShaderEntry::Compiled {
             words,
@@ -488,14 +488,10 @@ fn encoded_entry_len(entry: &CachedShaderEntry, include_param_widths: bool) -> O
             let inline_bytes = inline_static_samplers
                 .len()
                 .checked_mul(INLINE_SAMPLER_RECORD_BYTES)?;
-            let pw_bytes = if include_param_widths {
-                if param_widths.get().is_some() {
-                    1 + PARAM_WIDTHS_BODY_BYTES
-                } else {
-                    1
-                }
+            let pw_bytes = if param_widths.get().is_some() {
+                1 + PARAM_WIDTHS_BODY_BYTES
             } else {
-                0
+                1
             };
             let word_bytes = word_count.checked_mul(4)?;
             base.checked_add(1 + 4 + 4 + 4)?
@@ -522,7 +518,7 @@ fn truncate_utf8_bytes(bytes: &[u8], max_len: usize) -> &[u8] {
     &bytes[..end]
 }
 
-/// Save `cache` atomically as a full chunked v4 base file at `path` if dirty.
+/// Save `cache` atomically as a full chunked v5 base file at `path` if dirty.
 ///
 /// Writes to `<path>.tmp.<pid>.<seq>`, syncs to disk, verifies file length, renames atomically
 /// over `path`, and removes any stale sibling `.wal` best-effort. Returns `saved = false` without
@@ -531,39 +527,39 @@ pub fn save_shader_cache_to_path(
     cache: &ShaderCache,
     path: &Path,
 ) -> std::io::Result<ShaderDiskCacheSaveOutcome> {
-    save_shader_cache_to_path_with_caps_and_fp(
+    save_shader_cache_to_path_with_caps_and_fps(
         cache,
         path,
         MAX_SHADER_CACHE_BYTES,
         MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
-        SHADER_CACHE_TRANSLATOR_FINGERPRINT,
-        V4_TARGET_CHUNK_UNCOMPRESSED_BYTES,
+        SHADER_CACHE_BUCKET_FINGERPRINTS,
+        V5_TARGET_CHUNK_UNCOMPRESSED_BYTES,
     )
 }
 
 #[cfg(test)]
-pub(crate) fn save_shader_cache_to_path_with_cap_and_fp(
+pub(crate) fn save_shader_cache_to_path_with_cap_and_fps(
     cache: &ShaderCache,
     path: &Path,
     max_bytes: usize,
-    fingerprint: [u8; 32],
+    bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
 ) -> std::io::Result<ShaderDiskCacheSaveOutcome> {
-    save_shader_cache_to_path_with_caps_and_fp(
+    save_shader_cache_to_path_with_caps_and_fps(
         cache,
         path,
         max_bytes,
         MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
-        fingerprint,
-        V4_TARGET_CHUNK_UNCOMPRESSED_BYTES,
+        bucket_fps,
+        V5_TARGET_CHUNK_UNCOMPRESSED_BYTES,
     )
 }
 
-pub(crate) fn save_shader_cache_to_path_with_caps_and_fp(
+pub(crate) fn save_shader_cache_to_path_with_caps_and_fps(
     cache: &ShaderCache,
     path: &Path,
     max_bytes: usize,
     max_uncompressed_bytes: usize,
-    fingerprint: [u8; 32],
+    bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
     target_chunk_bytes: usize,
 ) -> std::io::Result<ShaderDiskCacheSaveOutcome> {
     if !cache.is_dirty() {
@@ -599,15 +595,15 @@ pub(crate) fn save_shader_cache_to_path_with_caps_and_fp(
     }
 
     let prev_gen = cache.wal_state().base_generation;
-    let bundle = encode_v4_bundle(
+    let bundle = encode_v5_bundle(
         &snapshot,
-        fingerprint,
+        &bucket_fps,
         prev_gen,
         max_bytes,
         max_uncompressed_bytes,
         target_chunk_bytes,
     )?;
-    write_v4_bundle_atomic(path, &bundle)?;
+    write_v5_bundle_atomic(path, &bundle)?;
 
     // Remove any stale WAL after the new base is safely renamed into place.
     // Even if removal fails, the new `base_generation` ensures the old WAL is ignored on load.
@@ -629,7 +625,7 @@ pub(crate) fn save_shader_cache_to_path_with_caps_and_fp(
 }
 
 /// Incrementally persist newly inserted cache entries to `<path>.wal`, compacting into a fresh
-/// chunked v4 base file only when no matching v4 base exists or the WAL reaches
+/// chunked v5 base file only when no matching full-fingerprint v5 base exists or the WAL reaches
 /// [`SHADER_CACHE_WAL_COMPACT_THRESHOLD_BYTES`].
 pub fn checkpoint_shader_cache_to_path(
     cache: &ShaderCache,
@@ -640,9 +636,9 @@ pub fn checkpoint_shader_cache_to_path(
         path,
         MAX_SHADER_CACHE_BYTES,
         MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
-        SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+        SHADER_CACHE_BUCKET_FINGERPRINTS,
         SHADER_CACHE_WAL_COMPACT_THRESHOLD_BYTES,
-        V4_TARGET_CHUNK_UNCOMPRESSED_BYTES,
+        V5_TARGET_CHUNK_UNCOMPRESSED_BYTES,
     )
 }
 
@@ -651,7 +647,7 @@ pub(crate) fn checkpoint_shader_cache_to_path_with_threshold(
     path: &Path,
     max_bytes: usize,
     max_uncompressed_bytes: usize,
-    fingerprint: [u8; 32],
+    bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
     wal_compact_threshold: u64,
     target_chunk_bytes: usize,
 ) -> std::io::Result<ShaderDiskCacheSaveOutcome> {
@@ -689,15 +685,15 @@ pub(crate) fn checkpoint_shader_cache_to_path_with_threshold(
     };
 
     if wal_state.base_generation == 0
-        || !base_header_matches(path, wal_state.base_generation, fingerprint)
+        || !base_header_matches(path, wal_state.base_generation, &bucket_fps)
         || effective_wal_len >= wal_compact_threshold
     {
-        return save_shader_cache_to_path_with_caps_and_fp(
+        return save_shader_cache_to_path_with_caps_and_fps(
             cache,
             path,
             max_bytes,
             max_uncompressed_bytes,
-            fingerprint,
+            bucket_fps,
             target_chunk_bytes,
         );
     }
@@ -723,15 +719,14 @@ pub(crate) fn checkpoint_shader_cache_to_path_with_threshold(
     ordered.sort_unstable_by_key(|(k, entry)| (entry_priority_tier(entry), *k));
 
     let max_wal_payload = max_bytes.saturating_sub(WAL_CHUNK_HEADER_LEN);
-    let Some((compressed, uncompressed_len)) =
-        compress_entries_bounded(&ordered, max_wal_payload, true)?
+    let Some((compressed, uncompressed_len)) = compress_entries_bounded(&ordered, max_wal_payload)?
     else {
-        return save_shader_cache_to_path_with_caps_and_fp(
+        return save_shader_cache_to_path_with_caps_and_fps(
             cache,
             path,
             max_bytes,
             max_uncompressed_bytes,
-            fingerprint,
+            bucket_fps,
             target_chunk_bytes,
         );
     };
@@ -740,19 +735,19 @@ pub(crate) fn checkpoint_shader_cache_to_path_with_threshold(
     if effective_wal_len.saturating_add(batch_total_bytes) >= wal_compact_threshold
         && (effective_wal_len > 0 || batch_total_bytes >= wal_compact_threshold)
     {
-        return save_shader_cache_to_path_with_caps_and_fp(
+        return save_shader_cache_to_path_with_caps_and_fps(
             cache,
             path,
             max_bytes,
             max_uncompressed_bytes,
-            fingerprint,
+            bucket_fps,
             target_chunk_bytes,
         );
     }
 
     let chunk_blake3 = *blake3::hash(&compressed).as_bytes();
     let wal_hdr = format_wal_header(
-        fingerprint,
+        &bucket_fps,
         wal_state.base_generation,
         ordered.len() as u32,
         compressed.len() as u64,
@@ -814,7 +809,7 @@ pub(crate) fn checkpoint_shader_cache_to_path_with_threshold(
     })
 }
 
-fn write_v4_bundle_atomic(path: &Path, bundle: &EncodedV4Bundle) -> std::io::Result<()> {
+fn write_v5_bundle_atomic(path: &Path, bundle: &EncodedV5Bundle) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
