@@ -17645,3 +17645,426 @@ fn fssm_rtas_srv_shifted_va_table_and_null_slot_e2e() {
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+/// Build a SPIR-V 1.5 compute shader that performs guarded device-scope relaxed `OpAtomicIAdd`
+/// into the 8 `u32` slots of a `PhysicalStorageBuffer` counter block passed via push constants:
+/// `{ u32 bda_lo; u32 bda_hi; u32 active_mask; u32 inc_base; }`.
+///
+/// Workgroup size is `(64, 1, 1)`; thread `gid.x` targets `slot = gid.x & 7` and adds
+/// `inc_base + slot` when `bda != 0 && ((active_mask >> slot) & 1) != 0`.
+fn build_bvh_telemetry_atomic_stress_spirv() -> Vec<u32> {
+    struct Spv {
+        next_id: u32,
+        caps: Vec<u32>,
+        exts: Vec<u32>,
+        entry: Vec<u32>,
+        exec: Vec<u32>,
+        decos: Vec<u32>,
+        types: Vec<u32>,
+        body: Vec<u32>,
+    }
+    impl Spv {
+        fn new() -> Self {
+            Self {
+                next_id: 1,
+                caps: Vec::new(),
+                exts: Vec::new(),
+                entry: Vec::new(),
+                exec: Vec::new(),
+                decos: Vec::new(),
+                types: Vec::new(),
+                body: Vec::new(),
+            }
+        }
+        fn id(&mut self) -> u32 {
+            let id = self.next_id;
+            self.next_id += 1;
+            id
+        }
+        fn push_op(dst: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
+            let len = (operands.len() + 1) as u32;
+            dst.push((len << 16) | u32::from(opcode));
+            dst.extend_from_slice(operands);
+        }
+        fn push_str_words(dst: &mut Vec<u32>, s: &str) {
+            let bytes = s.as_bytes();
+            let mut word = 0u32;
+            let mut shift = 0u32;
+            for &b in bytes {
+                word |= u32::from(b) << shift;
+                shift += 8;
+                if shift == 32 {
+                    dst.push(word);
+                    word = 0;
+                    shift = 0;
+                }
+            }
+            dst.push(word);
+        }
+        fn finish(self) -> Vec<u32> {
+            let mut out = Vec::new();
+            out.push(0x0723_0203); // Magic
+            out.push(0x0001_0500); // SPIR-V 1.5
+            out.push(0); // Generator
+            out.push(self.next_id); // Bound
+            out.push(0); // Schema
+            out.extend(self.caps);
+            out.extend(self.exts);
+            Self::push_op(&mut out, 14, &[5348, 1]); // OpMemoryModel PhysicalStorageBuffer64 GLSL450
+            out.extend(self.entry);
+            out.extend(self.exec);
+            out.extend(self.decos);
+            out.extend(self.types);
+            out.extend(self.body);
+            out
+        }
+    }
+
+    let mut spv = Spv::new();
+    // Capabilities: Shader (1), Int64 (11), PhysicalStorageBufferAddresses (5347)
+    Spv::push_op(&mut spv.caps, 17, &[1]);
+    Spv::push_op(&mut spv.caps, 17, &[11]);
+    Spv::push_op(&mut spv.caps, 17, &[5347]);
+    // Extension: SPV_KHR_physical_storage_buffer
+    {
+        let mut ops = Vec::new();
+        Spv::push_str_words(&mut ops, "SPV_KHR_physical_storage_buffer");
+        Spv::push_op(&mut spv.exts, 10, &ops);
+    }
+
+    // Core types
+    let t_void = spv.id();
+    let t_bool = spv.id();
+    let t_u32 = spv.id();
+    let t_u64 = spv.id();
+    let t_v3u32 = spv.id();
+    let t_fn = spv.id();
+    let t_push_struct = spv.id();
+    let t_ptr_push = spv.id();
+    let t_ptr_push_u32 = spv.id();
+    let t_ptr_in_v3u32 = spv.id();
+    let t_ptr_in_u32 = spv.id();
+    let t_psb_struct = spv.id();
+    let t_ptr_psb_struct = spv.id();
+    let t_ptr_psb_u32 = spv.id();
+
+    Spv::push_op(&mut spv.types, 19, &[t_void]); // OpTypeVoid
+    Spv::push_op(&mut spv.types, 20, &[t_bool]); // OpTypeBool
+    Spv::push_op(&mut spv.types, 21, &[t_u32, 32, 0]); // OpTypeInt u32
+    Spv::push_op(&mut spv.types, 21, &[t_u64, 64, 0]); // OpTypeInt u64
+    Spv::push_op(&mut spv.types, 23, &[t_v3u32, t_u32, 3]); // OpTypeVector v3u32
+    Spv::push_op(&mut spv.types, 33, &[t_fn, t_void]); // OpTypeFunction void()
+    Spv::push_op(
+        &mut spv.types,
+        30,
+        &[t_push_struct, t_u32, t_u32, t_u32, t_u32],
+    ); // PushConstants { bda_lo, bda_hi, active_mask, inc_base }
+    Spv::push_op(&mut spv.types, 32, &[t_ptr_push, 9, t_push_struct]); // PushConstant*
+    Spv::push_op(&mut spv.types, 32, &[t_ptr_push_u32, 9, t_u32]);
+    Spv::push_op(&mut spv.types, 32, &[t_ptr_in_v3u32, 1, t_v3u32]); // Input*
+    Spv::push_op(&mut spv.types, 32, &[t_ptr_in_u32, 1, t_u32]);
+    Spv::push_op(&mut spv.types, 30, &[t_psb_struct, t_u32]); // CounterCell { u32 val; }
+    Spv::push_op(&mut spv.types, 32, &[t_ptr_psb_struct, 5349, t_psb_struct]); // PSB*
+    Spv::push_op(&mut spv.types, 32, &[t_ptr_psb_u32, 5349, t_u32]);
+
+    // Constants
+    let c_u32_0 = spv.id();
+    let c_u32_1 = spv.id();
+    let c_u32_2 = spv.id();
+    let c_u32_3 = spv.id();
+    let c_u32_7 = spv.id();
+    let c_u32_32 = spv.id();
+    let c_u64_0 = spv.id();
+    let c_u64_4 = spv.id();
+    Spv::push_op(&mut spv.types, 43, &[t_u32, c_u32_0, 0]);
+    Spv::push_op(&mut spv.types, 43, &[t_u32, c_u32_1, 1]);
+    Spv::push_op(&mut spv.types, 43, &[t_u32, c_u32_2, 2]);
+    Spv::push_op(&mut spv.types, 43, &[t_u32, c_u32_3, 3]);
+    Spv::push_op(&mut spv.types, 43, &[t_u32, c_u32_7, 7]);
+    Spv::push_op(&mut spv.types, 43, &[t_u32, c_u32_32, 32]);
+    Spv::push_op(&mut spv.types, 43, &[t_u64, c_u64_0, 0, 0]);
+    Spv::push_op(&mut spv.types, 43, &[t_u64, c_u64_4, 4, 0]);
+
+    // Module variables
+    let v_push = spv.id();
+    let v_gid = spv.id();
+    Spv::push_op(&mut spv.types, 59, &[t_ptr_push, v_push, 9]); // PushConstant
+    Spv::push_op(&mut spv.types, 59, &[t_ptr_in_v3u32, v_gid, 1]); // Input
+
+    // Entry point & execution mode
+    let fn_main = spv.id();
+    {
+        let mut ops = vec![5, fn_main]; // GLCompute
+        Spv::push_str_words(&mut ops, "main");
+        ops.push(v_push);
+        ops.push(v_gid);
+        Spv::push_op(&mut spv.entry, 15, &ops);
+    }
+    Spv::push_op(&mut spv.exec, 16, &[fn_main, 17, 64, 1, 1]); // LocalSize 64 1 1
+
+    // Decorations
+    Spv::push_op(&mut spv.decos, 71, &[t_push_struct, 2]); // Block
+    Spv::push_op(&mut spv.decos, 72, &[t_push_struct, 0, 35, 0]); // bda_lo @ 0
+    Spv::push_op(&mut spv.decos, 72, &[t_push_struct, 1, 35, 4]); // bda_hi @ 4
+    Spv::push_op(&mut spv.decos, 72, &[t_push_struct, 2, 35, 8]); // active_mask @ 8
+    Spv::push_op(&mut spv.decos, 72, &[t_push_struct, 3, 35, 12]); // inc_base @ 12
+    Spv::push_op(&mut spv.decos, 71, &[t_psb_struct, 2]); // Block
+    Spv::push_op(&mut spv.decos, 72, &[t_psb_struct, 0, 35, 0]); // val @ 0
+    Spv::push_op(&mut spv.decos, 71, &[v_gid, 11, 28]); // BuiltIn GlobalInvocationId
+
+    // Function body
+    let lbl_entry = spv.id();
+    let lbl_then = spv.id();
+    let lbl_merge = spv.id();
+
+    let p_bda_lo = spv.id();
+    let bda_lo = spv.id();
+    let p_bda_hi = spv.id();
+    let bda_hi = spv.id();
+    let bda_lo_64 = spv.id();
+    let bda_hi_64 = spv.id();
+    let bda_hi_shifted = spv.id();
+    let bda = spv.id();
+    let p_mask = spv.id();
+    let mask = spv.id();
+    let p_inc = spv.id();
+    let inc_base = spv.id();
+    let p_gid_x = spv.id();
+    let gid_x = spv.id();
+    let slot = spv.id();
+    let shifted_mask = spv.id();
+    let masked_bit = spv.id();
+    let bda_ok = spv.id();
+    let bit_ok = spv.id();
+    let guard = spv.id();
+    let slot_u64 = spv.id();
+    let byte_off = spv.id();
+    let addr = spv.id();
+    let cell_ptr = spv.id();
+    let val_ptr = spv.id();
+    let inc_val = spv.id();
+    let _old_val = spv.id();
+
+    Spv::push_op(&mut spv.body, 54, &[t_void, fn_main, 0, t_fn]);
+    Spv::push_op(&mut spv.body, 248, &[lbl_entry]);
+    Spv::push_op(
+        &mut spv.body,
+        65,
+        &[t_ptr_push_u32, p_bda_lo, v_push, c_u32_0],
+    );
+    Spv::push_op(&mut spv.body, 61, &[t_u32, bda_lo, p_bda_lo]);
+    Spv::push_op(
+        &mut spv.body,
+        65,
+        &[t_ptr_push_u32, p_bda_hi, v_push, c_u32_1],
+    );
+    Spv::push_op(&mut spv.body, 61, &[t_u32, bda_hi, p_bda_hi]);
+    Spv::push_op(&mut spv.body, 113, &[t_u64, bda_lo_64, bda_lo]);
+    Spv::push_op(&mut spv.body, 113, &[t_u64, bda_hi_64, bda_hi]);
+    Spv::push_op(
+        &mut spv.body,
+        196,
+        &[t_u64, bda_hi_shifted, bda_hi_64, c_u32_32],
+    );
+    Spv::push_op(&mut spv.body, 197, &[t_u64, bda, bda_lo_64, bda_hi_shifted]);
+    Spv::push_op(
+        &mut spv.body,
+        65,
+        &[t_ptr_push_u32, p_mask, v_push, c_u32_2],
+    );
+    Spv::push_op(&mut spv.body, 61, &[t_u32, mask, p_mask]);
+    Spv::push_op(&mut spv.body, 65, &[t_ptr_push_u32, p_inc, v_push, c_u32_3]);
+    Spv::push_op(&mut spv.body, 61, &[t_u32, inc_base, p_inc]);
+    Spv::push_op(&mut spv.body, 65, &[t_ptr_in_u32, p_gid_x, v_gid, c_u32_0]);
+    Spv::push_op(&mut spv.body, 61, &[t_u32, gid_x, p_gid_x]);
+    Spv::push_op(&mut spv.body, 199, &[t_u32, slot, gid_x, c_u32_7]); // slot = gid_x & 7
+    Spv::push_op(&mut spv.body, 194, &[t_u32, shifted_mask, mask, slot]); // mask >> slot
+    Spv::push_op(
+        &mut spv.body,
+        199,
+        &[t_u32, masked_bit, shifted_mask, c_u32_1],
+    ); // & 1
+    Spv::push_op(&mut spv.body, 171, &[t_bool, bda_ok, bda, c_u64_0]); // bda != 0
+    Spv::push_op(&mut spv.body, 171, &[t_bool, bit_ok, masked_bit, c_u32_0]); // bit != 0
+    Spv::push_op(&mut spv.body, 167, &[t_bool, guard, bda_ok, bit_ok]); // bda_ok && bit_ok
+    Spv::push_op(&mut spv.body, 247, &[lbl_merge, 0]); // OpSelectionMerge
+    Spv::push_op(&mut spv.body, 250, &[guard, lbl_then, lbl_merge]); // OpBranchConditional
+
+    Spv::push_op(&mut spv.body, 248, &[lbl_then]);
+    Spv::push_op(&mut spv.body, 113, &[t_u64, slot_u64, slot]); // OpUConvert u64
+    Spv::push_op(&mut spv.body, 132, &[t_u64, byte_off, slot_u64, c_u64_4]); // OpIMul slot * 4
+    Spv::push_op(&mut spv.body, 128, &[t_u64, addr, bda, byte_off]); // bda + byte_off
+    Spv::push_op(&mut spv.body, 120, &[t_ptr_psb_struct, cell_ptr, addr]); // OpConvertUToPtr
+    Spv::push_op(
+        &mut spv.body,
+        65,
+        &[t_ptr_psb_u32, val_ptr, cell_ptr, c_u32_0],
+    );
+    Spv::push_op(&mut spv.body, 128, &[t_u32, inc_val, inc_base, slot]); // inc_base + slot
+    // OpAtomicIAdd(ptr, Device(1), Relaxed(0), inc_val)
+    Spv::push_op(
+        &mut spv.body,
+        234,
+        &[t_u32, _old_val, val_ptr, c_u32_1, c_u32_0, inc_val],
+    );
+    Spv::push_op(&mut spv.body, 249, &[lbl_merge]);
+
+    Spv::push_op(&mut spv.body, 248, &[lbl_merge]);
+    Spv::push_op(&mut spv.body, 253, &[]); // OpReturn
+    Spv::push_op(&mut spv.body, 56, &[]); // OpFunctionEnd
+
+    spv.finish()
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn bvh_telemetry_init_atomic_dispatch_readback_stress() {
+    use gantry_host_api::command::{CommandListKind, DispatchArgs, RootConstants, SubmitDesc};
+    use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
+    use gantry_host_api::pipeline::{
+        ComputePipelineDesc, RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc,
+    };
+    use nyxia_d3d12::rt_control::{BvhTelemetrySnapshot, RtControlConfig};
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation + syncval");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    // Default-off: zero allocation before enabling telemetry.
+    assert!(!dev.state.bvh_telemetry.has_allocated_host_resources());
+    assert_eq!(dev.state.bvh_telemetry.bda_if_allocated(), 0);
+
+    // Enable telemetry via `DeviceState::set_rt_control` (eager init + COPY -> COMPUTE_SHADING barrier).
+    dev.state.set_rt_control(RtControlConfig {
+        bvh_telemetry_enabled: true,
+        ..Default::default()
+    });
+    assert!(dev.state.bvh_telemetry.has_allocated_host_resources());
+    let bda = dev.state.bvh_telemetry.bda_if_allocated();
+    assert_ne!(
+        bda, 0,
+        "BvhTelemetryBuffer must expose a non-zero BDA after enable"
+    );
+
+    let rs = host
+        .create_root_signature(&RootSignatureDesc::new(&[RootParameter::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 4,
+        }]))
+        .expect("create root signature");
+    let spirv = build_bvh_telemetry_atomic_stress_spirv();
+    let pso = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs,
+            ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&spirv), "main"),
+        ))
+        .expect("create bvh telemetry atomic stress compute pipeline");
+
+    let cmd = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("create compute cmdlist");
+    let fence = host.create_fence(0).expect("create fence");
+
+    let mut expected = [0u32; 8];
+    let mut fence_val = 0u64;
+    let mut total_dispatches = 0usize;
+
+    // 16 submissions * 5 dispatches = 80 dispatches across mixed active/partial/inactive/zero-BDA passes.
+    const SUBMISSIONS: u32 = 16;
+    let compute_barrier = [GlobalBarrier::new(
+        SyncStages::COMPUTE_SHADING,
+        MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+        SyncStages::COMPUTE_SHADING,
+        MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+    )];
+
+    for sub in 0..SUBMISSIONS {
+        if sub > 0 {
+            host.reset_command_list(cmd).expect("reset cmdlist");
+        }
+        host.begin_command_list(cmd).expect("begin cmdlist");
+        host.bind_compute_pipeline(cmd, pso).expect("bind pso");
+
+        let passes: [(u64, u32, u32, u32); 5] = [
+            // (bda, active_mask, inc_base, groups_x)
+            (bda, 0xFF, 1 + sub, 2), // active full mask (16 atomics/slot)
+            (0, 0xFF, 99, 1),        // zero-BDA guarded no-op
+            (bda, 0x55, 3 + sub, 1), // even slots only (8 atomics/slot)
+            (bda, 0x00, 77, 1),      // inactive mask guarded no-op
+            (bda, 0xAA, 5 + sub, 3), // odd slots only (24 atomics/slot)
+        ];
+
+        for (i, &(pass_bda, mask, inc_base, groups_x)) in passes.iter().enumerate() {
+            if i > 0 {
+                host.global_barriers(cmd, &compute_barrier)
+                    .expect("compute-to-compute barrier");
+            }
+            let dwords = [pass_bda as u32, (pass_bda >> 32) as u32, mask, inc_base];
+            host.set_root_constants(cmd, RootConstants::new(0, &dwords))
+                .expect("push constants");
+            host.dispatch(cmd, DispatchArgs::new(groups_x, 1, 1))
+                .expect("dispatch");
+            total_dispatches += 1;
+
+            if pass_bda != 0 {
+                let hits_per_slot = groups_x * 8; // 64 threads / 8 slots = 8 hits/slot/group
+                for (slot, total) in expected.iter_mut().enumerate() {
+                    if ((mask >> slot) & 1) != 0 {
+                        *total = total.wrapping_add(hits_per_slot * (inc_base + slot as u32));
+                    }
+                }
+            }
+        }
+
+        host.end_command_list(cmd).expect("end cmdlist");
+        fence_val += 1;
+        let cmds = [cmd];
+        let submit = SubmitDesc::new(&cmds).signalling(fence, fence_val);
+        host.submit(&submit).expect("submit");
+        host.wait_fence(fence, fence_val, None).expect("wait fence");
+
+        // Mid-run barrier-synchronized readbacks asserting exact cumulative totals.
+        if matches!(sub + 1, 1 | 4 | 8 | 12) {
+            let snap = dev
+                .state
+                .bvh_telemetry_snapshot()
+                .expect("mid-run telemetry readback");
+            assert_eq!(
+                snap,
+                BvhTelemetrySnapshot::from_words(expected),
+                "mid-run mismatch after submission {}",
+                sub + 1
+            );
+        }
+    }
+
+    host.wait_idle().expect("wait idle");
+    let final_snap = dev
+        .state
+        .bvh_telemetry_snapshot()
+        .expect("final telemetry readback");
+    assert_eq!(
+        final_snap,
+        BvhTelemetrySnapshot::from_words(expected),
+        "final telemetry total mismatch"
+    );
+    assert!(total_dispatches >= 64);
+    assert!(expected.iter().all(|&v| v > 0));
+
+    host.destroy_fence(fence);
+    host.destroy_command_list(cmd);
+    host.destroy_compute_pipeline(pso);
+    host.destroy_root_signature(rs);
+    drop(dev);
+    let _ = host.wait_idle();
+    drop(host);
+
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "bvh_telemetry_init_atomic_dispatch_readback_stress PASS: adapter={adapter_name} | dispatches={total_dispatches} | totals={expected:?} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}

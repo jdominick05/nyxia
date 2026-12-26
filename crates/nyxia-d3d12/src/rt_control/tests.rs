@@ -1347,11 +1347,31 @@ fn bvh_telemetry_env_parser_and_control_state() {
     assert!(state.bvh_telemetry_enabled());
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TelemMockOp {
+    CopyBuffer { src: BufferId, dst: BufferId },
+    GlobalBarrier(GlobalBarrier),
+    BufferBarrier(Barrier),
+}
+
 struct MockBvhTelemetryHost {
     inner: MockHost,
+    features: Features,
     created_buffers: AtomicUsize,
+    destroyed_buffers: AtomicUsize,
+    destroyed_cmd_lists: AtomicUsize,
+    destroyed_fences: AtomicUsize,
+    wait_idles: AtomicUsize,
+    created_cmd_kinds: Mutex<Vec<CommandListKind>>,
+    submits: AtomicUsize,
+    ops: Mutex<Vec<TelemMockOp>>,
     pushed_constants: Mutex<Vec<(u32, Vec<u32>)>>,
     fail_readback_copy: AtomicBool,
+    fail_barrier: AtomicBool,
+    fail_init_wait_fence: AtomicBool,
+    fail_readback_wait_fence: AtomicBool,
+    readback_cmds: Mutex<std::collections::HashSet<CommandListId>>,
+    readback_fences: Mutex<std::collections::HashSet<FenceId>>,
     inject_words: Mutex<Option<[u32; 8]>>,
     last_counter_buf: Mutex<Option<BufferId>>,
     pending_readback_dst: Mutex<Option<(BufferId, u64)>>,
@@ -1359,11 +1379,31 @@ struct MockBvhTelemetryHost {
 
 impl MockBvhTelemetryHost {
     fn new() -> Arc<Self> {
+        Self::new_with_global_barriers(true)
+    }
+
+    fn new_with_global_barriers(global_barriers: bool) -> Arc<Self> {
+        let inner = MockHost::new();
+        let mut features = *inner.features();
+        features.global_barriers = global_barriers;
         Arc::new(Self {
-            inner: MockHost::new(),
+            inner,
+            features,
             created_buffers: AtomicUsize::new(0),
+            destroyed_buffers: AtomicUsize::new(0),
+            destroyed_cmd_lists: AtomicUsize::new(0),
+            destroyed_fences: AtomicUsize::new(0),
+            wait_idles: AtomicUsize::new(0),
+            created_cmd_kinds: Mutex::new(Vec::new()),
+            submits: AtomicUsize::new(0),
+            ops: Mutex::new(Vec::new()),
             pushed_constants: Mutex::new(Vec::new()),
             fail_readback_copy: AtomicBool::new(false),
+            fail_barrier: AtomicBool::new(false),
+            fail_init_wait_fence: AtomicBool::new(false),
+            fail_readback_wait_fence: AtomicBool::new(false),
+            readback_cmds: Mutex::new(std::collections::HashSet::new()),
+            readback_fences: Mutex::new(std::collections::HashSet::new()),
             inject_words: Mutex::new(None),
             last_counter_buf: Mutex::new(None),
             pending_readback_dst: Mutex::new(None),
@@ -1379,7 +1419,7 @@ impl HostGpu for MockBvhTelemetryHost {
         self.inner.device_info()
     }
     fn features(&self) -> &Features {
-        self.inner.features()
+        &self.features
     }
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
         self.created_buffers.fetch_add(1, Ordering::Relaxed);
@@ -1390,6 +1430,7 @@ impl HostGpu for MockBvhTelemetryHost {
         Ok(id)
     }
     fn destroy_buffer(&self, id: BufferId) {
+        self.destroyed_buffers.fetch_add(1, Ordering::Relaxed);
         self.inner.destroy_buffer(id);
     }
     fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
@@ -1464,9 +1505,12 @@ impl HostGpu for MockBvhTelemetryHost {
         self.inner.destroy_compute_pipeline(id);
     }
     fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.created_cmd_kinds.lock().unwrap().push(kind);
         self.inner.create_command_list(kind)
     }
     fn destroy_command_list(&self, id: CommandListId) {
+        self.destroyed_cmd_lists.fetch_add(1, Ordering::Relaxed);
+        self.readback_cmds.lock().unwrap().remove(&id);
         self.inner.destroy_command_list(id);
     }
     fn reset_command_list(&self, id: CommandListId) -> GpuResult<()> {
@@ -1479,10 +1523,28 @@ impl HostGpu for MockBvhTelemetryHost {
         self.inner.end_command_list(id)
     }
     fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        if self.fail_barrier.load(Ordering::Relaxed) {
+            return Err(GpuError::DeviceLost);
+        }
+        let mut ops = self.ops.lock().unwrap();
+        for b in barriers {
+            ops.push(TelemMockOp::BufferBarrier(*b));
+        }
+        drop(ops);
         self.inner.barriers(list, barriers)
     }
     fn global_barriers(&self, list: CommandListId, barriers: &[GlobalBarrier]) -> GpuResult<()> {
-        self.inner.global_barriers(list, barriers)
+        if self.fail_barrier.load(Ordering::Relaxed) {
+            return Err(GpuError::DeviceLost);
+        }
+        if !self.features.global_barriers {
+            return self.inner.global_barriers(list, barriers);
+        }
+        let mut ops = self.ops.lock().unwrap();
+        for b in barriers {
+            ops.push(TelemMockOp::GlobalBarrier(*b));
+        }
+        Ok(())
     }
     fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
         if self.fail_readback_copy.load(Ordering::Relaxed)
@@ -1491,8 +1553,16 @@ impl HostGpu for MockBvhTelemetryHost {
             return Err(GpuError::DeviceLost);
         }
         let res = self.inner.copy_buffer(list, copy);
-        if res.is_ok() && *self.last_counter_buf.lock().unwrap() == Some(copy.src.buffer) {
-            *self.pending_readback_dst.lock().unwrap() = Some((copy.dst_buffer, copy.dst_offset));
+        if res.is_ok() {
+            self.ops.lock().unwrap().push(TelemMockOp::CopyBuffer {
+                src: copy.src.buffer,
+                dst: copy.dst_buffer,
+            });
+            if *self.last_counter_buf.lock().unwrap() == Some(copy.src.buffer) {
+                self.readback_cmds.lock().unwrap().insert(list);
+                *self.pending_readback_dst.lock().unwrap() =
+                    Some((copy.dst_buffer, copy.dst_offset));
+            }
         }
         res
     }
@@ -1657,15 +1727,32 @@ impl HostGpu for MockBvhTelemetryHost {
         self.inner.create_fence(initial)
     }
     fn destroy_fence(&self, id: FenceId) {
+        self.destroyed_fences.fetch_add(1, Ordering::Relaxed);
+        self.readback_fences.lock().unwrap().remove(&id);
         self.inner.destroy_fence(id);
     }
     fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
         self.inner.fence_value(id)
     }
     fn wait_fence(&self, id: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        let is_readback = self.readback_fences.lock().unwrap().contains(&id);
+        if is_readback && self.fail_readback_wait_fence.load(Ordering::Relaxed) {
+            return Err(GpuError::Timeout);
+        }
+        if !is_readback && self.fail_init_wait_fence.load(Ordering::Relaxed) {
+            return Err(GpuError::Timeout);
+        }
         self.inner.wait_fence(id, value, timeout_ns)
     }
     fn submit(&self, submit: &SubmitDesc<'_>) -> GpuResult<()> {
+        self.submits.fetch_add(1, Ordering::Relaxed);
+        let has_readback = {
+            let rb_cmds = self.readback_cmds.lock().unwrap();
+            submit.command_lists.iter().any(|c| rb_cmds.contains(c))
+        };
+        if has_readback && let Some(sig) = submit.signal {
+            self.readback_fences.lock().unwrap().insert(sig.fence);
+        }
         let res = self.inner.submit(submit);
         if res.is_ok()
             && let Some((dst, off)) = self.pending_readback_dst.lock().unwrap().take()
@@ -1683,6 +1770,7 @@ impl HostGpu for MockBvhTelemetryHost {
         res
     }
     fn wait_idle(&self) -> GpuResult<()> {
+        self.wait_idles.fetch_add(1, Ordering::Relaxed);
         self.inner.wait_idle()
     }
     fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
@@ -1772,20 +1860,56 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
         0,
         "mismatch with dispatch-time disabled must not allocate"
     );
+    assert_eq!(host.submits.load(Ordering::Relaxed), 0);
     assert_eq!(
         host.pushed_constants.lock().unwrap().as_slice(),
         &[(2, vec![0, 0])]
     );
 
-    // Enable at dispatch-time: allocates once, pushes non-zero [lo, hi] BDA into param 2.
+    // Dispatch-time enabled while buffer is still unallocated: recording thread MUST stay
+    // lock-free/allocation-free and fail safe to BDA 0 with zero submits.
     cmd_obj.state.rt_control.set_config(RtControlConfig {
         bvh_telemetry_enabled: true,
         ..Default::default()
     });
     host.pushed_constants.lock().unwrap().clear();
     unsafe { (vtbl.dispatch)(cmd_obj.as_void_ptr(), 1, 1, 1) };
-    let bda = buf.bda_if_allocated();
+    assert_eq!(host.created_buffers.load(Ordering::Relaxed), 0);
+    assert_eq!(host.submits.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        host.pushed_constants.lock().unwrap().as_slice(),
+        &[(2, vec![0, 0])]
+    );
+
+    // Pre-allocate before dispatch: initializes on Compute list with post-copy barrier.
+    let bda = buf.ensure_bda(true).expect("eager init ok");
     assert_ne!(bda, 0);
+    let creates_after_init = host.created_buffers.load(Ordering::Relaxed);
+    let submits_after_init = host.submits.load(Ordering::Relaxed);
+    assert_eq!(submits_after_init, 1);
+    assert!(
+        host.created_cmd_kinds
+            .lock()
+            .unwrap()
+            .contains(&CommandListKind::Compute)
+    );
+    assert!(
+        !host
+            .created_cmd_kinds
+            .lock()
+            .unwrap()
+            .contains(&CommandListKind::Copy)
+    );
+
+    // Dispatch with pre-allocated buffer: pushes non-zero [lo, hi] BDA with zero creates/submits.
+    host.pushed_constants.lock().unwrap().clear();
+    unsafe { (vtbl.dispatch)(cmd_obj.as_void_ptr(), 1, 1, 1) };
+    assert_eq!(buf.bda_if_allocated(), bda);
+    assert_eq!(
+        host.created_buffers.load(Ordering::Relaxed),
+        creates_after_init
+    );
+    assert_eq!(host.submits.load(Ordering::Relaxed), submits_after_init);
     assert_eq!(
         host.pushed_constants.lock().unwrap().as_slice(),
         &[(2, vec![bda as u32, (bda >> 32) as u32])]
@@ -1815,6 +1939,305 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
     buf.destroy_after_quiesce();
     assert!(!buf.has_allocated_host_resources());
     assert_eq!(buf.bda_if_allocated(), 0);
+}
+
+#[test]
+fn bvh_telemetry_init_barrier_device_default_off_and_set_rt_control() {
+    use gantry_host_api::execution::{MemoryAccess, SyncStages};
+    use gantry_host_api::resource::ResourceState;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    // 1. Default-off device creation + dispatch: ZERO buffer allocations and ZERO submits.
+    let host_global = MockBvhTelemetryHost::new_with_global_barriers(true);
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host_global) as Arc<dyn HostGpu>;
+    let dev = crate::device::create_device(Arc::clone(&host_dyn));
+    assert_eq!(host_global.created_buffers.load(Ordering::Relaxed), 0);
+    assert_eq!(host_global.submits.load(Ordering::Relaxed), 0);
+    assert!(!dev.state.bvh_telemetry.has_allocated_host_resources());
+    assert_eq!(dev.state.bvh_telemetry.bda_if_allocated(), 0);
+
+    let rs = host_dyn
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let pso_id = host_dyn
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .expect("pso");
+    let pso = new_compute_pipeline_with_meta(
+        Arc::clone(&host_dyn),
+        pso_id,
+        ComputeSpirvMeta {
+            bvh_telemetry_root_param: Some(3),
+            ..ComputeSpirvMeta::default()
+        },
+    );
+    let cmd_obj = new_command_list(
+        Arc::clone(&host_dyn),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        pso.as_void_ptr(),
+    )
+    .expect("cmdlist");
+    cmd_obj
+        .state
+        .set_bvh_telemetry(Arc::clone(&dev.state.bvh_telemetry));
+    let vtbl = unsafe { &*(*cmd_obj.as_ptr()).vtbl };
+
+    // 2. Enabling via `DeviceState::set_rt_control` eagerly allocates on Compute cmdlist,
+    //    emits COPY -> COMPUTE_SHADING global barrier right after copy_buffer, and submits once.
+    host_global.created_cmd_kinds.lock().unwrap().clear();
+    dev.state.set_rt_control(RtControlConfig {
+        bvh_telemetry_enabled: true,
+        ..Default::default()
+    });
+    let bda = dev.state.bvh_telemetry.bda_if_allocated();
+    assert_ne!(bda, 0);
+    assert!(dev.state.bvh_telemetry.has_allocated_host_resources());
+    let creates_after_enable = host_global.created_buffers.load(Ordering::Relaxed);
+    let submits_after_enable = host_global.submits.load(Ordering::Relaxed);
+    assert_eq!(creates_after_enable, 3);
+    assert_eq!(submits_after_enable, 1);
+    let cmd_kinds = host_global.created_cmd_kinds.lock().unwrap().clone();
+    assert_eq!(cmd_kinds.as_slice(), &[CommandListKind::Compute]);
+    let counter_buf = host_global
+        .last_counter_buf
+        .lock()
+        .unwrap()
+        .expect("counter");
+    let expected_global = GlobalBarrier::new(
+        SyncStages::COPY,
+        MemoryAccess::COPY_WRITE,
+        SyncStages::COMPUTE_SHADING,
+        MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+    );
+    let ops = host_global.ops.lock().unwrap().clone();
+    assert_eq!(
+        ops.len(),
+        2,
+        "expected copy_buffer + global_barrier, got {ops:?}"
+    );
+    assert!(matches!(ops[0], TelemMockOp::CopyBuffer { dst, .. } if dst == counter_buf));
+    assert_eq!(ops[1], TelemMockOp::GlobalBarrier(expected_global));
+
+    // Dispatch uses cached BDA with ZERO buffer creates and ZERO submits.
+    cmd_obj.state.rt_control.set_config(RtControlConfig {
+        bvh_telemetry_enabled: true,
+        ..Default::default()
+    });
+    host_global.pushed_constants.lock().unwrap().clear();
+    unsafe { (vtbl.dispatch)(cmd_obj.as_void_ptr(), 1, 1, 1) };
+    assert_eq!(
+        host_global.created_buffers.load(Ordering::Relaxed),
+        creates_after_enable
+    );
+    assert_eq!(
+        host_global.submits.load(Ordering::Relaxed),
+        submits_after_enable
+    );
+    assert_eq!(
+        host_global.pushed_constants.lock().unwrap().as_slice(),
+        &[(3, vec![bda as u32, (bda >> 32) as u32])]
+    );
+
+    // Toggling off -> on reuses the allocated buffer with zero extra creates/submits.
+    dev.state.set_rt_control(RtControlConfig::default());
+    dev.state.set_rt_control(RtControlConfig {
+        bvh_telemetry_enabled: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        host_global.created_buffers.load(Ordering::Relaxed),
+        creates_after_enable
+    );
+    assert_eq!(
+        host_global.submits.load(Ordering::Relaxed),
+        submits_after_enable
+    );
+    drop(cmd_obj);
+    drop(pso);
+    drop(dev);
+
+    // 3. Fallback (`global_barriers == false`): emits CopyDest -> UnorderedAccess buffer barrier.
+    let host_legacy = MockBvhTelemetryHost::new_with_global_barriers(false);
+    let legacy_buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&host_legacy) as Arc<dyn HostGpu>);
+    assert!(legacy_buf.ensure_bda(true).is_some());
+    assert_eq!(
+        host_legacy.created_cmd_kinds.lock().unwrap().as_slice(),
+        &[CommandListKind::Compute]
+    );
+    let legacy_counter = host_legacy
+        .last_counter_buf
+        .lock()
+        .unwrap()
+        .expect("counter");
+    let expected_legacy = Barrier::buffer(
+        legacy_counter,
+        ResourceState::CopyDest,
+        ResourceState::UnorderedAccess,
+    );
+    {
+        let ops = host_legacy.ops.lock().unwrap();
+        assert_eq!(ops.len(), 2, "expected copy_buffer + barrier, got {ops:?}");
+        assert!(matches!(ops[0], TelemMockOp::CopyBuffer { dst, .. } if dst == legacy_counter));
+        assert_eq!(ops[1], TelemMockOp::BufferBarrier(expected_legacy));
+    }
+    legacy_buf.destroy_after_quiesce();
+
+    // 4. Barrier failure cleans up all allocated buffers and latches `init_failed`.
+    for use_global in [true, false] {
+        let host_fail = MockBvhTelemetryHost::new_with_global_barriers(use_global);
+        host_fail.fail_barrier.store(true, Ordering::Relaxed);
+        let fail_buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&host_fail) as Arc<dyn HostGpu>);
+        assert_eq!(fail_buf.ensure_bda(true), None);
+        assert!(!fail_buf.has_allocated_host_resources());
+        assert_eq!(fail_buf.bda_if_allocated(), 0);
+        let created = host_fail.created_buffers.load(Ordering::Relaxed);
+        let destroyed = host_fail.destroyed_buffers.load(Ordering::Relaxed);
+        assert_eq!(created, 3);
+        assert_eq!(
+            destroyed, created,
+            "barrier failure must destroy all buffers"
+        );
+        assert_eq!(host_fail.submits.load(Ordering::Relaxed), 0);
+
+        // Retry stays latched as a strict no-op.
+        host_fail.fail_barrier.store(false, Ordering::Relaxed);
+        assert_eq!(fail_buf.ensure_bda(true), None);
+        assert_eq!(host_fail.created_buffers.load(Ordering::Relaxed), created);
+        assert_eq!(host_fail.submits.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn bvh_telemetry_fail_closed_on_wait_fence_and_surviving_cmdlist_lifetime() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    // 1. `allocate_zeroed_buffers`: submit succeeds + wait_fence fails -> ZERO destroys of
+    //    in-flight buffers, command list, or fence; latch failed and BDA remains 0.
+    let host_init_fail = MockBvhTelemetryHost::new_with_global_barriers(true);
+    host_init_fail
+        .fail_init_wait_fence
+        .store(true, Ordering::Relaxed);
+    let init_fail_buf =
+        BvhTelemetryBuffer::new_isolated(Arc::clone(&host_init_fail) as Arc<dyn HostGpu>);
+    assert_eq!(init_fail_buf.ensure_bda(true), None);
+    assert!(!init_fail_buf.has_allocated_host_resources());
+    assert_eq!(init_fail_buf.bda_if_allocated(), 0);
+    assert_eq!(host_init_fail.submits.load(Ordering::Relaxed), 1);
+    assert_eq!(host_init_fail.created_buffers.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        host_init_fail.destroyed_buffers.load(Ordering::Relaxed),
+        0,
+        "must not destroy zero_buf/counter_buf/staging_buf while init copy may be in flight"
+    );
+    assert_eq!(
+        host_init_fail.destroyed_cmd_lists.load(Ordering::Relaxed),
+        0,
+        "must not destroy init cmdlist while init copy may be in flight"
+    );
+    assert_eq!(
+        host_init_fail.destroyed_fences.load(Ordering::Relaxed),
+        0,
+        "must not destroy init fence while init copy may be in flight"
+    );
+    // Retry remains latched as a strict no-op.
+    assert_eq!(init_fail_buf.ensure_bda(true), None);
+    assert_eq!(host_init_fail.submits.load(Ordering::Relaxed), 1);
+    drop(init_fail_buf);
+    assert_eq!(host_init_fail.destroyed_buffers.load(Ordering::Relaxed), 0);
+
+    // 2. `destroy_after_quiesce`: readback submit succeeds + wait_fence fails -> ZERO destroys
+    //    of in-flight counter_buf, staging_buf, readback cmdlist, or readback fence.
+    let host_rb_fail = MockBvhTelemetryHost::new_with_global_barriers(true);
+    let rb_fail_buf =
+        BvhTelemetryBuffer::new_isolated(Arc::clone(&host_rb_fail) as Arc<dyn HostGpu>);
+    assert!(rb_fail_buf.ensure_bda(true).is_some());
+    let destroyed_bufs_after_init = host_rb_fail.destroyed_buffers.load(Ordering::Relaxed);
+    let destroyed_cmds_after_init = host_rb_fail.destroyed_cmd_lists.load(Ordering::Relaxed);
+    let destroyed_fences_after_init = host_rb_fail.destroyed_fences.load(Ordering::Relaxed);
+    assert_eq!(destroyed_bufs_after_init, 1); // zero_buf only
+    host_rb_fail
+        .fail_readback_wait_fence
+        .store(true, Ordering::Relaxed);
+    rb_fail_buf.destroy_after_quiesce();
+    assert!(!rb_fail_buf.has_allocated_host_resources());
+    assert_eq!(rb_fail_buf.bda_if_allocated(), 0);
+    assert_eq!(
+        host_rb_fail.destroyed_buffers.load(Ordering::Relaxed),
+        destroyed_bufs_after_init,
+        "must not destroy counter_buf/staging_buf when readback wait_fence fails"
+    );
+    assert_eq!(
+        host_rb_fail.destroyed_cmd_lists.load(Ordering::Relaxed),
+        destroyed_cmds_after_init,
+        "must not destroy readback cmdlist when readback wait_fence fails"
+    );
+    assert_eq!(
+        host_rb_fail.destroyed_fences.load(Ordering::Relaxed),
+        destroyed_fences_after_init,
+        "must not destroy readback fence when readback wait_fence fails"
+    );
+
+    // 3. `DeviceState::drop` while a `CommandListState` still holds `Arc<BvhTelemetryBuffer>`:
+    //    counter_buf stays alive & valid until the command list drops, then quiesces + destroys.
+    let host_life = MockBvhTelemetryHost::new_with_global_barriers(true);
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host_life) as Arc<dyn HostGpu>;
+    let dev = crate::device::create_device(Arc::clone(&host_dyn));
+    dev.state.set_rt_control(RtControlConfig {
+        bvh_telemetry_enabled: true,
+        ..Default::default()
+    });
+    let bda = dev.state.bvh_telemetry.bda_if_allocated();
+    assert_ne!(bda, 0);
+    let cmd_obj = new_command_list(
+        Arc::clone(&host_dyn),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .expect("cmdlist");
+    cmd_obj
+        .state
+        .set_bvh_telemetry(Arc::clone(&dev.state.bvh_telemetry));
+    let created_after_init = host_life.created_buffers.load(Ordering::Relaxed);
+    let destroyed_before_dev_drop = host_life.destroyed_buffers.load(Ordering::Relaxed);
+    let wait_idles_before_dev_drop = host_life.wait_idles.load(Ordering::Relaxed);
+    assert_eq!(created_after_init, 3);
+    assert_eq!(destroyed_before_dev_drop, 1); // zero_buf only
+
+    drop(dev);
+    let surviving = cmd_obj.state.bvh_telemetry().expect("surviving arc");
+    assert!(surviving.has_allocated_host_resources());
+    assert_eq!(surviving.bda_if_allocated(), bda);
+    assert_eq!(
+        host_life.destroyed_buffers.load(Ordering::Relaxed),
+        destroyed_before_dev_drop,
+        "DeviceState::drop must not destroy counter_buf while a CommandListState holds an Arc"
+    );
+
+    drop(cmd_obj);
+    assert!(
+        host_life.wait_idles.load(Ordering::Relaxed) > wait_idles_before_dev_drop,
+        "last Arc drop must quiesce via wait_idle before destroying buffers"
+    );
+    assert_eq!(
+        host_life.destroyed_buffers.load(Ordering::Relaxed),
+        created_after_init,
+        "counter_buf and staging_buf must be destroyed once the last CommandListState drops"
+    );
 }
 
 #[test]
