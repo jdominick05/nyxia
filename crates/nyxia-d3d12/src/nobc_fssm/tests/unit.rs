@@ -4863,6 +4863,264 @@ fn format_fssm_spv_err_cfg_summary_centers_window_around_late_err_block() {
 }
 
 #[test]
+fn format_fssm_spv_err_ir_summary_block_start_phis_prioritized_and_all_arm_kinds() {
+    let decode_words = |words: &[u32]| {
+        let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+        gfx10::decode(&bytes).expect("decode")
+    };
+    let s_mov_0 = 0xBE80_0300 | 0x80; // s_mov_b32 s0, 0
+    let decoded = decode_words(&[s_mov_0, S_NOP_0, S_ENDPGM]);
+    let def_inst = ir::Inst {
+        machine: decoded[0].clone(),
+        fields: decoded[0].fields(false),
+        reads: Vec::new(),
+        writes: vec![(Reg::S(0), Value(20))],
+    };
+
+    let mk_block = |offset: usize,
+                    preds: Vec<usize>,
+                    phis: Vec<ir::Phi>,
+                    insts: Vec<ir::Inst>,
+                    exit: ir::Exit| ir::Block {
+        offset,
+        preds,
+        phis,
+        insts,
+        exit,
+    };
+
+    let program = ir::Program {
+        wave64: false,
+        vgprs: 4,
+        code: Vec::new(),
+        code_intervals: Vec::new(),
+        blocks: vec![
+            // b0@0x0 -> branch to 1, 2
+            mk_block(
+                0x0,
+                vec![],
+                Vec::new(),
+                vec![def_inst],
+                ir::Exit::Branch {
+                    taken: 1,
+                    not_taken: 2,
+                },
+            ),
+            // b1@0x10 -> jump to 3; defines phi Value(10)
+            mk_block(
+                0x10,
+                vec![0],
+                vec![ir::Phi {
+                    reg: Reg::S(2),
+                    value: Value(10),
+                    args: vec![Value(1)],
+                }],
+                Vec::new(),
+                ir::Exit::Jump(3),
+            ),
+            // b2@0x20 -> indirect (exercises indirect exit kind)
+            mk_block(0x20, vec![0], Vec::new(), Vec::new(), ir::Exit::Indirect),
+            // b3@0x30: block start with mixed special + ordinary phis and all arm kinds:
+            //   Value(1)  -> in(s1)
+            //   Value(10) -> phi(b1@0x10)
+            //   Value(20) -> op@0x0
+            //   Value(99) -> undef
+            // Ordinary phis (v0, s0) must sort before special phis (exec_lo, scc).
+            mk_block(
+                0x30,
+                vec![1, 2, 0],
+                vec![
+                    ir::Phi {
+                        reg: Reg::S(ir::EXEC),
+                        value: Value(30),
+                        args: vec![Value(1), Value(1), Value(1)],
+                    },
+                    ir::Phi {
+                        reg: Reg::Scc,
+                        value: Value(31),
+                        args: vec![Value(20), Value(20), Value(20)],
+                    },
+                    ir::Phi {
+                        reg: Reg::S(0),
+                        value: Value(32),
+                        args: vec![Value(1), Value(10), Value(20)],
+                    },
+                    ir::Phi {
+                        reg: Reg::V(0),
+                        value: Value(33),
+                        args: vec![Value(99), Value(10), Value(1)],
+                    },
+                ],
+                Vec::new(),
+                ir::Exit::End,
+            ),
+        ],
+        inputs: vec![(Reg::S(1), Value(1))],
+    };
+
+    let summary = format_fssm_spv_err_ir_summary(&program, 0x30, false);
+    assert_eq!(
+        summary,
+        "b=3@0x30 start=true preds=[1:jump,2:indirect,0:branch] phis=[s0(in(s1),phi(b1@0x10),op@0x0);v0(undef,phi(b1@0x10),in(s1));exec_lo(in(s1),in(s1),in(s1));scc(op@0x0,op@0x0,op@0x0)]"
+    );
+    assert!(!summary.contains('/') && !summary.contains('\\') && !summary.contains('\n'));
+}
+
+#[test]
+fn format_fssm_spv_err_ir_summary_defs_expand_phi_filter_specials_and_redact_literals() {
+    let decode_words = |words: &[u32]| {
+        let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+        gfx10::decode(&bytes).expect("decode")
+    };
+    // [0] @0x0: s_mov_b32 s0, 0x12345678 (2 dwords -> literal MUST redact as `lit`)
+    // [1] @0x8: s_mov_b32 s4, s0 (1 dword -> interior offset inside b1)
+    // [2] @0xc: s_endpgm
+    let s_mov_lit = 0xBE80_0300 | 0xFF;
+    let s_mov_s4_s0 = 0xBE80_0300 | (4 << 16);
+    let decoded = decode_words(&[s_mov_lit, 0x1234_5678, s_mov_s4_s0, S_ENDPGM]);
+    assert_eq!(decoded[0].offset, 0);
+    assert_eq!(decoded[1].offset, 8);
+
+    let lit_def_inst = ir::Inst {
+        machine: decoded[0].clone(),
+        fields: decoded[0].fields(false),
+        reads: Vec::new(),
+        writes: vec![(Reg::S(0), Value(20))],
+    };
+    let failing_inst = ir::Inst {
+        machine: decoded[1].clone(),
+        fields: decoded[1].fields(false),
+        // Include duplicate s0, implicit specials (exec, scc, vcc, m0), input s1,
+        // literal-defining s0, phi-defined v2 (with cycle back to itself!), and undef v3.
+        reads: vec![
+            (Reg::S(ir::EXEC), Value(50)),
+            (Reg::Scc, Value(51)),
+            (Reg::S(ir::VCC), Value(52)),
+            (Reg::S(107), Value(53)),
+            (Reg::S(ir::M0), Value(54)),
+            (Reg::S(127), Value(55)),
+            (Reg::S(1), Value(1)),
+            (Reg::S(0), Value(20)),
+            (Reg::S(0), Value(20)), // duplicate reg must be deduplicated
+            (Reg::V(2), Value(40)),
+            (Reg::V(3), Value(99)),
+        ],
+        writes: vec![(Reg::S(4), Value(60))],
+    };
+
+    let program = ir::Program {
+        wave64: false,
+        vgprs: 8,
+        code: Vec::new(),
+        code_intervals: Vec::new(),
+        blocks: vec![
+            ir::Block {
+                offset: 0x0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: vec![lit_def_inst],
+                exit: ir::Exit::Jump(1),
+            },
+            ir::Block {
+                offset: 0x4,
+                preds: vec![0, 1],
+                // Self-referencing loop phi checks 1-level resolution is cycle-safe.
+                phis: vec![ir::Phi {
+                    reg: Reg::V(2),
+                    value: Value(40),
+                    args: vec![Value(1), Value(40), Value(20)],
+                }],
+                insts: vec![failing_inst],
+                exit: ir::Exit::End,
+            },
+        ],
+        inputs: vec![(Reg::S(1), Value(1))],
+    };
+
+    // Offset 9 is inside instruction at 0x8 (non-start offset of b1@0x4).
+    let summary = format_fssm_spv_err_ir_summary(&program, 0x9, false);
+    assert_eq!(
+        summary,
+        "b=1@0x4 start=false preds=[0:jump,1:end] defs=[s1=in(s1);s0=s_mov_b32(s0<-lit);v2=phi(b1@0x4:in(s1),phi(b1@0x4),op@0x0);v3=undef]"
+    );
+    assert!(
+        !summary.contains("12345678"),
+        "raw literal leaked: {summary}"
+    );
+    assert!(!summary.contains("exec"), "exec leaked: {summary}");
+    assert!(!summary.contains("scc"), "scc leaked: {summary}");
+    assert!(!summary.contains("vcc"), "vcc leaked: {summary}");
+    assert!(!summary.contains("m0"), "m0 leaked: {summary}");
+    assert!(
+        !summary.contains("phis="),
+        "non-start must omit phis: {summary}"
+    );
+
+    // Unmatched offset returns b=none@0x... without panicking.
+    assert_eq!(
+        format_fssm_spv_err_ir_summary(&program, 0xDEAD, false),
+        "b=none@0xdead"
+    );
+}
+
+#[test]
+fn format_fssm_spv_err_ir_summary_enforces_deterministic_char_cap() {
+    let mut phis = Vec::new();
+    for i in 0..80u8 {
+        phis.push(ir::Phi {
+            reg: Reg::V(i),
+            value: Value(100 + u32::from(i)),
+            args: vec![Value(1), Value(2), Value(3), Value(4)],
+        });
+    }
+    let program = ir::Program {
+        wave64: false,
+        vgprs: 80,
+        code: Vec::new(),
+        code_intervals: Vec::new(),
+        blocks: vec![
+            ir::Block {
+                offset: 0x0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: ir::Exit::Jump(1),
+            },
+            ir::Block {
+                offset: 0x10,
+                preds: vec![0, 0, 0, 0],
+                phis,
+                insts: Vec::new(),
+                exit: ir::Exit::End,
+            },
+        ],
+        inputs: vec![
+            (Reg::S(0), Value(1)),
+            (Reg::S(1), Value(2)),
+            (Reg::S(2), Value(3)),
+            (Reg::S(3), Value(4)),
+        ],
+    };
+
+    let full = format_fssm_spv_err_ir_summary(&program, 0x10, false);
+    assert!(
+        full.len() <= MAX_FSSM_SPV_ERR_IR_CHARS,
+        "len={}",
+        full.len()
+    );
+    assert!(
+        full.ends_with("..."),
+        "expected truncation ellipsis: {full}"
+    );
+    assert!(full.starts_with("b=1@0x10 start=true preds=[0:jump,0:jump,0:jump,0:jump] phis=[v0("));
+    assert_eq!(full, format_fssm_spv_err_ir_summary(&program, 0x10, false));
+
+    let tight = format_fssm_spv_err_ir_summary_with_cap(&program, 0x10, false, 64);
+    assert!(tight.len() <= 64, "tight len={}: {tight}", tight.len());
+    assert!(tight.ends_with("..."), "tight expected ellipsis: {tight}");
+}
+
+#[test]
 fn format_inst_operand_summary_covers_scalar_mask_valu_literal_and_attr() {
     let decode_words = |words: &[u32]| {
         let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();

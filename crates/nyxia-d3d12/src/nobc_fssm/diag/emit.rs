@@ -1,5 +1,7 @@
 use super::super::*;
-use super::cfg::{format_fssm_spv_err_cfg_summary, is_cfg_structurizer_refusal};
+use super::cfg::{
+    format_fssm_spv_err_cfg_summary, format_fssm_spv_err_ir_summary, is_cfg_structurizer_refusal,
+};
 use super::dedup::{
     EXP_TARGET_DIAG_DEDUPER, HDR_DIAG_DEDUPER, SGPR_DIAG_DEDUPER, SPV_ERR_DIAG_DEDUPER,
     VGPR_DIAG_DEDUPER, normalize_spv_err_for_dedup,
@@ -890,6 +892,12 @@ pub(in super::super) fn maybe_emit_fssm_spv_err_diag(
     {
         let cfg = format_fssm_spv_err_cfg_summary(prog, err_offset);
         let _ = write!(line, " cfg={cfg}");
+    }
+    if let (Some(prog), Some(off)) = (program, err_offset)
+        && phase != "decode"
+    {
+        let err_ir = format_fssm_spv_err_ir_summary(prog, off, compiled_wave64);
+        let _ = write!(line, " err_ir={{{err_ir}}}");
     }
     let _ = write!(line, " sig_sample={sample}/{max_samples}");
     eprintln!("{line}");

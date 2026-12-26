@@ -1,11 +1,16 @@
 use super::super::*;
-use super::format::truncate_diag_ascii;
+use super::format::{
+    format_inst_operand_summary, format_scalar_operand, format_vector_operand, truncate_diag_ascii,
+};
 
 /// Maximum number of CFG blocks formatted in `cfg=...` in `fssm_spv_err_diag`.
 const MAX_FSSM_SPV_ERR_CFG_BLOCKS: usize = 96;
 
 /// Maximum character length of `cfg=...` in `fssm_spv_err_diag`.
 const MAX_FSSM_SPV_ERR_CFG_CHARS: usize = 1500;
+
+/// Maximum character length of `err_ir={...}` in `fssm_spv_err_diag`.
+pub(in super::super) const MAX_FSSM_SPV_ERR_IR_CHARS: usize = 1536;
 
 /// Structured predicate matching `gfx10-spv` CFG structurizer refusals.
 ///
@@ -45,14 +50,19 @@ pub(in super::super) fn is_cfg_structurizer_refusal(err: &gfx10_spv::ShaderError
         || what.starts_with("switch")
 }
 
+fn inst_contains_offset(inst: &ir::Inst, offset: usize) -> bool {
+    let byte_len = inst.machine.words.len().saturating_mul(4);
+    let end = inst.machine.offset.saturating_add(byte_len);
+    offset >= inst.machine.offset && offset < end
+}
+
 fn find_first_block_for_offset(program: &ir::Program, offset: usize) -> Option<usize> {
     program.blocks.iter().position(|block| {
         block.offset == offset
-            || block.insts.iter().any(|inst| {
-                let byte_len = inst.machine.words.len().saturating_mul(4);
-                let end = inst.machine.offset.saturating_add(byte_len);
-                offset >= inst.machine.offset && offset < end
-            })
+            || block
+                .insts
+                .iter()
+                .any(|inst| inst_contains_offset(inst, offset))
     })
 }
 
@@ -262,4 +272,176 @@ pub(in super::super) fn format_fssm_spv_err_cfg_summary(
         MAX_FSSM_SPV_ERR_CFG_BLOCKS,
         MAX_FSSM_SPV_ERR_CFG_CHARS,
     )
+}
+
+fn exit_kind_label(exit: ir::Exit) -> &'static str {
+    match exit {
+        ir::Exit::Jump(_) => "jump",
+        ir::Exit::Branch { .. } => "branch",
+        ir::Exit::Indirect => "indirect",
+        ir::Exit::End => "end",
+    }
+}
+
+fn is_ordinary_phi_reg(reg: Reg) -> bool {
+    matches!(reg, Reg::V(_)) || matches!(reg, Reg::S(c) if c < FIRST_SPECIAL_SGPR)
+}
+
+fn is_implicit_special_reg(reg: Reg) -> bool {
+    match reg {
+        Reg::Scc => true,
+        Reg::S(c) => matches!(c, ir::VCC | 107 | ir::M0 | ir::EXEC | 127),
+        Reg::V(_) => false,
+    }
+}
+
+fn format_ir_reg(reg: Reg) -> String {
+    match reg {
+        Reg::S(c) => format_scalar_operand(c, 1),
+        Reg::Scc => "scc".to_string(),
+        Reg::V(r) => format_vector_operand(r, 1),
+    }
+}
+
+fn format_ir_value_arm(
+    val: Value,
+    program: &ir::Program,
+    inputs: &HashMap<Value, Reg>,
+    phis: &HashMap<Value, (usize, &ir::Phi)>,
+    inst_defs: &HashMap<Value, &ir::Inst>,
+) -> String {
+    if let Some(&reg) = inputs.get(&val) {
+        format!("in({})", format_ir_reg(reg))
+    } else if let Some(&(phi_block, _)) = phis.get(&val) {
+        format!("phi(b{phi_block}@0x{:x})", program.blocks[phi_block].offset)
+    } else if let Some(def_inst) = inst_defs.get(&val) {
+        format!("op@0x{:x}", def_inst.machine.offset)
+    } else {
+        "undef".to_string()
+    }
+}
+
+/// Format a compact, redacted, one-level symbolic SSA phi/def summary for
+/// `err_ir={...}` in `fssm_spv_err_diag`, bounded to `max_chars`.
+pub(in super::super) fn format_fssm_spv_err_ir_summary_with_cap(
+    program: &ir::Program,
+    err_offset: usize,
+    wave64: bool,
+    max_chars: usize,
+) -> String {
+    let Some(block_idx) = find_first_block_for_offset(program, err_offset) else {
+        return truncate_diag_ascii(format!("b=none@0x{err_offset:x}"), max_chars);
+    };
+
+    let mut inputs: HashMap<Value, Reg> = HashMap::with_capacity(program.inputs.len());
+    for &(reg, val) in &program.inputs {
+        inputs.entry(val).or_insert(reg);
+    }
+    let mut phis: HashMap<Value, (usize, &ir::Phi)> = HashMap::new();
+    let mut inst_defs: HashMap<Value, &ir::Inst> = HashMap::new();
+    for (idx, block) in program.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            phis.entry(phi.value).or_insert((idx, phi));
+        }
+        for inst in &block.insts {
+            for &(_, val) in &inst.writes {
+                inst_defs.entry(val).or_insert(inst);
+            }
+        }
+    }
+
+    let block = &program.blocks[block_idx];
+    let is_start = block.offset == err_offset;
+    let mut preds = String::new();
+    for (i, &pred_idx) in block.preds.iter().enumerate() {
+        if i > 0 {
+            preds.push(',');
+        }
+        let term = program
+            .blocks
+            .get(pred_idx)
+            .map_or("?", |p| exit_kind_label(p.exit));
+        let _ = write!(preds, "{pred_idx}:{term}");
+    }
+
+    let mut out = format!(
+        "b={block_idx}@0x{:x} start={is_start} preds=[{preds}]",
+        block.offset
+    );
+
+    if is_start {
+        let mut sorted_phis: Vec<&ir::Phi> = block.phis.iter().collect();
+        sorted_phis.sort_by_key(|phi| !is_ordinary_phi_reg(phi.reg));
+        out.push_str(" phis=[");
+        for (i, phi) in sorted_phis.into_iter().enumerate() {
+            if i > 0 {
+                out.push(';');
+            }
+            let _ = write!(out, "{}(", format_ir_reg(phi.reg));
+            for (j, &arg) in phi.args.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format_ir_value_arm(
+                    arg, program, &inputs, &phis, &inst_defs,
+                ));
+            }
+            out.push(')');
+        }
+        out.push(']');
+    }
+
+    if let Some(err_inst) = block
+        .insts
+        .iter()
+        .find(|inst| inst_contains_offset(inst, err_offset))
+    {
+        let mut seen_regs = HashSet::new();
+        out.push_str(" defs=[");
+        let mut emitted = 0usize;
+        for &(reg, val) in &err_inst.reads {
+            if is_implicit_special_reg(reg) || !seen_regs.insert(reg) {
+                continue;
+            }
+            if emitted > 0 {
+                out.push(';');
+            }
+            let def_summary = if let Some(&in_reg) = inputs.get(&val) {
+                format!("in({})", format_ir_reg(in_reg))
+            } else if let Some(&(phi_block, phi)) = phis.get(&val) {
+                let mut arms = String::new();
+                for (j, &arg) in phi.args.iter().enumerate() {
+                    if j > 0 {
+                        arms.push(',');
+                    }
+                    arms.push_str(&format_ir_value_arm(
+                        arg, program, &inputs, &phis, &inst_defs,
+                    ));
+                }
+                format!(
+                    "phi(b{phi_block}@0x{:x}:{arms})",
+                    program.blocks[phi_block].offset
+                )
+            } else if let Some(def_inst) = inst_defs.get(&val) {
+                format_inst_operand_summary(&def_inst.machine, wave64)
+            } else {
+                "undef".to_string()
+            };
+            let _ = write!(out, "{}={def_summary}", format_ir_reg(reg));
+            emitted += 1;
+        }
+        out.push(']');
+    }
+
+    truncate_diag_ascii(out, max_chars)
+}
+
+/// Format a compact, redacted, one-level symbolic SSA phi/def summary for
+/// `err_ir={...}` in `fssm_spv_err_diag`.
+pub(in super::super) fn format_fssm_spv_err_ir_summary(
+    program: &ir::Program,
+    err_offset: usize,
+    wave64: bool,
+) -> String {
+    format_fssm_spv_err_ir_summary_with_cap(program, err_offset, wave64, MAX_FSSM_SPV_ERR_IR_CHARS)
 }
