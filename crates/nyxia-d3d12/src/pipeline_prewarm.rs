@@ -294,6 +294,12 @@ impl PipelinePrewarmPool {
         self.threads > 0
     }
 
+    /// Whether the pool's target host supports native [`PrimitiveTopology::RectList`].
+    #[must_use]
+    pub(crate) fn supports_rect_list(&self) -> bool {
+        self.shared.host.features().rect_list
+    }
+
     /// Queue `target` with priority `rank` (lower runs first, ties in submission order).
     ///
     /// Never blocks and never compiles on the caller's thread.

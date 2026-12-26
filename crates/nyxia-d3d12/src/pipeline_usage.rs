@@ -94,7 +94,7 @@ pub const DEFAULT_PREWARM_USAGE_CAP: usize = 4096;
 pub const USAGE_FILE_SUFFIX: &str = ".pipeline_usage.bin";
 
 /// Number of distinct variant discriminators (one per [`PrimitiveTopology`]).
-const VARIANT_COUNT: usize = 5;
+const VARIANT_COUNT: usize = 6;
 const SEQ_UNSET: u32 = u32::MAX;
 
 /// Derive the sibling `<pipeline-cache>.pipeline_usage.bin` path for a pipeline cache file.
@@ -180,6 +180,7 @@ pub const fn topology_code(topology: PrimitiveTopology) -> u8 {
         PrimitiveTopology::LineStrip => 2,
         PrimitiveTopology::TriangleList => 3,
         PrimitiveTopology::TriangleStrip => 4,
+        PrimitiveTopology::RectList => 5,
     }
 }
 
@@ -192,6 +193,7 @@ pub const fn topology_from_code(code: u8) -> Option<PrimitiveTopology> {
         2 => Some(PrimitiveTopology::LineStrip),
         3 => Some(PrimitiveTopology::TriangleList),
         4 => Some(PrimitiveTopology::TriangleStrip),
+        5 => Some(PrimitiveTopology::RectList),
         _ => None,
     }
 }
@@ -974,8 +976,10 @@ pub(crate) fn prewarm_graphics_from_journal(
     let Some(tracker) = template.variants.usage_tracker() else {
         return 0;
     };
+    let allow_rect_list = pool.supports_rect_list();
     enqueue_planned(pool, tracker, eager, |variant| {
         topology_from_code(variant)
+            .filter(|&topology| allow_rect_list || topology != PrimitiveTopology::RectList)
             .map(|topology| PrewarmTarget::Graphics(Arc::clone(template), topology))
     })
 }

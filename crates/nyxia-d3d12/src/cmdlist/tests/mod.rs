@@ -7108,6 +7108,9 @@ fn expand_rectlist_vertex_data_float_half_norm_and_bounds() {
 struct TopoCaptureHost {
     inner: gantry_host_api::mock::MockHost,
     features: gantry_host_api::device::Features,
+    reject_rect_list: AtomicBool,
+    created_topologies: Mutex<HashMap<GraphicsPipelineId, PrimitiveTopology>>,
+    bound_topologies: Mutex<Vec<PrimitiveTopology>>,
     events: Mutex<Vec<String>>,
     uploaded_buffers: Mutex<HashMap<BufferId, Vec<u8>>>,
     destroyed_buffers: Mutex<Vec<BufferId>>,
@@ -7116,11 +7119,19 @@ struct TopoCaptureHost {
 
 impl TopoCaptureHost {
     fn new() -> Self {
+        Self::with_rect_list(false, false)
+    }
+
+    fn with_rect_list(rect_list: bool, reject_rect_list: bool) -> Self {
         let inner = gantry_host_api::mock::MockHost::new();
-        let features = inner.features().clone();
+        let mut features = *inner.features();
+        features.rect_list = rect_list;
         Self {
             inner,
             features,
+            reject_rect_list: AtomicBool::new(reject_rect_list),
+            created_topologies: Mutex::new(HashMap::new()),
+            bound_topologies: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
             uploaded_buffers: Mutex::new(HashMap::new()),
             destroyed_buffers: Mutex::new(Vec::new()),
@@ -7227,7 +7238,19 @@ impl HostGpu for TopoCaptureHost {
         &self,
         desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
-        self.inner.create_graphics_pipeline(desc)
+        let mut forwarded = desc.clone();
+        if desc.topology == PrimitiveTopology::RectList
+            && self.features.rect_list
+            && !self.reject_rect_list.load(Ordering::Relaxed)
+        {
+            forwarded.topology = PrimitiveTopology::TriangleList;
+        }
+        let id = self.inner.create_graphics_pipeline(&forwarded)?;
+        self.created_topologies
+            .lock()
+            .unwrap()
+            .insert(id, desc.topology);
+        Ok(id)
     }
     fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
         self.inner.destroy_graphics_pipeline(id);
@@ -7307,6 +7330,15 @@ impl HostGpu for TopoCaptureHost {
         cmd: CommandListId,
         pipeline: GraphicsPipelineId,
     ) -> GpuResult<()> {
+        if let Some(topo) = self
+            .created_topologies
+            .lock()
+            .unwrap()
+            .get(&pipeline)
+            .copied()
+        {
+            self.bound_topologies.lock().unwrap().push(topo);
+        }
         self.inner.bind_graphics_pipeline(cmd, pipeline)
     }
     fn bind_compute_pipeline(
@@ -7449,7 +7481,27 @@ fn make_topo_test_env(
     ComPtr<ID3D12GraphicsCommandList>,
     ComPtr<ID3D12PipelineState>,
 ) {
-    let host = Arc::new(TopoCaptureHost::new());
+    make_topo_test_env_with_host(
+        Arc::new(TopoCaptureHost::new()),
+        is_xbox,
+        query,
+        vertices,
+        per_instance_slots,
+    )
+}
+
+fn make_topo_test_env_with_host(
+    host: Arc<TopoCaptureHost>,
+    is_xbox: bool,
+    query: Option<crate::exports::VirtualAllocationQueryCallback>,
+    vertices: Vec<VertexElement>,
+    per_instance_slots: Vec<u32>,
+) -> (
+    Arc<TopoCaptureHost>,
+    Arc<BufferAddressRegistry>,
+    ComPtr<ID3D12GraphicsCommandList>,
+    ComPtr<ID3D12PipelineState>,
+) {
     let host_dyn: Arc<dyn HostGpu> = host.clone();
     let buffer_addrs = Arc::new(BufferAddressRegistry::default());
     let uma_importer = query.map(|q| {
@@ -11084,4 +11136,178 @@ fn attachmentless_render_pass_zero_or_missing_area_fails_closed_without_drawing(
     let (ops_none, _, _) = cl_none.state.snapshot_for_frame_inspect();
     assert!(!ops_none.iter().any(|op| matches!(op, ReplayOp::Draw(_))));
     assert_eq!(unsafe { cmd_close(cl_none.as_void_ptr()) }, E_FAIL);
+}
+
+fn make_native_rectlist_test_env(
+    host: Arc<TopoCaptureHost>,
+    is_xbox: bool,
+) -> (
+    Arc<TopoCaptureHost>,
+    ComPtr<ID3D12GraphicsCommandList>,
+    ComPtr<ID3D12PipelineState>,
+) {
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let cl = new_command_list_with_vtbl(
+        &CMDLIST_VTBL,
+        Arc::clone(&host_dyn),
+        Arc::new(DescriptorRegistry::default()),
+        buffer_addrs,
+        Arc::new(DualDepthUavRegistry::default()),
+        None,
+        Arc::new(DeferredHostHandleReaper::new_detached()),
+        None,
+        None,
+        Arc::new(crate::rt_control::RtControlState::from_env()),
+        None,
+        0,
+        std::ptr::null_mut(),
+        is_xbox,
+    )
+    .expect("cmdlist");
+    let rs_id = host_dyn
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .unwrap();
+    let rs_owner = Arc::new(crate::host_handle::OwnedRootSignature::new_detached(
+        Arc::clone(&host_dyn),
+        rs_id,
+    ));
+    let tmpl = GraphicsPipelineTemplate::new(
+        rs_id,
+        Arc::new(vec![0u32; 1]),
+        Arc::new(vec![0u32; 1]),
+        Vec::new(),
+        Vec::new(),
+        vec![gantry_host_api::pipeline::RenderTargetState::new(
+            Format::R8G8B8A8Unorm,
+        )],
+        None,
+        gantry_host_api::pipeline::DepthState::default(),
+        gantry_host_api::pipeline::RasterState::default(),
+        1,
+        PrimitiveTopology::TriangleList,
+        None,
+        None,
+        crate::pipeline::GraphicsVariantCache::new(),
+        Some(rs_owner),
+    );
+    let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
+    let rt_tex = host_dyn
+        .create_texture(&gantry_host_api::resource::TextureDesc::texture_2d(
+            1,
+            1,
+            Format::R8G8B8A8Unorm,
+            gantry_host_api::resource::TextureUsage {
+                render_target: true,
+                ..gantry_host_api::resource::TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+    let rt_view = host_dyn
+        .create_texture_view(&gantry_host_api::resource::TextureViewDesc::level_zero(
+            rt_tex,
+            Format::R8G8B8A8Unorm,
+        ))
+        .unwrap();
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.bound_rtvs.push(rt_view);
+        rec.bound_rtv0_dims = Some((1, 1));
+        rec.bound_rtv0_tex_id = Some(rt_tex);
+    }
+    unsafe { ((*cl.vtbl).set_pipeline_state)(cl.as_void_ptr(), pso.as_void_ptr()) };
+    (host, cl, pso)
+}
+
+#[test]
+fn xbox_rectlist_uses_native_pipeline_variant_when_host_supports_rect_list() {
+    let host = Arc::new(TopoCaptureHost::with_rect_list(true, false));
+    let (host, cl, _pso) = make_native_rectlist_test_env(host, true);
+    unsafe {
+        ((*cl.vtbl).ia_set_primitive_topology)(
+            cl.as_void_ptr(),
+            D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST,
+        );
+        // No vertex or index buffer bound (procedural draw); native RectList dispatches directly.
+        ((*cl.vtbl).draw_instanced)(cl.as_void_ptr(), 3, 2, 0, 1);
+        ((*cl.vtbl).draw_indexed_instanced)(cl.as_void_ptr(), 6, 1, 2, 0, 3);
+    }
+    assert_eq!(
+        cl.state.recording.lock().unwrap().topology,
+        Some(PrimitiveTopology::RectList)
+    );
+    assert!(host.uploaded_buffers.lock().unwrap().is_empty());
+    assert!(
+        host.bound_topologies
+            .lock()
+            .unwrap()
+            .contains(&PrimitiveTopology::RectList),
+        "expected RectList variant to be bound before draws"
+    );
+    assert_eq!(
+        *host.events.lock().unwrap(),
+        vec![
+            "draw vc=3 ic=2 fv=0 fi=1",
+            "draw_idx ic=6 inst=1 fi=2 bv=0 finst=3",
+        ]
+    );
+}
+
+#[test]
+fn desktop_topology_17_never_selects_native_rect_list() {
+    let host = Arc::new(TopoCaptureHost::with_rect_list(true, false));
+    let (host, cl, _pso) = make_native_rectlist_test_env(host, false);
+    unsafe {
+        ((*cl.vtbl).ia_set_primitive_topology)(
+            cl.as_void_ptr(),
+            D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST,
+        );
+        ((*cl.vtbl).draw_instanced)(cl.as_void_ptr(), 3, 1, 0, 0);
+    }
+    assert_ne!(
+        cl.state.recording.lock().unwrap().topology,
+        Some(PrimitiveTopology::RectList)
+    );
+    assert_eq!(
+        cl.state.recording.lock().unwrap().topology,
+        Some(PrimitiveTopology::TriangleList)
+    );
+    assert!(
+        !host
+            .bound_topologies
+            .lock()
+            .unwrap()
+            .contains(&PrimitiveTopology::RectList),
+        "desktop D3D12 topology 17 must never bind a RectList pipeline"
+    );
+}
+
+#[test]
+fn xbox_rectlist_host_rejection_fails_closed_without_triangle_fallback() {
+    let host = Arc::new(TopoCaptureHost::with_rect_list(true, true));
+    let (host, cl, _pso) = make_native_rectlist_test_env(host, true);
+    unsafe {
+        ((*cl.vtbl).ia_set_primitive_topology)(
+            cl.as_void_ptr(),
+            D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST,
+        );
+        ((*cl.vtbl).draw_instanced)(cl.as_void_ptr(), 3, 1, 0, 0);
+    }
+    assert!(host.uploaded_buffers.lock().unwrap().is_empty());
+    assert!(
+        host.events.lock().unwrap().is_empty(),
+        "host rejecting RectList must fail closed without drawing as TriangleList"
+    );
+    let unavail = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .unavailable_graphics_pso
+        .expect("expected graphics PSO to degrade to unavailable");
+    assert_eq!(unavail.stage, crate::trace::PsoTraceStage::Vertex);
+    assert_eq!(
+        unavail.reason,
+        crate::trace::classify_host_pipeline_error(&GpuError::Unsupported("rect list"))
+    );
 }
