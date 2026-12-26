@@ -130,6 +130,8 @@ struct IndirectRecordingHost {
     inner: MockHost,
     features: Features,
     calls: Mutex<Vec<RecordedIndirectCall>>,
+    created_topologies: Mutex<std::collections::HashMap<GraphicsPipelineId, PrimitiveTopology>>,
+    bound_topologies: Mutex<Vec<PrimitiveTopology>>,
     dispatch_indirect_ex_unsupported: AtomicBool,
     mesh_indirect_unsupported: AtomicBool,
     enforce_indirect_usage: AtomicBool,
@@ -151,6 +153,8 @@ impl IndirectRecordingHost {
             inner,
             features,
             calls: Mutex::new(Vec::new()),
+            created_topologies: Mutex::new(std::collections::HashMap::new()),
+            bound_topologies: Mutex::new(Vec::new()),
             dispatch_indirect_ex_unsupported: AtomicBool::new(false),
             mesh_indirect_unsupported: AtomicBool::new(false),
             enforce_indirect_usage: AtomicBool::new(false),
@@ -159,6 +163,12 @@ impl IndirectRecordingHost {
             watch_buffer_on_draw_indirect: Mutex::new(None),
             created_buffers: AtomicUsize::new(0),
         }
+    }
+
+    fn with_rect_list() -> Self {
+        let mut host = Self::new();
+        host.features.rect_list = true;
+        host
     }
 
     fn take_calls(&self) -> Vec<RecordedIndirectCall> {
@@ -285,7 +295,16 @@ impl HostGpu for IndirectRecordingHost {
         &self,
         desc: &GraphicsPipelineDesc<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
-        self.inner.create_graphics_pipeline(desc)
+        let mut forwarded = desc.clone();
+        if desc.topology == PrimitiveTopology::RectList && self.features.rect_list {
+            forwarded.topology = PrimitiveTopology::TriangleList;
+        }
+        let id = self.inner.create_graphics_pipeline(&forwarded)?;
+        self.created_topologies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, desc.topology);
+        Ok(id)
     }
     fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
         self.inner.destroy_graphics_pipeline(pipeline);
@@ -372,6 +391,18 @@ impl HostGpu for IndirectRecordingHost {
         list: CommandListId,
         pipeline: GraphicsPipelineId,
     ) -> GpuResult<()> {
+        if let Some(topo) = self
+            .created_topologies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pipeline)
+            .copied()
+        {
+            self.bound_topologies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(topo);
+        }
         self.inner.bind_graphics_pipeline(list, pipeline)
     }
     fn bind_compute_pipeline(
@@ -5775,4 +5806,147 @@ fn execute_indirect_compute_records_single_ex_fallback_and_multi_arg_zero_group_
         }
         _ => panic!("expected CpuSnapshot for multi-arg CPU-expanded indirect dispatch"),
     }
+}
+
+#[test]
+fn execute_indirect_xbox_rectlist_binds_native_variant_for_draw_and_draw_indexed() {
+    let host_impl = Arc::new(IndirectRecordingHost::with_rect_list());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let dev = create_device(Arc::clone(&host));
+    let tracker = UploadTracker::default();
+    let descs = Arc::new(DescriptorRegistry::new());
+    let addrs = Arc::new(BufferAddressRegistry::default());
+
+    let host_rs = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("root sig");
+    let rs_owner = Arc::new(crate::host_handle::OwnedRootSignature::new_detached(
+        Arc::clone(&host),
+        host_rs,
+    ));
+    let spv = [0x0723_0203u32, 0x0001_0300, 0, 1, 0];
+    let tmpl = GraphicsPipelineTemplate::new(
+        host_rs,
+        Arc::new(spv.to_vec()),
+        Arc::new(spv.to_vec()),
+        Vec::new(),
+        Vec::new(),
+        vec![gantry_host_api::pipeline::RenderTargetState::new(
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+        )],
+        None,
+        Default::default(),
+        Default::default(),
+        1,
+        PrimitiveTopology::TriangleList,
+        None,
+        None,
+        crate::pipeline::GraphicsVariantCache::new(),
+        Some(rs_owner),
+    );
+    let gfx_pso = new_graphics_pipeline(Arc::clone(&host), tmpl);
+
+    let cl = crate::cmdlist::new_command_list_with_vtbl(
+        &crate::cmdlist::vtable::CMDLIST_VTBL,
+        Arc::clone(&host),
+        descs,
+        addrs,
+        Arc::new(crate::resource::DualDepthUavRegistry::default()),
+        None,
+        Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached()),
+        None,
+        None,
+        Arc::new(crate::rt_control::RtControlState::from_env()),
+        None,
+        0,
+        gfx_pso.as_void_ptr(),
+        true,
+    )
+    .expect("xbox cmdlist");
+    let rt_tex = host
+        .create_texture(&gantry_host_api::resource::TextureDesc::texture_2d(
+            4,
+            4,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            gantry_host_api::resource::TextureUsage {
+                render_target: true,
+                ..gantry_host_api::resource::TextureUsage::NONE
+            },
+        ))
+        .expect("rt tex");
+    let rt_view = host
+        .create_texture_view(&gantry_host_api::resource::TextureViewDesc::level_zero(
+            rt_tex,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+        ))
+        .expect("rt view");
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.bound_rtvs.push(rt_view);
+        rec.bound_rtv0_dims = Some((4, 4));
+        rec.bound_rtv0_tex_id = Some(rt_tex);
+    }
+
+    let (arg_res, _arg_id) = make_buffer_res(&host, 256, MemoryClass::Device, true, 0, &tracker);
+    let draw_sig = make_cmdsig(
+        &dev,
+        16,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)],
+        std::ptr::null_mut(),
+    );
+    let indexed_sig = make_cmdsig(
+        &dev,
+        20,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)],
+        std::ptr::null_mut(),
+    );
+
+    let vt = unsafe { &*cl.vtbl };
+    unsafe {
+        (vt.ia_set_primitive_topology)(
+            cl.as_void_ptr(),
+            crate::types::D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST,
+        );
+        (vt.execute_indirect)(
+            cl.as_void_ptr(),
+            draw_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        (vt.execute_indirect)(
+            cl.as_void_ptr(),
+            indexed_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+
+    let bound = host_impl
+        .bound_topologies
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert!(
+        bound.contains(&PrimitiveTopology::RectList),
+        "expected ExecuteIndirect to bind RectList variant, got {bound:?}"
+    );
+    let calls = host_impl.take_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| matches!(c, RecordedIndirectCall::DrawIndirect(..))),
+        "expected DrawIndirect call, got {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| matches!(c, RecordedIndirectCall::DrawIndexedIndirect(..))),
+        "expected DrawIndexedIndirect call, got {calls:?}"
+    );
 }

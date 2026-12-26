@@ -19,7 +19,7 @@ use gantry_host_api::command::{
     CommandListKind, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, IndexFormat,
     ScissorRect, VertexBufferView, Viewport,
 };
-use gantry_host_api::pipeline::{VertexElement, VertexFormat};
+use gantry_host_api::pipeline::{PrimitiveTopology, VertexElement, VertexFormat};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu, TextureId};
 use std::ffi::c_void;
@@ -395,7 +395,9 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
     }
     let lowered = if obj.state.is_xbox {
         match rec.raw_topology {
-            D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST => {
+            D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST
+                if rec.topology != Some(PrimitiveTopology::RectList) =>
+            {
                 let query = obj
                     .state
                     .uma_importer
@@ -573,7 +575,9 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
     }
     let lowered = if obj.state.is_xbox {
         match rec.raw_topology {
-            D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST => {
+            D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST
+                if rec.topology != Some(PrimitiveTopology::RectList) =>
+            {
                 let query = obj
                     .state
                     .uma_importer
@@ -907,7 +911,16 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_primitive_topology(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.raw_topology = topology;
-    rec.topology = Some(d3d_topology_to_gantry(topology));
+    rec.topology = Some(
+        if obj.state.is_xbox
+            && topology == D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST
+            && obj.state.host.features().rect_list
+        {
+            PrimitiveTopology::RectList
+        } else {
+            d3d_topology_to_gantry(topology)
+        },
+    );
 }
 }
 

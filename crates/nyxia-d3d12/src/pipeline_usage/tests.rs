@@ -1291,3 +1291,57 @@ fn concurrent_prewarm_and_first_bind_never_leak_the_unused_gauge() {
         after.usage_journal_prewarmed_before_bind - before.usage_journal_prewarmed_before_bind;
     assert!(hits <= rounds, "at most one prewarm hit per slot");
 }
+
+#[test]
+fn rect_list_variant_code_round_trips_and_v2_journals_stay_compatible() {
+    assert_eq!(VARIANT_COUNT, 6);
+    assert_eq!(topology_code(PrimitiveTopology::RectList), 5);
+    assert_eq!(topology_from_code(5), Some(PrimitiveTopology::RectList));
+    assert_eq!(topology_from_code(VARIANT_COUNT as u8), None);
+
+    // Existing v2 journals containing only codes 0..=4 must continue to decode cleanly.
+    let legacy_entries: Vec<UsageEntry> = (0u8..5)
+        .map(|variant| UsageEntry {
+            key: key(0x40 + variant, variant),
+            stage: UsageStage::Graphics,
+            min_first_bind_seq: u32::from(variant),
+            bind_count: 1,
+            sessions_bound: 1,
+            last_seen_session: 1,
+        })
+        .collect();
+    let legacy_bytes = encode_usage_file(1, &legacy_entries);
+    let decoded_legacy = decode_usage_file(&legacy_bytes).expect("legacy v2 decode");
+    assert_eq!(decoded_legacy.entries.len(), 5);
+    for (idx, entry) in decoded_legacy.entries.iter().enumerate() {
+        assert_eq!(entry.key.variant, idx as u8);
+    }
+
+    // Code 5 (RectList) encodes and decodes cleanly.
+    let rect_entry = UsageEntry {
+        key: PipelineUsageKey::graphics([0x55; 32], PrimitiveTopology::RectList),
+        stage: UsageStage::Graphics,
+        min_first_bind_seq: 0,
+        bind_count: 2,
+        sessions_bound: 1,
+        last_seen_session: 2,
+    };
+    let rect_bytes = encode_usage_file(2, &[rect_entry]);
+    let decoded_rect = decode_usage_file(&rect_bytes).expect("rect list v2 decode");
+    assert_eq!(decoded_rect.entries, vec![rect_entry]);
+
+    // Code 6 (VARIANT_COUNT) is rejected as BadRecord.
+    let bad_entry = UsageEntry {
+        key: key(0x66, VARIANT_COUNT as u8),
+        stage: UsageStage::Graphics,
+        min_first_bind_seq: 0,
+        bind_count: 1,
+        sessions_bound: 1,
+        last_seen_session: 2,
+    };
+    let bad_bytes = encode_usage_file(2, &[bad_entry]);
+    assert_eq!(
+        decode_usage_file(&bad_bytes),
+        Err(UsageFormatError::BadRecord)
+    );
+}
