@@ -267,6 +267,7 @@ fn on_frame_presented(
             let mut active = ActiveCapture::new(frame_index.saturating_add(1), baseline);
             active.set_watches(config);
             active.begin_rt_timestamps_capture();
+            active.begin_bvh_validation_capture();
             *ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner()) = Some(active);
             PHASE.store(PHASE_CAPTURING, Ordering::Release);
             drop(op_guard);

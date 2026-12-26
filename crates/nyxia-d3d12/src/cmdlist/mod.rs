@@ -724,6 +724,18 @@ impl CommandListState {
             .diag_psb_uma_admitted_in_list
     }
 
+    /// Snapshot the per-command-list bounded mutating shadow subranges recorded since the last
+    /// `Reset` / `ClearState` while `NYXIA_RT_DIAG_VALIDATE` was enabled (`#1016`).
+    pub(crate) fn snapshot_recorded_mutating_shadow_subranges(
+        &self,
+    ) -> Vec<MutatingShadowSubrange> {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recorded_mutating_shadow_subranges
+            .clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_diag_psb_uma_admitted_for_test(&self, admitted: bool) {
         self.recording
@@ -1493,6 +1505,7 @@ fn new_command_list_with_vtbl_and_allocator(
         graphics_pso_mutating_root_param_mask: 0,
         graphics_pso_mutating_unknown_root: true,
         diag_psb_uma_admitted_in_list: false,
+        recorded_mutating_shadow_subranges: Vec::new(),
         last_shadow_generation: 0,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
@@ -1795,6 +1808,7 @@ unsafe fn cmd_reset_inner(
             rec.graphics_pso_mutating_root_param_mask = 0;
             rec.graphics_pso_mutating_unknown_root = true;
             rec.diag_psb_uma_admitted_in_list = false;
+            rec.recorded_mutating_shadow_subranges.clear();
             rec.last_shadow_generation = 0;
             rec.unavailable_compute_pso = None;
             rec.unavailable_graphics_pso = None;
@@ -1926,6 +1940,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.graphics_pso_mutating_root_param_mask = 0;
         rec.graphics_pso_mutating_unknown_root = true;
         rec.diag_psb_uma_admitted_in_list = false;
+        rec.recorded_mutating_shadow_subranges.clear();
         rec.last_shadow_generation = 0;
         rec.unavailable_compute_pso = None;
         rec.unavailable_graphics_pso = None;

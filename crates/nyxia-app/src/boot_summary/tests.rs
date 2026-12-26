@@ -62,6 +62,7 @@ fn sample_summary(
         phase_timers: None,
         rt_timestamps: None,
         bvh_telemetry: None,
+        bvh_validation: None,
         frame_time_stats: None,
     }
 }
@@ -2033,4 +2034,57 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
     let decoded: BootProbeSummary =
         serde_json::from_str(&pop_json).expect("round-trip bvh_telemetry");
     assert_eq!(decoded, populated);
+}
+
+#[test]
+fn bvh_validation_summary_json_roundtrip_and_legacy_decode() {
+    let base = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(0),
+        Some("app.exe"),
+    );
+    let base_json = render_boot_summary_json(&base).expect("serialize base");
+    let base_val: serde_json::Value = serde_json::from_str(&base_json).expect("parse base");
+    assert_eq!(base_val["schema_version"], BOOT_SUMMARY_SCHEMA_VERSION);
+    assert!(base_val.get("bvh_validation").is_none());
+
+    // Legacy summary missing `bvh_validation` decodes cleanly to `None`.
+    let legacy_decoded: BootProbeSummary =
+        serde_json::from_value(base_val).expect("legacy JSON without bvh_validation must decode");
+    assert!(legacy_decoded.bvh_validation.is_none());
+
+    // Populated summary round-trips losslessly with schema_version preserved.
+    let mut populated = base;
+    populated.bvh_validation = Some(BvhValidationSummary::from_snapshot(
+        &nyxia_d3d12::BvhValidationSnapshot {
+            subranges_checked: 3,
+            subranges_unchecked: 1,
+            mutated_bytes: 256,
+            populated_granules: 4,
+            nonzero_after_bytes: 180,
+            box16_child_ptrs: 2,
+            box32_child_ptrs: 1,
+            tri_child_ptrs: 6,
+            valid_child_ptrs: 8,
+            invalid_child_ptrs: 1,
+        },
+    ));
+    let pop_json = render_boot_summary_json(&populated).expect("serialize populated");
+    let pop_val: serde_json::Value = serde_json::from_str(&pop_json).expect("parse populated");
+    assert_eq!(pop_val["schema_version"], BOOT_SUMMARY_SCHEMA_VERSION);
+    assert_eq!(pop_val["bvh_validation"]["subranges_checked"], 3);
+    assert_eq!(pop_val["bvh_validation"]["subranges_unchecked"], 1);
+    assert_eq!(pop_val["bvh_validation"]["mutated_bytes"], 256);
+    assert_eq!(pop_val["bvh_validation"]["populated_granules"], 4);
+    assert_eq!(pop_val["bvh_validation"]["nonzero_after_bytes"], 180);
+    assert_eq!(pop_val["bvh_validation"]["box16_child_ptrs"], 2);
+    assert_eq!(pop_val["bvh_validation"]["box32_child_ptrs"], 1);
+    assert_eq!(pop_val["bvh_validation"]["tri_child_ptrs"], 6);
+    assert_eq!(pop_val["bvh_validation"]["valid_child_ptrs"], 8);
+    assert_eq!(pop_val["bvh_validation"]["invalid_child_ptrs"], 1);
+
+    let roundtrip: BootProbeSummary =
+        serde_json::from_str(&pop_json).expect("round-trip bvh_validation");
+    assert_eq!(roundtrip, populated);
 }

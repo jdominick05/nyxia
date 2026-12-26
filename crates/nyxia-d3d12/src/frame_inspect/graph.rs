@@ -364,6 +364,9 @@ pub(crate) struct FrameInspectReport {
     /// `NYXIA_RT_BVH_TELEMETRY=1` is active (`#1019`). Counters are `u32` device-scope atomics
     /// and may wrap on very long runs.
     pub(crate) bvh_telemetry: Option<crate::rt_control::BvhTelemetrySnapshot>,
+    /// Opt-in bounded BVH shadow-subrange validation summary when `NYXIA_RT_DIAG_VALIDATE=1` is
+    /// active (`#1016`).
+    pub(crate) bvh_validation: Option<crate::rt_control::BvhValidationSnapshot>,
 }
 
 fn push_json_escaped(out: &mut String, s: &str) {
@@ -1112,6 +1115,22 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
             bvh_telem.invalid_nodes
         );
         out.push('}');
+    }
+    if let Some(ref bvh_val) = report.bvh_validation {
+        let _ = write!(
+            out,
+            ",\n  \"bvh_validation\": {{\"subranges_checked\":{},\"subranges_unchecked\":{},\"mutated_bytes\":{},\"populated_granules\":{},\"nonzero_after_bytes\":{},\"box16_child_ptrs\":{},\"box32_child_ptrs\":{},\"tri_child_ptrs\":{},\"valid_child_ptrs\":{},\"invalid_child_ptrs\":{}}}",
+            bvh_val.subranges_checked,
+            bvh_val.subranges_unchecked,
+            bvh_val.mutated_bytes,
+            bvh_val.populated_granules,
+            bvh_val.nonzero_after_bytes,
+            bvh_val.box16_child_ptrs,
+            bvh_val.box32_child_ptrs,
+            bvh_val.tri_child_ptrs,
+            bvh_val.valid_child_ptrs,
+            bvh_val.invalid_child_ptrs,
+        );
     }
     out.push_str("\n}\n");
     out

@@ -7,8 +7,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use gantry_host_api::command::{BufferCopy, BufferRange, CommandListKind, SubmitDesc};
-use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
+use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind, SubmitDesc};
+use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
+use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use gantry_host_api::{BufferId, HostGpu};
 
 /// Number of `u32` counter slots in the Gantry `BvhTelemetry` block.
@@ -479,7 +480,7 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Option<AllocatedBuffers> {
 }
 
 fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> Option<BvhTelemetrySnapshot> {
-    let cmd = host.create_command_list(CommandListKind::Copy).ok()?;
+    let cmd = host.create_command_list(CommandListKind::Compute).ok()?;
     let fence = match host.create_fence(0) {
         Ok(f) => f,
         Err(_) => {
@@ -493,6 +494,22 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> Option<BvhTe
         dst_offset: 0,
     };
     let submitted = host.begin_command_list(cmd).is_ok()
+        && if host.features().global_barriers {
+            let barrier = [GlobalBarrier::new(
+                SyncStages::COMPUTE_SHADING,
+                MemoryAccess::SHADER_WRITE,
+                SyncStages::COPY,
+                MemoryAccess::COPY_READ,
+            )];
+            host.global_barriers(cmd, &barrier).is_ok()
+        } else {
+            let barrier = [Barrier::buffer(
+                bufs.counter_buf,
+                ResourceState::UnorderedAccess,
+                ResourceState::CopySource,
+            )];
+            host.barriers(cmd, &barrier).is_ok()
+        }
         && host.copy_buffer(cmd, &copy).is_ok()
         && host.end_command_list(cmd).is_ok()
         && {

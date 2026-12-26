@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use crate::boot_summary::{
     BootFaultSummary, BootGpuMilestonesSummary, BootProbeStatus, BvhTelemetrySummary,
-    DStorageSummary, ExecuteIndirectSummary, FssmShaderCompilationSummary, GpuRuntimeKind,
-    HostResourcesSummary, PhaseTimersSummary, PipelineCacheSummary, ResourceCounterSummary,
-    ResourceMemoryProfileSummary, RtTimestampsSummary, ShaderCacheSummary, TimeToFirst3dSummary,
-    TimeToFirst3dTracker, UploadFlushSummary, VkPipelineFeedbackSummary, Wave67StderrTelemetry,
-    XboxExtSlotSummary, dstorage_telemetry_delta, xbox_ext_slot_stats_delta,
+    BvhValidationSummary, DStorageSummary, ExecuteIndirectSummary, FssmShaderCompilationSummary,
+    GpuRuntimeKind, HostResourcesSummary, PhaseTimersSummary, PipelineCacheSummary,
+    ResourceCounterSummary, ResourceMemoryProfileSummary, RtTimestampsSummary, ShaderCacheSummary,
+    TimeToFirst3dSummary, TimeToFirst3dTracker, UploadFlushSummary, VkPipelineFeedbackSummary,
+    Wave67StderrTelemetry, XboxExtSlotSummary, dstorage_telemetry_delta, xbox_ext_slot_stats_delta,
     xbox_ext_slot_summaries_from_stats,
 };
 use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver, UsageJournalSaver};
@@ -197,6 +197,7 @@ pub(crate) struct BootProbeFacts {
     pub(super) phase_timers: Option<PhaseTimersSummary>,
     pub(super) rt_timestamps: Option<RtTimestampsSummary>,
     pub(super) bvh_telemetry: Option<BvhTelemetrySummary>,
+    pub(super) bvh_validation: Option<BvhValidationSummary>,
     pub(super) frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
 }
 
@@ -765,6 +766,33 @@ impl BvhTelemetryGuard<'_> {
 }
 
 impl Drop for BvhTelemetryGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(super) struct BvhValidationGuard<'a> {
+    pub(super) enabled: bool,
+    pub(super) out: &'a mut Option<BvhValidationSummary>,
+    pub(super) finalized: bool,
+}
+
+impl BvhValidationGuard<'_> {
+    pub(super) fn finalize(&mut self) -> Option<BvhValidationSummary> {
+        if !self.finalized {
+            self.finalized = true;
+            if self.enabled {
+                let snap = nyxia_d3d12::snapshot_global_bvh_validation();
+                if !snap.is_empty() || nyxia_d3d12::rt_diag_validate_env_enabled() {
+                    *self.out = Some(BvhValidationSummary::from_snapshot(&snap));
+                }
+            }
+        }
+        self.out.clone()
+    }
+}
+
+impl Drop for BvhValidationGuard<'_> {
     fn drop(&mut self) {
         let _ = self.finalize();
     }

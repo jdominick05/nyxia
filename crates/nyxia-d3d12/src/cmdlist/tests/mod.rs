@@ -871,6 +871,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         graphics_pso_mutating_root_param_mask: 0,
         graphics_pso_mutating_unknown_root: true,
         diag_psb_uma_admitted_in_list: false,
+        recorded_mutating_shadow_subranges: Vec::new(),
         last_shadow_generation: 0,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,

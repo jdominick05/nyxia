@@ -15873,6 +15873,7 @@ fn vk_bridge_rt_stage_gate_and_timestamps_e2e() {
                 deny_pso: Vec::new(),
                 timestamps_enabled: false,
                 bvh_telemetry_enabled: false,
+                diag_validate_enabled: false,
             },
         );
         assert!(
@@ -15917,6 +15918,7 @@ fn vk_bridge_rt_stage_gate_and_timestamps_e2e() {
                 deny_pso: Vec::new(),
                 timestamps_enabled: false,
                 bvh_telemetry_enabled: false,
+                diag_validate_enabled: false,
             },
         );
         assert!(
@@ -15947,6 +15949,7 @@ fn vk_bridge_rt_stage_gate_and_timestamps_e2e() {
                 deny_pso: vec![traverser_hash[..8].to_string()],
                 timestamps_enabled: false,
                 bvh_telemetry_enabled: false,
+                diag_validate_enabled: false,
             },
         );
         assert!(skipped_r3 >= 1, "PSO deny prefix must skip traverser");
@@ -15968,6 +15971,7 @@ fn vk_bridge_rt_stage_gate_and_timestamps_e2e() {
                 deny_pso: Vec::new(),
                 timestamps_enabled: true,
                 bvh_telemetry_enabled: false,
+                diag_validate_enabled: false,
             },
         );
         assert_eq!(skipped_r4, 0, "Stage All must skip zero RT dispatches");
@@ -16675,6 +16679,7 @@ fn fssm_multilevel_rt_load_and_bvh_e2e() {
             deny_pso: Vec::new(),
             timestamps_enabled: true,
             bvh_telemetry_enabled: false,
+            diag_validate_enabled: false,
         });
 
         let mut queue_ptr: *mut c_void = std::ptr::null_mut();
