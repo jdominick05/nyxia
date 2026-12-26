@@ -76,7 +76,7 @@ use gantry_host_api::resource::Format;
 use gantry_host_api::{HostGpu, TextureId, TextureViewId};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use vtable::{DEVICE_VTBL, XBOX_DEVICE_VTBL};
@@ -478,10 +478,11 @@ pub struct DeviceState {
     /// `true` when `NYXIA_PREWARM_MESH=1` asks every newly created canonical mesh PSO to be
     /// prewarmed in the background (A/B experiment hook; the default is demand-only).
     pub(crate) prewarm_mesh: AtomicBool,
-    /// `true` when `NYXIA_PREWARM_COLD_COMPUTE=1` asks every newly created canonical compute PSO
-    /// without a usage-journal record to be prewarmed at `RANK_BACKGROUND` (opt-in experiment
-    /// hook; the default is demand-only).
-    pub(crate) prewarm_cold_compute: AtomicBool,
+    /// Tri-state `NYXIA_PREWARM_COLD_COMPUTE` policy (`COLD_COMPUTE_AUTO` = 0,
+    /// `COLD_COMPUTE_FORCE_OFF` = 1, `COLD_COMPUTE_FORCE_ON` = 2). Evaluated at enqueue time in
+    /// `create_compute_pipeline_state_object_with_budget` because the usage journal attaches
+    /// after device creation.
+    pub(crate) prewarm_cold_compute: AtomicU8,
     /// `true` when `NYXIA_EAGER_PIPELINES=1` requested diagnostic eager host pipeline creation
     /// inside `CreateGraphicsPipelineState` instead of deferred demand materialization at the
     /// first bind/draw.
@@ -661,10 +662,21 @@ impl DeviceState {
         self.prewarm_mesh.store(prewarm, Ordering::Relaxed);
     }
 
-    /// Override the `NYXIA_PREWARM_COLD_COMPUTE` experiment hook for this device (diagnostics and
-    /// tests).
+    /// Override the `NYXIA_PREWARM_COLD_COMPUTE` hook for this device (`true` = force on,
+    /// `false` = force off).
     pub fn set_prewarm_cold_compute(&self, prewarm: bool) {
-        self.prewarm_cold_compute.store(prewarm, Ordering::Relaxed);
+        let mode = crate::pipeline_prewarm::encode_cold_compute_mode(Some(prewarm));
+        self.prewarm_cold_compute.store(mode, Ordering::Relaxed);
+    }
+
+    /// Reset `NYXIA_PREWARM_COLD_COMPUTE` to automatic mode (prewarm unseen cold compute PSOs
+    /// only when the usage journal is absent or has zero loaded entries).
+    #[cfg(test)]
+    pub(crate) fn set_prewarm_cold_compute_auto(&self) {
+        self.prewarm_cold_compute.store(
+            crate::pipeline_prewarm::COLD_COMPUTE_AUTO,
+            Ordering::Relaxed,
+        );
     }
 
     /// The attached persistent usage journal, if any.
@@ -928,11 +940,11 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             prewarm_mesh: AtomicBool::new(crate::pipeline_prewarm::parse_prewarm_mesh(
                 std::env::var("NYXIA_PREWARM_MESH").ok().as_deref(),
             )),
-            prewarm_cold_compute: AtomicBool::new(
+            prewarm_cold_compute: AtomicU8::new(crate::pipeline_prewarm::encode_cold_compute_mode(
                 crate::pipeline_prewarm::parse_prewarm_cold_compute(
                     std::env::var("NYXIA_PREWARM_COLD_COMPUTE").ok().as_deref(),
                 ),
-            ),
+            )),
             eager_pipelines: AtomicBool::new(pipelines::eager_pipelines_from_env()),
             eager_translation: AtomicBool::new(pipelines::eager_translation_from_env()),
             usage_journal: std::sync::OnceLock::new(),

@@ -6,10 +6,11 @@
 //! job (or two prewarm jobs for the same template) coalesce into one host compile and never
 //! compile twice.
 //!
-//! * **Bounded workers.** `NYXIA_PIPELINE_PREWARM_THREADS` (default: half the available
-//!   parallelism clamped to `1..=4`; `0` disables prewarm) so the pool never starves guest or
-//!   driver threads. Workers are spawned lazily on the first accepted job, so devices that never
-//!   prewarm never create a thread.
+//! * **Bounded workers.** `NYXIA_PIPELINE_PREWARM_THREADS` (default: 4 under available
+//!   parallelism via `n.saturating_sub(4).clamp(1, 16)`; `0` disables prewarm, capped at `16`)
+//!   so the pool never starves guest or driver threads. On Windows, workers run at
+//!   `THREAD_PRIORITY_BELOW_NORMAL`. Workers are spawned lazily on the first accepted job, so
+//!   devices that never prewarm never create a thread.
 //! * **Prioritized queue.** Jobs are ordered by `(rank, seq)`: a lower `rank` runs first and equal
 //!   ranks run in submission order. A usage-history source can therefore enqueue first-use rank
 //!   order directly.
@@ -20,9 +21,11 @@
 //!   `DeviceState::drop`) discards queued jobs and joins the workers; a worker only finishes the
 //!   job it is already running.
 //!
-//! The default policy is demand-only for unseen pipelines: nothing is prewarmed on create unless a
-//! caller enqueues it. The only built-in producer is the opt-in `NYXIA_PREWARM_MESH=1` experiment
-//! hook ([`parse_prewarm_mesh`]).
+//! The default policy is usage-ranked when a usage journal has loaded entries; on fresh installs
+//! (no usage journal or zero loaded entries), unseen canonical compute PSOs auto-prewarm at
+//! `RANK_BACKGROUND` unless `NYXIA_PREWARM_COLD_COMPUTE` is explicitly false. Graphics and mesh
+//! remain demand-only for unseen pipelines unless enqueued (the opt-in `NYXIA_PREWARM_MESH=1`
+//! experiment hook, [`parse_prewarm_mesh`]).
 
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
@@ -44,6 +47,12 @@ pub(crate) const DEFAULT_QUEUE_CAPACITY: usize = 4096;
 const MAX_THREADS: usize = 16;
 /// Rank used by producers with no usage history (runs after every history-ranked job).
 pub(crate) const RANK_BACKGROUND: u32 = u32::MAX;
+/// Tri-state `NYXIA_PREWARM_COLD_COMPUTE` mode: automatic (on when no usage journal has entries).
+pub(crate) const COLD_COMPUTE_AUTO: u8 = 0;
+/// Tri-state `NYXIA_PREWARM_COLD_COMPUTE` mode: explicitly disabled.
+pub(crate) const COLD_COMPUTE_FORCE_OFF: u8 = 1;
+/// Tri-state `NYXIA_PREWARM_COLD_COMPUTE` mode: explicitly enabled.
+pub(crate) const COLD_COMPUTE_FORCE_ON: u8 = 2;
 
 /// What a prewarm job materializes.
 ///
@@ -129,9 +138,15 @@ impl PrewarmConfig {
     }
 }
 
+/// Compute the default prewarm worker count for `n` logical CPUs (4 under max, clamped to `1..=16`).
+#[must_use]
+pub(crate) fn default_threads_for(n: usize) -> usize {
+    n.saturating_sub(4).clamp(1, MAX_THREADS)
+}
+
 fn default_threads() -> usize {
     std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(1, 4))
+        .map(|n| default_threads_for(n.get()))
         .unwrap_or(2)
 }
 
@@ -167,11 +182,60 @@ pub(crate) fn parse_prewarm_mesh(raw: Option<&str>) -> bool {
     parse_truthy_env(raw)
 }
 
-/// Parse the optional `NYXIA_PREWARM_COLD_COMPUTE` experiment flag (explicit truthy values only).
+/// Parse the optional tri-state `NYXIA_PREWARM_COLD_COMPUTE` flag.
+///
+/// * `"1" | "true" | "yes" | "on"` (trimmed, ASCII case-insensitive) -> `Some(true)` (force on)
+/// * `"0" | "false" | "no" | "off"` (trimmed, ASCII case-insensitive) -> `Some(false)` (force off)
+/// * unset or unparsable -> `None` (auto: on when the usage journal is absent or empty)
 #[must_use]
-pub(crate) fn parse_prewarm_cold_compute(raw: Option<&str>) -> bool {
-    parse_truthy_env(raw)
+pub(crate) fn parse_prewarm_cold_compute(raw: Option<&str>) -> Option<bool> {
+    let text = raw?.trim().to_ascii_lowercase();
+    match text.as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
+
+/// Encode a parsed tri-state `NYXIA_PREWARM_COLD_COMPUTE` value for `DeviceState`.
+#[must_use]
+pub(crate) fn encode_cold_compute_mode(parsed: Option<bool>) -> u8 {
+    match parsed {
+        None => COLD_COMPUTE_AUTO,
+        Some(false) => COLD_COMPUTE_FORCE_OFF,
+        Some(true) => COLD_COMPUTE_FORCE_ON,
+    }
+}
+
+/// Evaluate whether an unseen canonical compute PSO should enqueue at [`RANK_BACKGROUND`].
+#[must_use]
+pub(crate) fn should_prewarm_cold_compute(mode: u8, journal_loaded_entries: usize) -> bool {
+    match mode {
+        COLD_COMPUTE_FORCE_ON => true,
+        COLD_COMPUTE_FORCE_OFF => false,
+        _ => journal_loaded_entries == 0,
+    }
+}
+
+#[cfg(windows)]
+fn lower_current_thread_priority() {
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+    }
+
+    // SAFETY: `GetCurrentThread` returns a pseudo-handle valid for the calling thread; lowering
+    // priority is best-effort so prewarm never starves guest or driver threads.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn lower_current_thread_priority() {}
 
 struct Queue {
     /// Pending jobs ordered by `(rank, seq)`: the first entry runs next, the last is the first
@@ -361,7 +425,10 @@ impl PipelinePrewarmPool {
             // Prewarm is best effort: a failed spawn just leaves fewer workers.
             if let Ok(handle) = std::thread::Builder::new()
                 .name(format!("nyxia-pso-prewarm-{i}"))
-                .spawn(move || shared.worker_loop())
+                .spawn(move || {
+                    lower_current_thread_priority();
+                    shared.worker_loop();
+                })
             {
                 workers.push(handle);
             }
@@ -438,9 +505,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_threads_for_reserves_headroom_and_clamps() {
+        let cases = [
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 2),
+            (8, 4),
+            (12, 8),
+            (16, 12),
+            (20, 16),
+            (32, 16),
+        ];
+        for (cores, expected) in cases {
+            assert_eq!(
+                default_threads_for(cores),
+                expected,
+                "cores={cores} should default to {expected} prewarm workers"
+            );
+        }
+    }
+
+    #[test]
+    fn cold_compute_mode_tri_state_parser_and_policy() {
+        assert_eq!(parse_prewarm_cold_compute(None), None);
+        assert_eq!(parse_prewarm_cold_compute(Some("")), None);
+        assert_eq!(parse_prewarm_cold_compute(Some("bogus")), None);
+        assert_eq!(parse_prewarm_cold_compute(Some("0")), Some(false));
+        assert_eq!(parse_prewarm_cold_compute(Some("false")), Some(false));
+        assert_eq!(parse_prewarm_cold_compute(Some(" NO ")), Some(false));
+        assert_eq!(parse_prewarm_cold_compute(Some("Off")), Some(false));
+        assert_eq!(parse_prewarm_cold_compute(Some("1")), Some(true));
+        assert_eq!(parse_prewarm_cold_compute(Some(" true ")), Some(true));
+        assert_eq!(parse_prewarm_cold_compute(Some("Yes")), Some(true));
+        assert_eq!(parse_prewarm_cold_compute(Some("on")), Some(true));
+
+        assert!(should_prewarm_cold_compute(COLD_COMPUTE_AUTO, 0));
+        assert!(!should_prewarm_cold_compute(COLD_COMPUTE_AUTO, 1));
+        assert!(!should_prewarm_cold_compute(COLD_COMPUTE_FORCE_OFF, 0));
+        assert!(!should_prewarm_cold_compute(COLD_COMPUTE_FORCE_OFF, 5));
+        assert!(should_prewarm_cold_compute(COLD_COMPUTE_FORCE_ON, 0));
+        assert!(should_prewarm_cold_compute(COLD_COMPUTE_FORCE_ON, 5));
+    }
+
+    #[test]
     fn env_parsers_clamp_and_fall_back() {
         assert!(parse_prewarm_threads(None) >= 1);
-        assert!(parse_prewarm_threads(None) <= 4);
+        assert!(parse_prewarm_threads(None) <= MAX_THREADS);
         assert_eq!(parse_prewarm_threads(Some("0")), 0);
         assert_eq!(parse_prewarm_threads(Some(" 3 ")), 3);
         assert_eq!(parse_prewarm_threads(Some("9999")), MAX_THREADS);
@@ -458,13 +571,13 @@ mod tests {
         assert!(!parse_prewarm_mesh(Some("0")));
         assert!(parse_prewarm_mesh(Some(" TRUE ")));
         assert!(parse_prewarm_mesh(Some("1")));
-        assert!(!parse_prewarm_cold_compute(None));
-        assert!(!parse_prewarm_cold_compute(Some("0")));
-        assert!(!parse_prewarm_cold_compute(Some("false")));
-        assert!(parse_prewarm_cold_compute(Some("1")));
-        assert!(parse_prewarm_cold_compute(Some(" true ")));
-        assert!(parse_prewarm_cold_compute(Some("Yes")));
-        assert!(parse_prewarm_cold_compute(Some("on")));
+        assert_eq!(parse_prewarm_cold_compute(None), None);
+        assert_eq!(parse_prewarm_cold_compute(Some("0")), Some(false));
+        assert_eq!(parse_prewarm_cold_compute(Some("false")), Some(false));
+        assert_eq!(parse_prewarm_cold_compute(Some("1")), Some(true));
+        assert_eq!(parse_prewarm_cold_compute(Some(" true ")), Some(true));
+        assert_eq!(parse_prewarm_cold_compute(Some("Yes")), Some(true));
+        assert_eq!(parse_prewarm_cold_compute(Some("on")), Some(true));
     }
 
     use std::sync::mpsc;
