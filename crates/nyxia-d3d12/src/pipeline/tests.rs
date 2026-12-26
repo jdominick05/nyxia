@@ -468,10 +468,17 @@ fn create_host_graphics_pipeline_dispatches_plain_vs_ex_by_subgroup_size() {
         sample_count: 1,
     };
 
-    let c0 = create_host_graphics_pipeline(&host, &base, None, None).expect("plain");
-    let c1 = create_host_graphics_pipeline(&host, &base, Some(64), None).expect("vs only");
-    let c2 = create_host_graphics_pipeline(&host, &base, None, Some(32)).expect("ps only");
-    let c3 = create_host_graphics_pipeline(&host, &base, Some(64), Some(64)).expect("both");
+    let c0 = create_host_graphics_pipeline(&host, &base, None, None, MaterializeKind::Demand, 0)
+        .expect("plain");
+    let c1 =
+        create_host_graphics_pipeline(&host, &base, Some(64), None, MaterializeKind::Demand, 0)
+            .expect("vs only");
+    let c2 =
+        create_host_graphics_pipeline(&host, &base, None, Some(32), MaterializeKind::Demand, 0)
+            .expect("ps only");
+    let c3 =
+        create_host_graphics_pipeline(&host, &base, Some(64), Some(64), MaterializeKind::Demand, 0)
+            .expect("both");
 
     assert_eq!(c0.effective_vertex_subgroup_size, None);
     assert!(!c0.vertex_subgroup_fallback_used);
@@ -617,7 +624,8 @@ fn vertex_subgroup_fallback_retries_once_preserves_fragment_sg_and_persists_on_t
     // 1. vs_sg=Some(32), ps_sg=None -> fails Ex, retries Plain, increments counter.
     let count_before = vertex_subgroup_fallback_count();
     let created =
-        create_host_graphics_pipeline(&*host, &base, Some(32), None).expect("vs fallback to plain");
+        create_host_graphics_pipeline(&*host, &base, Some(32), None, MaterializeKind::Demand, 0)
+            .expect("vs fallback to plain");
     assert_eq!(created.effective_vertex_subgroup_size, None);
     assert!(created.vertex_subgroup_fallback_used);
     assert!(vertex_subgroup_fallback_count() > count_before);
@@ -636,8 +644,15 @@ fn vertex_subgroup_fallback_retries_once_preserves_fragment_sg_and_persists_on_t
     );
 
     // 2. vs_sg=Some(32), ps_sg=Some(64) -> fails Ex, retries Ex with (None, Some(64)).
-    let created_mixed = create_host_graphics_pipeline(&*host, &base, Some(32), Some(64))
-        .expect("vs fallback keeping ps_sg");
+    let created_mixed = create_host_graphics_pipeline(
+        &*host,
+        &base,
+        Some(32),
+        Some(64),
+        MaterializeKind::Demand,
+        0,
+    )
+    .expect("vs fallback keeping ps_sg");
     assert_eq!(created_mixed.effective_vertex_subgroup_size, None);
     assert!(created_mixed.vertex_subgroup_fallback_used);
     assert_eq!(
@@ -736,7 +751,14 @@ fn vertex_subgroup_fallback_does_not_drop_fragment_sg_or_mask_other_errors() {
 
     // Fragment-only subgroup request fails immediately without retry.
     assert_eq!(
-        create_host_graphics_pipeline(&reject_all_sg, &desc_a, None, Some(32)),
+        create_host_graphics_pipeline(
+            &reject_all_sg,
+            &desc_a,
+            None,
+            Some(32),
+            MaterializeKind::Demand,
+            0,
+        ),
         Err(GpuError::Unsupported("subgroup size"))
     );
     assert_eq!(
@@ -750,7 +772,14 @@ fn vertex_subgroup_fallback_does_not_drop_fragment_sg_or_mask_other_errors() {
 
     // Both requested: retries once dropping VS only, still fails and never drops PS.
     assert_eq!(
-        create_host_graphics_pipeline(&reject_all_sg, &desc_a, Some(32), Some(64)),
+        create_host_graphics_pipeline(
+            &reject_all_sg,
+            &desc_a,
+            Some(32),
+            Some(64),
+            MaterializeKind::Demand,
+            0,
+        ),
         Err(GpuError::Unsupported("subgroup size"))
     );
     assert_eq!(
@@ -781,7 +810,14 @@ fn vertex_subgroup_fallback_does_not_drop_fragment_sg_or_mask_other_errors() {
         ..desc_a
     };
     assert_eq!(
-        create_host_graphics_pipeline(&other_err_host, &desc_b, Some(32), None),
+        create_host_graphics_pipeline(
+            &other_err_host,
+            &desc_b,
+            Some(32),
+            None,
+            MaterializeKind::Demand,
+            0,
+        ),
         Err(GpuError::Unsupported("render target output"))
     );
     assert_eq!(
@@ -804,7 +840,14 @@ fn vertex_subgroup_fallback_does_not_drop_fragment_sg_or_mask_other_errors() {
         ..desc_a
     };
     assert_eq!(
-        create_host_graphics_pipeline(&invalid_arg_host, &desc_c, Some(32), None),
+        create_host_graphics_pipeline(
+            &invalid_arg_host,
+            &desc_c,
+            Some(32),
+            None,
+            MaterializeKind::Demand,
+            0,
+        ),
         Err(GpuError::InvalidArgument("malformed spir-v"))
     );
     assert_eq!(invalid_arg_host.take_calls().len(), 1);

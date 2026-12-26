@@ -84,6 +84,8 @@ pub struct ResolvedMesh {
     pub ms_duration_us: Option<u64>,
     /// Wall time of the pixel-shader translation (only measured while tracing is on).
     pub ps_duration_us: Option<u64>,
+    /// Wall-clock microseconds spent translating this mesh pipeline (0 for born-resolved templates).
+    pub translate_us: u64,
 }
 
 fn elapsed_us(t0: Instant) -> u64 {
@@ -400,6 +402,7 @@ pub(crate) fn translate_mesh(
             )),
         ),
     };
+    let translate_us = translate_timer.elapsed_us();
     translate_timer.stop();
 
     let (effective_root_signature, augmented_root_signature) =
@@ -467,5 +470,6 @@ pub(crate) fn translate_mesh(
         ps_cache_hit,
         ms_duration_us,
         ps_duration_us,
+        translate_us,
     })
 }

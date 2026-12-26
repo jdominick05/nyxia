@@ -256,6 +256,94 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// Host pipeline objects created for compute PSOs (one per materialized topology variant).
     #[serde(default)]
     pub(crate) pso_materialized_compute: u64,
+    /// Host graphics pipelines materialized on demand (leader only).
+    #[serde(default)]
+    pub(crate) pso_materialized_demand_graphics: u64,
+    /// Host mesh pipelines materialized on demand (leader only).
+    #[serde(default)]
+    pub(crate) pso_materialized_demand_mesh: u64,
+    /// Host compute pipelines materialized on demand (leader only).
+    #[serde(default)]
+    pub(crate) pso_materialized_demand_compute: u64,
+    /// Host graphics pipelines materialized by background prewarm (leader only).
+    #[serde(default)]
+    pub(crate) pso_materialized_prewarm_graphics: u64,
+    /// Host mesh pipelines materialized by background prewarm (leader only).
+    #[serde(default)]
+    pub(crate) pso_materialized_prewarm_mesh: u64,
+    /// Host compute pipelines materialized by background prewarm (leader only).
+    #[serde(default)]
+    pub(crate) pso_materialized_prewarm_compute: u64,
+    /// Host graphics pipelines materialized eagerly inside `Create*PipelineState`.
+    #[serde(default)]
+    pub(crate) pso_materialized_eager_graphics: u64,
+    /// Host mesh pipelines materialized eagerly inside `Create*PipelineState`.
+    #[serde(default)]
+    pub(crate) pso_materialized_eager_mesh: u64,
+    /// Host compute pipelines materialized eagerly inside `Create*PipelineState`.
+    #[serde(default)]
+    pub(crate) pso_materialized_eager_compute: u64,
+    /// Microseconds spent in demand host graphics pipeline creation (leader only).
+    #[serde(default)]
+    pub(crate) host_create_us_demand_graphics: u64,
+    /// Microseconds spent in demand host mesh pipeline creation (leader only).
+    #[serde(default)]
+    pub(crate) host_create_us_demand_mesh: u64,
+    /// Microseconds spent in demand host compute pipeline creation (leader only).
+    #[serde(default)]
+    pub(crate) host_create_us_demand_compute: u64,
+    /// Microseconds spent in prewarm host graphics pipeline creation (leader only).
+    #[serde(default)]
+    pub(crate) host_create_us_prewarm_graphics: u64,
+    /// Microseconds spent in prewarm host mesh pipeline creation (leader only).
+    #[serde(default)]
+    pub(crate) host_create_us_prewarm_mesh: u64,
+    /// Microseconds spent in prewarm host compute pipeline creation (leader only).
+    #[serde(default)]
+    pub(crate) host_create_us_prewarm_compute: u64,
+    /// Microseconds spent in eager host graphics pipeline creation.
+    #[serde(default)]
+    pub(crate) host_create_us_eager_graphics: u64,
+    /// Microseconds spent in eager host mesh pipeline creation.
+    #[serde(default)]
+    pub(crate) host_create_us_eager_mesh: u64,
+    /// Microseconds spent in eager host compute pipeline creation.
+    #[serde(default)]
+    pub(crate) host_create_us_eager_compute: u64,
+    /// High-water mark of concurrent host pipeline creation calls across all stages.
+    #[serde(default)]
+    pub(crate) host_create_inflight_peak_total: u64,
+    /// High-water mark of concurrent host graphics pipeline creation calls.
+    #[serde(default)]
+    pub(crate) host_create_inflight_peak_graphics: u64,
+    /// High-water mark of concurrent host mesh pipeline creation calls.
+    #[serde(default)]
+    pub(crate) host_create_inflight_peak_mesh: u64,
+    /// High-water mark of concurrent host compute pipeline creation calls.
+    #[serde(default)]
+    pub(crate) host_create_inflight_peak_compute: u64,
+    /// Host graphics pipeline creation calls that overlapped another in-flight graphics call.
+    #[serde(default)]
+    pub(crate) host_create_overlapping_calls_graphics: u64,
+    /// Host mesh pipeline creation calls that overlapped another in-flight mesh call.
+    #[serde(default)]
+    pub(crate) host_create_overlapping_calls_mesh: u64,
+    /// Host compute pipeline creation calls that overlapped another in-flight compute call.
+    #[serde(default)]
+    pub(crate) host_create_overlapping_calls_compute: u64,
+    /// Largest single host graphics pipeline creation call duration in microseconds.
+    #[serde(default)]
+    pub(crate) host_create_duration_us_max_graphics: u64,
+    /// Largest single host mesh pipeline creation call duration in microseconds.
+    #[serde(default)]
+    pub(crate) host_create_duration_us_max_mesh: u64,
+    /// Largest single host compute pipeline creation call duration in microseconds.
+    #[serde(default)]
+    pub(crate) host_create_duration_us_max_compute: u64,
+    /// Compact log4-ms duration histogram across all host pipeline creation calls
+    /// (`<1, 1-4, 4-16, 16-64, 64-256, 256-1024, 1024-4096, >=4096 ms`).
+    #[serde(default)]
+    pub(crate) host_create_duration_hist_buckets: [u64; 8],
     /// Distinct graphics templates/PSOs bound at least once.
     #[serde(default)]
     pub(crate) pso_bound_unique_graphics: u64,
@@ -296,6 +384,18 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// Prewarm jobs whose host compile failed.
     #[serde(default)]
     pub(crate) pso_prewarm_failed: u64,
+    /// Configured prewarm worker thread count (gauge).
+    #[serde(default)]
+    pub(crate) pso_prewarm_worker_count: u64,
+    /// High-water mark of simultaneously executing prewarm workers.
+    #[serde(default)]
+    pub(crate) pso_prewarm_active_workers_peak: u64,
+    /// Cumulative prewarm worker busy time in microseconds across all workers.
+    #[serde(default)]
+    pub(crate) pso_prewarm_worker_busy_us_total: u64,
+    /// High-water mark of queued prewarm jobs waiting for a worker.
+    #[serde(default)]
+    pub(crate) pso_prewarm_queue_depth_peak: u64,
     /// Persistent usage-journal entries loaded at device attach (count only).
     #[serde(default)]
     pub(crate) usage_journal_loaded: u64,

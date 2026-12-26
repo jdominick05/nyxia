@@ -17,11 +17,10 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// Marker of the compute job that parks the single prewarm worker until released.
 const BLOCKER: u32 = 100;
 
-/// Serializes tests that assert deltas of the process-global usage-journal counters.
-static TELEMETRY: Mutex<()> = Mutex::new(());
-
 fn telemetry_guard() -> std::sync::MutexGuard<'static, ()> {
-    TELEMETRY.lock().unwrap_or_else(|p| p.into_inner())
+    crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
 }
 
 fn pso_snapshot() -> crate::trace::PsoLifecycleSnapshot {

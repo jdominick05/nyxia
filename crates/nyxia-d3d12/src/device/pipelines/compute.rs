@@ -175,6 +175,19 @@ pub(in crate::device) unsafe fn create_compute_pipeline_state_object_with_budget
             &template,
             eager_pipelines,
         );
+        // Opt-in cold experiment (`NYXIA_PREWARM_COLD_COMPUTE=1`): enqueue unseen canonical
+        // compute templates at lowest priority so history-ranked prewarm always wins.
+        if !eager_pipelines
+            && dev.state.prewarm_cold_compute.load(Ordering::Relaxed)
+            && template
+                .usage_tracker()
+                .is_none_or(|t| !t.has_known_variants())
+        {
+            dev.state.prewarm.enqueue(
+                crate::pipeline_prewarm::RANK_BACKGROUND,
+                crate::pipeline_prewarm::PrewarmTarget::Compute(Arc::clone(&template)),
+            );
+        }
     }
     // `successful_compute_psos` counts successful guest creates; it implies neither that the
     // shader was translated nor that the host pipeline exists yet (see `pso_materialized_compute`).

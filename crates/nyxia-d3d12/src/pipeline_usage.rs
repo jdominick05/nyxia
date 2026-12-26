@@ -836,6 +836,12 @@ impl UsageTracker {
         self.digest
     }
 
+    /// Whether the loaded usage journal had any persisted record for this template.
+    #[inline]
+    pub(crate) fn has_known_variants(&self) -> bool {
+        self.known != 0
+    }
+
     fn slot(&self, variant: u8) -> Option<&Arc<UsageSlot>> {
         self.slots
             .get(usize::from(variant))?

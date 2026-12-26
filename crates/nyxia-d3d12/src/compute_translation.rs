@@ -146,6 +146,8 @@ pub struct ResolvedCompute {
     pub meta: Option<ComputeSpirvMeta>,
     /// `true` when the translation was served from the shader cache.
     pub cache_hit: bool,
+    /// Wall-clock microseconds spent translating this compute shader (0 for born-resolved templates).
+    pub translate_us: u64,
 }
 
 fn emit_diag(
@@ -253,6 +255,7 @@ pub(crate) fn translate_compute(
         );
         return Err(GpuError::Unsupported(COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR));
     }
+    let translate_us = translate_timer.elapsed_us();
     translate_timer.stop();
     let meta =
         parse_compute_spirv_meta_with_roots(&compiled.words, Some(&pending.rs_meta.parameters));
@@ -293,5 +296,6 @@ pub(crate) fn translate_compute(
         cs_subgroup_size: compiled.required_subgroup_size,
         meta: Some(meta),
         cache_hit: compiled.cache_hit,
+        translate_us,
     })
 }
