@@ -21,14 +21,14 @@ pub use crate::shader_mem_cache::{
     CachedShaderErrorKind, ShaderCache, ShaderCacheKey, ShaderCacheStats, ShaderCompileResult,
 };
 
-/// Number of effective translation-family buckets stored in persistent `.spvcache` v5 files.
+/// Number of effective translation-family buckets stored in persistent `.spvcache` v6 files.
 pub const TRANSLATOR_BUCKET_COUNT: usize = 5;
 
 /// Effective translation-family bucket for scoped persistent `.spvcache` invalidation.
 ///
-/// Format v5 stores a 32-byte fingerprint per bucket in the header and a 1-byte bucket id
-/// per entry so edits limited to one translation family drop only entries in that bucket
-/// (and any bucket sharing the modified source file).
+/// Format v6 stores a 32-byte fingerprint per bucket in the header and a 1-byte bucket/flag
+/// tag per entry (`bits 0..7` = bucket index, `bit 7` = BVH-flagged entry) so edits limited
+/// to one translation family or `SPIRV_BVH_EPOCH` drop only affected entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum TranslatorBucket {
@@ -1080,6 +1080,12 @@ pub struct ShaderCompileOptions {
     /// Normalized to `false` for non-compute, unrooted, stub-forced, and non-BVH shaders so
     /// default cache keys never churn and default SPIR-V remains byte-identical.
     pub bvh_telemetry: bool,
+    /// Legacy f32 denormal-flushing lowering mode for `NOBC+FSSM` shaders.
+    ///
+    /// Defaults to [`gfx10_spv::spirv::F32DenormMode::Software`]. Callers selecting
+    /// [`gfx10_spv::spirv::F32DenormMode::HardwareFtz32`] must gate it on
+    /// `HostGpu::features().shader_denorm_flush_to_zero_float32 == true`.
+    pub f32_denorm_mode: gfx10_spv::spirv::F32DenormMode,
 }
 
 /// Compiled SPIR-V 1.6 words paired with optional required subgroup size,

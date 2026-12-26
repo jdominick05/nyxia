@@ -171,6 +171,10 @@ pub(crate) fn translate_mesh(
     let ps_bytes: Option<&[u8]> = pending.ps_bytes.as_deref();
     let trace_on = d3d12_trace_enabled();
     let translate_timer = PsoPhaseTimer::translate(PsoStageKind::Mesh);
+    let f32_denorm_mode = crate::nobc_fssm::resolve_f32_denorm_mode(
+        crate::nobc_fssm::fssm_f32_denorm_mode_override(),
+        ctx.host.features().shader_denorm_flush_to_zero_float32,
+    );
 
     let mut ps_compiled = None;
     let mut ps_duration_us = None;
@@ -183,9 +187,11 @@ pub(crate) fn translate_mesh(
             ShaderStage::Mesh,
             ps_bytes,
             rs_meta,
+            f32_denorm_mode,
         );
         let ps_initial_opts = ShaderCompileOptions {
             param_widths: ps_initial_pw,
+            f32_denorm_mode,
             ..ShaderCompileOptions::default()
         };
         let ps_started = trace_on.then(Instant::now);
@@ -266,6 +272,7 @@ pub(crate) fn translate_mesh(
         force_sampler_table: ps_has_table,
         inline_sampler_base_offset,
         param_widths: ps_for_ms_pw,
+        f32_denorm_mode,
         ..ShaderCompileOptions::default()
     };
     let ms_compiled = match ctx
@@ -349,6 +356,7 @@ pub(crate) fn translate_mesh(
             force_sampler_table: ps_has_table || retry_force_sampler,
             inline_sampler_base_offset: None,
             param_widths: retry_param_widths.or(ps_initial_pw),
+            f32_denorm_mode,
             ..ShaderCompileOptions::default()
         };
         let compiled = match ctx

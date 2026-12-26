@@ -10,7 +10,7 @@ use crate::shader::{
 
 use super::SHADER_CACHE_BUCKET_FINGERPRINTS;
 use super::format::{
-    ChunkDirEntry, INLINE_SAMPLER_RECORD_BYTES, MAX_CACHED_ERROR_MSG_BYTES,
+    BUCKET_FLAG_BVH, ChunkDirEntry, INLINE_SAMPLER_RECORD_BYTES, MAX_CACHED_ERROR_MSG_BYTES,
     MAX_INLINE_STATIC_SAMPLERS, MAX_SHADER_CACHE_BYTES, MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
     PARAM_WIDTHS_BODY_BYTES, SHADER_CACHE_HEADER_LEN, SHADER_CACHE_WAL_COMPACT_THRESHOLD_BYTES,
     ShaderDiskCacheSaveOutcome, TAG_COMPILED, TAG_EXCEEDED_BUDGET, TAG_FAILED,
@@ -63,7 +63,8 @@ fn write_encoded_entry(
     out.clear();
     out.extend_from_slice(digest);
     out.push(*stage);
-    out.push(entry.bucket() as u8);
+    let bucket_byte = (entry.bucket() as u8) | if entry.is_bvh() { BUCKET_FLAG_BVH } else { 0 };
+    out.push(bucket_byte);
     match entry {
         CachedShaderEntry::Compiled {
             words,
@@ -319,6 +320,7 @@ fn encode_v5_chunks_bounded(
 fn encode_v5_bundle(
     entries: &[(ShaderCacheKey, CachedShaderEntry)],
     bucket_fps: &[[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    bvh_epoch: u32,
     prev_base_generation: u64,
     max_bytes: usize,
     max_uncompressed_bytes: usize,
@@ -399,6 +401,7 @@ fn encode_v5_bundle(
     }
     let header = format_header_v5(
         bucket_fps,
+        bvh_epoch,
         base_generation,
         saved_count as u32,
         dirs.len() as u32,
@@ -420,7 +423,7 @@ fn encode_v5_bundle(
     })
 }
 
-/// Encode `entries` into the v5 persistent binary format, ordering Tier-0 negative entries before
+/// Encode `entries` into the v6 persistent binary format, ordering Tier-0 negative entries before
 /// Tier-1 compiled entries and stopping cleanly if exceeding `max_bytes`.
 #[cfg(test)]
 pub(crate) fn encode_shader_cache_entries(
@@ -428,9 +431,25 @@ pub(crate) fn encode_shader_cache_entries(
     bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
     max_bytes: usize,
 ) -> std::io::Result<(Vec<u8>, ShaderDiskCacheSaveOutcome)> {
+    encode_shader_cache_entries_with_bvh_epoch(
+        entries,
+        bucket_fps,
+        gfx10_spv::SPIRV_BVH_EPOCH,
+        max_bytes,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn encode_shader_cache_entries_with_bvh_epoch(
+    entries: &[(ShaderCacheKey, CachedShaderEntry)],
+    bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    bvh_epoch: u32,
+    max_bytes: usize,
+) -> std::io::Result<(Vec<u8>, ShaderDiskCacheSaveOutcome)> {
     let bundle = encode_v5_bundle(
         entries,
         &bucket_fps,
+        bvh_epoch,
         0,
         max_bytes,
         MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
@@ -455,6 +474,7 @@ pub(crate) fn encode_shader_cache_entries_with_chunk_target(
     let bundle = encode_v5_bundle(
         entries,
         &bucket_fps,
+        gfx10_spv::SPIRV_BVH_EPOCH,
         0,
         max_bytes,
         MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
@@ -562,6 +582,26 @@ pub(crate) fn save_shader_cache_to_path_with_caps_and_fps(
     bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
     target_chunk_bytes: usize,
 ) -> std::io::Result<ShaderDiskCacheSaveOutcome> {
+    save_shader_cache_to_path_with_caps_fps_and_bvh_epoch(
+        cache,
+        path,
+        max_bytes,
+        max_uncompressed_bytes,
+        bucket_fps,
+        gfx10_spv::SPIRV_BVH_EPOCH,
+        target_chunk_bytes,
+    )
+}
+
+pub(crate) fn save_shader_cache_to_path_with_caps_fps_and_bvh_epoch(
+    cache: &ShaderCache,
+    path: &Path,
+    max_bytes: usize,
+    max_uncompressed_bytes: usize,
+    bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    bvh_epoch: u32,
+    target_chunk_bytes: usize,
+) -> std::io::Result<ShaderDiskCacheSaveOutcome> {
     if !cache.is_dirty() {
         return Ok(ShaderDiskCacheSaveOutcome {
             saved: false,
@@ -598,6 +638,7 @@ pub(crate) fn save_shader_cache_to_path_with_caps_and_fps(
     let bundle = encode_v5_bundle(
         &snapshot,
         &bucket_fps,
+        bvh_epoch,
         prev_gen,
         max_bytes,
         max_uncompressed_bytes,
@@ -651,6 +692,29 @@ pub(crate) fn checkpoint_shader_cache_to_path_with_threshold(
     wal_compact_threshold: u64,
     target_chunk_bytes: usize,
 ) -> std::io::Result<ShaderDiskCacheSaveOutcome> {
+    checkpoint_shader_cache_to_path_with_threshold_and_bvh_epoch(
+        cache,
+        path,
+        max_bytes,
+        max_uncompressed_bytes,
+        bucket_fps,
+        gfx10_spv::SPIRV_BVH_EPOCH,
+        wal_compact_threshold,
+        target_chunk_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn checkpoint_shader_cache_to_path_with_threshold_and_bvh_epoch(
+    cache: &ShaderCache,
+    path: &Path,
+    max_bytes: usize,
+    max_uncompressed_bytes: usize,
+    bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    bvh_epoch: u32,
+    wal_compact_threshold: u64,
+    target_chunk_bytes: usize,
+) -> std::io::Result<ShaderDiskCacheSaveOutcome> {
     if !cache.is_dirty() {
         return Ok(ShaderDiskCacheSaveOutcome {
             saved: false,
@@ -685,15 +749,16 @@ pub(crate) fn checkpoint_shader_cache_to_path_with_threshold(
     };
 
     if wal_state.base_generation == 0
-        || !base_header_matches(path, wal_state.base_generation, &bucket_fps)
+        || !base_header_matches(path, wal_state.base_generation, &bucket_fps, bvh_epoch)
         || effective_wal_len >= wal_compact_threshold
     {
-        return save_shader_cache_to_path_with_caps_and_fps(
+        return save_shader_cache_to_path_with_caps_fps_and_bvh_epoch(
             cache,
             path,
             max_bytes,
             max_uncompressed_bytes,
             bucket_fps,
+            bvh_epoch,
             target_chunk_bytes,
         );
     }
@@ -721,12 +786,13 @@ pub(crate) fn checkpoint_shader_cache_to_path_with_threshold(
     let max_wal_payload = max_bytes.saturating_sub(WAL_CHUNK_HEADER_LEN);
     let Some((compressed, uncompressed_len)) = compress_entries_bounded(&ordered, max_wal_payload)?
     else {
-        return save_shader_cache_to_path_with_caps_and_fps(
+        return save_shader_cache_to_path_with_caps_fps_and_bvh_epoch(
             cache,
             path,
             max_bytes,
             max_uncompressed_bytes,
             bucket_fps,
+            bvh_epoch,
             target_chunk_bytes,
         );
     };
@@ -735,12 +801,13 @@ pub(crate) fn checkpoint_shader_cache_to_path_with_threshold(
     if effective_wal_len.saturating_add(batch_total_bytes) >= wal_compact_threshold
         && (effective_wal_len > 0 || batch_total_bytes >= wal_compact_threshold)
     {
-        return save_shader_cache_to_path_with_caps_and_fps(
+        return save_shader_cache_to_path_with_caps_fps_and_bvh_epoch(
             cache,
             path,
             max_bytes,
             max_uncompressed_bytes,
             bucket_fps,
+            bvh_epoch,
             target_chunk_bytes,
         );
     }
@@ -748,6 +815,7 @@ pub(crate) fn checkpoint_shader_cache_to_path_with_threshold(
     let chunk_blake3 = *blake3::hash(&compressed).as_bytes();
     let wal_hdr = format_wal_header(
         &bucket_fps,
+        bvh_epoch,
         wal_state.base_generation,
         ordered.len() as u32,
         compressed.len() as u64,

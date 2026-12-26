@@ -101,8 +101,9 @@ pub use native_present::{
 };
 pub use nobc_fssm::{
     FssmEmitCounters, fssm_bvh_float_mode_requested, fssm_emit_counters,
-    fssm_force_bvh_stub_enabled, parse_bvh_float_mode, parse_force_bvh_stub,
-    resolve_bvh_float_mode,
+    fssm_f32_denorm_mode_override, fssm_force_bvh_stub_enabled, parse_bvh_float_mode,
+    parse_f32_denorm_mode_override, parse_force_bvh_stub, resolve_bvh_float_mode,
+    resolve_f32_denorm_mode,
 };
 pub use pipeline_usage::{
     MAX_USAGE_ENTRIES, MAX_USAGE_FILE_BYTES, PipelineUsageJournal, PipelineUsageKey,

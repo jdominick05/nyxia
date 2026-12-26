@@ -201,10 +201,15 @@ pub(crate) fn translate_compute(
             .features()
             .shader_signed_zero_inf_nan_preserve_float32,
     );
+    let f32_denorm_mode = crate::nobc_fssm::resolve_f32_denorm_mode(
+        crate::nobc_fssm::fssm_f32_denorm_mode_override(),
+        ctx.host.features().shader_denorm_flush_to_zero_float32,
+    );
     let compile_options = ShaderCompileOptions {
         force_bvh_stub: crate::nobc_fssm::fssm_force_bvh_stub_enabled(),
         bvh_float_mode,
         bvh_telemetry: crate::nobc_fssm::fssm_bvh_telemetry_enabled(),
+        f32_denorm_mode,
         ..ShaderCompileOptions::default()
     };
     let compiled = match ctx

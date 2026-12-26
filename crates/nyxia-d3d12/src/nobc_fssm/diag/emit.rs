@@ -782,6 +782,7 @@ fn probe_compute_w64_emit(
         ctx.use_bvh_software_guest_va,
         ctx.bvh_float_mode,
         BvhTelemetry::Off,
+        F32DenormMode::Software,
     )
     .map(|_| ())
     .map_err(|e| e.to_string())

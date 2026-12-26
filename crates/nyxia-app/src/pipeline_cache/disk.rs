@@ -145,6 +145,21 @@ mod tests {
         assert_eq!(snap.shader_entries, Some(1));
         assert_eq!(snap.shader_matches_build, Some(true));
 
+        // Flipping `bvh_epoch` in the `.spvcache` v6 header (offset 172..176) flags the shader
+        // cache as mismatched while leaving the Vulkan pipeline cache completely untouched.
+        let mut sc_bytes = fs::read(&sc_path).expect("read v6 spvcache");
+        let old_bvh_epoch = u32::from_le_bytes(sc_bytes[172..176].try_into().unwrap());
+        sc_bytes[172..176].copy_from_slice(&old_bvh_epoch.wrapping_add(1).to_le_bytes());
+        fs::write(&sc_path, &sc_bytes).expect("write bumped bvh_epoch spvcache");
+        let snap_bvh_bump = inspect_disk_caches(Some(&pc_path), Some(&sc_path));
+        assert_eq!(snap_bvh_bump.pipeline_bytes, 2048);
+        assert_eq!(snap_bvh_bump.shader_entries, Some(1));
+        assert_eq!(snap_bvh_bump.shader_matches_build, Some(false));
+        assert_eq!(
+            fs::read(&pc_path).expect("pipeline cache intact"),
+            vec![0xAAu8; 2048]
+        );
+
         let (removed, freed) =
             clear_disk_caches(Some(&pc_path), Some(&sc_path)).expect("clear caches");
         assert_eq!(removed, 3);

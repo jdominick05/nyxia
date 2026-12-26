@@ -845,12 +845,16 @@ pub(crate) fn peek_paired_ps_param_widths(
     producer_stage: ShaderStage,
     ps_bytes: &[u8],
     rs_meta: &NyrsRootSignature,
+    f32_denorm_mode: gfx10_spv::spirv::F32DenormMode,
 ) -> Option<ParamWidthsSpec> {
     if cache.contains_entry(
         ps_bytes,
         ShaderStage::Fragment,
         Some(rs_meta),
-        ShaderCompileOptions::default(),
+        ShaderCompileOptions {
+            f32_denorm_mode,
+            ..ShaderCompileOptions::default()
+        },
     ) {
         return None;
     }

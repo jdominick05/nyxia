@@ -1362,6 +1362,7 @@ fn param_widths_pipeline_pairing_via_mock_host_and_depth_only() {
         ps_key,
         crate::shader::CachedShaderEntry::Compiled {
             bucket: crate::shader::TranslatorBucket::NobcFssm,
+            is_bvh: false,
             words: crate::shader_word_store::SpirvWordStore::from_words(ps_initial.words),
             required_subgroup_size: ps_initial.required_subgroup_size,
             inline_static_samplers: ps_initial.inline_static_samplers,
@@ -1372,6 +1373,7 @@ fn param_widths_pipeline_pairing_via_mock_host_and_depth_only() {
         vs_key,
         crate::shader::CachedShaderEntry::Compiled {
             bucket: crate::shader::TranslatorBucket::NobcFssm,
+            is_bvh: false,
             words: crate::shader_word_store::SpirvWordStore::from_words(vs_initial.words),
             required_subgroup_size: vs_initial.required_subgroup_size,
             inline_static_samplers: vs_initial.inline_static_samplers,
@@ -1677,6 +1679,7 @@ fn cold_half_width_paired_ps_peek_avoids_duplicate_ps_compile_and_dead_entry() {
         ShaderStage::Mesh,
         &ps_mov_dxbc,
         &nyrs,
+        gfx10_spv::spirv::F32DenormMode::Software,
     );
     assert!(
         peeked_ms.is_some_and(|pw| pw.has_half()),
@@ -1691,6 +1694,7 @@ fn cold_half_width_paired_ps_peek_avoids_duplicate_ps_compile_and_dead_entry() {
             ShaderStage::Vertex,
             &ps_mov_dxbc,
             &nyrs,
+            gfx10_spv::spirv::F32DenormMode::Software,
         ),
         None
     );
