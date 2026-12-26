@@ -488,14 +488,15 @@ pub(super) struct PhaseRootState {
     /// binding an unavailable PSO (`clear_all` / `pso_params = None`).
     pub(super) pso_params: Option<Arc<Vec<RootParamMeta>>>,
     pub(super) constants: HashMap<u32, Vec<u32>>,
-    pub(super) descriptors: HashMap<u32, (u64, u64)>,
+    /// Bound root descriptor entries `(host_address, size, optional_buffer_id)` keyed by root
+    /// parameter index.
+    ///
+    /// The `Option<BufferId>` is snapshotted directly from the host-valid resolution that
+    /// produced `host_address` for diagnostic attribution only; never stores raw guest VAs.
+    pub(super) descriptors: HashMap<u32, (u64, u64, Option<BufferId>)>,
     /// Bound root descriptor parameter indices whose recorded span came from an unclamped UMA
     /// auto-import / `GuestVaSync` slab (`is_uma_slab && placed_rem.is_none()` at bind time).
     pub(super) unclamped_uma_descriptors: HashSet<u32>,
-    /// Snapshotted backing [`BufferId`] for each bound root descriptor parameter when resolvable
-    /// via `BufferAddressRegistry::resolve_covering` at bind time. Diagnostic-only; never stores
-    /// raw guest or host addresses.
-    pub(super) descriptor_buffer_ids: HashMap<u32, BufferId>,
     pub(super) tables: HashMap<u32, BoundTable>,
     pub(super) dirty: bool,
 }
@@ -507,7 +508,6 @@ impl PhaseRootState {
         self.constants.clear();
         self.descriptors.clear();
         self.unclamped_uma_descriptors.clear();
-        self.descriptor_buffer_ids.clear();
         self.tables.clear();
         self.dirty = false;
     }
@@ -528,19 +528,11 @@ impl PhaseRootState {
         is_unclamped_uma: bool,
         buffer_id: Option<BufferId>,
     ) {
-        self.descriptors.insert(param, (address, size));
+        self.descriptors.insert(param, (address, size, buffer_id));
         if is_unclamped_uma {
             self.unclamped_uma_descriptors.insert(param);
         } else {
             self.unclamped_uma_descriptors.remove(&param);
-        }
-        match buffer_id {
-            Some(id) => {
-                self.descriptor_buffer_ids.insert(param, id);
-            }
-            None => {
-                self.descriptor_buffer_ids.remove(&param);
-            }
         }
         self.dirty = true;
     }
@@ -592,7 +584,7 @@ impl PhaseRootState {
                 }
             }
         }
-        for (&param, &(address, size)) in &self.descriptors {
+        for (&param, &(address, size, _)) in &self.descriptors {
             let desc = RootDescriptor {
                 parameter: param,
                 address,

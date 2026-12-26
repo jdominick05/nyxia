@@ -247,17 +247,22 @@ fn xbox_root_descriptor_clamps_to_placed_buffer_logical_remainder_and_restores_o
         let rec = cl.state.recording.lock().unwrap();
         assert_eq!(
             rec.compute_root.descriptors.get(&2),
-            Some(&(slab_bda + PLACED_OFFSET, PLACED_SIZE))
+            Some(&(slab_bda + PLACED_OFFSET, PLACED_SIZE, Some(slab_buf_id)))
         );
         assert_eq!(
             rec.compute_root.descriptors.get(&1),
-            Some(&(slab_bda + PLACED_OFFSET + 4000, PLACED_SIZE - 4000))
+            Some(&(
+                slab_bda + PLACED_OFFSET + 4000,
+                PLACED_SIZE - 4000,
+                Some(slab_buf_id)
+            ))
         );
         assert_eq!(
             rec.compute_root.descriptors.get(&0),
             Some(&(
                 slab_bda + PLACED_OFFSET + PLACED_SIZE,
-                (SLAB_SIZE as u64) - (PLACED_OFFSET + PLACED_SIZE)
+                (SLAB_SIZE as u64) - (PLACED_OFFSET + PLACED_SIZE),
+                Some(slab_buf_id)
             ))
         );
     }
@@ -270,7 +275,11 @@ fn xbox_root_descriptor_clamps_to_placed_buffer_logical_remainder_and_restores_o
         let rec = cl.state.recording.lock().unwrap();
         assert_eq!(
             rec.compute_root.descriptors.get(&2),
-            Some(&(slab_bda + PLACED_OFFSET + 512, PLACED_SIZE - 512))
+            Some(&(
+                slab_bda + PLACED_OFFSET + 512,
+                PLACED_SIZE - 512,
+                Some(slab_buf_id)
+            ))
         );
     }
 
@@ -287,7 +296,11 @@ fn xbox_root_descriptor_clamps_to_placed_buffer_logical_remainder_and_restores_o
         let rec = cl.state.recording.lock().unwrap();
         assert_eq!(
             rec.compute_root.descriptors.get(&2),
-            Some(&(slab_bda + PLACED_OFFSET, (SLAB_SIZE as u64) - PLACED_OFFSET))
+            Some(&(
+                slab_bda + PLACED_OFFSET,
+                (SLAB_SIZE as u64) - PLACED_OFFSET,
+                Some(slab_buf_id)
+            ))
         );
     }
     assert_eq!(unsafe { (xvt.close)(cl_ptr) }, S_OK);
@@ -386,11 +399,11 @@ fn xbox_root_descriptor_fallback_auto_import_clamps_placed_and_preserves_unplace
         let rec = cl.state.recording.lock().unwrap();
         assert_eq!(
             rec.compute_root.descriptors.get(&2),
-            Some(&(bda_a + 256, PLACED_SIZE - 256))
+            Some(&(bda_a + 256, PLACED_SIZE - 256, Some(imported[0].0)))
         );
         assert_eq!(
             rec.compute_root.descriptors.get(&1),
-            Some(&(bda_b + 512, (SLAB_SIZE as u64) - 512))
+            Some(&(bda_b + 512, (SLAB_SIZE as u64) - 512, Some(imported[1].0)))
         );
     }
 
@@ -438,8 +451,8 @@ fn buffer_address_registry_tracks_uma_slab_provenance_lifo_and_aliases() {
     assert!(!reg.resolve_is_unclamped_uma_slab(0x1000_0000));
     assert_eq!(
         reg.resolve_host_address_covering_with_provenance(&host, 0x1000_0000, 256)
-            .map(|(_, rem, is_uma)| (rem, is_uma)),
-        Some((4096, false))
+            .map(|(id, _, rem, is_uma)| (id, rem, is_uma)),
+        Some((committed_id, 4096, false))
     );
 
     // Pre-registered UMA slab (`insert_uma_slab`) -> unclamped UMA until a placed extent covers it.
@@ -1009,12 +1022,17 @@ fn xbox_guarded_mutating_psb_bitcast_gate_matrix_and_provenance_reset() {
         }]
     );
 
-    // `clear()` clears `descriptor_buffer_ids` alongside `descriptors` and `unclamped_uma_descriptors`.
+    // `clear()` clears snapshotted `BufferId`s alongside addresses and `unclamped_uma_descriptors`.
     {
         let mut rec = cl.state.recording.lock().unwrap();
-        assert!(!rec.compute_root.descriptor_buffer_ids.is_empty());
+        assert!(
+            rec.compute_root
+                .descriptors
+                .values()
+                .any(|&(_, _, id)| id.is_some())
+        );
         rec.compute_root.clear();
-        assert!(rec.compute_root.descriptor_buffer_ids.is_empty());
+        assert!(rec.compute_root.descriptors.is_empty());
         assert!(rec.compute_root.unclamped_uma_descriptors.is_empty());
     }
 
@@ -1155,7 +1173,105 @@ fn skip_event_psb_attribution_selects_phase_root_and_falls_back_to_unknown() {
 
     // Replacing param 0 with `buffer_id = None` removes the stale `BufferId`.
     rec.compute_root.set_descriptor(0, 0x4000, 256, false, None);
-    assert!(!rec.compute_root.descriptor_buffer_ids.contains_key(&0));
+    assert_eq!(
+        rec.compute_root.descriptors.get(&0),
+        Some(&(0x4000, 256, None))
+    );
+}
+
+#[test]
+fn root_descriptor_buffer_id_matches_host_valid_covering_winner() {
+    use crate::cmdlist::roots::{
+        cmd_set_compute_root_constant_buffer_view, cmd_set_compute_root_shader_resource_view,
+        cmd_set_compute_root_signature,
+    };
+
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let rs_com = root_sig_with_cbv_srv_uav(&host_dyn);
+
+    let mk_buf = |size: u64| {
+        host_dyn
+            .create_buffer(
+                &BufferDesc::new(
+                    size,
+                    BufferUsage {
+                        constant: true,
+                        shader_read: true,
+                        unordered_access: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("buffer")
+    };
+
+    // Older host-valid winner covering both VAs with >= 256 bytes remaining.
+    let valid_buf = mk_buf(4096);
+    let valid_bda = host_dyn.buffer_address(valid_buf).expect("valid bda");
+
+    // Case 1: newer overlapping entry has a dead/host-invalid BufferId (destroy_buffer makes
+    // `host.buffer_address` fail while the registry entry still exists).
+    let va_host_invalid = 0x0000_00B0_0000_0000u64;
+    let stale_buf = mk_buf(4096);
+    buffer_addrs.insert_uma_slab(va_host_invalid, 4096, valid_buf);
+    buffer_addrs.insert_uma_slab(va_host_invalid, 4096, stale_buf);
+    host_dyn.destroy_buffer(stale_buf);
+
+    // Case 2: newer overlapping entry is host-valid but shorter than ROOT_DESC_MIN_SPAN (256).
+    let va_too_short = 0x0000_00B0_0001_0000u64;
+    let short_buf = mk_buf(64);
+    buffer_addrs.insert_uma_slab(va_too_short, 4096, valid_buf);
+    buffer_addrs.insert_uma_slab(va_too_short, 64, short_buf);
+
+    let cl = new_xbox_command_list_with_uma(
+        Arc::clone(&host_dyn),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cl");
+    let cl_ptr = cl.as_void_ptr();
+
+    unsafe {
+        cmd_set_compute_root_signature(cl_ptr, rs_com.as_void_ptr());
+        cmd_set_compute_root_constant_buffer_view(cl_ptr, 0, va_host_invalid);
+        cmd_set_compute_root_shader_resource_view(cl_ptr, 1, va_too_short);
+    }
+
+    let mut rec = cl.state.recording.lock().unwrap();
+    assert_eq!(
+        rec.compute_root.descriptors.get(&0),
+        Some(&(valid_bda, 4096, Some(valid_buf)))
+    );
+    assert_eq!(
+        rec.compute_root.descriptors.get(&1),
+        Some(&(valid_bda, 4096, Some(valid_buf)))
+    );
+
+    rec.record_frame_inspect_skip(
+        "unbounded_psb_bitcast_dispatches",
+        Some(1),
+        "guarded_mutating_psb_unclamped_uma",
+    );
+    let skip = &rec.local_skip_events[0];
+    let valid_oid = crate::trace::opaque_buffer_id(valid_buf);
+    assert_eq!(skip.bound_root_buffers.len(), 2);
+    assert_eq!(skip.bound_root_buffers[0].opaque_buffer_id, Some(valid_oid));
+    assert_eq!(skip.bound_root_buffers[1].opaque_buffer_id, Some(valid_oid));
+    assert_ne!(
+        skip.bound_root_buffers[0].opaque_buffer_id,
+        Some(crate::trace::opaque_buffer_id(stale_buf))
+    );
+    assert_ne!(
+        skip.bound_root_buffers[1].opaque_buffer_id,
+        Some(crate::trace::opaque_buffer_id(short_buf))
+    );
 }
 
 #[test]

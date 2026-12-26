@@ -419,7 +419,7 @@ impl Recording {
                             bound_size_bytes: root
                                 .descriptors
                                 .get(&param_index)
-                                .map_or(0, |&(_, size)| size),
+                                .map_or(0, |&(_, size, _)| size),
                         })
                         .collect();
 
@@ -429,15 +429,12 @@ impl Recording {
                     let bound_root_buffers = desc_params
                         .into_iter()
                         .map(|param_index| {
-                            let size_bytes = root
+                            let (size_bytes, opaque_buffer_id) = root
                                 .descriptors
                                 .get(&param_index)
-                                .map_or(0, |&(_, size)| size);
-                            let opaque_buffer_id = root
-                                .descriptor_buffer_ids
-                                .get(&param_index)
-                                .copied()
-                                .map(crate::trace::opaque_buffer_id);
+                                .map_or((0, None), |&(_, size, buf_id)| {
+                                    (size, buf_id.map(crate::trace::opaque_buffer_id))
+                                });
                             crate::frame_inspect::SkipBoundRootBuffer {
                                 param_index,
                                 kind: root_param_kind_token(root.params.get(param_index as usize)),
