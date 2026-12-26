@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 #[path = "../../../build_fingerprint.rs"]
 mod build_fingerprint;
 use build_fingerprint::{
-    LOCK_FALLBACK_DOMAIN, LOCK_SCOPED_DOMAIN, Sha256, hash_lockfile_scope, parse_scoped_package,
+    BUCKET_COUNT, BUCKET_DXBC, BUCKET_DXIL, BUCKET_NOBC_FSSM, BUCKET_NYXS, BUCKET_RAW,
+    LOCK_FALLBACK_DOMAIN, LOCK_SCOPED_DOMAIN, Sha256, SourceBucket, compute_bucket_fingerprints,
+    hash_lockfile_scope, parse_scoped_package,
 };
 
 fn manifest_dir() -> PathBuf {
@@ -123,8 +125,22 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn parse_translator_files(build_rs: &str) -> Vec<String> {
-    let start_marker = "const TRANSLATOR_FILES: &[&str] = &[";
+fn parse_source_bucket(token: &str) -> SourceBucket {
+    match token.trim().trim_end_matches(',').trim() {
+        "SourceBucket::SharedCore" => SourceBucket::SharedCore,
+        "SourceBucket::RootSigTypes" => SourceBucket::RootSigTypes,
+        "SourceBucket::DxbcShared" => SourceBucket::DxbcShared,
+        "SourceBucket::DxbcSpvBuilder" => SourceBucket::DxbcSpvBuilder,
+        "SourceBucket::DxbcSm45" => SourceBucket::DxbcSm45,
+        "SourceBucket::DxilHeader" => SourceBucket::DxilHeader,
+        "SourceBucket::Dxil" => SourceBucket::Dxil,
+        "SourceBucket::NobcFssm" => SourceBucket::NobcFssm,
+        other => panic!("unknown SourceBucket variant in build.rs: {other}"),
+    }
+}
+
+fn parse_translator_files_with_buckets(build_rs: &str) -> Vec<(String, SourceBucket)> {
+    let start_marker = "const TRANSLATOR_FILES: &[(&str, SourceBucket)] = &[";
     let start = build_rs
         .find(start_marker)
         .expect("TRANSLATOR_FILES declaration not found in build.rs")
@@ -133,19 +149,40 @@ fn parse_translator_files(build_rs: &str) -> Vec<String> {
     let end = rest
         .find("];")
         .expect("TRANSLATOR_FILES terminator not found in build.rs");
-    let body = &rest[..end];
+    let body: String = rest[..end]
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
 
     let mut entries = Vec::new();
-    let mut rest = body;
-    while let Some(open) = rest.find('"') {
+    let mut rest = body.as_str();
+    while let Some(open) = rest.find('(') {
         let after_open = &rest[open + 1..];
         let close = after_open
-            .find('"')
-            .expect("unterminated string literal in TRANSLATOR_FILES");
-        entries.push(after_open[..close].to_string());
+            .find(')')
+            .expect("unterminated tuple literal in TRANSLATOR_FILES");
+        let tuple = &after_open[..close];
+        let q1 = tuple.find('"').expect("missing path literal");
+        let after_q1 = &tuple[q1 + 1..];
+        let q2 = after_q1.find('"').expect("unterminated path literal");
+        let path = after_q1[..q2].to_string();
+        let after_comma = after_q1[q2 + 1..]
+            .split_once(',')
+            .expect("missing bucket separator")
+            .1;
+        let bucket = parse_source_bucket(after_comma);
+        entries.push((path, bucket));
         rest = &after_open[close + 1..];
     }
     entries
+}
+
+fn parse_translator_files(build_rs: &str) -> Vec<String> {
+    parse_translator_files_with_buckets(build_rs)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
 }
 
 /// Parse `pub use <submod>::...;` and `pub(crate) use <submod>::...;` re-exports in
@@ -455,6 +492,164 @@ fn translator_files_covers_exact_types_closure() {
         types_entries, closure,
         "TRANSLATOR_FILES src/types/ entries must match the transitive closure of types files used by translator modules"
     );
+}
+
+#[test]
+fn translator_files_bucket_partition_and_soundness_audit() {
+    let manifest = manifest_dir();
+    let build_rs = fs::read_to_string(manifest.join("build.rs")).expect("read build.rs");
+    let pairs = parse_translator_files_with_buckets(&build_rs);
+    assert!(!pairs.is_empty(), "TRANSLATOR_FILES must not be empty");
+
+    // Every entry belongs to exactly one bucket (no duplicate paths).
+    let mut path_to_bucket = BTreeMap::new();
+    for (path, bucket) in &pairs {
+        let prev = path_to_bucket.insert(path.clone(), *bucket);
+        assert!(
+            prev.is_none(),
+            "translator path {path} listed more than once across buckets"
+        );
+    }
+
+    // Non-translator cache plumbing and runtime adapter modules MUST stay unhashed.
+    for excluded in [
+        "src/shader_mem_cache.rs",
+        "src/shader_word_store.rs",
+        "src/spirv_rt_adapt.rs",
+        "src/shader_cache.rs",
+    ] {
+        assert!(
+            !path_to_bucket.contains_key(excluded),
+            "unhashed module {excluded} must NOT appear in TRANSLATOR_FILES"
+        );
+    }
+
+    // SharedCore membership and soundness invariants.
+    assert_eq!(
+        path_to_bucket.get("src/shader.rs"),
+        Some(&SourceBucket::SharedCore),
+        "src/shader.rs dispatch/types must stay in SharedCore"
+    );
+    assert_eq!(
+        path_to_bucket.get("src/dxil/mod.rs"),
+        Some(&SourceBucket::DxilHeader),
+        "src/dxil/mod.rs header parser must stay in DxilHeader"
+    );
+    assert_eq!(
+        path_to_bucket.get("src/dxbc/spv_builder.rs"),
+        Some(&SourceBucket::DxbcSpvBuilder),
+        "src/dxbc/spv_builder.rs must stay in DxbcSpvBuilder"
+    );
+    for (root_file, expected) in [
+        ("src/root_sig.rs", SourceBucket::RootSigTypes),
+        ("src/types/root_sig.rs", SourceBucket::RootSigTypes),
+        ("src/types/sampler.rs", SourceBucket::RootSigTypes),
+        ("src/nobc_fssm", SourceBucket::NobcFssm),
+    ] {
+        assert_eq!(path_to_bucket.get(root_file), Some(&expected));
+    }
+
+    // SharedCore affects EVERY effective bucket.
+    for b in 0..BUCKET_COUNT {
+        assert!(
+            SourceBucket::SharedCore.affects(b),
+            "SharedCore must affect bucket {b}"
+        );
+    }
+    // Cross-family shared modules affect all their consumers.
+    for b in [BUCKET_DXBC, BUCKET_DXIL, BUCKET_NOBC_FSSM] {
+        assert!(SourceBucket::RootSigTypes.affects(b));
+        assert!(SourceBucket::DxbcShared.affects(b));
+    }
+    assert!(SourceBucket::DxbcSpvBuilder.affects(BUCKET_DXBC));
+    assert!(SourceBucket::DxbcSpvBuilder.affects(BUCKET_DXIL));
+    assert!(!SourceBucket::DxbcSpvBuilder.affects(BUCKET_NOBC_FSSM));
+    assert!(SourceBucket::DxilHeader.affects(BUCKET_DXIL));
+    assert!(SourceBucket::DxilHeader.affects(BUCKET_NOBC_FSSM));
+    assert!(!SourceBucket::DxilHeader.affects(BUCKET_DXBC));
+
+    // Guard against new files added directly under split directories (`src/dxbc`, `src/dxil`)
+    // silently escaping TRANSLATOR_FILES.
+    for split_dir in ["src/dxbc", "src/dxil"] {
+        for entry in fs::read_dir(manifest.join(split_dir)).expect("read split dir") {
+            let entry = entry.expect("dir entry");
+            let file_type = entry.file_type().expect("file_type");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if file_type.is_dir() || name.ends_with(".rs") {
+                let rel = format!("{split_dir}/{name}");
+                assert!(
+                    path_to_bucket.contains_key(&rel),
+                    "entry {rel} inside split directory {split_dir} is missing from TRANSLATOR_FILES"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bucket_fingerprints_scope_family_edits_and_core_moves_all() {
+    let base_digests = [[0x11u8; 32]; SourceBucket::ALL.len()];
+    let lock_ok = lock_fp(Some(&synthetic_lock(GFX_STANZA, "0.30.0", "aaaa", "1.5.0")));
+    let base = compute_bucket_fingerprints("nyxia-d3d12", &base_digests, lock_ok);
+
+    let changed_buckets = |src: SourceBucket| -> Vec<usize> {
+        let mut digests = base_digests;
+        digests[src.index()][0] ^= 0xAA;
+        let next = compute_bucket_fingerprints("nyxia-d3d12", &digests, lock_ok);
+        (0..BUCKET_COUNT).filter(|&i| next[i] != base[i]).collect()
+    };
+
+    assert_eq!(
+        changed_buckets(SourceBucket::SharedCore),
+        vec![0, 1, 2, 3, 4]
+    );
+    assert_eq!(
+        changed_buckets(SourceBucket::RootSigTypes),
+        vec![BUCKET_DXBC, BUCKET_DXIL, BUCKET_NOBC_FSSM]
+    );
+    assert_eq!(
+        changed_buckets(SourceBucket::DxbcShared),
+        vec![BUCKET_DXBC, BUCKET_DXIL, BUCKET_NOBC_FSSM]
+    );
+    assert_eq!(
+        changed_buckets(SourceBucket::DxbcSpvBuilder),
+        vec![BUCKET_DXBC, BUCKET_DXIL]
+    );
+    assert_eq!(changed_buckets(SourceBucket::DxbcSm45), vec![BUCKET_DXBC]);
+    assert_eq!(
+        changed_buckets(SourceBucket::DxilHeader),
+        vec![BUCKET_DXIL, BUCKET_NOBC_FSSM]
+    );
+    assert_eq!(changed_buckets(SourceBucket::Dxil), vec![BUCKET_DXIL]);
+    assert_eq!(
+        changed_buckets(SourceBucket::NobcFssm),
+        vec![BUCKET_NOBC_FSSM]
+    );
+
+    // Unrelated lockfile changes keep ALL 5 buckets identical.
+    let lock_unrelated = lock_fp(Some(&synthetic_lock(GFX_STANZA, "0.31.0", "bbbb", "1.9.0")));
+    assert_eq!(
+        compute_bucket_fingerprints("nyxia-d3d12", &base_digests, lock_unrelated),
+        base
+    );
+
+    // Malformed lockfile fails closed and moves ALL 5 buckets (and tracks unrelated edits).
+    let bad_lock_a = synthetic_lock(
+        &GFX_STANZA.replace("version = \"0.1.0-alpha.2\"", "version = 123"),
+        "0.30.0",
+        "aaaa",
+        "1.5.0",
+    );
+    let bad_lock_b = bad_lock_a.replace("0.30.0", "0.30.1");
+    let fp_bad_a =
+        compute_bucket_fingerprints("nyxia-d3d12", &base_digests, lock_fp(Some(&bad_lock_a)));
+    let fp_bad_b =
+        compute_bucket_fingerprints("nyxia-d3d12", &base_digests, lock_fp(Some(&bad_lock_b)));
+    for b in 0..BUCKET_COUNT {
+        assert_ne!(fp_bad_a[b], base[b]);
+        assert_ne!(fp_bad_b[b], fp_bad_a[b]);
+    }
+    assert_ne!(base[BUCKET_RAW], base[BUCKET_NYXS]);
 }
 
 #[test]

@@ -2503,6 +2503,8 @@ mod tests {
             loaded_compiled,
             loaded_exceeded_budget: 0,
             loaded_failed: 0,
+            loaded_by_bucket: [0; nyxia_d3d12::TRANSLATOR_BUCKET_COUNT],
+            dropped_by_bucket: [0; nyxia_d3d12::TRANSLATOR_BUCKET_COUNT],
             file_bytes: 0,
         };
 
@@ -2663,6 +2665,8 @@ mod tests {
                 loaded_compiled: 0,
                 loaded_exceeded_budget: 0,
                 loaded_failed: 0,
+                loaded_by_bucket: [0; nyxia_d3d12::TRANSLATOR_BUCKET_COUNT],
+                dropped_by_bucket: [0; nyxia_d3d12::TRANSLATOR_BUCKET_COUNT],
                 file_bytes: 4096,
             }),
             checkpoint: Some(ShaderDiskCacheSaveOutcome {
@@ -3425,6 +3429,8 @@ mod tests {
                     loaded_compiled: 0,
                     loaded_exceeded_budget: 0,
                     loaded_failed: 0,
+                    loaded_by_bucket: [0; nyxia_d3d12::TRANSLATOR_BUCKET_COUNT],
+                    dropped_by_bucket: [0; nyxia_d3d12::TRANSLATOR_BUCKET_COUNT],
                     file_bytes: 4096,
                 }),
                 checkpoint: Some(ShaderDiskCacheSaveOutcome {

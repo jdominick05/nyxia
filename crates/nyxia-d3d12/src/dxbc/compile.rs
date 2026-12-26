@@ -8,6 +8,23 @@ use super::container::parse_dxbc_container;
 use super::decode::parse_sm_program;
 use super::emit::emit_spirv;
 
+/// Classify a DXBC (`b"DXBC"`) blob into its effective [`crate::shader::TranslatorBucket`].
+///
+/// Fails closed to [`crate::shader::TranslatorBucket::Dxbc`] when the container cannot be parsed
+/// so classification matches [`compile_dxbc_to_spirv_with_root_options_meta`].
+pub(crate) fn classify_dxbc_bucket(bytes: &[u8]) -> crate::shader::TranslatorBucket {
+    let Ok(container) = parse_dxbc_container(bytes) else {
+        return crate::shader::TranslatorBucket::Dxbc;
+    };
+    if let Some(dxil_bytes) = container.dxil_bytes {
+        if crate::nobc_fssm::is_nobc_dxil(dxil_bytes) {
+            return crate::shader::TranslatorBucket::NobcFssm;
+        }
+        return crate::shader::TranslatorBucket::Dxil;
+    }
+    crate::shader::TranslatorBucket::Dxbc
+}
+
 /// Compile a DXBC (`b"DXBC"`) shader container into Vulkan 1.3 SPIR-V 1.6 words.
 pub fn compile_dxbc_to_spirv(
     bytes: &[u8],

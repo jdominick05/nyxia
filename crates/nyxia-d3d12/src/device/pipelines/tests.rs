@@ -1361,6 +1361,7 @@ fn param_widths_pipeline_pairing_via_mock_host_and_depth_only() {
     reloaded_map.insert(
         ps_key,
         crate::shader::CachedShaderEntry::Compiled {
+            bucket: crate::shader::TranslatorBucket::NobcFssm,
             words: crate::shader_word_store::SpirvWordStore::from_words(ps_initial.words),
             required_subgroup_size: ps_initial.required_subgroup_size,
             inline_static_samplers: ps_initial.inline_static_samplers,
@@ -1370,6 +1371,7 @@ fn param_widths_pipeline_pairing_via_mock_host_and_depth_only() {
     reloaded_map.insert(
         vs_key,
         crate::shader::CachedShaderEntry::Compiled {
+            bucket: crate::shader::TranslatorBucket::NobcFssm,
             words: crate::shader_word_store::SpirvWordStore::from_words(vs_initial.words),
             required_subgroup_size: vs_initial.required_subgroup_size,
             inline_static_samplers: vs_initial.inline_static_samplers,

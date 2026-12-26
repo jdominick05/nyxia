@@ -1381,6 +1381,8 @@ fn shader_cache_summary_json_is_backward_compatible_and_privacy_safe() {
         loaded_compiled: 4,
         loaded_exceeded_budget: 1,
         loaded_failed: 2,
+        loaded_by_bucket: [1, 0, 2, 1, 3],
+        dropped_by_bucket: [0, 0, 1, 0, 0],
         file_bytes: 1024,
     };
     let stats = nyxia_d3d12::ShaderCacheStats {
@@ -1410,6 +1412,8 @@ fn shader_cache_summary_json_is_backward_compatible_and_privacy_safe() {
     assert_eq!(sc["loaded_compiled"], 4);
     assert_eq!(sc["loaded_exceeded_budget"], 1);
     assert_eq!(sc["loaded_failed"], 2);
+    assert_eq!(sc["loaded_by_bucket"], serde_json::json!([1, 0, 2, 1, 3]));
+    assert_eq!(sc["dropped_by_bucket"], serde_json::json!([0, 0, 1, 0, 0]));
     assert_eq!(sc["hits"], 10);
     assert_eq!(sc["misses"], 3);
     assert_eq!(sc["negative_hits"], 2);
@@ -1421,6 +1425,22 @@ fn shader_cache_summary_json_is_backward_compatible_and_privacy_safe() {
     let decoded: BootProbeSummary =
         serde_json::from_str(&sc_json).expect("round-trip shader_cache summary");
     assert_eq!(decoded.shader_cache, with_sc.shader_cache);
+
+    // Pre-v5 summary JSON without per-bucket arrays still deserializes cleanly.
+    let mut legacy_value = sc_value.clone();
+    legacy_value["shader_cache"]
+        .as_object_mut()
+        .expect("shader_cache object")
+        .remove("loaded_by_bucket");
+    legacy_value["shader_cache"]
+        .as_object_mut()
+        .expect("shader_cache object")
+        .remove("dropped_by_bucket");
+    let legacy_decoded: BootProbeSummary =
+        serde_json::from_value(legacy_value).expect("deserialize legacy shader_cache summary");
+    let legacy_sc = legacy_decoded.shader_cache.expect("shader_cache present");
+    assert_eq!(legacy_sc.loaded_by_bucket, [0; 5]);
+    assert_eq!(legacy_sc.dropped_by_bucket, [0; 5]);
 }
 
 #[test]

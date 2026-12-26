@@ -1744,6 +1744,8 @@ fn init_d3d12_runtime(
                         loaded_compiled: 0,
                         loaded_exceeded_budget: 0,
                         loaded_failed: 0,
+                        loaded_by_bucket: [0; nyxia_d3d12::TRANSLATOR_BUCKET_COUNT],
+                        dropped_by_bucket: [0; nyxia_d3d12::TRANSLATOR_BUCKET_COUNT],
                         file_bytes: 0,
                     },
                 )

@@ -46,14 +46,32 @@ pub(crate) fn resolve_gui_cache_paths(
 pub(crate) fn format_shader_cache_load_diagnostic(
     outcome: nyxia_d3d12::ShaderDiskCacheLoadOutcome,
 ) -> String {
-    format!(
-        "[nyxia-app] shader_cache load status={} file_bytes={} compiled={} exceeded_budget={} failed={}",
-        outcome.status.as_str(),
-        outcome.file_bytes,
-        outcome.loaded_compiled,
-        outcome.loaded_exceeded_budget,
-        outcome.loaded_failed,
-    )
+    let dropped_total: u64 = outcome.dropped_by_bucket.iter().copied().sum();
+    if dropped_total == 0 {
+        format!(
+            "[nyxia-app] shader_cache load status={} file_bytes={} compiled={} exceeded_budget={} failed={}",
+            outcome.status.as_str(),
+            outcome.file_bytes,
+            outcome.loaded_compiled,
+            outcome.loaded_exceeded_budget,
+            outcome.loaded_failed,
+        )
+    } else {
+        format!(
+            "[nyxia-app] shader_cache load status={} file_bytes={} compiled={} exceeded_budget={} failed={} dropped={} dropped_by_bucket=[raw={},nyxs={},dxbc={},dxil={},nobc_fssm={}]",
+            outcome.status.as_str(),
+            outcome.file_bytes,
+            outcome.loaded_compiled,
+            outcome.loaded_exceeded_budget,
+            outcome.loaded_failed,
+            dropped_total,
+            outcome.dropped_by_bucket[0],
+            outcome.dropped_by_bucket[1],
+            outcome.dropped_by_bucket[2],
+            outcome.dropped_by_bucket[3],
+            outcome.dropped_by_bucket[4],
+        )
+    }
 }
 
 /// Format a concise, privacy-safe stderr diagnostic for saving a persistent `ShaderCache`.

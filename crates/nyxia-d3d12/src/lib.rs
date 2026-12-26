@@ -60,6 +60,7 @@ pub mod session_host;
 pub mod shader;
 pub mod shader_cache;
 pub mod shader_disk_cache;
+mod shader_mem_cache;
 pub(crate) mod shader_word_store;
 pub(crate) mod spirv_mesh_compact;
 pub(crate) mod spirv_rt_adapt;
@@ -131,7 +132,8 @@ pub use shader::{
     CachedShaderErrorKind, InlineStaticSampler, NYXS_MAGIC, NYXS_VERSION, NyxsExport,
     NyxsExportTarget, NyxsInput, NyxsInputKind, NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage,
     ParamWidthsSpec, SPIRV_MAGIC, ShaderBridgeError, ShaderCache, ShaderCacheKey, ShaderCacheStats,
-    ShaderCompileOptions, ShaderCompileResult, decode_sq_img_samp,
+    ShaderCompileOptions, ShaderCompileResult, TRANSLATOR_BUCKET_COUNT, TranslatorBucket,
+    classify_shader_bucket, decode_sq_img_samp,
 };
 pub use shader_disk_cache::{
     MAX_SHADER_CACHE_BYTES, MAX_SHADER_CACHE_UNCOMPRESSED_BYTES, SHADER_CACHE_FORMAT_VERSION,

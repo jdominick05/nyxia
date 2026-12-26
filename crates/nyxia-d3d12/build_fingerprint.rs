@@ -2,13 +2,169 @@
 //! `nyxia-d3d12` unit tests (via `#[path]`) so the pure logic is covered by
 //! `cargo test`, which does not execute `#[cfg(test)]` code inside build scripts.
 
-/// Domain tag that opens every shader-cache translator fingerprint.
+/// Domain tag that opens every legacy global shader-cache translator fingerprint.
+#[allow(dead_code)]
 pub const FINGERPRINT_DOMAIN: &[u8] = b"nyxia-shader-cache-fp-v2\0";
+/// Domain tag for a single source-bucket digest before effective-bucket composition.
+pub const SOURCE_BUCKET_DOMAIN: &[u8] = b"nyxia-shader-cache-src-bucket-v1\0";
+/// Domain tag for each effective per-family bucket fingerprint in format v5.
+pub const EFFECTIVE_BUCKET_DOMAIN: &[u8] = b"nyxia-shader-cache-bucket-fp-v5\0";
+/// Domain tag for the combined summary fingerprint derived from all effective buckets.
+pub const COMBINED_FINGERPRINT_DOMAIN: &[u8] = b"nyxia-shader-cache-combined-fp-v5\0";
 /// Domain tag for the lockfile component when only the `gfx10-spv` stanza is hashed.
 pub const LOCK_SCOPED_DOMAIN: &[u8] = b"nyxia-lock-gfx10-spv-v1\0";
 /// Domain tag for the lockfile component when the `gfx10-spv` stanza cannot be
 /// isolated unambiguously and the whole lockfile is hashed (fail-closed).
 pub const LOCK_FALLBACK_DOMAIN: &[u8] = b"nyxia-lock-full-fallback-v1\0";
+
+/// Number of effective translation-family buckets stored in `.spvcache` v5 headers.
+pub const BUCKET_COUNT: usize = 5;
+/// Effective bucket index for raw SPIR-V passthrough / unrecognized blobs.
+#[allow(dead_code)]
+pub const BUCKET_RAW: usize = 0;
+/// Effective bucket index for clean-room `NYXS` packages.
+#[allow(dead_code)]
+pub const BUCKET_NYXS: usize = 1;
+/// Effective bucket index for SM4/5 DXBC containers and malformed/unsupported DXBC blobs.
+pub const BUCKET_DXBC: usize = 2;
+/// Effective bucket index for DXIL (SM 6.x LLVM bitcode) inside DXBC containers.
+pub const BUCKET_DXIL: usize = 3;
+/// Effective bucket index for console `NOBC`/`FSSM` payloads inside DXBC `DXIL` chunks.
+pub const BUCKET_NOBC_FSSM: usize = 4;
+
+/// Stable lowercase names matching `BUCKET_*` indices.
+pub const BUCKET_NAMES: [&str; BUCKET_COUNT] = ["raw", "nyxs", "dxbc", "dxil", "nobc_fssm"];
+
+/// Disjoint source partition assigned to every entry in `TRANSLATOR_FILES`.
+///
+/// Each source file belongs to exactly one `SourceBucket`, and [`SourceBucket::affects`]
+/// defines the transitive set of effective `TranslatorBucket` fingerprints it feeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SourceBucket {
+    /// Shared translation types, container dispatch, and `gfx10-spv` lockfile identity.
+    SharedCore,
+    /// Root signature layout and sampler descriptor conversions (`DXBC`/`DXIL`/`NOBC-FSSM`).
+    RootSigTypes,
+    /// DXBC container parsing and family dispatch (`DXBC`/`DXIL`/`NOBC-FSSM`).
+    DxbcShared,
+    /// Shared SPIR-V builder module used by SM4/5 DXBC and DXIL emitters.
+    DxbcSpvBuilder,
+    /// SM4/5 DXBC bytecode decoder and emitter only.
+    DxbcSm45,
+    /// DXIL program header parser (`src/dxil/mod.rs`), shared by DXIL and NOBC/FSSM.
+    DxilHeader,
+    /// DXIL bitcode parser, IR, lowering, CFG, console ALU/mem, and scanner.
+    Dxil,
+    /// Console `NOBC`/`FSSM` unpacking, ISA patching, and VA rewrite passes.
+    NobcFssm,
+}
+
+impl SourceBucket {
+    /// Canonical ordered list of all source buckets.
+    pub const ALL: [Self; 8] = [
+        Self::SharedCore,
+        Self::RootSigTypes,
+        Self::DxbcShared,
+        Self::DxbcSpvBuilder,
+        Self::DxbcSm45,
+        Self::DxilHeader,
+        Self::Dxil,
+        Self::NobcFssm,
+    ];
+
+    /// Dense array index matching [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::SharedCore => 0,
+            Self::RootSigTypes => 1,
+            Self::DxbcShared => 2,
+            Self::DxbcSpvBuilder => 3,
+            Self::DxbcSm45 => 4,
+            Self::DxilHeader => 5,
+            Self::Dxil => 6,
+            Self::NobcFssm => 7,
+        }
+    }
+
+    /// Stable label hashed into bucket digests and used in diagnostics/tests.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SharedCore => "shared_core",
+            Self::RootSigTypes => "root_sig_types",
+            Self::DxbcShared => "dxbc_shared",
+            Self::DxbcSpvBuilder => "dxbc_spv_builder",
+            Self::DxbcSm45 => "dxbc_sm45",
+            Self::DxilHeader => "dxil_header",
+            Self::Dxil => "dxil",
+            Self::NobcFssm => "nobc_fssm",
+        }
+    }
+
+    /// Returns `true` when changes in this source bucket can affect `effective_bucket`.
+    ///
+    /// Always defaults conservatively when a module is shared across families so
+    /// stale SPIR-V can never be served from disk.
+    pub const fn affects(self, effective_bucket: usize) -> bool {
+        match self {
+            Self::SharedCore => true,
+            Self::RootSigTypes | Self::DxbcShared => {
+                matches!(
+                    effective_bucket,
+                    BUCKET_DXBC | BUCKET_DXIL | BUCKET_NOBC_FSSM
+                )
+            }
+            Self::DxbcSpvBuilder => matches!(effective_bucket, BUCKET_DXBC | BUCKET_DXIL),
+            Self::DxbcSm45 => effective_bucket == BUCKET_DXBC,
+            Self::DxilHeader => matches!(effective_bucket, BUCKET_DXIL | BUCKET_NOBC_FSSM),
+            Self::Dxil => effective_bucket == BUCKET_DXIL,
+            Self::NobcFssm => effective_bucket == BUCKET_NOBC_FSSM,
+        }
+    }
+}
+
+/// Compose the 5 effective v5 bucket fingerprints from the canonical per-source-bucket
+/// digests and the scoped (or fail-closed full-file) lockfile digest.
+pub fn compute_bucket_fingerprints(
+    pkg_name: &str,
+    source_digests: &[[u8; 32]; SourceBucket::ALL.len()],
+    lock_digest: [u8; 32],
+) -> [[u8; 32]; BUCKET_COUNT] {
+    let mut out = [[0u8; 32]; BUCKET_COUNT];
+    let mut bucket_idx = 0;
+    while bucket_idx < BUCKET_COUNT {
+        let mut h = Sha256::new();
+        h.update(EFFECTIVE_BUCKET_DOMAIN);
+        h.update(pkg_name.as_bytes());
+        h.update(b"\0");
+        h.update(BUCKET_NAMES[bucket_idx].as_bytes());
+        h.update(b"\0");
+        h.update(&[bucket_idx as u8]);
+        for src in SourceBucket::ALL {
+            if src.affects(bucket_idx) {
+                h.update(src.label().as_bytes());
+                h.update(b"\0");
+                h.update(&source_digests[src.index()]);
+            }
+        }
+        // `gfx10-spv` lockfile identity (or full-lockfile fallback) is part of SharedCore.
+        h.update(b"lock\0");
+        h.update(&lock_digest);
+        out[bucket_idx] = h.finalize();
+        bucket_idx += 1;
+    }
+    out
+}
+
+/// Derive a single combined 32-byte digest from all effective bucket fingerprints.
+pub fn compute_combined_fingerprint(bucket_fps: &[[u8; 32]; BUCKET_COUNT]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(COMBINED_FINGERPRINT_DOMAIN);
+    for (idx, fp) in bucket_fps.iter().enumerate() {
+        h.update(&[idx as u8]);
+        h.update(fp);
+    }
+    h.finalize()
+}
 
 const SCOPED_PACKAGE: &str = "gfx10-spv";
 
