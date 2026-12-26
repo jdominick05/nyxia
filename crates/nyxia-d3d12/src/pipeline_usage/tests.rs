@@ -1345,3 +1345,36 @@ fn rect_list_variant_code_round_trips_and_v2_journals_stay_compatible() {
         Err(UsageFormatError::BadRecord)
     );
 }
+
+#[test]
+fn prewarm_skips_rect_list_variant_when_host_lacks_rect_list_feature() {
+    let _guard = telemetry_guard();
+    let fx = UsageFx::new(b"rectlist-gate", 0);
+    let (g, _m, _c) = registries();
+    let blocked = blocked_pool(&fx);
+    let pool = &blocked.pool;
+    assert!(!pool.supports_rect_list());
+
+    let tri_list = topology_code(PrimitiveTopology::TriangleList);
+    let rect_list = topology_code(PrimitiveTopology::RectList);
+    let history = vec![
+        persisted(
+            graphics_digest(&fx, 71),
+            rect_list,
+            UsageStage::Graphics,
+            0,
+            10,
+        ),
+        persisted(
+            graphics_digest(&fx, 71),
+            tri_list,
+            UsageStage::Graphics,
+            1,
+            5,
+        ),
+    ];
+    let j = journal(history, 4096);
+    let (tmpl, _) = g.intern_with_usage(fx.graphics(71), Some(&j));
+    assert_eq!(prewarm_graphics_from_journal(pool, &tmpl, false), 1);
+    assert_eq!(drain_order(pool), vec![format!("gfx:71:{tri_list}")]);
+}

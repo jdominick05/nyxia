@@ -5902,6 +5902,7 @@ fn execute_indirect_xbox_rectlist_binds_native_variant_for_draw_and_draw_indexed
     );
 
     let vt = unsafe { &*cl.vtbl };
+    let rect_pipe_id;
     unsafe {
         (vt.ia_set_primitive_topology)(
             cl.as_void_ptr(),
@@ -5916,6 +5917,71 @@ fn execute_indirect_xbox_rectlist_binds_native_variant_for_draw_and_draw_indexed
             std::ptr::null_mut(),
             0,
         );
+    }
+    let bound_after_draw = std::mem::take(
+        &mut *host_impl
+            .bound_topologies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
+    );
+    assert_eq!(
+        bound_after_draw,
+        vec![PrimitiveTopology::TriangleList, PrimitiveTopology::RectList],
+        "expected ExecuteIndirect(Draw) to bind RectList after initial TriangleList"
+    );
+    rect_pipe_id = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .bound_graphics_variant
+        .expect("bound RectList variant after Draw");
+    assert_eq!(
+        host_impl
+            .created_topologies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&rect_pipe_id)
+            .copied(),
+        Some(PrimitiveTopology::RectList)
+    );
+    let draw_calls = host_impl.take_calls();
+    assert!(
+        draw_calls
+            .iter()
+            .any(|c| matches!(c, RecordedIndirectCall::DrawIndirect(..))),
+        "expected DrawIndirect call, got {draw_calls:?}"
+    );
+
+    // Switch back to TriangleList via a draw, then clear recorded binds and verify
+    // ExecuteIndirect(DrawIndexed) independently rebinds RectList before draw_indexed_indirect.
+    unsafe {
+        (vt.ia_set_primitive_topology)(
+            cl.as_void_ptr(),
+            crate::types::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        );
+        (vt.execute_indirect)(
+            cl.as_void_ptr(),
+            draw_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    host_impl
+        .bound_topologies
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    let _ = host_impl.take_calls();
+
+    unsafe {
+        (vt.ia_set_primitive_topology)(
+            cl.as_void_ptr(),
+            crate::types::D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST,
+        );
         (vt.execute_indirect)(
             cl.as_void_ptr(),
             indexed_sig,
@@ -5926,27 +5992,25 @@ fn execute_indirect_xbox_rectlist_binds_native_variant_for_draw_and_draw_indexed
             0,
         );
     }
-
-    let bound = host_impl
+    let bound_after_indexed = host_impl
         .bound_topologies
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
-    assert!(
-        bound.contains(&PrimitiveTopology::RectList),
-        "expected ExecuteIndirect to bind RectList variant, got {bound:?}"
+    assert_eq!(
+        bound_after_indexed,
+        vec![PrimitiveTopology::RectList],
+        "expected ExecuteIndirect(DrawIndexed) to rebind RectList"
     );
-    let calls = host_impl.take_calls();
-    assert!(
-        calls
-            .iter()
-            .any(|c| matches!(c, RecordedIndirectCall::DrawIndirect(..))),
-        "expected DrawIndirect call, got {calls:?}"
+    assert_eq!(
+        cl.state.recording.lock().unwrap().bound_graphics_variant,
+        Some(rect_pipe_id)
     );
+    let indexed_calls = host_impl.take_calls();
     assert!(
-        calls
+        indexed_calls
             .iter()
             .any(|c| matches!(c, RecordedIndirectCall::DrawIndexedIndirect(..))),
-        "expected DrawIndexedIndirect call, got {calls:?}"
+        "expected DrawIndexedIndirect call, got {indexed_calls:?}"
     );
 }

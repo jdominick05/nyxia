@@ -976,8 +976,10 @@ pub(crate) fn prewarm_graphics_from_journal(
     let Some(tracker) = template.variants.usage_tracker() else {
         return 0;
     };
+    let allow_rect_list = pool.supports_rect_list();
     enqueue_planned(pool, tracker, eager, |variant| {
         topology_from_code(variant)
+            .filter(|&topology| allow_rect_list || topology != PrimitiveTopology::RectList)
             .map(|topology| PrewarmTarget::Graphics(Arc::clone(template), topology))
     })
 }
