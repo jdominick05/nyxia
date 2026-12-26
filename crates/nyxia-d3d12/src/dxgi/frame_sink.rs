@@ -270,7 +270,7 @@ impl FrameSink {
 
     /// Register (or clear) an opt-in per-present observer invoked with `(frame_index, timestamp)`
     /// on both zero-readback ([`Self::advance_without_readback`]) and readback
-    /// ([`Self::publish_with_meta`]) presentation paths.
+    /// (`publish_with_meta`) presentation paths.
     ///
     /// Disabled by default so normal gameplay incurs no per-present timestamp or callback cost.
     pub fn set_present_observer(&self, observer: Option<Arc<dyn Fn(u64, Instant) + Send + Sync>>) {

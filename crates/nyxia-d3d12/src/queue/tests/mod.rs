@@ -5389,16 +5389,18 @@ fn diag_psb_uma_gpu_faults_tracks_uncompleted_tickets_only() {
         host.destroy_fence(fence);
     }
 
-    // 6. Recording a ticket into an already-failed (`is_gpu_fault = false`) reaper neither counts
-    //    nor strands the ticket.
+    // 6. Recording a ticket into an already-failed (`is_gpu_fault = false`) reaper does not count
+    //    a GPU fault, and leaves the ticket queued so a racing `Err(DeviceLost)` submit can still
+    //    remove and count it once.
     {
         let before = crate::trace::snapshot_gpu_execution_milestones();
         let fence = host.create_fence(0).expect("fence");
         let reaper = ScratchBufferReaper::new(Arc::clone(&host), fence);
         reaper.mark_failed_with_reason(false);
         reaper.record_diag_psb_uma_ticket(6);
+        assert!(reaper.has_pending());
+        assert!(reaper.remove_diag_psb_uma_ticket(6));
         assert!(!reaper.has_pending());
-        assert!(!reaper.remove_diag_psb_uma_ticket(6));
         let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
         assert_eq!(delta.diag_psb_uma_gpu_faults, 0);
         host.destroy_fence(fence);
@@ -6227,5 +6229,28 @@ fn diag_psb_uma_submit_window_races_do_not_under_or_over_count() {
         reaper.mark_failed_with_reason(true);
         let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
         assert_eq!(delta.diag_psb_uma_gpu_faults, 0);
+    }
+
+    // Case F: non-GPU failure (`mark_failed_with_reason(false)`) races inside `submit()` before
+    // returning `Err(DeviceLost)`. The ticket stays removable (not swallowed), so the submit error
+    // path removes it and counts the fault once.
+    {
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+        let host_impl = Arc::new(SubmitWindowRaceHost {
+            inner: MockHost::new(),
+            hook: Mutex::new(None),
+        });
+        let host: Arc<dyn HostGpu> = host_impl.clone();
+        let (queue, cl, reaper) = setup_queue_and_cl(&host);
+        let reaper_hook = Arc::clone(&reaper);
+        *host_impl.hook.lock().unwrap() = Some(Box::new(move |_inner, _fence, _ticket| {
+            reaper_hook.mark_failed_with_reason(false);
+            Err(GpuError::DeviceLost)
+        }));
+        let ptrs: [*mut c_void; 1] = [cl.as_void_ptr()];
+        unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, ptrs.as_ptr()) };
+        assert!(!reaper.has_pending());
+        let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(delta.diag_psb_uma_gpu_faults, 1);
     }
 }

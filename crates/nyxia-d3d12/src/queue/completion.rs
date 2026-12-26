@@ -415,9 +415,14 @@ impl ScratchBufferReaper {
                 .diag_psb_uma_tickets
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if self.failed.load(Ordering::Acquire) {
-                self.diag_psb_uma_failed_gpu_fault.load(Ordering::Acquire)
+            if self.failed.load(Ordering::Acquire)
+                && self.diag_psb_uma_failed_gpu_fault.load(Ordering::Acquire)
+            {
+                // Reaper already latched a GPU fault: count immediately instead of stranding.
+                true
             } else {
+                // Keep queued on non-GPU failure so a racing submit returning `Err(DeviceLost)`
+                // can still remove and count this ticket once.
                 guard.push_back(ticket);
                 self.diag_psb_uma_has_tickets.store(true, Ordering::Release);
                 false
