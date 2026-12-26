@@ -18,6 +18,8 @@ use gfx10_spv::spirv::{
 };
 use thiserror::Error;
 
+use crate::shader_word_store::SpirvWordStore;
+
 /// SPIR-V magic word (`0x0723_0203`).
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
 
@@ -1098,7 +1100,7 @@ pub(crate) type ParamWidthsSlot = Arc<OnceLock<ParamWidthsSpec>>;
 #[derive(Clone)]
 pub(crate) enum CachedShaderEntry {
     Compiled {
-        words: Arc<Vec<u32>>,
+        words: SpirvWordStore,
         required_subgroup_size: Option<u32>,
         inline_static_samplers: Arc<Vec<InlineStaticSampler>>,
         param_widths: ParamWidthsSlot,
@@ -1211,6 +1213,11 @@ pub struct ShaderCacheStats {
     pub entries: usize,
     /// Whether new entries were added since creation or last save.
     pub dirty: bool,
+    /// Resident byte count of cached compiled SPIR-V payloads (compressed bytes for zstd
+    /// entries, raw payload bytes for uncompressed entries).
+    pub in_memory_compressed_bytes: u64,
+    /// Logical uncompressed byte count of cached compiled SPIR-V payloads (`word_count * 4`).
+    pub in_memory_uncompressed_bytes: u64,
 }
 
 /// Result of resolving a shader blob through [`ShaderCache`].
@@ -1347,8 +1354,18 @@ impl InFlightSlot {
     }
 }
 
+enum CachedLookupState {
+    Ready(Result<ShaderCompileResult, ShaderBridgeError>),
+    NeedsMaterialize {
+        store: SpirvWordStore,
+        required_subgroup_size: Option<u32>,
+        inline_static_samplers: Arc<Vec<InlineStaticSampler>>,
+        param_widths_slot: ParamWidthsSlot,
+    },
+}
+
 enum CacheLookup {
-    Hit(Result<ShaderCompileResult, ShaderBridgeError>),
+    Cached(CachedLookupState),
     Wait(Arc<InFlightSlot>),
     Lead(Arc<InFlightSlot>),
 }
@@ -1358,20 +1375,24 @@ struct LeaderGuard<'a> {
     key: ShaderCacheKey,
     in_flight_key: InFlightKey,
     slot: Arc<InFlightSlot>,
+    allow_overwrite_compiled: bool,
     finished: bool,
 }
 
 impl LeaderGuard<'_> {
     fn finish_compiled(mut self, compiled: CompiledSpirv) -> ShaderCompileResult {
         self.finished = true;
+        let raw_words = Arc::new(compiled.words);
+        // Compress outside `in_flight` and `modules` locks.
+        let stored_words = SpirvWordStore::from_words(Arc::clone(&raw_words));
         let param_widths_slot = CachedShaderEntry::new_param_widths_slot(compiled.param_widths);
         let new_entry = CachedShaderEntry::Compiled {
-            words: Arc::new(compiled.words),
+            words: stored_words,
             required_subgroup_size: compiled.required_subgroup_size,
             inline_static_samplers: Arc::new(compiled.inline_static_samplers),
             param_widths: param_widths_slot,
         };
-        let (words, required_subgroup_size, inline_static_samplers, slot_ref) = {
+        let (required_subgroup_size, inline_static_samplers, slot_ref) = {
             // Lock order: `in_flight` -> `modules`. Publish into `modules` BEFORE
             // removing from `in_flight` and waking waiters.
             let mut in_flight = self
@@ -1384,9 +1405,10 @@ impl LeaderGuard<'_> {
                 .modules
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if guard
-                .get(&self.key)
-                .is_none_or(|e| matches!(e, CachedShaderEntry::ExceededBudget { .. }))
+            if self.allow_overwrite_compiled
+                || guard
+                    .get(&self.key)
+                    .is_none_or(|e| matches!(e, CachedShaderEntry::ExceededBudget { .. }))
             {
                 let delta_entry = new_entry.clone();
                 guard.insert(self.key, new_entry.clone());
@@ -1395,28 +1417,22 @@ impl LeaderGuard<'_> {
             }
             let out = match guard.get(&self.key) {
                 Some(CachedShaderEntry::Compiled {
-                    words,
                     required_subgroup_size,
                     inline_static_samplers,
                     param_widths,
+                    ..
                 }) => (
-                    Arc::clone(words),
                     *required_subgroup_size,
                     Arc::clone(inline_static_samplers),
                     Arc::clone(param_widths),
                 ),
                 _ => match new_entry {
                     CachedShaderEntry::Compiled {
-                        words,
                         required_subgroup_size,
                         inline_static_samplers,
                         param_widths,
-                    } => (
-                        words,
-                        required_subgroup_size,
-                        inline_static_samplers,
-                        param_widths,
-                    ),
+                        ..
+                    } => (required_subgroup_size, inline_static_samplers, param_widths),
                     _ => unreachable!(),
                 },
             };
@@ -1424,14 +1440,15 @@ impl LeaderGuard<'_> {
             in_flight.remove(&self.in_flight_key);
             out
         };
+        // Leader keeps its original `Arc<Vec<u32>>` for its own result and waiters.
         self.slot.resolve(InFlightOutcome::Compiled {
-            words: Arc::clone(&words),
+            words: Arc::clone(&raw_words),
             required_subgroup_size,
             inline_static_samplers: Arc::clone(&inline_static_samplers),
             param_widths_slot: Arc::clone(&slot_ref),
         });
         ShaderCompileResult {
-            words,
+            words: raw_words,
             required_subgroup_size,
             inline_static_samplers,
             param_widths: slot_ref.get().copied(),
@@ -1792,6 +1809,20 @@ impl ShaderCache {
     /// Capture a point-in-time snapshot of all cache telemetry counters.
     #[must_use]
     pub fn stats(&self) -> ShaderCacheStats {
+        let (entries, in_memory_compressed_bytes, in_memory_uncompressed_bytes) = {
+            let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
+            let mut compressed = 0u64;
+            let mut uncompressed = 0u64;
+            for entry in guard.values() {
+                if let CachedShaderEntry::Compiled { words, .. } = entry {
+                    compressed =
+                        compressed.saturating_add(words.in_memory_compressed_bytes() as u64);
+                    uncompressed =
+                        uncompressed.saturating_add(words.in_memory_uncompressed_bytes() as u64);
+                }
+            }
+            (guard.len(), compressed, uncompressed)
+        };
         ShaderCacheStats {
             loaded_compiled: self.loaded_compiled,
             loaded_exceeded_budget: self.loaded_exceeded_budget,
@@ -1800,8 +1831,10 @@ impl ShaderCache {
             misses: self.misses(),
             negative_hits: self.negative_hits(),
             budget_hits: self.budget_hits(),
-            entries: self.len(),
+            entries,
             dirty: self.is_dirty(),
+            in_memory_compressed_bytes,
+            in_memory_uncompressed_bytes,
         }
     }
 
@@ -1878,7 +1911,7 @@ impl ShaderCache {
         guard: &HashMap<ShaderCacheKey, CachedShaderEntry>,
         key: &ShaderCacheKey,
         max_words: usize,
-    ) -> Option<Result<ShaderCompileResult, ShaderBridgeError>> {
+    ) -> Option<CachedLookupState> {
         let cached = guard.get(key)?;
         match cached {
             CachedShaderEntry::Compiled {
@@ -1887,37 +1920,35 @@ impl ShaderCache {
                 inline_static_samplers,
                 param_widths,
             } => {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                let word_count = words.len();
+                let word_count = words.word_count();
                 let pw_val = param_widths.get().copied();
-                let pw_slot = Some(Arc::clone(param_widths));
+                let pw_slot = Arc::clone(param_widths);
                 if crate::device::exceeds_host_spirv_word_budget(word_count, max_words) {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
                     self.budget_hits.fetch_add(1, Ordering::Relaxed);
-                    return Some(Ok(ShaderCompileResult {
+                    return Some(CachedLookupState::Ready(Ok(ShaderCompileResult {
                         words: Arc::new(Vec::new()),
                         required_subgroup_size: *required_subgroup_size,
                         inline_static_samplers: Arc::clone(inline_static_samplers),
                         param_widths: pw_val,
-                        param_widths_slot: pw_slot,
+                        param_widths_slot: Some(pw_slot),
                         cache_hit: true,
                         exceeded_budget_words: Some(word_count),
-                    }));
+                    })));
                 }
-                Some(Ok(ShaderCompileResult {
-                    words: Arc::clone(words),
+                // Clone out the store so decompression happens after releasing `modules`.
+                Some(CachedLookupState::NeedsMaterialize {
+                    store: words.clone(),
                     required_subgroup_size: *required_subgroup_size,
                     inline_static_samplers: Arc::clone(inline_static_samplers),
-                    param_widths: pw_val,
                     param_widths_slot: pw_slot,
-                    cache_hit: true,
-                    exceeded_budget_words: None,
-                }))
+                })
             }
             CachedShaderEntry::ExceededBudget { word_count } => {
                 if crate::device::exceeds_host_spirv_word_budget(*word_count, max_words) {
                     self.hits.fetch_add(1, Ordering::Relaxed);
                     self.budget_hits.fetch_add(1, Ordering::Relaxed);
-                    return Some(Ok(ShaderCompileResult {
+                    return Some(CachedLookupState::Ready(Ok(ShaderCompileResult {
                         words: Arc::new(Vec::new()),
                         required_subgroup_size: None,
                         inline_static_samplers: Arc::new(Vec::new()),
@@ -1925,7 +1956,7 @@ impl ShaderCache {
                         param_widths_slot: None,
                         cache_hit: true,
                         exceeded_budget_words: Some(*word_count),
-                    }));
+                    })));
                 }
                 // Budget was raised or disabled (`max_words == 0`); treat as miss and recompile.
                 None
@@ -1938,12 +1969,61 @@ impl ShaderCache {
             } => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 self.negative_hits.fetch_add(1, Ordering::Relaxed);
-                Some(Err(CachedShaderEntry::reconstruct_error(
-                    *kind,
-                    *static_label,
-                    gfx10_error.as_ref(),
+                Some(CachedLookupState::Ready(Err(
+                    CachedShaderEntry::reconstruct_error(
+                        *kind,
+                        *static_label,
+                        gfx10_error.as_ref(),
+                    ),
                 )))
             }
+        }
+    }
+
+    fn resolve_cached_state(
+        &self,
+        key: &ShaderCacheKey,
+        state: CachedLookupState,
+    ) -> Option<Result<ShaderCompileResult, ShaderBridgeError>> {
+        match state {
+            CachedLookupState::Ready(result) => Some(result),
+            CachedLookupState::NeedsMaterialize {
+                store,
+                required_subgroup_size,
+                inline_static_samplers,
+                param_widths_slot,
+            } => match store.materialize() {
+                Ok(words) => {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    Some(Ok(ShaderCompileResult {
+                        words,
+                        required_subgroup_size,
+                        inline_static_samplers,
+                        param_widths: param_widths_slot.get().copied(),
+                        param_widths_slot: Some(param_widths_slot),
+                        cache_hit: true,
+                        exceeded_budget_words: None,
+                    }))
+                }
+                Err(_) => {
+                    // Fail-closed: evict the corrupted entry if it is still the exact same buffer
+                    // and let the caller treat this lookup as a cache miss/recompile.
+                    if let SpirvWordStore::Zstd { compressed, .. } = &store {
+                        let mut guard = self.modules.write().unwrap_or_else(|e| e.into_inner());
+                        let still_same_corrupt = matches!(
+                            guard.get(key),
+                            Some(CachedShaderEntry::Compiled {
+                                words: SpirvWordStore::Zstd { compressed: cur, .. },
+                                ..
+                            }) if Arc::ptr_eq(cur, compressed)
+                        );
+                        if still_same_corrupt {
+                            guard.remove(key);
+                        }
+                    }
+                    None
+                }
+            },
         }
     }
 
@@ -2084,60 +2164,75 @@ impl ShaderCache {
         let in_flight_key = (key, max_words);
 
         // Fast path: cache hit without touching the in-flight mutex.
-        {
+        let mut evicted_corrupt = false;
+        let fast_pending = {
             let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(result) = self.lookup_cached_entry(&guard, &key, max_words) {
+            self.lookup_cached_entry(&guard, &key, max_words)
+        };
+        if let Some(state) = fast_pending {
+            if let Some(result) = self.resolve_cached_state(&key, state) {
                 return result;
             }
+            evicted_corrupt = true;
         }
 
         // Single-flight miss path. Lock order: `in_flight` -> `modules`.
-        let lookup = {
-            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(result) = self.lookup_cached_entry(&guard, &key, max_words) {
-                CacheLookup::Hit(result)
-            } else {
-                drop(guard);
-                if let Some(slot) = in_flight.get(&in_flight_key).cloned() {
-                    CacheLookup::Wait(slot)
-                } else {
-                    let slot = Arc::new(InFlightSlot::new());
-                    in_flight.insert(in_flight_key, Arc::clone(&slot));
-                    self.misses.fetch_add(1, Ordering::Relaxed);
-                    CacheLookup::Lead(slot)
-                }
-            }
-        };
-
-        match lookup {
-            CacheLookup::Hit(result) => result,
-            CacheLookup::Wait(slot) => slot.wait(),
-            CacheLookup::Lead(slot) => {
-                let _in_flight_guard = InFlightTranslateGuard::enter(&self.in_flight_compiles);
-                let guard = LeaderGuard {
-                    cache: self,
-                    key,
-                    in_flight_key,
-                    slot,
-                    finished: false,
-                };
-                match translate(norm_options) {
-                    Ok(compiled) => {
-                        let word_count = compiled.words.len();
-                        if crate::device::exceeds_host_spirv_word_budget(word_count, max_words) {
-                            drop(compiled.words);
-                            Ok(guard.finish_exceeded_budget(
-                                word_count,
-                                compiled.required_subgroup_size,
-                                compiled.inline_static_samplers,
-                                compiled.param_widths,
-                            ))
+        loop {
+            let lookup = {
+                let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = self.modules.read().unwrap_or_else(|e| e.into_inner());
+                match self.lookup_cached_entry(&guard, &key, max_words) {
+                    Some(state) => CacheLookup::Cached(state),
+                    None => {
+                        drop(guard);
+                        if let Some(slot) = in_flight.get(&in_flight_key).cloned() {
+                            CacheLookup::Wait(slot)
                         } else {
-                            Ok(guard.finish_compiled(compiled))
+                            let slot = Arc::new(InFlightSlot::new());
+                            in_flight.insert(in_flight_key, Arc::clone(&slot));
+                            self.misses.fetch_add(1, Ordering::Relaxed);
+                            CacheLookup::Lead(slot)
                         }
                     }
-                    Err(err) => Err(guard.finish_err(err)),
+                }
+            };
+
+            match lookup {
+                CacheLookup::Cached(state) => {
+                    if let Some(result) = self.resolve_cached_state(&key, state) {
+                        return result;
+                    }
+                    evicted_corrupt = true;
+                }
+                CacheLookup::Wait(slot) => return slot.wait(),
+                CacheLookup::Lead(slot) => {
+                    let _in_flight_guard = InFlightTranslateGuard::enter(&self.in_flight_compiles);
+                    let guard = LeaderGuard {
+                        cache: self,
+                        key,
+                        in_flight_key,
+                        slot,
+                        allow_overwrite_compiled: evicted_corrupt,
+                        finished: false,
+                    };
+                    return match translate(norm_options) {
+                        Ok(compiled) => {
+                            let word_count = compiled.words.len();
+                            if crate::device::exceeds_host_spirv_word_budget(word_count, max_words)
+                            {
+                                drop(compiled.words);
+                                Ok(guard.finish_exceeded_budget(
+                                    word_count,
+                                    compiled.required_subgroup_size,
+                                    compiled.inline_static_samplers,
+                                    compiled.param_widths,
+                                ))
+                            } else {
+                                Ok(guard.finish_compiled(compiled))
+                            }
+                        }
+                        Err(err) => Err(guard.finish_err(err)),
+                    };
                 }
             }
         }
@@ -3088,5 +3183,239 @@ mod tests {
             );
             assert!(!norm_telem_stub.bvh_telemetry);
         }
+    }
+
+    fn large_repetitive_spirv_words(word_count: usize, tag: u32) -> Vec<u32> {
+        let mut words = vec![SPIRV_MAGIC, 0x0001_0600, tag, 1, 0];
+        let pattern = [0x0004_0015u32, 0x0001_0000, 0x0002_0020, 0x0000_0042];
+        while words.len() < word_count {
+            words.push(pattern[words.len() % pattern.len()]);
+        }
+        words
+    }
+
+    fn words_to_le_bytes(words: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn budget_hit_on_compressed_entry_does_not_decompress() {
+        let cache = ShaderCache::new();
+        let words = large_repetitive_spirv_words(2048, 1); // 8 KiB
+        let blob = words_to_le_bytes(&words);
+        let (key, _) = ShaderCache::make_cache_key(
+            &blob,
+            ShaderStage::Compute,
+            None,
+            ShaderCompileOptions::default(),
+        );
+
+        // Store a corrupt Zstd payload whose word_count exceeds max_words. If lookup attempted
+        // to decompress before checking the word budget, it would evict and recompile.
+        {
+            let mut guard = cache.modules.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                key,
+                CachedShaderEntry::Compiled {
+                    words: SpirvWordStore::Zstd {
+                        compressed: Arc::from(b"corrupt-zstd-frame".as_slice()),
+                        word_count: 2048,
+                    },
+                    required_subgroup_size: None,
+                    inline_static_samplers: Arc::new(Vec::new()),
+                    param_widths: CachedShaderEntry::new_param_widths_slot(None),
+                },
+            );
+        }
+
+        let res = cache
+            .get_or_compile_with_translator(
+                &blob,
+                ShaderStage::Compute,
+                None,
+                ShaderCompileOptions::default(),
+                1024,
+                |_| unreachable!("budget hit must not decompress or recompile"),
+            )
+            .expect("budget hit succeeds without decompression");
+        assert!(res.cache_hit);
+        assert!(res.words.is_empty());
+        assert_eq!(res.exceeded_budget_words, Some(2048));
+        assert_eq!(cache.budget_hits(), 1);
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.misses(), 0);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn corrupt_zstd_entry_is_evicted_and_recompiled_fail_closed() {
+        let cache = ShaderCache::new();
+        let expected_words = large_repetitive_spirv_words(2048, 9);
+        let blob = words_to_le_bytes(&expected_words);
+        let (key, _) = ShaderCache::make_cache_key(
+            &blob,
+            ShaderStage::Compute,
+            None,
+            ShaderCompileOptions::default(),
+        );
+
+        {
+            let mut guard = cache.modules.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                key,
+                CachedShaderEntry::Compiled {
+                    words: SpirvWordStore::Zstd {
+                        compressed: Arc::from(b"corrupt-zstd-payload".as_slice()),
+                        word_count: expected_words.len(),
+                    },
+                    required_subgroup_size: None,
+                    inline_static_samplers: Arc::new(Vec::new()),
+                    param_widths: CachedShaderEntry::new_param_widths_slot(None),
+                },
+            );
+        }
+
+        // First lookup fails decompression, evicts the corrupt entry, and recompiles cleanly.
+        let healed = cache
+            .get_or_compile_with_root_info(&blob, ShaderStage::Compute, None)
+            .expect("corrupt entry recompiles cleanly");
+        assert!(!healed.cache_hit);
+        assert_eq!(*healed.words, expected_words);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.len(), 1);
+
+        // Subsequent lookup hits the healed compressed entry and returns bit-identical words.
+        let hit = cache
+            .get_or_compile_with_root_info(&blob, ShaderStage::Compute, None)
+            .expect("healed entry hits cache");
+        assert!(hit.cache_hit);
+        assert_eq!(*hit.words, expected_words);
+        assert_eq!(cache.hits(), 1);
+    }
+
+    #[test]
+    fn single_flight_large_compressed_leader_and_waiters_share_original_arc() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::Duration;
+
+        let cache = Arc::new(ShaderCache::new());
+        let translations = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let expected_words = large_repetitive_spirv_words(4096, 17); // 16 KiB
+        let blob = words_to_le_bytes(&expected_words);
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&cache);
+            let t = Arc::clone(&translations);
+            let b = Arc::clone(&barrier);
+            let blob = blob.clone();
+            let words = expected_words.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                c.get_or_compile_with_translator(
+                    &blob,
+                    ShaderStage::Compute,
+                    None,
+                    ShaderCompileOptions::default(),
+                    0,
+                    |_| {
+                        t.fetch_add(1, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(40));
+                        Ok(CompiledSpirv::without_subgroup_size(words))
+                    },
+                )
+                .expect("coalesced large compile succeeds")
+            }));
+        }
+
+        let mut first_ptr = None;
+        let mut leader_count = 0usize;
+        let mut waiter_count = 0usize;
+        for h in handles {
+            let res = h.join().unwrap();
+            if res.cache_hit {
+                waiter_count += 1;
+            } else {
+                leader_count += 1;
+            }
+            let ptr = Arc::as_ptr(&res.words);
+            match first_ptr {
+                None => first_ptr = Some(ptr),
+                Some(p) => assert_eq!(ptr, p, "leader and waiters must share the original Arc"),
+            }
+            assert_eq!(*res.words, expected_words);
+        }
+
+        assert_eq!(translations.load(Ordering::SeqCst), 1);
+        assert_eq!(leader_count, 1);
+        assert_eq!(waiter_count, 7);
+
+        let stats = cache.stats();
+        assert_eq!(stats.in_memory_uncompressed_bytes, (4096 * 4) as u64);
+        assert!(
+            stats.in_memory_compressed_bytes < stats.in_memory_uncompressed_bytes / 2,
+            "expected >2x compression, got {} / {}",
+            stats.in_memory_compressed_bytes,
+            stats.in_memory_uncompressed_bytes
+        );
+
+        // Subsequent cache hit decompresses to bit-identical words.
+        let hit = cache
+            .get_or_compile_with_translator(
+                &blob,
+                ShaderStage::Compute,
+                None,
+                ShaderCompileOptions::default(),
+                0,
+                |_| unreachable!("must hit cache"),
+            )
+            .expect("compressed cache hit");
+        assert!(hit.cache_hit);
+        assert_eq!(*hit.words, expected_words);
+    }
+
+    #[test]
+    fn stats_reports_compressed_ratio_on_large_repetitive_module() {
+        let cache = ShaderCache::new();
+        let words = large_repetitive_spirv_words(8192, 5); // 32 KiB
+        let blob = words_to_le_bytes(&words);
+
+        let compiled = cache
+            .get_or_compile_with_root_info(&blob, ShaderStage::Compute, None)
+            .expect("compile large repetitive module");
+        assert!(!compiled.cache_hit);
+        assert_eq!(*compiled.words, words);
+
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.in_memory_uncompressed_bytes, (8192 * 4) as u64);
+        assert!(
+            stats.in_memory_compressed_bytes < stats.in_memory_uncompressed_bytes / 2,
+            "expected compressed ({}) < uncompressed / 2 ({})",
+            stats.in_memory_compressed_bytes,
+            stats.in_memory_uncompressed_bytes / 2
+        );
+
+        // Second insert of the same key (already cached) does not drift stats.
+        let _ = cache
+            .get_or_compile_with_root_info(&blob, ShaderStage::Compute, None)
+            .expect("cache hit");
+        let stats_after = cache.stats();
+        assert_eq!(
+            stats_after.in_memory_compressed_bytes,
+            stats.in_memory_compressed_bytes
+        );
+        assert_eq!(
+            stats_after.in_memory_uncompressed_bytes,
+            stats.in_memory_uncompressed_bytes
+        );
     }
 }

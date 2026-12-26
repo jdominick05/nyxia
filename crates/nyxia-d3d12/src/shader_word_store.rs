@@ -1,0 +1,275 @@
+//! Compact in-memory storage for compiled SPIR-V word streams in [`ShaderCache`].
+//!
+//! Kept outside `TRANSLATOR_FILES` in `build.rs` so future storage-only tweaks do not
+//! invalidate persistent `.spvcache` files.
+
+use std::io::Read;
+use std::sync::Arc;
+
+#[cfg(doc)]
+use crate::shader::ShaderCache;
+
+/// Minimum payload size (in bytes) eligible for in-memory zstd compression.
+pub(crate) const SPIRV_ZSTD_THRESHOLD_BYTES: usize = 4096;
+
+/// Zstd compression level used for in-memory SPIR-V payloads (matches disk cache level 1).
+const SPIRV_ZSTD_LEVEL: i32 = 1;
+
+/// Scratch buffer size used while streaming decompressed SPIR-V bytes.
+const DECOMPRESS_SCRATCH_BYTES: usize = 16 * 1024;
+
+/// In-memory representation of a cached compiled SPIR-V module.
+///
+/// Modules smaller than [`SPIRV_ZSTD_THRESHOLD_BYTES`] or modules that do not shrink under
+/// level-1 zstd stay [`Self::Raw`] to avoid CPU and RAM overhead for zero gain.
+#[derive(Clone, Debug)]
+pub(crate) enum SpirvWordStore {
+    Raw(Arc<Vec<u32>>),
+    Zstd {
+        compressed: Arc<[u8]>,
+        word_count: usize,
+    },
+}
+
+impl SpirvWordStore {
+    /// Wrap compiled SPIR-V words, zstd-compressing large compressible modules into explicit
+    /// little-endian bytes without alignment-unsafe casts.
+    pub(crate) fn from_words(words: Arc<Vec<u32>>) -> Self {
+        let Some(byte_len) = words.len().checked_mul(4) else {
+            return Self::Raw(words);
+        };
+        if byte_len < SPIRV_ZSTD_THRESHOLD_BYTES {
+            return Self::Raw(words);
+        }
+
+        let mut raw_bytes = Vec::new();
+        if raw_bytes.try_reserve_exact(byte_len).is_err() {
+            return Self::Raw(words);
+        }
+        for &word in words.iter() {
+            raw_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+
+        match zstd::bulk::compress(&raw_bytes, SPIRV_ZSTD_LEVEL) {
+            Ok(compressed) if compressed.len() < byte_len => Self::Zstd {
+                compressed: Arc::from(compressed.into_boxed_slice()),
+                word_count: words.len(),
+            },
+            _ => Self::Raw(words),
+        }
+    }
+
+    /// Materialize the SPIR-V words as an `Arc<Vec<u32>>`.
+    ///
+    /// For [`Self::Zstd`], validates the exact decompressed byte length (`word_count * 4`),
+    /// rejects trailing frame bytes, and decodes explicit little-endian `u32` words.
+    pub(crate) fn materialize(&self) -> Result<Arc<Vec<u32>>, &'static str> {
+        match self {
+            Self::Raw(words) => Ok(Arc::clone(words)),
+            Self::Zstd {
+                compressed,
+                word_count,
+            } => {
+                let expected_bytes = word_count
+                    .checked_mul(4)
+                    .ok_or("SPIR-V word count overflow")?;
+                let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed.as_ref())
+                    .map_err(|_| "corrupt zstd SPIR-V stream")?
+                    .single_frame();
+
+                let initial_reserve =
+                    expected_bytes.min(compressed.len().saturating_mul(8).max(4096));
+                let mut decoded = Vec::new();
+                if initial_reserve > 0 {
+                    decoded
+                        .try_reserve_exact(initial_reserve)
+                        .map_err(|_| "SPIR-V decompression buffer allocation failed")?;
+                }
+
+                let mut scratch = [0u8; DECOMPRESS_SCRATCH_BYTES];
+                {
+                    let mut limited = decoder
+                        .by_ref()
+                        .take((expected_bytes as u64).saturating_add(1));
+                    loop {
+                        let n = limited
+                            .read(&mut scratch)
+                            .map_err(|_| "corrupt zstd SPIR-V stream")?;
+                        if n == 0 {
+                            break;
+                        }
+                        let new_len = decoded
+                            .len()
+                            .checked_add(n)
+                            .ok_or("decompressed SPIR-V length overflow")?;
+                        if new_len > expected_bytes {
+                            return Err("decompressed SPIR-V length mismatch");
+                        }
+                        if decoded.capacity() - decoded.len() < n {
+                            let remaining = expected_bytes - decoded.len();
+                            let grow = decoded.len().max(n).min(remaining);
+                            decoded
+                                .try_reserve(grow)
+                                .or_else(|_| decoded.try_reserve_exact(n))
+                                .map_err(|_| "SPIR-V decompression buffer allocation failed")?;
+                        }
+                        decoded.extend_from_slice(&scratch[..n]);
+                    }
+                }
+
+                if decoded.len() != expected_bytes {
+                    return Err("decompressed SPIR-V length mismatch");
+                }
+                if !decoder.finish().is_empty() {
+                    return Err("trailing bytes in zstd SPIR-V stream");
+                }
+
+                let mut words = Vec::new();
+                words
+                    .try_reserve_exact(*word_count)
+                    .map_err(|_| "SPIR-V word buffer allocation failed")?;
+                for chunk in decoded.chunks_exact(4) {
+                    words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+                Ok(Arc::new(words))
+            }
+        }
+    }
+
+    /// Logical number of SPIR-V `u32` words without decompressing.
+    #[inline]
+    pub(crate) fn word_count(&self) -> usize {
+        match self {
+            Self::Raw(words) => words.len(),
+            Self::Zstd { word_count, .. } => *word_count,
+        }
+    }
+
+    /// Resident payload bytes held in memory (compressed bytes for [`Self::Zstd`], raw bytes for [`Self::Raw`]).
+    #[inline]
+    pub(crate) fn in_memory_compressed_bytes(&self) -> usize {
+        match self {
+            Self::Raw(words) => words.len().saturating_mul(4),
+            Self::Zstd { compressed, .. } => compressed.len(),
+        }
+    }
+
+    /// Logical uncompressed byte size (`word_count * 4`).
+    #[inline]
+    pub(crate) fn in_memory_uncompressed_bytes(&self) -> usize {
+        self.word_count().saturating_mul(4)
+    }
+
+    /// Whether this entry is stored zstd-compressed in memory.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_compressed(&self) -> bool {
+        matches!(self, Self::Zstd { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader::SPIRV_MAGIC;
+
+    fn repetitive_words(word_count: usize, tag: u32) -> Vec<u32> {
+        let mut words = vec![SPIRV_MAGIC, 0x0001_0600, tag, 1, 0];
+        let pattern = [0x0004_0015u32, 0x0001_0000, 0x0002_0020, 0x0000_0042];
+        while words.len() < word_count {
+            words.push(pattern[words.len() % pattern.len()]);
+        }
+        words
+    }
+
+    fn incompressible_words(word_count: usize, seed: u32) -> Vec<u32> {
+        let mut words = vec![SPIRV_MAGIC, 0x0001_0600, 0, 1, 0];
+        let mut state = seed.wrapping_add(0x9E37_79B9);
+        while words.len() < word_count {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            words.push(state);
+        }
+        words
+    }
+
+    #[test]
+    fn raw_below_threshold_keeps_same_arc_and_bytes() {
+        // 1023 words = 4092 bytes (< 4096)
+        let original = Arc::new(repetitive_words(1023, 7));
+        let store = SpirvWordStore::from_words(Arc::clone(&original));
+        assert!(!store.is_compressed());
+        assert_eq!(store.word_count(), 1023);
+        assert_eq!(store.in_memory_compressed_bytes(), 1023 * 4);
+        assert_eq!(store.in_memory_uncompressed_bytes(), 1023 * 4);
+
+        let materialized = store.materialize().expect("raw materialize");
+        assert!(Arc::ptr_eq(&materialized, &original));
+        assert_eq!(*materialized, *original);
+    }
+
+    #[test]
+    fn zstd_large_repetitive_round_trips_bit_identically() {
+        // 4096 words = 16 KiB (>= 4 KiB)
+        let original = Arc::new(repetitive_words(4096, 42));
+        let store = SpirvWordStore::from_words(Arc::clone(&original));
+        assert!(store.is_compressed());
+        assert_eq!(store.word_count(), 4096);
+        assert_eq!(store.in_memory_uncompressed_bytes(), 4096 * 4);
+        assert!(store.in_memory_compressed_bytes() < store.in_memory_uncompressed_bytes() / 2);
+
+        let materialized = store.materialize().expect("zstd materialize");
+        assert_eq!(*materialized, *original);
+    }
+
+    #[test]
+    fn incompressible_large_module_stays_raw() {
+        // 2048 words = 8 KiB pseudo-random (incompressible)
+        let original = Arc::new(incompressible_words(2048, 0x1234_5678));
+        let store = SpirvWordStore::from_words(Arc::clone(&original));
+        assert!(!store.is_compressed());
+        assert_eq!(store.word_count(), 2048);
+        assert_eq!(store.in_memory_compressed_bytes(), 2048 * 4);
+        assert_eq!(store.in_memory_uncompressed_bytes(), 2048 * 4);
+
+        let materialized = store.materialize().expect("incompressible materialize");
+        assert!(Arc::ptr_eq(&materialized, &original));
+        assert_eq!(*materialized, *original);
+    }
+
+    #[test]
+    fn corrupt_or_mismatched_zstd_store_fails_closed() {
+        // Garbage frame bytes.
+        let garbage = SpirvWordStore::Zstd {
+            compressed: Arc::from(b"not-valid-zstd".as_slice()),
+            word_count: 1024,
+        };
+        assert!(garbage.materialize().is_err());
+
+        // Valid frame with wrong word_count (truncated and expanded).
+        let raw_bytes = vec![0u8; 4096];
+        let compressed: Arc<[u8]> =
+            Arc::from(zstd::bulk::compress(&raw_bytes, SPIRV_ZSTD_LEVEL).expect("compress"));
+        let too_many = SpirvWordStore::Zstd {
+            compressed: Arc::clone(&compressed),
+            word_count: 1025,
+        };
+        assert!(too_many.materialize().is_err());
+
+        let too_few = SpirvWordStore::Zstd {
+            compressed: Arc::clone(&compressed),
+            word_count: 1023,
+        };
+        assert!(too_few.materialize().is_err());
+
+        // Valid frame with trailing garbage byte.
+        let mut with_trailing = compressed.to_vec();
+        with_trailing.push(0xAB);
+        let trailing = SpirvWordStore::Zstd {
+            compressed: Arc::from(with_trailing.into_boxed_slice()),
+            word_count: 1024,
+        };
+        assert!(trailing.materialize().is_err());
+    }
+}
