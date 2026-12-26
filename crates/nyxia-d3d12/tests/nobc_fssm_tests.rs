@@ -9610,3 +9610,149 @@ fn compute_s_mov_b64_table_ptr_const_hi_propagates_across_phi() {
         "s_mov_b64 TablePtr32 const hi phi spirv-val"
     );
 }
+
+// --- Issue #1007: Gantry e8455b7 regression (gantry#217 dead forward VGPR phi closure) ---
+
+#[test]
+fn compute_wave64_loop_pc_ptr_dead_forward_vgpr_phi_closure() {
+    // gantry#217 (e8455b7): in Wave64 compute shaders, a loop-header PC-pointer
+    // write followed by a conditional in-place load under narrowed EXEC feeding
+    // dead forward mixed merge, loop-header, and loop-exit VGPR phis must
+    // compile cleanly, while reading the exit phi must remain fail-closed with
+    // "pc pointer read as data".
+    const RODATA: [u32; 4] = [0xF300_0000, 0xF300_0001, 0xF300_0002, 0xF300_0003];
+    const S_CMP_EQ_U32: u32 = 0xBF06_0000;
+    const S_CMP_LT_U32: u32 = 0xBF0A_0000;
+    const NULL_SADDR: u32 = 0x7D;
+
+    let vop3b = |op: u32, vdst: u32, sdst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+        [
+            0xD500_0000 | (op << 16) | (sdst << 8) | vdst,
+            (s2 << 18) | (s1 << 9) | s0,
+        ]
+    };
+    let global_load_dword = |vdst: u32, vaddr: u32, saddr: u32| -> [u32; 2] {
+        [0xDC30_8000, (vdst << 24) | (saddr << 16) | vaddr]
+    };
+    let global_store_dword = |vaddr: u32, vdata: u32, saddr: u32| -> [u32; 2] {
+        [0xDC70_8000, (saddr << 16) | (vdata << 8) | vaddr]
+    };
+
+    let rs = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+        ],
+        static_samplers: Vec::new(),
+    };
+    let t1_records = [
+        [1, 0x00, 2, 0, 0],            // s[0:1] = output UAV base address
+        [0, 0x00, 2, 0, (1 << 8) | 2], // s[2:3] = root constants (min_lane, skip_flag)
+    ];
+
+    let build_isa = |read_exit_phi: bool| -> Vec<u32> {
+        let mut w = Vec::new();
+        // s[42:43] = &RODATA[0]
+        w.push(s_getpc_b64(40));
+        let pc4 = w.len() as u32 * 4;
+        let lit_rel = w.len() + 1;
+        w.extend([sop2(0x00, 42, 40, 0xFF), 0]); // s42 = s40 + rel
+        w.push(sop2(0x04, 43, 41, 0x80)); // s43 = s41 + carry
+
+        // Outer narrowed EXEC E0: lane >= 1
+        w.push(0x7D86_0081); // v_cmp_le_u32 vcc, 1, v0
+        w.push(sop1(0x24, 16, 106)); // s_and_saveexec_b64 s[16:17], vcc
+
+        // Skip edge (s3 == 0) jumps directly to exit_merge under E0, forming
+        // a forward mixed VGPR phi `v44_exit = phi(in(v44), v44_pc)`.
+        w.push(S_CMP_EQ_U32 | (0x80 << 8) | 3); // s_cmp_eq_u32 s3, 0
+        let br_exit = w.len();
+        w.push(0); // s_cbranch_scc1 -> exit_merge
+
+        w.push(sop1(0x03, 20, 0x80)); // s20 = 0
+
+        // Loop header (kept at E0): compute PC-relative .rodata pointer into v[44:45]
+        let hdr = w.len();
+        w.push(vop2(0x1A, 44, 0, 0x82)); // v_lshlrev_b32 v44, 2, v0 (lane * 4)
+        w.push(vop1(0x01, 45, 0x80)); // v45 = 0
+        w.extend(vop3b(0x30F, 44, 106, 42, 256 + 44, 0)); // v_add_co_u32 v44, vcc, s42, v44
+        w.push(vop2(0x28, 45, 45, 43)); // v_add_co_ci_u32 v45, vcc, s43, v45, vcc
+        w.push(vop2(0x1A, 10, 0, 0x82)); // v_lshlrev_b32 v10, 2, v0 (lane * 4)
+
+        // Conditional in-place load under narrower EXEC E2 = E0 & (lane >= s2):
+        // feeds dead forward mixed merge, loop-header, and exit phis.
+        w.push(S_CMP_EQ_U32 | (0x80 << 8) | 20); // s_cmp_eq_u32 s20, 0
+        let br_skip_load = w.len();
+        w.push(0); // s_cbranch_scc1 -> merge
+        w.push(0x7D86_0002); // v_cmp_le_u32 vcc, s2, v0
+        w.push(sop1(0x24, 18, 106)); // s_and_saveexec_b64 s[18:19], vcc
+        w.extend(global_load_dword(44, 44, NULL_SADDR)); // in-place v44 = rodata[lane]
+        w.extend(global_store_dword(10, 44, 0)); // out[lane] = v44
+        w.push(sop1(0x04, 126, 18)); // s_mov_b64 exec, s[18:19] (restore E0)
+        let merge_lbl = w.len();
+        w[br_skip_load] = s_cbranch_scc1((merge_lbl - br_skip_load - 1) as i16);
+
+        w.push(sop2(0x00, 20, 20, 0x81)); // s20 += 1
+        w.push(S_CMP_LT_U32 | (0x82 << 8) | 20); // s_cmp_lt_u32 s20, 2
+        let back = w.len();
+        w.push(s_cbranch_scc1((hdr as isize - back as isize - 1) as i16));
+
+        let exit_lbl = w.len();
+        w[br_exit] = s_cbranch_scc1((exit_lbl - br_exit - 1) as i16);
+        if read_exit_phi {
+            // Negative control: reading the forward exit phi escapes the dead closure
+            w.push(vop1(0x01, 9, 256 + 44)); // v9 = v44
+            w.push(vop2(0x1A, 10, 0, 0x82)); // v_lshlrev_b32 v10, 2, v0 (lane * 4)
+            w.extend(global_store_dword(10, 9, 0)); // out[lane] = v9
+        }
+        w.push(S_ENDPGM);
+        let rodata_off = w.len() * 4;
+        w[lit_rel] = rodata_off as u32 - pc4;
+        w.extend(RODATA);
+        w
+    };
+
+    let pos_fssm = build_compute_fssm_image(0x008A, 64, &build_isa(false), &t1_records);
+    let pos_dxil = wrap_fssm_in_nobc_dxil(5, &pos_fssm);
+    let pos_dxbc = build_dxbc_container(&[(b"DXIL", &pos_dxil)]);
+    let pos_container = parse_dxbc_container(&pos_dxbc).expect("parse dead forward phi DXBC");
+
+    let compiled = compile_nobc_fssm_to_spirv_with_meta(
+        &pos_container,
+        &pos_dxil,
+        ShaderStage::Compute,
+        Some(&rs),
+    )
+    .expect("dead forward VGPR phi closure must compile on Wave64");
+    assert_eq!(compiled.words[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&compiled.words),
+        None,
+        "dead forward VGPR phi closure spirv-val"
+    );
+
+    let neg_fssm = build_compute_fssm_image(0x008A, 64, &build_isa(true), &t1_records);
+    let neg_dxil = wrap_fssm_in_nobc_dxil(5, &neg_fssm);
+    let neg_dxbc = build_dxbc_container(&[(b"DXIL", &neg_dxil)]);
+    let neg_container = parse_dxbc_container(&neg_dxbc).expect("parse live exit phi DXBC");
+
+    let err = compile_nobc_fssm_to_spirv_with_meta(
+        &neg_container,
+        &neg_dxil,
+        ShaderStage::Compute,
+        Some(&rs),
+    )
+    .expect_err("reading loop-exit mixed PC-pointer phi must stay fail-closed");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("pc pointer read as data"),
+        "expected 'pc pointer read as data' refusal, got: {msg}"
+    );
+}
