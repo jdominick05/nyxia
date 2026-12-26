@@ -1770,6 +1770,8 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             // One graphics template and one compute PSO were bound (first-bind accounting).
             pso: nyxia_d3d12::trace::PsoLifecycleSnapshot {
                 bound_unique: [1, 0, 1],
+                // Configured gauge is preserved by `saturating_sub`, matching `demand_compile_us_max`.
+                prewarm_worker_count: before.pso.prewarm_worker_count,
                 ..Default::default()
             },
         }
