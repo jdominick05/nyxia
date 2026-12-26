@@ -455,6 +455,7 @@ pub(crate) fn milestones_summary_from_snapshot(
         pso_prewarm_queue_depth_peak: snapshot.pso.prewarm_queue_depth_peak,
         pso_prewarm_throttled_waits: snapshot.pso.prewarm_throttled_waits,
         pso_prewarm_effective_limit: snapshot.pso.prewarm_effective_limit,
+        pso_prewarm_cold_compute_mode: snapshot.pso.prewarm_cold_compute_mode,
         usage_journal_loaded: snapshot.pso.usage_journal_loaded,
         usage_journal_matched_on_create: snapshot.pso.usage_journal_matched_on_create,
         usage_journal_prewarm_enqueued: snapshot.pso.usage_journal_prewarm_enqueued,

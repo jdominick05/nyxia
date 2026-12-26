@@ -685,6 +685,7 @@ impl DeviceState {
     pub fn set_prewarm_cold_compute(&self, prewarm: bool) {
         let mode = crate::pipeline_prewarm::encode_cold_compute_mode(Some(prewarm));
         self.prewarm_cold_compute.store(mode, Ordering::Relaxed);
+        crate::trace::record_pso_prewarm_cold_compute_mode(u64::from(mode));
     }
 
     /// Reset `NYXIA_PREWARM_COLD_COMPUTE` to automatic mode (prewarm unseen cold compute PSOs
@@ -695,6 +696,9 @@ impl DeviceState {
             crate::pipeline_prewarm::COLD_COMPUTE_AUTO,
             Ordering::Relaxed,
         );
+        crate::trace::record_pso_prewarm_cold_compute_mode(u64::from(
+            crate::pipeline_prewarm::COLD_COMPUTE_AUTO,
+        ));
     }
 
     /// The attached persistent usage journal, if any.
@@ -921,6 +925,12 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         Arc::clone(&deferred_host_handle_reaper),
         crate::pipeline_prewarm::PrewarmConfig::from_env(),
     );
+    let prewarm_cold_compute_mode = crate::pipeline_prewarm::encode_cold_compute_mode(
+        crate::pipeline_prewarm::parse_prewarm_cold_compute(
+            std::env::var("NYXIA_PREWARM_COLD_COMPUTE").ok().as_deref(),
+        ),
+    );
+    crate::trace::record_pso_prewarm_cold_compute_mode(u64::from(prewarm_cold_compute_mode));
     let shadow_arena = Arc::new(crate::cmdlist::ShadowArenaOwner::new(
         Arc::clone(&host),
         Arc::clone(&buffer_addrs),
@@ -982,11 +992,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             prewarm_mesh: AtomicBool::new(crate::pipeline_prewarm::parse_prewarm_mesh(
                 std::env::var("NYXIA_PREWARM_MESH").ok().as_deref(),
             )),
-            prewarm_cold_compute: AtomicU8::new(crate::pipeline_prewarm::encode_cold_compute_mode(
-                crate::pipeline_prewarm::parse_prewarm_cold_compute(
-                    std::env::var("NYXIA_PREWARM_COLD_COMPUTE").ok().as_deref(),
-                ),
-            )),
+            prewarm_cold_compute: AtomicU8::new(prewarm_cold_compute_mode),
             eager_pipelines: AtomicBool::new(pipelines::eager_pipelines_from_env()),
             eager_translation: AtomicBool::new(pipelines::eager_translation_from_env()),
             usage_journal: std::sync::OnceLock::new(),

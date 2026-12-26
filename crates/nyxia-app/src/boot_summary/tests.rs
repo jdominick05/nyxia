@@ -381,6 +381,7 @@ fn summary_json_schema_statuses_and_key_order() {
                 "pso_materialized_prewarm_graphics",
                 "pso_materialized_prewarm_mesh",
                 "pso_prewarm_active_workers_peak",
+                "pso_prewarm_cold_compute_mode",
                 "pso_prewarm_completed",
                 "pso_prewarm_deduped_or_already_ready",
                 "pso_prewarm_dropped",
@@ -632,6 +633,10 @@ fn summary_json_schema_statuses_and_key_order() {
     assert_eq!(legacy_prewarm.gpu_milestones.pso_prewarm_worker_count, 4);
     assert_eq!(legacy_prewarm.gpu_milestones.pso_prewarm_throttled_waits, 0);
     assert_eq!(legacy_prewarm.gpu_milestones.pso_prewarm_effective_limit, 0);
+    assert_eq!(
+        legacy_prewarm.gpu_milestones.pso_prewarm_cold_compute_mode,
+        0
+    );
 
     // Non-zero values for all 8 new gpu_milestones fields round-trip cleanly.
     let mut rich = sample_summary(
@@ -747,6 +752,7 @@ fn summary_json_schema_statuses_and_key_order() {
         pso_prewarm_queue_depth_peak: 15,
         pso_prewarm_throttled_waits: 6,
         pso_prewarm_effective_limit: 2,
+        pso_prewarm_cold_compute_mode: 2,
         usage_journal_loaded: 40,
         usage_journal_matched_on_create: 12,
         usage_journal_prewarm_enqueued: 14,
