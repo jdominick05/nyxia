@@ -296,6 +296,10 @@ pub(crate) struct ScratchBufferReaper {
     /// Set once a `wait_fence` / `fence_value` failure or shutdown abort prevents confirming
     /// completion; blocks destroying `fence` and any potentially in-flight buffers.
     failed: AtomicBool,
+    /// Set when at least one submitted batch on this queue included a command list admitted by
+    /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` (`#1009`). Cleared on first `mark_failed()` so
+    /// each failed queue reports at most one async `diag_psb_uma_gpu_faults` increment.
+    diag_psb_uma_active: AtomicBool,
     /// Guards `fence` against destruction in `CommandQueueState::drop` while a `CommandListState`
     /// still holding `Arc<ScratchBufferReaper>` polls or waits on it. `true` means `fence` was
     /// confirmed complete up to `last_submitted_ticket` and destroyed.
@@ -350,6 +354,7 @@ impl ScratchBufferReaper {
             pending_count: AtomicUsize::new(0),
             last_submitted_ticket: AtomicU64::new(0),
             failed: AtomicBool::new(false),
+            diag_psb_uma_active: AtomicBool::new(false),
             drained_clean: RwLock::new(false),
         }
     }
@@ -362,8 +367,15 @@ impl ScratchBufferReaper {
         self.failed.load(Ordering::Acquire)
     }
 
+    pub(crate) fn mark_diag_psb_uma_active(&self) {
+        self.diag_psb_uma_active.store(true, Ordering::Release);
+    }
+
     pub(super) fn mark_failed(&self) {
         self.failed.store(true, Ordering::Release);
+        if self.diag_psb_uma_active.swap(false, Ordering::AcqRel) {
+            crate::trace::record_diag_psb_uma_gpu_fault();
+        }
     }
 
     pub(crate) fn record_submitted(&self, ticket: u64) {

@@ -8,11 +8,11 @@ mod timestamps;
 mod tests;
 
 pub use config::{
-    RT_ALLOW_PSO_ENV, RT_DENY_PSO_ENV, RT_STAGE_ENV, RT_TIMESTAMPS_ENV, RtControlConfig,
-    RtControlState, RtGateDecision, RtGateSkipReason, RtPassKind, RtStage,
-    digest_matches_hex_prefix, env_rt_control_config, format_pso_hash_prefix,
-    parse_pso_hex_prefix_list, parse_rt_stage, parse_rt_timestamps_enabled,
-    rt_timestamps_env_enabled,
+    DIAG_PSB_UMA_MODE_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV, RT_DENY_PSO_ENV, RT_STAGE_ENV,
+    RT_TIMESTAMPS_ENV, RtControlConfig, RtControlState, RtGateDecision, RtGateSkipReason,
+    RtPassKind, RtStage, digest_matches_hex_prefix, env_diag_psb_uma_mode, env_rt_control_config,
+    format_pso_hash_prefix, parse_diag_psb_uma_mode, parse_pso_hex_prefix_list, parse_rt_stage,
+    parse_rt_timestamps_enabled, rt_timestamps_env_enabled,
 };
 pub(crate) use timestamps::{
     AcquiredRtTimestampSlot, RecordedRtTimestamp, RtTimestampCaptureGuard,

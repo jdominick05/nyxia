@@ -1054,6 +1054,12 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         push_json_f64(&mut out, rt_ts.builder_gpu_ms_total);
         out.push_str(",\"builder_gpu_ms_max\":");
         push_json_f64(&mut out, rt_ts.builder_gpu_ms_max);
+        out.push_str(",\"builder_p50_us\":");
+        push_json_f64(&mut out, rt_ts.builder_p50_us);
+        out.push_str(",\"builder_p95_us\":");
+        push_json_f64(&mut out, rt_ts.builder_p95_us);
+        out.push_str(",\"builder_p99_us\":");
+        push_json_f64(&mut out, rt_ts.builder_p99_us);
         let _ = write!(
             out,
             ",\"traversal_dispatches\":{},",
@@ -1063,6 +1069,12 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         push_json_f64(&mut out, rt_ts.traversal_gpu_ms_total);
         out.push_str(",\"traversal_gpu_ms_max\":");
         push_json_f64(&mut out, rt_ts.traversal_gpu_ms_max);
+        out.push_str(",\"traversal_p50_us\":");
+        push_json_f64(&mut out, rt_ts.traversal_p50_us);
+        out.push_str(",\"traversal_p95_us\":");
+        push_json_f64(&mut out, rt_ts.traversal_p95_us);
+        out.push_str(",\"traversal_p99_us\":");
+        push_json_f64(&mut out, rt_ts.traversal_p99_us);
         let _ = write!(out, ",\"dropped_samples\":{},", rt_ts.dropped_samples);
         out.push_str("\"top_psos\":[");
         for (i, p) in rt_ts.top_psos.iter().enumerate() {

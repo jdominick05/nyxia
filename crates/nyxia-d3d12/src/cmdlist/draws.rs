@@ -366,7 +366,9 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
         }
         return;
     }
-    if let Some(reason) = rec.xbox_graphics_psb_bitcast_skip_reason() {
+    if let Some(reason) =
+        rec.eval_graphics_psb_bitcast_skip_reason(obj.state.rt_control.diag_psb_uma_mode())
+    {
         crate::trace::record_unbounded_psb_bitcast_draw_skipped();
         crate::trace::trace_unbounded_psb_bitcast_draw_skipped(
             "draw",
@@ -549,7 +551,9 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
         }
         return;
     }
-    if let Some(reason) = rec.xbox_graphics_psb_bitcast_skip_reason() {
+    if let Some(reason) =
+        rec.eval_graphics_psb_bitcast_skip_reason(obj.state.rt_control.diag_psb_uma_mode())
+    {
         crate::trace::record_unbounded_psb_bitcast_draw_skipped();
         crate::trace::trace_unbounded_psb_bitcast_draw_skipped(
             "draw_indexed",
@@ -780,7 +784,9 @@ pub(super) unsafe fn cmd_dispatch_inner(
         }
         return;
     }
-    if let Some(reason) = rec.xbox_compute_psb_bitcast_skip_reason() {
+    if let Some(reason) =
+        rec.eval_compute_psb_bitcast_skip_reason(obj.state.rt_control.diag_psb_uma_mode())
+    {
         crate::trace::record_unbounded_psb_bitcast_dispatch_skipped();
         crate::trace::trace_unbounded_psb_bitcast_dispatch_skipped(
             gx,

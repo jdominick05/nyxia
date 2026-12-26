@@ -598,6 +598,23 @@ impl CommandListState {
         guard.pending_query_resolves.clone()
     }
 
+    /// Resolve the active `GuestLogicalExtentQueryCallback` from the current `D3D12RuntimeContext`.
+    pub(crate) fn guest_logical_extent_query(
+        &self,
+    ) -> Option<crate::exports::GuestLogicalExtentQueryCallback> {
+        crate::exports::D3D12RuntimeContext::current()
+            .and_then(|ctx| ctx.guest_logical_extent_query.clone())
+    }
+
+    /// Whether any draw/dispatch recorded since the last `Reset` was admitted via
+    /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` (`#1009`).
+    pub(crate) fn has_diag_psb_uma_admitted(&self) -> bool {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .diag_psb_uma_admitted_in_list
+    }
+
     /// Resolve the active `VirtualAllocationQueryCallback` from the command list's Xbox UMA
     /// importer or the current `D3D12RuntimeContext`.
     pub(crate) fn virtual_allocation_query(
@@ -1345,6 +1362,7 @@ fn new_command_list_with_vtbl_and_allocator(
         graphics_pso_uses_unbounded_psb_bitcast: false,
         graphics_pso_mutating_root_param_mask: 0,
         graphics_pso_mutating_unknown_root: true,
+        diag_psb_uma_admitted_in_list: false,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
         bound_graphics_variant: None,
@@ -1641,6 +1659,7 @@ unsafe fn cmd_reset_inner(
             rec.graphics_pso_uses_unbounded_psb_bitcast = false;
             rec.graphics_pso_mutating_root_param_mask = 0;
             rec.graphics_pso_mutating_unknown_root = true;
+            rec.diag_psb_uma_admitted_in_list = false;
             rec.unavailable_compute_pso = None;
             rec.unavailable_graphics_pso = None;
             rec.bound_graphics_variant = None;
@@ -1769,6 +1788,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.graphics_pso_uses_unbounded_psb_bitcast = false;
         rec.graphics_pso_mutating_root_param_mask = 0;
         rec.graphics_pso_mutating_unknown_root = true;
+        rec.diag_psb_uma_admitted_in_list = false;
         rec.unavailable_compute_pso = None;
         rec.unavailable_graphics_pso = None;
         rec.bound_graphics_variant = None;

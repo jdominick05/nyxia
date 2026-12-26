@@ -78,7 +78,8 @@ pub use dxgi::{
 };
 pub use exports::{
     BackingAlias, BackingAliasResolver, D3D12RuntimeContext, D3D12RuntimeGuard,
-    EventSignalerCallback, GuestAllocationOutcome, GuestMemoryPin, GuestMemoryPinner,
+    EventSignalerCallback, GuestAllocationOutcome, GuestLogicalExtent,
+    GuestLogicalExtentQueryCallback, GuestLogicalExtentSource, GuestMemoryPin, GuestMemoryPinner,
     GuestResourceAllocator, GuestVirtualAllocation, VirtualAllocationQueryCallback,
     XboxPageMappingOp, XboxPageMappingOutcome, XboxVirtualMemoryMapper, d3d12_export_table,
     win64_create_dxgi_factory1, win64_create_dxgi_factory2, win64_d3d12_create_device,
@@ -111,11 +112,12 @@ pub use renderdoc::{
     register_renderdoc_vulkan_target,
 };
 pub use rt_control::{
-    DEFAULT_RT_TIMESTAMP_RING_SLOTS, RT_ALLOW_PSO_ENV, RT_DENY_PSO_ENV, RT_STAGE_ENV,
-    RT_TIMESTAMP_TOP_PSOS_LIMIT, RT_TIMESTAMPS_ENV, RtControlConfig, RtControlState,
-    RtGateDecision, RtGateSkipReason, RtPassKind, RtStage, RtTimestampCollector,
+    DEFAULT_RT_TIMESTAMP_RING_SLOTS, DIAG_PSB_UMA_MODE_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV,
+    RT_DENY_PSO_ENV, RT_STAGE_ENV, RT_TIMESTAMP_TOP_PSOS_LIMIT, RT_TIMESTAMPS_ENV, RtControlConfig,
+    RtControlState, RtGateDecision, RtGateSkipReason, RtPassKind, RtStage, RtTimestampCollector,
     RtTimestampDispatchTag, RtTimestampPsoStats, RtTimestampsSnapshot, begin_rt_timestamps_session,
-    rt_timestamps_env_enabled, snapshot_global_rt_timestamps,
+    env_diag_psb_uma_mode, parse_diag_psb_uma_mode, rt_timestamps_env_enabled,
+    snapshot_global_rt_timestamps,
 };
 pub use session_host::{ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats};
 pub use shader::{

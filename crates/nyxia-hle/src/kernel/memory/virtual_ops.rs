@@ -429,6 +429,16 @@ impl KernelContext {
         })
     }
 
+    /// Query the read-only logical XMem extent (`XMemAlloc` `requested_size` or `XMemMapping`
+    /// interval) covering `addr`, if any.
+    #[must_use]
+    pub fn query_guest_logical_extent(
+        &self,
+        addr: usize,
+    ) -> Option<crate::gamecore::GuestLogicalExtent> {
+        crate::gamecore::query_xmem_logical_extent(addr)
+    }
+
     /// Pin `[addr .. addr + size)` if it is completely covered by non-placeholder committed,
     /// CPU-readable guest virtual pages.
     ///

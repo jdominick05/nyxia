@@ -510,6 +510,10 @@ pub(super) struct PhaseRootState {
     /// Bound root descriptor parameter indices whose recorded span came from an unclamped UMA
     /// auto-import / `GuestVaSync` slab (`is_uma_slab && placed_rem.is_none()` at bind time).
     pub(super) unclamped_uma_descriptors: HashSet<u32>,
+    /// Subset of `unclamped_uma_descriptors` whose recorded span was clamped at bind time to a
+    /// trustworthy logical extent (`sparse_alias`, `xmem_alloc`, or `xmem_mapping`) while
+    /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` was active (`#1009`). Always empty when `Off`.
+    pub(super) verified_bounded_descriptors: HashSet<u32>,
     pub(super) tables: HashMap<u32, BoundTable>,
     pub(super) dirty: bool,
 }
@@ -521,6 +525,7 @@ impl PhaseRootState {
         self.constants.clear();
         self.descriptors.clear();
         self.unclamped_uma_descriptors.clear();
+        self.verified_bounded_descriptors.clear();
         self.tables.clear();
         self.dirty = false;
     }
@@ -550,7 +555,16 @@ impl PhaseRootState {
         } else {
             self.unclamped_uma_descriptors.remove(&param);
         }
+        // Any rebind clears prior diagnostic verification until the caller explicitly re-marks it.
+        self.verified_bounded_descriptors.remove(&param);
         self.dirty = true;
+    }
+
+    /// Record that `param` (bound as an unclamped UMA root descriptor) was clamped to a
+    /// trustworthy logical extent under `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` (`#1009`).
+    #[inline]
+    pub(super) fn mark_verified_bounded(&mut self, param: u32) {
+        self.verified_bounded_descriptors.insert(param);
     }
 
     /// Whether any currently bound root descriptor in this phase resolved to an unclamped UMA
@@ -1086,6 +1100,9 @@ pub(super) struct Recording {
     /// `true` when `graphics_pso`'s mutating PSB sink may derive from an unknown root or metadata
     /// is absent.
     pub(super) graphics_pso_mutating_unknown_root: bool,
+    /// `true` when at least one draw/dispatch on this command list was admitted via
+    /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` (`#1009`). Cleared on `Reset`.
+    pub(super) diag_psb_uma_admitted_in_list: bool,
     pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
     pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,
     pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,

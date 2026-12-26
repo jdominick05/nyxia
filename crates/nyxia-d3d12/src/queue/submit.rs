@@ -507,8 +507,14 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             // `HostGpu::destroy_command_list` defers Vulkan pool destruction for already-submitted
             // chunks until GPU completion and immediately frees any unsubmitted chunks on error.
             destroy_pending_replays(pending_replays);
+            let any_diag_psb_uma_admitted = validated_lists
+                .iter()
+                .any(|cl| cl.state.has_diag_psb_uma_admitted());
             match submit_res {
                 Ok(()) => {
+                    if any_diag_psb_uma_admitted {
+                        tl.reaper.mark_diag_psb_uma_active();
+                    }
                     tl.next_ticket = tl.next_ticket.saturating_add(1);
                     tl.reaper.record_submitted(ticket);
                     for cl in &validated_lists {
@@ -594,6 +600,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 }
                 Err(error) => {
                     drop(tl_guard);
+                    if any_diag_psb_uma_admitted && matches!(error, GpuError::DeviceLost) {
+                        crate::trace::record_diag_psb_uma_gpu_fault();
+                    }
                     report_queue_diag_failure(
                         QueueDiagOperation::ExecuteCommandLists,
                         QueueDiagStage::Submit,
@@ -620,6 +629,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         // preventing unbounded command-pool retention when a closed command list is resubmitted
         // without `Reset`.
         destroy_pending_replays(pending_replays);
+        let any_diag_psb_uma_admitted = validated_lists
+            .iter()
+            .any(|cl| cl.state.has_diag_psb_uma_admitted());
         match submit_res {
             Ok(()) => {
                 // Advance Xbox placed texture tracked states only after the submission is
@@ -666,16 +678,21 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     None,
                 );
             }
-            Err(error) => report_queue_diag_failure(
-                QueueDiagOperation::ExecuteCommandLists,
-                QueueDiagStage::Submit,
-                obj.state.desc,
-                num_command_lists,
-                ids.len(),
-                None,
-                Some(any_resubmitted),
-                &error,
-            ),
+            Err(error) => {
+                if any_diag_psb_uma_admitted && matches!(error, GpuError::DeviceLost) {
+                    crate::trace::record_diag_psb_uma_gpu_fault();
+                }
+                report_queue_diag_failure(
+                    QueueDiagOperation::ExecuteCommandLists,
+                    QueueDiagStage::Submit,
+                    obj.state.desc,
+                    num_command_lists,
+                    ids.len(),
+                    None,
+                    Some(any_resubmitted),
+                    &error,
+                );
+            }
         }
     } else {
         destroy_pending_replays(pending_replays);

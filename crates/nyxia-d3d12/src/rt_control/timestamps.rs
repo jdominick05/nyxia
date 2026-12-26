@@ -88,15 +88,128 @@ pub struct RtTimestampPsoStats {
     pub gpu_ms_max: f64,
 }
 
+/// Number of fixed log-linear microsecond buckets per RT phase histogram (`#1009`).
+///
+/// Exact 1 us resolution across `0..32 us`, 16 sub-buckets per power-of-two octave up to
+/// `2^27 us` (~134 s; overflow clamps into the top bucket). Max midpoint error <= 3.125%.
+const RT_HIST_LINEAR_BUCKETS: usize = 16;
+const RT_HIST_SUB_BITS: u32 = 4;
+const RT_HIST_SUB_COUNT: usize = 1 << RT_HIST_SUB_BITS;
+const RT_HIST_MIN_EXP: u32 = 4;
+const RT_HIST_MAX_EXP: u32 = 26;
+const RT_HIST_BUCKETS: usize =
+    RT_HIST_LINEAR_BUCKETS + ((RT_HIST_MAX_EXP - RT_HIST_MIN_EXP + 1) as usize) * RT_HIST_SUB_COUNT;
+
+/// Fixed-size, allocation-free log-linear microsecond latency histogram (`#1009`).
+#[derive(Clone, Debug)]
+struct RtLatencyHistogram {
+    count: u64,
+    buckets: [u64; RT_HIST_BUCKETS],
+}
+
+impl Default for RtLatencyHistogram {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            buckets: [0u64; RT_HIST_BUCKETS],
+        }
+    }
+}
+
+impl RtLatencyHistogram {
+    fn bucket_index(us: u64) -> usize {
+        if us < RT_HIST_LINEAR_BUCKETS as u64 {
+            return us as usize;
+        }
+        let exp = 63 - us.leading_zeros();
+        if exp > RT_HIST_MAX_EXP {
+            return RT_HIST_BUCKETS - 1;
+        }
+        let shift = exp - RT_HIST_SUB_BITS;
+        let sub = ((us >> shift) as usize) & (RT_HIST_SUB_COUNT - 1);
+        let idx =
+            RT_HIST_LINEAR_BUCKETS + ((exp - RT_HIST_MIN_EXP) as usize) * RT_HIST_SUB_COUNT + sub;
+        idx.min(RT_HIST_BUCKETS - 1)
+    }
+
+    fn bucket_value_us(idx: usize) -> f64 {
+        if idx < RT_HIST_LINEAR_BUCKETS {
+            return idx as f64;
+        }
+        if idx >= RT_HIST_BUCKETS - 1 {
+            return (1u64 << (RT_HIST_MAX_EXP + 1)) as f64;
+        }
+        let offset = idx - RT_HIST_LINEAR_BUCKETS;
+        let exp = RT_HIST_MIN_EXP + (offset / RT_HIST_SUB_COUNT) as u32;
+        let sub = (offset % RT_HIST_SUB_COUNT) as u64;
+        let width = 1u64 << (exp - RT_HIST_SUB_BITS);
+        let lo = (1u64 << exp) + sub * width;
+        if width == 1 {
+            lo as f64
+        } else {
+            (lo as f64) + 0.5 * (width as f64)
+        }
+    }
+
+    fn record_ms(&mut self, ms: f64) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        let us_f = (ms * 1000.0).round();
+        let us = if us_f >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            us_f as u64
+        };
+        let idx = Self::bucket_index(us);
+        self.buckets[idx] = self.buckets[idx].saturating_add(1);
+        self.count = self.count.saturating_add(1);
+    }
+
+    fn percentile_us(&self, p: f64) -> f64 {
+        if self.count == 0 {
+            return 0.0;
+        }
+        let rank = ((self.count as f64) * p.clamp(0.0, 1.0)).ceil().max(1.0) as u64;
+        let mut cum = 0u64;
+        for (idx, &n) in self.buckets.iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            cum = cum.saturating_add(n);
+            if cum >= rank {
+                return Self::bucket_value_us(idx);
+            }
+        }
+        Self::bucket_value_us(RT_HIST_BUCKETS - 1)
+    }
+
+    fn summary_us(&self) -> (f64, f64, f64) {
+        if self.count == 0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let p50 = self.percentile_us(0.50);
+        let p95 = self.percentile_us(0.95).max(p50);
+        let p99 = self.percentile_us(0.99).max(p95);
+        (p50, p95, p99)
+    }
+}
+
 /// Thread-safe plain-data snapshot of accumulated RT GPU timestamp timings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RtTimestampsSnapshot {
     pub builder_dispatches: u64,
     pub builder_gpu_ms_total: f64,
     pub builder_gpu_ms_max: f64,
+    pub builder_p50_us: f64,
+    pub builder_p95_us: f64,
+    pub builder_p99_us: f64,
     pub traversal_dispatches: u64,
     pub traversal_gpu_ms_total: f64,
     pub traversal_gpu_ms_max: f64,
+    pub traversal_p50_us: f64,
+    pub traversal_p95_us: f64,
+    pub traversal_p99_us: f64,
     pub dropped_samples: u64,
     pub top_psos: Vec<RtTimestampPsoStats>,
 }
@@ -121,9 +234,11 @@ struct RtTimestampAccumulator {
     builder_dispatches: u64,
     builder_gpu_ms_total: f64,
     builder_gpu_ms_max: f64,
+    builder_hist: RtLatencyHistogram,
     traversal_dispatches: u64,
     traversal_gpu_ms_total: f64,
     traversal_gpu_ms_max: f64,
+    traversal_hist: RtLatencyHistogram,
     dropped_samples: u64,
     per_pso: HashMap<(String, RtPassKind), PerPsoAccum>,
 }
@@ -144,6 +259,7 @@ impl RtTimestampAccumulator {
                 if ms > self.builder_gpu_ms_max {
                     self.builder_gpu_ms_max = ms;
                 }
+                self.builder_hist.record_ms(ms);
             }
             RtPassKind::BvhTraversal => {
                 self.traversal_dispatches = self.traversal_dispatches.saturating_add(1);
@@ -151,6 +267,7 @@ impl RtTimestampAccumulator {
                 if ms > self.traversal_gpu_ms_max {
                     self.traversal_gpu_ms_max = ms;
                 }
+                self.traversal_hist.record_ms(ms);
             }
         }
         let key = (tag.pso_hash.clone(), tag.kind);
@@ -189,13 +306,22 @@ impl RtTimestampAccumulator {
                 .then_with(|| a.kind.cmp(b.kind))
         });
         top_psos.truncate(RT_TIMESTAMP_TOP_PSOS_LIMIT);
+        let (builder_p50_us, builder_p95_us, builder_p99_us) = self.builder_hist.summary_us();
+        let (traversal_p50_us, traversal_p95_us, traversal_p99_us) =
+            self.traversal_hist.summary_us();
         RtTimestampsSnapshot {
             builder_dispatches: self.builder_dispatches,
             builder_gpu_ms_total: self.builder_gpu_ms_total,
             builder_gpu_ms_max: self.builder_gpu_ms_max,
+            builder_p50_us,
+            builder_p95_us,
+            builder_p99_us,
             traversal_dispatches: self.traversal_dispatches,
             traversal_gpu_ms_total: self.traversal_gpu_ms_total,
             traversal_gpu_ms_max: self.traversal_gpu_ms_max,
+            traversal_p50_us,
+            traversal_p95_us,
+            traversal_p99_us,
             dropped_samples: self.dropped_samples,
             top_psos,
         }
@@ -779,6 +905,17 @@ impl RtTimestampCollector {
             Self::harvest_locked(&*self.host, &mut inner, false);
         }
         inner.accum.snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_samples_for_test(
+        &self,
+        samples: impl IntoIterator<Item = (RtTimestampDispatchTag, f64)>,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for (tag, ms) in samples {
+            inner.accum.record_sample(&tag, ms);
+        }
     }
 
     /// Harvest remaining samples and destroy host query/readback handles after GPU quiescence

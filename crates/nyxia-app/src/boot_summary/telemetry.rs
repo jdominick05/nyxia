@@ -302,6 +302,15 @@ pub(crate) struct RtTimestampsSummary {
     /// Max single-dispatch GPU duration across timed VA-builder dispatches (ms).
     #[serde(default)]
     pub(crate) builder_gpu_ms_max: f64,
+    /// Bounded histogram P50 latency across timed VA-builder dispatches (us).
+    #[serde(default)]
+    pub(crate) builder_p50_us: f64,
+    /// Bounded histogram P95 latency across timed VA-builder dispatches (us).
+    #[serde(default)]
+    pub(crate) builder_p95_us: f64,
+    /// Bounded histogram P99 latency across timed VA-builder dispatches (us).
+    #[serde(default)]
+    pub(crate) builder_p99_us: f64,
     /// Completed software-BVH traversal compute dispatches timed on the GPU.
     #[serde(default)]
     pub(crate) traversal_dispatches: u64,
@@ -311,6 +320,15 @@ pub(crate) struct RtTimestampsSummary {
     /// Max single-dispatch GPU duration across timed software-BVH traversal dispatches (ms).
     #[serde(default)]
     pub(crate) traversal_gpu_ms_max: f64,
+    /// Bounded histogram P50 latency across timed software-BVH traversal dispatches (us).
+    #[serde(default)]
+    pub(crate) traversal_p50_us: f64,
+    /// Bounded histogram P95 latency across timed software-BVH traversal dispatches (us).
+    #[serde(default)]
+    pub(crate) traversal_p95_us: f64,
+    /// Bounded histogram P99 latency across timed software-BVH traversal dispatches (us).
+    #[serde(default)]
+    pub(crate) traversal_p99_us: f64,
     /// Samples dropped because the bounded timestamp ring was full (never stalls).
     #[serde(default)]
     pub(crate) dropped_samples: u64,
@@ -326,9 +344,15 @@ impl RtTimestampsSummary {
             builder_dispatches: snap.builder_dispatches,
             builder_gpu_ms_total: snap.builder_gpu_ms_total,
             builder_gpu_ms_max: snap.builder_gpu_ms_max,
+            builder_p50_us: snap.builder_p50_us,
+            builder_p95_us: snap.builder_p95_us,
+            builder_p99_us: snap.builder_p99_us,
             traversal_dispatches: snap.traversal_dispatches,
             traversal_gpu_ms_total: snap.traversal_gpu_ms_total,
             traversal_gpu_ms_max: snap.traversal_gpu_ms_max,
+            traversal_p50_us: snap.traversal_p50_us,
+            traversal_p95_us: snap.traversal_p95_us,
+            traversal_p99_us: snap.traversal_p99_us,
             dropped_samples: snap.dropped_samples,
             top_psos: snap
                 .top_psos
