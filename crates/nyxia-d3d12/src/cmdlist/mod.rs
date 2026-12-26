@@ -303,6 +303,10 @@ pub struct CommandListState {
     pub dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
     /// Shared Xbox UMA guest-VA auto-importer retaining pins past `DeviceState` drop.
     pub uma_importer: Option<Arc<UmaAutoImporter>>,
+    /// Optional read-only guest XMem logical-extent query captured from the owning device so
+    /// worker threads recording command lists never depend on thread-local runtime context.
+    guest_logical_extent_query:
+        std::sync::OnceLock<crate::exports::GuestLogicalExtentQueryCallback>,
     /// Optional guest allocator used by Xbox slot-148 inline command-buffer upload allocations.
     pub resource_allocator: Option<Arc<dyn crate::exports::GuestResourceAllocator>>,
     /// Device-scoped GPU VA->BDA table owner (`#933`) synchronized before VA-translated compute
@@ -598,12 +602,33 @@ impl CommandListState {
         guard.pending_query_resolves.clone()
     }
 
-    /// Resolve the active `GuestLogicalExtentQueryCallback` from the current `D3D12RuntimeContext`.
+    /// Install the owning device's read-only XMem logical-extent query on this command list.
+    pub(crate) fn set_guest_logical_extent_query(
+        &self,
+        query: Option<crate::exports::GuestLogicalExtentQueryCallback>,
+    ) {
+        if let Some(q) = query {
+            let _ = self.guest_logical_extent_query.set(q);
+        }
+    }
+
+    /// Resolve the active `GuestLogicalExtentQueryCallback` from this command list's owning
+    /// device, its Xbox UMA importer, or the current `D3D12RuntimeContext` as a fallback.
     pub(crate) fn guest_logical_extent_query(
         &self,
     ) -> Option<crate::exports::GuestLogicalExtentQueryCallback> {
-        crate::exports::D3D12RuntimeContext::current()
-            .and_then(|ctx| ctx.guest_logical_extent_query.clone())
+        self.guest_logical_extent_query
+            .get()
+            .cloned()
+            .or_else(|| {
+                self.uma_importer
+                    .as_ref()
+                    .and_then(|u| u.guest_logical_extent_query().cloned())
+            })
+            .or_else(|| {
+                crate::exports::D3D12RuntimeContext::current()
+                    .and_then(|ctx| ctx.guest_logical_extent_query.clone())
+            })
     }
 
     /// Whether any draw/dispatch recorded since the last `Reset` was admitted via
@@ -1402,6 +1427,7 @@ fn new_command_list_with_vtbl_and_allocator(
             buffer_addrs,
             dual_depth_uav_textures,
             uma_importer,
+            guest_logical_extent_query: std::sync::OnceLock::new(),
             resource_allocator,
             va_table,
             rt_control,

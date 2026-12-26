@@ -155,6 +155,8 @@ pub(super) unsafe extern "win64" fn dev_create_command_list(
     let Ok(cl) = cl_res else {
         return E_FAIL;
     };
+    cl.state
+        .set_guest_logical_extent_query(dev.state.guest_logical_extent_query.clone());
     return_com_interface(cl, riid, pp_command_list)
 }
 }

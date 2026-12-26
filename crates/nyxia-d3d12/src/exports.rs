@@ -592,6 +592,7 @@ pub(crate) fn create_runtime_device(
         Arc::clone(&ctx.host),
         fence_signaler,
         ctx.virtual_allocation_query.clone(),
+        ctx.guest_logical_extent_query.clone(),
         ctx.resource_allocator.clone(),
         ctx.memory_pinner.clone(),
         ctx.dirty_page_tracker.clone(),

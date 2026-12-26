@@ -5307,3 +5307,69 @@ fn chunked_execute_command_lists_chains_fences_handles_errors_and_drops_cleanly(
         );
     }
 }
+
+#[test]
+fn diag_psb_uma_gpu_faults_tracks_uncompleted_tickets_only() {
+    use crate::queue::ScratchBufferReaper;
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::mock::MockHost;
+    use std::sync::Arc;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+
+    // 1. Shutdown abort / timeout (`is_gpu_fault = false`) must NOT increment gpu_faults.
+    {
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+        let fence = host.create_fence(0).expect("fence");
+        let reaper = ScratchBufferReaper::new(Arc::clone(&host), fence);
+        reaper.record_diag_psb_uma_ticket(1);
+        reaper.mark_failed_with_reason(false);
+        let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(delta.diag_psb_uma_gpu_faults, 0);
+        host.destroy_fence(fence);
+    }
+
+    // 2. Retiring ticket 1 before a later unrelated `DeviceLost` must NOT increment gpu_faults.
+    {
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+        let fence = host.create_fence(0).expect("fence");
+        let reaper = ScratchBufferReaper::new(Arc::clone(&host), fence);
+        reaper.record_diag_psb_uma_ticket(1);
+        reaper.record_submitted(1);
+        host.signal_fence(fence, 1).expect("signal");
+        assert_eq!(reaper.is_ticket_completed(1), Ok(true));
+        reaper.mark_failed_with_reason(true);
+        let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(delta.diag_psb_uma_gpu_faults, 0);
+        host.destroy_fence(fence);
+    }
+
+    // 3. Uncompleted ticket experiencing `DeviceLost` (`is_gpu_fault = true`) increments once.
+    {
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+        let fence = host.create_fence(0).expect("fence");
+        let reaper = ScratchBufferReaper::new(Arc::clone(&host), fence);
+        reaper.record_diag_psb_uma_ticket(2);
+        reaper.record_submitted(2);
+        reaper.mark_failed_with_reason(true);
+        reaper.mark_failed_with_reason(true);
+        let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(delta.diag_psb_uma_gpu_faults, 1);
+        host.destroy_fence(fence);
+    }
+
+    // 4. Async `reap_completed` with retired ticket leaves `has_pending() == false`.
+    {
+        let fence = host.create_fence(0).expect("fence");
+        let reaper = ScratchBufferReaper::new(Arc::clone(&host), fence);
+        reaper.record_diag_psb_uma_ticket(3);
+        assert!(reaper.has_pending());
+        host.signal_fence(fence, 3).expect("signal");
+        reaper.reap_completed();
+        assert!(!reaper.has_pending());
+        host.destroy_fence(fence);
+    }
+}

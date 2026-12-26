@@ -2417,6 +2417,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             root_sig_owners: Arc::new(Mutex::new(HashMap::new())),
             event_signaler: None,
             virtual_allocation_query: query,
+            guest_logical_extent_query: None,
             resource_allocator: None,
             memory_pinner: pinner,
             device_origin: DeviceOrigin::Xbox,

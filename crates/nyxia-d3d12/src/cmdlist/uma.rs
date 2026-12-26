@@ -1287,6 +1287,7 @@ pub struct UmaAutoImporter {
     pub(super) host: Arc<dyn HostGpu>,
     pub(super) buffer_addrs: Arc<BufferAddressRegistry>,
     pub(super) virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+    pub(super) guest_logical_extent_query: Option<crate::exports::GuestLogicalExtentQueryCallback>,
     pub(super) memory_pinner: Option<Arc<dyn crate::exports::GuestMemoryPinner>>,
     pub(super) is_xbox: bool,
     pub(super) max_window: u64,
@@ -1324,6 +1325,7 @@ impl UmaAutoImporter {
             host,
             buffer_addrs,
             virtual_allocation_query,
+            guest_logical_extent_query: None,
             memory_pinner,
             is_xbox,
             max_window,
@@ -1363,6 +1365,16 @@ impl UmaAutoImporter {
         upload_tracker: Arc<crate::resource::UploadTracker>,
     ) -> Self {
         self.upload_tracker = Some(upload_tracker);
+        self
+    }
+
+    /// Install the read-only XMem logical-extent query so worker threads recording Xbox command
+    /// lists resolve `xmem_alloc`/`xmem_mapping` without relying on thread-local context.
+    pub(crate) fn with_guest_logical_extent_query(
+        mut self,
+        guest_logical_extent_query: Option<crate::exports::GuestLogicalExtentQueryCallback>,
+    ) -> Self {
+        self.guest_logical_extent_query = guest_logical_extent_query;
         self
     }
 
@@ -1406,6 +1418,12 @@ impl UmaAutoImporter {
         &self,
     ) -> Option<&crate::exports::VirtualAllocationQueryCallback> {
         self.virtual_allocation_query.as_ref()
+    }
+
+    pub(crate) fn guest_logical_extent_query(
+        &self,
+    ) -> Option<&crate::exports::GuestLogicalExtentQueryCallback> {
+        self.guest_logical_extent_query.as_ref()
     }
 
     /// Access the shared [`BufferAddressRegistry`] updated by this importer.
