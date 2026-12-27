@@ -69,6 +69,7 @@ pub mod types;
 pub mod xbox_device;
 
 pub use blob::{ID3DBlob, create_blob};
+pub use cmdlist::try_query_shadowed_guest_va;
 pub use com::{ComVtable, ComVtableSlotWrapper, set_com_vtable_slot_wrapper};
 pub use device::{
     ID3D12Device, create_device, create_device_with_callbacks, create_device_with_event_signaler,

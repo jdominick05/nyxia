@@ -473,6 +473,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         // submitted batch (never the arena-wide lifetime list or unsubmitted open lists).
         struct PendingBvhValidateTarget {
             rt_control: Arc<crate::rt_control::RtControlState>,
+            shadow_arena: Arc<crate::cmdlist::ShadowArenaOwner>,
             subranges: Vec<crate::cmdlist::MutatingShadowSubrange>,
             before_reads: Vec<Option<Vec<u8>>>,
         }
@@ -492,8 +493,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         let mut bvh_validate_targets: Vec<PendingBvhValidateTarget> = Vec::new();
         if any_diag_psb_uma_admitted {
             let mut grouped: Vec<(
-                usize,
+                (usize, usize),
                 Arc<crate::rt_control::RtControlState>,
+                Arc<crate::cmdlist::ShadowArenaOwner>,
                 Vec<crate::cmdlist::MutatingShadowSubrange>,
             )> = Vec::new();
             for cl in &validated_lists {
@@ -502,31 +504,53 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 {
                     continue;
                 }
-                if !cl.state.shadow_arena().is_some_and(|sa| sa.has_any()) {
+                let Some(sa) = cl.state.shadow_arena() else {
                     continue;
-                }
+                };
                 let list_subranges = cl.state.snapshot_recorded_mutating_shadow_subranges();
                 if list_subranges.is_empty() {
                     continue;
                 }
-                let rt_key = Arc::as_ptr(&cl.state.rt_control) as usize;
-                let entry = match grouped.iter_mut().find(|(k, _, _)| *k == rt_key) {
+                let key = (
+                    Arc::as_ptr(&cl.state.rt_control) as usize,
+                    Arc::as_ptr(sa) as usize,
+                );
+                let entry = match grouped.iter_mut().find(|(k, _, _, _)| *k == key) {
                     Some(e) => e,
                     None => {
-                        grouped.push((rt_key, Arc::clone(&cl.state.rt_control), Vec::new()));
+                        grouped.push((
+                            key,
+                            Arc::clone(&cl.state.rt_control),
+                            Arc::clone(sa),
+                            Vec::new(),
+                        ));
                         grouped.last_mut().expect("just pushed")
                     }
                 };
                 for sub in list_subranges {
-                    if entry.2.len() >= crate::cmdlist::MAX_RECORDED_MUTATING_SHADOW_SUBRANGES {
-                        break;
-                    }
-                    if !entry.2.contains(&sub) {
-                        entry.2.push(sub);
-                    }
+                    crate::cmdlist::shadow_arena::push_or_merge_mutating_subrange(
+                        &mut entry.3,
+                        sub,
+                    );
                 }
             }
-            if !grouped.is_empty() {
+            // Separate groups that have at least one currently live shadow subrange from groups
+            // whose recorded subranges were all evicted/refreshed prior to submit (`#1046`).
+            let mut live_grouped = Vec::with_capacity(grouped.len());
+            for (key, rt_control, shadow_arena, subranges) in grouped {
+                if subranges.is_empty() {
+                    continue;
+                }
+                if subranges.iter().any(|s| shadow_arena.is_subrange_live(s)) {
+                    live_grouped.push((key, rt_control, shadow_arena, subranges));
+                } else {
+                    rt_control.record_bvh_validation(&crate::rt_control::BvhValidationSnapshot {
+                        subranges_unchecked: subranges.len() as u64,
+                        ..crate::rt_control::BvhValidationSnapshot::default()
+                    });
+                }
+            }
+            if !live_grouped.is_empty() {
                 if let Err(error) = obj.state.host.wait_idle() {
                     let is_device_lost = matches!(error, GpuError::DeviceLost);
                     if is_device_lost {
@@ -543,7 +567,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                             device_timeline.mark_queue_failed();
                         }
                     }
-                    for (_, rt_control, subranges) in grouped {
+                    for (_, rt_control, _, subranges) in live_grouped {
                         let count = subranges.len() as u64;
                         if count > 0 {
                             rt_control.record_bvh_validation(
@@ -569,14 +593,20 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         return;
                     }
                 } else {
-                    for (_, rt_control, subranges) in grouped {
+                    let device_timeline = obj.state.upload_tracker.device_timeline();
+                    for (_, rt_control, shadow_arena, subranges) in live_grouped {
                         if subranges.is_empty() {
                             continue;
                         }
-                        let before_reads =
-                            crate::rt_control::read_shadow_subranges(&*obj.state.host, &subranges);
+                        let before_reads = crate::rt_control::read_shadow_subranges(
+                            &*obj.state.host,
+                            &shadow_arena,
+                            device_timeline.map(|v| &**v),
+                            &subranges,
+                        );
                         bvh_validate_targets.push(PendingBvhValidateTarget {
                             rt_control,
+                            shadow_arena,
                             subranges,
                             before_reads,
                         });
@@ -782,9 +812,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     if !bvh_validate_targets.is_empty() {
                         match obj.state.host.wait_fence(reaper.fence(), ticket, None) {
                             Ok(()) => {
+                                let device_timeline = obj.state.upload_tracker.device_timeline();
                                 for target in bvh_validate_targets {
                                     let after_reads = crate::rt_control::read_shadow_subranges(
                                         &*obj.state.host,
+                                        &target.shadow_arena,
+                                        device_timeline.map(|v| &**v),
                                         &target.subranges,
                                     );
                                     let _ = crate::rt_control::validate_and_record_subranges(

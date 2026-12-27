@@ -59,11 +59,16 @@ pub struct GpuExecutionMilestones {
     pub diag_shadow_slabs_created: AtomicU64,
     /// Cumulative GPU-only shadow buffer bytes allocated across created/refreshed slabs (`#1015`).
     pub diag_shadow_bytes_allocated: AtomicU64,
-    /// Number of one-way guest -> shadow fills/refreshes performed (`1` on initial creation,
-    /// incremented on metadata/generation refresh, `#1015`).
+    /// Number of in-place shadow slab refreshes replacing an existing shadow entry (`#1015`, `#1046`).
     pub diag_shadow_refreshes: AtomicU64,
     /// Out-of-span writes detected strictly in synthetic bounded canary verification (`#1015`).
     pub diag_shadow_overshoot_writes: AtomicU64,
+    /// Number of immediate shadow initial-fill copy submissions executed (`#1046`).
+    pub diag_shadow_initial_fill_submits: AtomicU64,
+    /// Cumulative wall-clock microseconds spent submitting and waiting on immediate shadow initial-fill copies (`#1046`).
+    pub diag_shadow_initial_fill_us_total: AtomicU64,
+    /// Largest single immediate shadow initial-fill submit+wait duration in microseconds (`#1046`).
+    pub diag_shadow_initial_fill_us_max: AtomicU64,
     pub rt_stage_gated_dispatches_skipped: AtomicU64,
     pub pso_stream_rejects: AtomicU64,
     pub pso_stream_rejects_mesh_stage: AtomicU64,
@@ -124,6 +129,9 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub diag_shadow_bytes_allocated: u64,
     pub diag_shadow_refreshes: u64,
     pub diag_shadow_overshoot_writes: u64,
+    pub diag_shadow_initial_fill_submits: u64,
+    pub diag_shadow_initial_fill_us_total: u64,
+    pub diag_shadow_initial_fill_us_max: u64,
     pub rt_stage_gated_dispatches_skipped: u64,
     pub pso_stream_rejects: u64,
     pub pso_stream_rejects_mesh_stage: u64,
@@ -245,6 +253,19 @@ impl GpuExecutionMilestonesSnapshot {
             diag_shadow_overshoot_writes: self
                 .diag_shadow_overshoot_writes
                 .saturating_sub(baseline.diag_shadow_overshoot_writes),
+            diag_shadow_initial_fill_submits: self
+                .diag_shadow_initial_fill_submits
+                .saturating_sub(baseline.diag_shadow_initial_fill_submits),
+            diag_shadow_initial_fill_us_total: self
+                .diag_shadow_initial_fill_us_total
+                .saturating_sub(baseline.diag_shadow_initial_fill_us_total),
+            diag_shadow_initial_fill_us_max: if self.diag_shadow_initial_fill_submits
+                > baseline.diag_shadow_initial_fill_submits
+            {
+                self.diag_shadow_initial_fill_us_max
+            } else {
+                0
+            },
             rt_stage_gated_dispatches_skipped: self
                 .rt_stage_gated_dispatches_skipped
                 .saturating_sub(baseline.rt_stage_gated_dispatches_skipped),
@@ -320,6 +341,9 @@ impl GpuExecutionMilestones {
             diag_shadow_bytes_allocated: AtomicU64::new(0),
             diag_shadow_refreshes: AtomicU64::new(0),
             diag_shadow_overshoot_writes: AtomicU64::new(0),
+            diag_shadow_initial_fill_submits: AtomicU64::new(0),
+            diag_shadow_initial_fill_us_total: AtomicU64::new(0),
+            diag_shadow_initial_fill_us_max: AtomicU64::new(0),
             rt_stage_gated_dispatches_skipped: AtomicU64::new(0),
             pso_stream_rejects: AtomicU64::new(0),
             pso_stream_rejects_mesh_stage: AtomicU64::new(0),
@@ -381,6 +405,15 @@ impl GpuExecutionMilestones {
             diag_shadow_bytes_allocated: self.diag_shadow_bytes_allocated.load(Ordering::Acquire),
             diag_shadow_refreshes: self.diag_shadow_refreshes.load(Ordering::Acquire),
             diag_shadow_overshoot_writes: self.diag_shadow_overshoot_writes.load(Ordering::Acquire),
+            diag_shadow_initial_fill_submits: self
+                .diag_shadow_initial_fill_submits
+                .load(Ordering::Acquire),
+            diag_shadow_initial_fill_us_total: self
+                .diag_shadow_initial_fill_us_total
+                .load(Ordering::Acquire),
+            diag_shadow_initial_fill_us_max: self
+                .diag_shadow_initial_fill_us_max
+                .load(Ordering::Acquire),
             rt_stage_gated_dispatches_skipped: self
                 .rt_stage_gated_dispatches_skipped
                 .load(Ordering::Acquire),
@@ -445,6 +478,12 @@ impl GpuExecutionMilestones {
         self.diag_shadow_bytes_allocated.store(0, Ordering::Release);
         self.diag_shadow_refreshes.store(0, Ordering::Release);
         self.diag_shadow_overshoot_writes
+            .store(0, Ordering::Release);
+        self.diag_shadow_initial_fill_submits
+            .store(0, Ordering::Release);
+        self.diag_shadow_initial_fill_us_total
+            .store(0, Ordering::Release);
+        self.diag_shadow_initial_fill_us_max
             .store(0, Ordering::Release);
         self.rt_stage_gated_dispatches_skipped
             .store(0, Ordering::Release);
@@ -809,6 +848,20 @@ pub fn record_diag_shadow_overshoot_write() {
     GPU_MILESTONES
         .diag_shadow_overshoot_writes
         .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record one immediate shadow initial-fill GPU submission and its wall-clock duration in
+/// microseconds (`#1046`).
+pub fn record_diag_shadow_initial_fill(elapsed_us: u64) {
+    GPU_MILESTONES
+        .diag_shadow_initial_fill_submits
+        .fetch_add(1, Ordering::Relaxed);
+    GPU_MILESTONES
+        .diag_shadow_initial_fill_us_total
+        .fetch_add(elapsed_us, Ordering::Relaxed);
+    GPU_MILESTONES
+        .diag_shadow_initial_fill_us_max
+        .fetch_max(elapsed_us, Ordering::Relaxed);
 }
 
 /// Increment `rt_stage_gated_dispatches_skipped`.

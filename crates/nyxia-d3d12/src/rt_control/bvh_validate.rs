@@ -76,14 +76,16 @@ pub struct BvhValidationSnapshot {
     /// `rdna2_public_spec()` has no instance node type).
     pub invalid_unsupported_tag: u64,
     /// Supported-tag child pointers whose target node extends past the sampled readback window
-    /// (`after.len()`) without arithmetic overflow, while fitting completely within the actual
-    /// remaining allocation extent (`end <= effective_allocation_len`).
+    /// (`after.len()`) without arithmetic overflow, while fitting completely within the bound
+    /// descriptor's clamped extent inside the shadowed slab (`end <= effective_allocation_len`,
+    /// where `allocation_len` is the bound descriptor's clamped extent inside the slab).
     pub invalid_outside_sampled_window: u64,
     /// Supported-tag child pointers whose target byte offset (`gran_idx * granule`) or end
     /// (`off + node_size`) overflowed.
     pub invalid_arithmetic_overflow: u64,
-    /// Supported-tag child pointers whose target node did not overflow and extends genuinely past
-    /// the actual remaining allocation extent (`end > effective_allocation_len`).
+    /// Supported-tag child pointers whose target node did not overflow and extends past the bound
+    /// descriptor's clamped extent inside the shadowed slab (`end > effective_allocation_len`,
+    /// where `allocation_len` is the bound descriptor's clamped extent inside the slab).
     pub invalid_outside_allocation: u64,
 }
 
@@ -276,8 +278,8 @@ pub fn validate_bvh_subrange(before: &[u8], after: &[u8]) -> BvhValidationSnapsh
 }
 
 /// Pure validator over a pre/post byte snapshot of one bounded shadow subrange using
-/// [`BvhSpec::rdna2_public_spec()`] and the actual remaining `allocation_len` starting at the
-/// subrange base.
+/// [`BvhSpec::rdna2_public_spec()`] and `allocation_len` — the bound descriptor's clamped extent
+/// inside the shadowed slab starting at the subrange base.
 ///
 /// Treats granule `0` as a candidate root box node (`box16` / `box32`, both with child pointer
 /// offsets `[0, 4, 8, 12]` in `rdna2_public_spec()`) and walks reachable box children via a
@@ -596,14 +598,47 @@ impl BvhValidationCaptureGuard {
     }
 }
 
-/// Read back up to [`MAX_RECORDED_MUTATING_SHADOW_SUBRANGES`] bounded shadow subranges via a
-/// temporary `MemoryClass::Readback` staging buffer, `copy_buffer`, and fence wait (mirroring
-/// `frame_inspect/finalize.rs`).
+/// Read back up to [`MAX_RECORDED_MUTATING_SHADOW_SUBRANGES`] bounded shadow subranges whose
+/// `(slab_id, entry_id, chunk_buffer_id)` are still live in `shadow_arena`, pinning an active
+/// recording epoch on `device_timeline` across liveness checking and the staging copy + fence
+/// wait so concurrent `evict_shadow` cannot destroy `chunk_buffer_id` mid-copy (`#1016`, `#1046`).
 ///
-/// Strictly read-only: never writes to or modifies any shadow chunk or guest slab buffer. Returns
-/// one `Option<Vec<u8>>` per input subrange (`None` on any readback failure so callers count the
-/// subrange as `subranges_unchecked` cleanly without failing or guessing).
+/// Strictly read-only: never writes to or modifies any shadow chunk or guest slab buffer. Any
+/// subrange whose shadow entry was evicted or refreshed is skipped with zero `copy_buffer` calls
+/// and returned as `None` (counted cleanly as `subranges_unchecked` by
+/// [`validate_and_record_subranges`]).
 pub(crate) fn read_shadow_subranges(
+    host: &dyn HostGpu,
+    shadow_arena: &crate::cmdlist::ShadowArenaOwner,
+    device_timeline: Option<&crate::resource::DeviceTimeline>,
+    subranges: &[MutatingShadowSubrange],
+) -> Vec<Option<Vec<u8>>> {
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; subranges.len()];
+    if subranges.is_empty() {
+        return out;
+    }
+    let effective_timeline =
+        device_timeline.or_else(|| shadow_arena.device_timeline().map(std::sync::Arc::as_ref));
+    let _epoch_pin = ReadbackEpochPinGuard::pin(effective_timeline);
+    let mut live_indices: Vec<usize> = Vec::with_capacity(subranges.len());
+    let mut live_subranges: Vec<MutatingShadowSubrange> = Vec::with_capacity(subranges.len());
+    for (idx, sub) in subranges.iter().enumerate() {
+        if shadow_arena.is_subrange_live(sub) {
+            live_indices.push(idx);
+            live_subranges.push(*sub);
+        }
+    }
+    if live_subranges.is_empty() {
+        return out;
+    }
+    let reads = read_shadow_subranges_raw(host, &live_subranges);
+    for (out_idx, read) in live_indices.into_iter().zip(reads) {
+        out[out_idx] = read;
+    }
+    out
+}
+
+fn read_shadow_subranges_raw(
     host: &dyn HostGpu,
     subranges: &[MutatingShadowSubrange],
 ) -> Vec<Option<Vec<u8>>> {
@@ -712,6 +747,28 @@ pub(crate) fn read_shadow_subranges(
     host.destroy_command_list(cmd);
     host.destroy_buffer(staging);
     out
+}
+
+struct ReadbackEpochPinGuard<'a> {
+    timeline: Option<&'a crate::resource::DeviceTimeline>,
+    epoch: u64,
+}
+
+impl<'a> ReadbackEpochPinGuard<'a> {
+    fn pin(timeline: Option<&'a crate::resource::DeviceTimeline>) -> Self {
+        let epoch = timeline.map_or(0, crate::resource::DeviceTimeline::pin_recording_epoch);
+        Self { timeline, epoch }
+    }
+}
+
+impl Drop for ReadbackEpochPinGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tl) = self.timeline
+            && self.epoch != 0
+        {
+            tl.release_recording_epoch(self.epoch);
+        }
+    }
 }
 
 /// Validate paired pre/post shadow subrange readbacks and record the aggregate result into both

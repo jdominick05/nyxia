@@ -193,13 +193,21 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// Cumulative GPU-only shadow buffer bytes allocated (`#1015`).
     #[serde(default)]
     pub(crate) diag_shadow_bytes_allocated: u64,
-    /// Number of one-way guest -> shadow fills/refreshes performed (`1` on initial creation,
-    /// incremented on metadata/generation refresh, `#1015`).
+    /// Number of in-place shadow slab refreshes replacing an existing shadow entry (`#1015`, `#1046`).
     #[serde(default)]
     pub(crate) diag_shadow_refreshes: u64,
     /// Out-of-span writes detected strictly in synthetic bounded canary verification (`#1015`).
     #[serde(default)]
     pub(crate) diag_shadow_overshoot_writes: u64,
+    /// Number of immediate shadow initial-fill copy submissions executed (`#1046`).
+    #[serde(default)]
+    pub(crate) diag_shadow_initial_fill_submits: u64,
+    /// Cumulative wall-clock microseconds spent submitting and waiting on immediate shadow initial-fill copies (`#1046`).
+    #[serde(default)]
+    pub(crate) diag_shadow_initial_fill_us_total: u64,
+    /// Largest single immediate shadow initial-fill submit+wait duration in microseconds (`#1046`).
+    #[serde(default)]
+    pub(crate) diag_shadow_initial_fill_us_max: u64,
     /// Number of VA-translated compute dispatches cleanly skipped by `NYXIA_RT_STAGE` /
     /// `NYXIA_RT_ALLOW_PSO` / `NYXIA_RT_DENY_PSO`.
     #[serde(default)]

@@ -283,6 +283,13 @@ fn insert_sparse_alias_run(
     );
 }
 
+/// Weakly-registered eviction target notified whenever a `BufferId` is removed from
+/// [`BufferAddressRegistry`] (`#1046`).
+pub(crate) trait ShadowEvictTarget: Send + Sync {
+    /// Evict any live shadow arena entry associated with `slab_id`.
+    fn evict_slab(&self, slab_id: BufferId);
+}
+
 /// Registry of live buffer GPU virtual address ranges for `IASetVertexBuffers`,
 /// `IASetIndexBuffer`, `Set*Root*View`, and GPU-readable VA->BDA table snapshots.
 #[derive(Default)]
@@ -292,6 +299,7 @@ pub struct BufferAddressRegistry {
     sparse_aliases: RwLock<BTreeMap<u64, SparseAliasRun>>,
     backing_alias_resolver: Option<BackingAliasResolver>,
     telemetry: RegistryTelemetryCounters,
+    shadow_evict_hooks: RwLock<Vec<Weak<dyn ShadowEvictTarget>>>,
 }
 
 impl BufferAddressRegistry {
@@ -306,6 +314,36 @@ impl BufferAddressRegistry {
             sparse_aliases: RwLock::new(BTreeMap::new()),
             backing_alias_resolver,
             telemetry: RegistryTelemetryCounters::default(),
+            shadow_evict_hooks: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// Attach a weak shadow-arena eviction hook notified on every [`Self::remove_by_id`] call
+    /// (strictly after `self.entries` write lock is released).
+    pub(crate) fn attach_shadow_evict_hook(&self, target: Weak<dyn ShadowEvictTarget>) {
+        let mut hooks = self
+            .shadow_evict_hooks
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        hooks.retain(|w| w.strong_count() > 0);
+        if !hooks.iter().any(|w| Weak::ptr_eq(w, &target)) {
+            hooks.push(target);
+        }
+    }
+
+    fn notify_shadow_evict(&self, id: BufferId) {
+        let live: Vec<Arc<dyn ShadowEvictTarget>> = {
+            let hooks = self
+                .shadow_evict_hooks
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if hooks.is_empty() {
+                return;
+            }
+            hooks.iter().filter_map(Weak::upgrade).collect()
+        };
+        for target in live {
+            target.evict_slab(id);
         }
     }
 
@@ -371,34 +409,43 @@ impl BufferAddressRegistry {
     /// Remove all registered VA entries referencing `id`.
     ///
     /// Called on `ID3D12Resource::Release` and when evicting an auto-imported UMA slab so no
-    /// stale `BufferId` remains resolvable after `destroy_buffer(id)`.
+    /// stale `BufferId` remains resolvable after `destroy_buffer(id)`. Also notifies any attached
+    /// `ShadowEvictTarget` strictly after releasing `self.entries` so shadow entries are evicted
+    /// without lock-order inversion.
     pub fn remove_by_id(&self, id: BufferId) {
-        let mut inner = self.entries.write().unwrap_or_else(|p| p.into_inner());
-        let Some(locations) = inner.by_id.remove(&id) else {
-            return;
-        };
-        let removed_count = locations.len() as u64;
-        let mut had_large = false;
-        for (base, is_large) in locations {
-            if is_large {
-                had_large = true;
-            } else if let Some(bucket) = inner.by_base.get_mut(&base) {
-                bucket.retain(|&(_, _, entry_id, _)| entry_id != id);
-                if bucket.is_empty() {
-                    inner.by_base.remove(&base);
+        let removed_any = {
+            let mut inner = self.entries.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(locations) = inner.by_id.remove(&id) {
+                let removed_count = locations.len() as u64;
+                let mut had_large = false;
+                for (base, is_large) in locations {
+                    if is_large {
+                        had_large = true;
+                    } else if let Some(bucket) = inner.by_base.get_mut(&base) {
+                        bucket.retain(|&(_, _, entry_id, _)| entry_id != id);
+                        if bucket.is_empty() {
+                            inner.by_base.remove(&base);
+                        }
+                    }
                 }
+                if had_large {
+                    inner.large.retain(|&(_, _, _, entry_id, _)| entry_id != id);
+                }
+                if inner.by_base.is_empty() {
+                    inner.small_max_size = 0;
+                }
+                self.telemetry
+                    .remove_count
+                    .fetch_add(removed_count.max(1), Ordering::Relaxed);
+                self.telemetry.mutation_gen.fetch_add(1, Ordering::Release);
+                true
+            } else {
+                false
             }
+        };
+        if removed_any {
+            self.notify_shadow_evict(id);
         }
-        if had_large {
-            inner.large.retain(|&(_, _, _, entry_id, _)| entry_id != id);
-        }
-        if inner.by_base.is_empty() {
-            inner.small_max_size = 0;
-        }
-        self.telemetry
-            .remove_count
-            .fetch_add(removed_count.max(1), Ordering::Relaxed);
-        self.telemetry.mutation_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Record a validated batch of applied `UpdatePageMappingsX` map/unmap operations so GPU
@@ -1329,6 +1376,7 @@ pub struct UmaAutoImporter {
     pub(super) active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
     pub(super) upload_tracker: Option<Arc<crate::resource::UploadTracker>>,
     pub(super) device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
+    pub(super) deferred_buffer_reaper: Option<Arc<crate::resource::DeferredBufferReaper>>,
     pub(super) backing_alias_resolver: Option<BackingAliasResolver>,
     /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss, paired
     /// with their base/size, lifetime pins, and non-overlap range reservations, plus bounded
@@ -1367,6 +1415,7 @@ impl UmaAutoImporter {
             active_host_imports: Arc::new(crate::resource::ActiveHostImportRegistry::default()),
             upload_tracker: None,
             device_timeline: None,
+            deferred_buffer_reaper: None,
             backing_alias_resolver: None,
             imported_regions: Mutex::new(UmaImporterState::default()),
         }
@@ -1379,6 +1428,17 @@ impl UmaAutoImporter {
         device_timeline: Arc<crate::resource::DeviceTimeline>,
     ) -> Self {
         self.device_timeline = Some(device_timeline);
+        self
+    }
+
+    /// Wire the owning device's [`crate::resource::DeferredBufferReaper`] so slabs evicted while
+    /// an active recording epoch pins open command lists retire cleanly without synchronous
+    /// `destroy_buffer` or premature pin release (`#1046`).
+    pub(crate) fn with_deferred_buffer_reaper(
+        mut self,
+        deferred_buffer_reaper: Arc<crate::resource::DeferredBufferReaper>,
+    ) -> Self {
+        self.deferred_buffer_reaper = Some(deferred_buffer_reaper);
         self
     }
 
@@ -1503,6 +1563,16 @@ impl UmaAutoImporter {
         if ranges.is_empty() {
             return 0;
         }
+        let active_reaper = self.deferred_buffer_reaper.clone().or_else(|| {
+            self.upload_tracker
+                .as_ref()
+                .map(|u| u.deferred_buffer_reaper())
+        });
+        // Reap any previously deferred evicted slabs whose recording epochs/tickets have now
+        // completed so `UpdatePageMappingsX` retry loops release pins promptly.
+        if let Some(ref reaper) = active_reaper {
+            let _ = reaper.reap_completed(&*self.host);
+        }
         let range_overlaps_any = |base: u64, size: u64| {
             let end_va = base.saturating_add(size);
             ranges
@@ -1566,14 +1636,92 @@ impl UmaAutoImporter {
         if evicted_count == 0 {
             return 0;
         }
-        let quiesced = if let Some(ref timeline) = self.device_timeline {
+        if let Some(ref timeline) = self.device_timeline {
+            // Capture `current_epoch()` strictly BEFORE `snapshot_tickets()` so any open or
+            // closed-unsubmitted command list referencing these slabs is either pinned in
+            // `active` or recorded in `in_flight` with its queue ticket (`#1046`).
+            let retire_epoch = timeline.current_epoch();
             let tickets = timeline.snapshot_tickets();
-            timeline
+            if timeline.is_epoch_active_pinned(retire_epoch) {
+                // An open or closed-unsubmitted command list may still reference these slab
+                // `BufferId`s: never call `host.destroy_buffer` or drop `slab.pin` synchronously!
+                // Retire through `DeferredBufferReaper` (retaining both the host handle and pin
+                // until the recording epoch finishes, so `UpdatePageMappingsX` observes
+                // `OverlappingPin` cleanly), or fail closed if no reaper is attached.
+                if let Some(reaper) = active_reaper {
+                    for slab in evicted_slabs {
+                        reaper.retire_or_drain_on_resource_drop(
+                            &*self.host,
+                            crate::resource::RetiredBuffer {
+                                buf_id: slab.buf_id,
+                                estimated_bytes: slab.size,
+                                pin: Some(slab.pin),
+                                range_guard: Some(slab.range_guard),
+                                guest_allocation: None,
+                                tickets: Vec::new(),
+                                retire_epoch: 0,
+                            },
+                        );
+                    }
+                    for backing in evicted_placed {
+                        reaper.retire_or_drain_on_resource_drop(
+                            &*self.host,
+                            crate::resource::RetiredBuffer {
+                                buf_id: backing.buf_id,
+                                estimated_bytes: backing.size,
+                                pin: Some(backing.pin),
+                                range_guard: Some(backing.range_guard),
+                                guest_allocation: None,
+                                tickets: Vec::new(),
+                                retire_epoch: 0,
+                            },
+                        );
+                    }
+                } else {
+                    for slab in evicted_slabs {
+                        std::mem::forget(slab.pin);
+                        std::mem::forget(slab.range_guard);
+                    }
+                    for backing in evicted_placed {
+                        std::mem::forget(backing.pin);
+                        std::mem::forget(backing.range_guard);
+                    }
+                }
+                return evicted_count;
+            }
+            let quiesced = timeline
                 .wait_tickets_bounded(&tickets, crate::resource::DEFAULT_TIMELINE_RECLAIM_TIMEOUT)
                 .is_ok()
-        } else {
-            self.host.wait_idle().is_ok()
-        };
+                && timeline
+                    .wait_epoch_submitted_bounded(
+                        retire_epoch,
+                        crate::resource::DEFAULT_TIMELINE_RECLAIM_TIMEOUT,
+                    )
+                    .is_ok();
+            if quiesced {
+                for slab in evicted_slabs {
+                    self.host.destroy_buffer(slab.buf_id);
+                    drop(slab.pin);
+                    drop(slab.range_guard);
+                }
+                for backing in evicted_placed {
+                    self.host.destroy_buffer(backing.buf_id);
+                    drop(backing.pin);
+                    drop(backing.range_guard);
+                }
+            } else {
+                for slab in evicted_slabs {
+                    std::mem::forget(slab.pin);
+                    std::mem::forget(slab.range_guard);
+                }
+                for backing in evicted_placed {
+                    std::mem::forget(backing.pin);
+                    std::mem::forget(backing.range_guard);
+                }
+            }
+            return evicted_count;
+        }
+        let quiesced = self.host.wait_idle().is_ok();
         if quiesced {
             for slab in evicted_slabs {
                 self.host.destroy_buffer(slab.buf_id);
@@ -2474,6 +2622,7 @@ impl UmaAutoImporter {
             drop(fb.resource_inner);
         }
         for slab in slabs {
+            self.buffer_addrs.remove_by_id(slab.buf_id);
             self.host.destroy_buffer(slab.buf_id);
             drop(slab.pin);
             drop(slab.range_guard);
@@ -2519,6 +2668,7 @@ impl Drop for UmaAutoImporter {
                     drop(fb.resource_inner);
                 }
                 for slab in state.slabs.drain(..) {
+                    self.buffer_addrs.remove_by_id(slab.buf_id);
                     self.host.destroy_buffer(slab.buf_id);
                     drop(slab.pin);
                     drop(slab.range_guard);

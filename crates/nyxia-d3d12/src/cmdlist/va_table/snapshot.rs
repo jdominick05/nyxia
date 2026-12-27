@@ -579,9 +579,14 @@ pub fn build_va_table_snapshot_with_overrides(
         } else {
             0
         };
-        // Match overrides by slab `BufferId` so EVERY guest VA alias of the shadowed slab
-        // redirects consistently to the shadow chunk BDA(s), not only the newest registration.
-        if let Some(ov) = shadow_overrides.and_then(|map| map.get(id)) {
+        // Match overrides strictly when `BufferId`, `(guest_base, slab_size)`, AND
+        // `slab_generation` (`RawBackingEntry::seq`) all match so recycled `BufferId`s or stale
+        // override snapshots can never misroute a different guest VA range or generation (`#1046`).
+        // `UpdatePageMappingsX` sparse aliases pointing at the shadowed slab still redirect via
+        // Pass 2 against `base_map`.
+        if let Some(ov) = shadow_overrides.and_then(|map| map.get(id)).filter(|ov| {
+            ov.slab_generation == *seq && ov.guest_base == *base && ov.slab_size == *size
+        }) {
             let multi_chunk = ov.chunks.len() > 1;
             let mut eff_total = 0u64;
             for (chunk_idx, &(chunk_off, chunk_len, shadow_bda)) in ov.chunks.iter().enumerate() {
