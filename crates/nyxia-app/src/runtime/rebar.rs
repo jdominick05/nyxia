@@ -162,6 +162,7 @@ impl RebarSlabTable {
     }
 
     /// Locate the live slab completely covering `[addr, addr + size)` in O(log N) time.
+    #[allow(dead_code)] // Wired into D3D12RuntimeContext in Slice 3 follow-up.
     #[must_use]
     pub fn lookup_by_guest_va(&self, addr: usize, size: usize) -> Option<RebarSlabInfo> {
         let end = addr.checked_add(size)?;
@@ -172,12 +173,14 @@ impl RebarSlabTable {
     }
 
     /// Number of currently live slabs in the table.
+    #[allow(dead_code)] // Wired into D3D12RuntimeContext in Slice 3 follow-up.
     #[must_use]
     pub fn len(&self) -> usize {
         self.slabs.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Whether the slab table contains no live slabs.
+    #[allow(dead_code)] // Wired into D3D12RuntimeContext in Slice 3 follow-up.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -328,6 +331,7 @@ impl RebarGpuHeapAllocator {
     }
 
     /// Attach an optional deferred timeline retirement hook (may be set once).
+    #[allow(dead_code)] // Wired into D3D12RuntimeContext in Slice 3 follow-up.
     pub fn set_retirement_hook(&self, hook: Arc<dyn DeferredRetirementHook>) -> bool {
         self.retirement_hook.set(hook).is_ok()
     }
@@ -339,12 +343,14 @@ impl RebarGpuHeapAllocator {
     }
 
     /// Shared live slab lookup table for downstream resource routing.
+    #[allow(dead_code)] // Wired into D3D12RuntimeContext in Slice 3 follow-up.
     #[must_use]
     pub fn slab_table(&self) -> &Arc<RebarSlabTable> {
         &self.slabs
     }
 
     /// Convenience lookup forwarding to [`RebarSlabTable::lookup_by_guest_va`].
+    #[allow(dead_code)] // Wired into D3D12RuntimeContext in Slice 3 follow-up.
     #[must_use]
     pub fn lookup_by_guest_va(&self, addr: usize, size: usize) -> Option<RebarSlabInfo> {
         self.slabs.lookup_by_guest_va(addr, size)
@@ -409,29 +415,31 @@ impl RebarGpuHeapAllocator {
         count
     }
 
-    /// Drain all pending-retire buffers after calling `host.wait_idle()`.
+    /// Drain all pending-retire buffers snapshotted before calling `host.wait_idle()`.
     ///
-    /// If `wait_idle()` fails (for example on device loss), buffers are intentionally left
+    /// Entries retired concurrently while `wait_idle()` is in flight remain queued for a
+    /// subsequent flush so they are never destroyed without a covering wait. If
+    /// `wait_idle()` fails (for example on device loss), the snapshotted batch is restored
     /// un-destroyed to guarantee zero use-after-free while returning `false`.
     pub fn flush_retired(&self) -> bool {
-        let has_pending = !self
-            .pending_retires
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-        if !has_pending {
-            return true;
-        }
-        if self.host.wait_idle().is_err() {
-            return false;
-        }
         let entries: Vec<PendingRetire> = {
             let mut guard = self
                 .pending_retires
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                return true;
+            }
             std::mem::take(&mut *guard)
         };
+        if self.host.wait_idle().is_err() {
+            let mut guard = self
+                .pending_retires
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.splice(0..0, entries);
+            return false;
+        }
         for entry in entries {
             self.destroy_retired_entry(entry);
         }
@@ -634,12 +642,15 @@ mod tests {
 
     use super::*;
 
+    type WaitIdleHook = Box<dyn FnOnce() + Send + Sync>;
+
     struct TestHost {
         inner: MockHost,
         base_va: AtomicU64,
         stride: u64,
         budget: Mutex<Option<MemoryBudgetUsage>>,
         fail_wait_idle: AtomicBool,
+        on_wait_idle: Mutex<Option<WaitIdleHook>>,
         destroyed: Mutex<Vec<BufferId>>,
     }
 
@@ -651,12 +662,24 @@ mod tests {
                 stride: 16 << 20,
                 budget: Mutex::new(None),
                 fail_wait_idle: AtomicBool::new(false),
+                on_wait_idle: Mutex::new(None),
                 destroyed: Mutex::new(Vec::new()),
             })
         }
 
         fn set_budget(&self, usage: Option<MemoryBudgetUsage>) {
             *self.budget.lock().unwrap_or_else(|e| e.into_inner()) = usage;
+        }
+
+        fn set_on_wait_idle(&self, hook: impl FnOnce() + Send + Sync + 'static) {
+            *self.on_wait_idle.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+        }
+
+        fn destroyed_ids(&self) -> Vec<BufferId> {
+            self.destroyed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         }
 
         fn destroyed_count(&self) -> usize {
@@ -978,6 +1001,14 @@ mod tests {
             self.inner.signal_fence(fence, value)
         }
         fn wait_idle(&self) -> GpuResult<()> {
+            let hook = self
+                .on_wait_idle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
             if self.fail_wait_idle.load(Ordering::Acquire) {
                 return Err(GpuError::DeviceLost);
             }
@@ -1244,5 +1275,65 @@ mod tests {
         assert_eq!(host2.destroyed_count(), 0);
         drop(alloc2);
         assert_eq!(host2.destroyed_count(), 0);
+    }
+
+    #[test]
+    fn flush_retired_snapshots_before_wait_idle_and_restores_on_failure() {
+        let host = TestHost::new(64 << 20, 0x5000_0000);
+        let hook = Arc::new(ManualRetirementHook {
+            current: AtomicU64::new(10),
+            completed: AtomicU64::new(0),
+        });
+        let alloc = RebarGpuHeapAllocator::new(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            RebarConfig {
+                enabled: true,
+                budget_bytes: 32 << 20,
+                min_slab_bytes: 1 << 20,
+                min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+            },
+        )
+        .unwrap();
+        // Keep `retire()` strictly queued so `flush_retired()` controls wait/destroy boundaries.
+        assert!(alloc.set_retirement_hook(Arc::clone(&hook) as Arc<dyn DeferredRetirementHook>));
+
+        let s1 = alloc.try_alloc(2 << 20, ALLOCATION_GRANULARITY).unwrap();
+        let s2 = alloc.try_alloc(2 << 20, ALLOCATION_GRANULARITY).unwrap();
+        let id1 = unpack_buffer_id(s1.token);
+        let id2 = unpack_buffer_id(s2.token);
+
+        alloc.retire(s1);
+        let alloc_during_wait = Arc::clone(&alloc);
+        host.set_on_wait_idle(move || {
+            alloc_during_wait.retire(s2);
+        });
+
+        // In-progress flush must destroy only `s1`, leaving `s2` queued for a covering wait.
+        assert!(alloc.flush_retired());
+        assert_eq!(alloc.stats().destroyed, 1);
+        assert_eq!(host.destroyed_ids(), vec![id1]);
+        assert_eq!(alloc.stats().live_bytes, 2 << 20);
+
+        // Subsequent flush covers and destroys `s2`.
+        assert!(alloc.flush_retired());
+        assert_eq!(alloc.stats().destroyed, 2);
+        assert_eq!(host.destroyed_ids(), vec![id1, id2]);
+        assert_eq!(alloc.stats().live_bytes, 0);
+
+        // Failed wait_idle restores the snapshotted batch without destroying it.
+        let s3 = alloc.try_alloc(2 << 20, ALLOCATION_GRANULARITY).unwrap();
+        let id3 = unpack_buffer_id(s3.token);
+        alloc.retire(s3);
+        host.fail_wait_idle.store(true, Ordering::Release);
+        assert!(!alloc.flush_retired());
+        assert_eq!(alloc.stats().destroyed, 2);
+        assert_eq!(alloc.stats().live_bytes, 2 << 20);
+
+        // Retrying after recovery destroys the restored batch.
+        host.fail_wait_idle.store(false, Ordering::Release);
+        assert!(alloc.flush_retired());
+        assert_eq!(alloc.stats().destroyed, 3);
+        assert_eq!(host.destroyed_ids(), vec![id1, id2, id3]);
+        assert_eq!(alloc.stats().live_bytes, 0);
     }
 }

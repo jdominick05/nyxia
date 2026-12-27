@@ -413,6 +413,49 @@ fn mem_graphics_routes_to_gpu_heap_while_mem_physical_stays_physical() {
     assert_eq!(phys_info.origin, VirtualAllocationOrigin::MemPhysical);
 
     assert!(kernel.virtual_free(phys, 0, MEM_RELEASE));
+
+    // MEM_GRAPHICS | MEM_PHYSICAL | MEM_RESERVE | MEM_COMMIT must never route to ExternalGpuHeap.
+    // SAFETY: test passes valid arguments inside active KernelContext.
+    let phys_commit = unsafe {
+        xmem_valloc(
+            std::ptr::null_mut(),
+            size,
+            MEM_GRAPHICS | MEM_PHYSICAL | MEM_RESERVE | MEM_COMMIT,
+            0,
+            PAGE_READWRITE,
+        )
+    } as usize;
+    assert_ne!(phys_commit, 0);
+    let phys_commit_info = kernel.query_virtual_allocation(phys_commit).unwrap();
+    assert!(!phys_commit_info.is_gpu_coherent);
+    assert_ne!(
+        phys_commit_info.origin,
+        VirtualAllocationOrigin::XMemGraphics
+    );
+    assert!(kernel.virtual_free(phys_commit, 0, MEM_RELEASE));
+
+    // Reserve-only MEM_GRAPHICS (no MEM_COMMIT) stays on OS virtual memory so VirtualQuery
+    // reports MEM_RESERVE accurately until MEM_COMMIT.
+    // SAFETY: test passes valid arguments inside active KernelContext.
+    let gfx_reserve = unsafe {
+        xmem_valloc(
+            std::ptr::null_mut(),
+            size,
+            MEM_GRAPHICS | MEM_RESERVE,
+            0,
+            PAGE_READWRITE,
+        )
+    } as usize;
+    assert_ne!(gfx_reserve, 0);
+    let gfx_reserve_info = kernel.query_virtual_allocation(gfx_reserve).unwrap();
+    assert!(!gfx_reserve_info.is_gpu_coherent);
+    assert!(!gfx_reserve_info.committed);
+    assert_eq!(
+        gfx_reserve_info.origin,
+        VirtualAllocationOrigin::XMemVirtualAlloc
+    );
+    assert!(kernel.virtual_free(gfx_reserve, 0, MEM_RELEASE));
+
     // Dropping KernelContext retires the still-live `gfx` slab exactly once.
     drop(_guard);
     drop(kernel);

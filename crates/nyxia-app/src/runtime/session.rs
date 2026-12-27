@@ -885,7 +885,6 @@ where
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .gpu_initialized = true;
-    let raw_host_for_rebar = Arc::clone(&raw_host);
     let session_host = Arc::new(SessionHostGpu::new(raw_host));
     // Populate shared cache savers BEFORE publishing `session_host_slot` so any `stop()` that
     // observes the host also observes both savers and the feedback callback.
@@ -1024,7 +1023,9 @@ where
         }
     };
     *kernel_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&kernel));
-    rebar_stats_guard.0 = super::rebar::maybe_install_rebar_allocator(&raw_host_for_rebar, &kernel);
+    let session_host_for_rebar: Arc<dyn HostGpu> = Arc::clone(&session_host) as Arc<dyn HostGpu>;
+    rebar_stats_guard.0 =
+        super::rebar::maybe_install_rebar_allocator(&session_host_for_rebar, &kernel);
     struct KernelFaultSnapshotGuard {
         kernel: Weak<KernelContext>,
         slot: Arc<Mutex<Option<Weak<KernelContext>>>>,

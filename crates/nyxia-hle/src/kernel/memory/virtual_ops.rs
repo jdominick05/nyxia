@@ -39,11 +39,12 @@ impl KernelContext {
     /// Attempt to satisfy a `MEM_GRAPHICS` virtual allocation from the installed
     /// [`GuestGpuHeapAllocator`].
     ///
-    /// Only activates when `requested_addr == 0`, an allocator is installed, and the returned
-    /// slab fits strictly within the 40-bit guest VA ceiling (`base + size <= 1 << 40`), is
-    /// 64 KiB-aligned, covers the aligned request size, and does not overlap any existing
-    /// allocation. Invalid or over-ceiling slabs are retired immediately and `None` is returned
-    /// so the caller can fall back cleanly to OS virtual memory.
+    /// Only activates when `requested_addr == 0`, `MEM_COMMIT` is set, `MEM_PHYSICAL` is not
+    /// set, an allocator is installed, and the returned slab fits strictly within the 40-bit
+    /// guest VA ceiling (`base + size <= 1 << 40`), is 64 KiB-aligned, covers the aligned
+    /// request size, and does not overlap any existing allocation. Invalid or over-ceiling
+    /// slabs are retired immediately and `None` is returned so the caller can fall back cleanly
+    /// to OS virtual memory.
     pub fn virtual_alloc_graphics(
         &self,
         requested_addr: usize,
@@ -51,13 +52,11 @@ impl KernelContext {
         allocation_type: u32,
         protect: u32,
     ) -> Option<usize> {
-        if requested_addr != 0 || size == 0 {
+        if requested_addr != 0 || size == 0 || (allocation_type & MEM_PHYSICAL) != 0 {
             return None;
         }
         let _ = win32_to_memory_protection(protect)?;
-        let wants_reserve = (allocation_type & MEM_RESERVE) != 0;
-        let wants_commit = (allocation_type & MEM_COMMIT) != 0;
-        if !wants_reserve && !wants_commit {
+        if (allocation_type & MEM_COMMIT) == 0 {
             return None;
         }
         let allocator = self.gpu_heap_allocator.get()?;
