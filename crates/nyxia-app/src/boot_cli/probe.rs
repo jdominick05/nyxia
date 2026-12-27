@@ -10,7 +10,8 @@ use crate::boot_summary::{
     BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, FssmShaderCompilationSummary,
     GpuRuntimeKind, HostResourcesSummary, PhaseTimersSummary, PipelineCacheSummary,
     ShaderCacheSummary, TimeToFirst3dSummary, TimeToFirst3dTracker, VkPipelineFeedbackSummary,
-    emit_wave67_telemetry_stderr, render_boot_probe_stdout, write_summary_json,
+    emit_wave67_telemetry_stderr, format_rebar_d3d12_stderr_line, render_boot_probe_stdout,
+    write_summary_json,
 };
 #[cfg(windows)]
 use crate::pipeline_cache::current_exe_amd_pipeline_cache_warning;
@@ -368,6 +369,15 @@ fn run_boot_probe_with_facts_and_dump_inner(
         finalized: false,
     };
 
+    let mut rebar_telemetry_guard = super::summary::RebarTelemetryDeltaGuard {
+        before: capture_telemetry.then(nyxia_d3d12::trace::snapshot_global_d3d12_telemetry_summary),
+        allocator: None,
+        out_alloc: &mut wave67_outcomes.rebar_allocator,
+        out_d3d12: &mut wave67_outcomes.rebar_d3d12,
+        out_origins: &mut wave67_outcomes.shadow_slabs_by_origin,
+        finalized: false,
+    };
+
     let mut gpu_note = String::new();
     let (
         d3d_ctx,
@@ -377,6 +387,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         shader_cache_saver,
         usage_saver,
         renderdoc_target_guard,
+        rebar_allocator,
     ): (
         Option<Arc<D3D12RuntimeContext>>,
         Option<Arc<SessionHostGpu>>,
@@ -385,14 +396,18 @@ fn run_boot_probe_with_facts_and_dump_inner(
         Option<ShaderCacheSaver>,
         Option<UsageJournalSaver>,
         Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
+        Option<Arc<crate::runtime::RebarGpuHeapAllocator>>,
     ) = if matches!(stage, BootStage::Init | BootStage::Entry) {
         nyxia_d3d12::init_renderdoc_capture_hook();
         nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk_slice);
         #[cfg(test)]
         if let Some(mock_host) = injected_host {
             let frame_sink = injected_frame_sink.unwrap_or_else(|| Arc::new(FrameSink::new()));
-            let (runtime_ctx, session_host, adapter_name) =
+            let (runtime_ctx, session_host, adapter_name, rebar_alloc) =
                 build_runtime_with_session_host(&ctx, mock_host, frame_sink);
+            if let Some(alloc) = rebar_alloc.as_ref() {
+                crate::runtime::install_rebar_context_wiring(&runtime_ctx, alloc);
+            }
             gpu_note = format!("GPU Runtime: Vulkan 1.3 ({adapter_name})\n");
             gpu_runtime = GpuRuntimeKind::Vulkan13;
             (
@@ -403,6 +418,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                 None,
                 None,
                 None,
+                rebar_alloc,
             )
         } else {
             let explicit_gpu = device.is_some() || validation;
@@ -419,6 +435,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         init.shader_cache_saver,
                         init.usage_saver,
                         init.renderdoc_target_guard,
+                        init.rebar_allocator,
                     )
                 }
                 Err(err) if explicit_gpu => return Err(err),
@@ -426,7 +443,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
                     gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
-                    (None, None, None, None, None, None, None)
+                    (None, None, None, None, None, None, None, None)
                 }
             }
         }
@@ -446,6 +463,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         init.shader_cache_saver,
                         init.usage_saver,
                         init.renderdoc_target_guard,
+                        init.rebar_allocator,
                     )
                 }
                 Err(err) if explicit_gpu => return Err(err),
@@ -453,13 +471,14 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
                     gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
-                    (None, None, None, None, None, None, None)
+                    (None, None, None, None, None, None, None, None)
                 }
             }
         }
     } else {
-        (None, None, None, None, None, None, None)
+        (None, None, None, None, None, None, None, None)
     };
+    rebar_telemetry_guard.allocator = rebar_allocator;
     let shader_cache_slot: Arc<std::sync::Mutex<Option<ShaderCacheSummary>>> =
         Arc::new(std::sync::Mutex::new(None));
     let session_host_for_stats = session_host.clone();
@@ -1179,6 +1198,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let bvh_traversal_validate = bvh_traversal_validate_guard.finalize();
     let time_to_first_3d = timeline_guard.finalize();
     let frame_time_stats = frame_time_guard.finalize();
+    rebar_telemetry_guard.finalize();
     if let Some(summary) = shader_cache_slot
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1355,6 +1375,9 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 bvh_validation: facts.bvh_validation,
                 bvh_traversal_validate: facts.bvh_traversal_validate,
                 frame_time_stats: facts.frame_time_stats,
+                rebar_allocator: wave67_outcomes.rebar_allocator,
+                rebar_d3d12: wave67_outcomes.rebar_d3d12,
+                shadow_slabs_by_origin: wave67_outcomes.shadow_slabs_by_origin,
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
@@ -1363,6 +1386,12 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 &wave67_outcomes.stderr,
                 opts.d3d12_trace_enabled,
                 opts.trace_hle,
+            );
+            emit_rebar_telemetry_stderr(
+                summary.rebar_allocator,
+                summary.rebar_d3d12,
+                summary.shadow_slabs_by_origin,
+                opts.d3d12_trace_enabled,
             );
             emit_pipeline_cache_zero_hit_warning(
                 summary.pipeline_cache.as_ref(),
@@ -1442,6 +1471,9 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.bvh_validation = bvh_validation_outcome;
             summary.bvh_traversal_validate = bvh_traversal_validate_outcome;
             summary.frame_time_stats = frame_time_stats_outcome;
+            summary.rebar_allocator = wave67_outcomes.rebar_allocator;
+            summary.rebar_d3d12 = wave67_outcomes.rebar_d3d12;
+            summary.shadow_slabs_by_origin = wave67_outcomes.shadow_slabs_by_origin;
             let mut err = err;
             if let Some(dump_err) = &dump_outcome.error {
                 err = err.context(format!("non-fatal --dump-first-frame error: {dump_err}"));
@@ -1475,6 +1507,12 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 opts.d3d12_trace_enabled,
                 opts.trace_hle,
             );
+            emit_rebar_telemetry_stderr(
+                summary.rebar_allocator,
+                summary.rebar_d3d12,
+                summary.shadow_slabs_by_origin,
+                opts.d3d12_trace_enabled,
+            );
             emit_pipeline_cache_zero_hit_warning(
                 summary.pipeline_cache.as_ref(),
                 summary.vk_pipeline_feedback.as_ref(),
@@ -1489,6 +1527,42 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             }
             Err(err)
         }
+    }
+}
+
+fn emit_rebar_telemetry_stderr(
+    rebar_allocator: Option<crate::boot_summary::RebarAllocatorSummary>,
+    rebar_d3d12: Option<crate::boot_summary::RebarD3d12Summary>,
+    shadow_slabs_by_origin: Option<crate::boot_summary::ShadowSlabsByOriginSummary>,
+    d3d12_trace_enabled: bool,
+) {
+    let rebar_enabled = rebar_allocator.is_some_and(|a| a.enabled);
+    let has_shadow_slabs = shadow_slabs_by_origin.is_some_and(|o| o.total_count() > 0);
+    if !(rebar_enabled || has_shadow_slabs || d3d12_trace_enabled) {
+        return;
+    }
+    if let Some(a) = rebar_allocator {
+        eprintln!(
+            "[nyxia-rebar] enabled={} budget_mib={} allocs={} bytes_mib={} peak_mib={} retires={} destroyed={} fallbacks(budget={},headroom={},va_ceiling={},small={},driver={})",
+            a.enabled,
+            a.budget_bytes >> 20,
+            a.allocs,
+            a.bytes_allocated >> 20,
+            a.peak_bytes >> 20,
+            a.retires,
+            a.destroyed,
+            a.fallbacks_budget,
+            a.fallbacks_headroom,
+            a.fallbacks_va_ceiling,
+            a.fallbacks_small,
+            a.fallbacks_driver,
+        );
+    }
+    if let Some(d) = rebar_d3d12 {
+        eprintln!("{}", format_rebar_d3d12_stderr_line(d));
+    }
+    if let Some(o) = shadow_slabs_by_origin {
+        eprintln!("{}", o.format_stderr_line());
     }
 }
 
@@ -1629,10 +1703,15 @@ fn build_runtime_with_session_host(
     kernel: &Arc<KernelContext>,
     raw_host: Arc<dyn HostGpu>,
     frame_sink: Arc<FrameSink>,
-) -> (Arc<D3D12RuntimeContext>, Arc<SessionHostGpu>, String) {
+) -> (
+    Arc<D3D12RuntimeContext>,
+    Arc<SessionHostGpu>,
+    String,
+    Option<Arc<crate::runtime::RebarGpuHeapAllocator>>,
+) {
     let session_host = Arc::new(SessionHostGpu::new(raw_host));
     let session_host_for_rebar: Arc<dyn HostGpu> = Arc::clone(&session_host) as Arc<dyn HostGpu>;
-    let _rebar_allocator =
+    let rebar_allocator =
         crate::runtime::maybe_install_rebar_allocator(&session_host_for_rebar, kernel);
     let adapter_name = session_host.adapter_info().name.clone();
     let kernel_for_events = Arc::clone(kernel);
@@ -1645,7 +1724,7 @@ fn build_runtime_with_session_host(
         Some(event_signaler),
         kernel,
     );
-    (d3d_ctx, session_host, adapter_name)
+    (d3d_ctx, session_host, adapter_name, rebar_allocator)
 }
 
 struct InitializedD3d12Runtime {
@@ -1658,6 +1737,7 @@ struct InitializedD3d12Runtime {
     shader_cache_saver: Option<ShaderCacheSaver>,
     usage_saver: Option<UsageJournalSaver>,
     renderdoc_target_guard: Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
+    rebar_allocator: Option<Arc<crate::runtime::RebarGpuHeapAllocator>>,
 }
 
 fn init_d3d12_runtime(
@@ -1774,7 +1854,7 @@ fn init_d3d12_runtime(
     });
     let (host, vk_host, mut pipeline_cache_saver, pipeline_cache_summary, renderdoc_target_guard) =
         host_res?;
-    let (mut context, session_host, adapter_name) =
+    let (mut context, session_host, adapter_name, rebar_allocator) =
         build_runtime_with_session_host(kernel, host, Arc::new(FrameSink::new()));
     if let Some(saver) = pipeline_cache_saver.as_mut() {
         saver.set_pipeline_creations(session_host.pipeline_creations_counter());
@@ -1796,6 +1876,9 @@ fn init_d3d12_runtime(
         }
         _ => None,
     };
+    if let Some(alloc) = rebar_allocator.as_ref() {
+        crate::runtime::install_rebar_context_wiring(&context, alloc);
+    }
     Ok(InitializedD3d12Runtime {
         context,
         session_host,
@@ -1806,5 +1889,6 @@ fn init_d3d12_runtime(
         shader_cache_saver,
         usage_saver,
         renderdoc_target_guard,
+        rebar_allocator,
     })
 }

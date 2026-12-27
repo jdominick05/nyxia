@@ -899,6 +899,9 @@ fn wave67_telemetry_json_roundtrip_includes_all_fields_and_seven_execute_indirec
         bvh_validation: None,
         bvh_traversal_validate: None,
         frame_time_stats: None,
+        rebar_allocator: None,
+        rebar_d3d12: None,
+        shadow_slabs_by_origin: None,
     };
 
     let json = serde_json::to_string_pretty(&summary).expect("serialize summary");

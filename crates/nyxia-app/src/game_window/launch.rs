@@ -245,6 +245,9 @@ pub(crate) fn build_launch_probe_summary(
         bvh_validation: rt_diagnostics.bvh_validation,
         bvh_traversal_validate: rt_diagnostics.bvh_traversal_validate,
         frame_time_stats,
+        rebar_allocator: None,
+        rebar_d3d12: None,
+        shadow_slabs_by_origin: None,
     }
 }
 

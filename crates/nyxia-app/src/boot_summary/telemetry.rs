@@ -713,3 +713,178 @@ impl BvhTelemetrySummary {
         }
     }
 }
+
+/// Privacy-safe snapshot of [`crate::runtime::RebarGpuHeapAllocator`] counters (`#1078`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RebarAllocatorSummary {
+    pub(crate) enabled: bool,
+    pub(crate) budget_bytes: u64,
+    pub(crate) allocs: u64,
+    pub(crate) bytes_allocated: u64,
+    pub(crate) peak_bytes: u64,
+    pub(crate) fallbacks_budget: u64,
+    pub(crate) fallbacks_headroom: u64,
+    pub(crate) fallbacks_va_ceiling: u64,
+    pub(crate) fallbacks_small: u64,
+    pub(crate) fallbacks_driver: u64,
+    pub(crate) retires: u64,
+    pub(crate) destroyed: u64,
+}
+
+impl RebarAllocatorSummary {
+    /// Disabled summary emitted when `NYXIA_REBAR_ALLOC` is off or unsupported.
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            budget_bytes: 0,
+            allocs: 0,
+            bytes_allocated: 0,
+            peak_bytes: 0,
+            fallbacks_budget: 0,
+            fallbacks_headroom: 0,
+            fallbacks_va_ceiling: 0,
+            fallbacks_small: 0,
+            fallbacks_driver: 0,
+            retires: 0,
+            destroyed: 0,
+        }
+    }
+
+    /// Snapshot an active allocator.
+    pub(crate) fn from_allocator(alloc: &crate::runtime::RebarGpuHeapAllocator) -> Self {
+        let s = alloc.stats();
+        Self {
+            enabled: true,
+            budget_bytes: alloc.effective_budget_bytes(),
+            allocs: s.allocs,
+            bytes_allocated: s.bytes_allocated,
+            peak_bytes: s.peak_bytes,
+            fallbacks_budget: s.fallbacks_budget,
+            fallbacks_headroom: s.fallbacks_headroom,
+            fallbacks_va_ceiling: s.fallbacks_va_ceiling,
+            fallbacks_small: s.fallbacks_small,
+            fallbacks_driver: s.fallbacks_driver,
+            retires: s.retires,
+            destroyed: s.destroyed,
+        }
+    }
+}
+
+/// Privacy-safe snapshot of D3D12 ReBAR direct-aliasing and bypass counters (`#1078`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RebarD3d12Summary {
+    pub(crate) uma_direct_hits: u64,
+    pub(crate) placed_alias_hits: u64,
+    pub(crate) shadow_bypasses: u64,
+    pub(crate) slabs_registered: u64,
+    pub(crate) bytes_registered: u64,
+}
+
+impl RebarD3d12Summary {
+    /// Component-wise saturating difference between `after` and `before`.
+    pub(crate) const fn delta(
+        after: nyxia_d3d12::trace::RebarTelemetrySnapshot,
+        before: nyxia_d3d12::trace::RebarTelemetrySnapshot,
+    ) -> Self {
+        Self {
+            uma_direct_hits: after
+                .rebar_uma_direct_hits
+                .saturating_sub(before.rebar_uma_direct_hits),
+            placed_alias_hits: after
+                .rebar_placed_alias_hits
+                .saturating_sub(before.rebar_placed_alias_hits),
+            shadow_bypasses: after
+                .rebar_shadow_bypasses
+                .saturating_sub(before.rebar_shadow_bypasses),
+            slabs_registered: after
+                .rebar_slabs_registered
+                .saturating_sub(before.rebar_slabs_registered),
+            bytes_registered: after
+                .rebar_bytes_registered
+                .saturating_sub(before.rebar_bytes_registered),
+        }
+    }
+}
+
+/// Shadow slab count and cumulative byte count for one allocation origin bucket (`#1078`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ShadowOriginBucketSummary {
+    pub(crate) count: u64,
+    pub(crate) bytes: u64,
+}
+
+impl ShadowOriginBucketSummary {
+    const fn from_bucket(b: nyxia_d3d12::trace::ShadowOriginBucket) -> Self {
+        Self {
+            count: b.count,
+            bytes: b.bytes,
+        }
+    }
+}
+
+/// Privacy-safe breakdown of `ShadowArena` slab creations by guest allocator origin (`#1078`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ShadowSlabsByOriginSummary {
+    pub(crate) xmem_graphics: ShadowOriginBucketSummary,
+    pub(crate) xmem_virtual_alloc: ShadowOriginBucketSummary,
+    pub(crate) virtual_alloc: ShadowOriginBucketSummary,
+    pub(crate) xmem_alloc_default: ShadowOriginBucketSummary,
+    pub(crate) mem_physical: ShadowOriginBucketSummary,
+    pub(crate) unknown: ShadowOriginBucketSummary,
+}
+
+impl ShadowSlabsByOriginSummary {
+    /// Convert a [`nyxia_d3d12::trace::ShadowSlabOriginSnapshot`] into a JSON summary.
+    pub(crate) const fn from_snapshot(snap: nyxia_d3d12::trace::ShadowSlabOriginSnapshot) -> Self {
+        Self {
+            xmem_graphics: ShadowOriginBucketSummary::from_bucket(snap.xmem_graphics),
+            xmem_virtual_alloc: ShadowOriginBucketSummary::from_bucket(snap.xmem_virtual_alloc),
+            virtual_alloc: ShadowOriginBucketSummary::from_bucket(snap.virtual_alloc),
+            xmem_alloc_default: ShadowOriginBucketSummary::from_bucket(snap.xmem_alloc_default),
+            mem_physical: ShadowOriginBucketSummary::from_bucket(snap.mem_physical),
+            unknown: ShadowOriginBucketSummary::from_bucket(snap.unknown),
+        }
+    }
+
+    /// Total shadow slabs across all origin buckets.
+    pub(crate) const fn total_count(self) -> u64 {
+        self.xmem_graphics
+            .count
+            .saturating_add(self.xmem_virtual_alloc.count)
+            .saturating_add(self.virtual_alloc.count)
+            .saturating_add(self.xmem_alloc_default.count)
+            .saturating_add(self.mem_physical.count)
+            .saturating_add(self.unknown.count)
+    }
+
+    /// Format a single-line privacy-safe diagnostic summary for `stderr`.
+    pub(crate) fn format_stderr_line(self) -> String {
+        format!(
+            "[nyxia-d3d12] shadow_slabs_by_origin: xmem_graphics=({},{}MiB) xmem_virtual_alloc=({},{}MiB) virtual_alloc=({},{}MiB) xmem_alloc_default=({},{}MiB) mem_physical=({},{}MiB) unknown=({},{}MiB)",
+            self.xmem_graphics.count,
+            self.xmem_graphics.bytes >> 20,
+            self.xmem_virtual_alloc.count,
+            self.xmem_virtual_alloc.bytes >> 20,
+            self.virtual_alloc.count,
+            self.virtual_alloc.bytes >> 20,
+            self.xmem_alloc_default.count,
+            self.xmem_alloc_default.bytes >> 20,
+            self.mem_physical.count,
+            self.mem_physical.bytes >> 20,
+            self.unknown.count,
+            self.unknown.bytes >> 20,
+        )
+    }
+}
+
+/// Format a concise `stderr` summary for ReBAR D3D12 counters (`#1078`).
+pub(crate) fn format_rebar_d3d12_stderr_line(s: RebarD3d12Summary) -> String {
+    format!(
+        "[nyxia-d3d12] rebar_d3d12: uma_direct_hits={} placed_alias_hits={} shadow_bypasses={} slabs_registered={} bytes_mib={}",
+        s.uma_direct_hits,
+        s.placed_alias_hits,
+        s.shadow_bypasses,
+        s.slabs_registered,
+        s.bytes_registered >> 20,
+    )
+}

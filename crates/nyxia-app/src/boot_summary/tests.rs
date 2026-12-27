@@ -65,6 +65,9 @@ fn sample_summary(
         bvh_validation: None,
         bvh_traversal_validate: None,
         frame_time_stats: None,
+        rebar_allocator: None,
+        rebar_d3d12: None,
+        shadow_slabs_by_origin: None,
     }
 }
 
@@ -2340,4 +2343,104 @@ fn bvh_validation_summary_json_roundtrip_and_legacy_decode() {
     let roundtrip: BootProbeSummary =
         serde_json::from_str(&pop_json).expect("round-trip bvh_validation");
     assert_eq!(roundtrip, populated);
+}
+
+#[test]
+fn rebar_and_shadow_origin_summaries_serialize_with_exact_keys() {
+    let mut summary = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(0),
+        Some("app.exe"),
+    );
+    summary.rebar_allocator = Some(RebarAllocatorSummary {
+        enabled: true,
+        budget_bytes: 4096 << 20,
+        allocs: 3,
+        bytes_allocated: 6 << 20,
+        peak_bytes: 4 << 20,
+        fallbacks_budget: 1,
+        fallbacks_headroom: 2,
+        fallbacks_va_ceiling: 3,
+        fallbacks_small: 4,
+        fallbacks_driver: 5,
+        retires: 1,
+        destroyed: 0,
+    });
+    summary.rebar_d3d12 = Some(RebarD3d12Summary {
+        uma_direct_hits: 7,
+        placed_alias_hits: 2,
+        shadow_bypasses: 9,
+        slabs_registered: 3,
+        bytes_registered: 6 << 20,
+    });
+    summary.shadow_slabs_by_origin = Some(ShadowSlabsByOriginSummary {
+        xmem_graphics: ShadowOriginBucketSummary {
+            count: 1,
+            bytes: 1 << 20,
+        },
+        xmem_virtual_alloc: ShadowOriginBucketSummary {
+            count: 2,
+            bytes: 2 << 20,
+        },
+        virtual_alloc: ShadowOriginBucketSummary {
+            count: 3,
+            bytes: 3 << 20,
+        },
+        xmem_alloc_default: ShadowOriginBucketSummary {
+            count: 4,
+            bytes: 4 << 20,
+        },
+        mem_physical: ShadowOriginBucketSummary {
+            count: 5,
+            bytes: 5 << 20,
+        },
+        unknown: ShadowOriginBucketSummary {
+            count: 6,
+            bytes: 6 << 20,
+        },
+    });
+    let json = render_boot_summary_json(&summary).expect("serialize rebar telemetry");
+    let value: serde_json::Value = serde_json::from_str(&json).expect("parse rebar telemetry");
+    assert_eq!(
+        sorted_object_keys(&value["rebar_allocator"]),
+        vec![
+            "allocs",
+            "budget_bytes",
+            "bytes_allocated",
+            "destroyed",
+            "enabled",
+            "fallbacks_budget",
+            "fallbacks_driver",
+            "fallbacks_headroom",
+            "fallbacks_small",
+            "fallbacks_va_ceiling",
+            "peak_bytes",
+            "retires",
+        ]
+    );
+    assert_eq!(
+        sorted_object_keys(&value["rebar_d3d12"]),
+        vec![
+            "bytes_registered",
+            "placed_alias_hits",
+            "shadow_bypasses",
+            "slabs_registered",
+            "uma_direct_hits",
+        ]
+    );
+    assert_eq!(
+        sorted_object_keys(&value["shadow_slabs_by_origin"]),
+        vec![
+            "mem_physical",
+            "unknown",
+            "virtual_alloc",
+            "xmem_alloc_default",
+            "xmem_graphics",
+            "xmem_virtual_alloc",
+        ]
+    );
+    let roundtrip: BootProbeSummary =
+        serde_json::from_str(&json).expect("round-trip rebar telemetry");
+    assert_eq!(roundtrip, summary);
 }

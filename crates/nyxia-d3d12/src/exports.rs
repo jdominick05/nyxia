@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use gantry_host_api::HostGpu;
 
@@ -345,6 +345,12 @@ impl GuestAllocationOrigin {
 pub type GuestAllocationOriginQueryCallback =
     Arc<dyn Fn(usize) -> Option<GuestAllocationOrigin> + Send + Sync>;
 
+struct DeviceRebarRetireTarget {
+    buffer_addrs: Weak<crate::cmdlist::BufferAddressRegistry>,
+    deferred_buffer_reaper: Weak<crate::resource::DeferredBufferReaper>,
+    host: Weak<dyn HostGpu>,
+}
+
 /// Active D3D12/DXGI runtime state bound during guest PE32+ execution.
 pub struct D3D12RuntimeContext {
     /// Host GPU backend (`VkHost` or `MockHost`).
@@ -377,6 +383,9 @@ pub struct D3D12RuntimeContext {
     rebar_resolver: RwLock<Option<RebarBackingResolver>>,
     /// Optional guest allocation-origin query for `ShadowArena` slab diagnostics (`#1075`).
     allocation_origin_query: RwLock<Option<GuestAllocationOriginQueryCallback>>,
+    /// Weak handles to live devices created from this context for zero-UAF timeline-deferred
+    /// retirement of allocator-owned ReBAR slab buffers (`#1078`).
+    live_rebar_targets: Arc<Mutex<Vec<DeviceRebarRetireTarget>>>,
 }
 
 thread_local! {
@@ -426,6 +435,7 @@ impl D3D12RuntimeContext {
             usage_journal: None,
             rebar_resolver: RwLock::new(None),
             allocation_origin_query: RwLock::new(None),
+            live_rebar_targets: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -469,6 +479,7 @@ impl D3D12RuntimeContext {
             usage_journal: self.usage_journal.clone(),
             rebar_resolver: RwLock::new(Some(resolver)),
             allocation_origin_query: RwLock::new(self.allocation_origin_query()),
+            live_rebar_targets: Arc::clone(&self.live_rebar_targets),
         })
     }
 
@@ -516,6 +527,7 @@ impl D3D12RuntimeContext {
             usage_journal: self.usage_journal.clone(),
             rebar_resolver: RwLock::new(self.rebar_resolver()),
             allocation_origin_query: RwLock::new(Some(query)),
+            live_rebar_targets: Arc::clone(&self.live_rebar_targets),
         })
     }
 
@@ -542,6 +554,7 @@ impl D3D12RuntimeContext {
             usage_journal: self.usage_journal.clone(),
             rebar_resolver: RwLock::new(self.rebar_resolver()),
             allocation_origin_query: RwLock::new(self.allocation_origin_query()),
+            live_rebar_targets: Arc::clone(&self.live_rebar_targets),
         })
     }
 
@@ -567,6 +580,7 @@ impl D3D12RuntimeContext {
             usage_journal: self.usage_journal.clone(),
             rebar_resolver: RwLock::new(self.rebar_resolver()),
             allocation_origin_query: RwLock::new(self.allocation_origin_query()),
+            live_rebar_targets: Arc::clone(&self.live_rebar_targets),
         })
     }
 
@@ -593,6 +607,7 @@ impl D3D12RuntimeContext {
             usage_journal: self.usage_journal.clone(),
             rebar_resolver: RwLock::new(self.rebar_resolver()),
             allocation_origin_query: RwLock::new(self.allocation_origin_query()),
+            live_rebar_targets: Arc::clone(&self.live_rebar_targets),
         })
     }
 
@@ -619,6 +634,7 @@ impl D3D12RuntimeContext {
             usage_journal: self.usage_journal.clone(),
             rebar_resolver: RwLock::new(self.rebar_resolver()),
             allocation_origin_query: RwLock::new(self.allocation_origin_query()),
+            live_rebar_targets: Arc::clone(&self.live_rebar_targets),
         })
     }
 
@@ -645,6 +661,7 @@ impl D3D12RuntimeContext {
             usage_journal: self.usage_journal.clone(),
             rebar_resolver: RwLock::new(self.rebar_resolver()),
             allocation_origin_query: RwLock::new(self.allocation_origin_query()),
+            live_rebar_targets: Arc::clone(&self.live_rebar_targets),
         })
     }
 
@@ -668,6 +685,7 @@ impl D3D12RuntimeContext {
             usage_journal: self.usage_journal.clone(),
             rebar_resolver: RwLock::new(self.rebar_resolver()),
             allocation_origin_query: RwLock::new(self.allocation_origin_query()),
+            live_rebar_targets: Arc::clone(&self.live_rebar_targets),
         })
     }
 
@@ -693,6 +711,7 @@ impl D3D12RuntimeContext {
             usage_journal: self.usage_journal.clone(),
             rebar_resolver: RwLock::new(self.rebar_resolver()),
             allocation_origin_query: RwLock::new(self.allocation_origin_query()),
+            live_rebar_targets: Arc::clone(&self.live_rebar_targets),
         })
     }
 
@@ -719,6 +738,7 @@ impl D3D12RuntimeContext {
             usage_journal: self.usage_journal.clone(),
             rebar_resolver: RwLock::new(self.rebar_resolver()),
             allocation_origin_query: RwLock::new(self.allocation_origin_query()),
+            live_rebar_targets: Arc::clone(&self.live_rebar_targets),
         })
     }
 
@@ -742,7 +762,74 @@ impl D3D12RuntimeContext {
             usage_journal: Some(journal),
             rebar_resolver: RwLock::new(self.rebar_resolver()),
             allocation_origin_query: RwLock::new(self.allocation_origin_query()),
+            live_rebar_targets: Arc::clone(&self.live_rebar_targets),
         })
+    }
+
+    fn register_live_rebar_target(&self, state: &DeviceState) {
+        let mut targets = self
+            .live_rebar_targets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        targets.retain(|t| {
+            t.buffer_addrs.strong_count() > 0
+                && t.deferred_buffer_reaper.strong_count() > 0
+                && t.host.strong_count() > 0
+        });
+        targets.push(DeviceRebarRetireTarget {
+            buffer_addrs: Arc::downgrade(&state.buffer_addrs),
+            deferred_buffer_reaper: Arc::downgrade(&state.deferred_buffer_reaper),
+            host: Arc::downgrade(&state.host),
+        });
+    }
+
+    /// Evict `buf_id` from all live devices created from this context and, when exactly one live
+    /// device remains, transfer ownership of `buf_id` onto that device's
+    /// [`crate::resource::DeferredBufferReaper`] timeline without stalling on `wait_idle()`.
+    ///
+    /// Returns `true` when ownership was transferred (the caller must NOT push `buf_id` into its
+    /// own deferred list or call `destroy_buffer` a second time). Returns `false` when zero or
+    /// multiple live devices exist; `buf_id` has still been evicted from every live device's
+    /// `buffer_addrs`, and the caller should fall back to `wait_idle()` + destroy.
+    pub fn retire_rebar_buffer_on_live_devices(
+        &self,
+        buf_id: gantry_host_api::BufferId,
+        estimated_bytes: u64,
+    ) -> bool {
+        let live: Vec<(
+            Arc<crate::cmdlist::BufferAddressRegistry>,
+            Arc<crate::resource::DeferredBufferReaper>,
+            Arc<dyn HostGpu>,
+        )> = {
+            let mut targets = self
+                .live_rebar_targets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut upgraded = Vec::with_capacity(targets.len());
+            targets.retain(|t| {
+                match (
+                    t.buffer_addrs.upgrade(),
+                    t.deferred_buffer_reaper.upgrade(),
+                    t.host.upgrade(),
+                ) {
+                    (Some(ba), Some(reaper), Some(host)) => {
+                        upgraded.push((ba, reaper, host));
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            upgraded
+        };
+        for (ba, _, _) in &live {
+            ba.remove_by_id(buf_id);
+        }
+        if live.len() == 1 {
+            let (_, reaper, host) = &live[0];
+            reaper.retire_buffer(&**host, buf_id, estimated_bytes);
+            return true;
+        }
+        false
     }
 
     /// Bind this context for the lifetime of the returned [`D3D12RuntimeGuard`].
@@ -804,6 +891,7 @@ pub(crate) fn create_runtime_device(
         ctx.allocation_origin_query(),
         device_origin,
     );
+    ctx.register_live_rebar_target(&dev.state);
     if let Some(journal) = &ctx.usage_journal {
         // Attach before the device is handed to the guest so no pipeline predates the journal.
         dev.state.attach_usage_journal(Arc::clone(journal));
