@@ -173,16 +173,19 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
         && !tex_desc.usage.unordered_access;
     let is_linear_layout = is_linear_texture_layout(gantry_rd.layout);
     let backing = backing_spec.map(|(base_addr, layout, query)| {
-        Arc::new(XboxTextureGuestBacking::new_with_reaper(
-            base_addr,
-            layout,
-            query,
-            gantry_rd.format,
-            format,
-            tex_id,
-            tex_desc.initial_state,
-            Arc::clone(state.upload_tracker.staging_reaper()),
-        ))
+        Arc::new(
+            XboxTextureGuestBacking::new_with_reaper(
+                base_addr,
+                layout,
+                query,
+                gantry_rd.format,
+                format,
+                tex_id,
+                tex_desc.initial_state,
+                Arc::clone(state.upload_tracker.staging_reaper()),
+            )
+            .with_memory_pinner(state.memory_pinner.clone()),
+        )
     });
     cache.insert(key, (entry, backing.clone()));
     // Release the inline cache mutex before submitting any GPU upload.

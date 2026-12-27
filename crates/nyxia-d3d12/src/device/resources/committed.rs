@@ -243,6 +243,10 @@ pub(in crate::device) fn owned_committed_allocation_query(
 
 /// Attach an [`XboxTextureGuestBacking`] to a committed Xbox color texture backed by an owned
 /// [`GuestAllocation`] covering at least `layout.total_size` bytes.
+///
+/// The owned [`GuestAllocation`] is retained by `ResourceInner` / `RetiredTexture` until after
+/// `XboxTextureGuestBacking::mark_destroyed` + `destroy_host_resources` complete, and may reside
+/// on the host heap outside `KernelContext::virtual_memory`, so `memory_pinner` stays `None`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::device) fn build_committed_xbox_texture_backing(
     guest: Option<&GuestAllocation>,

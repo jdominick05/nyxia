@@ -1110,6 +1110,7 @@ struct ReplayTestHost {
     imported_descs: Mutex<Vec<(BufferId, BufferDesc)>>,
     imported_ptrs: Mutex<Vec<(usize, u64)>>,
     captured_buffer_copies: Mutex<Vec<BufferCopy>>,
+    on_copy_buffer: Mutex<Option<Box<dyn FnMut(&BufferCopy) + Send>>>,
     captured_barriers: Mutex<Vec<Barrier>>,
     fail_wait_idle: AtomicBool,
     lifecycle_events: Mutex<Vec<&'static str>>,
@@ -1155,6 +1156,7 @@ impl ReplayTestHost {
             imported_descs: Mutex::new(Vec::new()),
             imported_ptrs: Mutex::new(Vec::new()),
             captured_buffer_copies: Mutex::new(Vec::new()),
+            on_copy_buffer: Mutex::new(None),
             captured_barriers: Mutex::new(Vec::new()),
             fail_wait_idle: AtomicBool::new(false),
             lifecycle_events: Mutex::new(Vec::new()),
@@ -1459,6 +1461,14 @@ impl HostGpu for ReplayTestHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(*copy);
+        let mut hook = self
+            .on_copy_buffer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(cb) = hook.as_mut() {
+            cb(copy);
+        }
+        drop(hook);
         self.record(list, "copy_buffer");
         Ok(())
     }
