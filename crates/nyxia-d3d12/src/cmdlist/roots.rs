@@ -816,6 +816,7 @@ fn record_root_descriptor(
                 Some(buf_id),
                 extent_meta,
             );
+            phase.set_descriptor_guest_va(param_index, gpu_va);
             if is_verified_bounded {
                 phase.mark_verified_bounded(param_index);
             }
@@ -868,6 +869,7 @@ fn record_root_descriptor(
                     buf_id,
                     extent_meta,
                 );
+                phase.set_descriptor_guest_va(param_index, gpu_va);
                 if is_verified_bounded {
                     phase.mark_verified_bounded(param_index);
                 }
@@ -894,6 +896,7 @@ fn record_root_descriptor(
         buffer_id,
         extent_meta,
     );
+    phase.set_descriptor_guest_va(param_index, gpu_va);
     if is_verified_bounded {
         phase.mark_verified_bounded(param_index);
     }

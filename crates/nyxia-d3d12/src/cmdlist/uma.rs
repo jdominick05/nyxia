@@ -1028,13 +1028,13 @@ impl BufferAddressRegistry {
 
     /// Resolve a candidate 64-bit guest VA (either directly or through an active
     /// `UpdatePageMappingsX` sparse alias / `backing_alias_resolver`) to its covering backing
-    /// [`BufferId`] strictly when the newest covering entry is a host-imported UMA slab
-    /// (`is_uma_slab == true`) (`#1054`).
+    /// `(BufferId, slab_offset)` strictly when the newest covering entry is a host-imported UMA
+    /// slab (`is_uma_slab == true`) (`#1054`, `#1060`).
     ///
     /// Returns `None` for zero VAs, unmapped addresses, and non-UMA device-local buffers so
-    /// root-constant 64-bit VA scanning never allocates shadows for non-UMA or non-VA scalars.
+    /// VA-target scanning never allocates shadows for non-UMA or non-VA scalars.
     #[must_use]
-    pub(crate) fn resolve_uma_slab_id_for_va(&self, va: u64) -> Option<BufferId> {
+    pub(crate) fn resolve_uma_slab_for_va(&self, va: u64) -> Option<(BufferId, u64)> {
         if va == 0 {
             return None;
         }
@@ -1054,8 +1054,8 @@ impl BufferAddressRegistry {
             Some(backing_va) => backing_va,
             None => self.translate_lookup_va(va, 1),
         };
-        let (buf_id, _, _, is_uma_slab) = self.resolve_raw_with_provenance(effective)?;
-        is_uma_slab.then_some(buf_id)
+        let (buf_id, offset, _, is_uma_slab) = self.resolve_raw_with_provenance(effective)?;
+        is_uma_slab.then_some((buf_id, offset))
     }
 
     /// Test helper holding the write lock on `sparse_aliases` to deterministically exercise

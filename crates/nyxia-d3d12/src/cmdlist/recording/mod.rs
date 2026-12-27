@@ -9,7 +9,7 @@ pub(in crate::cmdlist) use state::{
 };
 #[cfg(test)]
 pub(in crate::cmdlist) use state::{
-    derive_attachmentless_render_area, diag_xbox_psb_bitcast_skip_reason,
+    IndirectVaDispatchCtx, derive_attachmentless_render_area, diag_xbox_psb_bitcast_skip_reason,
     xbox_psb_bitcast_skip_reason,
 };
 
@@ -516,6 +516,9 @@ pub(super) struct PhaseRootState {
     /// The `Option<BufferId>` and `Option<GuestExtentBindMeta>` are strictly internal snapshots
     /// for diagnostic attribution at skip-capture time; raw guest VAs are never serialized.
     pub(super) descriptors: HashMap<u32, (u64, u64, Option<BufferId>, Option<GuestExtentBindMeta>)>,
+    /// Guest virtual address last bound to each root descriptor parameter index (strictly internal,
+    /// never serialized), used for SPIR-V-proven indirect-VA task buffer inspection (`#1060`).
+    pub(super) descriptor_guest_vas: HashMap<u32, u64>,
     /// Bound root descriptor parameter indices whose recorded span came from an unclamped UMA
     /// auto-import / `GuestVaSync` slab (`is_uma_slab && placed_rem.is_none()` at bind time).
     pub(super) unclamped_uma_descriptors: HashSet<u32>,
@@ -539,6 +542,7 @@ impl PhaseRootState {
         self.params.clear();
         self.constants.clear();
         self.descriptors.clear();
+        self.descriptor_guest_vas.clear();
         self.unclamped_uma_descriptors.clear();
         self.uma_slab_descriptors.clear();
         self.verified_bounded_descriptors.clear();
@@ -568,6 +572,7 @@ impl PhaseRootState {
     ) {
         self.descriptors
             .insert(param, (address, size, buffer_id, extent_meta));
+        self.descriptor_guest_vas.remove(&param);
         if is_unclamped_uma {
             self.unclamped_uma_descriptors.insert(param);
         } else {
@@ -588,6 +593,17 @@ impl PhaseRootState {
     #[inline]
     pub(super) fn mark_verified_bounded(&mut self, param: u32) {
         self.verified_bounded_descriptors.insert(param);
+    }
+
+    /// Record the original guest virtual address bound to root descriptor parameter `param`
+    /// (`#1060`). Strictly internal; never serialized.
+    #[inline]
+    pub(super) fn set_descriptor_guest_va(&mut self, param: u32, guest_va: u64) {
+        if guest_va != 0 {
+            self.descriptor_guest_vas.insert(param, guest_va);
+        } else {
+            self.descriptor_guest_vas.remove(&param);
+        }
     }
 
     /// Whether any currently bound root descriptor in this phase resolved to an unclamped UMA
@@ -1158,6 +1174,9 @@ pub(super) struct Recording {
     /// SPIR-V-proven root-constant `(param, dword)` pairs for `compute_pso` whose assembled 64-bit
     /// guest VA reaches a mutating `F_va(..., is_write != false)` call (`#1058`).
     pub(super) compute_pso_mutating_root_const_va_pairs: Arc<[crate::pipeline::RootConstVaPair]>,
+    /// SPIR-V-proven root-descriptor structured task buffers for `compute_pso` whose 64-bit guest
+    /// VA fields reach a mutating `F_va(..., is_write != false)` call (`#1060`).
+    pub(super) compute_pso_mutating_indirect_va_descs: Arc<[crate::pipeline::IndirectVaRootDesc]>,
     pub(super) graphics_pso: Option<BoundGraphicsPso>,
     /// Whether `graphics_pso`'s vertex/mesh or fragment `"main"` entry converts unrooted addresses
     /// to `PhysicalStorageBuffer`.

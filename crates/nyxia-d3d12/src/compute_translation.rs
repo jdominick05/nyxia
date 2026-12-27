@@ -148,6 +148,10 @@ pub struct ResolvedCompute {
     /// mutating `F_va(..., is_write != false)` call (`#1058`); `None` only for synthetic templates
     /// that did not run `translate_compute`.
     pub(crate) mutating_root_const_va_pairs: Option<Arc<[crate::pipeline::RootConstVaPair]>>,
+    /// SPIR-V-proven root-descriptor structured task buffers whose 64-bit guest VA fields reach a
+    /// mutating `F_va(..., is_write != false)` call (`#1060`); `None` only for synthetic templates
+    /// that did not run `translate_compute`.
+    pub(crate) mutating_indirect_va_descs: Option<Arc<[crate::pipeline::IndirectVaRootDesc]>>,
     /// `true` when the translation was served from the shader cache.
     pub cache_hit: bool,
     /// Wall-clock microseconds spent translating this compute shader (0 for born-resolved templates).
@@ -269,15 +273,19 @@ pub(crate) fn translate_compute(
     translate_timer.stop();
     let meta =
         parse_compute_spirv_meta_with_roots(&compiled.words, Some(&pending.rs_meta.parameters));
-    let mutating_root_const_va_pairs: Arc<[crate::pipeline::RootConstVaPair]> =
-        if meta.mutating_va_translated {
-            Arc::from(crate::pipeline::scan_mutating_root_const_va_pairs(
-                &compiled.words,
-                &pending.rs_meta.parameters,
-            ))
-        } else {
-            Arc::from([])
-        };
+    let (mutating_root_const_va_pairs, mutating_indirect_va_descs): (
+        Arc<[crate::pipeline::RootConstVaPair]>,
+        Arc<[crate::pipeline::IndirectVaRootDesc]>,
+    ) = if meta.mutating_va_translated {
+        let scanned =
+            crate::pipeline::scan_mutating_va_sources(&compiled.words, &pending.rs_meta.parameters);
+        (
+            Arc::from(scanned.root_const_va_pairs),
+            Arc::from(scanned.indirect_va_descs),
+        )
+    } else {
+        (Arc::from([]), Arc::from([]))
+    };
     let (va_rs_meta, force_augment) =
         if meta.uses_va_translated_bda || meta.bvh_telemetry_root_param.is_some() {
             let mut aug = pending.rs_meta.clone();
@@ -324,6 +332,7 @@ pub(crate) fn translate_compute(
         cs_subgroup_size: compiled.required_subgroup_size,
         meta: Some(meta),
         mutating_root_const_va_pairs: Some(mutating_root_const_va_pairs),
+        mutating_indirect_va_descs: Some(mutating_indirect_va_descs),
         cache_hit: compiled.cache_hit,
         translate_us,
     })
