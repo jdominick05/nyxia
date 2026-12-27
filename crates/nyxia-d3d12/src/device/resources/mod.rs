@@ -21,6 +21,10 @@ pub(super) use reserved::{
     dev_open_existing_heap_from_address,
 };
 pub(super) use xbox_texture::resolve_or_create_xbox_texture;
+pub use xbox_texture::{
+    DEFAULT_INLINE_TEXTURE_BUDGET_BYTES, DEFAULT_INLINE_TEXTURE_MAX_ENTRIES, InlineTextureCache,
+    parse_inline_texture_budget_bytes, parse_inline_texture_max_entries,
+};
 
 use crate::com::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HRESULT};
 use crate::trace::{CreateResourceFailureDiag, trace_create_resource_failure};

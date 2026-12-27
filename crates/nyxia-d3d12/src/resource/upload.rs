@@ -880,6 +880,12 @@ fn prepare_candidate(entry: &DeferredXboxEntry) -> PreparedCandidateOutcome {
     }
 }
 
+/// Callback hook letting [`UploadTracker::reap_deferred`] non-blockingly drain completed
+/// timeline-retired inline Xbox textures without introducing a `resource` -> `device` cycle.
+pub(crate) trait DeferredInlineTextureReaper: Send + Sync {
+    fn reap_completed(&self, host: &dyn HostGpu) -> usize;
+}
+
 /// Device-wide tracker of live Upload resources for persistent-map flushing on submit.
 pub struct UploadTracker {
     pub(super) uploads: Mutex<Vec<Weak<ResourceInner>>>,
@@ -891,6 +897,7 @@ pub struct UploadTracker {
     device_timeline: Option<Arc<DeviceTimeline>>,
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
     deferred_texture_reaper: Mutex<Option<Weak<DeferredTextureReaper>>>,
+    inline_texture_reaper: Mutex<Option<Weak<dyn DeferredInlineTextureReaper>>>,
     shadow_arena: OnceLock<Weak<crate::cmdlist::ShadowArenaOwner>>,
     pending_tiled_cursor: AtomicUsize,
     cold_pending_tiled_cursor: AtomicUsize,
@@ -925,6 +932,7 @@ impl UploadTracker {
             device_timeline: None,
             deferred_buffer_reaper: Arc::new(DeferredBufferReaper::new_detached()),
             deferred_texture_reaper: Mutex::new(None),
+            inline_texture_reaper: Mutex::new(None),
             shadow_arena: OnceLock::new(),
             pending_tiled_cursor: AtomicUsize::new(0),
             cold_pending_tiled_cursor: AtomicUsize::new(0),
@@ -972,6 +980,7 @@ impl UploadTracker {
             device_timeline: Some(device_timeline),
             deferred_buffer_reaper,
             deferred_texture_reaper: Mutex::new(None),
+            inline_texture_reaper: Mutex::new(None),
             shadow_arena: OnceLock::new(),
             pending_tiled_cursor: AtomicUsize::new(0),
             cold_pending_tiled_cursor: AtomicUsize::new(0),
@@ -992,6 +1001,18 @@ impl UploadTracker {
     pub(crate) fn attach_deferred_texture_reaper(&self, reaper: &Arc<DeferredTextureReaper>) {
         *self
             .deferred_texture_reaper
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(reaper));
+    }
+
+    /// Link the device's inline Xbox texture reaper weakly so flush/submit boundaries reap
+    /// completed evicted inline textures non-blockingly (`#1083`).
+    pub(crate) fn attach_inline_texture_reaper(
+        &self,
+        reaper: &Arc<dyn DeferredInlineTextureReaper>,
+    ) {
+        *self
+            .inline_texture_reaper
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(reaper));
     }
@@ -1039,6 +1060,15 @@ impl UploadTracker {
             .as_ref()
             .and_then(Weak::upgrade);
         if let Some(reaper) = tex_reaper {
+            let _ = reaper.reap_completed(host);
+        }
+        let inline_reaper = self
+            .inline_texture_reaper
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(reaper) = inline_reaper {
             let _ = reaper.reap_completed(host);
         }
     }
@@ -1144,6 +1174,28 @@ impl UploadTracker {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push((Arc::downgrade(backing), Arc::downgrade(host)));
+    }
+
+    /// Remove any tracked inline Xbox UMA texture entry referencing `backing` (e.g. on LRU
+    /// eviction) and prune dead weak entries. Never acquires any lock other than
+    /// `inline_xbox_textures` and never invokes `HostGpu` methods.
+    pub(crate) fn unregister_inline_xbox_texture(
+        &self,
+        backing: &Arc<XboxTextureGuestBacking>,
+    ) -> usize {
+        let target = Arc::as_ptr(backing);
+        let mut guard = self
+            .inline_xbox_textures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let before = guard.len();
+        guard.retain(|(weak_backing, weak_host)| {
+            weak_host.strong_count() > 0
+                && weak_backing
+                    .upgrade()
+                    .is_some_and(|alive| !std::ptr::eq(Arc::as_ptr(&alive), target))
+        });
+        before.saturating_sub(guard.len())
     }
 
     /// Flush all currently-mapped Upload resources and live linear Xbox UMA textures to `HostGpu`.

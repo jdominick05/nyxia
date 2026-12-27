@@ -197,3 +197,120 @@ impl ResourceMemoryProfileSummary {
         }
     }
 }
+
+/// Inline Xbox texture cache residency, `texture_addrs` miss breakdown, eviction, and deferred
+/// retirement counters (`#1083`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InlineTextureResidencySummary {
+    #[serde(default)]
+    pub(crate) created: u64,
+    #[serde(default)]
+    pub(crate) cache_hits: u64,
+    #[serde(default)]
+    pub(crate) cache_misses: u64,
+    #[serde(default)]
+    pub(crate) texture_addr_hits: u64,
+    #[serde(default)]
+    pub(crate) texture_addr_miss_untracked: u64,
+    #[serde(default)]
+    pub(crate) texture_addr_miss_desc_mismatch: u64,
+    #[serde(default)]
+    pub(crate) texture_addr_miss_uav_unsupported: u64,
+    #[serde(default)]
+    pub(crate) live_count: u64,
+    #[serde(default)]
+    pub(crate) live_estimated_bytes: u64,
+    #[serde(default)]
+    pub(crate) peak_live_count: u64,
+    #[serde(default)]
+    pub(crate) peak_live_estimated_bytes: u64,
+    #[serde(default)]
+    pub(crate) evicted_count: u64,
+    #[serde(default)]
+    pub(crate) evicted_bytes: u64,
+    #[serde(default)]
+    pub(crate) retired_destroyed_count: u64,
+    #[serde(default)]
+    pub(crate) retired_destroyed_bytes: u64,
+    #[serde(default)]
+    pub(crate) pending_retire_count: u64,
+    #[serde(default)]
+    pub(crate) pending_retire_bytes: u64,
+    #[serde(default)]
+    pub(crate) views_live_count: u64,
+    #[serde(default)]
+    pub(crate) views_purged_count: u64,
+    #[serde(default)]
+    pub(crate) budget_bytes: u64,
+    #[serde(default)]
+    pub(crate) max_entries: u64,
+}
+
+impl InlineTextureResidencySummary {
+    pub(crate) fn from_snapshot(s: nyxia_d3d12::trace::InlineTextureResidencySnapshot) -> Self {
+        Self {
+            created: s.created,
+            cache_hits: s.cache_hits,
+            cache_misses: s.cache_misses,
+            texture_addr_hits: s.texture_addr_hits,
+            texture_addr_miss_untracked: s.texture_addr_miss_untracked,
+            texture_addr_miss_desc_mismatch: s.texture_addr_miss_desc_mismatch,
+            texture_addr_miss_uav_unsupported: s.texture_addr_miss_uav_unsupported,
+            live_count: s.live_count,
+            live_estimated_bytes: s.live_estimated_bytes,
+            peak_live_count: s.peak_live_count,
+            peak_live_estimated_bytes: s.peak_live_estimated_bytes,
+            evicted_count: s.evicted_count,
+            evicted_bytes: s.evicted_bytes,
+            retired_destroyed_count: s.retired_destroyed_count,
+            retired_destroyed_bytes: s.retired_destroyed_bytes,
+            pending_retire_count: s.pending_retire_count,
+            pending_retire_bytes: s.pending_retire_bytes,
+            views_live_count: s.views_live_count,
+            views_purged_count: s.views_purged_count,
+            budget_bytes: s.budget_bytes,
+            max_entries: s.max_entries,
+        }
+    }
+}
+
+/// Host buffer and descriptor-heap residency split distinguishing zero-copy imported host buffers
+/// (Shared GPU Memory) from dedicated/reserved allocated buffers and descriptor-heap backing bytes
+/// (`#1083`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BufferResidencySummary {
+    #[serde(default)]
+    pub(crate) imported_host_buffers_live_count: u64,
+    #[serde(default)]
+    pub(crate) imported_host_buffers_live_bytes: u64,
+    #[serde(default)]
+    pub(crate) allocated_buffers_live_count: u64,
+    #[serde(default)]
+    pub(crate) allocated_buffers_live_bytes: u64,
+    #[serde(default)]
+    pub(crate) descriptor_heaps_live_count: u64,
+    #[serde(default)]
+    pub(crate) descriptor_heaps_live_bytes: u64,
+}
+
+impl BufferResidencySummary {
+    pub(crate) fn from_host_stats(stats: nyxia_d3d12::SessionHostResourceStats) -> Self {
+        Self {
+            imported_host_buffers_live_count: stats.imported_host_buffers_live_count,
+            imported_host_buffers_live_bytes: stats.imported_host_buffers_live_bytes,
+            allocated_buffers_live_count: stats.allocated_buffers_live_count,
+            allocated_buffers_live_bytes: stats.allocated_buffers_live_bytes,
+            descriptor_heaps_live_count: stats.descriptor_heaps_live_count,
+            descriptor_heaps_live_bytes: stats.descriptor_heaps_live_bytes,
+        }
+    }
+}
+
+/// Combined VRAM residency instrumentation summary written to `summary.json` (`#1083`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VramResidencySummary {
+    #[serde(default)]
+    pub(crate) inline_textures: InlineTextureResidencySummary,
+    #[serde(default)]
+    pub(crate) buffer_residency: BufferResidencySummary,
+}

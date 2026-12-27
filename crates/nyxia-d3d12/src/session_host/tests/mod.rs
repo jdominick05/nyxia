@@ -392,6 +392,10 @@ fn session_host_resource_stats_tracks_all_kinds_peaks_bytes_and_shutdown() {
     );
     assert_eq!(stats.live_buffer_bytes, 1024 + 512 + 2048);
     assert_eq!(stats.peak_buffer_bytes, 1024 + 512 + 2048);
+    assert_eq!(stats.imported_host_buffers_live_count, 1);
+    assert_eq!(stats.imported_host_buffers_live_bytes, 512);
+    assert_eq!(stats.allocated_buffers_live_count, 2);
+    assert_eq!(stats.allocated_buffers_live_bytes, 1024 + 2048);
     assert_eq!(
         stats.heaps,
         ResourceCounterSnapshot {
@@ -595,6 +599,8 @@ fn session_host_resource_stats_tracks_all_kinds_peaks_bytes_and_shutdown() {
     assert_eq!(stats.texture_views.live, 1);
     assert_eq!(stats.command_lists.live, 2);
     assert_eq!(stats.descriptor_heaps.live, 1);
+    assert_eq!(stats.descriptor_heaps_live_count, 1);
+    assert_eq!(stats.descriptor_heaps_live_bytes, 8 * 32);
     assert_eq!(stats.fences.live, 1);
     assert_eq!(stats.root_signatures.live, 2);
     assert_eq!(stats.graphics_pipelines.live, 4);
@@ -1787,4 +1793,79 @@ fn session_host_forwards_rect_list_feature_before_and_after_shutdown() {
     assert!(session.features().rect_list);
     assert!(session.shutdown());
     assert!(session.features().rect_list);
+}
+
+#[test]
+fn session_host_buffer_and_descriptor_heap_residency_split() {
+    use gantry_host_api::descriptor::{DescriptorHeapDesc, DescriptorKind};
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, MemoryClass, MemoryHeapDesc, ResourceState,
+    };
+
+    let mock = Arc::new(TrackingMockHost::new());
+    let session = SessionHostGpu::new(Arc::clone(&mock) as Arc<dyn HostGpu>);
+    let buf_desc = |size| BufferDesc {
+        size,
+        usage: BufferUsage::default(),
+        memory: MemoryClass::Device,
+        initial_state: ResourceState::Common,
+    };
+
+    let alloc_buf = session.create_buffer(&buf_desc(1024)).unwrap();
+    let res_buf = session.create_reserved_buffer(&buf_desc(2048)).unwrap();
+    let imp_buf = unsafe { session.import_host_buffer(&buf_desc(4096), 0x2000) }.unwrap();
+    let heap = session
+        .create_heap(&MemoryHeapDesc {
+            size: 65536,
+            memory: MemoryClass::Device,
+            alignment: 65536,
+        })
+        .unwrap();
+    let placed_buf = session
+        .create_placed_buffer(heap, 0, &buf_desc(8192))
+        .unwrap();
+    let srv_heap = session
+        .create_descriptor_heap(&DescriptorHeapDesc {
+            kind: DescriptorKind::ShaderResourceView,
+            count: 16,
+            shader_visible: true,
+        })
+        .unwrap();
+    let samp_heap = session
+        .create_descriptor_heap(&DescriptorHeapDesc {
+            kind: DescriptorKind::Sampler,
+            count: 8,
+            shader_visible: true,
+        })
+        .unwrap();
+
+    let s = session.resource_stats();
+    assert_eq!(s.imported_host_buffers_live_count, 1);
+    assert_eq!(s.imported_host_buffers_live_bytes, 4096);
+    assert_eq!(s.allocated_buffers_live_count, 2);
+    assert_eq!(s.allocated_buffers_live_bytes, 1024 + 2048);
+    assert_eq!(s.descriptor_heaps_live_count, 2);
+    assert_eq!(s.descriptor_heaps_live_bytes, 16 * 32 + 8 * 16);
+
+    session.destroy_buffer(alloc_buf);
+    session.destroy_buffer(imp_buf);
+    session.destroy_buffer(placed_buf);
+    session.destroy_descriptor_heap(samp_heap);
+
+    let s2 = session.resource_stats();
+    assert_eq!(s2.imported_host_buffers_live_count, 0);
+    assert_eq!(s2.imported_host_buffers_live_bytes, 0);
+    assert_eq!(s2.allocated_buffers_live_count, 1);
+    assert_eq!(s2.allocated_buffers_live_bytes, 2048);
+    assert_eq!(s2.descriptor_heaps_live_count, 1);
+    assert_eq!(s2.descriptor_heaps_live_bytes, 16 * 32);
+
+    session.destroy_buffer(res_buf);
+    session.destroy_descriptor_heap(srv_heap);
+    session.destroy_heap(heap);
+    let s3 = session.resource_stats();
+    assert_eq!(s3.allocated_buffers_live_count, 0);
+    assert_eq!(s3.allocated_buffers_live_bytes, 0);
+    assert_eq!(s3.descriptor_heaps_live_count, 0);
+    assert_eq!(s3.descriptor_heaps_live_bytes, 0);
 }

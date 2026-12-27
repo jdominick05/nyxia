@@ -11,7 +11,7 @@ use super::execute_indirect::ExecuteIndirectSummary;
 use super::frame_times::FrameTimeStatsSummary;
 use super::resources::{
     FssmShaderCompilationSummary, HostResourcesSummary, ResourceMemoryProfileSummary,
-    UploadFlushSummary,
+    UploadFlushSummary, VramResidencySummary,
 };
 use super::telemetry::{
     BvhTelemetrySummary, BvhTraversalValidateSummary, BvhValidationSummary, PipelineCacheSummary,
@@ -163,6 +163,10 @@ pub(crate) struct BootProbeSummary {
     /// `ShadowArena` slab creation counts and bytes grouped by guest allocation origin (`#1078`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shadow_slabs_by_origin: Option<ShadowSlabsByOriginSummary>,
+    /// VRAM residency breakdown for inline Xbox textures, imported vs allocated buffers, and
+    /// descriptor heaps (`#1083`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) vram_residency: Option<VramResidencySummary>,
 }
 
 impl BootProbeSummary {
@@ -222,6 +226,7 @@ impl BootProbeSummary {
             rebar_allocator: None,
             rebar_d3d12: None,
             shadow_slabs_by_origin: None,
+            vram_residency: None,
         }
     }
 }

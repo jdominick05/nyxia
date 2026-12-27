@@ -375,6 +375,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         out_alloc: &mut wave67_outcomes.rebar_allocator,
         out_d3d12: &mut wave67_outcomes.rebar_d3d12,
         out_origins: &mut wave67_outcomes.shadow_slabs_by_origin,
+        out_inline_textures: &mut wave67_outcomes.inline_textures,
         finalized: false,
     };
 
@@ -494,6 +495,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let mut host_resources_guard = HostResourcesSnapshotGuard {
         host: session_host_for_stats,
         out: host_resources_outcome,
+        out_buffer_residency: &mut wave67_outcomes.buffer_residency,
         finalized: false,
     };
     let mut vk_pipeline_feedback_guard = VkPipelineFeedbackSnapshotGuard {
@@ -1378,6 +1380,12 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 rebar_allocator: wave67_outcomes.rebar_allocator,
                 rebar_d3d12: wave67_outcomes.rebar_d3d12,
                 shadow_slabs_by_origin: wave67_outcomes.shadow_slabs_by_origin,
+                vram_residency: wave67_outcomes.inline_textures.map(|inline_textures| {
+                    crate::boot_summary::VramResidencySummary {
+                        inline_textures,
+                        buffer_residency: wave67_outcomes.buffer_residency.unwrap_or_default(),
+                    }
+                }),
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
@@ -1474,6 +1482,12 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.rebar_allocator = wave67_outcomes.rebar_allocator;
             summary.rebar_d3d12 = wave67_outcomes.rebar_d3d12;
             summary.shadow_slabs_by_origin = wave67_outcomes.shadow_slabs_by_origin;
+            summary.vram_residency = wave67_outcomes.inline_textures.map(|inline_textures| {
+                crate::boot_summary::VramResidencySummary {
+                    inline_textures,
+                    buffer_residency: wave67_outcomes.buffer_residency.unwrap_or_default(),
+                }
+            });
             let mut err = err;
             if let Some(dump_err) = &dump_outcome.error {
                 err = err.context(format!("non-fatal --dump-first-frame error: {dump_err}"));

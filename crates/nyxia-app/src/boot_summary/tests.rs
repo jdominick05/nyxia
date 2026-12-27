@@ -68,6 +68,7 @@ fn sample_summary(
         rebar_allocator: None,
         rebar_d3d12: None,
         shadow_slabs_by_origin: None,
+        vram_residency: None,
     }
 }
 
@@ -2480,4 +2481,87 @@ fn rebar_and_shadow_origin_summaries_serialize_with_exact_keys() {
     assert!(stderr_lines[0].contains("live_mib=2"));
     assert!(stderr_lines[1].starts_with("[nyxia-d3d12] rebar_d3d12:"));
     assert!(stderr_lines[2].starts_with("[nyxia-d3d12] shadow_slabs_by_origin:"));
+}
+
+#[test]
+fn vram_residency_summary_serialization_and_legacy_deserialization() {
+    let mut summary = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(0),
+        Some("vfs:/default.exe"),
+    );
+    summary.vram_residency = Some(VramResidencySummary {
+        inline_textures: InlineTextureResidencySummary {
+            created: 10,
+            cache_hits: 25,
+            cache_misses: 10,
+            texture_addr_hits: 4,
+            texture_addr_miss_untracked: 6,
+            texture_addr_miss_desc_mismatch: 2,
+            texture_addr_miss_uav_unsupported: 1,
+            live_count: 6,
+            live_estimated_bytes: 6 * 4096,
+            peak_live_count: 8,
+            peak_live_estimated_bytes: 8 * 4096,
+            evicted_count: 4,
+            evicted_bytes: 4 * 4096,
+            retired_destroyed_count: 3,
+            retired_destroyed_bytes: 3 * 4096,
+            pending_retire_count: 1,
+            pending_retire_bytes: 4096,
+            views_live_count: 6,
+            views_purged_count: 4,
+            budget_bytes: 2 * 1024 * 1024 * 1024,
+            max_entries: 8192,
+        },
+        buffer_residency: BufferResidencySummary {
+            imported_host_buffers_live_count: 12,
+            imported_host_buffers_live_bytes: 64 * 1024 * 1024,
+            allocated_buffers_live_count: 5,
+            allocated_buffers_live_bytes: 16 * 1024 * 1024,
+            descriptor_heaps_live_count: 3,
+            descriptor_heaps_live_bytes: 32 * 1024,
+        },
+    });
+    let json = serde_json::to_string_pretty(&summary).expect("serialize summary");
+    let value: serde_json::Value = serde_json::from_str(&json).expect("parse json");
+    assert_eq!(value["vram_residency"]["inline_textures"]["created"], 10);
+    assert_eq!(
+        value["vram_residency"]["inline_textures"]["evicted_count"],
+        4
+    );
+    assert_eq!(
+        value["vram_residency"]["inline_textures"]["texture_addr_miss_uav_unsupported"],
+        1
+    );
+    assert_eq!(
+        value["vram_residency"]["buffer_residency"]["imported_host_buffers_live_bytes"],
+        64 * 1024 * 1024
+    );
+    assert_eq!(
+        value["vram_residency"]["buffer_residency"]["descriptor_heaps_live_bytes"],
+        32 * 1024
+    );
+
+    // Round-trip deserialization matches exactly.
+    let decoded: BootProbeSummary = serde_json::from_str(&json).expect("decode summary");
+    assert_eq!(decoded.vram_residency, summary.vram_residency);
+
+    // Legacy summary.json lacking `vram_residency` deserializes cleanly via `#[serde(default)]`.
+    let mut legacy_value = value;
+    legacy_value
+        .as_object_mut()
+        .unwrap()
+        .remove("vram_residency");
+    let legacy: BootProbeSummary =
+        serde_json::from_value(legacy_value).expect("legacy summary without vram_residency");
+    assert_eq!(legacy.vram_residency, None);
+
+    // Partial inner object deserializes missing fields to defaults.
+    let partial: VramResidencySummary =
+        serde_json::from_str(r#"{"inline_textures":{"created":3}}"#).expect("partial vram");
+    assert_eq!(partial.inline_textures.created, 3);
+    assert_eq!(partial.inline_textures.evicted_count, 0);
+    assert_eq!(partial.buffer_residency.imported_host_buffers_live_count, 0);
 }

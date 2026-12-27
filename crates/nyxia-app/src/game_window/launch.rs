@@ -163,6 +163,7 @@ pub(crate) struct PreStopRebarTelemetry {
     pub(crate) rebar_allocator: Option<RebarAllocatorSummary>,
     pub(crate) rebar_d3d12: Option<RebarD3d12Summary>,
     pub(crate) shadow_slabs_by_origin: Option<ShadowSlabsByOriginSummary>,
+    pub(crate) vram_residency: Option<crate::boot_summary::VramResidencySummary>,
 }
 
 const fn merge_rebar_allocator_summaries(
@@ -290,6 +291,7 @@ pub(crate) fn build_launch_probe_summary(
         rebar_allocator: rebar_telemetry.rebar_allocator,
         rebar_d3d12: rebar_telemetry.rebar_d3d12,
         shadow_slabs_by_origin: rebar_telemetry.shadow_slabs_by_origin,
+        vram_residency: rebar_telemetry.vram_residency,
     }
 }
 
@@ -318,6 +320,7 @@ struct PreStopLaunchSnapshot {
     rebar_allocator: RebarAllocatorSummary,
     rebar_d3d12: RebarD3d12Summary,
     shadow_slabs_by_origin: ShadowSlabsByOriginSummary,
+    inline_textures: crate::boot_summary::InlineTextureResidencySummary,
     veh_faults: crate::boot_summary::BootFaultSummary,
     frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
     recent_calls_retained: usize,
@@ -351,6 +354,11 @@ fn snapshot_pre_stop_launch_metrics_with(
             .shadow_slabs_by_origin
             .saturating_sub(cli_state.baseline_d3d12_telemetry.shadow_slabs_by_origin),
     );
+    let inline_textures = crate::boot_summary::InlineTextureResidencySummary::from_snapshot(
+        after_d3d12_telemetry
+            .inline_textures
+            .delta_since(cli_state.baseline_d3d12_telemetry.inline_textures),
+    );
     let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     let milestones = milestones_summary_from_snapshot(
         snapshot_gpu_execution_milestones().saturating_sub(cli_state.baseline_milestones),
@@ -379,6 +387,7 @@ fn snapshot_pre_stop_launch_metrics_with(
         rebar_allocator,
         rebar_d3d12,
         shadow_slabs_by_origin,
+        inline_textures,
         veh_faults,
         frame_time_stats,
         recent_calls_retained,
@@ -419,10 +428,11 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
-    let host_resources = win
-        .session
-        .resource_stats()
-        .map(host_resources_summary_from_stats);
+    let raw_host_stats = win.session.resource_stats();
+    let host_resources = raw_host_stats.map(host_resources_summary_from_stats);
+    let buffer_residency = raw_host_stats
+        .map(crate::boot_summary::BufferResidencySummary::from_host_stats)
+        .unwrap_or_default();
 
     // Stop new presents and drain completed async readbacks before revoking the host GPU.
     win.session.frame_sink.request_stop();
@@ -492,6 +502,10 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
             rebar_allocator: Some(final_rebar_allocator),
             rebar_d3d12: Some(pre.rebar_d3d12),
             shadow_slabs_by_origin: Some(pre.shadow_slabs_by_origin),
+            vram_residency: Some(crate::boot_summary::VramResidencySummary {
+                inline_textures: pre.inline_textures,
+                buffer_residency,
+            }),
         };
         if let Some(summary_path) = cli_state.probe_summary_json.as_deref() {
             // Read post-flush telemetry and merge both pre-stop and post-teardown live VEH
@@ -654,6 +668,7 @@ mod tests {
                 rebar_allocator: Some(pre.rebar_allocator),
                 rebar_d3d12: Some(pre.rebar_d3d12),
                 shadow_slabs_by_origin: Some(pre.shadow_slabs_by_origin),
+                vram_residency: None,
             },
         );
         assert_eq!(
@@ -780,6 +795,7 @@ mod tests {
                 rebar_allocator: Some(pre.rebar_allocator),
                 rebar_d3d12: Some(pre.rebar_d3d12),
                 shadow_slabs_by_origin: Some(pre.shadow_slabs_by_origin),
+                vram_residency: None,
             },
         );
         assert_eq!(summary.rt_timestamps, expected_rt.rt_timestamps);
@@ -932,6 +948,7 @@ mod tests {
                 rebar_allocator: Some(merged_alloc),
                 rebar_d3d12: Some(pre.rebar_d3d12),
                 shadow_slabs_by_origin: Some(pre.shadow_slabs_by_origin),
+                vram_residency: None,
             },
         );
 

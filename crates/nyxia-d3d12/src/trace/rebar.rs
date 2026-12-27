@@ -291,16 +291,374 @@ impl ShadowSlabOriginStats {
     }
 }
 
-/// Combined privacy-safe telemetry summary for ReBAR direct slab usage and `ShadowArena`
-/// slab-origin attribution (`#1075`).
+/// Per-device or process-global relaxed-atomic counters and gauges for inline Xbox texture cache
+/// residency, `texture_addrs` lookup breakdown, LRU eviction, and deferred timeline retirement
+/// (`#1083`).
+#[derive(Debug, Default)]
+pub struct InlineTextureResidencyTelemetry {
+    pub created: AtomicU64,
+    pub cache_hits: AtomicU64,
+    pub cache_misses: AtomicU64,
+    pub texture_addr_hits: AtomicU64,
+    pub texture_addr_miss_untracked: AtomicU64,
+    pub texture_addr_miss_desc_mismatch: AtomicU64,
+    pub texture_addr_miss_uav_unsupported: AtomicU64,
+    pub live_count: AtomicU64,
+    pub live_estimated_bytes: AtomicU64,
+    pub peak_live_count: AtomicU64,
+    pub peak_live_estimated_bytes: AtomicU64,
+    pub evicted_count: AtomicU64,
+    pub evicted_bytes: AtomicU64,
+    pub retired_destroyed_count: AtomicU64,
+    pub retired_destroyed_bytes: AtomicU64,
+    pub pending_retire_count: AtomicU64,
+    pub pending_retire_bytes: AtomicU64,
+    pub views_live_count: AtomicU64,
+    pub views_purged_count: AtomicU64,
+    pub budget_bytes: AtomicU64,
+    pub max_entries: AtomicU64,
+}
+
+/// Plain-data snapshot of [`InlineTextureResidencyTelemetry`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InlineTextureResidencySnapshot {
+    pub created: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub texture_addr_hits: u64,
+    pub texture_addr_miss_untracked: u64,
+    pub texture_addr_miss_desc_mismatch: u64,
+    pub texture_addr_miss_uav_unsupported: u64,
+    pub live_count: u64,
+    pub live_estimated_bytes: u64,
+    pub peak_live_count: u64,
+    pub peak_live_estimated_bytes: u64,
+    pub evicted_count: u64,
+    pub evicted_bytes: u64,
+    pub retired_destroyed_count: u64,
+    pub retired_destroyed_bytes: u64,
+    pub pending_retire_count: u64,
+    pub pending_retire_bytes: u64,
+    pub views_live_count: u64,
+    pub views_purged_count: u64,
+    pub budget_bytes: u64,
+    pub max_entries: u64,
+}
+
+impl InlineTextureResidencySnapshot {
+    /// Subtract cumulative counters from `baseline` while preserving current live gauges, peaks,
+    /// and configured caps from `self`.
+    #[must_use]
+    pub const fn delta_since(self, baseline: Self) -> Self {
+        Self {
+            created: self.created.saturating_sub(baseline.created),
+            cache_hits: self.cache_hits.saturating_sub(baseline.cache_hits),
+            cache_misses: self.cache_misses.saturating_sub(baseline.cache_misses),
+            texture_addr_hits: self
+                .texture_addr_hits
+                .saturating_sub(baseline.texture_addr_hits),
+            texture_addr_miss_untracked: self
+                .texture_addr_miss_untracked
+                .saturating_sub(baseline.texture_addr_miss_untracked),
+            texture_addr_miss_desc_mismatch: self
+                .texture_addr_miss_desc_mismatch
+                .saturating_sub(baseline.texture_addr_miss_desc_mismatch),
+            texture_addr_miss_uav_unsupported: self
+                .texture_addr_miss_uav_unsupported
+                .saturating_sub(baseline.texture_addr_miss_uav_unsupported),
+            live_count: self.live_count,
+            live_estimated_bytes: self.live_estimated_bytes,
+            peak_live_count: self.peak_live_count,
+            peak_live_estimated_bytes: self.peak_live_estimated_bytes,
+            evicted_count: self.evicted_count.saturating_sub(baseline.evicted_count),
+            evicted_bytes: self.evicted_bytes.saturating_sub(baseline.evicted_bytes),
+            retired_destroyed_count: self
+                .retired_destroyed_count
+                .saturating_sub(baseline.retired_destroyed_count),
+            retired_destroyed_bytes: self
+                .retired_destroyed_bytes
+                .saturating_sub(baseline.retired_destroyed_bytes),
+            pending_retire_count: self.pending_retire_count,
+            pending_retire_bytes: self.pending_retire_bytes,
+            views_live_count: self.views_live_count,
+            views_purged_count: self
+                .views_purged_count
+                .saturating_sub(baseline.views_purged_count),
+            budget_bytes: self.budget_bytes,
+            max_entries: self.max_entries,
+        }
+    }
+}
+
+fn atomic_add_live_peak(live: &AtomicU64, peak: &AtomicU64, delta: u64) {
+    let next = live
+        .fetch_add(delta, Ordering::Relaxed)
+        .saturating_add(delta);
+    peak.fetch_max(next, Ordering::Relaxed);
+}
+
+fn atomic_sub_saturating(live: &AtomicU64, delta: u64) {
+    let mut cur = live.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(delta);
+        match live.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+impl InlineTextureResidencyTelemetry {
+    /// Construct a zeroed [`InlineTextureResidencyTelemetry`] block.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            created: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            texture_addr_hits: AtomicU64::new(0),
+            texture_addr_miss_untracked: AtomicU64::new(0),
+            texture_addr_miss_desc_mismatch: AtomicU64::new(0),
+            texture_addr_miss_uav_unsupported: AtomicU64::new(0),
+            live_count: AtomicU64::new(0),
+            live_estimated_bytes: AtomicU64::new(0),
+            peak_live_count: AtomicU64::new(0),
+            peak_live_estimated_bytes: AtomicU64::new(0),
+            evicted_count: AtomicU64::new(0),
+            evicted_bytes: AtomicU64::new(0),
+            retired_destroyed_count: AtomicU64::new(0),
+            retired_destroyed_bytes: AtomicU64::new(0),
+            pending_retire_count: AtomicU64::new(0),
+            pending_retire_bytes: AtomicU64::new(0),
+            views_live_count: AtomicU64::new(0),
+            views_purged_count: AtomicU64::new(0),
+            budget_bytes: AtomicU64::new(0),
+            max_entries: AtomicU64::new(0),
+        }
+    }
+
+    pub fn set_limits(&self, budget_bytes: u64, max_entries: u64) {
+        self.budget_bytes.store(budget_bytes, Ordering::Relaxed);
+        self.max_entries.store(max_entries, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .budget_bytes
+            .store(budget_bytes, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .max_entries
+            .store(max_entries, Ordering::Relaxed);
+    }
+
+    pub fn record_texture_addr_hit(&self) {
+        self.texture_addr_hits.fetch_add(1, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .texture_addr_hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_texture_addr_miss_untracked(&self) {
+        self.texture_addr_miss_untracked
+            .fetch_add(1, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .texture_addr_miss_untracked
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_texture_addr_miss_desc_mismatch(&self) {
+        self.texture_addr_miss_desc_mismatch
+            .fetch_add(1, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .texture_addr_miss_desc_mismatch
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_texture_addr_miss_uav_unsupported(&self) {
+        self.texture_addr_miss_uav_unsupported
+            .fetch_add(1, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .texture_addr_miss_uav_unsupported
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_cache_hit(&self) {
+        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .cache_hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_cache_miss(&self) {
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .cache_misses
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_created(&self, estimated_bytes: u64) {
+        self.created.fetch_add(1, Ordering::Relaxed);
+        atomic_add_live_peak(&self.live_count, &self.peak_live_count, 1);
+        atomic_add_live_peak(
+            &self.live_estimated_bytes,
+            &self.peak_live_estimated_bytes,
+            estimated_bytes,
+        );
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .created
+            .fetch_add(1, Ordering::Relaxed);
+        atomic_add_live_peak(
+            &GLOBAL_INLINE_TEXTURE_TELEMETRY.live_count,
+            &GLOBAL_INLINE_TEXTURE_TELEMETRY.peak_live_count,
+            1,
+        );
+        atomic_add_live_peak(
+            &GLOBAL_INLINE_TEXTURE_TELEMETRY.live_estimated_bytes,
+            &GLOBAL_INLINE_TEXTURE_TELEMETRY.peak_live_estimated_bytes,
+            estimated_bytes,
+        );
+    }
+
+    pub fn record_evicted(&self, estimated_bytes: u64, purged_views: u64) {
+        atomic_sub_saturating(&self.live_count, 1);
+        atomic_sub_saturating(&self.live_estimated_bytes, estimated_bytes);
+        self.evicted_count.fetch_add(1, Ordering::Relaxed);
+        self.evicted_bytes
+            .fetch_add(estimated_bytes, Ordering::Relaxed);
+        self.pending_retire_count.fetch_add(1, Ordering::Relaxed);
+        self.pending_retire_bytes
+            .fetch_add(estimated_bytes, Ordering::Relaxed);
+        if purged_views > 0 {
+            atomic_sub_saturating(&self.views_live_count, purged_views);
+            self.views_purged_count
+                .fetch_add(purged_views, Ordering::Relaxed);
+        }
+        atomic_sub_saturating(&GLOBAL_INLINE_TEXTURE_TELEMETRY.live_count, 1);
+        atomic_sub_saturating(
+            &GLOBAL_INLINE_TEXTURE_TELEMETRY.live_estimated_bytes,
+            estimated_bytes,
+        );
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .evicted_count
+            .fetch_add(1, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .evicted_bytes
+            .fetch_add(estimated_bytes, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .pending_retire_count
+            .fetch_add(1, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .pending_retire_bytes
+            .fetch_add(estimated_bytes, Ordering::Relaxed);
+        if purged_views > 0 {
+            atomic_sub_saturating(
+                &GLOBAL_INLINE_TEXTURE_TELEMETRY.views_live_count,
+                purged_views,
+            );
+            GLOBAL_INLINE_TEXTURE_TELEMETRY
+                .views_purged_count
+                .fetch_add(purged_views, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_retired_destroyed(&self, count: u64, estimated_bytes: u64) {
+        atomic_sub_saturating(&self.pending_retire_count, count);
+        atomic_sub_saturating(&self.pending_retire_bytes, estimated_bytes);
+        self.retired_destroyed_count
+            .fetch_add(count, Ordering::Relaxed);
+        self.retired_destroyed_bytes
+            .fetch_add(estimated_bytes, Ordering::Relaxed);
+        atomic_sub_saturating(&GLOBAL_INLINE_TEXTURE_TELEMETRY.pending_retire_count, count);
+        atomic_sub_saturating(
+            &GLOBAL_INLINE_TEXTURE_TELEMETRY.pending_retire_bytes,
+            estimated_bytes,
+        );
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .retired_destroyed_count
+            .fetch_add(count, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .retired_destroyed_bytes
+            .fetch_add(estimated_bytes, Ordering::Relaxed);
+    }
+
+    pub fn record_retired_failed_closed(&self, count: u64, estimated_bytes: u64) {
+        atomic_sub_saturating(&self.pending_retire_count, count);
+        atomic_sub_saturating(&self.pending_retire_bytes, estimated_bytes);
+        atomic_sub_saturating(&GLOBAL_INLINE_TEXTURE_TELEMETRY.pending_retire_count, count);
+        atomic_sub_saturating(
+            &GLOBAL_INLINE_TEXTURE_TELEMETRY.pending_retire_bytes,
+            estimated_bytes,
+        );
+    }
+
+    pub fn record_live_dropped_on_shutdown(&self, count: u64, estimated_bytes: u64, views: u64) {
+        atomic_sub_saturating(&self.live_count, count);
+        atomic_sub_saturating(&self.live_estimated_bytes, estimated_bytes);
+        atomic_sub_saturating(&self.views_live_count, views);
+        atomic_sub_saturating(&GLOBAL_INLINE_TEXTURE_TELEMETRY.live_count, count);
+        atomic_sub_saturating(
+            &GLOBAL_INLINE_TEXTURE_TELEMETRY.live_estimated_bytes,
+            estimated_bytes,
+        );
+        atomic_sub_saturating(&GLOBAL_INLINE_TEXTURE_TELEMETRY.views_live_count, views);
+    }
+
+    pub fn record_view_registered_live(&self) {
+        self.views_live_count.fetch_add(1, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .views_live_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_view_attached_to_retired(&self) {
+        self.views_purged_count.fetch_add(1, Ordering::Relaxed);
+        GLOBAL_INLINE_TEXTURE_TELEMETRY
+            .views_purged_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> InlineTextureResidencySnapshot {
+        InlineTextureResidencySnapshot {
+            created: self.created.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            texture_addr_hits: self.texture_addr_hits.load(Ordering::Relaxed),
+            texture_addr_miss_untracked: self.texture_addr_miss_untracked.load(Ordering::Relaxed),
+            texture_addr_miss_desc_mismatch: self
+                .texture_addr_miss_desc_mismatch
+                .load(Ordering::Relaxed),
+            texture_addr_miss_uav_unsupported: self
+                .texture_addr_miss_uav_unsupported
+                .load(Ordering::Relaxed),
+            live_count: self.live_count.load(Ordering::Relaxed),
+            live_estimated_bytes: self.live_estimated_bytes.load(Ordering::Relaxed),
+            peak_live_count: self.peak_live_count.load(Ordering::Relaxed),
+            peak_live_estimated_bytes: self.peak_live_estimated_bytes.load(Ordering::Relaxed),
+            evicted_count: self.evicted_count.load(Ordering::Relaxed),
+            evicted_bytes: self.evicted_bytes.load(Ordering::Relaxed),
+            retired_destroyed_count: self.retired_destroyed_count.load(Ordering::Relaxed),
+            retired_destroyed_bytes: self.retired_destroyed_bytes.load(Ordering::Relaxed),
+            pending_retire_count: self.pending_retire_count.load(Ordering::Relaxed),
+            pending_retire_bytes: self.pending_retire_bytes.load(Ordering::Relaxed),
+            views_live_count: self.views_live_count.load(Ordering::Relaxed),
+            views_purged_count: self.views_purged_count.load(Ordering::Relaxed),
+            budget_bytes: self.budget_bytes.load(Ordering::Relaxed),
+            max_entries: self.max_entries.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Combined privacy-safe telemetry summary for ReBAR direct slab usage, `ShadowArena`
+/// slab-origin attribution (`#1075`), and inline Xbox texture residency (`#1083`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct D3D12TelemetrySummary {
     pub rebar: RebarTelemetrySnapshot,
     pub shadow_slabs_by_origin: ShadowSlabOriginSnapshot,
+    pub inline_textures: InlineTextureResidencySnapshot,
 }
 
 static GLOBAL_REBAR_TELEMETRY: RebarTelemetry = RebarTelemetry::new();
 static GLOBAL_SHADOW_SLAB_ORIGINS: ShadowSlabOriginStats = ShadowSlabOriginStats::new();
+static GLOBAL_INLINE_TEXTURE_TELEMETRY: InlineTextureResidencyTelemetry =
+    InlineTextureResidencyTelemetry::new();
 
 /// Snapshot process-global ReBAR telemetry counters.
 #[must_use]
@@ -314,11 +672,19 @@ pub fn snapshot_global_shadow_slabs_by_origin() -> ShadowSlabOriginSnapshot {
     GLOBAL_SHADOW_SLAB_ORIGINS.snapshot()
 }
 
-/// Snapshot combined process-global ReBAR + `ShadowArena` slab-origin telemetry.
+/// Snapshot process-global inline Xbox texture residency telemetry (`#1083`).
+#[must_use]
+pub fn snapshot_global_inline_texture_telemetry() -> InlineTextureResidencySnapshot {
+    GLOBAL_INLINE_TEXTURE_TELEMETRY.snapshot()
+}
+
+/// Snapshot combined process-global ReBAR, `ShadowArena` slab-origin, and inline texture
+/// residency telemetry.
 #[must_use]
 pub fn snapshot_global_d3d12_telemetry_summary() -> D3D12TelemetrySummary {
     D3D12TelemetrySummary {
         rebar: snapshot_global_rebar_telemetry(),
         shadow_slabs_by_origin: snapshot_global_shadow_slabs_by_origin(),
+        inline_textures: snapshot_global_inline_texture_telemetry(),
     }
 }
