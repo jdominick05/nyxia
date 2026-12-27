@@ -102,6 +102,8 @@ pub(super) enum QueueDiagStage {
     BeginCommandList,
     EndCommandList,
     Replay,
+    ReaperFailed,
+    BvhValidateWait,
     Submit,
 }
 
@@ -113,6 +115,8 @@ impl QueueDiagStage {
             QueueDiagStage::BeginCommandList => "begin_command_list",
             QueueDiagStage::EndCommandList => "end_command_list",
             QueueDiagStage::Replay => "replay",
+            QueueDiagStage::ReaperFailed => "reaper_failed",
+            QueueDiagStage::BvhValidateWait => "bvh_validate_wait",
             QueueDiagStage::Submit => "submit",
         }
     }

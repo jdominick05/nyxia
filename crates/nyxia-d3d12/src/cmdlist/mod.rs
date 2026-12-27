@@ -1948,7 +1948,9 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.compute_pso_bvh_telemetry_root_param = None;
         rec.bound_va_table_state = None;
         rec.last_shadow_safe_va_table_binding = None;
-        rec.segment_bound_descriptor_params.clear();
+        // Preserve `segment_bound_descriptor_params`: `ClearState` keeps recording onto the same
+        // active host `CommandListId`, whose push-constant shadow retains prior non-zero root
+        // descriptors until a fresh segment is opened (or `Reset`/`Drop`).
         rec.compute_pso_uses_unguarded_psb_bitcast = false;
         rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
         rec.compute_pso_uses_unbounded_psb_bitcast = false;

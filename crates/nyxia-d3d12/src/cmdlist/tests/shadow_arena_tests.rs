@@ -108,9 +108,10 @@ fn setup_shadow_harness(
         Arc::clone(&buf_reaper),
     ));
     va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
+    let descriptors = Arc::new(DescriptorRegistry::new());
     let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
         Arc::clone(&host),
-        Arc::new(DescriptorRegistry::new()),
+        Arc::clone(&descriptors),
         Arc::clone(&buffer_addrs),
         Arc::new(RwLock::new(HashMap::new())),
         Some(Arc::new(UmaAutoImporter::new(
@@ -2135,4 +2136,639 @@ fn shadow_arena_unbound_mutating_param_without_uma_forces_segment_split() {
     assert!(emitted.iter().any(|r| r.parameter == 0));
     assert!(!emitted.iter().any(|r| r.parameter == 1));
     assert!(!shadow_arena.has_any());
+}
+
+#[test]
+fn compute_segment_split_restores_heaps_pso_roots_va_table_and_bvh_telemetry() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut test_host_val = ReplayTestHost::new().with_max_buffer_bytes(1024 * 1024);
+    test_host_val.features.descriptor_heap_roots = true;
+    let test_host = Arc::new(test_host_val);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let buf_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let handle_reaper = Arc::new(DeferredHostHandleReaper::new());
+    let rt_control = Arc::new(RtControlState::with_config(
+        crate::rt_control::RtControlConfig {
+            bvh_telemetry_enabled: true,
+            ..crate::rt_control::RtControlConfig::default()
+        },
+    ));
+    let shadow_arena = Arc::new(ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&buf_reaper),
+    ));
+    let va_table = Arc::new(GpuVaTableOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&buf_reaper),
+    ));
+    va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        Some(Arc::new(UmaAutoImporter::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            None,
+            None,
+            true,
+        ))),
+        None,
+        handle_reaper,
+        Some(timeline),
+        Some(Arc::clone(&va_table)),
+        Arc::clone(&rt_control),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cmdlist");
+    cl.state.set_shadow_arena(Arc::clone(&shadow_arena));
+
+    let slab_va = 0xA100_0000u64;
+    let slab_size = 65536u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let dev_va = 0xA200_0000u64;
+    let dev_buf = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert(dev_va, slab_size, dev_buf);
+
+    let heap_id = host
+        .create_descriptor_heap(&gantry_host_api::descriptor::DescriptorHeapDesc::new(
+            gantry_host_api::descriptor::DescriptorKind::ShaderResourceView,
+            8,
+        ))
+        .expect("heap");
+    let (storage, _) = crate::heap::try_alloc_descriptor_heap_storage(8).expect("storage");
+    let srv_heap = crate::heap::new_descriptor_heap(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        crate::types::D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 8,
+            flags: crate::types::D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        Some(heap_id),
+        crate::heap::HeapCpuBacking::Owned(crate::heap::OwnedHeapBacking::Heap(storage)),
+        vec![crate::heap::CpuDescriptorSlot::Empty; 8],
+    )
+    .expect("srv heap");
+    let srv_entry = descriptors
+        .get(srv_heap.state.heap_id)
+        .expect("srv heap entry");
+    let owned_heap = Arc::new(crate::host_handle::OwnedDescriptorHeap::new(
+        Arc::clone(&host),
+        heap_id,
+        Arc::clone(&cl.state.deferred_host_handle_reaper),
+    ));
+
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &cl.state.deferred_host_handle_reaper,
+        &[
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 1,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 1,
+                register_space: 0,
+                dword_count: 8,
+            },
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 2,
+                register_space: 0,
+                dword_count: 2,
+            },
+            gantry_host_api::pipeline::RootParameter::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: &[gantry_host_api::pipeline::TableRange {
+                    kind: gantry_host_api::descriptor::DescriptorKind::ShaderResourceView,
+                    count: 1,
+                }],
+            },
+        ],
+    );
+    let root_params = vec![
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 1,
+            register_space: 0,
+        },
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        },
+        RootParamMeta::Constants {
+            shader_register: 1,
+            register_space: 0,
+            dword_count: 8,
+        },
+        RootParamMeta::Constants {
+            shader_register: 2,
+            register_space: 0,
+            dword_count: 2,
+        },
+        RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![gantry_host_api::pipeline::TableRange {
+                kind: gantry_host_api::descriptor::DescriptorKind::ShaderResourceView,
+                count: 1,
+            }],
+        },
+    ];
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    cl.state
+        .set_bvh_telemetry(crate::rt_control::BvhTelemetryBuffer::new(Arc::clone(
+            &host,
+        )));
+
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(Arc::clone(&pso));
+        rec.compute_root.params = root_params.clone();
+        rec.compute_root.pso_params = Some(Arc::new(root_params));
+        rec.descriptor_heaps.push(Arc::clone(&owned_heap));
+        rec.compute_pso_uses_va_translated_bda = true;
+        rec.compute_pso_va_table_root_param = Some(3);
+        rec.compute_pso_bvh_telemetry_root_param = Some(4);
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = (1u64 << 0) | (1u64 << 1);
+        rec.compute_pso_mutating_unknown_root = false;
+        rec.compute_pso_mutating_va_translated = true;
+        rec.compute_root
+            .constants
+            .insert(2, vec![0x1122_3344, 0x5566_7788]);
+        rec.compute_root.tables.insert(
+            5,
+            crate::cmdlist::recording::BoundTable {
+                heap: srv_entry,
+                ranges: vec![DescriptorRange::new(heap_id, 0, 1)],
+            },
+        );
+    }
+
+    // Dispatch 1: binds both param 0 (UMA slab) and param 1 (device buf) + shadow_safe VA table.
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, slab_va + 256);
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, dev_va + 256);
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert!(shadow_arena.has_current_shadow(slab_buf));
+    let seg0_id = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .segments
+        .last()
+        .unwrap()
+        .id;
+    let segs_after_d1 = cl.state.recording.lock().unwrap().segments.len();
+
+    // Clear tracking arrays and switch to normal VA table + unbound optional param 1.
+    test_host.descriptor_heap_calls.lock().unwrap().clear();
+    test_host.root_constant_calls.lock().unwrap().clear();
+    test_host.root_descriptor_calls.lock().unwrap().clear();
+    test_host.table_calls.lock().unwrap().clear();
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.compute_root.descriptors.remove(&1);
+        rec.compute_root.dirty = true;
+        rec.compute_pso_mutating_va_translated = false;
+    }
+
+    unsafe {
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert!(cl.state.has_split_compute_segments());
+    let (segs_len, seg1_id) = {
+        let rec = cl.state.recording.lock().unwrap();
+        (rec.segments.len(), rec.segments.last().unwrap().id)
+    };
+    assert_eq!(segs_len, segs_after_d1 + 1);
+    assert_ne!(seg0_id, seg1_id);
+
+    // Verify descriptor heaps, compute PSO, root constants/descriptors/tables, VA table
+    // (switched to shadow_safe = false), and BVH telemetry were all restored on seg1.
+    let heap_calls = test_host.descriptor_heap_calls.lock().unwrap();
+    assert!(
+        heap_calls
+            .iter()
+            .any(|(id, hs)| *id == seg1_id && hs == &[heap_id]),
+        "descriptor heap must be restored on split segment: {heap_calls:?}"
+    );
+    let ops_seg1 = test_host
+        .ops
+        .lock()
+        .unwrap()
+        .get(&seg1_id)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        ops_seg1.contains(&"bind_compute_pipeline"),
+        "compute PSO must be restored on split segment: {ops_seg1:?}"
+    );
+    let rc_calls = test_host.root_constant_calls.lock().unwrap();
+    assert!(
+        rc_calls
+            .iter()
+            .any(|(p, data)| *p == 2 && data == &[0x1122_3344, 0x5566_7788]),
+        "root constants must be restored on split segment: {rc_calls:?}"
+    );
+    assert!(
+        rc_calls.iter().any(|(p, data)| *p == 3 && data.len() == 8),
+        "VA table root constants must be restored on split segment: {rc_calls:?}"
+    );
+    assert!(
+        rc_calls.iter().any(|(p, data)| *p == 4 && data.len() == 2),
+        "BVH telemetry root constants must be restored on split segment: {rc_calls:?}"
+    );
+    let rd_calls = test_host.root_descriptor_calls.lock().unwrap();
+    assert!(rd_calls.iter().any(|d| d.parameter == 0));
+    assert!(!rd_calls.iter().any(|d| d.parameter == 1));
+    let tbl_calls = test_host.table_calls.lock().unwrap();
+    assert!(
+        tbl_calls.iter().any(|(id, p, _)| *id == seg1_id && *p == 5),
+        "descriptor table must be restored on split segment: {tbl_calls:?}"
+    );
+    // Commit pending uploads and verify VA table binding exists for both shadow_safe and normal.
+    cl.state.commit_pending_va_table_uploads();
+    assert!(va_table.current_shadow_safe_va_table_binding().is_some());
+    assert!(va_table.current_va_table_binding().is_some());
+}
+
+#[test]
+fn clear_state_preserves_segment_bound_descriptor_params_and_forces_split() {
+    use crate::cmdlist::cmd_clear_state;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, _shadow_arena, _va, rt_control, cl) =
+        setup_shadow_harness(1024 * 1024);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+
+    let dev_va = 0xA300_0000u64;
+    let dev_buf = make_slab_buf(&*host, 65536);
+    buffer_addrs.insert(dev_va, 65536, dev_buf);
+
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &cl.state.deferred_host_handle_reaper,
+        &[
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 1,
+                register_space: 0,
+            },
+        ],
+    );
+    let root_params = vec![
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 1,
+            register_space: 0,
+        },
+    ];
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    let setup_pso = || {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(Arc::clone(&pso));
+        rec.compute_root.params = root_params.clone();
+        rec.compute_root.pso_params = Some(Arc::new(root_params.clone()));
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = (1u64 << 0) | (1u64 << 1);
+        rec.compute_pso_mutating_unknown_root = false;
+        rec.compute_pso_mutating_va_translated = false;
+    };
+    setup_pso();
+
+    // Dispatch 1 binds param 0 and param 1 on seg0.
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, dev_va);
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, dev_va + 256);
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    let segs_before = cl.state.recording.lock().unwrap().segments.len();
+    let seg0_id = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .segments
+        .last()
+        .unwrap()
+        .id;
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .segment_bound_descriptor_params
+            .contains(&1)
+    );
+
+    // Call ClearState: must preserve `segment_bound_descriptor_params` because recording stays
+    // on the same host CommandListId whose push-constant shadow still holds param 1.
+    unsafe { cmd_clear_state(cl.as_void_ptr(), std::ptr::null_mut()) };
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .segment_bound_descriptor_params
+            .contains(&1),
+        "ClearState must preserve segment_bound_descriptor_params"
+    );
+
+    // Rebind PSO and only param 0 (leaving param 1 unbound), then dispatch: MUST split segment!
+    setup_pso();
+    test_host.root_descriptor_calls.lock().unwrap().clear();
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, dev_va);
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert!(cl.state.has_split_compute_segments());
+    let segs_after = cl.state.recording.lock().unwrap().segments.len();
+    assert_eq!(segs_after, segs_before + 1);
+    let seg1_id = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .segments
+        .last()
+        .unwrap()
+        .id;
+    assert_ne!(seg0_id, seg1_id);
+    let rd_calls = test_host.root_descriptor_calls.lock().unwrap();
+    assert!(rd_calls.iter().any(|r| r.parameter == 0));
+    assert!(!rd_calls.iter().any(|r| r.parameter == 1));
+}
+
+#[test]
+fn replay_equivalence_preserves_split_compute_segments_and_shadow_safe_va_table() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, _shadow_arena, _va_table, rt_control, cl) =
+        setup_shadow_harness(1024 * 1024);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+
+    let slab_va = 0xA400_0000u64;
+    let slab_buf = make_slab_buf(&*host, 65536);
+    buffer_addrs.insert_uma_slab(slab_va, 65536, slab_buf);
+    let dev_va = 0xA500_0000u64;
+    let dev_buf = make_slab_buf(&*host, 65536);
+    buffer_addrs.insert(dev_va, 65536, dev_buf);
+
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &cl.state.deferred_host_handle_reaper,
+        &[
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 1,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 8,
+            },
+        ],
+    );
+    let root_params = vec![
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 1,
+            register_space: 0,
+        },
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        },
+    ];
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(Arc::clone(&pso));
+        rec.compute_root.params = root_params.clone();
+        rec.compute_root.pso_params = Some(Arc::new(root_params));
+        rec.compute_pso_uses_va_translated_bda = true;
+        rec.compute_pso_va_table_root_param = Some(2);
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = (1u64 << 0) | (1u64 << 1);
+        rec.compute_pso_mutating_unknown_root = false;
+        rec.compute_pso_mutating_va_translated = true;
+    }
+
+    // Dispatch 1 (shadow_safe = true) on seg0.
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, slab_va + 256);
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, dev_va + 256);
+        cmd_dispatch_inner(cl.as_void_ptr(), 2, 1, 1, None);
+    }
+    // Dispatch 2 (shadow_safe = false, param 1 unbound -> triggers split) on seg1.
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.compute_root.descriptors.remove(&1);
+        rec.compute_root.dirty = true;
+        rec.compute_pso_mutating_va_translated = false;
+    }
+    unsafe {
+        cmd_dispatch_inner(cl.as_void_ptr(), 3, 1, 1, None);
+    }
+    let vtbl = unsafe { &*cl.vtbl };
+    assert_eq!(
+        unsafe { (vtbl.close)(cl.as_void_ptr()) },
+        crate::com::S_OK,
+        "close failed: op={:?} reason={:?}",
+        cl.state.last_recorded_error_op(),
+        cl.state.last_recorded_error_reason()
+    );
+    assert!(cl.state.has_split_compute_segments());
+
+    let orig_va_ops: Vec<(usize, u32, bool)> = {
+        let rec = cl.state.recording.lock().unwrap();
+        rec.segments
+            .iter()
+            .filter(|s| !s.replay_ops.is_empty())
+            .enumerate()
+            .flat_map(|(seg_idx, s)| {
+                s.replay_ops.iter().filter_map(move |op| match *op {
+                    ReplayOp::SetVaTableRootConstants {
+                        parameter,
+                        shadow_safe,
+                    } => Some((seg_idx, parameter, shadow_safe)),
+                    _ => None,
+                })
+            })
+            .collect()
+    };
+    let orig_seg_count = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .segments
+        .iter()
+        .filter(|s| !s.replay_ops.is_empty())
+        .count();
+    assert_eq!(orig_seg_count, 2);
+    assert_eq!(orig_va_ops, vec![(0, 2, true), (1, 2, false)]);
+
+    test_host.captured_dispatches.lock().unwrap().clear();
+    let (replay_ids, _boundary, replay_uploads) = cl
+        .state
+        .materialize_replay_segments_for_submit_with_va()
+        .expect("materialize replay");
+    assert_eq!(replay_ids.len(), orig_seg_count);
+    assert!(cl.state.has_split_compute_segments());
+
+    let replayed_dispatches = test_host.captured_dispatches.lock().unwrap().clone();
+    assert_eq!(replayed_dispatches.len(), 2);
+    assert_eq!(replayed_dispatches[0].0, replay_ids[0]);
+    assert_eq!(replayed_dispatches[0].1, DispatchArgs::new(2, 1, 1));
+    assert_eq!(replayed_dispatches[1].0, replay_ids[1]);
+    assert_eq!(replayed_dispatches[1].1, DispatchArgs::new(3, 1, 1));
+
+    for upload in replay_uploads {
+        upload.discard();
+    }
+    for id in replay_ids {
+        host.destroy_command_list(id);
+    }
+}
+
+#[test]
+fn va_table_buffer_lifetime_waits_for_submission_ticket_and_never_destroys_on_device_lost() {
+    let test_host = Arc::new(ReplayTestHost::new());
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let buf_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let va_owner = Arc::new(GpuVaTableOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&buf_reaper),
+    ));
+
+    let slab1 = make_slab_buf(&*host, 65536);
+    buffer_addrs.insert(0xB100_0000, 65536, slab1);
+    let cmd1 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd1");
+    host.begin_command_list(cmd1).expect("begin1");
+    let up1 = va_owner
+        .sync_snapshot_with_copy(cmd1, CommandListKind::Compute)
+        .expect("up1");
+    let old_table_buf = up1.binding.table_buffer;
+    host.end_command_list(cmd1).expect("end1");
+    up1.commit_after_submit();
+    let _ = buf_reaper.reap_completed(&*host);
+
+    // Pin a queue ticket in flight (fence=0 < ticket=1), then supersede the VA table buffer.
+    let fence = host.create_fence(0).expect("fence");
+    let queue_reaper = Arc::new(crate::queue::ScratchBufferReaper::new(
+        Arc::clone(&host),
+        fence,
+    ));
+    timeline.register_queue(&queue_reaper);
+    queue_reaper.record_submitted(1);
+
+    let slab2 = make_slab_buf(&*host, 65536);
+    buffer_addrs.insert(0xB200_0000, 65536, slab2);
+    let cmd2 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd2");
+    host.begin_command_list(cmd2).expect("begin2");
+    let up2 = va_owner
+        .sync_snapshot_with_copy(cmd2, CommandListKind::Compute)
+        .expect("up2");
+    assert_ne!(up2.binding.table_buffer, old_table_buf);
+    host.end_command_list(cmd2).expect("end2");
+    let destroyed_before_commit = test_host.destroyed_buffers.load(Ordering::Relaxed);
+    up2.commit_after_submit();
+    // Superseded table buffer + staging buffer must stay alive while ticket 1 is in flight.
+    let _ = buf_reaper.reap_completed(&*host);
+    assert_eq!(
+        test_host.destroyed_buffers.load(Ordering::Relaxed),
+        destroyed_before_commit,
+        "VA table buffers must stay alive while submitted ticket is in flight"
+    );
+
+    // Complete ticket 1 -> superseded table buffer and staging buffer are destroyed now.
+    test_host.inner.signal_fence(fence, 1).expect("signal 1");
+    let _ = buf_reaper.reap_completed(&*host);
+    assert!(
+        test_host.destroyed_buffers.load(Ordering::Relaxed) >= destroyed_before_commit + 2,
+        "completed ticket must reap superseded VA table buffer and staging buffer"
+    );
+
+    // Case 2: DeviceLost / queue failure -> retiring a VA table buffer must NEVER destroy it.
+    queue_reaper.record_submitted(2);
+    timeline.mark_queue_failed();
+    let slab3 = make_slab_buf(&*host, 65536);
+    buffer_addrs.insert(0xB300_0000, 65536, slab3);
+    let cmd3 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd3");
+    host.begin_command_list(cmd3).expect("begin3");
+    let up3 = va_owner
+        .sync_snapshot_with_copy(cmd3, CommandListKind::Compute)
+        .expect("up3");
+    host.end_command_list(cmd3).expect("end3");
+    let destroyed_before_fail = test_host.destroyed_buffers.load(Ordering::Relaxed);
+    up3.discard();
+    let _ = buf_reaper.reap_completed(&*host);
+    assert_eq!(
+        test_host.destroyed_buffers.load(Ordering::Relaxed),
+        destroyed_before_fail,
+        "failed queue / DeviceLost must NEVER destroy retired VA table buffers"
+    );
 }
