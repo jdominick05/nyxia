@@ -4,10 +4,11 @@ use crate::host_handle::{OwnedComputePipeline, OwnedDescriptorHeap, OwnedRootSig
 use crate::pipeline::{GraphicsPipelineTemplate, UnavailablePsoInfo};
 use crate::trace::PsoTraceStage;
 use gantry_host_api::command::{
-    ColorAttachment, CommandListKind, DepthAttachment, LoadOp, Rect, RenderPassDesc, RootConstants,
-    ScissorRect, StoreOp, Viewport,
+    Barrier, ColorAttachment, CommandListKind, DepthAttachment, LoadOp, Rect, RenderPassDesc,
+    RootConstants, ScissorRect, StoreOp, Viewport,
 };
-use gantry_host_api::{CommandListId, DescriptorHeapId, GpuError, GpuResult, HostGpu};
+use gantry_host_api::resource::ResourceState;
+use gantry_host_api::{BufferId, CommandListId, DescriptorHeapId, GpuError, GpuResult, HostGpu};
 use std::sync::Arc;
 
 use super::{
@@ -2000,6 +2001,11 @@ impl Recording {
             let Some(cmd) = self.ensure_segment_kind(host, CommandListKind::Graphics) else {
                 return Err("ensure_segment_failed");
             };
+            if let Err(e) = self.restore_shadow_indirect_chunks_to_uav(host, cmd) {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                self.record_err_for("ShadowRestoreIndirectChunks", Err(e));
+                return Err(reason);
+            }
             for (buf_id, slab_off, size) in root_promotions {
                 if let Err(e) = sa.promote_range_to_shadow(
                     host,
@@ -2188,6 +2194,11 @@ impl Recording {
         }
         let active_shadow = if shadow_mode { shadow_arena } else { None };
         if let Some(sa) = active_shadow.filter(|sa| sa.has_any()) {
+            if let Err(e) = self.restore_shadow_indirect_chunks_to_uav(&**host, cmd) {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                self.record_err_for("ShadowRestoreIndirectChunks", Err(e));
+                return Err(reason);
+            }
             let _ = sa.reconcile_coherent_cpu_writes();
             // Reconcile bound compute descriptor tables and bindless CBV/SRV/UAV heap against
             // live `SlabOwnershipMap` (promoting UAV & Mixed SRV slots in-band outside render pass).
@@ -2808,7 +2819,14 @@ impl Recording {
         if let Some(seg) = self.segments.last_mut() {
             if !seg.ended {
                 let seg_id = seg.id;
-                seg.ended = true;
+                let seg_kind = seg.kind;
+                if seg_kind != CommandListKind::Copy {
+                    let r = self.restore_shadow_indirect_chunks_to_uav(host, seg_id);
+                    self.record_err_for("ShadowRestoreIndirectChunks", r);
+                }
+                if let Some(seg) = self.segments.last_mut() {
+                    seg.ended = true;
+                }
                 let r = host.end_command_list(seg_id);
                 self.record_err_for("EndCommandList", r);
             }
@@ -2921,7 +2939,11 @@ impl Recording {
             && !seg.ended
         {
             let seg_id = seg.id;
-            seg.ended = true;
+            let r = self.restore_shadow_indirect_chunks_to_uav(host, seg_id);
+            self.record_err_for("ShadowRestoreIndirectChunks", r);
+            if let Some(seg) = self.segments.last_mut() {
+                seg.ended = true;
+            }
             let r = host.end_command_list(seg_id);
             self.record_err_for("EndCommandList", r);
         }
@@ -2960,6 +2982,75 @@ impl Recording {
         if let Some(seg) = self.segments.last_mut() {
             seg.dispatch_count = seg.dispatch_count.saturating_add(1);
         }
+    }
+
+    /// Return `true` when `buf_id` is currently tracked as transitioned to
+    /// `ResourceState::IndirectArgument` on the active host command-list segment (`#1091`).
+    #[inline]
+    pub(in crate::cmdlist) fn is_shadow_chunk_in_indirect_state(&self, buf_id: BufferId) -> bool {
+        self.shadow_chunks_in_indirect_state.contains(&buf_id)
+    }
+
+    /// Record that `buf_id` was transitioned `UnorderedAccess -> IndirectArgument` on the active
+    /// host command-list segment (`#1091`).
+    #[inline]
+    pub(in crate::cmdlist) fn mark_shadow_chunk_indirect_state(&mut self, buf_id: BufferId) {
+        if !self.shadow_chunks_in_indirect_state.contains(&buf_id) {
+            self.shadow_chunks_in_indirect_state.push(buf_id);
+        }
+    }
+
+    /// If `buf_id` is currently in `ResourceState::IndirectArgument` on `cmd`, emit a single
+    /// `IndirectArgument -> UnorderedAccess` barrier and remove it from the tracking set (`#1091`).
+    pub(in crate::cmdlist) fn restore_shadow_chunk_indirect_to_uav(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        buf_id: BufferId,
+    ) -> GpuResult<()> {
+        let Some(pos) = self
+            .shadow_chunks_in_indirect_state
+            .iter()
+            .position(|&id| id == buf_id)
+        else {
+            return Ok(());
+        };
+        let barrier = Barrier::buffer(
+            buf_id,
+            ResourceState::IndirectArgument,
+            ResourceState::UnorderedAccess,
+        );
+        host.barriers(cmd, &[barrier])?;
+        self.shadow_chunks_in_indirect_state.swap_remove(pos);
+        Ok(())
+    }
+
+    /// Restore every tracked shadow chunk currently in `ResourceState::IndirectArgument` back to
+    /// canonical `ResourceState::UnorderedAccess` on `cmd` and clear the tracking set (`#1091`).
+    ///
+    /// Zero-cost no-op when no shadow chunk is in `IndirectArgument` state.
+    pub(in crate::cmdlist) fn restore_shadow_indirect_chunks_to_uav(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+    ) -> GpuResult<()> {
+        if self.shadow_chunks_in_indirect_state.is_empty() {
+            return Ok(());
+        }
+        let barriers: Vec<Barrier> = self
+            .shadow_chunks_in_indirect_state
+            .iter()
+            .map(|&buf_id| {
+                Barrier::buffer(
+                    buf_id,
+                    ResourceState::IndirectArgument,
+                    ResourceState::UnorderedAccess,
+                )
+            })
+            .collect();
+        host.barriers(cmd, &barriers)?;
+        self.shadow_chunks_in_indirect_state.clear();
+        Ok(())
     }
 
     pub(in crate::cmdlist) fn end_pass_if_active(&mut self, host: &dyn HostGpu) {

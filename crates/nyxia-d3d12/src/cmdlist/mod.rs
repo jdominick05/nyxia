@@ -2059,6 +2059,7 @@ fn new_command_list_with_vtbl_and_allocator(
         last_graphics_shadow_generation: 0,
         last_ia_shadow_generation: 0,
         ia_shadow_redirected: false,
+        shadow_chunks_in_indirect_state: Vec::new(),
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
         bound_graphics_variant: None,
@@ -2157,8 +2158,17 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
     rec.end_pass_if_active(&*obj.state.host);
     if let Some(seg) = rec.segments.last_mut() {
         if !seg.ended {
-            let r = obj.state.host.end_command_list(seg.id);
-            seg.ended = true;
+            let seg_id = seg.id;
+            let seg_kind = seg.kind;
+            if seg_kind != gantry_host_api::command::CommandListKind::Copy {
+                let restore_res =
+                    rec.restore_shadow_indirect_chunks_to_uav(&*obj.state.host, seg_id);
+                rec.record_err_for("ShadowRestoreIndirectChunks", restore_res);
+            }
+            let r = obj.state.host.end_command_list(seg_id);
+            if let Some(seg) = rec.segments.last_mut() {
+                seg.ended = true;
+            }
             rec.record_err_for("EndCommandList", r);
         }
     }
@@ -2374,6 +2384,7 @@ unsafe fn cmd_reset_inner(
             rec.last_graphics_shadow_generation = 0;
             rec.last_ia_shadow_generation = 0;
             rec.ia_shadow_redirected = false;
+            rec.shadow_chunks_in_indirect_state.clear();
             rec.unavailable_compute_pso = None;
             rec.unavailable_graphics_pso = None;
             rec.bound_graphics_variant = None;

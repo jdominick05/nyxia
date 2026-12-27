@@ -25,8 +25,9 @@ pub use bvh_validate::{
     walk_tlas_to_triangles,
 };
 pub(crate) use bvh_validate::{
-    BvhValidationCaptureGuard, read_shadow_subranges, record_tlas_builder_overlap,
-    validate_and_record_subranges, validate_and_record_traversal_roots,
+    BvhValidationCaptureGuard, read_shadow_subranges, record_recent_builder_subranges,
+    record_tlas_builder_overlap_for_device, validate_and_record_subranges,
+    validate_and_record_traversal_roots,
 };
 pub use config::{
     DIAG_PSB_UMA_MODE_ENV, DIAG_SHADOW_ANCHORS_ENV, DIAG_SHADOW_LOOP3_ENV,

@@ -83,6 +83,13 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
         let cmd_kind = rec
             .active_segment()
             .map_or(CommandListKind::Graphics, |s| s.kind);
+        if cmd_kind != CommandListKind::Copy
+            && let Err(e) = rec.restore_shadow_indirect_chunks_to_uav(&*obj.state.host, cmd)
+        {
+            rec.record_err(Err(e));
+            trace_xbox_copymem("shadow_restore_err", size, flags, E_FAIL);
+            return E_FAIL;
+        }
         let anchors_enabled = obj.state.rt_control.diag_shadow_anchors_enabled();
         let same_buf_overlap = src_buf == dst_buf
             && src_off < dst_off.saturating_add(size)

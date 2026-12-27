@@ -1072,6 +1072,10 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                                         Vec::new()
                                     };
                                 for target in bvh_validate_targets {
+                                    crate::rt_control::record_recent_builder_subranges(
+                                        target.shadow_arena.buffer_addrs_arc(),
+                                        &target.subranges,
+                                    );
                                     let after_reads = crate::rt_control::read_shadow_subranges(
                                         &*obj.state.host,
                                         &target.shadow_arena,
@@ -1086,7 +1090,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                                     );
                                 }
                                 for target in bvh_traversal_validate_targets {
-                                    let _ = crate::rt_control::record_tlas_builder_overlap(
+                                    let _ = crate::rt_control::record_tlas_builder_overlap_for_device(
                                         &target.buffer_addrs,
                                         &builder_subs,
                                         &target.roots,

@@ -231,43 +231,168 @@ fn stage_host_visible_indirect_buffers(
     Ok((arg_addr, count_addr))
 }
 
-/// Resolve an indirect argument or count buffer against [`super::shadow_arena::ShadowArenaOwner`]
-/// outside any render pass (`#1066`).
+/// Planned resolution of one indirect argument or count buffer against
+/// [`super::shadow_arena::ShadowArenaOwner`] (`#1066`, `#1091`).
+struct IndirectShadowPlan {
+    buf_id: BufferId,
+    host_offset: u64,
+    span_bytes: u64,
+    chunk_buf: BufferId,
+    shadow_bda: GpuAddress,
+    /// `true` when the range is currently `Mixed` and requires an in-band guest→shadow gap copy.
+    needs_promote: bool,
+}
+
+/// Purely classify `buf` against `shadow_arena` without ending render passes or emitting barriers
+/// (`#1091`).
 ///
-/// Returns `(effective_bda, is_shadow)`. When routed to `S_shadow` (`AllShadow` or `Mixed` with
-/// in-band gap fill), emits an `UnorderedAccess -> IndirectArgument` barrier on the shadow chunk.
-fn resolve_indirect_buffer_for_shadow(
+/// - Returns `Ok(None)` when `buf` is unshadowed or `AllGuest` (read live guest BDA directly).
+/// - Returns `Ok(Some(plan))` when `buf` is `AllShadow` (`needs_promote: false`) or `Mixed`
+///   (`needs_promote: true`), verifying it fits within a single shadow chunk.
+/// - Fails closed with `Err(GpuError::OutOfRange)` if a shadowed/mixed span crosses a chunk
+///   boundary or lies outside the shadowed slab.
+fn plan_indirect_shadow_buffer(
+    buf: &ResolvedIndirectBuffer<'_>,
+    shadow_arena: &super::shadow_arena::ShadowArenaOwner,
+) -> GpuResult<Option<IndirectShadowPlan>> {
+    if !shadow_arena.has_any() || buf.span_bytes == 0 {
+        return Ok(None);
+    }
+    let Some(entry) = shadow_arena.get(buf.buf_id) else {
+        return Ok(None);
+    };
+    let end = buf
+        .host_offset
+        .checked_add(buf.span_bytes)
+        .ok_or(GpuError::OutOfRange)?;
+    if end > entry.total_bytes {
+        return Err(GpuError::OutOfRange);
+    }
+    let class = entry.classify_range(buf.host_offset, end);
+    match class {
+        super::shadow_arena::RangeClassification::AllGuest => Ok(None),
+        super::shadow_arena::RangeClassification::AllShadow
+        | super::shadow_arena::RangeClassification::Mixed => {
+            let (shadow_bda, _, chunk_buf) = entry
+                .resolve_range(buf.host_offset, buf.span_bytes)
+                .map_err(|_| GpuError::OutOfRange)?;
+            Ok(Some(IndirectShadowPlan {
+                buf_id: buf.buf_id,
+                host_offset: buf.host_offset,
+                span_bytes: buf.span_bytes,
+                chunk_buf,
+                shadow_bda,
+                needs_promote: class == super::shadow_arena::RangeClassification::Mixed,
+            }))
+        }
+    }
+}
+
+/// Apply `Mixed -> AllShadow` promotions and once-per-chunk `UnorderedAccess -> IndirectArgument`
+/// transitions strictly outside any render pass (`#1066`, `#1091`).
+///
+/// Always performs **all** promotions (restoring any target chunk already in `IndirectArgument`
+/// back to `UnorderedAccess` before gap-copying into it) **before** emitting any
+/// `UnorderedAccess -> IndirectArgument` transition so `arg` and `count` sharing a chunk never
+/// suffer a copy-while-`IndirectArgument` hazard or emit duplicate barriers.
+fn apply_indirect_shadow_plans(
     host: &dyn HostGpu,
+    rec: &mut Recording,
     cmd: CommandListId,
     cmd_kind: CommandListKind,
-    buf: &ResolvedIndirectBuffer<'_>,
-    shadow_arena: Option<&super::shadow_arena::ShadowArenaOwner>,
-) -> GpuResult<(GpuAddress, bool)> {
-    let Some(sa) = shadow_arena.filter(|sa| sa.has_any()) else {
-        return Ok((buf.host_addr, false));
-    };
-    let Some(resolved) = sa.resolve_read_buffer(
-        host,
-        cmd,
-        cmd_kind,
-        buf.buf_id,
-        buf.host_offset,
-        buf.span_bytes,
-    )?
-    else {
-        return Ok((buf.host_addr, false));
-    };
-    if resolved.is_shadow {
-        let barrier = gantry_host_api::command::Barrier::buffer(
-            resolved.buffer_id,
-            gantry_host_api::resource::ResourceState::UnorderedAccess,
-            gantry_host_api::resource::ResourceState::IndirectArgument,
-        );
-        host.barriers(cmd, &[barrier])?;
-        Ok((resolved.bda, true))
-    } else {
-        Ok((buf.host_addr, false))
+    shadow_arena: &super::shadow_arena::ShadowArenaOwner,
+    arg_default: GpuAddress,
+    arg_plan: Option<&IndirectShadowPlan>,
+    count_default: Option<GpuAddress>,
+    count_plan: Option<&IndirectShadowPlan>,
+) -> GpuResult<((GpuAddress, bool), (Option<GpuAddress>, bool))> {
+    // Phase 1: promote all `Mixed` ranges first (restoring their chunk to `UnorderedAccess` if
+    // already transitioned to `IndirectArgument`).
+    let mut arg_active = arg_plan.is_some();
+    if let Some(plan) = arg_plan
+        && plan.needs_promote
+    {
+        rec.restore_shadow_chunk_indirect_to_uav(host, cmd, plan.chunk_buf)?;
+        let _ = shadow_arena.promote_range_to_shadow(
+            host,
+            cmd,
+            cmd_kind,
+            plan.buf_id,
+            plan.host_offset,
+            plan.span_bytes,
+            super::shadow_arena::PromoteMode::ReadModifyWrite,
+        )?;
+        arg_active = shadow_arena.get(plan.buf_id).is_some_and(|e| {
+            e.classify_range(
+                plan.host_offset,
+                plan.host_offset.saturating_add(plan.span_bytes),
+            ) == super::shadow_arena::RangeClassification::AllShadow
+        });
     }
+    let mut count_active = count_plan.is_some();
+    if let Some(plan) = count_plan
+        && plan.needs_promote
+    {
+        rec.restore_shadow_chunk_indirect_to_uav(host, cmd, plan.chunk_buf)?;
+        let _ = shadow_arena.promote_range_to_shadow(
+            host,
+            cmd,
+            cmd_kind,
+            plan.buf_id,
+            plan.host_offset,
+            plan.span_bytes,
+            super::shadow_arena::PromoteMode::ReadModifyWrite,
+        )?;
+        count_active = shadow_arena.get(plan.buf_id).is_some_and(|e| {
+            e.classify_range(
+                plan.host_offset,
+                plan.host_offset.saturating_add(plan.span_bytes),
+            ) == super::shadow_arena::RangeClassification::AllShadow
+        });
+    }
+
+    // Phase 2: transition each newly-needed unique shadow chunk once to `IndirectArgument`.
+    let mut to_transition: Vec<BufferId> = Vec::new();
+    if arg_active
+        && let Some(plan) = arg_plan
+        && !rec.is_shadow_chunk_in_indirect_state(plan.chunk_buf)
+        && !to_transition.contains(&plan.chunk_buf)
+    {
+        to_transition.push(plan.chunk_buf);
+    }
+    if count_active
+        && let Some(plan) = count_plan
+        && !rec.is_shadow_chunk_in_indirect_state(plan.chunk_buf)
+        && !to_transition.contains(&plan.chunk_buf)
+    {
+        to_transition.push(plan.chunk_buf);
+    }
+    if !to_transition.is_empty() {
+        let barriers: Vec<gantry_host_api::command::Barrier> = to_transition
+            .iter()
+            .map(|&buf_id| {
+                gantry_host_api::command::Barrier::buffer(
+                    buf_id,
+                    gantry_host_api::resource::ResourceState::UnorderedAccess,
+                    gantry_host_api::resource::ResourceState::IndirectArgument,
+                )
+            })
+            .collect();
+        host.barriers(cmd, &barriers)?;
+        for buf_id in to_transition {
+            rec.mark_shadow_chunk_indirect_state(buf_id);
+        }
+    }
+
+    let arg_res = match arg_plan {
+        Some(plan) if arg_active => (plan.shadow_bda, true),
+        _ => (arg_default, false),
+    };
+    let count_res = match count_plan {
+        Some(plan) if count_active => (Some(plan.shadow_bda), true),
+        _ => (count_default, false),
+    };
+    Ok((arg_res, count_res))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -427,19 +552,39 @@ fn execute_single_arg_graphics(
         .flatten()
         .filter(|sa| sa.has_any())
     {
-        let arg_needs_shadow = sa.get(arg.buf_id).is_some_and(|e| {
-            e.classify_range(
-                arg.host_offset,
-                arg.host_offset.saturating_add(arg.span_bytes),
-            ) != super::shadow_arena::RangeClassification::AllGuest
+        let arg_plan = match plan_indirect_shadow_buffer(arg, sa) {
+            Ok(plan) => plan,
+            Err(e) => {
+                if terminal == IndirectArgumentDesc::DispatchMesh {
+                    crate::trace::record_mesh_draw_skipped();
+                }
+                let reason = classify_host_pipeline_error(&e);
+                rec.record_err_for("ShadowResolveIndirectArg", Err(e));
+                reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+                return;
+            }
+        };
+        let count_plan = match count {
+            Some(cnt) => match plan_indirect_shadow_buffer(cnt, sa) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    if terminal == IndirectArgumentDesc::DispatchMesh {
+                        crate::trace::record_mesh_draw_skipped();
+                    }
+                    let reason = classify_host_pipeline_error(&e);
+                    rec.record_err_for("ShadowResolveIndirectCount", Err(e));
+                    reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+                    return;
+                }
+            },
+            None => None,
+        };
+        let needs_slow_path = arg_plan.as_ref().is_some_and(|p| {
+            p.needs_promote || !rec.is_shadow_chunk_in_indirect_state(p.chunk_buf)
+        }) || count_plan.as_ref().is_some_and(|p| {
+            p.needs_promote || !rec.is_shadow_chunk_in_indirect_state(p.chunk_buf)
         });
-        let cnt_needs_shadow = count.is_some_and(|c| {
-            sa.get(c.buf_id).is_some_and(|e| {
-                e.classify_range(c.host_offset, c.host_offset.saturating_add(c.span_bytes))
-                    != super::shadow_arena::RangeClassification::AllGuest
-            })
-        });
-        if arg_needs_shadow || cnt_needs_shadow {
+        if needs_slow_path {
             rec.end_pass_if_active(host);
             let Some(pre_cmd) = rec.ensure_segment_kind(host, CommandListKind::Graphics) else {
                 if terminal == IndirectArgumentDesc::DispatchMesh {
@@ -453,16 +598,22 @@ fn execute_single_arg_graphics(
                 );
                 return;
             };
-            match resolve_indirect_buffer_for_shadow(
+            match apply_indirect_shadow_plans(
                 host,
+                &mut rec,
                 pre_cmd,
                 CommandListKind::Graphics,
-                arg,
-                Some(sa),
+                sa,
+                arg.host_addr,
+                arg_plan.as_ref(),
+                count.map(|c| c.host_addr),
+                count_plan.as_ref(),
             ) {
-                Ok((addr, is_s)) => {
+                Ok(((addr, is_s), (cnt_addr, cnt_is_s))) => {
                     effective_arg_addr = addr;
                     arg_is_shadow = is_s;
+                    effective_count_addr = cnt_addr;
+                    count_is_shadow = cnt_is_s;
                 }
                 Err(e) => {
                     if terminal == IndirectArgumentDesc::DispatchMesh {
@@ -474,28 +625,17 @@ fn execute_single_arg_graphics(
                     return;
                 }
             }
-            if let Some(cnt) = count {
-                match resolve_indirect_buffer_for_shadow(
-                    host,
-                    pre_cmd,
-                    CommandListKind::Graphics,
-                    cnt,
-                    Some(sa),
-                ) {
-                    Ok((addr, is_s)) => {
-                        effective_count_addr = Some(addr);
-                        count_is_shadow = is_s;
-                    }
-                    Err(e) => {
-                        if terminal == IndirectArgumentDesc::DispatchMesh {
-                            crate::trace::record_mesh_draw_skipped();
-                        }
-                        let reason = classify_host_pipeline_error(&e);
-                        rec.record_err_for("ShadowResolveIndirectCount", Err(e));
-                        reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
-                        return;
-                    }
-                }
+        } else {
+            // Steady-state fast path (`#1091`): all shadowed indirect buffers are already
+            // `AllShadow` and their chunk(s) are already in `ResourceState::IndirectArgument`
+            // on this segment — zero pass break, zero barrier.
+            if let Some(plan) = arg_plan {
+                effective_arg_addr = plan.shadow_bda;
+                arg_is_shadow = true;
+            }
+            if let Some(plan) = count_plan {
+                effective_count_addr = Some(plan.shadow_bda);
+                count_is_shadow = true;
             }
         }
     }
@@ -825,6 +965,12 @@ fn execute_single_arg_dispatch(
         );
         return;
     };
+    if let Err(e) = rec.restore_shadow_indirect_chunks_to_uav(host, cmd) {
+        let reason = classify_host_pipeline_error(&e);
+        rec.record_err_for("ShadowRestoreIndirectChunks", Err(e));
+        reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+        return;
+    }
     let shadow_mode = diag_mode == crate::rt_control::DiagPsbUmaMode::ShadowArena;
     let active_sa = shadow_mode
         .then(|| obj.state.shadow_arena().map(Arc::as_ref))
@@ -861,39 +1007,55 @@ fn execute_single_arg_dispatch(
     }
     rec.bind_bvh_telemetry_for_compute(&obj.state.rt_control, obj.state.bvh_telemetry(), host, cmd);
 
-    let (effective_arg_addr, arg_is_shadow) = match resolve_indirect_buffer_for_shadow(
-        host,
-        cmd,
-        CommandListKind::Compute,
-        arg,
-        active_sa,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            let reason = classify_host_pipeline_error(&e);
-            rec.record_err_for("ShadowResolveIndirectArg", Err(e));
-            reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
-            return;
-        }
-    };
-    let (effective_count_addr, count_is_shadow) = match count {
-        Some(cnt) => match resolve_indirect_buffer_for_shadow(
-            host,
-            cmd,
-            CommandListKind::Compute,
-            cnt,
-            active_sa,
-        ) {
-            Ok((addr, is_s)) => (Some(addr), is_s),
+    let (mut effective_arg_addr, mut arg_is_shadow) = (arg.host_addr, false);
+    let (mut effective_count_addr, mut count_is_shadow) = (count.map(|c| c.host_addr), false);
+    if let Some(sa) = active_sa.filter(|sa| sa.has_any()) {
+        let arg_plan = match plan_indirect_shadow_buffer(arg, sa) {
+            Ok(plan) => plan,
             Err(e) => {
                 let reason = classify_host_pipeline_error(&e);
-                rec.record_err_for("ShadowResolveIndirectCount", Err(e));
+                rec.record_err_for("ShadowResolveIndirectArg", Err(e));
                 reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
                 return;
             }
-        },
-        None => (None, false),
-    };
+        };
+        let count_plan = match count {
+            Some(cnt) => match plan_indirect_shadow_buffer(cnt, sa) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    let reason = classify_host_pipeline_error(&e);
+                    rec.record_err_for("ShadowResolveIndirectCount", Err(e));
+                    reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+                    return;
+                }
+            },
+            None => None,
+        };
+        match apply_indirect_shadow_plans(
+            host,
+            &mut rec,
+            cmd,
+            CommandListKind::Compute,
+            sa,
+            arg.host_addr,
+            arg_plan.as_ref(),
+            count.map(|c| c.host_addr),
+            count_plan.as_ref(),
+        ) {
+            Ok(((addr, is_s), (cnt_addr, cnt_is_s))) => {
+                effective_arg_addr = addr;
+                arg_is_shadow = is_s;
+                effective_count_addr = cnt_addr;
+                count_is_shadow = cnt_is_s;
+            }
+            Err(e) => {
+                let reason = classify_host_pipeline_error(&e);
+                rec.record_err_for("ShadowResolveIndirectArg", Err(e));
+                reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+                return;
+            }
+        }
+    }
 
     let ts_slot = rec.begin_rt_dispatch_timestamp(
         &obj.state.rt_control,
