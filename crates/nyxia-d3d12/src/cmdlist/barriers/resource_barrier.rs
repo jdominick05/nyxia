@@ -21,7 +21,7 @@ use super::super::roots::ffi_array;
 use super::dual_plane::{apply_dual_transition, sync_dual_plane_depth_to_storage};
 use super::{
     PendingBarrierQueue, decode_d3d12_subresource, emit_barriers_op,
-    emit_barriers_with_tex_transitions, emit_global_barriers_op,
+    emit_barriers_with_tex_transitions, emit_global_barriers_op, push_buffer_barrier_with_shadow,
 };
 
 nyxia_guest_fn! {
@@ -57,6 +57,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
         _ => false,
     });
 
+    let shadow_arena = obj.state.shadow_arena().map(Arc::as_ref);
     if !has_dual {
         let mut queue = PendingBarrierQueue::default();
         for b in slice {
@@ -93,7 +94,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                     }
                     match res.state.inner.handle {
                         ResourceHandle::Buffer(buf_id) => {
-                            queue.push_resource(Barrier::buffer(buf_id, before, after));
+                            queue.push_buffer_with_shadow(shadow_arena, buf_id, before, after);
                         }
                         ResourceHandle::Texture { id: tex_id, format } => {
                             let mip_levels = u32::from(res.state.inner.desc.mip_levels).max(1);
@@ -158,11 +159,12 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                         }
                         match res.state.inner.handle {
                             ResourceHandle::Buffer(buf_id) => {
-                                queue.push_resource(Barrier::buffer(
+                                queue.push_buffer_with_shadow(
+                                    shadow_arena,
                                     buf_id,
                                     ResourceState::UnorderedAccess,
                                     ResourceState::UnorderedAccess,
-                                ));
+                                );
                             }
                             ResourceHandle::Texture { id: tex_id, format } => {
                                 let range = SubresourceRange::whole(
@@ -303,7 +305,13 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                 emit_global_barriers_op(&*obj.state.host, &mut rec, cmd, globals);
                 match res.state.inner.handle {
                     ResourceHandle::Buffer(buf_id) => {
-                        translated.push(Barrier::buffer(buf_id, before, after));
+                        push_buffer_barrier_with_shadow(
+                            &mut translated,
+                            shadow_arena,
+                            buf_id,
+                            before,
+                            after,
+                        );
                     }
                     ResourceHandle::Texture { id: tex_id, format } => {
                         let mip_levels = u32::from(res.state.inner.desc.mip_levels).max(1);
@@ -446,11 +454,13 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                     }
                     match res.state.inner.handle {
                         ResourceHandle::Buffer(buf_id) => {
-                            translated.push(Barrier::buffer(
+                            push_buffer_barrier_with_shadow(
+                                &mut translated,
+                                shadow_arena,
                                 buf_id,
                                 ResourceState::UnorderedAccess,
                                 ResourceState::UnorderedAccess,
-                            ));
+                            );
                         }
                         ResourceHandle::Texture { id: tex_id, format } => {
                             let range = SubresourceRange::whole(

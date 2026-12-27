@@ -569,14 +569,26 @@ fn execute_single_arg_graphics(
         }
     }
 
+    let replay_args = make_args(
+        if arg_is_shadow {
+            arg.host_addr
+        } else {
+            final_args.address
+        },
+        if count_is_shadow {
+            count.map(|c| c.host_addr)
+        } else {
+            final_args.count_address
+        },
+    );
     match res {
         Ok(()) => {
             let op = match terminal {
-                IndirectArgumentDesc::Draw => ReplayOp::DrawIndirect(final_args),
-                IndirectArgumentDesc::DrawIndexed => ReplayOp::DrawIndexedIndirect(final_args),
+                IndirectArgumentDesc::Draw => ReplayOp::DrawIndirect(replay_args),
+                IndirectArgumentDesc::DrawIndexed => ReplayOp::DrawIndexedIndirect(replay_args),
                 IndirectArgumentDesc::DispatchMesh => {
                     crate::trace::record_mesh_draw_recorded();
-                    ReplayOp::DrawMeshTasksIndirect(final_args)
+                    ReplayOp::DrawMeshTasksIndirect(replay_args)
                 }
                 _ => unreachable!("non-graphics terminal passed to execute_single_arg_graphics"),
             };
@@ -949,7 +961,12 @@ fn execute_single_arg_dispatch(
                 if obj.state.rt_control.diag_validate_enabled() {
                     rec.harvest_traversal_roots_for_validate();
                 }
-                rec.push_replay_op(ReplayOp::DispatchIndirect(final_addr));
+                let replay_addr = if arg_is_shadow {
+                    arg.host_addr
+                } else {
+                    final_addr
+                };
+                rec.push_replay_op(ReplayOp::DispatchIndirect(replay_addr));
                 rec.increment_active_segment_dispatch_count();
                 record_compute_indirect_capture(
                     &obj.state.host,
@@ -1045,7 +1062,19 @@ fn execute_single_arg_dispatch(
             if obj.state.rt_control.diag_validate_enabled() {
                 rec.harvest_traversal_roots_for_validate();
             }
-            rec.push_replay_op(ReplayOp::DispatchIndirectEx(final_args));
+            let replay_args = make_args(
+                if arg_is_shadow {
+                    arg.host_addr
+                } else {
+                    final_args.address
+                },
+                if count_is_shadow {
+                    count.map(|c| c.host_addr)
+                } else {
+                    final_args.count_address
+                },
+            );
+            rec.push_replay_op(ReplayOp::DispatchIndirectEx(replay_args));
             rec.increment_active_segment_dispatch_count();
             record_compute_indirect_capture(
                 &obj.state.host,
@@ -1122,6 +1151,7 @@ fn execute_single_arg_dispatch(
                 if i == 0
                     && let Err(ref err) = entry_res
                     && is_missing_indirect_usage_err(err)
+                    && !arg_is_shadow
                     && arg.inner.memory_class.is_host_visible()
                 {
                     match stage_host_visible_indirect_buffers(host, &mut rec, arg, None) {
@@ -1168,7 +1198,12 @@ fn execute_single_arg_dispatch(
                             rec.harvest_traversal_roots_for_validate();
                         }
                         let actual_addr = if i == 0 { base_addr } else { entry_addr };
-                        rec.push_replay_op(ReplayOp::DispatchIndirect(actual_addr));
+                        let replay_actual_addr = if arg_is_shadow {
+                            arg.host_addr.saturating_add(entry_off)
+                        } else {
+                            actual_addr
+                        };
+                        rec.push_replay_op(ReplayOp::DispatchIndirect(replay_actual_addr));
                         rec.increment_active_segment_dispatch_count();
                         record_compute_indirect_capture(
                             &obj.state.host,

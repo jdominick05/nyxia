@@ -703,33 +703,62 @@ impl PhaseRootState {
                         "shadow descriptor offset out of range",
                     ));
                 };
+                let end = slab_off.saturating_add(size);
+                let class = entry.classify_range(slab_off, end);
                 if is_mutating_param {
-                    let (shadow_bda, shadow_size, _) = match entry.resolve_range(slab_off, size) {
-                        Ok(r) => r,
-                        Err(super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
-                            return Err(GpuError::OutOfRange);
+                    match class {
+                        super::shadow_arena::RangeClassification::AllShadow => {
+                            match entry.resolve_range(slab_off, size) {
+                                Ok((shadow_bda, shadow_size, _)) => (shadow_bda, shadow_size),
+                                Err(
+                                    super::shadow_arena::ShadowResolveError::CrossesChunkBoundary,
+                                ) => return Err(GpuError::OutOfRange),
+                                Err(_) => {
+                                    return Err(GpuError::InvalidArgument(
+                                        "shadow descriptor offset out of range",
+                                    ));
+                                }
+                            }
                         }
-                        Err(_) => {
-                            return Err(GpuError::InvalidArgument(
-                                "shadow descriptor offset out of range",
-                            ));
+                        _ if allow_in_band_promote => {
+                            let (shadow_bda, shadow_size, _) = match entry
+                                .resolve_range(slab_off, size)
+                            {
+                                Ok(r) => r,
+                                Err(
+                                    super::shadow_arena::ShadowResolveError::CrossesChunkBoundary,
+                                ) => return Err(GpuError::OutOfRange),
+                                Err(_) => {
+                                    return Err(GpuError::InvalidArgument(
+                                        "shadow descriptor offset out of range",
+                                    ));
+                                }
+                            };
+                            let _ = sa.promote_range_to_shadow(
+                                host,
+                                cmd,
+                                cmd_kind,
+                                buf_id,
+                                slab_off,
+                                size,
+                                super::shadow_arena::PromoteMode::ReadModifyWrite,
+                            )?;
+                            // Re-check ownership after promotion in case a concurrent CPU
+                            // invalidation raced before returning to the bind (`#1072`).
+                            if entry.classify_range(slab_off, end)
+                                == super::shadow_arena::RangeClassification::AllShadow
+                            {
+                                (shadow_bda, shadow_size)
+                            } else {
+                                (address, size)
+                            }
                         }
-                    };
-                    if allow_in_band_promote {
-                        let _ = sa.promote_range_to_shadow(
-                            host,
-                            cmd,
-                            cmd_kind,
-                            buf_id,
-                            slab_off,
-                            size,
-                            super::shadow_arena::PromoteMode::ReadModifyWrite,
-                        )?;
+                        // `allow_in_band_promote == false` (inside render pass): NEVER bind
+                        // `shadow_bda` over unpromoted/uninitialized `S_shadow` bytes (`#1072`).
+                        _ => (address, size),
                     }
-                    (shadow_bda, shadow_size)
                 } else {
-                    let end = slab_off.saturating_add(size);
-                    match entry.classify_range(slab_off, end) {
+                    match class {
                         super::shadow_arena::RangeClassification::AllGuest => (address, size),
                         super::shadow_arena::RangeClassification::AllShadow => {
                             match entry.resolve_range(slab_off, size) {
@@ -745,20 +774,19 @@ impl PhaseRootState {
                             }
                         }
                         super::shadow_arena::RangeClassification::Mixed => {
-                            let (shadow_bda, shadow_size, _) = match entry
-                                .resolve_range(slab_off, size)
-                            {
-                                Ok(r) => r,
-                                Err(
-                                    super::shadow_arena::ShadowResolveError::CrossesChunkBoundary,
-                                ) => return Err(GpuError::OutOfRange),
-                                Err(_) => {
-                                    return Err(GpuError::InvalidArgument(
-                                        "shadow descriptor offset out of range",
-                                    ));
-                                }
-                            };
                             if allow_in_band_promote {
+                                let (shadow_bda, shadow_size, _) =
+                                    match entry.resolve_range(slab_off, size) {
+                                        Ok(r) => r,
+                                        Err(
+                                            super::shadow_arena::ShadowResolveError::CrossesChunkBoundary,
+                                        ) => return Err(GpuError::OutOfRange),
+                                        Err(_) => {
+                                            return Err(GpuError::InvalidArgument(
+                                                "shadow descriptor offset out of range",
+                                            ));
+                                        }
+                                    };
                                 let _ = sa.promote_range_to_shadow(
                                     host,
                                     cmd,
@@ -768,8 +796,18 @@ impl PhaseRootState {
                                     size,
                                     super::shadow_arena::PromoteMode::ReadModifyWrite,
                                 )?;
+                                if entry.classify_range(slab_off, end)
+                                    == super::shadow_arena::RangeClassification::AllShadow
+                                {
+                                    (shadow_bda, shadow_size)
+                                } else {
+                                    (address, size)
+                                }
+                            } else {
+                                // `allow_in_band_promote == false`: NEVER bind `shadow_bda` over
+                                // unpromoted `Guest` gaps (`#1072`).
+                                (address, size)
                             }
-                            (shadow_bda, shadow_size)
                         }
                     }
                 }

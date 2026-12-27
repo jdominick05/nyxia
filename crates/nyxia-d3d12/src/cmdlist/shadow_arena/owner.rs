@@ -1,0 +1,1925 @@
+//! Device-scoped `ShadowArenaOwner`, lazy chunk allocation, range promotion, explicit CPU
+//! invalidation, eviction, and non-blocking VEH VA membership queries (`#1015`, `#1046`, `#1066`,
+//! `#1070`, `#1072`).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::time::Duration;
+
+use gantry_host_api::command::CommandListKind;
+use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
+use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
+
+use super::diag::ShadowOwnershipTelemetry;
+use super::ownership::{
+    PromoteMode, RangeClassification, RangeOwner, SlabOwnershipMap, hash_page_bytes,
+    merge_into_sorted_spans, subtract_sorted_spans,
+};
+use super::{
+    DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES,
+    MAX_RECORDED_MUTATING_SHADOW_SUBRANGES, PAGE_HASH_UNTRACKED,
+};
+use crate::cmdlist::uma::{BufferAddressRegistry, ShadowEvictTarget};
+use crate::exports::{GuestMemoryPinner, VirtualAllocationQueryCallback};
+use crate::resource::{DeferredBufferReaper, DeviceTimeline, is_committed_readable_guest_range};
+
+/// One GPU-only (`MemoryClass::Device`) chunk backing part or all of a shadowed UMA slab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowChunk {
+    /// Byte offset of this chunk relative to the start of the guest slab.
+    pub offset: u64,
+    /// Byte length of this chunk (`1..=host.features().max_buffer_bytes`).
+    pub size: u64,
+    /// GPU-only host buffer backing this chunk.
+    pub buffer_id: BufferId,
+    /// Verified non-zero host `VkDeviceAddress` for `buffer_id`.
+    pub shadow_bda: u64,
+}
+
+/// Retained device-scoped shadow entry for one host-imported UMA slab `BufferId`.
+#[derive(Debug)]
+pub struct ShadowArenaEntry {
+    /// Monotonic identifier unique to this created/refreshed shadow generation.
+    pub entry_id: u64,
+    /// Backing guest slab host `BufferId`.
+    pub slab_id: BufferId,
+    /// Guest virtual base address of the slab at creation time.
+    pub guest_base: u64,
+    /// Registered slab byte size at creation time.
+    pub slab_size: u64,
+    /// `BufferAddressRegistry` entry sequence number (`RawBackingEntry::seq`) at creation time.
+    pub slab_generation: u64,
+    /// Verified non-zero host `VkDeviceAddress` of `slab_id` at creation time.
+    pub slab_host_bda: u64,
+    /// Contiguous GPU-only shadow chunks covering `[0 .. total_bytes)` of the slab.
+    pub chunks: Vec<ShadowChunk>,
+    /// Total shadowed byte length (`sum(chunk.size)`).
+    pub total_bytes: u64,
+    /// Authoritative range-level CPU/GPU ownership map over `[0, total_bytes)` (`#1066`).
+    /// Starts 100% [`RangeOwner::Guest`] (empty `shadow_ranges`) on lazy creation or refresh.
+    pub(super) ownership: Mutex<SlabOwnershipMap>,
+}
+
+/// Error returned when resolving a root descriptor against [`ShadowArenaOwner`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowResolveError {
+    /// No active shadow exists for the referenced `BufferId`.
+    NotShadowed,
+    /// The descriptor address lies outside the shadowed slab's host BDA range.
+    InvalidOffset,
+    /// The descriptor's `(offset, size)` crosses a shadow chunk boundary and cannot be expressed
+    /// as a single rooted `BufferView`.
+    CrossesChunkBoundary,
+}
+
+impl ShadowArenaEntry {
+    /// Resolve a slab-relative `(offset, size)` range to `(shadow_bda, size, chunk_buffer_id)`.
+    ///
+    /// Fails closed with [`ShadowResolveError::CrossesChunkBoundary`] when `[offset, offset + size)`
+    /// spans more than one shadow chunk.
+    pub fn resolve_range(
+        &self,
+        offset: u64,
+        size: u64,
+    ) -> Result<(u64, u64, BufferId), ShadowResolveError> {
+        let Some(chunk) = self.chunks.iter().find(|c| {
+            offset >= c.offset && c.offset.checked_add(c.size).is_some_and(|end| offset < end)
+        }) else {
+            return Err(ShadowResolveError::InvalidOffset);
+        };
+        let off_in_chunk = offset - chunk.offset;
+        let chunk_rem = chunk.size - off_in_chunk;
+        if size > chunk_rem {
+            return Err(ShadowResolveError::CrossesChunkBoundary);
+        }
+        let Some(bda) = chunk.shadow_bda.checked_add(off_in_chunk) else {
+            return Err(ShadowResolveError::InvalidOffset);
+        };
+        Ok((bda, size, chunk.buffer_id))
+    }
+
+    /// Resolve a slab-relative `(offset, size)` range to `(chunk_buffer_id, offset_in_chunk, shadow_bda)`.
+    ///
+    /// Fails closed with [`ShadowResolveError::CrossesChunkBoundary`] when `[offset, offset + size)`
+    /// spans more than one shadow chunk.
+    pub fn resolve_chunk_range(
+        &self,
+        offset: u64,
+        size: u64,
+    ) -> Result<(BufferId, u64, u64), ShadowResolveError> {
+        let Some(chunk) = self.chunks.iter().find(|c| {
+            offset >= c.offset && c.offset.checked_add(c.size).is_some_and(|end| offset < end)
+        }) else {
+            return Err(ShadowResolveError::InvalidOffset);
+        };
+        let off_in_chunk = offset - chunk.offset;
+        let chunk_rem = chunk.size - off_in_chunk;
+        if size > chunk_rem {
+            return Err(ShadowResolveError::CrossesChunkBoundary);
+        }
+        let Some(bda) = chunk.shadow_bda.checked_add(off_in_chunk) else {
+            return Err(ShadowResolveError::InvalidOffset);
+        };
+        Ok((chunk.buffer_id, off_in_chunk, bda))
+    }
+
+    /// Resolve a slab host BDA `(orig_host_addr, size)` to `(shadow_bda, size, chunk_buffer_id)`.
+    pub fn resolve_host_addr(
+        &self,
+        orig_host_addr: u64,
+        size: u64,
+    ) -> Result<(u64, u64, BufferId), ShadowResolveError> {
+        let Some(offset) = orig_host_addr.checked_sub(self.slab_host_bda) else {
+            return Err(ShadowResolveError::InvalidOffset);
+        };
+        self.resolve_range(offset, size)
+    }
+
+    /// Compute the remaining bytes inside the shadow chunk containing `offset`, or `0` if out of
+    /// range.
+    #[must_use]
+    pub fn chunk_remaining(&self, offset: u64) -> u64 {
+        let Some(chunk) = self.chunks.iter().find(|c| {
+            offset >= c.offset && c.offset.checked_add(c.size).is_some_and(|end| offset < end)
+        }) else {
+            return 0;
+        };
+        chunk.size.saturating_sub(offset - chunk.offset)
+    }
+
+    /// Export a range-partitioned VA-table override descriptor for this shadowed slab (`#1066`).
+    #[must_use]
+    pub fn to_va_override(&self) -> ShadowVaOverride {
+        let shadow_ranges = {
+            let map = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+            map.ranges().iter().map(|r| (r.start, r.end)).collect()
+        };
+        ShadowVaOverride {
+            guest_base: self.guest_base,
+            slab_size: self.slab_size,
+            slab_generation: self.slab_generation,
+            slab_host_bda: self.slab_host_bda,
+            chunks: self
+                .chunks
+                .iter()
+                .map(|c| (c.offset, c.size, c.shadow_bda))
+                .collect(),
+            shadow_ranges,
+        }
+    }
+
+    /// Classify `[start, end)` against this slab's [`SlabOwnershipMap`].
+    #[must_use]
+    pub fn classify_range(&self, start: u64, end: u64) -> RangeClassification {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .classify(start, end)
+    }
+
+    /// Return the sorted, disjoint `Guest`-owned gaps in `[start, end)`.
+    #[must_use]
+    pub fn guest_gaps(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .guest_gaps(start, end)
+    }
+
+    /// Return the sorted, disjoint sub-intervals of `[start, end)` owned by `Shadow`.
+    #[must_use]
+    pub fn overlapping_shadow_ranges(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .overlapping_shadow_ranges(start, end)
+    }
+
+    /// Partition `[start, end)` (clamped to `[0, total_bytes]`) into contiguous ascending
+    /// `(sub_start, sub_end, owner)` spans according to this slab's [`SlabOwnershipMap`].
+    #[must_use]
+    pub fn partition_range(&self, start: u64, end: u64) -> Vec<(u64, u64, RangeOwner)> {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .partition_range(start, end)
+    }
+
+    /// Compatibility helper returning [`Self::overlapping_shadow_ranges`].
+    #[must_use]
+    pub fn overlapping_written_intervals(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        self.overlapping_shadow_ranges(start, end)
+    }
+
+    /// Record `[slab_offset, slab_offset + len)` as `Shadow`-owned without emitting a GPU copy
+    /// (test-only metadata helper; runtime paths MUST use
+    /// [`ShadowArenaOwner::promote_range_to_shadow`] so any unpromoted or cap-merged gaps are
+    /// copied `guest -> shadow` in-band before transitioning ownership).
+    #[cfg(test)]
+    pub fn record_written_range(&self, slab_offset: u64, len: u64) -> bool {
+        if len == 0 || self.total_bytes == 0 {
+            return false;
+        }
+        let end = slab_offset.saturating_add(len);
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .promote(slab_offset, end, &mut |_, _| PAGE_HASH_UNTRACKED)
+    }
+
+    /// Override this entry's [`SlabOwnershipMap`] cap in unit tests so cap-merge gap-promotion
+    /// paths can be exercised deterministically at small range counts (`#1070`).
+    #[cfg(test)]
+    pub(crate) fn set_max_ownership_ranges_for_test(&self, max_ranges: usize) {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set_max_ranges_for_test(max_ranges);
+    }
+
+    /// Snapshot all currently `Shadow`-owned intervals `(start, end)` on this shadow entry.
+    #[must_use]
+    pub fn shadow_ranges_snapshot(&self) -> Vec<(u64, u64)> {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ranges()
+            .iter()
+            .map(|r| (r.start, r.end))
+            .collect()
+    }
+
+    /// Compatibility test snapshot returning [`Self::shadow_ranges_snapshot`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn written_intervals_snapshot(&self) -> Vec<(u64, u64)> {
+        self.shadow_ranges_snapshot()
+    }
+}
+
+/// Immutable per-slab override passed into `build_va_table_snapshot_with_overrides` so every
+/// VA-translated reader/writer (including software BVH traversal) resolves `Owner::Guest` ranges
+/// to live guest slab BDA (`VA_ENTRY_FLAG_WRITE_PROTECTED`) and `Owner::Shadow` ranges to writable
+/// GPU-only shadow chunk BDA(s) (`#1066`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowVaOverride {
+    /// Expected `RawBackingEntry::base`.
+    pub guest_base: u64,
+    /// Expected `RawBackingEntry::size`.
+    pub slab_size: u64,
+    /// Expected `RawBackingEntry::seq`.
+    pub slab_generation: u64,
+    /// Verified non-zero host BDA of the underlying live guest slab buffer.
+    pub slab_host_bda: u64,
+    /// Ordered shadow chunk tuples `(slab_offset, chunk_size, shadow_bda)`.
+    pub chunks: Vec<(u64, u64, u64)>,
+    /// Sorted, disjoint, coalesced slab-relative half-open `Shadow`-owned byte intervals
+    /// `(start, end)`. Every byte outside `shadow_ranges` is `Owner::Guest`.
+    pub shadow_ranges: Vec<(u64, u64)>,
+}
+
+/// Bounded record of an admitted mutating shadow root-descriptor subrange exposed for `#1016`'s
+/// BVH validator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MutatingShadowSubrange {
+    /// Backing guest slab `BufferId`.
+    pub slab_id: BufferId,
+    /// Monotonic [`ShadowArenaEntry::entry_id`] identifying the exact live shadow generation from
+    /// which `chunk_buffer_id` was resolved (`#1046`).
+    pub entry_id: u64,
+    /// GPU-only shadow chunk `BufferId` holding `slab_offset`.
+    pub chunk_buffer_id: BufferId,
+    /// Exact byte offset of the bound UAV/root descriptor inside the slab.
+    pub slab_offset: u64,
+    /// Exact byte offset inside `chunk_buffer_id`.
+    pub chunk_offset: u64,
+    /// Bounded span starting at `slab_offset` (`<= MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES`).
+    pub len: u64,
+    /// Bound descriptor's clamped extent inside the shadowed slab starting at `slab_offset`
+    /// (`bound_size.min(entry.slab_size.min(entry.total_bytes).saturating_sub(slab_offset))`,
+    /// always `>= len`), allowing `#1043`/`#1044`'s BVH validator to distinguish sampled-window
+    /// truncation from pointers extending past the bound descriptor's clamped extent.
+    pub allocation_len: u64,
+}
+
+/// Insert `sub` into a bounded [`MutatingShadowSubrange`] list deduplicated by canonical identity
+/// `(slab_id, entry_id, slab_offset, len)`.
+///
+/// When an entry with the same canonical key already exists, updates its `allocation_len` in place
+/// to the maximum observed clamped bound extent so multiple dispatches or command lists in one
+/// batch never double-count the same byte slice (`#1046`).
+pub(crate) fn push_or_merge_mutating_subrange(
+    list: &mut Vec<MutatingShadowSubrange>,
+    sub: MutatingShadowSubrange,
+) {
+    if let Some(existing) = list.iter_mut().find(|r| {
+        r.slab_id == sub.slab_id
+            && r.entry_id == sub.entry_id
+            && r.slab_offset == sub.slab_offset
+            && r.len == sub.len
+    }) {
+        existing.allocation_len = existing.allocation_len.max(sub.allocation_len);
+        return;
+    }
+    if list.len() < MAX_RECORDED_MUTATING_SHADOW_SUBRANGES {
+        list.push(sub);
+    }
+}
+
+/// Outcome returned by [`ShadowArenaOwner::ensure_shadow`].
+#[derive(Clone, Debug)]
+pub struct ShadowArenaEnsureOutcome {
+    /// `true` when new shadow chunk buffer(s) were allocated, filled, and published.
+    pub created_new: bool,
+    /// `true` when an existing shadow entry for the same `BufferId` was replaced in place because
+    /// its `(guest_base, slab_size, slab_generation)` changed.
+    pub refreshed: bool,
+    /// Live retained shadow entry.
+    pub entry: Arc<ShadowArenaEntry>,
+}
+
+/// Result of comparing pre- and post-dispatch bytes across a synthetic bounded buffer with
+/// test-defined guard/canary margins outside `[intended_start .. intended_end)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyntheticCanaryCheck {
+    /// Number of bytes mutated strictly outside `[intended_start .. intended_end)`.
+    pub overshoot_bytes: usize,
+    /// Byte offset of the first detected out-of-span mutation, if any.
+    pub first_overshoot_offset: Option<usize>,
+}
+
+/// Verify a synthetic bounded buffer where `[intended_start .. intended_end)` is the known
+/// intended write span and every byte outside that range acts as a canary/guard margin.
+///
+/// Increments `diag_shadow_overshoot_writes` strictly when out-of-span mutations are detected.
+/// Never invoke this on live multi-suballocation UMA arenas (where a bound descriptor's size is
+/// the slab remainder and writes outside a single suballocation are legitimate).
+#[must_use]
+pub fn verify_synthetic_canary_span(
+    pre: &[u8],
+    post: &[u8],
+    intended_start: usize,
+    intended_end: usize,
+) -> SyntheticCanaryCheck {
+    let min_len = pre.len().min(post.len());
+    let s = intended_start.min(min_len);
+    let e = intended_end.min(min_len).max(s);
+    let mut overshoot_bytes = 0usize;
+    let mut first_overshoot_offset: Option<usize> = None;
+    for i in (0..s).chain(e..min_len) {
+        if pre[i] != post[i] {
+            if first_overshoot_offset.is_none() {
+                first_overshoot_offset = Some(i);
+            }
+            overshoot_bytes += 1;
+        }
+    }
+    if pre.len() != post.len() {
+        let extra = pre.len().abs_diff(post.len());
+        if first_overshoot_offset.is_none() {
+            first_overshoot_offset = Some(min_len);
+        }
+        overshoot_bytes = overshoot_bytes.saturating_add(extra);
+    }
+    if overshoot_bytes > 0 {
+        crate::trace::record_diag_shadow_overshoot_write();
+    }
+    SyntheticCanaryCheck {
+        overshoot_bytes,
+        first_overshoot_offset,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ShadowArenaState {
+    pub(super) entries: HashMap<BufferId, Arc<ShadowArenaEntry>>,
+    mutating_subranges: Vec<MutatingShadowSubrange>,
+    retired_for_drop: bool,
+}
+
+/// Lightweight POD query slice registered weakly in [`ACTIVE_SHADOW_ARENAS`] so Windows VEH
+/// handlers can inspect shadowed guest VA membership strictly via `try_lock` / `try_read` without
+/// ever blocking or retaining strong handles to `HostGpu`, `BufferAddressRegistry`, or
+/// `DeferredBufferReaper` (`#1046`, `#1050`).
+pub(super) struct ShadowArenaQueryState {
+    /// Lock-free fast-path indicator (`false` while no shadow entries exist).
+    pub(super) has_shadows: AtomicBool,
+    /// Lock-free count of live shadowed slab entries (for lightweight diagnostics, `#1064`).
+    live_slab_count: AtomicUsize,
+    pub(super) state: Mutex<ShadowArenaState>,
+    /// Weak handle to the device's [`BufferAddressRegistry`] for non-blocking `sparse_aliases`
+    /// resolution in [`try_query_shadowed_guest_va`]. Guaranteed strongly held by
+    /// `ShadowArenaCore` while registered in [`ACTIVE_SHADOW_ARENAS`] because
+    /// [`ShadowArenaOwner::drop`] unregisters under the write lock before dropping `core`.
+    buffer_addrs: Weak<BufferAddressRegistry>,
+}
+
+impl ShadowArenaQueryState {
+    fn new(buffer_addrs: Weak<BufferAddressRegistry>) -> Self {
+        Self {
+            has_shadows: AtomicBool::new(false),
+            live_slab_count: AtomicUsize::new(0),
+            state: Mutex::new(ShadowArenaState::default()),
+            buffer_addrs,
+        }
+    }
+}
+
+#[inline]
+fn entry_contains_va(entry: &ShadowArenaEntry, va: u64) -> bool {
+    entry.guest_base != 0
+        && va >= entry.guest_base
+        && entry
+            .guest_base
+            .checked_add(entry.slab_size)
+            .is_some_and(|end| va < end)
+}
+
+static ACTIVE_SHADOW_ARENAS: OnceLock<RwLock<Vec<Weak<ShadowArenaQueryState>>>> = OnceLock::new();
+
+fn active_shadow_arenas() -> &'static RwLock<Vec<Weak<ShadowArenaQueryState>>> {
+    ACTIVE_SHADOW_ARENAS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn register_active_shadow_arena(query: &Arc<ShadowArenaQueryState>) {
+    let mut guard = active_shadow_arenas()
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.retain(|w| w.strong_count() > 0);
+    let weak = Arc::downgrade(query);
+    if !guard.iter().any(|w| Weak::ptr_eq(w, &weak)) {
+        guard.push(weak);
+    }
+}
+
+fn unregister_active_shadow_arena(query: &Arc<ShadowArenaQueryState>) {
+    let Some(registry) = ACTIVE_SHADOW_ARENAS.get() else {
+        return;
+    };
+    let mut guard = registry.write().unwrap_or_else(|p| p.into_inner());
+    let weak = Arc::downgrade(query);
+    guard.retain(|w| w.strong_count() > 0 && !Weak::ptr_eq(w, &weak));
+}
+
+/// Non-blocking query returning whether `va` (either directly or via an active
+/// `UpdatePageMappingsX` sparse alias resolved through `BufferAddressRegistry::try_translate_lookup_va`)
+/// falls within `[entry.guest_base, entry.guest_base + entry.slab_size)` of any currently live
+/// shadow arena entry across active devices (`#1046`, `#1050`).
+///
+/// Safe to invoke from a Windows VEH handler: uses strictly `try_read()` / `try_lock()` and
+/// returns `None` if any lock is contended rather than blocking.
+#[must_use]
+pub fn try_query_shadowed_guest_va(va: u64) -> Option<bool> {
+    if va == 0 {
+        return Some(false);
+    }
+    let Some(registry) = ACTIVE_SHADOW_ARENAS.get() else {
+        return Some(false);
+    };
+    let Ok(guard) = registry.try_read() else {
+        return None;
+    };
+    let mut saw_contended = false;
+    for weak in guard.iter() {
+        let Some(query) = weak.upgrade() else {
+            continue;
+        };
+        if !query.has_shadows.load(Ordering::Acquire) {
+            continue;
+        }
+        let Ok(state) = query.state.try_lock() else {
+            saw_contended = true;
+            continue;
+        };
+        if state
+            .entries
+            .values()
+            .any(|entry| entry_contains_va(entry, va))
+        {
+            return Some(true);
+        }
+        if let Some(buffer_addrs) = query.buffer_addrs.upgrade() {
+            match buffer_addrs.try_translate_lookup_va(va) {
+                Some(Some(backing_va)) => {
+                    if state
+                        .entries
+                        .values()
+                        .any(|entry| entry_contains_va(entry, backing_va))
+                    {
+                        return Some(true);
+                    }
+                }
+                Some(None) => {}
+                None => {
+                    saw_contended = true;
+                }
+            }
+        }
+    }
+    if saw_contended { None } else { Some(false) }
+}
+
+struct SlabInFlightState {
+    done: bool,
+    result: Option<Result<(), GpuError>>,
+}
+
+struct SlabInFlight {
+    state: Mutex<SlabInFlightState>,
+    cv: Condvar,
+}
+
+pub(super) struct ShadowArenaCore {
+    host: Arc<dyn HostGpu>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    deferred_buffer_reaper: Arc<DeferredBufferReaper>,
+    device_timeline: OnceLock<Arc<DeviceTimeline>>,
+    virtual_allocation_query: OnceLock<VirtualAllocationQueryCallback>,
+    memory_pinner: OnceLock<Arc<dyn GuestMemoryPinner>>,
+    /// Monotonic generation bumped on every shadow creation, replacement, eviction, promotion,
+    /// invalidation, or teardown.
+    pub(super) generation: AtomicU64,
+    /// Monotonic unique ID assigned to each newly created/refreshed [`ShadowArenaEntry`].
+    next_entry_id: AtomicU64,
+    /// Retained timeout setting (kept for API compatibility; lazy allocation does not wait).
+    initial_fill_timeout_ns: AtomicU64,
+    /// Monotonic epoch bumped on submission, fence completion, explicit unmap, or promotion so
+    /// `ShadowArenaOwner::reconcile_coherent_cpu_writes` deduplicates redundant back-to-back
+    /// dispatch polls within the same CPU epoch.
+    pub(super) reconcile_epoch: AtomicU64,
+    /// Last `reconcile_epoch` reconciled by `ShadowArenaOwner::reconcile_coherent_cpu_writes`.
+    pub(super) last_reconciled_epoch: AtomicU64,
+    /// Diagnostic telemetry counters (never alter `summary.json` schema).
+    promotions: AtomicU64,
+    pub(super) gap_copies: AtomicU64,
+    cpu_invalidations: AtomicU64,
+    pub(super) coherent_page_invalidations: AtomicU64,
+    pub(super) query: Arc<ShadowArenaQueryState>,
+    /// Per-slab single-flight map coordinating concurrent creations of the same `slab_id` without
+    /// serializing distinct slabs or holding locks across GPU allocations.
+    in_flight: Mutex<HashMap<BufferId, Arc<SlabInFlight>>>,
+}
+
+struct SingleFlightGuard<'a> {
+    core: &'a ShadowArenaCore,
+    slab_id: BufferId,
+    slot: Arc<SlabInFlight>,
+    completed: bool,
+}
+
+impl SingleFlightGuard<'_> {
+    fn finish(mut self, res: Result<(), GpuError>) {
+        self.completed = true;
+        {
+            let mut map = self
+                .core
+                .in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if map
+                .get(&self.slab_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+            {
+                map.remove(&self.slab_id);
+            }
+        }
+        let mut st = self.slot.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.done = true;
+        st.result = Some(res);
+        self.slot.cv.notify_all();
+    }
+}
+
+impl Drop for SingleFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut map = self
+                    .core
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if map
+                    .get(&self.slab_id)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+                {
+                    map.remove(&self.slab_id);
+                }
+            }
+            let mut st = self.slot.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.done = true;
+            st.result = Some(Err(GpuError::InvalidHandle));
+            self.slot.cv.notify_all();
+        }
+    }
+}
+
+struct CopyEpochPinGuard<'a> {
+    timeline: Option<&'a DeviceTimeline>,
+    epoch: u64,
+}
+
+impl<'a> CopyEpochPinGuard<'a> {
+    fn pin(timeline: Option<&'a DeviceTimeline>) -> Self {
+        let epoch = timeline.map_or(0, DeviceTimeline::pin_recording_epoch);
+        Self { timeline, epoch }
+    }
+}
+
+impl Drop for CopyEpochPinGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tl) = self.timeline
+            && self.epoch != 0
+        {
+            tl.release_recording_epoch(self.epoch);
+        }
+    }
+}
+
+impl ShadowArenaCore {
+    fn evict_shadow(&self, slab_id: BufferId) -> bool {
+        let removed = {
+            let mut state = self.query.state.lock().unwrap_or_else(|p| p.into_inner());
+            let old = state.entries.remove(&slab_id);
+            if old.is_some() {
+                self.query
+                    .live_slab_count
+                    .store(state.entries.len(), Ordering::Release);
+                self.query
+                    .has_shadows
+                    .store(!state.entries.is_empty(), Ordering::Release);
+                self.generation.fetch_add(1, Ordering::AcqRel);
+            }
+            old
+        };
+        if let Some(entry) = removed {
+            for c in &entry.chunks {
+                self.deferred_buffer_reaper
+                    .retire_buffer(&*self.host, c.buffer_id, c.size);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retire_all_for_device_drop(&self) {
+        let mut to_retire = Vec::new();
+        {
+            let mut state = self.query.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.retired_for_drop {
+                return;
+            }
+            state.retired_for_drop = true;
+            for (_, entry) in state.entries.drain() {
+                for c in &entry.chunks {
+                    to_retire.push((c.buffer_id, c.size));
+                }
+            }
+            state.mutating_subranges.clear();
+            self.query.live_slab_count.store(0, Ordering::Release);
+            self.query.has_shadows.store(false, Ordering::Release);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        for (buf_id, size) in to_retire {
+            self.deferred_buffer_reaper
+                .retire_buffer(&*self.host, buf_id, size);
+        }
+    }
+
+    /// Return `true` iff both `virtual_allocation_query` and `memory_pinner` are wired so guest
+    /// RAM sub-pages can be safely pinned and hashed (`#1070`).
+    #[inline]
+    pub(super) fn can_hash_guest_memory(&self) -> bool {
+        self.virtual_allocation_query.get().is_some() && self.memory_pinner.get().is_some()
+    }
+
+    /// Safely hash the exact clamped guest-RAM sub-range `[guest_base + sub_start .. guest_base + sub_end)`
+    /// strictly outside all arena locks (`#1070`).
+    ///
+    /// Fails closed to [`PAGE_HASH_UNTRACKED`] (`0`) whenever `virtual_allocation_query` OR
+    /// `memory_pinner` is absent, or when the sub-range is uncommitted, unreadable, or unpinnable
+    /// (never dereferencing guest memory without an active `GuestMemoryPin`).
+    pub(super) fn hash_guest_subrange(&self, guest_base: u64, sub_start: u64, sub_end: u64) -> u64 {
+        if sub_start >= sub_end {
+            return PAGE_HASH_UNTRACKED;
+        }
+        let Some(query) = self.virtual_allocation_query.get() else {
+            return PAGE_HASH_UNTRACKED;
+        };
+        let Some(pinner) = self.memory_pinner.get() else {
+            return PAGE_HASH_UNTRACKED;
+        };
+        let len = sub_end - sub_start;
+        let Ok(len_usize) = usize::try_from(len) else {
+            return PAGE_HASH_UNTRACKED;
+        };
+        if len_usize == 0 || len_usize > isize::MAX as usize {
+            return PAGE_HASH_UNTRACKED;
+        }
+        let Some(sub_va) = guest_base.checked_add(sub_start) else {
+            return PAGE_HASH_UNTRACKED;
+        };
+        let Ok(sub_ptr) = usize::try_from(sub_va) else {
+            return PAGE_HASH_UNTRACKED;
+        };
+        if sub_ptr == 0 || !is_committed_readable_guest_range(query, sub_va, len) {
+            return PAGE_HASH_UNTRACKED;
+        }
+        let Some(_pin) = pinner.pin_readable(sub_ptr, len_usize) else {
+            return PAGE_HASH_UNTRACKED;
+        };
+        // Re-verify readability strictly under `_pin` to eliminate any TOCTOU window.
+        if !is_committed_readable_guest_range(query, sub_va, len) {
+            return PAGE_HASH_UNTRACKED;
+        }
+        // SAFETY: `is_committed_readable_guest_range` confirmed `[sub_va .. sub_va + len)` is
+        // committed and CPU-readable while `_pin` is held, and `len_usize <= isize::MAX`.
+        let slice = unsafe { std::slice::from_raw_parts(sub_ptr as *const u8, len_usize) };
+        hash_page_bytes(slice)
+    }
+
+    fn build_and_publish_shadow(
+        &self,
+        slab_id: BufferId,
+        _timeout: Duration,
+    ) -> GpuResult<ShadowArenaEnsureOutcome> {
+        let raw = {
+            let state = self.query.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.retired_for_drop {
+                return Err(GpuError::DeviceLost);
+            }
+            let Some(raw) = self.buffer_addrs.lookup_backing_by_id(slab_id) else {
+                return Err(GpuError::InvalidHandle);
+            };
+            if raw.size == 0 {
+                return Err(GpuError::InvalidArgument("shadow slab has zero size"));
+            }
+            if let Some(existing) = state.entries.get(&slab_id)
+                && existing.guest_base == raw.base
+                && existing.slab_size == raw.size
+                && existing.slab_generation == raw.seq
+            {
+                return Ok(ShadowArenaEnsureOutcome {
+                    created_new: false,
+                    refreshed: false,
+                    entry: Arc::clone(existing),
+                });
+            }
+            raw
+        };
+
+        let epoch_pin = CopyEpochPinGuard::pin(self.device_timeline.get().map(Arc::as_ref));
+
+        let slab_host_bda = self.host.buffer_address(slab_id)?;
+        if slab_host_bda == 0 {
+            return Err(GpuError::Unsupported("shadow slab missing BDA"));
+        }
+        let host_slab_size = self.host.buffer_desc(slab_id)?.size;
+        drop(epoch_pin);
+
+        let eff_size = raw.size.min(host_slab_size);
+        if eff_size == 0 {
+            return Err(GpuError::InvalidArgument("shadow slab has zero host size"));
+        }
+        let chunk_cap = self.host.features().max_buffer_bytes;
+        if chunk_cap == 0 {
+            return Err(GpuError::OutOfRange);
+        }
+
+        let shadow_usage = BufferUsage {
+            shader_read: true,
+            unordered_access: true,
+            constant: true,
+            copy_source: true,
+            copy_dest: true,
+            vertex: true,
+            index: true,
+            indirect: true,
+        };
+
+        let mut chunks: Vec<ShadowChunk> = Vec::new();
+        let mut offset = 0u64;
+        while offset < eff_size {
+            let chunk_len = (eff_size - offset).min(chunk_cap);
+            let desc = BufferDesc::new(chunk_len, shadow_usage).in_memory(MemoryClass::Device);
+            let buf_id = match self.host.create_buffer(&desc) {
+                Ok(id) => id,
+                Err(err) => {
+                    for c in chunks {
+                        self.host.destroy_buffer(c.buffer_id);
+                    }
+                    return Err(err);
+                }
+            };
+            let shadow_bda = match self.host.buffer_address(buf_id) {
+                Ok(bda) if bda != 0 => bda,
+                Ok(_) => {
+                    self.host.destroy_buffer(buf_id);
+                    for c in chunks {
+                        self.host.destroy_buffer(c.buffer_id);
+                    }
+                    return Err(GpuError::Unsupported("shadow chunk missing BDA"));
+                }
+                Err(err) => {
+                    self.host.destroy_buffer(buf_id);
+                    for c in chunks {
+                        self.host.destroy_buffer(c.buffer_id);
+                    }
+                    return Err(err);
+                }
+            };
+            chunks.push(ShadowChunk {
+                offset,
+                size: chunk_len,
+                buffer_id: buf_id,
+                shadow_bda,
+            });
+            offset += chunk_len;
+        }
+
+        let entry_id = self.next_entry_id.fetch_add(1, Ordering::Relaxed);
+        let new_entry = Arc::new(ShadowArenaEntry {
+            entry_id,
+            slab_id,
+            guest_base: raw.base,
+            slab_size: raw.size,
+            slab_generation: raw.seq,
+            slab_host_bda,
+            chunks,
+            total_bytes: eff_size,
+            ownership: Mutex::new(SlabOwnershipMap::new(eff_size)),
+        });
+
+        let mut to_retire: Vec<(BufferId, u64)> = Vec::new();
+        let pub_outcome: Result<(bool, bool, bool, Arc<ShadowArenaEntry>), GpuError> = {
+            let mut state = self.query.state.lock().unwrap_or_else(|p| p.into_inner());
+            let still_valid = self
+                .buffer_addrs
+                .lookup_backing_by_id(slab_id)
+                .is_some_and(|cur| {
+                    cur.base == raw.base && cur.size == raw.size && cur.seq == raw.seq
+                });
+            if state.retired_for_drop {
+                for c in &new_entry.chunks {
+                    to_retire.push((c.buffer_id, c.size));
+                }
+                Err(GpuError::DeviceLost)
+            } else if !still_valid {
+                for c in &new_entry.chunks {
+                    to_retire.push((c.buffer_id, c.size));
+                }
+                Err(GpuError::InvalidHandle)
+            } else if let Some(existing) = state.entries.get(&slab_id)
+                && existing.guest_base == raw.base
+                && existing.slab_size == raw.size
+                && existing.slab_generation == raw.seq
+            {
+                for c in &new_entry.chunks {
+                    to_retire.push((c.buffer_id, c.size));
+                }
+                Ok((false, false, false, Arc::clone(existing)))
+            } else {
+                let replaced = state.entries.insert(slab_id, Arc::clone(&new_entry));
+                let was_refresh = replaced.is_some();
+                if let Some(old) = replaced {
+                    for c in &old.chunks {
+                        to_retire.push((c.buffer_id, c.size));
+                    }
+                }
+                self.query
+                    .live_slab_count
+                    .store(state.entries.len(), Ordering::Release);
+                self.query.has_shadows.store(true, Ordering::Release);
+                self.generation.fetch_add(1, Ordering::AcqRel);
+                Ok((true, true, was_refresh, new_entry))
+            }
+        };
+
+        for (buf_id, size) in to_retire {
+            self.deferred_buffer_reaper
+                .retire_buffer(&*self.host, buf_id, size);
+        }
+
+        let (installed, outcome_created, outcome_refreshed, entry) = pub_outcome?;
+        if installed {
+            crate::trace::record_diag_shadow_slab_created(entry.total_bytes);
+            if outcome_refreshed {
+                crate::trace::record_diag_shadow_refresh();
+            }
+        }
+        Ok(ShadowArenaEnsureOutcome {
+            created_new: outcome_created,
+            refreshed: outcome_refreshed,
+            entry,
+        })
+    }
+}
+
+impl ShadowEvictTarget for ShadowArenaCore {
+    fn evict_slab(&self, slab_id: BufferId) {
+        let _ = self.evict_shadow(slab_id);
+    }
+}
+
+/// Device-scoped owner for retained GPU-only shadow arenas (`#1015`, `#1046`, `#1066`).
+pub struct ShadowArenaOwner {
+    pub(super) core: Arc<ShadowArenaCore>,
+}
+
+impl ShadowArenaOwner {
+    /// Construct a new lazily-initialized [`ShadowArenaOwner`] sharing the device's
+    /// [`BufferAddressRegistry`] and [`DeferredBufferReaper`].
+    #[must_use]
+    pub fn new(
+        host: Arc<dyn HostGpu>,
+        buffer_addrs: Arc<BufferAddressRegistry>,
+        deferred_buffer_reaper: Arc<DeferredBufferReaper>,
+    ) -> Self {
+        let query = Arc::new(ShadowArenaQueryState::new(Arc::downgrade(&buffer_addrs)));
+        register_active_shadow_arena(&query);
+        let core = Arc::new(ShadowArenaCore {
+            host,
+            buffer_addrs: Arc::clone(&buffer_addrs),
+            deferred_buffer_reaper,
+            device_timeline: OnceLock::new(),
+            virtual_allocation_query: OnceLock::new(),
+            memory_pinner: OnceLock::new(),
+            generation: AtomicU64::new(0),
+            next_entry_id: AtomicU64::new(1),
+            initial_fill_timeout_ns: AtomicU64::new(
+                u64::try_from(DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT.as_nanos()).unwrap_or(u64::MAX),
+            ),
+            reconcile_epoch: AtomicU64::new(1),
+            last_reconciled_epoch: AtomicU64::new(0),
+            promotions: AtomicU64::new(0),
+            gap_copies: AtomicU64::new(0),
+            cpu_invalidations: AtomicU64::new(0),
+            coherent_page_invalidations: AtomicU64::new(0),
+            query,
+            in_flight: Mutex::new(HashMap::new()),
+        });
+        let weak_evict: Weak<dyn ShadowEvictTarget> =
+            Arc::downgrade(&core) as Weak<dyn ShadowEvictTarget>;
+        buffer_addrs.attach_shadow_evict_hook(weak_evict);
+        Self { core }
+    }
+
+    /// Attach the owning device's [`DeviceTimeline`] so shadow queries and BVH readbacks can pin
+    /// epochs against concurrent eviction.
+    #[must_use]
+    pub fn with_device_timeline(self, timeline: Arc<DeviceTimeline>) -> Self {
+        let _ = self.core.device_timeline.set(timeline);
+        self
+    }
+
+    /// Attach guest virtual-memory query and readable page-pinning callbacks so range promotion
+    /// and coherent reconciliation can safely hash 4 KiB guest-RAM pages without ever
+    /// dereferencing unmapped or `MEM_RESERVE` memory (`#1066`).
+    #[must_use]
+    pub fn with_guest_memory_hooks(
+        self,
+        virtual_allocation_query: Option<VirtualAllocationQueryCallback>,
+        memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    ) -> Self {
+        if let Some(q) = virtual_allocation_query {
+            let _ = self.core.virtual_allocation_query.set(q);
+        }
+        if let Some(p) = memory_pinner {
+            let _ = self.core.memory_pinner.set(p);
+        }
+        self
+    }
+
+    /// Snapshot internal range-ownership telemetry counters (`#1066`).
+    #[must_use]
+    pub fn ownership_telemetry(&self) -> ShadowOwnershipTelemetry {
+        ShadowOwnershipTelemetry {
+            promotions: self.core.promotions.load(Ordering::Relaxed),
+            gap_copies: self.core.gap_copies.load(Ordering::Relaxed),
+            cpu_invalidations: self.core.cpu_invalidations.load(Ordering::Relaxed),
+            coherent_page_invalidations: self
+                .core
+                .coherent_page_invalidations
+                .load(Ordering::Relaxed),
+        }
+    }
+
+    /// Access the device's [`BufferAddressRegistry`] paired with this shadow arena (`#1054`).
+    #[inline]
+    pub(crate) fn buffer_addrs(&self) -> &BufferAddressRegistry {
+        &self.core.buffer_addrs
+    }
+
+    /// Query the verified non-zero host BDA of a live buffer on the paired host GPU (`#1060`).
+    #[inline]
+    pub(crate) fn host_buffer_address(&self, id: BufferId) -> Option<u64> {
+        self.core
+            .host
+            .buffer_address(id)
+            .ok()
+            .filter(|&bda| bda != 0)
+    }
+
+    /// Promote `[start, start + len)` on shadowed slab `slab_id` from `Guest` to `Shadow`
+    /// (`#1066`, `#1070`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_range_to_shadow(
+        &self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        cmd_kind: CommandListKind,
+        slab_id: BufferId,
+        start: u64,
+        len: u64,
+        mode: PromoteMode,
+    ) -> GpuResult<bool> {
+        if !self.has_any() || len == 0 {
+            return Ok(false);
+        }
+        let Some(entry) = self.get(slab_id) else {
+            return Ok(false);
+        };
+        let clamped_start = start.min(entry.total_bytes);
+        let clamped_end = start.saturating_add(len).min(entry.total_bytes);
+        if clamped_start >= clamped_end {
+            return Ok(false);
+        }
+
+        let mut copied_spans: Vec<(u64, u64)> = Vec::new();
+        let mut precomputed_subpages: HashMap<(u64, u64), u64> = HashMap::new();
+        let mut verified_boundaries: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
+        let mut observed_invalidation_seq: Option<u64> = None;
+        let can_hash = self.core.can_hash_guest_memory();
+
+        let changed = loop {
+            enum PromoteWork {
+                VerifyBoundaries(Vec<(u64, u64, u64)>),
+                CopyAndHash {
+                    missing_copies: Vec<(u64, u64)>,
+                    missing_subpages: Vec<(u64, u64)>,
+                },
+            }
+
+            let work = {
+                let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                if map.classify(clamped_start, clamped_end) == RangeClassification::AllShadow {
+                    return Ok(false);
+                }
+                let cur_inv_seq = map.invalidation_seq();
+                if observed_invalidation_seq.is_some_and(|prev| prev != cur_inv_seq) {
+                    copied_spans.clear();
+                    precomputed_subpages.clear();
+                    verified_boundaries.clear();
+                }
+                observed_invalidation_seq = Some(cur_inv_seq);
+
+                let plan = map.plan_promote(
+                    clamped_start,
+                    clamped_end,
+                    mode == PromoteMode::ReadModifyWrite,
+                    can_hash,
+                );
+                let unverified: Vec<(u64, u64, u64)> = if can_hash {
+                    plan.boundary_subpages_to_verify
+                        .into_iter()
+                        .filter(|&(old_s, old_e, old_h)| {
+                            !matches!(
+                                verified_boundaries.get(&(old_s, old_e)),
+                                Some(&(exp_h, _)) if exp_h == old_h
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !unverified.is_empty() {
+                    PromoteWork::VerifyBoundaries(unverified)
+                } else {
+                    let mut needed_copies = plan.promote_gaps;
+                    needed_copies.extend(plan.cap_merge_gaps);
+                    let missing_copies = subtract_sorted_spans(&mut needed_copies, &copied_spans);
+                    let missing_subpages: Vec<(u64, u64)> = plan
+                        .subpages_to_hash
+                        .into_iter()
+                        .filter(|sub| !precomputed_subpages.contains_key(sub))
+                        .collect();
+
+                    if missing_copies.is_empty() && missing_subpages.is_empty() {
+                        break map.promote(clamped_start, clamped_end, &mut |sub_s, sub_e| {
+                            precomputed_subpages
+                                .get(&(sub_s, sub_e))
+                                .copied()
+                                .or_else(|| {
+                                    verified_boundaries
+                                        .get(&(sub_s, sub_e))
+                                        .map(|&(_, cur_h)| cur_h)
+                                })
+                                .unwrap_or(PAGE_HASH_UNTRACKED)
+                        });
+                    }
+                    PromoteWork::CopyAndHash {
+                        missing_copies,
+                        missing_subpages,
+                    }
+                }
+            };
+
+            match work {
+                PromoteWork::VerifyBoundaries(unverified) => {
+                    let mut modified: Vec<(u64, u64, u64)> = Vec::new();
+                    for (old_s, old_e, old_h) in unverified {
+                        let cur_h = self
+                            .core
+                            .hash_guest_subrange(entry.guest_base, old_s, old_e);
+                        if cur_h != PAGE_HASH_UNTRACKED && cur_h != old_h {
+                            modified.push((old_s, old_e, old_h));
+                        } else {
+                            verified_boundaries.insert((old_s, old_e), (old_h, cur_h));
+                        }
+                    }
+                    if !modified.is_empty() {
+                        let inv = {
+                            let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                            map.apply_modified_subpages(&modified)
+                        };
+                        if inv > 0 {
+                            self.core
+                                .coherent_page_invalidations
+                                .fetch_add(inv, Ordering::Relaxed);
+                            self.core.generation.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+                PromoteWork::CopyAndHash {
+                    missing_copies,
+                    missing_subpages,
+                } => {
+                    if !missing_copies.is_empty() {
+                        self.emit_in_band_guest_to_shadow_copies(
+                            host,
+                            cmd,
+                            cmd_kind,
+                            slab_id,
+                            &entry,
+                            &missing_copies,
+                        )?;
+                        merge_into_sorted_spans(&mut copied_spans, &missing_copies);
+                    }
+                    for (sub_s, sub_e) in missing_subpages {
+                        let h = self
+                            .core
+                            .hash_guest_subrange(entry.guest_base, sub_s, sub_e);
+                        precomputed_subpages.insert((sub_s, sub_e), h);
+                    }
+                }
+            }
+        };
+
+        if changed {
+            self.core.promotions.fetch_add(1, Ordering::Relaxed);
+            self.core.generation.fetch_add(1, Ordering::AcqRel);
+            self.core.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(changed)
+    }
+
+    /// Host-BDA variant of [`Self::promote_range_to_shadow`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_host_addr_to_shadow(
+        &self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        cmd_kind: CommandListKind,
+        slab_id: BufferId,
+        orig_host_addr: u64,
+        len: u64,
+        mode: PromoteMode,
+    ) -> GpuResult<bool> {
+        if !self.has_any() || len == 0 {
+            return Ok(false);
+        }
+        let Some(entry) = self.get(slab_id) else {
+            return Ok(false);
+        };
+        let Some(slab_offset) = orig_host_addr.checked_sub(entry.slab_host_bda) else {
+            return Ok(false);
+        };
+        self.promote_range_to_shadow(host, cmd, cmd_kind, slab_id, slab_offset, len, mode)
+    }
+
+    /// Explicitly invalidate `[start, start + len)` on shadowed slab `slab_id` back to
+    /// [`RangeOwner::Guest`] after a CPU write (`#1066`, `#1070`).
+    pub fn invalidate_cpu_range(&self, slab_id: BufferId, start: u64, len: u64) -> bool {
+        if !self.has_any() || len == 0 {
+            return false;
+        }
+        let Some(entry) = self.get(slab_id) else {
+            return false;
+        };
+        let s = start.min(entry.total_bytes);
+        let e = start.saturating_add(len).min(entry.total_bytes);
+        if s >= e {
+            return false;
+        }
+        let can_hash = self.core.can_hash_guest_memory();
+        let mut precomputed: HashMap<(u64, u64), u64> = HashMap::new();
+        let changed = loop {
+            let missing_boundaries = {
+                let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                if map.classify(s, e) == RangeClassification::AllGuest {
+                    return false;
+                }
+                let needed = if can_hash {
+                    map.plan_invalidate_boundary_subpages(s, e)
+                } else {
+                    Vec::new()
+                };
+                let missing: Vec<(u64, u64)> = needed
+                    .into_iter()
+                    .filter(|sub| !precomputed.contains_key(sub))
+                    .collect();
+                if missing.is_empty() {
+                    if can_hash {
+                        let mut lookup = |sub_s: u64, sub_e: u64| -> u64 {
+                            precomputed
+                                .get(&(sub_s, sub_e))
+                                .copied()
+                                .unwrap_or(PAGE_HASH_UNTRACKED)
+                        };
+                        break map.invalidate(s, e, Some(&mut lookup));
+                    }
+                    break map.invalidate(s, e, None);
+                }
+                missing
+            };
+            for (sub_s, sub_e) in missing_boundaries {
+                let h = self
+                    .core
+                    .hash_guest_subrange(entry.guest_base, sub_s, sub_e);
+                precomputed.insert((sub_s, sub_e), h);
+            }
+        };
+        if changed {
+            self.core.cpu_invalidations.fetch_add(1, Ordering::Relaxed);
+            self.core.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        changed
+    }
+
+    /// Guest-VA variant of [`Self::invalidate_cpu_range`].
+    pub fn invalidate_cpu_va_range(&self, guest_va: u64, len: u64) -> bool {
+        if !self.has_any() || guest_va == 0 || len == 0 {
+            return false;
+        }
+        let mut any_changed = false;
+        if let Some((slab_id, slab_off)) = self.core.buffer_addrs.resolve_uma_slab_for_va(guest_va)
+        {
+            any_changed |= self.invalidate_cpu_range(slab_id, slab_off, len);
+        }
+        let end_va = guest_va.saturating_add(len);
+        let targets: Vec<(BufferId, u64, u64)> = {
+            let state = self
+                .core
+                .query
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut out = Vec::new();
+            for entry in state.entries.values() {
+                if entry.guest_base == 0 || entry.total_bytes == 0 {
+                    continue;
+                }
+                let entry_end = entry.guest_base.saturating_add(entry.total_bytes);
+                let ov_s = guest_va.max(entry.guest_base);
+                let ov_e = end_va.min(entry_end);
+                if ov_s < ov_e {
+                    out.push((entry.slab_id, ov_s - entry.guest_base, ov_e - ov_s));
+                }
+            }
+            out
+        };
+        for (slab_id, off, sub_len) in targets {
+            any_changed |= self.invalidate_cpu_range(slab_id, off, sub_len);
+        }
+        any_changed
+    }
+
+    /// Metadata-only promotion of `[slab_offset, slab_offset + len)` on `slab_id` for unit tests.
+    pub fn record_gpu_written_range(&self, slab_id: BufferId, slab_offset: u64, len: u64) {
+        if !self.has_any() || len == 0 {
+            return;
+        }
+        let Some(entry) = self.get(slab_id) else {
+            return;
+        };
+        let s = slab_offset.min(entry.total_bytes);
+        let e = slab_offset.saturating_add(len).min(entry.total_bytes);
+        if s >= e {
+            return;
+        }
+        let can_hash = self.core.can_hash_guest_memory();
+        let mut precomputed: HashMap<(u64, u64), u64> = HashMap::new();
+        let mut verified_boundaries: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
+        let mut observed_invalidation_seq: Option<u64> = None;
+        let changed = loop {
+            enum RecordWork {
+                VerifyBoundaries(Vec<(u64, u64, u64)>),
+                HashSubpages(Vec<(u64, u64)>),
+            }
+            let work = {
+                let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                if map.classify(s, e) == RangeClassification::AllShadow {
+                    return;
+                }
+                let cur_inv_seq = map.invalidation_seq();
+                if observed_invalidation_seq.is_some_and(|prev| prev != cur_inv_seq) {
+                    precomputed.clear();
+                    verified_boundaries.clear();
+                }
+                observed_invalidation_seq = Some(cur_inv_seq);
+
+                let plan = map.plan_promote(s, e, false, can_hash);
+                let unverified: Vec<(u64, u64, u64)> = if can_hash {
+                    plan.boundary_subpages_to_verify
+                        .into_iter()
+                        .filter(|&(old_s, old_e, old_h)| {
+                            !matches!(
+                                verified_boundaries.get(&(old_s, old_e)),
+                                Some(&(exp_h, _)) if exp_h == old_h
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !unverified.is_empty() {
+                    RecordWork::VerifyBoundaries(unverified)
+                } else {
+                    if !plan.cap_merge_gaps.is_empty() {
+                        return;
+                    }
+                    let missing: Vec<(u64, u64)> = plan
+                        .subpages_to_hash
+                        .into_iter()
+                        .filter(|sub| !precomputed.contains_key(sub))
+                        .collect();
+                    if missing.is_empty() {
+                        break map.promote(s, e, &mut |sub_s, sub_e| {
+                            precomputed
+                                .get(&(sub_s, sub_e))
+                                .copied()
+                                .or_else(|| {
+                                    verified_boundaries
+                                        .get(&(sub_s, sub_e))
+                                        .map(|&(_, cur_h)| cur_h)
+                                })
+                                .unwrap_or(PAGE_HASH_UNTRACKED)
+                        });
+                    }
+                    RecordWork::HashSubpages(missing)
+                }
+            };
+            match work {
+                RecordWork::VerifyBoundaries(unverified) => {
+                    let mut modified = Vec::new();
+                    for (old_s, old_e, old_h) in unverified {
+                        let cur_h = self
+                            .core
+                            .hash_guest_subrange(entry.guest_base, old_s, old_e);
+                        if cur_h != PAGE_HASH_UNTRACKED && cur_h != old_h {
+                            modified.push((old_s, old_e, old_h));
+                        } else {
+                            verified_boundaries.insert((old_s, old_e), (old_h, cur_h));
+                        }
+                    }
+                    if !modified.is_empty() {
+                        let inv = {
+                            let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                            map.apply_modified_subpages(&modified)
+                        };
+                        if inv > 0 {
+                            self.core
+                                .coherent_page_invalidations
+                                .fetch_add(inv, Ordering::Relaxed);
+                            self.core.generation.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+                RecordWork::HashSubpages(missing_subpages) => {
+                    for (sub_s, sub_e) in missing_subpages {
+                        let h = self
+                            .core
+                            .hash_guest_subrange(entry.guest_base, sub_s, sub_e);
+                        precomputed.insert((sub_s, sub_e), h);
+                    }
+                }
+            }
+        };
+        if changed {
+            self.core.promotions.fetch_add(1, Ordering::Relaxed);
+            self.core.generation.fetch_add(1, Ordering::AcqRel);
+            self.core.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Record `[orig_host_addr - entry.slab_host_bda, ... + len)` as `Shadow`-owned on `slab_id`.
+    pub fn record_gpu_written_host_addr(&self, slab_id: BufferId, orig_host_addr: u64, len: u64) {
+        if !self.has_any() || len == 0 {
+            return;
+        }
+        let Some(entry) = self.get(slab_id) else {
+            return;
+        };
+        let Some(slab_offset) = orig_host_addr.checked_sub(entry.slab_host_bda) else {
+            return;
+        };
+        self.record_gpu_written_range(slab_id, slab_offset, len);
+    }
+
+    /// Access the attached [`DeviceTimeline`], if wired.
+    #[inline]
+    pub(crate) fn device_timeline(&self) -> Option<&Arc<DeviceTimeline>> {
+        self.core.device_timeline.get()
+    }
+
+    /// Override the bounded fence wait timeout used by [`Self::ensure_shadow`] (for tests and
+    /// diagnostics).
+    pub fn set_initial_fill_timeout(&self, timeout: Duration) {
+        let ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        self.core
+            .initial_fill_timeout_ns
+            .store(ns, Ordering::Release);
+    }
+
+    fn configured_initial_fill_timeout(&self) -> Duration {
+        Duration::from_nanos(self.core.initial_fill_timeout_ns.load(Ordering::Acquire))
+    }
+
+    /// Monotonic generation counter bumped whenever a shadow entry is created, replaced, or
+    /// evicted.
+    #[inline]
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.core.generation.load(Ordering::Acquire)
+    }
+
+    /// Lock-free fast check returning `true` when at least one shadow entry is live.
+    #[inline]
+    #[must_use]
+    pub fn has_any(&self) -> bool {
+        self.core.query.has_shadows.load(Ordering::Acquire)
+    }
+
+    /// Lock-free count of currently live shadowed slab entries (`#1064`).
+    #[inline]
+    #[must_use]
+    pub fn live_slab_count(&self) -> usize {
+        self.core.query.live_slab_count.load(Ordering::Acquire)
+    }
+
+    /// Look up the live shadow entry for `slab_id`, if any.
+    #[must_use]
+    pub fn get(&self, slab_id: BufferId) -> Option<Arc<ShadowArenaEntry>> {
+        if !self.has_any() {
+            return None;
+        }
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.entries.get(&slab_id).cloned()
+    }
+
+    /// Return `true` when a live shadow entry already exists for `slab_id` and matches its
+    /// current `(guest_base, slab_size, slab_generation)` metadata in [`BufferAddressRegistry`].
+    #[must_use]
+    pub fn has_current_shadow(&self, slab_id: BufferId) -> bool {
+        if !self.has_any() {
+            return false;
+        }
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(existing) = state.entries.get(&slab_id) else {
+            return false;
+        };
+        let Some(raw) = self.core.buffer_addrs.lookup_backing_by_id(slab_id) else {
+            return false;
+        };
+        existing.guest_base == raw.base
+            && existing.slab_size == raw.size
+            && existing.slab_generation == raw.seq
+    }
+
+    /// Return `true` when `subrange` still references the currently live shadow entry for
+    /// `subrange.slab_id` with matching `entry_id` and a live chunk `subrange.chunk_buffer_id`
+    /// covering `[subrange.chunk_offset .. subrange.chunk_offset + subrange.len)` (`#1046`).
+    #[must_use]
+    pub fn is_subrange_live(&self, subrange: &MutatingShadowSubrange) -> bool {
+        if !self.has_any() {
+            return false;
+        }
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state.entries.get(&subrange.slab_id) else {
+            return false;
+        };
+        if entry.entry_id != subrange.entry_id {
+            return false;
+        }
+        entry.chunks.iter().any(|c| {
+            c.buffer_id == subrange.chunk_buffer_id
+                && subrange
+                    .chunk_offset
+                    .checked_add(subrange.len)
+                    .is_some_and(|end| end <= c.size)
+        })
+    }
+
+    /// Snapshot all live shadow entries as a VA-table override map keyed by slab `BufferId`.
+    #[must_use]
+    pub fn snapshot_va_overrides(&self) -> HashMap<BufferId, ShadowVaOverride> {
+        if !self.has_any() {
+            return HashMap::new();
+        }
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state
+            .entries
+            .iter()
+            .map(|(&id, entry)| (id, entry.to_va_override()))
+            .collect()
+    }
+
+    /// Resolve a bound root descriptor referencing `slab_id` to its shadow `(bda, size, chunk_id)`.
+    pub fn resolve_root_descriptor(
+        &self,
+        slab_id: BufferId,
+        orig_host_addr: u64,
+        size: u64,
+    ) -> Result<(u64, u64, BufferId), ShadowResolveError> {
+        if !self.has_any() {
+            return Err(ShadowResolveError::NotShadowed);
+        }
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state.entries.get(&slab_id) else {
+            return Err(ShadowResolveError::NotShadowed);
+        };
+        entry.resolve_host_addr(orig_host_addr, size)
+    }
+
+    /// Locate a live shadowed slab whose original host BDA range contains `orig_host_addr`,
+    /// returning `(slab_id, slab_offset, entry)` (`#1066`).
+    #[must_use]
+    pub fn find_by_slab_bda(
+        &self,
+        orig_host_addr: u64,
+    ) -> Option<(BufferId, u64, Arc<ShadowArenaEntry>)> {
+        if !self.has_any() {
+            return None;
+        }
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for entry in state.entries.values() {
+            if let Some(end) = entry.slab_host_bda.checked_add(entry.total_bytes)
+                && orig_host_addr >= entry.slab_host_bda
+                && orig_host_addr < end
+            {
+                return Some((
+                    entry.slab_id,
+                    orig_host_addr - entry.slab_host_bda,
+                    Arc::clone(entry),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Resolve a raw host BDA during command-list replay when only `(address, size)` is retained.
+    ///
+    /// Classifies `[slab_offset, slab_offset + size)` against `SlabOwnershipMap`:
+    /// - `AllGuest` -> `Ok(None)` (keep live guest BDA).
+    /// - `AllShadow` -> `Ok(Some((shadow_bda, shadow_size)))`.
+    /// - `Mixed` -> `Ok(None)` (never return unpromoted `S_shadow` VRAM from a read-only lookup;
+    ///   callers that can promote outside a render pass must do so explicitly first, `#1072`).
+    pub fn resolve_by_slab_bda(
+        &self,
+        orig_host_addr: u64,
+        size: u64,
+    ) -> Result<Option<(u64, u64)>, ShadowResolveError> {
+        let Some((_, slab_offset, entry)) = self.find_by_slab_bda(orig_host_addr) else {
+            return Ok(None);
+        };
+        let end = slab_offset.saturating_add(size);
+        if entry.classify_range(slab_offset, end) != RangeClassification::AllShadow {
+            return Ok(None);
+        }
+        let (bda, sz, _) = entry.resolve_range(slab_offset, size)?;
+        Ok(Some((bda, sz)))
+    }
+
+    /// Ensure a retained GPU-only shadow arena exists for `slab_id` with lazy chunk allocation.
+    pub fn ensure_shadow(&self, slab_id: BufferId) -> GpuResult<ShadowArenaEnsureOutcome> {
+        self.ensure_shadow_with_timeout(slab_id, self.configured_initial_fill_timeout())
+    }
+
+    /// Same as [`Self::ensure_shadow`] with an explicit timeout parameter.
+    pub fn ensure_shadow_with_timeout(
+        &self,
+        slab_id: BufferId,
+        timeout: Duration,
+    ) -> GpuResult<ShadowArenaEnsureOutcome> {
+        for _attempt in 0..3 {
+            {
+                let state = self
+                    .core
+                    .query
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if state.retired_for_drop {
+                    return Err(GpuError::DeviceLost);
+                }
+                let Some(raw) = self.core.buffer_addrs.lookup_backing_by_id(slab_id) else {
+                    return Err(GpuError::InvalidHandle);
+                };
+                if raw.size == 0 {
+                    return Err(GpuError::InvalidArgument("shadow slab has zero size"));
+                }
+                if let Some(existing) = state.entries.get(&slab_id)
+                    && existing.guest_base == raw.base
+                    && existing.slab_size == raw.size
+                    && existing.slab_generation == raw.seq
+                {
+                    return Ok(ShadowArenaEnsureOutcome {
+                        created_new: false,
+                        refreshed: false,
+                        entry: Arc::clone(existing),
+                    });
+                }
+            }
+
+            enum FlightRole {
+                Leader(Arc<SlabInFlight>),
+                Waiter(Arc<SlabInFlight>),
+            }
+
+            let role = {
+                let mut map = self
+                    .core
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(existing) = map.get(&slab_id) {
+                    FlightRole::Waiter(Arc::clone(existing))
+                } else {
+                    let slot = Arc::new(SlabInFlight {
+                        state: Mutex::new(SlabInFlightState {
+                            done: false,
+                            result: None,
+                        }),
+                        cv: Condvar::new(),
+                    });
+                    map.insert(slab_id, Arc::clone(&slot));
+                    FlightRole::Leader(slot)
+                }
+            };
+
+            match role {
+                FlightRole::Waiter(slot) => {
+                    let res = {
+                        let mut st = slot.state.lock().unwrap_or_else(|p| p.into_inner());
+                        while !st.done {
+                            st = slot.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                        }
+                        st.result.unwrap_or(Err(GpuError::InvalidHandle))
+                    };
+                    match res {
+                        Ok(()) => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                FlightRole::Leader(slot) => {
+                    let guard = SingleFlightGuard {
+                        core: &self.core,
+                        slab_id,
+                        slot,
+                        completed: false,
+                    };
+                    let outcome = self.core.build_and_publish_shadow(slab_id, timeout);
+                    guard.finish(outcome.as_ref().map(|_| ()).map_err(|&e| e));
+                    return outcome;
+                }
+            }
+        }
+        Err(GpuError::InvalidHandle)
+    }
+
+    /// Evict the shadow entry for `slab_id` (if present) and retire all chunk buffers via
+    /// [`DeferredBufferReaper`].
+    pub fn evict_shadow(&self, slab_id: BufferId) -> bool {
+        self.core.evict_shadow(slab_id)
+    }
+
+    /// Record an admitted mutating shadow root-descriptor subrange for `#1016`'s BVH validator.
+    pub fn record_mutating_subrange(
+        &self,
+        slab_id: BufferId,
+        orig_host_addr: u64,
+        bound_size: u64,
+    ) {
+        let _ = self.record_and_resolve_mutating_subrange(slab_id, orig_host_addr, bound_size);
+    }
+
+    /// Resolve a mutating shadow root-descriptor subrange and record it in the arena-wide bounded
+    /// list.
+    pub(crate) fn record_and_resolve_mutating_subrange(
+        &self,
+        slab_id: BufferId,
+        orig_host_addr: u64,
+        bound_size: u64,
+    ) -> Option<MutatingShadowSubrange> {
+        if !self.has_any() {
+            return None;
+        }
+        let mut state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = state.entries.get(&slab_id)?;
+        let entry_id = entry.entry_id;
+        let slab_offset = orig_host_addr.checked_sub(entry.slab_host_bda)?;
+        let chunk = entry.chunks.iter().find(|c| {
+            slab_offset >= c.offset
+                && c.offset
+                    .checked_add(c.size)
+                    .is_some_and(|end| slab_offset < end)
+        })?;
+        let chunk_buffer_id = chunk.buffer_id;
+        let chunk_offset = slab_offset - chunk.offset;
+        let max_len = (chunk.size - chunk_offset).min(MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES);
+        let len = bound_size.min(max_len);
+        if len == 0 {
+            return None;
+        }
+        let remaining_allocation = entry
+            .slab_size
+            .min(entry.total_bytes)
+            .saturating_sub(slab_offset);
+        let allocation_len = bound_size.min(remaining_allocation).max(len);
+        let subrange = MutatingShadowSubrange {
+            slab_id,
+            entry_id,
+            chunk_buffer_id,
+            slab_offset,
+            chunk_offset,
+            len,
+            allocation_len,
+        };
+        push_or_merge_mutating_subrange(&mut state.mutating_subranges, subrange);
+        Some(subrange)
+    }
+
+    /// Snapshot the bounded list of admitted mutating shadow subranges (`#1016`).
+    #[must_use]
+    pub fn recorded_mutating_subranges(&self) -> Vec<MutatingShadowSubrange> {
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.mutating_subranges.clone()
+    }
+
+    /// Retire every retained shadow chunk buffer into [`DeferredBufferReaper`] so
+    /// `DeviceState::drop` destroys them under its single `wait_idle()` quiesce pass.
+    pub(crate) fn retire_all_for_device_drop(&self) {
+        self.core.retire_all_for_device_drop();
+    }
+
+    /// Test helper holding the query state mutex to deterministically exercise VEH-safe
+    /// lock-contention paths (`#1050`).
+    #[cfg(test)]
+    pub(crate) fn lock_query_state_for_test(&self) -> impl Drop + '_ {
+        self.core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Drop for ShadowArenaOwner {
+    fn drop(&mut self) {
+        self.core.retire_all_for_device_drop();
+        unregister_active_shadow_arena(&self.core.query);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gantry_host_api::mock::MockHost;
+
+    #[test]
+    fn record_mutating_subrange_captures_remaining_allocation_len() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let reaper = Arc::new(DeferredBufferReaper::new_detached());
+        let owner = ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        );
+
+        let slab_size: u64 = 256 * 1024;
+        let slab_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    slab_size,
+                    BufferUsage {
+                        shader_read: true,
+                        unordered_access: true,
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("create slab");
+        let slab_bda = host.buffer_address(slab_buf).expect("slab bda");
+        buffer_addrs.insert_uma_slab(0x4000_0000, slab_size, slab_buf);
+
+        let outcome = owner.ensure_shadow(slab_buf).expect("ensure shadow");
+
+        let sub_large = owner
+            .record_and_resolve_mutating_subrange(slab_buf, slab_bda + 4096, 160 * 1024)
+            .expect("large subrange");
+        assert_eq!(sub_large.entry_id, outcome.entry.entry_id);
+        assert_eq!(sub_large.slab_offset, 4096);
+        assert_eq!(sub_large.len, MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES);
+        assert_eq!(sub_large.allocation_len, 160 * 1024);
+        assert!(sub_large.allocation_len >= sub_large.len);
+
+        let sub_clamped = owner
+            .record_and_resolve_mutating_subrange(slab_buf, slab_bda + 128 * 1024, 512 * 1024)
+            .expect("clamped subrange");
+        assert_eq!(sub_clamped.slab_offset, 128 * 1024);
+        assert_eq!(sub_clamped.len, MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES);
+        assert_eq!(sub_clamped.allocation_len, slab_size - 128 * 1024);
+
+        let sub_small = owner
+            .record_and_resolve_mutating_subrange(slab_buf, slab_bda + 8192, 2048)
+            .expect("small subrange");
+        assert_eq!(sub_small.len, 2048);
+        assert_eq!(sub_small.allocation_len, 2048);
+
+        let sub_diff_alloc = owner
+            .record_and_resolve_mutating_subrange(slab_buf, slab_bda + 4096, 200 * 1024)
+            .expect("merged allocation_len subrange");
+        assert_eq!(
+            sub_diff_alloc.len,
+            MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES
+        );
+        assert_eq!(sub_diff_alloc.allocation_len, 200 * 1024);
+
+        let recorded = owner.recorded_mutating_subranges();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0], sub_diff_alloc);
+        assert_eq!(recorded[1], sub_clamped);
+        assert_eq!(recorded[2], sub_small);
+
+        host.destroy_buffer(slab_buf);
+    }
+}

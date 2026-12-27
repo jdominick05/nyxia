@@ -286,6 +286,82 @@ pub(crate) fn replay_ops_with_boundary(
     )
 }
 
+/// Resolve a recorded indirect argument or count buffer BDA against live [`ShadowArenaOwner`]
+/// state during replay (`#1072`).
+///
+/// - Never returns an unpromoted `S_shadow` BDA when `allow_promote == false` (inside an active
+///   render pass) or after a concurrent CPU invalidation.
+/// - When `allow_promote == true` and the span is `Mixed`, promotes gaps in-band and verifies
+///   `AllShadow` before redirecting.
+fn resolve_indirect_addr_for_replay(
+    host: &dyn HostGpu,
+    cmd: CommandListId,
+    kind: CommandListKind,
+    sa: &ShadowArenaOwner,
+    address: u64,
+    span: u64,
+    allow_promote: bool,
+) -> GpuResult<u64> {
+    let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(address) else {
+        return Ok(address);
+    };
+    let end = slab_off.saturating_add(span);
+    match entry.classify_range(slab_off, end) {
+        RangeClassification::AllGuest => Ok(address),
+        RangeClassification::AllShadow => match entry.resolve_range(slab_off, span) {
+            Ok((shadow_bda, _, chunk_buf)) => {
+                if allow_promote {
+                    let barrier = gantry_host_api::command::Barrier::buffer(
+                        chunk_buf,
+                        gantry_host_api::resource::ResourceState::UnorderedAccess,
+                        gantry_host_api::resource::ResourceState::IndirectArgument,
+                    );
+                    host.barriers(cmd, &[barrier])?;
+                }
+                Ok(shadow_bda)
+            }
+            Err(ShadowResolveError::CrossesChunkBoundary) => Err(GpuError::OutOfRange),
+            Err(_) => Err(GpuError::InvalidHandle),
+        },
+        RangeClassification::Mixed => {
+            if !allow_promote {
+                return Ok(address);
+            }
+            match entry.resolve_range(slab_off, span) {
+                Ok(_) => {}
+                Err(ShadowResolveError::CrossesChunkBoundary) => return Err(GpuError::OutOfRange),
+                Err(_) => return Err(GpuError::InvalidHandle),
+            }
+            let _ = sa.promote_range_to_shadow(
+                host,
+                cmd,
+                kind,
+                slab_id,
+                slab_off,
+                span,
+                PromoteMode::ReadModifyWrite,
+            )?;
+            if entry.classify_range(slab_off, end) == RangeClassification::AllShadow {
+                match entry.resolve_range(slab_off, span) {
+                    Ok((shadow_bda, _, chunk_buf)) => {
+                        let barrier = gantry_host_api::command::Barrier::buffer(
+                            chunk_buf,
+                            gantry_host_api::resource::ResourceState::UnorderedAccess,
+                            gantry_host_api::resource::ResourceState::IndirectArgument,
+                        );
+                        host.barriers(cmd, &[barrier])?;
+                        Ok(shadow_bda)
+                    }
+                    Err(ShadowResolveError::CrossesChunkBoundary) => Err(GpuError::OutOfRange),
+                    Err(_) => Err(GpuError::InvalidHandle),
+                }
+            } else {
+                Ok(address)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replay_ops_with_boundary_and_va(
     host: &dyn HostGpu,
@@ -473,7 +549,16 @@ fn replay_ops_with_boundary_and_va(
             }
             ReplayOp::SetMutatingRootDescriptor(desc) if let Some(sa) = active_sa => {
                 if let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(desc.address) {
-                    if !in_pass {
+                    let end = slab_off.saturating_add(desc.size);
+                    let mut class = entry.classify_range(slab_off, end);
+                    if class != RangeClassification::AllShadow && !in_pass {
+                        match entry.resolve_range(slab_off, desc.size) {
+                            Ok(_) => {}
+                            Err(ShadowResolveError::CrossesChunkBoundary) => {
+                                return Err(GpuError::OutOfRange);
+                            }
+                            Err(_) => return Err(GpuError::InvalidHandle),
+                        }
                         let _ = sa.promote_range_to_shadow(
                             host,
                             id,
@@ -483,22 +568,29 @@ fn replay_ops_with_boundary_and_va(
                             desc.size,
                             PromoteMode::ReadModifyWrite,
                         )?;
+                        class = entry.classify_range(slab_off, end);
                     }
-                    match entry.resolve_range(slab_off, desc.size) {
-                        Ok((shadow_bda, _, _)) => {
-                            host.set_root_descriptor(
-                                id,
-                                gantry_host_api::command::RootDescriptor {
-                                    parameter: desc.parameter,
-                                    address: shadow_bda,
-                                    size: desc.size,
-                                },
-                            )?;
+                    if class == RangeClassification::AllShadow {
+                        match entry.resolve_range(slab_off, desc.size) {
+                            Ok((shadow_bda, _, _)) => {
+                                host.set_root_descriptor(
+                                    id,
+                                    gantry_host_api::command::RootDescriptor {
+                                        parameter: desc.parameter,
+                                        address: shadow_bda,
+                                        size: desc.size,
+                                    },
+                                )?;
+                            }
+                            Err(ShadowResolveError::CrossesChunkBoundary) => {
+                                return Err(GpuError::OutOfRange);
+                            }
+                            Err(_) => return Err(GpuError::InvalidHandle),
                         }
-                        Err(ShadowResolveError::CrossesChunkBoundary) => {
-                            return Err(GpuError::OutOfRange);
-                        }
-                        Err(_) => return Err(GpuError::InvalidHandle),
+                    } else {
+                        // Unpromoted / Mixed while `in_pass == true` (or raced invalidation):
+                        // NEVER bind uninitialized `S_shadow` VRAM (`#1072`).
+                        op.replay(host, id)?;
                     }
                 } else {
                     op.replay(host, id)?;
@@ -506,7 +598,8 @@ fn replay_ops_with_boundary_and_va(
             }
             ReplayOp::SetRootDescriptor(desc) if let Some(sa) = active_sa => {
                 if let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(desc.address) {
-                    let class = entry.classify_range(slab_off, slab_off.saturating_add(desc.size));
+                    let end = slab_off.saturating_add(desc.size);
+                    let class = entry.classify_range(slab_off, end);
                     match class {
                         RangeClassification::AllGuest => op.replay(host, id)?,
                         RangeClassification::AllShadow => {
@@ -529,6 +622,13 @@ fn replay_ops_with_boundary_and_va(
                         }
                         RangeClassification::Mixed => {
                             if !in_pass {
+                                match entry.resolve_range(slab_off, desc.size) {
+                                    Ok(_) => {}
+                                    Err(ShadowResolveError::CrossesChunkBoundary) => {
+                                        return Err(GpuError::OutOfRange);
+                                    }
+                                    Err(_) => return Err(GpuError::InvalidHandle),
+                                }
                                 let _ = sa.promote_range_to_shadow(
                                     host,
                                     id,
@@ -538,27 +638,98 @@ fn replay_ops_with_boundary_and_va(
                                     desc.size,
                                     PromoteMode::ReadModifyWrite,
                                 )?;
-                            }
-                            match entry.resolve_range(slab_off, desc.size) {
-                                Ok((shadow_bda, _, _)) => {
-                                    host.set_root_descriptor(
-                                        id,
-                                        gantry_host_api::command::RootDescriptor {
-                                            parameter: desc.parameter,
-                                            address: shadow_bda,
-                                            size: desc.size,
-                                        },
-                                    )?;
+                                if entry.classify_range(slab_off, end)
+                                    == RangeClassification::AllShadow
+                                {
+                                    match entry.resolve_range(slab_off, desc.size) {
+                                        Ok((shadow_bda, _, _)) => {
+                                            host.set_root_descriptor(
+                                                id,
+                                                gantry_host_api::command::RootDescriptor {
+                                                    parameter: desc.parameter,
+                                                    address: shadow_bda,
+                                                    size: desc.size,
+                                                },
+                                            )?;
+                                        }
+                                        Err(ShadowResolveError::CrossesChunkBoundary) => {
+                                            return Err(GpuError::OutOfRange);
+                                        }
+                                        Err(_) => return Err(GpuError::InvalidHandle),
+                                    }
+                                } else {
+                                    op.replay(host, id)?;
                                 }
-                                Err(ShadowResolveError::CrossesChunkBoundary) => {
-                                    return Err(GpuError::OutOfRange);
-                                }
-                                Err(_) => return Err(GpuError::InvalidHandle),
+                            } else {
+                                // `in_pass == true`: NEVER bind `shadow_bda` over unpromoted
+                                // `Guest` gaps (`#1072`).
+                                op.replay(host, id)?;
                             }
                         }
                     }
                 } else {
                     op.replay(host, id)?;
+                }
+            }
+            ReplayOp::DispatchIndirect(address) if !in_pass && let Some(sa) = active_sa => {
+                let eff_addr =
+                    resolve_indirect_addr_for_replay(host, id, kind, sa, *address, 12, true)?;
+                host.dispatch_indirect(id, eff_addr)?;
+            }
+            ReplayOp::DispatchIndirectEx(args) if !in_pass && let Some(sa) = active_sa => {
+                let arg_span =
+                    u64::from(args.count.max(1)).saturating_mul(u64::from(args.stride.max(12)));
+                let mut eff_args = *args;
+                eff_args.address = resolve_indirect_addr_for_replay(
+                    host,
+                    id,
+                    kind,
+                    sa,
+                    args.address,
+                    arg_span,
+                    true,
+                )?;
+                if let Some(cnt_addr) = args.count_address {
+                    eff_args.count_address = Some(resolve_indirect_addr_for_replay(
+                        host, id, kind, sa, cnt_addr, 4, true,
+                    )?);
+                }
+                host.dispatch_indirect_ex(id, eff_args)?;
+            }
+            ReplayOp::DrawIndirect(args)
+            | ReplayOp::DrawIndexedIndirect(args)
+            | ReplayOp::DrawMeshTasksIndirect(args)
+                if let Some(sa) = active_sa =>
+            {
+                let default_stride = match op {
+                    ReplayOp::DrawIndexedIndirect(_) => 20u32,
+                    ReplayOp::DrawIndirect(_) => 16u32,
+                    _ => 12u32,
+                };
+                let arg_span = u64::from(args.count.max(1))
+                    .saturating_mul(u64::from(args.stride.max(default_stride)));
+                let mut eff_args = *args;
+                eff_args.address = resolve_indirect_addr_for_replay(
+                    host,
+                    id,
+                    kind,
+                    sa,
+                    args.address,
+                    arg_span,
+                    !in_pass,
+                )?;
+                if let Some(cnt_addr) = args.count_address {
+                    eff_args.count_address = Some(resolve_indirect_addr_for_replay(
+                        host, id, kind, sa, cnt_addr, 4, !in_pass,
+                    )?);
+                }
+                match op {
+                    ReplayOp::DrawIndirect(_) => host.draw_indirect(id, eff_args)?,
+                    ReplayOp::DrawIndexedIndirect(_) => host.draw_indexed_indirect(id, eff_args)?,
+                    ReplayOp::DrawMeshTasksIndirect(_) => {
+                        host.draw_mesh_tasks_indirect(id, eff_args)?
+                    }
+                    _ => unreachable!(),
                 }
             }
             ReplayOp::SetVaTableRootConstants {
