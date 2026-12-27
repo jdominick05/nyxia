@@ -24,7 +24,7 @@ use super::super::{ID3D12GraphicsCommandList, is_active_cmdlist};
 use super::dual_plane::{apply_dual_transition_range, sync_dual_plane_depth_to_storage};
 use super::{
     PendingBarrierQueue, emit_barriers_op, emit_barriers_with_tex_transitions,
-    emit_global_barriers_op,
+    emit_global_barriers_op, push_buffer_barrier_with_shadow,
 };
 
 nyxia_guest_fn! {
@@ -311,6 +311,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         return S_OK;
     }
 
+    let shadow_arena = obj.state.shadow_arena().map(Arc::as_ref);
     if !has_dual {
         let mut queue = PendingBarrierQueue::default();
         for g in groups {
@@ -452,7 +453,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                         if before == after && !is_uav_barrier {
                             continue;
                         }
-                        queue.push_resource(Barrier::buffer(buf_id, before, after));
+                        queue.push_buffer_with_shadow(shadow_arena, buf_id, before, after);
                     }
                 }
                 _ => {}
@@ -739,7 +740,13 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                     if before == after && !is_uav_barrier {
                         continue;
                     }
-                    translated.push(Barrier::buffer(buf_id, before, after));
+                    push_buffer_barrier_with_shadow(
+                        &mut translated,
+                        shadow_arena,
+                        buf_id,
+                        before,
+                        after,
+                    );
                 }
             }
             _ => {}

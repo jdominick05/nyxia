@@ -8261,7 +8261,7 @@ fn shadow_range_ownership_descriptor_table_reconcile_copy_and_rtas_untouched() {
     let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let test_host = Arc::new(ReplayTestHost::new());
+    let test_host = Arc::new(ShadowOrderSpyHost::new());
     let host: Arc<dyn HostGpu> = test_host.clone();
     let dev = crate::device::create_device(Arc::clone(&host));
     let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
@@ -8272,8 +8272,7 @@ fn shadow_range_ownership_descriptor_table_reconcile_copy_and_rtas_untouched() {
     let slab_buf = make_slab_buf(&*host, slab_size);
     let slab_bda = host.buffer_address(slab_buf).unwrap();
     buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
-    let entry = shadow_arena.ensure_shadow(slab_buf).expect("shadow").entry;
-    let shadow_bda = entry.chunks[0].shadow_bda;
+    let _entry = shadow_arena.ensure_shadow(slab_buf).expect("shadow").entry;
 
     // Pre-mark [4096..8192) and [10240..12288) as `Owner::Shadow`:
     // - slot 0 (SRV [0..4096)): AllGuest -> stays guest BDA
@@ -8396,8 +8395,11 @@ fn shadow_range_ownership_descriptor_table_reconcile_copy_and_rtas_untouched() {
 
     let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
     host.begin_command_list(cmd).unwrap();
-    test_host.captured_buffer_copies.lock().unwrap().clear();
+    test_host.take_events();
 
+    // `#1072`: recording-time heap reconciliation MUST NOT mutate live GPU-visible descriptor
+    // heaps via unsynchronized CPU `memcpy` (`host.write_descriptors`) and MUST NOT promote
+    // un-redirected heap slots into `S_shadow`.
     reconcile_heap_buffer_views_for_shadow(
         &*host,
         cmd,
@@ -8405,7 +8407,7 @@ fn shadow_range_ownership_descriptor_table_reconcile_copy_and_rtas_untouched() {
         &dst_heap,
         &shadow_arena,
     )
-    .expect("reconcile heap");
+    .expect("safe reconcile heap");
 
     let slot_addr = |slot: usize| -> u64 {
         match dst_heap.slots.read().unwrap()[slot] {
@@ -8416,36 +8418,50 @@ fn shadow_range_ownership_descriptor_table_reconcile_copy_and_rtas_untouched() {
     assert_eq!(slot_addr(0), slab_bda, "AllGuest SRV stays on guest BDA");
     assert_eq!(
         slot_addr(1),
-        shadow_bda + 4096,
-        "AllShadow SRV routes to shadow BDA"
+        slab_bda + 4096,
+        "live shader-visible heap slot 1 must NOT be mutated in place during recording"
     );
     assert_eq!(
         slot_addr(2),
-        shadow_bda + 10240,
-        "Mixed SRV promotes gap and routes to shadow BDA"
+        slab_bda + 10240,
+        "live shader-visible heap slot 2 must NOT be mutated in place during recording"
     );
     assert_eq!(
         slot_addr(3),
-        shadow_bda + 16384,
-        "UAV promotes and routes to shadow BDA"
+        slab_bda + 16384,
+        "live shader-visible heap slot 3 must NOT be mutated in place during recording"
     );
     assert_eq!(
         slot_addr(4),
         slab_va + 4096,
         "RTAS SRV must remain raw guest VA untouched"
     );
+    for slot in 0..5u32 {
+        assert!(
+            !dst_heap
+                .get_buffer_view_meta(slot)
+                .expect("meta preserved")
+                .currently_shadow,
+            "slot {slot} meta must remain currently_shadow=false when live heap is untouched"
+        );
+    }
+    let rec_evs = test_host.take_events();
+    assert!(
+        !rec_evs.iter().any(|e| matches!(
+            e,
+            ShadowOrderEvent::WriteDescriptors(..)
+                | ShadowOrderEvent::DescriptorsWritten(_)
+                | ShadowOrderEvent::Copy(_)
+        )),
+        "recording-time heap hook must emit ZERO write_descriptors/copy_buffer calls: {rec_evs:?}"
+    );
+    assert_eq!(
+        dst_heap.last_reconciled_shadow_gen.load(Ordering::Acquire),
+        shadow_arena.generation(),
+        "last_reconciled_shadow_gen should record current generation"
+    );
 
-    // Mixed SRV (slot 2) + UAV (slot 3) emitted in-band gap copies for [8192..10240) and [16384..20480).
-    let copied_bytes: u64 = test_host
-        .captured_buffer_copies
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|c| c.src.size)
-        .sum();
-    assert_eq!(copied_bytes, 2048 + 4096);
-
-    // CPU invalidation on [4096..8192) reverts slot 1 back to live guest BDA on next reconcile!
+    // CPU invalidation + re-reconcile emits zero live-heap mutations and preserves metadata.
     assert!(shadow_arena.invalidate_cpu_range(slab_buf, 4096, 4096));
     reconcile_heap_buffer_views_for_shadow(
         &*host,
@@ -8458,12 +8474,20 @@ fn shadow_range_ownership_descriptor_table_reconcile_copy_and_rtas_untouched() {
     assert_eq!(
         slot_addr(1),
         slab_bda + 4096,
-        "invalidated SRV must revert to live guest BDA"
+        "slot 1 remains on live guest BDA after invalidation"
     );
     assert_eq!(
         slot_addr(4),
         slab_va + 4096,
         "RTAS SRV must still remain untouched"
+    );
+    let inv_evs = test_host.take_events();
+    assert!(
+        !inv_evs.iter().any(|e| matches!(
+            e,
+            ShadowOrderEvent::WriteDescriptors(..) | ShadowOrderEvent::DescriptorsWritten(_)
+        )),
+        "generation change must emit ZERO write_descriptors calls: {inv_evs:?}"
     );
     host.end_command_list(cmd).unwrap();
     host.destroy_command_list(cmd);
@@ -10397,6 +10421,990 @@ fn shadow_arena_cap_merge_reconciles_prior_coherent_cpu_write_before_rebaselinin
         vec![(4096, 4400), (16384, 16484)]
     );
 
+    host.end_command_list(cmd).unwrap();
+    host.destroy_command_list(cmd);
+}
+
+fn barrier_buffer_id(b: &Barrier) -> Option<BufferId> {
+    match b.target {
+        gantry_host_api::command::BarrierTarget::Buffer(id) => Some(id),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShadowOrderEvent {
+    Barrier(Barrier),
+    Copy(BufferCopy),
+    WriteDescriptors(DescriptorHeapId, u32, usize),
+    DescriptorsWritten(DescriptorRange),
+    RootDescriptor(RootDescriptor),
+    DrawIndirect(gantry_host_api::command::IndirectArgs),
+}
+
+struct ShadowOrderSpyHost {
+    inner: gantry_host_api::mock::MockHost,
+    events: Mutex<Vec<ShadowOrderEvent>>,
+}
+
+impl ShadowOrderSpyHost {
+    fn new() -> Self {
+        Self {
+            inner: gantry_host_api::mock::MockHost::new(),
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_events(&self) -> Vec<ShadowOrderEvent> {
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+}
+
+impl HostGpu for ShadowOrderSpyHost {
+    fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &gantry_host_api::device::Features {
+        self.inner.features()
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.inner.destroy_buffer(buffer)
+    }
+    fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<gantry_host_api::resource::GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+    fn map_buffer(
+        &self,
+        buffer: BufferId,
+        offset: u64,
+        size: u64,
+    ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+        self.inner.map_buffer(buffer, offset, size)
+    }
+    fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+        self.inner.unmap_buffer(range)
+    }
+    fn create_texture(
+        &self,
+        desc: &gantry_host_api::resource::TextureDesc,
+    ) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, texture: TextureId) {
+        self.inner.destroy_texture(texture)
+    }
+    fn texture_desc(
+        &self,
+        texture: TextureId,
+    ) -> GpuResult<gantry_host_api::resource::TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+    fn create_texture_view(
+        &self,
+        desc: &gantry_host_api::resource::TextureViewDesc,
+    ) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        self.inner.destroy_texture_view(view)
+    }
+    fn create_descriptor_heap(
+        &self,
+        desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+    ) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap)
+    }
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(ShadowOrderEvent::WriteDescriptors(
+                heap,
+                first,
+                descriptors.len(),
+            ));
+        self.inner.write_descriptors(heap, first, descriptors)
+    }
+    fn copy_descriptors(
+        &self,
+        copies: &[gantry_host_api::descriptor::DescriptorCopy],
+    ) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(ShadowOrderEvent::DescriptorsWritten(range));
+        self.inner.descriptors_written(range)
+    }
+    fn create_root_signature(
+        &self,
+        desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+    ) -> GpuResult<gantry_host_api::RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, signature: gantry_host_api::RootSignatureId) {
+        self.inner.destroy_root_signature(signature)
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(pipeline)
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(pipeline)
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, list: CommandListId) {
+        self.inner.destroy_command_list(list)
+    }
+    fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+    fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        let mut ev = self.events.lock().unwrap();
+        for &b in barriers {
+            ev.push(ShadowOrderEvent::Barrier(b));
+        }
+        drop(ev);
+        self.inner.barriers(list, barriers)
+    }
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(ShadowOrderEvent::Copy(*copy));
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn set_blend_factor(&self, list: CommandListId, factor: [f32; 4]) -> GpuResult<()> {
+        self.inner.set_blend_factor(list, factor)
+    }
+    fn set_stencil_reference(&self, list: CommandListId, reference: u32) -> GpuResult<()> {
+        self.inner.set_stencil_reference(list, reference)
+    }
+    fn set_depth_bounds(
+        &self,
+        list: CommandListId,
+        min_depth: f32,
+        max_depth: f32,
+    ) -> GpuResult<()> {
+        self.inner.set_depth_bounds(list, min_depth, max_depth)
+    }
+    fn set_descriptor_heaps(
+        &self,
+        list: CommandListId,
+        heaps: &[DescriptorHeapId],
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_heaps(list, heaps)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(ShadowOrderEvent::RootDescriptor(descriptor));
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+    fn draw_indirect(
+        &self,
+        _list: CommandListId,
+        args: gantry_host_api::command::IndirectArgs,
+    ) -> GpuResult<()> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(ShadowOrderEvent::DrawIndirect(args));
+        Ok(())
+    }
+    fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        self.inner.dispatch(list, args)
+    }
+    fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+        self.inner.create_fence(initial_value)
+    }
+    fn destroy_fence(&self, fence: FenceId) {
+        self.inner.destroy_fence(fence)
+    }
+    fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+        self.inner.fence_value(fence)
+    }
+    fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(
+        &self,
+        desc: &gantry_host_api::swapchain::SwapchainDesc,
+    ) -> GpuResult<gantry_host_api::SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+        self.inner.destroy_swapchain(swapchain)
+    }
+    fn swapchain_info(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+    ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        image: gantry_host_api::swapchain::AcquiredImage,
+    ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
+
+#[test]
+fn shadow_arena_1072_pre_copy_and_post_copy_barriers_in_band_gap_copy() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let sa = ShadowArenaOwner::new(Arc::clone(&host), Arc::clone(&buffer_addrs), reaper);
+
+    let slab_size = 16 * 1024u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(0x7_5000_0000, slab_size, slab_buf);
+    let chunk_buf = sa.ensure_shadow(slab_buf).expect("shadow").entry.chunks[0].buffer_id;
+
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    spy.take_events();
+
+    assert!(
+        sa.promote_range_to_shadow(
+            &*host,
+            cmd,
+            CommandListKind::Compute,
+            slab_buf,
+            0,
+            4096,
+            PromoteMode::ReadModifyWrite,
+        )
+        .expect("promote")
+    );
+    let events = spy.take_events();
+    let copy_idx = events
+        .iter()
+        .position(|e| matches!(e, ShadowOrderEvent::Copy(_)))
+        .expect("gap copy emitted");
+    let pre = &events[..copy_idx];
+    let post = &events[copy_idx + 1..];
+
+    assert!(
+        pre.iter().any(|e| matches!(
+            e,
+            ShadowOrderEvent::Barrier(b)
+                if barrier_buffer_id(b) == Some(slab_buf) && b.after == ResourceState::CopySource
+        )),
+        "pre-copy barrier on slab_id -> CopySource missing: {pre:?}"
+    );
+    assert!(
+        pre.iter().any(|e| matches!(
+            e,
+            ShadowOrderEvent::Barrier(b)
+                if barrier_buffer_id(b) == Some(chunk_buf) && b.after == ResourceState::CopyDest
+        )),
+        "pre-copy barrier on chunk_buf -> CopyDest missing: {pre:?}"
+    );
+    assert!(
+        post.iter().any(|e| matches!(
+            e,
+            ShadowOrderEvent::Barrier(b)
+                if barrier_buffer_id(b) == Some(slab_buf)
+                    && b.before == ResourceState::CopySource
+                    && b.after == ResourceState::UnorderedAccess
+        )),
+        "post-copy barrier on slab_id CopySource -> UnorderedAccess missing: {post:?}"
+    );
+    assert!(
+        post.iter().any(|e| matches!(
+            e,
+            ShadowOrderEvent::Barrier(b)
+                if barrier_buffer_id(b) == Some(chunk_buf)
+                    && b.before == ResourceState::CopyDest
+                    && b.after == ResourceState::UnorderedAccess
+        )),
+        "post-copy barrier on chunk_buf CopyDest -> UnorderedAccess missing: {post:?}"
+    );
+    host.end_command_list(cmd).unwrap();
+    host.destroy_command_list(cmd);
+}
+
+#[test]
+fn shadow_arena_1072_copy_buffer_dst_only_shadow_emits_pre_copy_barrier() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let sa = ShadowArenaOwner::new(Arc::clone(&host), Arc::clone(&buffer_addrs), reaper);
+
+    let slab_size = 16 * 1024u64;
+    let src_buf = make_slab_buf(&*host, slab_size);
+    let dst_slab = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(0x7_5100_0000, slab_size, dst_slab);
+    let dst_chunk = sa.ensure_shadow(dst_slab).expect("shadow").entry.chunks[0].buffer_id;
+
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    spy.take_events();
+
+    crate::cmdlist::shadow_arena::emit_shadow_aware_buffer_copy(
+        &*host,
+        cmd,
+        CommandListKind::Compute,
+        BufferCopy::new(
+            gantry_host_api::command::BufferRange::new(src_buf, 0, 4096),
+            dst_slab,
+            0,
+        ),
+        Some(&sa),
+        false,
+    )
+    .expect("emit copy");
+
+    let events = spy.take_events();
+    let copy_idx = events
+        .iter()
+        .position(|e| matches!(e, ShadowOrderEvent::Copy(_)))
+        .expect("copy emitted");
+    assert!(
+        events[..copy_idx].iter().any(|e| matches!(
+            e,
+            ShadowOrderEvent::Barrier(b)
+                if barrier_buffer_id(b) == Some(dst_chunk)
+                    && b.before == ResourceState::UnorderedAccess
+                    && b.after == ResourceState::CopyDest
+        )),
+        "!src_shadowed && dst_shadowed MUST emit pre-copy barrier on dst_shadow_chunk: {events:?}"
+    );
+    assert!(
+        events[copy_idx + 1..].iter().any(|e| matches!(
+            e,
+            ShadowOrderEvent::Barrier(b)
+                if barrier_buffer_id(b) == Some(dst_chunk)
+                    && b.before == ResourceState::CopyDest
+                    && b.after == ResourceState::UnorderedAccess
+        )),
+        "!src_shadowed && dst_shadowed MUST emit post-copy barrier on dst_shadow_chunk: {events:?}"
+    );
+    host.end_command_list(cmd).unwrap();
+    host.destroy_command_list(cmd);
+}
+
+#[test]
+fn shadow_arena_1072_d3d12_barriers_mirror_onto_shadow_chunks() {
+    use crate::cmdlist::barriers::{cmd_resource_barrier, xbox_cmdlist_ext_slot_146};
+    use crate::enhanced_barriers::{
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_UNION, D3D12_BARRIER_SYNC_ALL,
+        D3D12_BARRIER_TYPE_BUFFER, D3D12_BUFFER_BARRIER,
+    };
+    use crate::resource::{UploadTracker, new_resource};
+    use crate::types::{
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_BARRIER_UNION,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER,
+    };
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let descriptors = Arc::new(DescriptorRegistry::default());
+    let sa = Arc::new(ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        reaper,
+    ));
+    let cl = new_command_list(
+        Arc::clone(&host),
+        descriptors,
+        Arc::clone(&buffer_addrs),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cmdlist");
+    cl.state.set_shadow_arena(Arc::clone(&sa));
+
+    let slab_size = 16 * 1024u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let tracker = Arc::new(UploadTracker::default());
+    let slab_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(slab_buf),
+        D3D12_RESOURCE_DESC::buffer(slab_size, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Upload,
+        0x7_5200_0000,
+        &tracker,
+    );
+
+    // 1. Unshadowed: emits ONLY the guest slab barrier (zero extra barriers).
+    spy.take_events();
+    let uav_b = D3D12_RESOURCE_BARRIER {
+        ty: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        flags: 0,
+        u: D3D12_RESOURCE_BARRIER_UNION {
+            uav: D3D12_RESOURCE_UAV_BARRIER {
+                resource: slab_res.as_void_ptr(),
+            },
+        },
+    };
+    unsafe { cmd_resource_barrier(cl.as_void_ptr(), 1, &uav_b) };
+    let unshadowed = spy.take_events();
+    let unshadowed_bufs: Vec<Option<BufferId>> = unshadowed
+        .iter()
+        .filter_map(|e| match e {
+            ShadowOrderEvent::Barrier(b) => Some(barrier_buffer_id(b)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unshadowed_bufs, vec![Some(slab_buf)]);
+
+    // 2. Shadowed: legacy UAV & TRANSITION + Enhanced Barrier mirror onto `S_shadow` chunk!
+    buffer_addrs.insert_uma_slab(0x7_5200_0000, slab_size, slab_buf);
+    let chunk_buf = sa.ensure_shadow(slab_buf).expect("shadow").entry.chunks[0].buffer_id;
+    spy.take_events();
+    unsafe { cmd_resource_barrier(cl.as_void_ptr(), 1, &uav_b) };
+    let uav_evs = spy.take_events();
+    let uav_bufs: Vec<Option<BufferId>> = uav_evs
+        .iter()
+        .filter_map(|e| match e {
+            ShadowOrderEvent::Barrier(b) => Some(barrier_buffer_id(b)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(uav_bufs, vec![Some(slab_buf), Some(chunk_buf)]);
+
+    let trans_b = D3D12_RESOURCE_BARRIER {
+        ty: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        flags: 0,
+        u: D3D12_RESOURCE_BARRIER_UNION {
+            transition: D3D12_RESOURCE_TRANSITION_BARRIER {
+                resource: slab_res.as_void_ptr(),
+                subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                state_before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                state_after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            },
+        },
+    };
+    spy.take_events();
+    unsafe { cmd_resource_barrier(cl.as_void_ptr(), 1, &trans_b) };
+    let trans_bufs: Vec<Option<BufferId>> = spy
+        .take_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            ShadowOrderEvent::Barrier(b) => Some(barrier_buffer_id(&b)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(trans_bufs, vec![Some(slab_buf), Some(chunk_buf)]);
+
+    let enh_buf = D3D12_BUFFER_BARRIER {
+        sync_before: D3D12_BARRIER_SYNC_ALL,
+        sync_after: D3D12_BARRIER_SYNC_ALL,
+        access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        p_resource: slab_res.as_void_ptr(),
+        offset: 0,
+        size: slab_size,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        ty: D3D12_BARRIER_TYPE_BUFFER,
+        num_barriers: 1,
+        u: D3D12_BARRIER_GROUP_UNION {
+            p_buffer_barriers: &enh_buf,
+        },
+    };
+    spy.take_events();
+    let hr =
+        unsafe { xbox_cmdlist_ext_slot_146(cl.as_void_ptr(), 1, &group as *const _ as usize, 0) };
+    assert_eq!(hr, S_OK);
+    let enh_bufs: Vec<Option<BufferId>> = spy
+        .take_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            ShadowOrderEvent::Barrier(b) => Some(barrier_buffer_id(&b)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(enh_bufs, vec![Some(slab_buf), Some(chunk_buf)]);
+}
+
+#[test]
+fn shadow_arena_1072_in_pass_and_no_promote_never_bind_unpromoted_shadow_bda() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let sa = ShadowArenaOwner::new(Arc::clone(&host), Arc::clone(&buffer_addrs), reaper);
+
+    let slab_size = 32 * 1024u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let slab_bda = host.buffer_address(slab_buf).unwrap();
+    buffer_addrs.insert_uma_slab(0x7_5300_0000, slab_size, slab_buf);
+    let entry = sa.ensure_shadow(slab_buf).expect("shadow").entry;
+    let shadow_bda = entry.chunks[0].shadow_bda;
+
+    // Layout:
+    // - [0..4096): AllGuest
+    // - [4096..8192): AllShadow
+    // - [6144..10240): Mixed (half Shadow, half unpromoted Guest!)
+    // - [16384..20480): AllGuest (used as unpromoted mutating UAV!)
+    sa.record_gpu_written_range(slab_buf, 4096, 4096);
+
+    // 1. `replay_with_bound_tables(..., allow_in_band_promote = false)`.
+    let mut root = crate::cmdlist::recording::PhaseRootState::default();
+    let params = vec![
+        RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Srv {
+            shader_register: 1,
+            register_space: 0,
+        },
+        RootParamMeta::Srv {
+            shader_register: 2,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+    ];
+    root.params = params.clone();
+    root.pso_params = Some(Arc::new(params));
+    root.descriptors
+        .insert(0, (slab_bda, 4096, Some(slab_buf), None));
+    root.descriptors
+        .insert(1, (slab_bda + 4096, 4096, Some(slab_buf), None));
+    root.descriptors
+        .insert(2, (slab_bda + 6144, 4096, Some(slab_buf), None));
+    root.descriptors
+        .insert(3, (slab_bda + 16384, 4096, Some(slab_buf), None));
+
+    let cmd = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    spy.take_events();
+    let mut out_ops = Vec::new();
+    root.replay_with_bound_tables(
+        &*host,
+        cmd,
+        CommandListKind::Graphics,
+        "graphics",
+        &mut out_ops,
+        None,
+        None,
+        Some(&sa),
+        1u64 << 3,
+        false,
+    )
+    .expect("no-promote flush");
+
+    let root_addr = |events: &[ShadowOrderEvent], p: u32| -> u64 {
+        events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                ShadowOrderEvent::RootDescriptor(d) if d.parameter == p => Some(d.address),
+                _ => None,
+            })
+            .expect("root descriptor bound")
+    };
+    let evs = spy.take_events();
+    assert_eq!(root_addr(&evs, 0), slab_bda, "AllGuest -> guest BDA");
+    assert_eq!(
+        root_addr(&evs, 1),
+        shadow_bda + 4096,
+        "AllShadow -> shadow BDA"
+    );
+    assert_eq!(
+        root_addr(&evs, 2),
+        slab_bda + 6144,
+        "Mixed with allow_in_band_promote=false MUST NOT bind unpromoted shadow_bda"
+    );
+    assert_eq!(
+        root_addr(&evs, 3),
+        slab_bda + 16384,
+        "unpromoted UAV with allow_in_band_promote=false MUST NOT bind unpromoted shadow_bda"
+    );
+    assert!(
+        !evs.iter().any(|e| matches!(e, ShadowOrderEvent::Copy(_))),
+        "allow_in_band_promote=false must emit zero gap copies"
+    );
+    host.end_command_list(cmd).unwrap();
+    host.reset_command_list(cmd).unwrap();
+
+    // 2. In-pass `replay_ops_with_boundary_and_va`: same safety guarantee + indirect args.
+    let ops = vec![
+        ReplayOp::BeginRenderPass {
+            colors: Vec::new(),
+            depth: None,
+            area: Some(gantry_host_api::command::Rect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            }),
+        },
+        ReplayOp::SetRootDescriptor(RootDescriptor {
+            parameter: 0,
+            address: slab_bda,
+            size: 4096,
+        }),
+        ReplayOp::SetRootDescriptor(RootDescriptor {
+            parameter: 1,
+            address: slab_bda + 4096,
+            size: 4096,
+        }),
+        ReplayOp::SetRootDescriptor(RootDescriptor {
+            parameter: 2,
+            address: slab_bda + 6144,
+            size: 4096,
+        }),
+        ReplayOp::SetMutatingRootDescriptor(RootDescriptor {
+            parameter: 3,
+            address: slab_bda + 16384,
+            size: 4096,
+        }),
+        ReplayOp::DrawIndirect(gantry_host_api::command::IndirectArgs::draws(
+            slab_bda + 6144,
+            1,
+        )),
+        ReplayOp::DrawIndirect(gantry_host_api::command::IndirectArgs::draws(
+            slab_bda + 8184,
+            1,
+        )),
+        ReplayOp::EndRenderPass,
+    ];
+    spy.take_events();
+    crate::cmdlist::replay_ops_with_boundary_and_va(
+        &*host,
+        cmd,
+        CommandListKind::Graphics,
+        &ops,
+        &mut None,
+        None,
+        None,
+        Some(&sa),
+        true,
+        false,
+    )
+    .expect("in-pass replay");
+    let rep_evs = spy.take_events();
+    assert_eq!(root_addr(&rep_evs, 0), slab_bda);
+    assert_eq!(root_addr(&rep_evs, 1), shadow_bda + 4096);
+    assert_eq!(
+        root_addr(&rep_evs, 2),
+        slab_bda + 6144,
+        "in-pass Mixed SRV replay MUST NOT bind unpromoted shadow_bda"
+    );
+    assert_eq!(
+        root_addr(&rep_evs, 3),
+        slab_bda + 16384,
+        "in-pass unpromoted mutating UAV replay MUST NOT bind unpromoted shadow_bda"
+    );
+    let draw_inds: Vec<u64> = rep_evs
+        .iter()
+        .filter_map(|e| match e {
+            ShadowOrderEvent::DrawIndirect(a) => Some(a.address),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        draw_inds,
+        vec![shadow_bda + 6144, slab_bda + 8184],
+        "in-pass AllShadow DrawIndirect uses shadow_bda; Mixed DrawIndirect [8184..8200) MUST NOT bind unpromoted shadow_bda"
+    );
+    host.destroy_command_list(cmd);
+}
+
+#[test]
+fn shadow_arena_1072_live_heap_zero_write_descriptors_on_gen_change() {
+    use crate::heap::{BufferViewMeta, OwnedHeapBacking, try_alloc_descriptor_heap_storage};
+    use crate::types::{
+        D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    };
+    use gantry_host_api::descriptor::{BufferView, DescriptorHeapDesc, DescriptorKind};
+    use std::sync::atomic::AtomicU64;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let handle_reaper = Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached());
+    let sa = Arc::new(ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        reaper,
+    ));
+
+    let slab_size = 16 * 1024u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let slab_bda = host.buffer_address(slab_buf).unwrap();
+    buffer_addrs.insert_uma_slab(0x7_5400_0000, slab_size, slab_buf);
+    let _entry = sa.ensure_shadow(slab_buf).expect("shadow");
+
+    let host_heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            4,
+        ))
+        .unwrap();
+    let (storage, mut slots) = try_alloc_descriptor_heap_storage(4).unwrap();
+    slots[0] = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_bda, 4096)));
+    let heap = Arc::new(crate::heap::HeapEntry {
+        desc: D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 4,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        host_heap: Some(Arc::new(crate::host_handle::OwnedDescriptorHeap::new(
+            Arc::clone(&host),
+            host_heap,
+            Arc::clone(&handle_reaper),
+        ))),
+        cpu_backing: crate::heap::HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
+        slots: RwLock::new(slots),
+        uav_subresources: RwLock::new(HashMap::new()),
+        buffer_view_meta: RwLock::new(HashMap::new()),
+        last_reconciled_shadow_gen: AtomicU64::new(0),
+        last_synced: Mutex::new(Vec::new()),
+        com_ptr: AtomicUsize::new(0),
+    });
+    heap.set_buffer_view_meta(
+        0,
+        Some(BufferViewMeta {
+            slab_id: Some(slab_buf),
+            slab_offset: 0,
+            size: 4096,
+            stride: 0,
+            format: None,
+            is_uav: true,
+            is_rtas: false,
+            guest_va: 0x7_5400_0000,
+            guest_host_bda: slab_bda,
+            currently_shadow: false,
+        }),
+    );
+
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    spy.take_events();
+
+    crate::cmdlist::shadow_arena::reconcile_heaps_for_shadow(
+        &*host,
+        cmd,
+        CommandListKind::Compute,
+        [heap.as_ref()],
+        &sa,
+    )
+    .expect("reconcile");
+    // Bump shadow generation (promotion + invalidation) and re-run.
+    sa.record_gpu_written_range(slab_buf, 0, 4096);
+    crate::cmdlist::shadow_arena::reconcile_heaps_for_shadow(
+        &*host,
+        cmd,
+        CommandListKind::Compute,
+        [heap.as_ref()],
+        &sa,
+    )
+    .expect("reconcile after promote");
+    let _ = sa.invalidate_cpu_range(slab_buf, 0, 4096);
+    crate::cmdlist::shadow_arena::reconcile_heaps_for_shadow(
+        &*host,
+        cmd,
+        CommandListKind::Compute,
+        [heap.as_ref()],
+        &sa,
+    )
+    .expect("reconcile after invalidate");
+
+    let evs = spy.take_events();
+    assert!(
+        !evs.iter().any(|e| matches!(
+            e,
+            ShadowOrderEvent::WriteDescriptors(..) | ShadowOrderEvent::DescriptorsWritten(_)
+        )),
+        "live GPU-visible descriptor heap MUST receive ZERO write_descriptors calls during recording: {evs:?}"
+    );
+    assert!(
+        !evs.iter().any(|e| matches!(e, ShadowOrderEvent::Copy(_))),
+        "live GPU-visible descriptor heap hook MUST emit ZERO gap copies: {evs:?}"
+    );
     host.end_command_list(cmd).unwrap();
     host.destroy_command_list(cmd);
 }

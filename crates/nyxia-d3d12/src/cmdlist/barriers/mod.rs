@@ -12,10 +12,11 @@ use crate::types::{
 use gantry_host_api::command::{Barrier, Extent3, Offset3, TextureSubresource};
 use gantry_host_api::execution::GlobalBarrier;
 use gantry_host_api::resource::{Format, ResourceState, SubresourceRange, TextureAspect};
-use gantry_host_api::{CommandListId, HostGpu, TextureId};
+use gantry_host_api::{BufferId, CommandListId, HostGpu, TextureId};
 use std::sync::{Arc, Weak};
 
 use super::recording::{Recording, ReplayOp};
+use super::shadow_arena::ShadowArenaOwner;
 
 pub(super) use dual_plane::{
     mark_dual_plane_dirty, mark_dual_range_dirty, sync_dual_plane_depth_to_storage,
@@ -96,6 +97,28 @@ pub(super) fn default_subresource_extent(rd: &D3D12_RESOURCE_DESC, mip: u32) -> 
     Extent3::new(width, height, depth)
 }
 
+/// Push a D3D12 buffer barrier and, when `buf_id` has a live [`ShadowArenaEntry`], mirror the
+/// same barrier onto all live `S_shadow` chunk `BufferId`s (`#1072`).
+///
+/// Fast-path skipped in a single acquire load when `shadow_arena` is absent or empty.
+#[inline]
+fn push_buffer_barrier_with_shadow(
+    out: &mut Vec<Barrier>,
+    shadow_arena: Option<&ShadowArenaOwner>,
+    buf_id: BufferId,
+    before: ResourceState,
+    after: ResourceState,
+) {
+    out.push(Barrier::buffer(buf_id, before, after));
+    if let Some(sa) = shadow_arena.filter(|sa| sa.has_any())
+        && let Some(entry) = sa.get(buf_id)
+    {
+        for chunk in &entry.chunks {
+            out.push(Barrier::buffer(chunk.buffer_id, before, after));
+        }
+    }
+}
+
 fn emit_barriers_op(
     host: &dyn HostGpu,
     rec: &mut Recording,
@@ -173,6 +196,16 @@ impl PendingBarrierQueue {
 
     fn push_resource(&mut self, barrier: Barrier) {
         self.barriers.push(barrier);
+    }
+
+    fn push_buffer_with_shadow(
+        &mut self,
+        shadow_arena: Option<&ShadowArenaOwner>,
+        buf_id: BufferId,
+        before: ResourceState,
+        after: ResourceState,
+    ) {
+        push_buffer_barrier_with_shadow(&mut self.barriers, shadow_arena, buf_id, before, after);
     }
 
     fn push_tex_transition(

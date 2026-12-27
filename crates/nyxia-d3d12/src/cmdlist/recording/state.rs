@@ -1858,7 +1858,7 @@ impl Recording {
             }
         }
 
-        if !root_promotions.is_empty() || heaps_need_reconcile || ia_needs_copy_outside_pass {
+        if !root_promotions.is_empty() || ia_needs_copy_outside_pass {
             self.end_pass_if_active(host);
             let Some(cmd) = self.ensure_segment_kind(host, CommandListKind::Graphics) else {
                 return Err("ensure_segment_failed");
@@ -1878,26 +1878,24 @@ impl Recording {
                     return Err(reason);
                 }
             }
-            if heaps_need_reconcile {
-                let mut heap_refs: Vec<Arc<crate::heap::HeapEntry>> = self
-                    .graphics_root
-                    .tables
-                    .values()
-                    .map(|t| Arc::clone(&t.heap))
-                    .collect();
-                if let Some(h) = self.bound_cbv_srv_uav_heap.as_ref() {
-                    heap_refs.push(Arc::clone(h));
-                }
-                if let Err(e) = super::super::shadow_arena::reconcile_heaps_for_shadow(
-                    host,
-                    cmd,
-                    CommandListKind::Graphics,
-                    heap_refs.iter().map(Arc::as_ref),
-                    sa,
-                ) {
-                    let reason = crate::trace::classify_host_pipeline_error(&e);
-                    self.record_err_for("ShadowReconcileGraphicsTables", Err(e));
-                    return Err(reason);
+        }
+        // Safe live-heap hook (`#1072`): records `shadow_arena.generation()` only; never emits
+        // unsynchronized CPU `write_descriptors` mutations onto live GPU-visible heaps and never
+        // splits an active render pass.
+        if heaps_need_reconcile {
+            let cur_gen = sa.generation();
+            for h in self
+                .graphics_root
+                .tables
+                .values()
+                .map(|t| t.heap.as_ref())
+                .chain(self.bound_cbv_srv_uav_heap.as_deref())
+            {
+                if h.desc.ty == crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                    && h.host_heap_id().is_some()
+                {
+                    h.last_reconciled_shadow_gen
+                        .store(cur_gen, std::sync::atomic::Ordering::Release);
                 }
             }
         }
