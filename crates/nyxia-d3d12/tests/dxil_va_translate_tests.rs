@@ -1191,6 +1191,50 @@ fn psb_analysis_structural_admission_admits_guarded_and_refuses_tampered() {
         );
         assert!(!meta_shl.uses_va_translated_bda);
     }
+
+    // 10. Bypassing the `VA_ENTRY_FLAG_WRITE_PROTECTED` check inside the DXIL helper (`#1051`)
+    //     by replacing `p_is_write` in `write_denied = OpLogicalAnd(p_is_write, is_wp)` with
+    //     `c_false` -> REFUSED!
+    {
+        let helper_fn_inst = insts
+            .iter()
+            .find(|i| i.op == OP_FUNCTION && i.ops[1] == helper_id)
+            .expect("helper");
+        let helper_end_idx = insts
+            .iter()
+            .find(|i| i.word_idx > helper_fn_inst.word_idx && i.op == OP_FUNCTION_END)
+            .expect("helper end")
+            .word_idx;
+        let helper_params: Vec<_> = insts
+            .iter()
+            .filter(|i| {
+                i.word_idx > helper_fn_inst.word_idx && i.word_idx < helper_end_idx && i.op == 55
+            })
+            .collect();
+        assert_eq!(helper_params.len(), 3);
+        let p_is_write = helper_params[2].ops[1];
+        let write_denied = insts
+            .iter()
+            .find(|i| {
+                i.word_idx > helper_fn_inst.word_idx
+                    && i.word_idx < helper_end_idx
+                    && i.op == 167 // OpLogicalAnd
+                    && (i.ops.get(2) == Some(&p_is_write) || i.ops.get(3) == Some(&p_is_write))
+            })
+            .expect("write_denied OpLogicalAnd");
+        let mut tampered_wp = spv.clone();
+        if write_denied.ops[2] == p_is_write {
+            tampered_wp[write_denied.word_idx + 1 + 2] = c_false;
+        } else {
+            tampered_wp[write_denied.word_idx + 1 + 3] = c_false;
+        }
+        let meta_wp = parse_compute_spirv_meta_with_roots(&tampered_wp, Some(&rs.parameters));
+        assert!(
+            meta_wp.uses_unrooted_bda,
+            "DXIL helper bypassing VA_ENTRY_FLAG_WRITE_PROTECTED must be refused"
+        );
+        assert!(!meta_wp.uses_va_translated_bda);
+    }
 }
 
 /// Wrapper around `MockHost` that counts `dispatch` calls and records `set_root_constants`

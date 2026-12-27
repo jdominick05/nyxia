@@ -1748,22 +1748,35 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
     let rw_shadow_bda = shadow_arena.get(rw_slab_buf).unwrap().chunks[0].shadow_bda;
     assert!(matches!(
         safe_snap.lookup_guest_va(dev_va + 64, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == dev_bda + 64
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == dev_bda + 64
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         safe_snap.lookup_guest_va(ro_slab_va + 256, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == ro_shadow_bda + 256
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == ro_shadow_bda + 256
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         safe_snap.lookup_guest_va(rw_slab_va + 512, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == rw_shadow_bda + 512
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == rw_shadow_bda + 512
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         safe_snap.lookup_guest_va(unshadowed_slab_va + 128, 4),
-        VaLookupResult::Miss { .. }
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == unshadowed_slab_bda + 128
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
     ));
+    assert!(
+        !safe_snap
+            .lookup_or_sentinel(unshadowed_slab_va + 128, 4, true, 0x5000_0000, 0x6000_0000)
+            .1
+    );
 
-    // Normal VA table remains independent and still sees the unshadowed UMA slab.
+    // Normal VA table remains independent and keeps the unshadowed UMA slab writable (WP cleared).
     let normal_binding = va_table.sync_snapshot().expect("normal va table sync");
     assert_ne!(normal_binding.header.version, safe_binding.header.version);
     assert!(matches!(
@@ -1771,7 +1784,9 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
             .latest_snapshot()
             .unwrap()
             .lookup_guest_va(unshadowed_slab_va + 128, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == unshadowed_slab_bda + 128
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == unshadowed_slab_bda + 128
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
 
     // Replay of `SetVaTableRootConstants { shadow_safe: true }` binds the shadow-safe header,
@@ -1986,23 +2001,36 @@ fn shadow_arena_pure_va_translated_mutating_requires_shadows_and_shadow_safe_va_
     let ro_shadow_bda = shadow_arena.get(ro_slab_buf).unwrap().chunks[0].shadow_bda;
     assert!(matches!(
         safe_snap.lookup_guest_va(dev_va, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == dev_bda
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == dev_bda
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         safe_snap.lookup_guest_va(ro_slab_va + 128, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == ro_shadow_bda + 128
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == ro_shadow_bda + 128
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         safe_snap.lookup_guest_va(unshadowed_slab_va, 4),
-        VaLookupResult::Miss { .. }
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == unshadowed_slab_bda
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
     ));
+    assert!(
+        !safe_snap
+            .lookup_or_sentinel(unshadowed_slab_va, 4, true, 0x5000_0000, 0x6000_0000)
+            .1
+    );
     let _ = va_table.sync_snapshot().expect("normal va sync");
     assert!(matches!(
         va_table
             .latest_snapshot()
             .unwrap()
             .lookup_guest_va(unshadowed_slab_va, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == unshadowed_slab_bda
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == unshadowed_slab_bda
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
 }
 
@@ -3465,7 +3493,8 @@ fn shadow_arena_eviction_hook_recycled_bda_and_va_generation_rejection() {
         }
         other => panic!("expected non-shadowed hit on generation mismatch, got {other:?}"),
     }
-    // Under `exclude_unshadowed_uma_slabs = true`, a mismatched override omits the UMA slab safely.
+    // Under `exclude_unshadowed_uma_slabs = true`, a mismatched override rejects the stale shadow
+    // BDA and retains the new UMA slab as write-protected (readable, writes denied to sink_sentinel).
     let safe_snap = build_va_table_snapshot_with_overrides(
         &buffer_addrs,
         &*host,
@@ -3474,10 +3503,26 @@ fn shadow_arena_eviction_hook_recycled_bda_and_va_generation_rejection() {
         Some(&stale_overrides),
         true,
     );
-    assert!(matches!(
-        safe_snap.lookup_guest_va(slab_va + 0x100, 64),
-        VaLookupResult::Miss { .. }
-    ));
+    match safe_snap.lookup_guest_va(slab_va + 0x100, 64) {
+        VaLookupResult::Hit {
+            host_bda, flags, ..
+        } => {
+            assert_eq!(host_bda, recycled_bda + 0x100);
+            assert_ne!(host_bda, old_shadow_bda + 0x100);
+            assert_ne!(
+                flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED,
+                0
+            );
+        }
+        other => panic!("expected write-protected hit on generation mismatch, got {other:?}"),
+    }
+    let (write_bda, write_hit, _) =
+        safe_snap.lookup_or_sentinel(slab_va + 0x100, 64, true, 0x5000_0000, 0x6000_0000);
+    assert!(!write_hit);
+    assert_eq!(
+        write_bda,
+        crate::cmdlist::va_table::sentinel_store_bda(0x6000_0000, slab_va + 0x100)
+    );
 }
 
 #[test]

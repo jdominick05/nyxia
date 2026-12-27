@@ -1106,7 +1106,7 @@ fn device_state_va_table_is_lazy_and_tears_down_cleanly() {
 }
 
 #[test]
-fn shadow_safe_snapshot_excludes_unshadowed_uma_and_caches_separately() {
+fn shadow_safe_snapshot_write_protects_unshadowed_uma_and_caches_separately() {
     let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
     let buffer_addrs = Arc::new(BufferAddressRegistry::default());
     let timeline = Arc::new(DeviceTimeline::new());
@@ -1154,7 +1154,7 @@ fn shadow_safe_snapshot_excludes_unshadowed_uma_and_caches_separately() {
         },
     );
 
-    // Normal snapshot keeps everything (including unshadowed UMA slab and its sparse alias).
+    // Normal snapshot keeps everything readable and writable (VA_ENTRY_FLAG_WRITE_PROTECTED clear).
     let normal_snap = build_va_table_snapshot_with_overrides(
         &buffer_addrs,
         &*host,
@@ -1165,23 +1165,29 @@ fn shadow_safe_snapshot_excludes_unshadowed_uma_and_caches_separately() {
     );
     assert!(matches!(
         normal_snap.lookup_guest_va(dev_va + 16, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == dev_bda + 16
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == dev_bda + 16 && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         normal_snap.lookup_guest_va(shadowed_va + 16, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == shadow_chunk_bda + 16
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == shadow_chunk_bda + 16 && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         normal_snap.lookup_guest_va(unshadowed_va + 16, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == unshadowed_bda + 16
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == unshadowed_bda + 16 && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         normal_snap.lookup_guest_va(sparse_to_unshadowed_va + 16, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == unshadowed_bda + 16
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == unshadowed_bda + 16 && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
 
     // Shadow-safe snapshot retains non-UMA device buffer and shadowed UMA slab (+ its sparse
-    // alias), while omitting unshadowed UMA slab and any sparse alias targeting it.
+    // alias) as read-write (WRITE_PROTECTED cleared), while keeping unshadowed UMA slabs (+ their
+    // sparse aliases) readable with `VA_ENTRY_FLAG_WRITE_PROTECTED` set so writes fail closed to
+    // `sink_sentinel` (`#1051`).
     let safe_snap = build_va_table_snapshot_with_overrides(
         &buffer_addrs,
         &*host,
@@ -1192,24 +1198,78 @@ fn shadow_safe_snapshot_excludes_unshadowed_uma_and_caches_separately() {
     );
     assert!(matches!(
         safe_snap.lookup_guest_va(dev_va + 16, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == dev_bda + 16
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == dev_bda + 16
+                && (flags & VA_ENTRY_FLAG_UMA_SLAB == 0)
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         safe_snap.lookup_guest_va(shadowed_va + 16, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == shadow_chunk_bda + 16
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == shadow_chunk_bda + 16
+                && (flags & VA_ENTRY_FLAG_UMA_SLAB != 0)
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         safe_snap.lookup_guest_va(sparse_to_shadowed_va + 16, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == shadow_chunk_bda + 16
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == shadow_chunk_bda + 16
+                && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         safe_snap.lookup_guest_va(unshadowed_va + 16, 4),
-        VaLookupResult::Miss { .. }
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == unshadowed_bda + 16
+                && (flags & VA_ENTRY_FLAG_UMA_SLAB != 0)
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
     ));
     assert!(matches!(
         safe_snap.lookup_guest_va(sparse_to_unshadowed_va + 16, 4),
-        VaLookupResult::Miss { .. }
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == unshadowed_bda + 16
+                && (flags & VA_ENTRY_FLAG_UMA_SLAB != 0)
+                && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
     ));
+
+    // Verify CPU reference `lookup_or_sentinel` matches GPU `F_va`: reads succeed on WP entries,
+    // writes route fail-closed to `sink_sentinel`, and non-WP entries allow both reads & writes.
+    let zero_bda = 0x5000_0000u64;
+    let sink_bda = 0x6000_0000u64;
+    let (r_bda, r_hit, _) =
+        safe_snap.lookup_or_sentinel(unshadowed_va + 16, 4, false, zero_bda, sink_bda);
+    assert!(r_hit);
+    assert_eq!(r_bda, unshadowed_bda + 16);
+    let (w_bda, w_hit, _) =
+        safe_snap.lookup_or_sentinel(unshadowed_va + 16, 4, true, zero_bda, sink_bda);
+    assert!(!w_hit);
+    assert_eq!(w_bda, sentinel_store_bda(sink_bda, unshadowed_va + 16));
+
+    let (sr_bda, sr_hit, _) =
+        safe_snap.lookup_or_sentinel(sparse_to_unshadowed_va + 32, 4, false, zero_bda, sink_bda);
+    assert!(sr_hit);
+    assert_eq!(sr_bda, unshadowed_bda + 32);
+    let (sw_bda, sw_hit, _) =
+        safe_snap.lookup_or_sentinel(sparse_to_unshadowed_va + 32, 4, true, zero_bda, sink_bda);
+    assert!(!sw_hit);
+    assert_eq!(
+        sw_bda,
+        sentinel_store_bda(sink_bda, sparse_to_unshadowed_va + 32)
+    );
+
+    for (va, expected_bda) in [
+        (dev_va + 16, dev_bda + 16),
+        (shadowed_va + 16, shadow_chunk_bda + 16),
+        (sparse_to_shadowed_va + 16, shadow_chunk_bda + 16),
+    ] {
+        let (lb, lh, _) = safe_snap.lookup_or_sentinel(va, 4, false, zero_bda, sink_bda);
+        assert!(lh);
+        assert_eq!(lb, expected_bda);
+        let (sb, sh, _) = safe_snap.lookup_or_sentinel(va, 4, true, zero_bda, sink_bda);
+        assert!(sh);
+        assert_eq!(sb, expected_bda);
+    }
 
     // GpuVaTableOwner caches normal and shadow-safe tables separately and retires both on drop.
     let owner = GpuVaTableOwner::new(
@@ -1231,27 +1291,31 @@ fn shadow_safe_snapshot_excludes_unshadowed_uma_and_caches_separately() {
         Some(safe_binding)
     );
 
-    // Normal binding still maps unshadowed UMA; shadow-safe binding omits it.
+    // Normal binding keeps unshadowed UMA writable; shadow-safe binding marks it WRITE_PROTECTED
+    // while leaving non-UMA buffers writable.
     assert!(matches!(
         owner
             .latest_snapshot()
             .unwrap()
             .lookup_guest_va(unshadowed_va, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == unshadowed_bda
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == unshadowed_bda && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         owner
             .latest_shadow_safe_snapshot()
             .unwrap()
             .lookup_guest_va(unshadowed_va, 4),
-        VaLookupResult::Miss { .. }
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == unshadowed_bda && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
     ));
     assert!(matches!(
         owner
             .latest_shadow_safe_snapshot()
             .unwrap()
             .lookup_guest_va(dev_va, 4),
-        VaLookupResult::Hit { host_bda, .. } if host_bda == dev_bda
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == dev_bda && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
 
     // Device-local copy path also caches independently.
@@ -1283,4 +1347,100 @@ fn shadow_safe_snapshot_excludes_unshadowed_uma_and_caches_separately() {
     drop(owner);
     assert!(host.was_destroyed(normal_copy_binding.table_buffer));
     assert!(host.was_destroyed(safe_copy_binding.table_buffer));
+}
+
+#[test]
+fn shadow_safe_write_protected_preserves_placed_clamping_chunk_splits_and_mixed_sparse_runs() {
+    const PAGE: u64 = 64 * 1024;
+    let host = VaTestHost::new(256 * 1024 * 1024, true);
+    let reg = BufferAddressRegistry::default();
+
+    // Unshadowed UMA slab: [0x1_0000_0000 .. +256 KiB) (4 pages)
+    let unshadowed_id = host.alloc_virtual(4 * PAGE, 0x8000_0000);
+    reg.insert_uma_slab(0x1_0000_0000, 4 * PAGE, unshadowed_id);
+
+    // Shadowed UMA slab: [0x1_0004_0000 .. +64 KiB) (1 page, contiguous in guest VA)
+    let shadowed_id = host.alloc_virtual(PAGE, 0x8100_0000);
+    reg.insert_uma_slab(0x1_0004_0000, PAGE, shadowed_id);
+    let shadowed_seq = reg
+        .lookup_backing_by_id(shadowed_id)
+        .expect("shadowed slab")
+        .seq;
+    let mut overrides = HashMap::new();
+    overrides.insert(
+        shadowed_id,
+        crate::cmdlist::shadow_arena::ShadowVaOverride {
+            guest_base: 0x1_0004_0000,
+            slab_size: PAGE,
+            slab_generation: shadowed_seq,
+            chunks: vec![(0, PAGE, 0x9000_0000)],
+        },
+    );
+
+    // Non-UMA committed buffer overlapping page 1 of unshadowed UMA slab: must NOT get WP!
+    let committed_id = host.alloc_virtual(PAGE, 0x8200_0000);
+    reg.insert(0x1_0001_0000, PAGE, committed_id);
+
+    // Placed logical extent clamping [0x1_0000_4000 .. +16 KiB) inside page 0 of unshadowed slab.
+    let _ = reg.insert_placed_extent(0x1_0000_4000, 16 * 1024);
+
+    // Sparse alias spanning across the unshadowed/shadowed boundary (page 3 unshadowed + page 4 shadowed).
+    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Map {
+        dest_va: 0x2_0000_0000,
+        backing_va: 0x1_0003_0000,
+        byte_len: 2 * PAGE,
+    }]);
+
+    // Apply a 32 KiB chunk cap so unshadowed page 2 (64 KiB) splits into 2 WP chunks!
+    let snap =
+        build_va_table_snapshot_with_overrides(&reg, &host, 1, 32 * 1024, Some(&overrides), true);
+
+    // 1. Placed-clamped slice inside unshadowed UMA slab carries UMA | PLACED_CLAMPED | WRITE_PROTECTED.
+    assert!(matches!(
+        snap.lookup_guest_va(0x1_0000_4000, 4),
+        VaLookupResult::Hit { host_bda, flags, remaining_bytes: 16384, .. }
+            if host_bda == 0x8000_4000
+                && (flags & VA_ENTRY_FLAG_UMA_SLAB != 0)
+                && (flags & VA_ENTRY_FLAG_PLACED_CLAMPED != 0)
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+    ));
+
+    // 2. Non-UMA committed buffer overlapping the unshadowed slab NEVER gets WRITE_PROTECTED.
+    assert!(matches!(
+        snap.lookup_guest_va(0x1_0001_0000, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x8200_0000
+                && (flags & VA_ENTRY_FLAG_UMA_SLAB == 0)
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
+    ));
+
+    // 3. Chunk-split unshadowed UMA slab page 2 preserves WRITE_PROTECTED on BOTH chunks.
+    for sub in [0u64, 32 * 1024] {
+        assert!(matches!(
+            snap.lookup_guest_va(0x1_0002_0000 + sub, 4),
+            VaLookupResult::Hit { host_bda, flags, .. }
+                if host_bda == 0x8002_0000 + sub
+                    && (flags & VA_ENTRY_FLAG_UMA_SLAB != 0)
+                    && (flags & VA_ENTRY_FLAG_CHUNK_SPLIT != 0)
+                    && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+        ));
+    }
+
+    // 4. Sparse alias spanning unshadowed + shadowed stays split at the WP boundary:
+    //    - first page -> unshadowed host BDA with SPARSE_ALIAS | WRITE_PROTECTED
+    //    - second page -> shadow chunk BDA with SPARSE_ALIAS and WRITE_PROTECTED CLEARED!
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0000_0100, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x8003_0100
+                && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0001_0100, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x9000_0100
+                && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
+    ));
 }

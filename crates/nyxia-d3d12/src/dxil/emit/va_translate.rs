@@ -22,9 +22,9 @@
 //! 32-byte [`VaTableEntry`](crate::cmdlist::va_table::VaTableEntry) array using pure 32-bit
 //! `u32`/`uvec2` arithmetic (zero `Int64` capability, zero `OpStore` instructions):
 //! - **Hit** (`entry_count != 0 && guest_va != 0 && table_bda != 0 && access_bytes != 0 &&
-//!   offset < byte_len && access_bytes <= byte_len - offset`):
+//!   offset < byte_len && access_bytes <= byte_len - offset && !(is_write && write_protected)`):
 //!   returns `{ host_bda_start + offset, true }`.
-//! - **Miss / straddle**:
+//! - **Miss / straddle / write-protected write**:
 //!   returns `{ sentinel_bda + (guest_va.lo & 0xFFF0), false }` where `sentinel_bda` is
 //!   `zero_sentinel_bda` when `is_write == false` and `sink_sentinel_bda` when `is_write == true`.
 //!   Callers of loads/stores dereference the returned BDA directly; callers of atomics MUST check
@@ -32,12 +32,14 @@
 
 use std::collections::HashMap;
 
-use crate::cmdlist::va_table::VA_SENTINEL_OFFSET_MASK_16;
+use crate::cmdlist::va_table::{VA_ENTRY_FLAG_WRITE_PROTECTED, VA_SENTINEL_OFFSET_MASK_16};
 use crate::dxbc::SpvBuilder;
 use crate::shader::ShaderBridgeError;
 
 use super::super::consts::*;
 use super::DxilEmitter;
+
+const OP_LOGICAL_NOT: u16 = 168;
 
 /// Hard SPIR-V word-overhead ceiling for the shared `DontInline` VA->BDA helper (`#934`).
 pub(crate) const MAX_DXIL_VA_HELPER_WORDS: usize = 2000;
@@ -87,6 +89,7 @@ pub(super) fn emit_va_translate_helper(
     let c_u32_5 = get_u32_c(b, 5);
     let c_u32_16 = get_u32_c(b, 16);
     let c_u32_27 = get_u32_c(b, 27);
+    let c_wp_flag = get_u32_c(b, VA_ENTRY_FLAG_WRITE_PROTECTED as u32);
     let c_sentinel_mask = get_u32_c(b, VA_SENTINEL_OFFSET_MASK_16 as u32);
     let m_table_lo = get_u32_c(b, va_table_member_base as u32);
     let m_table_hi = get_u32_c(b, (va_table_member_base + 1) as u32);
@@ -499,6 +502,8 @@ pub(super) fn emit_va_translate_helper(
     SpvBuilder::emit(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, host_lo, c_vec1, 0]);
     let host_hi = b.alloc();
     SpvBuilder::emit(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, host_hi, c_vec1, 1]);
+    let flags_lo = b.alloc();
+    SpvBuilder::emit(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, flags_lo, c_vec1, 2]);
 
     // offset = guest_va - guest_va_start
     let (off_lo, off_hi) = sub64(b, &mut w, guest_lo, guest_hi, start_lo, start_hi);
@@ -525,8 +530,40 @@ pub(super) fn emit_va_translate_helper(
         OP_LOGICAL_OR,
         &[ty_bool, fits, rem_hi_nz, access_le_rem_lo],
     );
+    let in_bounds = b.alloc();
+    SpvBuilder::emit(
+        &mut w,
+        OP_LOGICAL_AND,
+        &[ty_bool, in_bounds, off_lt_len, fits],
+    );
+    // Enforce `VA_ENTRY_FLAG_WRITE_PROTECTED`: `is_write == false` loads hit `host_bda`,
+    // while `is_write == true` stores/atomics fail closed to `sink_sentinel` (`#1051`).
+    let wp_bits = b.alloc();
+    SpvBuilder::emit(
+        &mut w,
+        OP_BITWISE_AND,
+        &[ty_u32, wp_bits, flags_lo, c_wp_flag],
+    );
+    let is_wp = b.alloc();
+    SpvBuilder::emit(&mut w, OP_I_NOT_EQUAL, &[ty_bool, is_wp, wp_bits, c_u32_0]);
+    let write_denied = b.alloc();
+    SpvBuilder::emit(
+        &mut w,
+        OP_LOGICAL_AND,
+        &[ty_bool, write_denied, p_is_write, is_wp],
+    );
+    let not_write_denied = b.alloc();
+    SpvBuilder::emit(
+        &mut w,
+        OP_LOGICAL_NOT,
+        &[ty_bool, not_write_denied, write_denied],
+    );
     let is_hit = b.alloc();
-    SpvBuilder::emit(&mut w, OP_LOGICAL_AND, &[ty_bool, is_hit, off_lt_len, fits]);
+    SpvBuilder::emit(
+        &mut w,
+        OP_LOGICAL_AND,
+        &[ty_bool, is_hit, in_bounds, not_write_denied],
+    );
 
     // hit_bda = host_bda_start + offset
     let (hit_lo, hit_hi) = add64(b, &mut w, host_lo, host_hi, off_lo, off_hi);
