@@ -1368,6 +1368,12 @@ pub(super) struct Recording {
     pub(super) last_ia_shadow_generation: u64,
     /// Whether any currently bound IA vertex/index buffer was redirected to `S_shadow` (`#1066`).
     pub(super) ia_shadow_redirected: bool,
+    /// Shadow chunk `BufferId`s currently transitioned to `ResourceState::IndirectArgument` on the
+    /// active host command-list segment (`#1091`). Restored to canonical
+    /// `ResourceState::UnorderedAccess` before shadow writes/copies/clears/barriers and before
+    /// closing or switching the segment; cleared on `Reset` (preserved across `ClearState` because
+    /// the host command list stays open).
+    pub(super) shadow_chunks_in_indirect_state: Vec<BufferId>,
     /// Currently bound shader-visible `CBV_SRV_UAV` descriptor heap entry (for bindless buffer
     /// view shadow reconciliation, `#1066`).
     pub(super) bound_cbv_srv_uav_heap: Option<Arc<HeapEntry>>,

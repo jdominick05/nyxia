@@ -119,6 +119,28 @@ fn push_buffer_barrier_with_shadow(
     }
 }
 
+fn restore_indirect_chunks_for_barriers(
+    host: &dyn HostGpu,
+    rec: &mut Recording,
+    cmd: CommandListId,
+    barriers: &[Barrier],
+) {
+    if rec.shadow_chunks_in_indirect_state.is_empty() {
+        return;
+    }
+    let targets_indirect_chunk = barriers.iter().any(|b| {
+        matches!(
+            b.target,
+            gantry_host_api::command::BarrierTarget::Buffer(id)
+                if rec.is_shadow_chunk_in_indirect_state(id)
+        )
+    });
+    if targets_indirect_chunk {
+        let r = rec.restore_shadow_indirect_chunks_to_uav(host, cmd);
+        rec.record_err_for("ShadowRestoreIndirectChunks", r);
+    }
+}
+
 fn emit_barriers_op(
     host: &dyn HostGpu,
     rec: &mut Recording,
@@ -128,6 +150,7 @@ fn emit_barriers_op(
     if barriers.is_empty() {
         return;
     }
+    restore_indirect_chunks_for_barriers(host, rec, cmd, &barriers);
     let r = host.barriers(cmd, &barriers);
     rec.record_op(r, ReplayOp::Barriers(barriers));
 }
@@ -140,6 +163,10 @@ fn emit_global_barriers_op(
 ) {
     if barriers.is_empty() {
         return;
+    }
+    if !rec.shadow_chunks_in_indirect_state.is_empty() {
+        let r = rec.restore_shadow_indirect_chunks_to_uav(host, cmd);
+        rec.record_err_for("ShadowRestoreIndirectChunks", r);
     }
     if let Some(seg) = rec.active_segment() {
         for barrier in &mut barriers {
@@ -161,6 +188,7 @@ fn emit_barriers_with_tex_transitions(
     if barriers.is_empty() {
         return;
     }
+    restore_indirect_chunks_for_barriers(host, rec, cmd, &barriers);
     let r = host.barriers(cmd, &barriers);
     let ok = r.is_ok();
     rec.record_op(r, ReplayOp::Barriers(barriers));

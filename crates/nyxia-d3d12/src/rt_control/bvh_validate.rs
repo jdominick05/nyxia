@@ -556,6 +556,10 @@ pub fn begin_bvh_validation_session() {
     TLAS_ROOTS_OVERLAPPING_BUILDER_UAVS.store(0, Ordering::Release);
     TLAS_ROOTS_OUTSIDE_BUILDER_UAVS.store(0, Ordering::Release);
     TLAS_OVERLAP_TRACE_COUNT.store(0, Ordering::Release);
+    recent_builder_ranges()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
 }
 
 /// Return a snapshot of the process-global BVH validation accumulator (used by
@@ -1995,6 +1999,74 @@ static TLAS_ROOTS_OVERLAPPING_BUILDER_UAVS: AtomicU64 = AtomicU64::new(0);
 static TLAS_ROOTS_OUTSIDE_BUILDER_UAVS: AtomicU64 = AtomicU64::new(0);
 static TLAS_OVERLAP_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 const MAX_TLAS_OVERLAP_TRACE_LINES: u64 = 16;
+const MAX_RECENT_BUILDER_RANGES: usize = 256;
+
+#[derive(Clone)]
+struct RecentBuilderRange {
+    /// Owning device's `BufferAddressRegistry` so entries are automatically pruned when the
+    /// device drops (and never alias across devices) without touching `device/` (`#1091`).
+    owner: std::sync::Weak<crate::cmdlist::BufferAddressRegistry>,
+    base_va: u64,
+    end_va: u64,
+}
+
+static RECENT_BUILDER_RANGES: OnceLock<Mutex<std::collections::VecDeque<RecentBuilderRange>>> =
+    OnceLock::new();
+
+fn recent_builder_ranges() -> &'static Mutex<std::collections::VecDeque<RecentBuilderRange>> {
+    RECENT_BUILDER_RANGES.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+/// Record builder mutating shadow subranges into the bounded cross-submit `(base_va, end_va)`
+/// ring so subsequent submissions tracing TLAS roots still see recent builder UAV ranges (`#1091`).
+pub(crate) fn record_recent_builder_subranges(
+    buffer_addrs: &std::sync::Arc<crate::cmdlist::BufferAddressRegistry>,
+    builder_subranges: &[MutatingShadowSubrange],
+) {
+    if builder_subranges.is_empty() {
+        return;
+    }
+    let owner_weak = std::sync::Arc::downgrade(buffer_addrs);
+    let mut new_ranges: Vec<(u64, u64)> = Vec::new();
+    for sub in builder_subranges {
+        let span = sub.allocation_len.max(sub.len);
+        if span == 0 {
+            continue;
+        }
+        let Some(raw) = buffer_addrs.lookup_backing_by_id(sub.slab_id) else {
+            continue;
+        };
+        let base_va = raw.base.saturating_add(sub.slab_offset);
+        let end_va = base_va.saturating_add(span);
+        if end_va > base_va && !new_ranges.contains(&(base_va, end_va)) {
+            new_ranges.push((base_va, end_va));
+        }
+    }
+    if new_ranges.is_empty() {
+        return;
+    }
+    let mut ring = recent_builder_ranges()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    ring.retain(|r| r.owner.strong_count() > 0);
+    for (base_va, end_va) in new_ranges {
+        if let Some(pos) = ring.iter().position(|r| {
+            std::sync::Weak::ptr_eq(&r.owner, &owner_weak)
+                && r.base_va == base_va
+                && r.end_va == end_va
+        }) {
+            ring.remove(pos);
+        }
+        if ring.len() >= MAX_RECENT_BUILDER_RANGES {
+            ring.pop_front();
+        }
+        ring.push_back(RecentBuilderRange {
+            owner: owner_weak.clone(),
+            base_va,
+            end_va,
+        });
+    }
+}
 
 /// Return a snapshot of the process-global TLAS-root vs builder-UAV overlap counters (`#1084`).
 #[must_use]
@@ -2006,9 +2078,62 @@ pub fn snapshot_tlas_builder_overlap() -> TlasBuilderOverlapSnapshot {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn count_effective_builder_subranges_for_test(
+    owner: &std::sync::Arc<crate::cmdlist::BufferAddressRegistry>,
+    builder_subranges: &[MutatingShadowSubrange],
+) -> usize {
+    let owner_weak = std::sync::Arc::downgrade(owner);
+    let mut ring = recent_builder_ranges()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    ring.retain(|r| r.owner.strong_count() > 0);
+    let mut count = builder_subranges.len();
+    for r in ring
+        .iter()
+        .filter(|r| std::sync::Weak::ptr_eq(&r.owner, &owner_weak))
+    {
+        let already_in_same_submit = builder_subranges.iter().any(|sub| {
+            let span = sub.allocation_len.max(sub.len);
+            owner.lookup_backing_by_id(sub.slab_id).is_some_and(|raw| {
+                raw.base.saturating_add(sub.slab_offset) == r.base_va
+                    && raw
+                        .base
+                        .saturating_add(sub.slab_offset)
+                        .saturating_add(span)
+                        == r.end_va
+            })
+        });
+        if !already_in_same_submit {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// Compare harvested candidate TLAS root guest VAs against both the batch's recorded mutating
+/// shadow subranges and recent cross-submit builder ranges for `buffer_addrs` (`#1084`, `#1091`).
+pub(crate) fn record_tlas_builder_overlap_for_device(
+    buffer_addrs: &std::sync::Arc<crate::cmdlist::BufferAddressRegistry>,
+    builder_subranges: &[MutatingShadowSubrange],
+    roots: &[u64],
+) -> TlasBuilderOverlapSnapshot {
+    record_tlas_builder_overlap_inner(Some(buffer_addrs), buffer_addrs, builder_subranges, roots)
+}
+
 /// Compare harvested candidate TLAS root guest VAs against the batch's recorded mutating shadow
 /// subranges (`#1084`). Only invoked when `NYXIA_RT_DIAG_VALIDATE=1`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_tlas_builder_overlap(
+    buffer_addrs: &crate::cmdlist::BufferAddressRegistry,
+    builder_subranges: &[MutatingShadowSubrange],
+    roots: &[u64],
+) -> TlasBuilderOverlapSnapshot {
+    record_tlas_builder_overlap_inner(None, buffer_addrs, builder_subranges, roots)
+}
+
+fn record_tlas_builder_overlap_inner(
+    owner: Option<&std::sync::Arc<crate::cmdlist::BufferAddressRegistry>>,
     buffer_addrs: &crate::cmdlist::BufferAddressRegistry,
     builder_subranges: &[MutatingShadowSubrange],
     roots: &[u64],
@@ -2016,6 +2141,38 @@ pub(crate) fn record_tlas_builder_overlap(
     let mut delta = TlasBuilderOverlapSnapshot::default();
     if roots.is_empty() {
         return delta;
+    }
+    let recent_for_owner: Vec<(u64, u64)> = if let Some(owner_arc) = owner {
+        let owner_weak = std::sync::Arc::downgrade(owner_arc);
+        let mut ring = recent_builder_ranges()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        ring.retain(|r| r.owner.strong_count() > 0);
+        ring.iter()
+            .filter(|r| std::sync::Weak::ptr_eq(&r.owner, &owner_weak))
+            .map(|r| (r.base_va, r.end_va))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut effective_builder_subranges = builder_subranges.len();
+    for &(base_va, end_va) in &recent_for_owner {
+        let already_in_same_submit = builder_subranges.iter().any(|sub| {
+            let span = sub.allocation_len.max(sub.len);
+            buffer_addrs
+                .lookup_backing_by_id(sub.slab_id)
+                .is_some_and(|raw| {
+                    raw.base.saturating_add(sub.slab_offset) == base_va
+                        && raw
+                            .base
+                            .saturating_add(sub.slab_offset)
+                            .saturating_add(span)
+                            == end_va
+                })
+        });
+        if !already_in_same_submit {
+            effective_builder_subranges = effective_builder_subranges.saturating_add(1);
+        }
     }
     let mut seen: HashSet<u64> = HashSet::new();
     for &root_va in roots {
@@ -2026,7 +2183,7 @@ pub(crate) fn record_tlas_builder_overlap(
             break;
         }
         let resolved = buffer_addrs.resolve_covering(root_va, 1);
-        let overlaps = resolved.is_some_and(|(slab_id, slab_off, _)| {
+        let overlaps_same_submit = resolved.is_some_and(|(slab_id, slab_off, _)| {
             builder_subranges.iter().any(|sub| {
                 if sub.slab_id != slab_id {
                     return false;
@@ -2035,7 +2192,10 @@ pub(crate) fn record_tlas_builder_overlap(
                 slab_off >= sub.slab_offset && slab_off < sub.slab_offset.saturating_add(span)
             })
         });
-        if overlaps {
+        let overlaps_recent = recent_for_owner
+            .iter()
+            .any(|&(base_va, end_va)| root_va >= base_va && root_va < end_va);
+        if overlaps_same_submit || overlaps_recent {
             delta.tlas_roots_overlapping_builder_uavs =
                 delta.tlas_roots_overlapping_builder_uavs.saturating_add(1);
         } else {
@@ -2058,7 +2218,7 @@ pub(crate) fn record_tlas_builder_overlap(
             "[nyxia-rt-validate] tlas_builder_overlap overlap={} outside={} builder_subranges={}",
             delta.tlas_roots_overlapping_builder_uavs,
             delta.tlas_roots_outside_builder_uavs,
-            builder_subranges.len(),
+            effective_builder_subranges,
         );
     }
     delta
@@ -3204,6 +3364,107 @@ mod tests {
         assert_eq!(snapshot_tlas_builder_overlap(), delta);
 
         begin_bvh_validation_session();
+        assert_eq!(
+            snapshot_tlas_builder_overlap(),
+            TlasBuilderOverlapSnapshot::default()
+        );
+        host.destroy_buffer(chunk_buf);
+        host.destroy_buffer(slab_buf);
+    }
+
+    #[test]
+    fn tlas_builder_overlap_tracks_cross_submit_builder_ranges() {
+        let _guard = GLOBAL_BVH_VALIDATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        begin_bvh_validation_session();
+
+        let host = gantry_host_api::mock::MockHost::new();
+        let slab_size = 64 * 1024u64;
+        let slab_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    slab_size,
+                    BufferUsage {
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Device),
+            )
+            .unwrap();
+        let chunk_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    slab_size,
+                    BufferUsage {
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Device),
+            )
+            .unwrap();
+        let buffer_addrs = std::sync::Arc::new(crate::cmdlist::BufferAddressRegistry::default());
+        let slab_va = 0x7_8100_0000u64;
+        buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+
+        // Submission 1: builder dispatch writes [4096, 20480), no traversal roots in this submit.
+        let builder_sub = MutatingShadowSubrange {
+            slab_id: slab_buf,
+            entry_id: 1,
+            chunk_buffer_id: chunk_buf,
+            slab_offset: 4096,
+            chunk_offset: 4096,
+            len: 4096,
+            allocation_len: 16 * 1024,
+        };
+        record_recent_builder_subranges(&buffer_addrs, &[builder_sub]);
+        // Duplicate insert must not inflate count.
+        record_recent_builder_subranges(&buffer_addrs, &[builder_sub]);
+        assert_eq!(
+            count_effective_builder_subranges_for_test(&buffer_addrs, &[]),
+            1
+        );
+
+        // Submission 2: traversal dispatch has empty same-submit `builder_subs` and checks a root
+        // inside submission 1's builder UAV range plus one root outside it.
+        let roots = [slab_va + 8192, slab_va + 32768];
+        let delta = record_tlas_builder_overlap_for_device(&buffer_addrs, &[], &roots);
+        assert_eq!(delta.tlas_roots_overlapping_builder_uavs, 1);
+        assert_eq!(delta.tlas_roots_outside_builder_uavs, 1);
+        assert_eq!(snapshot_tlas_builder_overlap(), delta);
+
+        // Dropping a second device's BufferAddressRegistry automatically prunes its entries.
+        let dropped_addrs = std::sync::Arc::new(crate::cmdlist::BufferAddressRegistry::default());
+        dropped_addrs.insert_uma_slab(0x7_8200_0000, slab_size, slab_buf);
+        record_recent_builder_subranges(&dropped_addrs, &[builder_sub]);
+        assert_eq!(
+            count_effective_builder_subranges_for_test(&buffer_addrs, &[]),
+            1,
+            "second device ranges must never alias into the first device"
+        );
+        drop(dropped_addrs);
+        assert_eq!(
+            count_effective_builder_subranges_for_test(&buffer_addrs, &[]),
+            1
+        );
+        assert_eq!(recent_builder_ranges().lock().unwrap().len(), 1);
+        assert!(
+            recent_builder_ranges()
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.owner.strong_count() > 0)
+        );
+
+        begin_bvh_validation_session();
+        assert_eq!(
+            count_effective_builder_subranges_for_test(&buffer_addrs, &[]),
+            0
+        );
         assert_eq!(
             snapshot_tlas_builder_overlap(),
             TlasBuilderOverlapSnapshot::default()

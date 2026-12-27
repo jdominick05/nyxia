@@ -862,6 +862,13 @@ pub(super) unsafe fn cmd_dispatch_inner(
         crate::trace::trace_cmdlist_dispatch_rejected("ensure_segment_failed");
         return;
     };
+    if let Err(e) = rec.restore_shadow_indirect_chunks_to_uav(&*obj.state.host, cmd) {
+        let reason = crate::trace::classify_host_pipeline_error(&e);
+        rec.record_err_for("ShadowRestoreIndirectChunks", Err(e));
+        crate::trace::record_compute_dispatch_rejected();
+        crate::trace::trace_cmdlist_dispatch_rejected(reason);
+        return;
+    }
     let shadow_mode = diag_mode == crate::rt_control::DiagPsbUmaMode::ShadowArena;
     let active_sa = shadow_mode
         .then(|| obj.state.shadow_arena().map(Arc::as_ref))

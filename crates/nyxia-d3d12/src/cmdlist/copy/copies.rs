@@ -151,6 +151,12 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_buffer_region(
     let cmd_kind = rec
         .active_segment()
         .map_or(CommandListKind::Graphics, |s| s.kind);
+    if cmd_kind != CommandListKind::Copy
+        && let Err(e) = rec.restore_shadow_indirect_chunks_to_uav(&*obj.state.host, cmd)
+    {
+        rec.record_err_for("ShadowRestoreIndirectChunks", Err(e));
+        return;
+    }
     let r = super::super::shadow_arena::emit_shadow_aware_buffer_copy(
         &*obj.state.host,
         cmd,
@@ -458,6 +464,13 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                     let cmd_kind = rec
                         .active_segment()
                         .map_or(CommandListKind::Graphics, |s| s.kind);
+                    if cmd_kind != CommandListKind::Copy
+                        && let Err(e) =
+                            rec.restore_shadow_indirect_chunks_to_uav(&*obj.state.host, cmd)
+                    {
+                        rec.record_err_for("ShadowRestoreIndirectChunks", Err(e));
+                        return;
+                    }
                     match sa.promote_range_to_shadow(
                         &*obj.state.host,
                         cmd,
@@ -944,6 +957,12 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
             let cmd_kind = rec
                 .active_segment()
                 .map_or(CommandListKind::Graphics, |s| s.kind);
+            if cmd_kind != CommandListKind::Copy
+                && let Err(e) = rec.restore_shadow_indirect_chunks_to_uav(&*obj.state.host, cmd)
+            {
+                rec.record_err_for("ShadowRestoreIndirectChunks", Err(e));
+                return;
+            }
             let r = super::super::shadow_arena::emit_shadow_aware_buffer_copy(
                 &*obj.state.host,
                 cmd,

@@ -245,6 +245,13 @@ unsafe fn record_clear_uav(
                     let cmd_kind = rec
                         .active_segment()
                         .map_or(CommandListKind::Graphics, |s| s.kind);
+                    if cmd_kind != CommandListKind::Copy
+                        && let Err(e) =
+                            rec.restore_shadow_indirect_chunks_to_uav(&*obj.state.host, cmd)
+                    {
+                        rec.record_err_for(op, Err(e));
+                        return;
+                    }
                     for (off, len) in spans {
                         let Some(dst_off) = off.checked_add(host_base_off) else {
                             rec.record_err_for(op, Err(GpuError::OutOfRange));
@@ -366,6 +373,12 @@ unsafe fn record_clear_uav(
                 let cmd_kind = rec
                     .active_segment()
                     .map_or(CommandListKind::Graphics, |s| s.kind);
+                if cmd_kind != CommandListKind::Copy
+                    && let Err(e) = rec.restore_shadow_indirect_chunks_to_uav(&*obj.state.host, cmd)
+                {
+                    rec.record_err_for(op, Err(e));
+                    return;
+                }
                 for (off, len) in spans {
                     let mut cursor = off;
                     let mut remaining = len;

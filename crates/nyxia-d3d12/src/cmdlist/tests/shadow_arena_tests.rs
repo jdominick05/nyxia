@@ -10452,6 +10452,11 @@ pub(crate) struct ShadowOrderSpyHost {
     events: Mutex<Vec<ShadowOrderEvent>>,
     /// When `!= u64::MAX`, overrides `fence_value()` so tests can force `wait_fence()` calls.
     pub(crate) reported_fence_value: std::sync::atomic::AtomicU64,
+    begin_render_pass_count: std::sync::atomic::AtomicUsize,
+    end_render_pass_count: std::sync::atomic::AtomicUsize,
+    in_pass: std::sync::atomic::AtomicBool,
+    barrier_in_pass: std::sync::atomic::AtomicBool,
+    copy_in_pass: std::sync::atomic::AtomicBool,
 }
 
 impl ShadowOrderSpyHost {
@@ -10460,6 +10465,11 @@ impl ShadowOrderSpyHost {
             inner: gantry_host_api::mock::MockHost::new(),
             events: Mutex::new(Vec::new()),
             reported_fence_value: std::sync::atomic::AtomicU64::new(u64::MAX),
+            begin_render_pass_count: std::sync::atomic::AtomicUsize::new(0),
+            end_render_pass_count: std::sync::atomic::AtomicUsize::new(0),
+            in_pass: std::sync::atomic::AtomicBool::new(false),
+            barrier_in_pass: std::sync::atomic::AtomicBool::new(false),
+            copy_in_pass: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -10615,6 +10625,9 @@ impl HostGpu for ShadowOrderSpyHost {
         self.inner.reset_command_list(list)
     }
     fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        if self.in_pass.load(Ordering::Acquire) {
+            self.barrier_in_pass.store(true, Ordering::Release);
+        }
         let mut ev = self.events.lock().unwrap();
         for &b in barriers {
             ev.push(ShadowOrderEvent::Barrier(b));
@@ -10623,6 +10636,9 @@ impl HostGpu for ShadowOrderSpyHost {
         self.inner.barriers(list, barriers)
     }
     fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        if self.in_pass.load(Ordering::Acquire) {
+            self.copy_in_pass.store(true, Ordering::Release);
+        }
         self.events
             .lock()
             .unwrap()
@@ -10664,9 +10680,13 @@ impl HostGpu for ShadowOrderSpyHost {
         self.inner.clear_depth_stencil(list, view, depth, stencil)
     }
     fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.begin_render_pass_count.fetch_add(1, Ordering::AcqRel);
+        self.in_pass.store(true, Ordering::Release);
         self.inner.begin_render_pass(list, desc)
     }
     fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.end_render_pass_count.fetch_add(1, Ordering::AcqRel);
+        self.in_pass.store(false, Ordering::Release);
         self.inner.end_render_pass(list)
     }
     fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
@@ -12097,4 +12117,508 @@ fn shadow_arena_1084_phase_d_write_gate_blocks_concurrent_submit() {
     host.destroy_command_list(cmd);
     drop(q_reaper);
     host.destroy_fence(fence);
+}
+
+#[test]
+fn shadow_arena_1091_all_shadow_indirect_draws_single_pass_and_restore_on_close() {
+    use crate::cmdlist::cmd_close;
+    use crate::cmdlist::indirect::cmd_execute_indirect;
+    use crate::com::S_OK;
+    use crate::command_signature::{
+        IndirectArgumentDesc, ValidatedCommandSignature, new_command_signature,
+    };
+    use crate::pipeline::GraphicsPipelineTemplate;
+    use crate::resource::{ResourceHandle, UploadTracker, new_resource};
+    use crate::types::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_TYPE_UPLOAD,
+    };
+    use gantry_host_api::command::Viewport;
+    use gantry_host_api::pipeline::{PrimitiveTopology, RootSignatureDesc};
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _indirect_guard = super::indirect_tests::INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let handle_reaper = Arc::new(DeferredHostHandleReaper::new());
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig::default()));
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    let sa = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline)),
+    );
+    let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        None,
+        None,
+        Arc::clone(&handle_reaper),
+        Some(Arc::clone(&timeline)),
+        None,
+        Arc::clone(&rt_control),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cmdlist");
+    cl.state.set_shadow_arena(Arc::clone(&sa));
+
+    let slab_size = 64 * 1024u64;
+    let slab_va = 0x7_7000_0000u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let entry = sa.ensure_shadow(slab_buf).expect("shadow").entry;
+    let shadow_buf = entry.chunks[0].buffer_id;
+    let shadow_bda = entry.chunks[0].shadow_bda;
+    // Mark [0..4096) as steady-state AllShadow.
+    sa.record_gpu_written_range(slab_buf, 0, 4096);
+
+    let gfx_rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .unwrap();
+    let spirv: [u32; 5] = [0x0723_0203, 0x0001_0500, 0, 1, 0];
+    let gfx_tmpl = Arc::new(GraphicsPipelineTemplate::new(
+        gfx_rs_id,
+        Arc::new(spirv.to_vec()),
+        Arc::new(spirv.to_vec()),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        Default::default(),
+        Default::default(),
+        1,
+        PrimitiveTopology::TriangleList,
+        None,
+        None,
+        crate::pipeline::GraphicsVariantCache::new(),
+        None,
+    ));
+    let gfx_pso_id = gfx_tmpl
+        .get_or_create_owned(&host, &handle_reaper, PrimitiveTopology::TriangleList)
+        .unwrap()
+        .id();
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.graphics_pso = Some(crate::cmdlist::recording::BoundGraphicsPso::Vertex(
+            gfx_tmpl,
+        ));
+        rec.bound_graphics_variant = Some(gfx_pso_id);
+        rec.viewports.push(Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 64.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        });
+    }
+
+    let tracker = Arc::new(UploadTracker::default());
+    let slab_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(slab_buf),
+        D3D12_RESOURCE_DESC::buffer(slab_size, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Upload,
+        slab_va,
+        &tracker,
+    );
+    let sig_dev = crate::device::create_device(Arc::clone(&host));
+    let draw_sig = new_command_signature(
+        sig_dev,
+        ValidatedCommandSignature {
+            byte_stride: 16,
+            node_mask: 0,
+            arguments: vec![IndirectArgumentDesc::Draw],
+            root_signature: None,
+        },
+    );
+
+    spy.take_events();
+    for i in 0..10u64 {
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                draw_sig.as_void_ptr(),
+                1,
+                slab_res.as_void_ptr(),
+                i * 16,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+    }
+
+    assert_eq!(
+        spy.begin_render_pass_count.load(Ordering::Acquire),
+        1,
+        "10 consecutive AllShadow indirect draws must stay inside 1 render pass"
+    );
+    assert_eq!(
+        spy.end_render_pass_count.load(Ordering::Acquire),
+        0,
+        "no premature render-pass splits allowed on steady-state AllShadow indirect draws"
+    );
+    assert!(
+        !spy.barrier_in_pass.load(Ordering::Acquire),
+        "indirect barrier must never be emitted inside an active render pass"
+    );
+    assert!(
+        !spy.copy_in_pass.load(Ordering::Acquire),
+        "no copy may be emitted inside an active render pass"
+    );
+
+    let pre_close_evs = spy.take_events();
+    let ua_to_ind_count = pre_close_evs
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::Barrier(b)
+                    if barrier_buffer_id(b) == Some(shadow_buf)
+                        && b.before == ResourceState::UnorderedAccess
+                        && b.after == ResourceState::IndirectArgument
+            )
+        })
+        .count();
+    assert_eq!(
+        ua_to_ind_count, 1,
+        "expected exactly 1 UA->IndirectArgument barrier before the pass, got {ua_to_ind_count}: {pre_close_evs:?}"
+    );
+    let draw_addrs: Vec<u64> = pre_close_evs
+        .iter()
+        .filter_map(|e| match e {
+            ShadowOrderEvent::DrawIndirect(args) => Some(args.address),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(draw_addrs.len(), 10);
+    for (i, addr) in draw_addrs.into_iter().enumerate() {
+        assert_eq!(addr, shadow_bda + (i as u64) * 16);
+    }
+
+    let hr = unsafe { cmd_close(cl.as_void_ptr()) };
+    assert_eq!(hr, S_OK);
+    assert_eq!(spy.end_render_pass_count.load(Ordering::Acquire), 1);
+    let close_evs = spy.take_events();
+    let ind_to_ua_count = close_evs
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::Barrier(b)
+                    if barrier_buffer_id(b) == Some(shadow_buf)
+                        && b.before == ResourceState::IndirectArgument
+                        && b.after == ResourceState::UnorderedAccess
+            )
+        })
+        .count();
+    assert_eq!(
+        ind_to_ua_count, 1,
+        "expected exactly 1 IndirectArgument->UA restore barrier on Close, got {ind_to_ua_count}: {close_evs:?}"
+    );
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .shadow_chunks_in_indirect_state
+            .is_empty()
+    );
+}
+
+#[test]
+fn shadow_arena_1091_mixed_indirect_arg_breaks_pass_promotes_and_reuses() {
+    use crate::cmdlist::cmd_close;
+    use crate::cmdlist::draws::cmd_dispatch;
+    use crate::cmdlist::indirect::cmd_execute_indirect;
+    use crate::com::S_OK;
+    use crate::command_signature::{
+        IndirectArgumentDesc, ValidatedCommandSignature, new_command_signature,
+    };
+    use crate::pipeline::GraphicsPipelineTemplate;
+    use crate::resource::{ResourceHandle, UploadTracker, new_resource};
+    use crate::types::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_TYPE_UPLOAD,
+    };
+    use gantry_host_api::command::Viewport;
+    use gantry_host_api::pipeline::{PrimitiveTopology, RootSignatureDesc};
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _indirect_guard = super::indirect_tests::INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let handle_reaper = Arc::new(DeferredHostHandleReaper::new());
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig::default()));
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    let sa = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline)),
+    );
+    let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        None,
+        None,
+        Arc::clone(&handle_reaper),
+        Some(Arc::clone(&timeline)),
+        None,
+        Arc::clone(&rt_control),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cmdlist");
+    cl.state.set_shadow_arena(Arc::clone(&sa));
+
+    let slab_size = 64 * 1024u64;
+    let slab_va = 0x7_7100_0000u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let entry = sa.ensure_shadow(slab_buf).expect("shadow").entry;
+    let shadow_buf = entry.chunks[0].buffer_id;
+    let shadow_bda = entry.chunks[0].shadow_bda;
+    // Mark [0..4096) Shadow so [4088..4104) straddles the Shadow/Guest boundary (Mixed!).
+    sa.record_gpu_written_range(slab_buf, 0, 4096);
+
+    let gfx_rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .unwrap();
+    let spirv: [u32; 5] = [0x0723_0203, 0x0001_0500, 0, 1, 0];
+    let gfx_tmpl = Arc::new(GraphicsPipelineTemplate::new(
+        gfx_rs_id,
+        Arc::new(spirv.to_vec()),
+        Arc::new(spirv.to_vec()),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        Default::default(),
+        Default::default(),
+        1,
+        PrimitiveTopology::TriangleList,
+        None,
+        None,
+        crate::pipeline::GraphicsVariantCache::new(),
+        None,
+    ));
+    let gfx_pso_id = gfx_tmpl
+        .get_or_create_owned(&host, &handle_reaper, PrimitiveTopology::TriangleList)
+        .unwrap()
+        .id();
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.graphics_pso = Some(crate::cmdlist::recording::BoundGraphicsPso::Vertex(
+            gfx_tmpl,
+        ));
+        rec.bound_graphics_variant = Some(gfx_pso_id);
+        rec.viewports.push(Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 64.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        });
+    }
+
+    let tracker = Arc::new(UploadTracker::default());
+    let slab_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(slab_buf),
+        D3D12_RESOURCE_DESC::buffer(slab_size, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Upload,
+        slab_va,
+        &tracker,
+    );
+    let sig_dev = crate::device::create_device(Arc::clone(&host));
+    let draw_sig = new_command_signature(
+        sig_dev,
+        ValidatedCommandSignature {
+            byte_stride: 16,
+            node_mask: 0,
+            arguments: vec![IndirectArgumentDesc::Draw],
+            root_signature: None,
+        },
+    );
+
+    // 1. Open render pass 1 with an AllShadow draw at offset 0.
+    unsafe {
+        cmd_execute_indirect(
+            cl.as_void_ptr(),
+            draw_sig.as_void_ptr(),
+            1,
+            slab_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    assert_eq!(spy.begin_render_pass_count.load(Ordering::Acquire), 1);
+    spy.take_events();
+
+    // 2. Mixed indirect arg at [4088..4104) MUST end pass 1, restore chunk to UA, gap-copy
+    //    [4096..4104), re-transition to IndirectArgument, and reopen pass 2.
+    unsafe {
+        cmd_execute_indirect(
+            cl.as_void_ptr(),
+            draw_sig.as_void_ptr(),
+            1,
+            slab_res.as_void_ptr(),
+            4088,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    assert_eq!(spy.end_render_pass_count.load(Ordering::Acquire), 1);
+    assert_eq!(spy.begin_render_pass_count.load(Ordering::Acquire), 2);
+    assert!(!spy.barrier_in_pass.load(Ordering::Acquire));
+    assert!(!spy.copy_in_pass.load(Ordering::Acquire));
+    let mixed_evs = spy.take_events();
+    let restore_pos = mixed_evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::Barrier(b)
+                    if barrier_buffer_id(b) == Some(shadow_buf)
+                        && b.before == ResourceState::IndirectArgument
+                        && b.after == ResourceState::UnorderedAccess
+            )
+        })
+        .expect("Mixed promote must restore IndirectArgument->UA before gap copy");
+    let copy_pos = mixed_evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::Copy(c)
+                    if c.src.buffer == slab_buf
+                        && c.src.offset == 4096
+                        && c.src.size == 8
+                        && c.dst_buffer == shadow_buf
+                        && c.dst_offset == 4096
+            )
+        })
+        .expect("Mixed indirect arg must emit guest->shadow gap copy for [4096..4104)");
+    let reenter_pos = mixed_evs
+        .iter()
+        .rposition(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::Barrier(b)
+                    if barrier_buffer_id(b) == Some(shadow_buf)
+                        && b.before == ResourceState::UnorderedAccess
+                        && b.after == ResourceState::IndirectArgument
+            )
+        })
+        .expect("Mixed promote must re-transition UA->IndirectArgument after gap copy");
+    assert!(
+        restore_pos < copy_pos && copy_pos < reenter_pos,
+        "expected restore < copy < reenter ordering: {mixed_evs:?}"
+    );
+    assert!(mixed_evs.iter().any(|e| {
+        matches!(e, ShadowOrderEvent::DrawIndirect(args) if args.address == shadow_bda + 4088)
+    }));
+
+    // 3. Subsequent AllShadow indirect draw on the same chunk stays inside pass 2 with 0 barriers.
+    unsafe {
+        cmd_execute_indirect(
+            cl.as_void_ptr(),
+            draw_sig.as_void_ptr(),
+            1,
+            slab_res.as_void_ptr(),
+            32,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    assert_eq!(spy.begin_render_pass_count.load(Ordering::Acquire), 2);
+    assert_eq!(spy.end_render_pass_count.load(Ordering::Acquire), 1);
+    let follow_evs = spy.take_events();
+    assert!(
+        !follow_evs
+            .iter()
+            .any(|e| matches!(e, ShadowOrderEvent::Barrier(_))),
+        "follow-up AllShadow indirect draw must emit 0 barriers: {follow_evs:?}"
+    );
+
+    // 4. Following compute dispatch restores the shadow chunk to UA before executing; Close emits
+    //    no duplicate restore barrier.
+    let (cs_rs, cs_pso) = make_dummy_compute_pipeline(&host, &handle_reaper, &[]);
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&cs_rs);
+        rec.compute_pso = Some(cs_pso);
+    }
+    unsafe {
+        cmd_dispatch(cl.as_void_ptr(), 1, 1, 1);
+    }
+    let disp_evs = spy.take_events();
+    assert_eq!(
+        disp_evs
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    ShadowOrderEvent::Barrier(b)
+                        if barrier_buffer_id(b) == Some(shadow_buf)
+                            && b.before == ResourceState::IndirectArgument
+                            && b.after == ResourceState::UnorderedAccess
+                )
+            })
+            .count(),
+        1,
+        "compute dispatch must restore tracked indirect chunk to UA: {disp_evs:?}"
+    );
+    let hr = unsafe { cmd_close(cl.as_void_ptr()) };
+    assert_eq!(hr, S_OK);
+    let close_evs = spy.take_events();
+    assert!(
+        !close_evs.iter().any(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::Barrier(b)
+                    if barrier_buffer_id(b) == Some(shadow_buf)
+                        && b.before == ResourceState::IndirectArgument
+                        && b.after == ResourceState::UnorderedAccess
+            )
+        }),
+        "Close must not emit a duplicate restore barrier after dispatch already restored: {close_evs:?}"
+    );
 }

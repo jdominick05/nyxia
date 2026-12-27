@@ -1115,6 +1115,12 @@ impl ShadowArenaOwner {
         &self.core.buffer_addrs
     }
 
+    /// Access the owning `Arc<BufferAddressRegistry>` paired with this shadow arena (`#1091`).
+    #[inline]
+    pub(crate) fn buffer_addrs_arc(&self) -> &Arc<BufferAddressRegistry> {
+        &self.core.buffer_addrs
+    }
+
     /// Query the verified non-zero host BDA of a live buffer on the paired host GPU (`#1060`).
     #[inline]
     pub(crate) fn host_buffer_address(&self, id: BufferId) -> Option<u64> {

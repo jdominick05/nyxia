@@ -884,6 +884,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         last_graphics_shadow_generation: 0,
         last_ia_shadow_generation: 0,
         ia_shadow_redirected: false,
+        shadow_chunks_in_indirect_state: Vec::new(),
         bound_cbv_srv_uav_heap: None,
         retained_cbv_srv_uav_heaps: Vec::new(),
         unavailable_compute_pso: None,
