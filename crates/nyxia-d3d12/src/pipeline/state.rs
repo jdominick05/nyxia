@@ -16,8 +16,8 @@ use crate::root_sig::RootParamMeta;
 
 use super::{
     ComputeSpirvMeta, GraphicsPipelineTemplate, GraphicsSpirvMeta, ID3D12PipelineStateVtbl,
-    PipelineKind, RootConstVaPair, UnavailablePsoInfo, parse_graphics_spirv_meta_with_roots,
-    sanitize_workgroup_size, scan_mutating_root_const_va_pairs,
+    IndirectVaRootDesc, PipelineKind, RootConstVaPair, UnavailablePsoInfo,
+    parse_graphics_spirv_meta_with_roots, sanitize_workgroup_size, scan_mutating_va_sources,
 };
 
 /// Inner state of `ID3D12PipelineState`.
@@ -83,6 +83,9 @@ pub struct PipelineState {
     /// SPIR-V-proven root-constant `(param, dword)` pairs whose assembled 64-bit guest VA reaches a
     /// mutating `F_va(..., is_write != false)` call (`#1058`). Empty for non-mutating PSOs.
     pub(crate) mutating_root_const_va_pairs: Arc<[RootConstVaPair]>,
+    /// SPIR-V-proven root-descriptor structured task buffers whose 64-bit guest VA fields reach a
+    /// mutating `F_va(..., is_write != false)` call (`#1060`). Empty for non-mutating PSOs.
+    pub(crate) mutating_indirect_va_descs: Arc<[IndirectVaRootDesc]>,
 }
 
 /// Normalize caller-supplied PSB bitcast flags so a legacy caller setting only
@@ -159,6 +162,19 @@ impl PipelineState {
             return pairs;
         }
         Arc::clone(&self.mutating_root_const_va_pairs)
+    }
+
+    /// SPIR-V-proven mutating indirect-VA root-descriptor task buffers to apply when this compute
+    /// PSO is bound (`#1060`). Prefers the compute template's resolved descriptors and falls back
+    /// to those stored on this COM object.
+    #[must_use]
+    pub(crate) fn compute_mutating_indirect_va_descs(&self) -> Arc<[IndirectVaRootDesc]> {
+        if let PipelineKind::Compute(template) = &self.kind
+            && let Some(descs) = template.resolved_mutating_indirect_va_descs()
+        {
+            return descs;
+        }
+        Arc::clone(&self.mutating_indirect_va_descs)
     }
 
     /// Deterministic 32-byte BLAKE3 shader digest of a compute PSO, used for RT PSO allow/deny
@@ -304,6 +320,7 @@ pub fn new_compute_pipeline_with_meta(
             mutating_unknown_root,
             mutating_va_translated,
             mutating_root_const_va_pairs: Arc::from([]),
+            mutating_indirect_va_descs: Arc::from([]),
         },
     )
 }
@@ -394,17 +411,26 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             meta.mutating_va_translated,
         );
     let owned_root_signature = template.owned_root_signature.clone();
-    let mutating_root_const_va_pairs: Arc<[RootConstVaPair]> =
-        if let Some(pairs) = template.resolved_mutating_root_const_va_pairs() {
-            pairs
-        } else if mutating_va_translated
-            && let Some(words) = template.cs_words()
-            && !words.is_empty()
-        {
-            Arc::from(scan_mutating_root_const_va_pairs(&words, &root_params))
-        } else {
-            Arc::from([])
-        };
+    let (mutating_root_const_va_pairs, mutating_indirect_va_descs): (
+        Arc<[RootConstVaPair]>,
+        Arc<[IndirectVaRootDesc]>,
+    ) = if let (Some(pairs), Some(descs)) = (
+        template.resolved_mutating_root_const_va_pairs(),
+        template.resolved_mutating_indirect_va_descs(),
+    ) {
+        (pairs, descs)
+    } else if mutating_va_translated
+        && let Some(words) = template.cs_words()
+        && !words.is_empty()
+    {
+        let scanned = scan_mutating_va_sources(&words, &root_params);
+        (
+            Arc::from(scanned.root_const_va_pairs),
+            Arc::from(scanned.indirect_va_descs),
+        )
+    } else {
+        (Arc::from([]), Arc::from([]))
+    };
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
@@ -428,6 +454,7 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             mutating_unknown_root,
             mutating_va_translated,
             mutating_root_const_va_pairs,
+            mutating_indirect_va_descs,
         },
     )
 }
@@ -477,6 +504,7 @@ pub fn new_graphics_pipeline(
             mutating_unknown_root,
             mutating_va_translated,
             mutating_root_const_va_pairs: Arc::from([]),
+            mutating_indirect_va_descs: Arc::from([]),
         },
     )
 }
@@ -544,6 +572,7 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
             mutating_unknown_root,
             mutating_va_translated,
             mutating_root_const_va_pairs: Arc::from([]),
+            mutating_indirect_va_descs: Arc::from([]),
         },
     )
 }
@@ -639,6 +668,7 @@ fn new_mesh_pipeline_with_flags(
             mutating_unknown_root,
             mutating_va_translated,
             mutating_root_const_va_pairs: Arc::from([]),
+            mutating_indirect_va_descs: Arc::from([]),
         },
     )
 }
@@ -670,6 +700,7 @@ pub fn new_unavailable_pipeline(
             mutating_unknown_root: true,
             mutating_va_translated: false,
             mutating_root_const_va_pairs: Arc::from([]),
+            mutating_indirect_va_descs: Arc::from([]),
         },
     )
 }

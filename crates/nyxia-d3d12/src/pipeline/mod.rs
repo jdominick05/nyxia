@@ -9,7 +9,7 @@ mod template;
 pub(crate) mod tests;
 
 pub use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
-pub(crate) use rc_va_scan::{RootConstVaPair, scan_mutating_root_const_va_pairs};
+pub(crate) use rc_va_scan::{IndirectVaRootDesc, RootConstVaPair, scan_mutating_va_sources};
 #[cfg(test)]
 use spirv_meta::{AddrOrigin, ClauseSet, ParamClause, SpirvPsbFlags};
 pub use spirv_meta::{

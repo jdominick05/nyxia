@@ -786,13 +786,14 @@ pub(super) unsafe fn cmd_dispatch_inner(
     }
     let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
     let Some(admitted) =
-        super::recording::admit_compute_psb_two_phase(obj, rec, diag_mode, gx, gy, gz)
+        super::recording::admit_compute_psb_two_phase(obj, rec, diag_mode, gx, gy, gz, false)
     else {
         return;
     };
     let mut rec = admitted.rec;
     let zero_unbound_params = admitted.zero_unbound_params;
     let use_shadow_safe_va_table = admitted.use_shadow_safe_va_table;
+    let pending_written = admitted.pending_written;
     if rec.compute_pso_uses_va_translated_bda
         && let crate::rt_control::RtGateDecision::Skip {
             kind,
@@ -887,6 +888,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
     }
     match &r {
         Ok(()) => {
+            pending_written.commit(obj.state.shadow_arena().map(Arc::as_ref));
             rec.push_replay_op(ReplayOp::Dispatch(args));
             rec.increment_active_segment_dispatch_count();
             let ordinal = crate::trace::record_compute_dispatch_with_ordinal();
@@ -1242,6 +1244,8 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_pso_mutating_va_translated = meta.mutating_va_translated;
             rec.compute_pso_mutating_root_const_va_pairs =
                 pso.state.compute_mutating_root_const_va_pairs();
+            rec.compute_pso_mutating_indirect_va_descs =
+                pso.state.compute_mutating_indirect_va_descs();
             let changed = rec.compute_pso.as_ref().map(|p| p.id()) != Some(id);
             if changed {
                 rec.compute_pso = Some(Arc::clone(&owned));

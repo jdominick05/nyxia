@@ -186,8 +186,50 @@ pub(in crate::cmdlist) fn diag_xbox_psb_bitcast_skip_reason(
     (None, true)
 }
 
+/// Dispatch-time context for scanning SPIR-V-proven indirect-VA root-descriptor task buffers
+/// (`#1060`).
+#[derive(Clone, Copy)]
+pub(in crate::cmdlist) struct IndirectVaDispatchCtx<'a> {
+    pub(in crate::cmdlist) descs: &'a [crate::pipeline::IndirectVaRootDesc],
+    pub(in crate::cmdlist) gx: u32,
+    pub(in crate::cmdlist) gy: u32,
+    pub(in crate::cmdlist) gz: u32,
+    pub(in crate::cmdlist) workgroup_size: [u32; 3],
+    /// `true` for single-arg `ExecuteIndirect(Dispatch)` where `(gx, gy, gz)` is
+    /// `(max_command_count, 0, 0)` and the GPU-supplied thread dimensions are unknown at record
+    /// time.
+    pub(in crate::cmdlist) is_indirect_dispatch: bool,
+    pub(in crate::cmdlist) va_query: Option<&'a crate::exports::VirtualAllocationQueryCallback>,
+    pub(in crate::cmdlist) memory_pinner: Option<&'a dyn crate::exports::GuestMemoryPinner>,
+}
+
+/// Deferred GPU-written shadow intervals collected during compute admission and committed strictly
+/// after the dispatch is actually emitted to the host GPU (`#1060`).
+#[derive(Default)]
+pub(in crate::cmdlist) struct PendingShadowWrittenIntervals {
+    bounded_host_ranges: Vec<(gantry_host_api::BufferId, u64, u64)>,
+    slab_ranges: Vec<(gantry_host_api::BufferId, u64, u64)>,
+}
+
+impl PendingShadowWrittenIntervals {
+    pub(in crate::cmdlist) fn commit(
+        self,
+        shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
+    ) {
+        let Some(sa) = shadow_arena else {
+            return;
+        };
+        for (slab_id, orig_addr, bound_size) in self.bounded_host_ranges {
+            sa.record_gpu_written_host_addr(slab_id, orig_addr, bound_size);
+        }
+        for (slab_id, slab_off, len) in self.slab_ranges {
+            sa.record_gpu_written_range(slab_id, slab_off, len);
+        }
+    }
+}
+
 /// Pure Phase-1 / Phase-2 admission decision for `NYXIA_DIAG_PSB_UMA_MODE=shadow_arena` compute
-/// dispatches (`#1015`, `#1036`).
+/// dispatches (`#1015`, `#1036`, `#1060`).
 pub(in crate::cmdlist) enum DiagComputePsbDecision {
     /// Admit immediately (not guarded-mutating, already bounded, or trustworthy `verified_extent`).
     Admit {
@@ -195,9 +237,13 @@ pub(in crate::cmdlist) enum DiagComputePsbDecision {
         zero_unbound_params: Vec<u32>,
         use_shadow_safe_va_table: bool,
     },
-    /// Admit via live GPU-only shadow arena; record the listed mutating root subranges for `#1016`.
+    /// Admit via live GPU-only shadow arena; record the listed mutating root subranges for `#1016`
+    /// and bounded GPU-written slab intervals for `#1060`.
     AdmitShadow {
-        mutating_refs: Vec<(gantry_host_api::BufferId, u64, u64)>,
+        /// `(slab_id, orig_host_addr, bound_size, is_bounded)` from Loop 1 mutating root descriptors.
+        mutating_refs: Vec<(gantry_host_api::BufferId, u64, u64, bool)>,
+        /// `(slab_id, slab_offset, len)` bounded GPU-written ranges from Loop 2/3 VA write targets.
+        written_slab_ranges: Vec<(gantry_host_api::BufferId, u64, u64)>,
         zero_unbound_params: Vec<u32>,
         use_shadow_safe_va_table: bool,
     },
@@ -216,10 +262,12 @@ pub(in crate::cmdlist) struct AdmittedComputePsb<'a> {
     /// When `true` in `ShadowArena` mode, bind the shadow-safe VA table excluding unshadowed
     /// host-imported UMA slabs (`#1036`).
     pub(in crate::cmdlist) use_shadow_safe_va_table: bool,
+    /// Pending GPU-written intervals to commit strictly after the dispatch succeeds (`#1060`).
+    pub(in crate::cmdlist) pending_written: PendingShadowWrittenIntervals,
 }
 
 /// Evaluate the pure `shadow_arena` compute admission predicate under `rec` without allocating
-/// buffers or emitting host commands (`#1015`, `#1036`).
+/// buffers or emitting host commands (`#1015`, `#1036`, `#1058`, `#1060`).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     is_xbox: bool,
@@ -229,9 +277,17 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     mutating_unknown_root: bool,
     mutating_va_translated: bool,
     mutating_root_const_va_pairs: &[crate::pipeline::RootConstVaPair],
+    indirect_ctx: Option<IndirectVaDispatchCtx<'_>>,
     phase_root: &PhaseRootState,
     shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
 ) -> DiagComputePsbDecision {
+    const MIN_CANDIDATE_GUEST_VA: u64 = 0x1_0000;
+    const MAX_CANDIDATE_GUEST_VA_EXCLUSIVE: u64 = 1u64 << 48;
+    const VA_WRITE_TRACKING_WINDOW_BYTES: u64 = 256;
+    const MAX_INDIRECT_VA_TASKS: u64 = 4096;
+    const MAX_INDIRECT_VA_SLABS_PER_DISPATCH: usize = 64;
+    const MAX_INDIRECT_WRITTEN_RANGES: usize = 4096;
+
     if !is_xbox {
         return DiagComputePsbDecision::Admit {
             via_diag: false,
@@ -261,7 +317,8 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
         .map(Vec::as_slice)
         .unwrap_or(&phase_root.params);
     let mut missing_shadows: Vec<gantry_host_api::BufferId> = Vec::new();
-    let mut mutating_refs: Vec<(gantry_host_api::BufferId, u64, u64)> = Vec::new();
+    let mut mutating_refs: Vec<(gantry_host_api::BufferId, u64, u64, bool)> = Vec::new();
+    let mut written_slab_ranges: Vec<(gantry_host_api::BufferId, u64, u64)> = Vec::new();
     let mut shadow_only_slabs: Vec<gantry_host_api::BufferId> = Vec::new();
     let mut zero_unbound_params: Vec<u32> = Vec::new();
     // Loop 1: route EVERY mutating UMA-slab root descriptor (`sparse_alias`, `xmem_alloc`,
@@ -299,8 +356,10 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
                 }
                 continue;
             }
+            let is_bounded = phase_root.verified_bounded_descriptors.contains(&param)
+                || !phase_root.unclamped_uma_descriptors.contains(&param);
             match sa.resolve_root_descriptor(slab_id, host_addr, size) {
-                Ok(_) => mutating_refs.push((slab_id, host_addr, size)),
+                Ok(_) => mutating_refs.push((slab_id, host_addr, size, is_bounded)),
                 Err(super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
                     return DiagComputePsbDecision::Skip("shadow_chunk_crossing");
                 }
@@ -310,10 +369,11 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             }
         }
     }
-    // Loop 2 (`#1058`): for verified VA-translated mutating writes (`require_shadow_safe_va`),
-    // resolve ONLY the SPIR-V-proven `mutating_root_const_va_pairs` `(lo, hi)` root-constant slots
-    // as little-endian 64-bit guest VAs (`0x1_0000 .. (1 << 48)`) against `BufferAddressRegistry`
-    // (resolving `sparse_aliases` too) and shadow any matching live `is_uma_slab` backing buffer so
+    // Loop 2 (`#1058`, `#1060`): for verified VA-translated mutating writes
+    // (`require_shadow_safe_va`), resolve ONLY the SPIR-V-proven `mutating_root_const_va_pairs`
+    // `(lo, hi)` root-constant slots as little-endian 64-bit guest VAs
+    // (`0x1_0000 .. (1 << 48)`) against `BufferAddressRegistry` (resolving `sparse_aliases` too)
+    // and shadow any matching live `is_uma_slab` backing buffer so
     // `build_va_table_snapshot_with_overrides` clears `VA_ENTRY_FLAG_WRITE_PROTECTED` on its
     // GPU-only shadow chunks before dispatch. Read-only root-constant VA pairs (`is_write == false`),
     // adjacent non-pointer scalar pairs, and read-only SRV/CBV UMA root descriptors stay unshadowed
@@ -321,46 +381,207 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     if require_shadow_safe_va
         && !mutating_root_const_va_pairs.is_empty()
         && !phase_root.constants.is_empty()
+        && let Some(sa) = shadow_arena
     {
-        const MIN_CANDIDATE_GUEST_VA: u64 = 0x1_0000;
-        const MAX_CANDIDATE_GUEST_VA_EXCLUSIVE: u64 = 1u64 << 48;
-        if let Some(sa) = shadow_arena {
-            let buffer_addrs = sa.buffer_addrs();
-            let mut seen_rc_slabs: Vec<gantry_host_api::BufferId> = Vec::new();
-            for pair in mutating_root_const_va_pairs {
-                let Some(lo) = phase_root
-                    .constants
-                    .get(&pair.lo_param)
-                    .and_then(|words| words.get(pair.lo_dword as usize))
-                else {
-                    continue;
-                };
-                let Some(hi) = phase_root
-                    .constants
-                    .get(&pair.hi_param)
-                    .and_then(|words| words.get(pair.hi_dword as usize))
-                else {
-                    continue;
-                };
-                let candidate_va = u64::from(*lo) | (u64::from(*hi) << 32);
-                if !(MIN_CANDIDATE_GUEST_VA..MAX_CANDIDATE_GUEST_VA_EXCLUSIVE)
-                    .contains(&candidate_va)
-                {
-                    continue;
+        let buffer_addrs = sa.buffer_addrs();
+        for pair in mutating_root_const_va_pairs {
+            let Some(lo) = phase_root
+                .constants
+                .get(&pair.lo_param)
+                .and_then(|words| words.get(pair.lo_dword as usize))
+            else {
+                continue;
+            };
+            let Some(hi) = phase_root
+                .constants
+                .get(&pair.hi_param)
+                .and_then(|words| words.get(pair.hi_dword as usize))
+            else {
+                continue;
+            };
+            let candidate_va = u64::from(*lo) | (u64::from(*hi) << 32);
+            if !(MIN_CANDIDATE_GUEST_VA..MAX_CANDIDATE_GUEST_VA_EXCLUSIVE).contains(&candidate_va) {
+                continue;
+            }
+            let Some((slab_id, slab_off)) = buffer_addrs.resolve_uma_slab_for_va(candidate_va)
+            else {
+                continue;
+            };
+            if !sa.has_current_shadow(slab_id) {
+                if !missing_shadows.contains(&slab_id) {
+                    missing_shadows.push(slab_id);
                 }
-                let Some(slab_id) = buffer_addrs.resolve_uma_slab_id_for_va(candidate_va) else {
-                    continue;
-                };
-                if seen_rc_slabs.contains(&slab_id) {
-                    continue;
-                }
-                seen_rc_slabs.push(slab_id);
-                if !sa.has_current_shadow(slab_id) {
-                    if !missing_shadows.contains(&slab_id) {
-                        missing_shadows.push(slab_id);
-                    }
-                } else if !shadow_only_slabs.contains(&slab_id) {
+            } else {
+                if !shadow_only_slabs.contains(&slab_id) {
                     shadow_only_slabs.push(slab_id);
+                }
+                if missing_shadows.is_empty() {
+                    written_slab_ranges.push((slab_id, slab_off, VA_WRITE_TRACKING_WINDOW_BYTES));
+                }
+            }
+        }
+    }
+    // Loop 3 (`#1060`): for SPIR-V-proven indirect-VA root-descriptor task buffers, safely read
+    // up to a bounded task count from CPU-readable guest memory backing each proven root
+    // descriptor (pinning when a `GuestMemoryPinner` is wired and verifying committed readability
+    // before reading any byte) and shadow any live `is_uma_slab` destination VAs.
+    if require_shadow_safe_va
+        && let Some(ictx) = indirect_ctx
+        && !ictx.descs.is_empty()
+        && ictx.gx > 0
+        && (ictx.is_indirect_dispatch || (ictx.gy > 0 && ictx.gz > 0))
+        && let Some(query) = ictx.va_query
+        && let Some(sa) = shadow_arena
+    {
+        let buffer_addrs = sa.buffer_addrs();
+        let thread_task_cap = if ictx.is_indirect_dispatch {
+            // Single-arg `ExecuteIndirect(Dispatch)` carries `(max_command_count, 0, 0)` because
+            // the GPU-written dispatch grid is unknown at record time; scan up to the defensive
+            // task cap clamped by `bound_size / stride` and the committed readable prefix.
+            MAX_INDIRECT_VA_TASKS
+        } else {
+            let wg_threads = u64::from(ictx.workgroup_size[0].max(1))
+                .saturating_mul(u64::from(ictx.workgroup_size[1].max(1)))
+                .saturating_mul(u64::from(ictx.workgroup_size[2].max(1)));
+            u64::from(ictx.gx)
+                .saturating_mul(u64::from(ictx.gy))
+                .saturating_mul(u64::from(ictx.gz))
+                .saturating_mul(wg_threads)
+                .min(MAX_INDIRECT_VA_TASKS)
+        };
+        let mut seen_indirect_slabs: Vec<gantry_host_api::BufferId> = Vec::new();
+        let mut idx = 0usize;
+        while idx < ictx.descs.len() {
+            let desc_param = ictx.descs[idx].desc_param;
+            let stride_bytes = ictx.descs[idx].stride_bytes;
+            let group_start = idx;
+            while idx < ictx.descs.len()
+                && ictx.descs[idx].desc_param == desc_param
+                && ictx.descs[idx].stride_bytes == stride_bytes
+            {
+                idx += 1;
+            }
+            let group = &ictx.descs[group_start..idx];
+            let stride = u64::from(stride_bytes);
+            if stride < 8 {
+                continue;
+            }
+            let Some(&(host_addr, bound_size, buf_id_opt, extent_meta)) =
+                phase_root.descriptors.get(&desc_param)
+            else {
+                continue;
+            };
+            let max_tasks = thread_task_cap.min(bound_size / stride);
+            if max_tasks == 0 {
+                continue;
+            }
+            let Some(want_bytes) = max_tasks.checked_mul(stride) else {
+                continue;
+            };
+            let primary_va = phase_root
+                .descriptor_guest_vas
+                .get(&desc_param)
+                .copied()
+                .filter(|&va| va != 0)
+                .or_else(|| extent_meta.map(|m| m.guest_va).filter(|&va| va != 0));
+            let fallback_va = buf_id_opt.and_then(|buf_id| {
+                let raw = buffer_addrs.lookup_backing_by_id(buf_id)?;
+                let buf_bda = sa.host_buffer_address(buf_id)?;
+                let off = host_addr.checked_sub(buf_bda)?;
+                raw.base.checked_add(off)
+            });
+            let mut resolved_readable: Option<(
+                u64,
+                u64,
+                Option<Box<dyn crate::exports::GuestMemoryPin>>,
+            )> = None;
+            for cand in [primary_va, fallback_va].into_iter().flatten() {
+                let prefix =
+                    crate::resource::committed_readable_prefix_len(query, cand, want_bytes) as u64;
+                let tasks = (prefix / stride).min(max_tasks);
+                if tasks == 0 {
+                    continue;
+                }
+                let scan_bytes = tasks * stride;
+                let (Ok(cand_ptr), Ok(scan_len)) =
+                    (usize::try_from(cand), usize::try_from(scan_bytes))
+                else {
+                    continue;
+                };
+                // Pin before re-verifying committed readability when a `GuestMemoryPinner` is
+                // wired so a concurrent guest `VirtualFree` cannot unmap the task buffer mid-read.
+                let pin = if let Some(pinner) = ictx.memory_pinner {
+                    match pinner.pin_readable(cand_ptr, scan_len) {
+                        Some(p) => Some(p),
+                        None => continue,
+                    }
+                } else {
+                    None
+                };
+                if crate::resource::is_committed_readable_guest_range(query, cand, scan_bytes) {
+                    resolved_readable = Some((cand, tasks, pin));
+                    break;
+                }
+            }
+            let Some((guest_base_va, clamped_tasks, _pin)) = resolved_readable else {
+                continue;
+            };
+            let Ok(base_ptr) = usize::try_from(guest_base_va) else {
+                continue;
+            };
+            let stride_usize = stride_bytes as usize;
+            let scan_len = (clamped_tasks as usize).saturating_mul(stride_usize);
+            for task_idx in 0..(clamped_tasks as usize) {
+                let task_base = task_idx * stride_usize;
+                for desc in group {
+                    let field_off = desc.va_field_offset as usize;
+                    if field_off.saturating_add(8) > stride_usize
+                        || task_base.saturating_add(field_off).saturating_add(8) > scan_len
+                    {
+                        continue;
+                    }
+                    // SAFETY: `is_committed_readable_guest_range` (re-verified under `_pin` when a
+                    // `GuestMemoryPinner` is present) confirmed that
+                    // `[guest_base_va .. guest_base_va + scan_len)` is committed, CPU-readable,
+                    // and bounded by `isize::MAX`, and `task_base + field_off + 8 <= scan_len`.
+                    let raw_bytes = unsafe {
+                        ((base_ptr + task_base + field_off) as *const [u8; 8]).read_unaligned()
+                    };
+                    let candidate_va = u64::from_le_bytes(raw_bytes);
+                    if !(MIN_CANDIDATE_GUEST_VA..MAX_CANDIDATE_GUEST_VA_EXCLUSIVE)
+                        .contains(&candidate_va)
+                    {
+                        continue;
+                    }
+                    let Some((slab_id, slab_off)) =
+                        buffer_addrs.resolve_uma_slab_for_va(candidate_va)
+                    else {
+                        continue;
+                    };
+                    if !seen_indirect_slabs.contains(&slab_id) {
+                        if seen_indirect_slabs.len() >= MAX_INDIRECT_VA_SLABS_PER_DISPATCH {
+                            continue;
+                        }
+                        seen_indirect_slabs.push(slab_id);
+                    }
+                    if !sa.has_current_shadow(slab_id) {
+                        if !missing_shadows.contains(&slab_id) {
+                            missing_shadows.push(slab_id);
+                        }
+                    } else {
+                        if !shadow_only_slabs.contains(&slab_id) {
+                            shadow_only_slabs.push(slab_id);
+                        }
+                        if missing_shadows.is_empty()
+                            && written_slab_ranges.len() < MAX_INDIRECT_WRITTEN_RANGES
+                        {
+                            written_slab_ranges.push((
+                                slab_id,
+                                slab_off,
+                                VA_WRITE_TRACKING_WINDOW_BYTES,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -377,6 +598,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     } else {
         DiagComputePsbDecision::AdmitShadow {
             mutating_refs,
+            written_slab_ranges,
             zero_unbound_params,
             use_shadow_safe_va_table: require_shadow_safe_va,
         }
@@ -396,6 +618,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
     gx: u32,
     gy: u32,
     gz: u32,
+    is_indirect_dispatch: bool,
 ) -> Option<AdmittedComputePsb<'a>> {
     if mode != crate::rt_control::DiagPsbUmaMode::ShadowArena {
         let Some(reason) = rec.eval_compute_psb_bitcast_skip_reason(mode) else {
@@ -403,6 +626,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 rec,
                 zero_unbound_params: Vec::new(),
                 use_shadow_safe_va_table: false,
+                pending_written: PendingShadowWrittenIntervals::default(),
             });
         };
         record_compute_psb_skip(obj, rec, reason, gx, gy, gz);
@@ -410,6 +634,21 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
     }
 
     let sa = obj.state.shadow_arena();
+    let has_indirect = !rec.compute_pso_mutating_indirect_va_descs.is_empty();
+    let va_query = has_indirect
+        .then(|| obj.state.virtual_allocation_query())
+        .flatten();
+    let memory_pinner = has_indirect.then(|| obj.state.memory_pinner()).flatten();
+    let indirect_ctx = has_indirect.then(|| IndirectVaDispatchCtx {
+        descs: &rec.compute_pso_mutating_indirect_va_descs,
+        gx,
+        gy,
+        gz,
+        workgroup_size: rec.compute_workgroup_size,
+        is_indirect_dispatch,
+        va_query: va_query.as_ref(),
+        memory_pinner: memory_pinner.as_deref(),
+    });
     let decision = diag_compute_psb_shadow_decision(
         rec.is_xbox,
         rec.compute_pso_uses_unguarded_psb_bitcast,
@@ -418,6 +657,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
         rec.compute_pso_mutating_unknown_root,
         rec.compute_pso_mutating_va_translated,
         &rec.compute_pso_mutating_root_const_va_pairs,
+        indirect_ctx,
         &rec.compute_root,
         sa.map(Arc::as_ref),
     );
@@ -435,19 +675,25 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 rec,
                 zero_unbound_params,
                 use_shadow_safe_va_table,
+                pending_written: PendingShadowWrittenIntervals::default(),
             })
         }
         DiagComputePsbDecision::AdmitShadow {
             mutating_refs,
+            written_slab_ranges,
             zero_unbound_params,
             use_shadow_safe_va_table,
         } => {
             rec.diag_psb_uma_admitted_in_list = true;
             crate::trace::record_diag_psb_uma_admitted();
             crate::trace::record_diag_shadow_admitted();
+            let mut bounded_host_ranges = Vec::new();
             if let Some(sa) = sa {
                 let record_per_list = obj.state.rt_control.diag_validate_enabled();
-                for (slab_id, orig_addr, bound_size) in mutating_refs {
+                for (slab_id, orig_addr, bound_size, is_bounded) in mutating_refs {
+                    if is_bounded {
+                        bounded_host_ranges.push((slab_id, orig_addr, bound_size));
+                    }
                     if let Some(sub) =
                         sa.record_and_resolve_mutating_subrange(slab_id, orig_addr, bound_size)
                         && record_per_list
@@ -460,6 +706,10 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 rec,
                 zero_unbound_params,
                 use_shadow_safe_va_table,
+                pending_written: PendingShadowWrittenIntervals {
+                    bounded_host_ranges,
+                    slab_ranges: written_slab_ranges,
+                },
             })
         }
         DiagComputePsbDecision::Skip(reason) => {
@@ -515,6 +765,24 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 crate::trace::trace_cmdlist_dispatch_rejected("no_compute_pipeline");
                 return None;
             }
+            let has_indirect_p2 = !rec.compute_pso_mutating_indirect_va_descs.is_empty();
+            let va_query_p2 = va_query.or_else(|| {
+                has_indirect_p2
+                    .then(|| obj.state.virtual_allocation_query())
+                    .flatten()
+            });
+            let memory_pinner_p2 = memory_pinner
+                .or_else(|| has_indirect_p2.then(|| obj.state.memory_pinner()).flatten());
+            let indirect_ctx_p2 = has_indirect_p2.then(|| IndirectVaDispatchCtx {
+                descs: &rec.compute_pso_mutating_indirect_va_descs,
+                gx,
+                gy,
+                gz,
+                workgroup_size: rec.compute_workgroup_size,
+                is_indirect_dispatch,
+                va_query: va_query_p2.as_ref(),
+                memory_pinner: memory_pinner_p2.as_deref(),
+            });
             // Phase 2: strictly single re-validation (never loops).
             match diag_compute_psb_shadow_decision(
                 rec.is_xbox,
@@ -524,6 +792,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 rec.compute_pso_mutating_unknown_root,
                 rec.compute_pso_mutating_va_translated,
                 &rec.compute_pso_mutating_root_const_va_pairs,
+                indirect_ctx_p2,
                 &rec.compute_root,
                 Some(sa.as_ref()),
             ) {
@@ -540,10 +809,12 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                         rec,
                         zero_unbound_params,
                         use_shadow_safe_va_table,
+                        pending_written: PendingShadowWrittenIntervals::default(),
                     })
                 }
                 DiagComputePsbDecision::AdmitShadow {
                     mutating_refs,
+                    written_slab_ranges,
                     zero_unbound_params,
                     use_shadow_safe_va_table,
                 } => {
@@ -551,7 +822,11 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                     crate::trace::record_diag_psb_uma_admitted();
                     crate::trace::record_diag_shadow_admitted();
                     let record_per_list = obj.state.rt_control.diag_validate_enabled();
-                    for (slab_id, orig_addr, bound_size) in mutating_refs {
+                    let mut bounded_host_ranges = Vec::new();
+                    for (slab_id, orig_addr, bound_size, is_bounded) in mutating_refs {
+                        if is_bounded {
+                            bounded_host_ranges.push((slab_id, orig_addr, bound_size));
+                        }
                         if let Some(sub) =
                             sa.record_and_resolve_mutating_subrange(slab_id, orig_addr, bound_size)
                             && record_per_list
@@ -563,6 +838,10 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                         rec,
                         zero_unbound_params,
                         use_shadow_safe_va_table,
+                        pending_written: PendingShadowWrittenIntervals {
+                            bounded_host_ranges,
+                            slab_ranges: written_slab_ranges,
+                        },
                     })
                 }
                 DiagComputePsbDecision::NeedsShadows(_) => {
@@ -1698,6 +1977,7 @@ impl Recording {
             self.compute_pso_mutating_unknown_root = true;
             self.compute_pso_mutating_va_translated = false;
             self.compute_pso_mutating_root_const_va_pairs = Arc::from([]);
+            self.compute_pso_mutating_indirect_va_descs = Arc::from([]);
             self.compute_root.pso_params = None;
         }
     }
@@ -1724,6 +2004,7 @@ impl Recording {
                 self.compute_pso_mutating_unknown_root = true;
                 self.compute_pso_mutating_va_translated = false;
                 self.compute_pso_mutating_root_const_va_pairs = Arc::from([]);
+                self.compute_pso_mutating_indirect_va_descs = Arc::from([]);
                 self.compute_root.pso_params = None;
             }
             PsoTraceStage::Vertex | PsoTraceStage::Pixel | PsoTraceStage::Mesh => {

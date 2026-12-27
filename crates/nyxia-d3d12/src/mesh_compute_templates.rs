@@ -825,6 +825,7 @@ impl ComputePipelineTemplate {
             cs_subgroup_size,
             meta: None,
             mutating_root_const_va_pairs: None,
+            mutating_indirect_va_descs: None,
             cache_hit: false,
             translate_us: 0,
         });
@@ -977,6 +978,16 @@ impl ComputePipelineTemplate {
     ) -> Option<Arc<[crate::pipeline::RootConstVaPair]>> {
         self.resolved()
             .and_then(|r| r.mutating_root_const_va_pairs.clone())
+    }
+
+    /// SPIR-V-proven mutating indirect-VA root-descriptor task buffers derived from the translated
+    /// compute module (`#1060`), when this template translated its own shader.
+    #[must_use]
+    pub(crate) fn resolved_mutating_indirect_va_descs(
+        &self,
+    ) -> Option<Arc<[crate::pipeline::IndirectVaRootDesc]>> {
+        self.resolved()
+            .and_then(|r| r.mutating_indirect_va_descs.clone())
     }
 
     /// BLAKE3 digest of the raw guest compute shader bytecode (or SPIR-V words for born-resolved

@@ -46,6 +46,12 @@ pub const MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES: u64 = 65_536;
 /// (`#1046`).
 pub const DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Defensive cap on coalesced GPU-written intervals retained per [`ShadowArenaEntry`] (`#1060`).
+///
+/// If ever exceeded, the two adjacent intervals with the smallest gap are merged so tracking
+/// memory stays O(1) bounded.
+pub const MAX_WRITTEN_INTERVALS: usize = 4096;
+
 /// One GPU-only (`MemoryClass::Device`) chunk backing part or all of a shadowed UMA slab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShadowChunk {
@@ -78,6 +84,11 @@ pub struct ShadowArenaEntry {
     pub chunks: Vec<ShadowChunk>,
     /// Total shadowed byte length (`sum(chunk.size)`).
     pub total_bytes: u64,
+    /// Sorted, disjoint, non-adjacent half-open slab-offset byte intervals `[start, end)` known to
+    /// have been written on the GPU shadow (`#1060`). Automatically starts empty on creation or
+    /// refresh so copy `src` redirection never reads stale creation-time zeros for CPU-written
+    /// suballocations sharing a coarse shadowed UMA slab.
+    written_intervals: Mutex<Vec<(u64, u64)>>,
 }
 
 /// Error returned when resolving a root descriptor against [`ShadowArenaOwner`].
@@ -143,6 +154,86 @@ impl ShadowArenaEntry {
                 .map(|c| (c.offset, c.size, c.shadow_bda))
                 .collect(),
         }
+    }
+
+    /// Record `[slab_offset, slab_offset + len)` (clamped to `[0, self.total_bytes]`) as
+    /// GPU-written in sorted, coalesced half-open interval form (`#1060`).
+    pub fn record_written_range(&self, slab_offset: u64, len: u64) {
+        if len == 0 || self.total_bytes == 0 {
+            return;
+        }
+        let start = slab_offset.min(self.total_bytes);
+        let end = slab_offset.saturating_add(len).min(self.total_bytes);
+        if start >= end {
+            return;
+        }
+        let mut intervals = self
+            .written_intervals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // First interval whose `e >= start` (adjacent intervals `e == start` coalesce).
+        let idx = intervals.partition_point(|&(_, e)| e < start);
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut merge_end = idx;
+        while merge_end < intervals.len() && intervals[merge_end].0 <= merged_end {
+            merged_start = merged_start.min(intervals[merge_end].0);
+            merged_end = merged_end.max(intervals[merge_end].1);
+            merge_end += 1;
+        }
+        intervals.splice(idx..merge_end, std::iter::once((merged_start, merged_end)));
+        while intervals.len() > MAX_WRITTEN_INTERVALS {
+            let mut best_i = 0usize;
+            let mut best_gap = u64::MAX;
+            for i in 0..(intervals.len() - 1) {
+                let gap = intervals[i + 1].0.saturating_sub(intervals[i].1);
+                if gap < best_gap {
+                    best_gap = gap;
+                    best_i = i;
+                }
+            }
+            intervals[best_i].1 = intervals[best_i + 1].1;
+            intervals.remove(best_i + 1);
+        }
+    }
+
+    /// Return the sorted, disjoint sub-intervals of `[start, end)` that overlap recorded
+    /// GPU-written intervals on this shadow entry (`#1060`).
+    #[must_use]
+    pub fn overlapping_written_intervals(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        if start >= end {
+            return Vec::new();
+        }
+        let intervals = self
+            .written_intervals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if intervals.is_empty() {
+            return Vec::new();
+        }
+        let idx = intervals.partition_point(|&(_, e)| e <= start);
+        let mut out = Vec::new();
+        for &(s, e) in &intervals[idx..] {
+            if s >= end {
+                break;
+            }
+            let ov_start = s.max(start);
+            let ov_end = e.min(end);
+            if ov_start < ov_end {
+                out.push((ov_start, ov_end));
+            }
+        }
+        out
+    }
+
+    /// Snapshot all currently recorded GPU-written intervals on this shadow entry.
+    #[cfg(test)]
+    #[must_use]
+    pub fn written_intervals_snapshot(&self) -> Vec<(u64, u64)> {
+        self.written_intervals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }
 
@@ -748,6 +839,7 @@ impl ShadowArenaCore {
             slab_host_bda,
             chunks,
             total_bytes: eff_size,
+            written_intervals: Mutex::new(Vec::new()),
         });
 
         let mut to_retire: Vec<(BufferId, u64)> = Vec::new();
@@ -894,7 +986,7 @@ pub(crate) fn emit_shadow_aware_buffer_copy(
             let mut seen_bufs: Vec<BufferId> = Vec::new();
             let mut barriers = Vec::new();
             for sub in &plan.copies {
-                if !seen_bufs.contains(&sub.src.buffer) {
+                if sub.src.buffer != copy.src.buffer && !seen_bufs.contains(&sub.src.buffer) {
                     seen_bufs.push(sub.src.buffer);
                     barriers.push(Barrier::buffer(
                         sub.src.buffer,
@@ -912,6 +1004,7 @@ pub(crate) fn emit_shadow_aware_buffer_copy(
         host.copy_buffer(cmd, sub)?;
     }
     if plan.dst_shadowed && copy.src.size > 0 {
+        sa.record_gpu_written_range(copy.dst_buffer, copy.dst_offset, copy.src.size);
         if host.features().global_barriers {
             let gb = crate::enhanced_barriers::adapt_global_barrier_for_kind(
                 GlobalBarrier::new(
@@ -1003,13 +1096,56 @@ impl ShadowArenaOwner {
         &self.core.buffer_addrs
     }
 
+    /// Query the verified non-zero host BDA of a live buffer on the paired host GPU (`#1060`).
+    #[inline]
+    pub(crate) fn host_buffer_address(&self, id: BufferId) -> Option<u64> {
+        self.core
+            .host
+            .buffer_address(id)
+            .ok()
+            .filter(|&bda| bda != 0)
+    }
+
+    /// Record `[slab_offset, slab_offset + len)` as GPU-written on the live shadow entry for
+    /// `slab_id` (`#1060`). No-op if `slab_id` is not currently shadowed or `len == 0`.
+    pub fn record_gpu_written_range(&self, slab_id: BufferId, slab_offset: u64, len: u64) {
+        if !self.has_any() || len == 0 {
+            return;
+        }
+        let Some(entry) = self.get(slab_id) else {
+            return;
+        };
+        entry.record_written_range(slab_offset, len);
+    }
+
+    /// Record `[orig_host_addr - entry.slab_host_bda, ... + len)` as GPU-written on the live
+    /// shadow entry for `slab_id` (`#1060`).
+    pub fn record_gpu_written_host_addr(&self, slab_id: BufferId, orig_host_addr: u64, len: u64) {
+        if !self.has_any() || len == 0 {
+            return;
+        }
+        let Some(entry) = self.get(slab_id) else {
+            return;
+        };
+        let Some(slab_offset) = orig_host_addr.checked_sub(entry.slab_host_bda) else {
+            return;
+        };
+        entry.record_written_range(slab_offset, len);
+    }
+
     /// Plan one or more host [`BufferCopy`] operations for copying `len` bytes from
-    /// `(src_id, src_off)` to `(dst_id, dst_off)`, splitting cleanly at both source and
-    /// destination shadow chunk boundaries whenever either side is shadowed (`#1054`).
+    /// `(src_id, src_off)` to `(dst_id, dst_off)`, splitting cleanly at source GPU-written
+    /// interval boundaries and shadow chunk boundaries (`#1054`, `#1060`).
     ///
-    /// - When `!self.has_any()` or neither `src_id` nor `dst_id` has a live shadow entry, returns
-    ///   the single original `BufferCopy` with `src_shadowed == false && dst_shadowed == false`.
-    /// - Zero-length copies (`len == 0`) pass through as the single original `BufferCopy`.
+    /// - Always redirects `dst` when `dst_id` is shadowed (preserving `#923` write isolation).
+    /// - When `src_id` is shadowed, intersects `[src_off, src_off + len)` against `src_id`'s
+    ///   recorded GPU-written intervals: overlapping sub-spans read from `src_id`'s shadow chunks
+    ///   (`src_shadowed = true`), while non-overlapping sub-spans read directly from live guest
+    ///   `src_id` so CPU-written per-frame suballocations sharing a coarse shadowed UMA slab never
+    ///   copy stale creation-time zeros (`#1060`).
+    /// - When `!self.has_any()`, `len == 0`, or `dst_id` is unshadowed and `src` has zero overlap
+    ///   with recorded GPU-written intervals, fast-path returns the single original `BufferCopy`
+    ///   with `src_shadowed == false && dst_shadowed == false`.
     /// - Fails closed with [`GpuError::OutOfRange`] if `offset + len` overflows or extends past a
     ///   shadowed slab's live shadow chunks.
     pub fn plan_shadow_aware_buffer_copies(
@@ -1047,21 +1183,64 @@ impl ShadowArenaOwner {
                 dst_shadowed: false,
             });
         }
-        if src_off.checked_add(len).is_none() || dst_off.checked_add(len).is_none() {
+        let src_end = src_off.checked_add(len).ok_or(GpuError::OutOfRange)?;
+        let dst_end = dst_off.checked_add(len).ok_or(GpuError::OutOfRange)?;
+        if let Some(entry) = src_shadow.as_deref()
+            && src_end > entry.total_bytes
+        {
             return Err(GpuError::OutOfRange);
+        }
+        if let Some(entry) = dst_shadow.as_deref()
+            && dst_end > entry.total_bytes
+        {
+            return Err(GpuError::OutOfRange);
+        }
+        let src_written_overlaps = match src_shadow.as_deref() {
+            Some(entry) => entry.overlapping_written_intervals(src_off, src_end),
+            None => Vec::new(),
+        };
+        if dst_shadow.is_none() && src_written_overlaps.is_empty() {
+            return Ok(ShadowAwareBufferCopyPlan {
+                copies: vec![orig],
+                src_shadowed: false,
+                dst_shadowed: false,
+            });
         }
         let mut copies = Vec::new();
         let mut copied = 0u64;
+        let mut overlap_idx = 0usize;
+        let mut any_src_shadowed = false;
         while copied < len {
             let rem = len - copied;
             let cur_src_off = src_off + copied;
             let cur_dst_off = dst_off + copied;
-            let (eff_src_id, eff_src_off, src_avail) = match src_shadow.as_deref() {
-                Some(entry) => {
-                    resolve_shadow_chunk_span(entry, cur_src_off).ok_or(GpuError::OutOfRange)?
-                }
-                None => (src_id, cur_src_off, rem),
-            };
+            while overlap_idx < src_written_overlaps.len()
+                && src_written_overlaps[overlap_idx].1 <= cur_src_off
+            {
+                overlap_idx += 1;
+            }
+            let (eff_src_id, eff_src_off, src_avail, this_src_shadowed) =
+                if let Some(&(ov_start, ov_end)) = src_written_overlaps.get(overlap_idx) {
+                    if cur_src_off < ov_start {
+                        (src_id, cur_src_off, rem.min(ov_start - cur_src_off), false)
+                    } else {
+                        let entry = src_shadow
+                            .as_deref()
+                            .expect("src_written_overlaps requires src_shadow");
+                        let (chunk_buf, off_in_chunk, chunk_avail) =
+                            resolve_shadow_chunk_span(entry, cur_src_off)
+                                .ok_or(GpuError::OutOfRange)?;
+                        let ov_rem = ov_end - cur_src_off;
+                        (
+                            chunk_buf,
+                            off_in_chunk,
+                            rem.min(ov_rem).min(chunk_avail),
+                            true,
+                        )
+                    }
+                } else {
+                    (src_id, cur_src_off, rem, false)
+                };
             let (eff_dst_id, eff_dst_off, dst_avail) = match dst_shadow.as_deref() {
                 Some(entry) => {
                     resolve_shadow_chunk_span(entry, cur_dst_off).ok_or(GpuError::OutOfRange)?
@@ -1072,6 +1251,9 @@ impl ShadowArenaOwner {
             if span == 0 {
                 return Err(GpuError::OutOfRange);
             }
+            if this_src_shadowed {
+                any_src_shadowed = true;
+            }
             copies.push(BufferCopy::new(
                 BufferRange::new(eff_src_id, eff_src_off, span),
                 eff_dst_id,
@@ -1081,7 +1263,7 @@ impl ShadowArenaOwner {
         }
         Ok(ShadowAwareBufferCopyPlan {
             copies,
-            src_shadowed: src_shadow.is_some(),
+            src_shadowed: any_src_shadowed,
             dst_shadowed: dst_shadow.is_some(),
         })
     }
