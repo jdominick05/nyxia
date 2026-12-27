@@ -16,8 +16,9 @@ pub(crate) use self::fs::{
 };
 pub(crate) use self::memory::PhysicalMapTargetOutcome;
 pub use self::memory::{
-    BackingAlias, PhysicalPageMappingOp, PhysicalPageMappingOutcome, VirtualAllocationInfo,
-    VirtualRangePin,
+    BackingAlias, GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestGpuHeapAllocator,
+    PhysicalPageMappingOp, PhysicalPageMappingOutcome, VirtualAllocationInfo,
+    VirtualAllocationOrigin, VirtualRangePin,
 };
 pub(crate) use self::threads::WorkerContextGuard;
 #[cfg(test)]
@@ -31,7 +32,7 @@ use std::collections::HashMap;
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use nyxia_os::{
     AddressWaitTable, HostClock, HostMemory, HostMutex, HostThread, RingBufferAudio, VirtualInput,
@@ -304,6 +305,7 @@ pub struct KernelContext {
     audio: Arc<RingBufferAudio>,
     handles: HandleTable,
     virtual_memory: Arc<RwLock<VirtualMemoryState>>,
+    gpu_heap_allocator: OnceLock<Arc<dyn GuestGpuHeapAllocator>>,
     modules: ModuleManager,
     tls: TlsManager,
     heap: HeapManager,
@@ -782,6 +784,7 @@ impl KernelContext {
             audio,
             handles: HandleTable::new(),
             virtual_memory: Arc::new(RwLock::new(VirtualMemoryState::default())),
+            gpu_heap_allocator: OnceLock::new(),
             modules,
             tls: TlsManager::default(),
             heap: HeapManager::new(),
@@ -1108,16 +1111,24 @@ impl Drop for KernelContext {
         self.notify_shutdown_listeners();
         // SAFETY: `KernelContext` owns all loaded module images; detach remaining DLLs on teardown.
         unsafe { self.modules.detach_all() };
-        let reservations = {
+        let (reservations, external_retires) = {
             let mut guard = self
                 .virtual_memory
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.allocations.clear();
-            std::mem::take(&mut guard.reservations)
+            let mut external = Vec::new();
+            for (_, mut alloc) in std::mem::take(&mut guard.allocations) {
+                if let Some(pair) = alloc.take_external_gpu_heap() {
+                    external.push(pair);
+                }
+            }
+            (std::mem::take(&mut guard.reservations), external)
         };
         for (_, reservation) in reservations {
             let _ = self.memory.free(reservation.region);
+        }
+        for (alloc, allocator) in external_retires {
+            allocator.retire(alloc);
         }
     }
 }
@@ -1133,3 +1144,7 @@ mod guest_allocation_runs_tests;
 #[cfg(test)]
 #[path = "tests/stack_floor_tests.rs"]
 mod stack_floor_tests;
+
+#[cfg(test)]
+#[path = "tests/external_gpu_heap_tests.rs"]
+mod external_gpu_heap_tests;

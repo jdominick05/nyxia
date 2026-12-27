@@ -294,6 +294,8 @@ fn kernel_multi_run_query_protect_pin_and_placeholder_lifecycle() {
             committed: false,
             protection: PAGE_NOACCESS,
             is_physical: false,
+            is_gpu_coherent: false,
+            origin: crate::kernel::VirtualAllocationOrigin::VirtualAlloc,
         })
     );
     assert!(kernel.query_virtual_allocation(base + alloc_size).is_none());
@@ -381,6 +383,8 @@ fn kernel_multi_run_query_protect_pin_and_placeholder_lifecycle() {
             committed: true,
             protection: PAGE_READONLY,
             is_physical: false,
+            is_gpu_coherent: false,
+            origin: crate::kernel::VirtualAllocationOrigin::VirtualAlloc,
         })
     );
 
@@ -493,6 +497,8 @@ fn kernel_multi_run_query_protect_pin_and_placeholder_lifecycle() {
             committed: false,
             protection: PAGE_NOACCESS,
             is_physical: false,
+            is_gpu_coherent: false,
+            origin: crate::kernel::VirtualAllocationOrigin::XMemVirtualAlloc,
         })
     );
     assert!(kernel.virtual_free(ph, 0, MEM_RELEASE));

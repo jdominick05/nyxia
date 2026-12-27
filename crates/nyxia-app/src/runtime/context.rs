@@ -304,6 +304,12 @@ impl HostGpu for TrackedPresenterHost {
     ) -> gantry_host_api::GpuResult<gantry_host_api::resource::GpuAddress> {
         self.inner.buffer_address(buffer)
     }
+    fn buffer_host_ptr(
+        &self,
+        buffer: gantry_host_api::BufferId,
+    ) -> gantry_host_api::GpuResult<*mut u8> {
+        self.inner.buffer_host_ptr(buffer)
+    }
     fn map_buffer(
         &self,
         buffer: gantry_host_api::BufferId,

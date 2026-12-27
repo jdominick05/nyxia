@@ -16,8 +16,105 @@ use super::helpers::{
     win32_to_memory_protection,
 };
 use super::state::{PinnedRange, VirtualAllocationInfo, VirtualRangePin};
+use super::types::{
+    ExternalGpuHeapBacking, GUEST_VA_LIMIT_40BIT, GuestGpuHeapAllocator, HostBackingKind,
+    VirtualAllocationOrigin,
+};
 
 impl KernelContext {
+    /// Install an optional external GPU-coherent heap allocator (for example, ReBAR slabs)
+    /// used by [`Self::virtual_alloc_graphics`]. May only be set once per context.
+    ///
+    /// Returns `true` if installed, or `false` if an allocator was already set.
+    pub fn set_gpu_heap_allocator(&self, allocator: Arc<dyn GuestGpuHeapAllocator>) -> bool {
+        self.gpu_heap_allocator.set(allocator).is_ok()
+    }
+
+    /// Return the installed external GPU-coherent heap allocator, if any.
+    #[must_use]
+    pub fn gpu_heap_allocator(&self) -> Option<&Arc<dyn GuestGpuHeapAllocator>> {
+        self.gpu_heap_allocator.get()
+    }
+
+    /// Attempt to satisfy a `MEM_GRAPHICS` virtual allocation from the installed
+    /// [`GuestGpuHeapAllocator`].
+    ///
+    /// Only activates when `requested_addr == 0`, an allocator is installed, and the returned
+    /// slab fits strictly within the 40-bit guest VA ceiling (`base + size <= 1 << 40`), is
+    /// 64 KiB-aligned, covers the aligned request size, and does not overlap any existing
+    /// allocation. Invalid or over-ceiling slabs are retired immediately and `None` is returned
+    /// so the caller can fall back cleanly to OS virtual memory.
+    pub fn virtual_alloc_graphics(
+        &self,
+        requested_addr: usize,
+        size: usize,
+        allocation_type: u32,
+        protect: u32,
+    ) -> Option<usize> {
+        if requested_addr != 0 || size == 0 {
+            return None;
+        }
+        let _ = win32_to_memory_protection(protect)?;
+        let wants_reserve = (allocation_type & MEM_RESERVE) != 0;
+        let wants_commit = (allocation_type & MEM_COMMIT) != 0;
+        if !wants_reserve && !wants_commit {
+            return None;
+        }
+        let allocator = self.gpu_heap_allocator.get()?;
+        let aligned_size = align_up_usize(size, ALLOCATION_GRANULARITY)?;
+        let alloc = allocator.try_alloc(aligned_size, ALLOCATION_GRANULARITY)?;
+        let page_size = self.memory.page_size();
+        let valid_end = alloc.base.checked_add(alloc.size);
+        let fits_40bit = valid_end.is_some_and(|end| (end as u64) <= GUEST_VA_LIMIT_40BIT);
+        if alloc.base == 0
+            || alloc.size < aligned_size
+            || !alloc.base.is_multiple_of(ALLOCATION_GRANULARITY)
+            || !alloc.size.is_multiple_of(page_size)
+            || !fits_40bit
+        {
+            allocator.retire(alloc);
+            return None;
+        }
+        let end = valid_end.unwrap_or(0);
+        let page_count = alloc.size / page_size;
+        let piece = GuestAllocation {
+            region: VirtualRegion::from_raw(alloc.base, alloc.size, false),
+            reservation_base: alloc.base,
+            is_placeholder: false,
+            was_placeholder: false,
+            is_physical: false,
+            is_gpu_coherent: true,
+            origin: VirtualAllocationOrigin::XMemGraphics,
+            backing_kind: HostBackingKind::ExternalGpuHeap(ExternalGpuHeapBacking::new(
+                alloc,
+                Arc::clone(allocator),
+            )),
+            xmem_flags: 0,
+            page_count,
+            runs: GuestAllocation::new_runs(
+                page_count,
+                PageState {
+                    committed: true,
+                    protection: protect,
+                },
+            ),
+            physical_runs: BTreeMap::new(),
+            page_size,
+        };
+        let mut guard = self
+            .virtual_memory
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.has_overlapping_allocation(alloc.base, end) {
+            drop(guard);
+            // Dropping `piece` retires `alloc` outside the lock via `ExternalGpuHeapBacking::drop`.
+            return None;
+        }
+        guard.allocations.insert(alloc.base, piece);
+        set_last_error(ERROR_SUCCESS);
+        Some(alloc.base)
+    }
+
     /// Guest `VirtualAlloc` implementation backed by [`nyxia_os::HostMemory`].
     ///
     /// Returns the base virtual address on success, or `0` on failure.
@@ -27,6 +124,26 @@ impl KernelContext {
         size: usize,
         alloc_type: u32,
         win32_protect: u32,
+    ) -> usize {
+        self.virtual_alloc_with_origin(
+            addr,
+            size,
+            alloc_type,
+            win32_protect,
+            VirtualAllocationOrigin::VirtualAlloc,
+        )
+    }
+
+    /// Guest `VirtualAlloc` implementation tagging newly created reservations with `origin`.
+    ///
+    /// Returns the base virtual address on success, or `0` on failure.
+    pub fn virtual_alloc_with_origin(
+        &self,
+        addr: usize,
+        size: usize,
+        alloc_type: u32,
+        win32_protect: u32,
+        origin: VirtualAllocationOrigin,
     ) -> usize {
         if size == 0 {
             set_last_error(ERROR_INVALID_PARAMETER);
@@ -74,6 +191,9 @@ impl KernelContext {
                 is_placeholder: false,
                 was_placeholder: false,
                 is_physical: false,
+                is_gpu_coherent: false,
+                origin,
+                backing_kind: HostBackingKind::OsVirtual,
                 xmem_flags: 0,
                 page_count,
                 runs: GuestAllocation::new_runs(page_count, PageState::UNCOMMITTED),
@@ -123,7 +243,14 @@ impl KernelContext {
             .virtual_memory
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let (target_base, reservation_base, page_start, page_end, is_placeholder) = {
+        let (
+            target_base,
+            reservation_base,
+            page_start,
+            page_end,
+            is_placeholder,
+            is_external_gpu_heap,
+        ) = {
             let Some(alloc) = guard.find_containing(addr, size) else {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return 0;
@@ -143,6 +270,7 @@ impl KernelContext {
                 page_start,
                 page_end,
                 alloc.is_placeholder,
+                alloc.is_external_gpu_heap(),
             )
         };
         if is_placeholder {
@@ -157,6 +285,24 @@ impl KernelContext {
         {
             set_last_error(ERROR_INVALID_ADDRESS);
             return 0;
+        }
+        if is_external_gpu_heap {
+            // External GPU-coherent slabs stay mapped and committed; never call OS VirtualAlloc.
+            let Some(alloc) = guard.allocations.get_mut(&target_base) else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return 0;
+            };
+            let first_idx = page_start / alloc.page_size;
+            let last_idx = page_end / alloc.page_size;
+            alloc.set_range_state(
+                first_idx..last_idx,
+                PageState {
+                    committed: true,
+                    protection: win32_protect,
+                },
+            );
+            set_last_error(ERROR_SUCCESS);
+            return target_base + page_start;
         }
         let Some(host_region) = guard.host_region_for(reservation_base) else {
             set_last_error(ERROR_INVALID_ADDRESS);
@@ -277,6 +423,9 @@ impl KernelContext {
             is_placeholder: false,
             was_placeholder: false,
             is_physical: true,
+            is_gpu_coherent: false,
+            origin: VirtualAllocationOrigin::MemPhysical,
+            backing_kind: HostBackingKind::PhysicalPlaceholder,
             xmem_flags,
             page_count,
             runs: GuestAllocation::new_runs(page_count, PageState::UNCOMMITTED),
@@ -373,6 +522,9 @@ impl KernelContext {
         alloc.is_placeholder = false;
         alloc.was_placeholder = true;
         alloc.is_physical = is_physical;
+        if is_physical {
+            alloc.origin = VirtualAllocationOrigin::MemPhysical;
+        }
         alloc.xmem_flags = xmem_flags;
         set_last_error(ERROR_SUCCESS);
         addr
@@ -426,6 +578,8 @@ impl KernelContext {
             committed: state.committed,
             protection: state.protection,
             is_physical: alloc.is_physical,
+            is_gpu_coherent: alloc.is_gpu_coherent,
+            origin: alloc.origin,
         })
     }
 
@@ -535,7 +689,14 @@ impl KernelContext {
             .virtual_memory
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let (target_base, reservation_base, page_start, page_end, is_placeholder) = {
+        let (
+            target_base,
+            reservation_base,
+            page_start,
+            page_end,
+            is_placeholder,
+            is_external_gpu_heap,
+        ) = {
             let Some(alloc) = guard.find_containing(addr, size) else {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return Err(HleError::InvalidArgument(
@@ -556,6 +717,7 @@ impl KernelContext {
                 page_start,
                 page_end,
                 alloc.is_placeholder,
+                alloc.is_external_gpu_heap(),
             )
         };
         if is_placeholder {
@@ -580,15 +742,17 @@ impl KernelContext {
                 "cannot revoke writability on a writable-pinned guest allocation".into(),
             ));
         }
-        let Some(host_region) = guard.host_region_for(reservation_base) else {
-            set_last_error(ERROR_INVALID_ADDRESS);
-            return Err(HleError::InvalidArgument(
-                "host reservation missing for guest allocation".into(),
-            ));
-        };
-        let host_offset = (target_base - reservation_base) + page_start;
-        self.memory
-            .protect(&host_region, host_offset, page_end - page_start, prot)?;
+        if !is_external_gpu_heap {
+            let Some(host_region) = guard.host_region_for(reservation_base) else {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                return Err(HleError::InvalidArgument(
+                    "host reservation missing for guest allocation".into(),
+                ));
+            };
+            let host_offset = (target_base - reservation_base) + page_start;
+            self.memory
+                .protect(&host_region, host_offset, page_end - page_start, prot)?;
+        }
         let Some(alloc) = guard.allocations.get_mut(&target_base) else {
             set_last_error(ERROR_INVALID_ADDRESS);
             return Err(HleError::InvalidArgument(
@@ -615,16 +779,23 @@ impl KernelContext {
                 set_last_error(ERROR_INVALID_PARAMETER);
                 return false;
             }
-            let Some((alloc_base, alloc_size, reservation_base, is_physical, needs_decommit)) =
-                guard.allocations.get(&addr).map(|a| {
-                    (
-                        a.region.base(),
-                        a.region.size(),
-                        a.reservation_base,
-                        a.is_physical,
-                        a.has_committed_pages(),
-                    )
-                })
+            let Some((
+                alloc_base,
+                alloc_size,
+                reservation_base,
+                is_physical,
+                is_external_gpu_heap,
+                needs_decommit,
+            )) = guard.allocations.get(&addr).map(|a| {
+                (
+                    a.region.base(),
+                    a.region.size(),
+                    a.reservation_base,
+                    a.is_physical,
+                    a.is_external_gpu_heap(),
+                    a.has_committed_pages(),
+                )
+            })
             else {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
@@ -633,6 +804,23 @@ impl KernelContext {
             if guard.has_overlapping_pin(alloc_base, alloc_end) {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
+            }
+            if is_external_gpu_heap {
+                let Some(mut alloc) = guard.allocations.remove(&addr) else {
+                    set_last_error(ERROR_INVALID_ADDRESS);
+                    return false;
+                };
+                let external_retire = alloc.take_external_gpu_heap();
+                guard
+                    .page_mapping_aliases
+                    .clear_range(alloc_base as u64, alloc_end as u64);
+                self.purge_sync_primitives_in_range(alloc_base, alloc_end);
+                drop(guard);
+                if let Some((gpu_alloc, gpu_allocator)) = external_retire {
+                    gpu_allocator.retire(gpu_alloc);
+                }
+                set_last_error(ERROR_SUCCESS);
+                return true;
             }
             let is_last_piece = guard
                 .reservations
@@ -849,20 +1037,27 @@ impl KernelContext {
                 set_last_error(ERROR_INVALID_PARAMETER);
                 return false;
             }
-            let Some((base, reservation_base, page_start, page_end, is_placeholder)) =
-                guard.find_containing(addr, size).and_then(|alloc| {
-                    let base = alloc.region.base();
-                    let page_start = align_down_usize(addr - base, alloc.page_size);
-                    let page_end = align_up_usize((addr - base) + size, alloc.page_size)
-                        .filter(|&e| e <= alloc.region.size())?;
-                    Some((
-                        base,
-                        alloc.reservation_base,
-                        page_start,
-                        page_end,
-                        alloc.is_placeholder,
-                    ))
-                })
+            let Some((
+                base,
+                reservation_base,
+                page_start,
+                page_end,
+                is_placeholder,
+                is_external_gpu_heap,
+            )) = guard.find_containing(addr, size).and_then(|alloc| {
+                let base = alloc.region.base();
+                let page_start = align_down_usize(addr - base, alloc.page_size);
+                let page_end = align_up_usize((addr - base) + size, alloc.page_size)
+                    .filter(|&e| e <= alloc.region.size())?;
+                Some((
+                    base,
+                    alloc.reservation_base,
+                    page_start,
+                    page_end,
+                    alloc.is_placeholder,
+                    alloc.is_external_gpu_heap(),
+                ))
+            })
             else {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
@@ -874,6 +1069,11 @@ impl KernelContext {
             if guard.has_overlapping_pin(base + page_start, base + page_end) {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
+            }
+            if is_external_gpu_heap {
+                // Keep external GPU-coherent slabs mapped until `MEM_RELEASE`; never call OS decommit.
+                set_last_error(ERROR_SUCCESS);
+                return true;
             }
             let (first_idx, last_idx) = {
                 let Some(alloc) = guard.allocations.get(&base) else {

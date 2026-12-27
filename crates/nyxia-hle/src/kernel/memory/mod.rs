@@ -5,6 +5,7 @@ mod backing;
 mod helpers;
 mod physical_ops;
 mod state;
+mod types;
 mod virtual_ops;
 
 #[cfg(test)]
@@ -21,3 +22,6 @@ pub(super) use self::helpers::is_readable_win32_protection;
 pub(super) use self::state::PinnedRange;
 pub(super) use self::state::VirtualMemoryState;
 pub use self::state::{VirtualAllocationInfo, VirtualRangePin};
+pub use self::types::{
+    GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestGpuHeapAllocator, VirtualAllocationOrigin,
+};

@@ -117,6 +117,7 @@ const fn memory_class_label(class: MemoryClass) -> &'static str {
         MemoryClass::Device => "Device",
         MemoryClass::Upload => "Upload",
         MemoryClass::Readback => "Readback",
+        MemoryClass::DeviceHostCoherent => "DeviceHostCoherent",
     }
 }
 

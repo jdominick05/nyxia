@@ -885,6 +885,7 @@ where
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .gpu_initialized = true;
+    let raw_host_for_rebar = Arc::clone(&raw_host);
     let session_host = Arc::new(SessionHostGpu::new(raw_host));
     // Populate shared cache savers BEFORE publishing `session_host_slot` so any `stop()` that
     // observes the host also observes both savers and the feedback callback.
@@ -988,6 +989,15 @@ where
 
     let memory: Arc<dyn HostMemory> = Arc::from(default_memory());
     let clock: Arc<dyn HostClock> = Arc::from(default_clock());
+    struct RebarStatsLogGuard(Option<Arc<super::rebar::RebarGpuHeapAllocator>>);
+    impl Drop for RebarStatsLogGuard {
+        fn drop(&mut self) {
+            if let Some(alloc) = &self.0 {
+                eprintln!("{}", alloc.format_stats());
+            }
+        }
+    }
+    let mut rebar_stats_guard = RebarStatsLogGuard(None);
     let kernel = match save_slot_paths.as_ref() {
         Some(slot) => {
             push_log(
@@ -1014,6 +1024,7 @@ where
         }
     };
     *kernel_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&kernel));
+    rebar_stats_guard.0 = super::rebar::maybe_install_rebar_allocator(&raw_host_for_rebar, &kernel);
     struct KernelFaultSnapshotGuard {
         kernel: Weak<KernelContext>,
         slot: Arc<Mutex<Option<Weak<KernelContext>>>>,
