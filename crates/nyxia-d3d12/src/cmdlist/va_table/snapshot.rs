@@ -602,33 +602,104 @@ pub fn build_va_table_snapshot_with_overrides(
                 if shadow_bda == 0 || chunk_len == 0 || chunk_off >= *size {
                     continue;
                 }
-                let Some(guest_start) = base.checked_add(chunk_off) else {
-                    continue;
-                };
-                let mut eff_len = chunk_len.min(*size - chunk_off);
-                let max_guest = u64::MAX - guest_start;
-                let max_host = u64::MAX - shadow_bda;
-                eff_len = eff_len.min(max_guest).min(max_host);
-                if eff_len == 0 {
+                let eff_chunk_end = chunk_off.saturating_add(chunk_len).min(*size);
+                if chunk_off >= eff_chunk_end {
                     continue;
                 }
-                eff_total = eff_total.saturating_add(eff_len);
-                let chunk_flags = if multi_chunk {
+                eff_total = eff_total.saturating_add(eff_chunk_end - chunk_off);
+                let base_chunk_flags = if multi_chunk {
                     flags | VA_ENTRY_FLAG_CHUNK_SPLIT
                 } else {
                     flags
                 };
-                // Mix `chunk_idx` into `coalesce_key` so separate shadow `VkBuffer` chunks can
-                // never merge into a single interval even if their BDAs happen to be adjacent.
-                let coalesce_key = seq.wrapping_add(((chunk_idx as u64) + 1).rotate_left(40));
-                backing_weighted.push(WeightedInterval {
-                    priority: *seq,
-                    start: guest_start,
-                    end: guest_start + eff_len,
-                    host_bda_start: shadow_bda,
-                    flags: chunk_flags,
-                    coalesce_key,
-                });
+                // Partition `[chunk_off, eff_chunk_end)` by `ov.shadow_ranges` (`#1066`):
+                // - `Owner::Guest` sub-intervals -> live guest slab BDA with
+                //   `VA_ENTRY_FLAG_WRITE_PROTECTED` set so coherent CPU writes (e.g.
+                //   `InstanceDesc[]`, constants) remain immediately readable via `F_va` while
+                //   unverified stray writes fail closed to `sink_sentinel`.
+                // - `Owner::Shadow` sub-intervals -> `S_shadow` chunk BDA with
+                //   `VA_ENTRY_FLAG_WRITE_PROTECTED` cleared (writable & coherent).
+                let sr_start_idx = ov.shadow_ranges.partition_point(|&(_, e)| e <= chunk_off);
+                let mut cursor = chunk_off;
+                let emit_sub = |sub_start: u64,
+                                sub_end: u64,
+                                is_shadow: bool,
+                                out: &mut Vec<WeightedInterval>| {
+                    if sub_start >= sub_end {
+                        return;
+                    }
+                    let Some(guest_start) = base.checked_add(sub_start) else {
+                        return;
+                    };
+                    let host_bda = if is_shadow {
+                        let Some(bda) = shadow_bda.checked_add(sub_start - chunk_off) else {
+                            return;
+                        };
+                        bda
+                    } else {
+                        if ov.slab_host_bda == 0 {
+                            return;
+                        }
+                        let Some(bda) = ov.slab_host_bda.checked_add(sub_start) else {
+                            return;
+                        };
+                        bda
+                    };
+                    let mut eff_len = sub_end - sub_start;
+                    let max_guest = u64::MAX - guest_start;
+                    let max_host = u64::MAX - host_bda;
+                    eff_len = eff_len.min(max_guest).min(max_host);
+                    if eff_len == 0 {
+                        return;
+                    }
+                    let sub_flags = if is_shadow {
+                        base_chunk_flags
+                    } else {
+                        base_chunk_flags | VA_ENTRY_FLAG_WRITE_PROTECTED
+                    };
+                    // Mix `chunk_idx` and owner tag into `coalesce_key` so separate shadow
+                    // chunks and `Guest` vs `Shadow` pieces never coalesce together.
+                    let owner_salt = if is_shadow {
+                        0x2222_0000_0000_0000u64
+                    } else {
+                        0x1111_0000_0000_0000u64
+                    };
+                    let coalesce_key =
+                        seq.wrapping_add(((chunk_idx as u64) + 1).rotate_left(40)) ^ owner_salt;
+                    out.push(WeightedInterval {
+                        priority: *seq,
+                        start: guest_start,
+                        end: guest_start + eff_len,
+                        host_bda_start: host_bda,
+                        flags: sub_flags,
+                        coalesce_key,
+                    });
+                };
+                for &(sr_start, sr_end) in &ov.shadow_ranges[sr_start_idx..] {
+                    if sr_start >= eff_chunk_end {
+                        break;
+                    }
+                    if sr_start > cursor {
+                        emit_sub(
+                            cursor,
+                            sr_start.min(eff_chunk_end),
+                            false,
+                            &mut backing_weighted,
+                        );
+                    }
+                    let sh_start = cursor.max(sr_start);
+                    let sh_end = eff_chunk_end.min(sr_end);
+                    if sh_start < sh_end {
+                        emit_sub(sh_start, sh_end, true, &mut backing_weighted);
+                        cursor = sh_end;
+                    }
+                    if cursor >= eff_chunk_end {
+                        break;
+                    }
+                }
+                if cursor < eff_chunk_end {
+                    emit_sub(cursor, eff_chunk_end, false, &mut backing_weighted);
+                }
             }
             if chunk_cap_bytes > 0 && eff_total > chunk_cap_bytes {
                 entries_exceeding_max_buffer_bytes += 1;

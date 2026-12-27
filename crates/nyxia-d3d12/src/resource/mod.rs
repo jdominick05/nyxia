@@ -206,6 +206,9 @@ pub struct ResourceInner {
     /// Set when resource creation fails COM `QueryInterface` before returning the object to the
     /// caller, allowing unexposed resources to destroy immediately without entering the reaper.
     skip_deferred_reap: AtomicBool,
+    /// Optional weak reference to the owning device's [`crate::cmdlist::ShadowArenaOwner`] so
+    /// explicit CPU writes invalidate overlapping `Shadow` ranges back to `Guest` (`#1066`).
+    shadow_arena: Option<Weak<crate::cmdlist::ShadowArenaOwner>>,
 }
 
 pub(super) fn estimate_d3d12_texture_bytes(desc: &D3D12_RESOURCE_DESC, format: Format) -> u64 {
@@ -290,6 +293,32 @@ impl ResourceInner {
                 .is_some_and(|allocation| allocation.imported)
     }
 
+    #[inline]
+    fn notify_shadow_cpu_write(
+        &self,
+        buf_id: BufferId,
+        host_offset: u64,
+        len: u64,
+        guest_offset: Option<u64>,
+    ) {
+        if len == 0 {
+            return;
+        }
+        let Some(sa) = self.shadow_arena.as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        if !sa.has_any() {
+            return;
+        }
+        let _ = sa.invalidate_cpu_range(buf_id, host_offset, len);
+        if let Some(g_off) = guest_offset
+            && self.gpu_address != 0
+            && let Some(g_va) = self.gpu_address.checked_add(g_off)
+        {
+            let _ = sa.invalidate_cpu_va_range(g_va, len);
+        }
+    }
+
     fn flush_slice(&self, buf_id: BufferId, dst_offset: usize, data: &[u8]) -> GpuResult<u64> {
         let len = data.len();
         if len == 0 {
@@ -301,6 +330,12 @@ impl ResourceInner {
         let write_res = mapped.write(0, data);
         self.host.unmap_buffer(mapped);
         write_res?;
+        self.notify_shadow_cpu_write(
+            buf_id,
+            dst_offset as u64,
+            len as u64,
+            Some(dst_offset as u64),
+        );
         Ok(len as u64)
     }
 
@@ -319,6 +354,8 @@ impl ResourceInner {
         let write_res = mapped.write(0, data);
         self.host.unmap_buffer(mapped);
         write_res?;
+        let guest_off = offset.checked_sub(self.host_buffer_offset);
+        self.notify_shadow_cpu_write(buf_id, offset, data.len() as u64, guest_off);
         let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(shadow) = guard.as_mut()
             && shadow.map_count > 0
@@ -922,6 +959,19 @@ impl ResourceInner {
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                         count.checked_sub(1)
                     });
+            // Honor `pWrittenRange` on coherent zero-copy imported buffers (`#1066`):
+            // `None` invalidates `[0, desc.width)`, `End <= Begin` skips invalidation.
+            let size = usize::try_from(self.desc.width).unwrap_or(usize::MAX);
+            if let Some(span) = normalize_written_range(written_range, size) {
+                let start_u64 = span.start as u64;
+                let len_u64 = (span.end - span.start) as u64;
+                if let Some(host_off) = self.host_buffer_offset.checked_add(start_u64) {
+                    self.notify_shadow_cpu_write(buf_id, host_off, len_u64, Some(start_u64));
+                }
+            }
+            if let Some(sa) = self.shadow_arena.as_ref().and_then(Weak::upgrade) {
+                sa.advance_reconcile_epoch();
+            }
             return;
         }
         if let Some(sync) = self.guest_va_sync.as_ref() {
@@ -931,6 +981,16 @@ impl ResourceInner {
                         count.checked_sub(1)
                     });
             sync.record_dirty_upload();
+            if let Some(span) = normalize_written_range(written_range, sync.size) {
+                let start_u64 = span.start as u64;
+                let len_u64 = (span.end - span.start) as u64;
+                if let Some(host_off) = self.host_buffer_offset.checked_add(start_u64) {
+                    self.notify_shadow_cpu_write(buf_id, host_off, len_u64, Some(start_u64));
+                }
+            }
+            if let Some(sa) = self.shadow_arena.as_ref().and_then(Weak::upgrade) {
+                sa.advance_reconcile_epoch();
+            }
             let started = Instant::now();
             if let Ok(outcome) = self.flush_upload_detailed()
                 && (outcome.buffers > 0 || outcome.skipped_clean > 0)

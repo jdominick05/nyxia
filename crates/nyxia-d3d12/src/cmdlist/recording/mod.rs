@@ -101,6 +101,9 @@ pub(crate) enum ReplayOp {
         shadow_safe: bool,
     },
     SetRootDescriptor(RootDescriptor),
+    /// Mutating/UAV root descriptor (always promotes `[slab_off, slab_off + size)` to `S_shadow`
+    /// on replay when its slab is shadowed, even after shadow refresh or CPU invalidation, `#1066`).
+    SetMutatingRootDescriptor(RootDescriptor),
     SetDescriptorTable {
         parameter: u32,
         ranges: Vec<DescriptorRange>,
@@ -153,6 +156,7 @@ impl ReplayOp {
                 "SetRootConstants"
             }
             ReplayOp::SetRootDescriptor(_) => "SetRootDescriptor",
+            ReplayOp::SetMutatingRootDescriptor(_) => "SetMutatingRootDescriptor",
             ReplayOp::SetDescriptorTable { .. } => "SetDescriptorTable",
             ReplayOp::SetViewports(_) => "RSSetViewports",
             ReplayOp::SetScissors(_) => "RSSetScissorRects",
@@ -223,7 +227,9 @@ impl ReplayOp {
                 host.set_root_constants(cmd, RootConstants::new(*parameter, data))
             }
             ReplayOp::SetVaTableRootConstants { .. } => Err(GpuError::InvalidHandle),
-            ReplayOp::SetRootDescriptor(desc) => host.set_root_descriptor(cmd, *desc),
+            ReplayOp::SetRootDescriptor(desc) | ReplayOp::SetMutatingRootDescriptor(desc) => {
+                host.set_root_descriptor(cmd, *desc)
+            }
             ReplayOp::SetDescriptorTable { parameter, ranges } => {
                 host.set_descriptor_table(cmd, DescriptorTable::new(*parameter, ranges))
             }
@@ -628,7 +634,18 @@ impl PhaseRootState {
         phase_name: &'static str,
         replay_ops: &mut Vec<ReplayOp>,
     ) -> GpuResult<()> {
-        self.replay_with_bound_tables(host, cmd, phase_name, replay_ops, None, None, None)
+        self.replay_with_bound_tables(
+            host,
+            cmd,
+            CommandListKind::Graphics,
+            phase_name,
+            replay_ops,
+            None,
+            None,
+            None,
+            0,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -636,11 +653,14 @@ impl PhaseRootState {
         &mut self,
         host: &dyn HostGpu,
         cmd: CommandListId,
+        cmd_kind: CommandListKind,
         phase_name: &'static str,
         replay_ops: &mut Vec<ReplayOp>,
         mut bound_table_ranges: Option<&mut Vec<(Arc<HeapEntry>, u32, u32)>>,
         pso_ordinal: Option<u64>,
         shadow_arena: Option<&super::shadow_arena::ShadowArenaOwner>,
+        mutating_root_param_mask: u64,
+        allow_in_band_promote: bool,
     ) -> GpuResult<()> {
         let mut first_err: Option<gantry_host_api::GpuError> = None;
         for (&param, words) in &self.constants {
@@ -663,20 +683,94 @@ impl PhaseRootState {
             }
         }
         let shadow_active = shadow_arena.filter(|sa| sa.has_any());
+        let active_params = self
+            .pso_params
+            .as_deref()
+            .map(Vec::as_slice)
+            .unwrap_or(&self.params);
         for (&param, &(address, size, buffer_id, _)) in &self.descriptors {
+            let is_mutating_param = matches!(
+                active_params.get(param as usize),
+                Some(RootParamMeta::Uav { .. })
+            ) || (param < 64
+                && (mutating_root_param_mask & (1u64 << param)) != 0);
             let (eff_addr, eff_size) = if let Some(sa) = shadow_active
                 && let Some(buf_id) = buffer_id
+                && let Some(entry) = sa.get(buf_id)
             {
-                match sa.resolve_root_descriptor(buf_id, address, size) {
-                    Ok((shadow_bda, shadow_size, _)) => (shadow_bda, shadow_size),
-                    Err(super::shadow_arena::ShadowResolveError::NotShadowed) => (address, size),
-                    Err(super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
-                        return Err(GpuError::OutOfRange);
+                let Some(slab_off) = address.checked_sub(entry.slab_host_bda) else {
+                    return Err(GpuError::InvalidArgument(
+                        "shadow descriptor offset out of range",
+                    ));
+                };
+                if is_mutating_param {
+                    let (shadow_bda, shadow_size, _) = match entry.resolve_range(slab_off, size) {
+                        Ok(r) => r,
+                        Err(super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
+                            return Err(GpuError::OutOfRange);
+                        }
+                        Err(_) => {
+                            return Err(GpuError::InvalidArgument(
+                                "shadow descriptor offset out of range",
+                            ));
+                        }
+                    };
+                    if allow_in_band_promote {
+                        let _ = sa.promote_range_to_shadow(
+                            host,
+                            cmd,
+                            cmd_kind,
+                            buf_id,
+                            slab_off,
+                            size,
+                            super::shadow_arena::PromoteMode::ReadModifyWrite,
+                        )?;
                     }
-                    Err(super::shadow_arena::ShadowResolveError::InvalidOffset) => {
-                        return Err(GpuError::InvalidArgument(
-                            "shadow descriptor offset out of range",
-                        ));
+                    (shadow_bda, shadow_size)
+                } else {
+                    let end = slab_off.saturating_add(size);
+                    match entry.classify_range(slab_off, end) {
+                        super::shadow_arena::RangeClassification::AllGuest => (address, size),
+                        super::shadow_arena::RangeClassification::AllShadow => {
+                            match entry.resolve_range(slab_off, size) {
+                                Ok((shadow_bda, shadow_size, _)) => (shadow_bda, shadow_size),
+                                Err(
+                                    super::shadow_arena::ShadowResolveError::CrossesChunkBoundary,
+                                ) => return Err(GpuError::OutOfRange),
+                                Err(_) => {
+                                    return Err(GpuError::InvalidArgument(
+                                        "shadow descriptor offset out of range",
+                                    ));
+                                }
+                            }
+                        }
+                        super::shadow_arena::RangeClassification::Mixed => {
+                            let (shadow_bda, shadow_size, _) = match entry
+                                .resolve_range(slab_off, size)
+                            {
+                                Ok(r) => r,
+                                Err(
+                                    super::shadow_arena::ShadowResolveError::CrossesChunkBoundary,
+                                ) => return Err(GpuError::OutOfRange),
+                                Err(_) => {
+                                    return Err(GpuError::InvalidArgument(
+                                        "shadow descriptor offset out of range",
+                                    ));
+                                }
+                            };
+                            if allow_in_band_promote {
+                                let _ = sa.promote_range_to_shadow(
+                                    host,
+                                    cmd,
+                                    cmd_kind,
+                                    buf_id,
+                                    slab_off,
+                                    size,
+                                    super::shadow_arena::PromoteMode::ReadModifyWrite,
+                                )?;
+                            }
+                            (shadow_bda, shadow_size)
+                        }
                     }
                 }
             } else {
@@ -696,7 +790,11 @@ impl PhaseRootState {
                 size,
             };
             match host.set_root_descriptor(cmd, live_desc) {
-                Ok(()) => replay_ops.push(ReplayOp::SetRootDescriptor(replay_desc)),
+                Ok(()) => replay_ops.push(if is_mutating_param {
+                    ReplayOp::SetMutatingRootDescriptor(replay_desc)
+                } else {
+                    ReplayOp::SetRootDescriptor(replay_desc)
+                }),
                 Err(e) => {
                     crate::trace::trace_cmdlist_root_flush_err(
                         phase_name,
@@ -1208,6 +1306,16 @@ pub(super) struct Recording {
     /// Last `ShadowArenaOwner::generation()` flushed to compute root descriptors on this
     /// recording (`#1015`). Cleared on `Reset` and `ClearState`.
     pub(super) last_shadow_generation: u64,
+    /// Last `ShadowArenaOwner::generation()` flushed to graphics root descriptors on this
+    /// recording (`#1066`). Cleared on `Reset` and `ClearState`.
+    pub(super) last_graphics_shadow_generation: u64,
+    /// Last `ShadowArenaOwner::generation()` reconciled for IA vertex/index buffers (`#1066`).
+    pub(super) last_ia_shadow_generation: u64,
+    /// Whether any currently bound IA vertex/index buffer was redirected to `S_shadow` (`#1066`).
+    pub(super) ia_shadow_redirected: bool,
+    /// Currently bound shader-visible `CBV_SRV_UAV` descriptor heap entry (for bindless buffer
+    /// view shadow reconciliation, `#1066`).
+    pub(super) bound_cbv_srv_uav_heap: Option<Arc<HeapEntry>>,
     pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
     pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,
     pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,

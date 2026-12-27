@@ -31,6 +31,13 @@ use super::super::readback::PendingB4g4r4a4Readback;
 use super::super::recording::{Recording, ReplayOp};
 use super::super::{ID3D12GraphicsCommandList, ffi_read_aligned, ffi_read_opt_aligned};
 
+fn buffer_texture_copy_byte_span(row_pitch: u32, slice_pitch: u32, extent: Extent3) -> u64 {
+    let depth = u64::from(extent.depth.max(1));
+    let height = u64::from(extent.height.max(1));
+    let slice = u64::from(slice_pitch).max(u64::from(row_pitch).saturating_mul(height));
+    slice.saturating_mul(depth)
+}
+
 fn subresource_plane(rd: &D3D12_RESOURCE_DESC, subresource_index: u32) -> u32 {
     let mips = u32::from(rd.mip_levels).max(1);
     let layers = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -299,9 +306,11 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
             let extent = box_extent.unwrap_or_else(|| {
                 Extent3::new(fp.width.max(1), fp.height.max(1), fp.depth.max(1))
             });
+            let mut is_b4g4r4a4_staging = false;
             let copy = if src_res.state.inner.desc.format == DXGI_FORMAT_B4G4R4A4_UNORM
                 && format == Format::B8G8R8A8Unorm
             {
+                is_b4g4r4a4_staging = true;
                 if extent.width == 0 || extent.height == 0 || extent.depth == 0 {
                     return;
                 }
@@ -427,7 +436,66 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                     extent,
                 }
             };
-            let r = obj.state.host.copy_texture_to_buffer(cmd, &copy);
+            let mut exec_copy = copy;
+            let mut dst_shadow_chunk = None;
+            let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
+                == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+            if !is_b4g4r4a4_staging
+                && shadow_mode
+                && let Some(sa) = obj.state.shadow_arena().map(Arc::as_ref)
+                && sa.has_any()
+                && let Some(entry) = sa.get(copy.buffer)
+            {
+                let span = buffer_texture_copy_byte_span(
+                    copy.row_pitch,
+                    copy.slice_pitch,
+                    copy.extent,
+                );
+                if span > 0
+                    && let Ok((chunk_buf, off_in_chunk, _)) =
+                        entry.resolve_chunk_range(copy.buffer_offset, span)
+                {
+                    let cmd_kind = rec
+                        .active_segment()
+                        .map_or(CommandListKind::Graphics, |s| s.kind);
+                    match sa.promote_range_to_shadow(
+                        &*obj.state.host,
+                        cmd,
+                        cmd_kind,
+                        copy.buffer,
+                        copy.buffer_offset,
+                        span,
+                        super::super::shadow_arena::PromoteMode::ReadModifyWrite,
+                    ) {
+                        Ok(_) => {
+                            let to_dst = gantry_host_api::command::Barrier::buffer(
+                                chunk_buf,
+                                ResourceState::UnorderedAccess,
+                                ResourceState::CopyDest,
+                            );
+                            let _ = obj.state.host.barriers(cmd, &[to_dst]);
+                            exec_copy.buffer = chunk_buf;
+                            exec_copy.buffer_offset = off_in_chunk;
+                            dst_shadow_chunk = Some(chunk_buf);
+                        }
+                        Err(e) => {
+                            rec.record_err_for("CopyTextureRegion", Err(e));
+                            return;
+                        }
+                    }
+                }
+            }
+            let r = obj.state.host.copy_texture_to_buffer(cmd, &exec_copy);
+            if r.is_ok()
+                && let Some(chunk_buf) = dst_shadow_chunk
+            {
+                let to_uav = gantry_host_api::command::Barrier::buffer(
+                    chunk_buf,
+                    ResourceState::CopyDest,
+                    ResourceState::UnorderedAccess,
+                );
+                let _ = obj.state.host.barriers(cmd, &[to_uav]);
+            }
             rec.record_op_for(
                 "CopyTextureRegion",
                 r,
@@ -478,9 +546,11 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
             let extent = box_extent.unwrap_or_else(|| {
                 Extent3::new(fp.width.max(1), fp.height.max(1), fp.depth.max(1))
             });
+            let mut is_b4g4r4a4_staging = false;
             let copy = if dst_res.state.inner.desc.format == DXGI_FORMAT_B4G4R4A4_UNORM
                 && format == Format::B8G8R8A8Unorm
             {
+                is_b4g4r4a4_staging = true;
                 if extent.width == 0 || extent.height == 0 || extent.depth == 0 {
                     return;
                 }
@@ -635,7 +705,48 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                     extent,
                 }
             };
-            let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
+            let mut exec_copy = copy;
+            let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
+                == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+            if !is_b4g4r4a4_staging
+                && shadow_mode
+                && let Some(sa) = obj.state.shadow_arena().map(Arc::as_ref)
+                && sa.has_any()
+            {
+                let span = buffer_texture_copy_byte_span(
+                    copy.row_pitch,
+                    copy.slice_pitch,
+                    copy.extent,
+                );
+                let cmd_kind = rec
+                    .active_segment()
+                    .map_or(CommandListKind::Graphics, |s| s.kind);
+                match sa.resolve_read_buffer(
+                    &*obj.state.host,
+                    cmd,
+                    cmd_kind,
+                    copy.buffer,
+                    copy.buffer_offset,
+                    span,
+                ) {
+                    Ok(Some(resolved)) if resolved.is_shadow => {
+                        let barrier = gantry_host_api::command::Barrier::buffer(
+                            resolved.buffer_id,
+                            ResourceState::UnorderedAccess,
+                            ResourceState::CopySource,
+                        );
+                        let _ = obj.state.host.barriers(cmd, &[barrier]);
+                        exec_copy.buffer = resolved.buffer_id;
+                        exec_copy.buffer_offset = resolved.offset;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        rec.record_err_for("CopyTextureRegion", Err(e));
+                        return;
+                    }
+                }
+            }
+            let r = obj.state.host.copy_buffer_to_texture(cmd, &exec_copy);
             rec.record_op_for(
                 "CopyTextureRegion",
                 r,

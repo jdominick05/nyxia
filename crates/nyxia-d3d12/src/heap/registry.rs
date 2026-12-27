@@ -28,7 +28,9 @@ use super::encoding::{
     DESCRIPTOR_HANDLE_INCREMENT, MAX_XBOX_DESC_TOKENS, XBOX_DESC_TOKEN_MAGIC,
     decode_xbox_desc_token, encode_xbox_desc_token,
 };
-use super::storage::{CpuDescriptorSlot, HeapCpuBacking, HeapEntry, UavTextureSubresource};
+use super::storage::{
+    BufferViewMeta, CpuDescriptorSlot, HeapCpuBacking, HeapEntry, UavTextureSubresource,
+};
 #[cfg(test)]
 use super::storage::{OwnedHeapBacking, try_alloc_descriptor_heap_storage};
 
@@ -114,6 +116,7 @@ struct DescriptorTokenKey {
     heap_type: u32,
     desc: DescriptorKey,
     uav_subresource: Option<UavTextureSubresource>,
+    buffer_view_meta: Option<BufferViewMeta>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -122,6 +125,7 @@ pub(super) struct DescriptorTokenRecord {
     heap_type: u32,
     pub(super) desc: Descriptor,
     uav_subresource: Option<UavTextureSubresource>,
+    buffer_view_meta: Option<BufferViewMeta>,
 }
 
 /// Process-wide monotonic generator producing unique non-zero per-registry token generations so
@@ -165,11 +169,14 @@ impl DescriptorTokenTable {
         heap_type: u32,
         desc: Descriptor,
         uav_subresource: Option<UavTextureSubresource>,
+        buffer_view_meta: Option<BufferViewMeta>,
     ) -> Option<(u32, u32)> {
+        let normalized_meta = buffer_view_meta.map(BufferViewMeta::normalized_for_token);
         let key = DescriptorTokenKey {
             heap_type,
             desc: DescriptorKey::from_descriptor(desc)?,
             uav_subresource,
+            buffer_view_meta: normalized_meta,
         };
         if let Some(&token_id) = self.dedup.get(&key) {
             return Some((token_id, self.generation));
@@ -183,6 +190,7 @@ impl DescriptorTokenTable {
             heap_type,
             desc,
             uav_subresource,
+            buffer_view_meta: normalized_meta,
         }));
         self.dedup.insert(key, token_id);
         Some((token_id, self.generation))
@@ -225,6 +233,7 @@ impl DescriptorTokenTable {
                         heap_type: rec.heap_type,
                         desc: desc_key,
                         uav_subresource: rec.uav_subresource,
+                        buffer_view_meta: rec.buffer_view_meta,
                     });
                 }
                 invalidated += 1;
@@ -296,6 +305,7 @@ struct ResolvedMirrorEntry {
     packed_w1: u64,
     desc: Descriptor,
     uav_subresource: Option<UavTextureSubresource>,
+    buffer_view_meta: Option<BufferViewMeta>,
 }
 
 struct ClearedTokenCandidate {
@@ -353,14 +363,27 @@ impl DescriptorRegistry {
 
     /// Intern an immutable Xbox CPU descriptor token for `(heap_type, desc, uav_subresource)`
     /// and return its encoded 32-byte `[u64; 4]` words.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn intern_xbox_token(
         &self,
         heap_type: u32,
         desc: Descriptor,
         uav_subresource: Option<UavTextureSubresource>,
     ) -> Option<[u64; 4]> {
+        self.intern_xbox_token_with_meta(heap_type, desc, uav_subresource, None)
+    }
+
+    /// Intern an immutable Xbox CPU descriptor token carrying optional sparse [`BufferViewMeta`].
+    pub(crate) fn intern_xbox_token_with_meta(
+        &self,
+        heap_type: u32,
+        desc: Descriptor,
+        uav_subresource: Option<UavTextureSubresource>,
+        buffer_view_meta: Option<BufferViewMeta>,
+    ) -> Option<[u64; 4]> {
         let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
-        let (token_id, generation) = table.intern(heap_type, desc, uav_subresource)?;
+        let (token_id, generation) =
+            table.intern(heap_type, desc, uav_subresource, buffer_view_meta)?;
         Some(encode_xbox_desc_token(token_id, generation))
     }
 
@@ -452,6 +475,7 @@ impl DescriptorRegistry {
     ///
     /// If token interning fails (e.g., table cap or unsupported variant), zeroes the CPU slot and
     /// `last_synced` entry wherever the backing is writable so no stale prior token can be copied.
+    #[allow(dead_code)]
     pub(crate) fn record_xbox_slot_token(
         &self,
         entry: &HeapEntry,
@@ -459,8 +483,21 @@ impl DescriptorRegistry {
         desc: Descriptor,
         uav_subresource: Option<UavTextureSubresource>,
     ) {
+        self.record_xbox_slot_token_with_meta(entry, slot, desc, uav_subresource, None);
+    }
+
+    /// Mirror a single descriptor write's opaque 32-byte Xbox token (carrying optional sparse
+    /// [`BufferViewMeta`]) into `entry` slot `slot`.
+    pub(crate) fn record_xbox_slot_token_with_meta(
+        &self,
+        entry: &HeapEntry,
+        slot: u32,
+        desc: Descriptor,
+        uav_subresource: Option<UavTextureSubresource>,
+        buffer_view_meta: Option<BufferViewMeta>,
+    ) {
         let words = self
-            .intern_xbox_token(entry.desc.ty, desc, uav_subresource)
+            .intern_xbox_token_with_meta(entry.desc.ty, desc, uav_subresource, buffer_view_meta)
             .unwrap_or([0; 4]);
         let _ = self.write_xbox_slot_token(entry, slot, words);
     }
@@ -725,6 +762,7 @@ impl DescriptorRegistry {
                             packed_w1: c.packed_w1,
                             desc: rec.desc,
                             uav_subresource: rec.uav_subresource,
+                            buffer_view_meta: rec.buffer_view_meta,
                         })
                     })
                     .collect()
@@ -806,6 +844,7 @@ impl DescriptorRegistry {
                             *target = CpuDescriptorSlot::Shader(item.desc);
                         }
                         entry.set_uav_subresource(item.slot, item.uav_subresource);
+                        entry.set_buffer_view_meta(item.slot, item.buffer_view_meta);
                         if uses_last_synced {
                             entry.set_last_synced_word(item.slot, item.packed_w1);
                         }
@@ -824,6 +863,7 @@ impl DescriptorRegistry {
                                 *target = CpuDescriptorSlot::Shader(item.desc);
                             }
                             entry.set_uav_subresource(item.slot, item.uav_subresource);
+                            entry.set_buffer_view_meta(item.slot, item.buffer_view_meta);
                             if uses_last_synced {
                                 entry.set_last_synced_word(item.slot, item.packed_w1);
                             }
@@ -863,6 +903,7 @@ impl DescriptorRegistry {
                         *target = CpuDescriptorSlot::Shader(null_desc);
                     }
                     entry.set_uav_subresource(item.slot, None);
+                    entry.set_buffer_view_meta(item.slot, None);
                     if uses_last_synced {
                         entry.set_last_synced_word(item.slot, 0);
                     }
@@ -1267,6 +1308,8 @@ pub(crate) fn new_test_heap_entry(host: &Arc<dyn HostGpu>, count: u32) -> Arc<He
         )),
         slots: RwLock::new(slots),
         uav_subresources: RwLock::new(HashMap::new()),
+        buffer_view_meta: RwLock::new(HashMap::new()),
+        last_reconciled_shadow_gen: AtomicU64::new(0),
         last_synced: Mutex::new(Vec::new()),
         cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
         com_ptr: AtomicUsize::new(0),

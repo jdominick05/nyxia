@@ -804,6 +804,7 @@ pub(crate) fn new_guest_va_sync_buffer_inner_with_drop_hook(
         deferred_texture_reaper: Arc::new(DeferredTextureReaper::new_detached()),
         deferred_buffer_reaper: upload_tracker.deferred_buffer_reaper(),
         skip_deferred_reap: AtomicBool::new(false),
+        shadow_arena: upload_tracker.shadow_arena(),
     });
     crate::trace::resource_memory_profile().record_buffer_created(tracked_live_bytes, false);
     crate::frame_inspect::register_buffer_if_enabled(&inner.host, buf_id);
@@ -949,6 +950,7 @@ fn new_resource_inner(
         deferred_texture_reaper,
         deferred_buffer_reaper: upload_tracker.deferred_buffer_reaper(),
         skip_deferred_reap: AtomicBool::new(false),
+        shadow_arena: upload_tracker.shadow_arena(),
     });
     match handle {
         ResourceHandle::Buffer(buf_id) => {

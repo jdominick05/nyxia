@@ -203,53 +203,70 @@ pub(in crate::cmdlist) struct IndirectVaDispatchCtx<'a> {
     pub(in crate::cmdlist) memory_pinner: Option<&'a dyn crate::exports::GuestMemoryPinner>,
 }
 
-/// Deferred GPU-written shadow intervals and base anchors collected during compute admission and
-/// committed strictly after the dispatch is actually emitted to the host GPU (`#1060`, `#1062`).
+/// Deferred GPU-written shadow ranges collected during compute admission and promoted in-band
+/// (`ReadModifyWrite` gap fill + barrier) BEFORE root flush, VA-table sync, and dispatch (`#1066`).
 #[derive(Default)]
 pub(in crate::cmdlist) struct PendingShadowWrittenIntervals {
     bounded_host_ranges: Vec<(gantry_host_api::BufferId, u64, u64)>,
-    anchor_host_addrs: Vec<(gantry_host_api::BufferId, u64)>,
     slab_ranges: Vec<(gantry_host_api::BufferId, u64, u64)>,
-    slab_anchors: Vec<(gantry_host_api::BufferId, u64)>,
 }
 
 impl PendingShadowWrittenIntervals {
+    /// Promote every collected write range in-band onto `cmd` (`PromoteMode::ReadModifyWrite`)
+    /// BEFORE `flush_compute_root` and `sync_and_bind_va_table_for_compute` so `F_va` sees
+    /// `VA_ENTRY_FLAG_WRITE_PROTECTED` cleared on the promoted ranges and unpromoted `Guest` gaps
+    /// are copied into `S_shadow` with a visibility barrier before dispatch (`#1066`).
+    pub(in crate::cmdlist) fn promote_in_band(
+        &self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        cmd_kind: CommandListKind,
+        shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
+    ) -> GpuResult<()> {
+        let Some(sa) = shadow_arena.filter(|sa| sa.has_any()) else {
+            return Ok(());
+        };
+        let _ = sa.reconcile_coherent_cpu_writes();
+        for &(slab_id, orig_addr, bound_size) in &self.bounded_host_ranges {
+            let _ = sa.promote_host_addr_to_shadow(
+                host,
+                cmd,
+                cmd_kind,
+                slab_id,
+                orig_addr,
+                bound_size,
+                super::super::shadow_arena::PromoteMode::ReadModifyWrite,
+            )?;
+        }
+        for &(slab_id, slab_off, len) in &self.slab_ranges {
+            let _ = sa.promote_range_to_shadow(
+                host,
+                cmd,
+                cmd_kind,
+                slab_id,
+                slab_off,
+                len,
+                super::super::shadow_arena::PromoteMode::ReadModifyWrite,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Compatibility no-op wrapper (ranges are now promoted in-band before dispatch).
+    #[inline]
     pub(in crate::cmdlist) fn commit(
         self,
-        shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
-        anchors_enabled: bool,
+        _shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
+        _anchors_enabled: bool,
     ) {
-        let Some(sa) = shadow_arena else {
-            return;
-        };
-        for (slab_id, orig_addr, bound_size) in self.bounded_host_ranges {
-            sa.record_gpu_written_host_addr(slab_id, orig_addr, bound_size);
-        }
-        if anchors_enabled {
-            for (slab_id, orig_addr) in self.anchor_host_addrs {
-                sa.record_gpu_written_host_addr_anchor(slab_id, orig_addr);
-            }
-        }
-        for (slab_id, slab_off, len) in self.slab_ranges {
-            sa.record_gpu_written_range(slab_id, slab_off, len);
-        }
-        if anchors_enabled {
-            for (slab_id, slab_off) in self.slab_anchors {
-                sa.record_gpu_written_anchor(slab_id, slab_off);
-            }
-        }
     }
 }
 
-/// Resolve a tight placed-buffer logical extent for a VA-translated write target (`candidate_va`)
-/// strictly from [`super::super::uma::BufferAddressRegistry`] without calling external HLE
-/// callbacks under `Recording` (`#1062`, `#1064`).
-///
-/// Only explicit `CreatePlacedResource*` buffer extents (`resolve_placed_remaining`) qualify for
-/// full-interval marking in `written_intervals`; bare `sparse_alias` and `XMemAlloc`/`XMemMapping`
-/// extents are coarse shared arenas (16 MiB–1 GiB) that would poison unrelated CPU upload ranges.
-/// When a placed buffer sits over a sparse alias, its extent is still clamped to the contiguous
-/// sparse alias run so multi-run sparse placed buffers never mark past the backing run.
+/// Resolve the tightest trustworthy logical extent for a VA-translated write target
+/// (`candidate_va`) strictly from [`super::super::uma::BufferAddressRegistry`] without calling
+/// external HLE callbacks under `Recording` (`#1062`, `#1064`, `#1066`):
+/// `resolve_placed_remaining` (intersected with `resolve_sparse_alias_remaining` if sparse) ->
+/// `resolve_sparse_alias_remaining`.
 #[inline]
 fn resolve_va_write_logical_extent(
     buffer_addrs: &super::super::uma::BufferAddressRegistry,
@@ -257,23 +274,21 @@ fn resolve_va_write_logical_extent(
 ) -> Option<u64> {
     let placed_rem = buffer_addrs
         .resolve_placed_remaining(candidate_va)
-        .filter(|&r| r > 0)?;
-    match buffer_addrs
+        .filter(|&r| r > 0);
+    let sparse_rem = buffer_addrs
         .resolve_sparse_alias_remaining(candidate_va)
-        .filter(|&r| r > 0)
-    {
-        Some(sparse_rem) => Some(placed_rem.min(sparse_rem)),
-        None => Some(placed_rem),
+        .filter(|&r| r > 0);
+    match (placed_rem, sparse_rem) {
+        (Some(p), Some(s)) => Some(p.min(s)),
+        (Some(p), None) => Some(p),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
     }
 }
 
 /// Inspect `RootParamMeta::Uav` bindings on already-shadowed UMA slabs (skipping parameters in
-/// `skip_param_mask` already handled by Loop 1) and record tight placed intervals or exact-base
-/// anchors without ever allocating new shadows (`#1062`, `#1064`).
-///
-/// Only true placed buffers (`!unclamped_uma_descriptors.contains(&param)`) record full intervals
-/// in `written_intervals`; coarse `verified_bounded_descriptors` (`sparse_alias`/`XMem*`) record
-/// exact-base anchors so shared arenas never poison unrelated CPU upload ranges.
+/// `skip_param_mask` already handled by Loop 1) and collect their bound host ranges for in-band
+/// `ReadModifyWrite` promotion without allocating new shadows (`#1062`, `#1064`, `#1066`).
 fn collect_already_shadowed_uav_writes(
     active_params: &[crate::root_sig::RootParamMeta],
     phase_root: &PhaseRootState,
@@ -281,7 +296,6 @@ fn collect_already_shadowed_uav_writes(
     skip_param_mask: u64,
     ordinary_uav_enabled: bool,
     bounded_host_ranges: &mut Vec<(gantry_host_api::BufferId, u64, u64)>,
-    anchor_host_addrs: &mut Vec<(gantry_host_api::BufferId, u64)>,
 ) {
     if !ordinary_uav_enabled {
         return;
@@ -308,14 +322,18 @@ fn collect_already_shadowed_uav_writes(
         let Some(&(host_addr, size, Some(slab_id), _)) = phase_root.descriptors.get(&param) else {
             continue;
         };
+        let Some(entry) = sa.get(slab_id) else {
+            continue;
+        };
         if !sa.has_current_shadow(slab_id) {
             continue;
         }
-        let is_placed_bounded = !phase_root.unclamped_uma_descriptors.contains(&param);
-        if is_placed_bounded {
-            bounded_host_ranges.push((slab_id, host_addr, size));
-        } else {
-            anchor_host_addrs.push((slab_id, host_addr));
+        let Some(slab_off) = host_addr.checked_sub(entry.slab_host_bda) else {
+            continue;
+        };
+        let eff_len = size.min(entry.chunk_remaining(slab_off));
+        if eff_len > 0 {
+            bounded_host_ranges.push((slab_id, host_addr, eff_len));
         }
     }
 }
@@ -380,7 +398,6 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
 ) -> DiagComputePsbDecision {
     const MIN_CANDIDATE_GUEST_VA: u64 = 0x1_0000;
     const MAX_CANDIDATE_GUEST_VA_EXCLUSIVE: u64 = 1u64 << 48;
-    const VA_WRITE_TRACKING_WINDOW_BYTES: u64 = 256;
     const MAX_INDIRECT_VA_TASKS: u64 = 4096;
     const MAX_INDIRECT_VA_SLABS_PER_DISPATCH: usize = 64;
     const MAX_INDIRECT_WRITTEN_RANGES: usize = 4096;
@@ -406,7 +423,6 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     let require_shadow_safe_va = mutating_va_translated;
     if !uses_guarded_mutating && !require_shadow_safe_va {
         let mut bounded_host_ranges = Vec::new();
-        let mut anchor_host_addrs = Vec::new();
         collect_already_shadowed_uav_writes(
             active_params,
             phase_root,
@@ -414,7 +430,6 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             0,
             shadow_ordinary_uav_enabled,
             &mut bounded_host_ranges,
-            &mut anchor_host_addrs,
         );
         return DiagComputePsbDecision::Admit {
             via_diag: false,
@@ -422,9 +437,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             use_shadow_safe_va_table: false,
             pending_written: PendingShadowWrittenIntervals {
                 bounded_host_ranges,
-                anchor_host_addrs,
                 slab_ranges: Vec::new(),
-                slab_anchors: Vec::new(),
             },
         };
     }
@@ -434,7 +447,6 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     let mut missing_shadows: Vec<gantry_host_api::BufferId> = Vec::new();
     let mut mutating_refs: Vec<(gantry_host_api::BufferId, u64, u64, bool)> = Vec::new();
     let mut written_slab_ranges: Vec<(gantry_host_api::BufferId, u64, u64)> = Vec::new();
-    let mut written_slab_anchors: Vec<(gantry_host_api::BufferId, u64)> = Vec::new();
     let mut shadow_only_slabs: Vec<gantry_host_api::BufferId> = Vec::new();
     let mut zero_unbound_params: Vec<u32> = Vec::new();
     // Loop 1: route EVERY mutating UMA-slab root descriptor (`sparse_alias`, `xmem_alloc`,
@@ -533,16 +545,14 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
                 if !shadow_only_slabs.contains(&slab_id) {
                     shadow_only_slabs.push(slab_id);
                 }
-                if missing_shadows.is_empty() {
-                    if let Some(rem) = resolve_va_write_logical_extent(buffer_addrs, candidate_va) {
-                        written_slab_ranges.push((slab_id, slab_off, rem));
-                    } else {
-                        written_slab_anchors.push((slab_id, slab_off));
-                        written_slab_ranges.push((
-                            slab_id,
-                            slab_off,
-                            VA_WRITE_TRACKING_WINDOW_BYTES,
-                        ));
+                if missing_shadows.is_empty()
+                    && let Some(entry) = sa.get(slab_id)
+                {
+                    let chunk_rem = entry.chunk_remaining(slab_off);
+                    let bound = resolve_va_write_logical_extent(buffer_addrs, candidate_va)
+                        .map_or(chunk_rem, |r| r.min(chunk_rem));
+                    if bound > 0 {
+                        written_slab_ranges.push((slab_id, slab_off, bound));
                     }
                 }
             }
@@ -701,24 +711,15 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
                         if !shadow_only_slabs.contains(&slab_id) {
                             shadow_only_slabs.push(slab_id);
                         }
-                        if missing_shadows.is_empty() {
-                            if let Some(rem) =
-                                resolve_va_write_logical_extent(buffer_addrs, candidate_va)
-                            {
-                                if written_slab_ranges.len() < MAX_INDIRECT_WRITTEN_RANGES {
-                                    written_slab_ranges.push((slab_id, slab_off, rem));
-                                }
-                            } else {
-                                if written_slab_anchors.len() < MAX_INDIRECT_WRITTEN_RANGES {
-                                    written_slab_anchors.push((slab_id, slab_off));
-                                }
-                                if written_slab_ranges.len() < MAX_INDIRECT_WRITTEN_RANGES {
-                                    written_slab_ranges.push((
-                                        slab_id,
-                                        slab_off,
-                                        VA_WRITE_TRACKING_WINDOW_BYTES,
-                                    ));
-                                }
+                        if missing_shadows.is_empty()
+                            && written_slab_ranges.len() < MAX_INDIRECT_WRITTEN_RANGES
+                            && let Some(entry) = sa.get(slab_id)
+                        {
+                            let chunk_rem = entry.chunk_remaining(slab_off);
+                            let bound = resolve_va_write_logical_extent(buffer_addrs, candidate_va)
+                                .map_or(chunk_rem, |r| r.min(chunk_rem));
+                            if bound > 0 {
+                                written_slab_ranges.push((slab_id, slab_off, bound));
                             }
                         }
                     }
@@ -730,7 +731,6 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
         return DiagComputePsbDecision::NeedsShadows(missing_shadows);
     }
     let mut uav_bounded_host_ranges = Vec::new();
-    let mut uav_anchor_host_addrs = Vec::new();
     collect_already_shadowed_uav_writes(
         active_params,
         phase_root,
@@ -738,13 +738,10 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
         mutating_root_param_mask,
         shadow_ordinary_uav_enabled,
         &mut uav_bounded_host_ranges,
-        &mut uav_anchor_host_addrs,
     );
     let pending_written = PendingShadowWrittenIntervals {
         bounded_host_ranges: uav_bounded_host_ranges,
-        anchor_host_addrs: uav_anchor_host_addrs,
         slab_ranges: written_slab_ranges,
-        slab_anchors: written_slab_anchors,
     };
     if mutating_refs.is_empty() && shadow_only_slabs.is_empty() {
         DiagComputePsbDecision::Admit {
@@ -854,14 +851,10 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
             crate::trace::record_diag_shadow_admitted();
             if let Some(sa) = sa {
                 let record_per_list = obj.state.rt_control.diag_validate_enabled();
-                for (slab_id, orig_addr, bound_size, is_bounded) in mutating_refs {
-                    if is_bounded {
-                        pending_written
-                            .bounded_host_ranges
-                            .push((slab_id, orig_addr, bound_size));
-                    } else {
-                        pending_written.anchor_host_addrs.push((slab_id, orig_addr));
-                    }
+                for (slab_id, orig_addr, bound_size, _is_bounded) in mutating_refs {
+                    pending_written
+                        .bounded_host_ranges
+                        .push((slab_id, orig_addr, bound_size));
                     if let Some(sub) =
                         sa.record_and_resolve_mutating_subrange(slab_id, orig_addr, bound_size)
                         && record_per_list
@@ -993,14 +986,10 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                     crate::trace::record_diag_psb_uma_admitted();
                     crate::trace::record_diag_shadow_admitted();
                     let record_per_list = obj.state.rt_control.diag_validate_enabled();
-                    for (slab_id, orig_addr, bound_size, is_bounded) in mutating_refs {
-                        if is_bounded {
-                            pending_written
-                                .bounded_host_ranges
-                                .push((slab_id, orig_addr, bound_size));
-                        } else {
-                            pending_written.anchor_host_addrs.push((slab_id, orig_addr));
-                        }
+                    for (slab_id, orig_addr, bound_size, _is_bounded) in mutating_refs {
+                        pending_written
+                            .bounded_host_ranges
+                            .push((slab_id, orig_addr, bound_size));
                         if let Some(sub) =
                             sa.record_and_resolve_mutating_subrange(slab_id, orig_addr, bound_size)
                             && record_per_list
@@ -1765,15 +1754,270 @@ impl Recording {
         self.record_op_for(op_name, res, op);
     }
 
+    /// Prepare `ShadowArena` state for a graphics/mesh draw strictly BEFORE opening a render pass
+    /// (`#1066`):
+    /// - Reconciles coherent zero-copy UMA CPU writes over active `Shadow` 4 KiB pages.
+    /// - Promotes any shadowed graphics root UAV or `Mixed` root CBV/SRV gaps in-band outside any
+    ///   render pass (ending an active pass only when an in-band copy/barrier is actually needed).
+    /// - Reconciles bound graphics descriptor-table / bindless buffer views against
+    ///   `SlabOwnershipMap`.
+    /// - Resolves bound IA vertex/index buffers through `resolve_read_buffer`, re-binding them to
+    ///   shadow chunks (or restoring live guest buffers after CPU invalidation) as needed.
+    ///
+    /// Zero-cost fast path when `!shadow_mode` or `!sa.has_any()`.
+    pub(in crate::cmdlist) fn prepare_graphics_shadow_state(
+        &mut self,
+        host: &dyn HostGpu,
+        shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
+        shadow_mode: bool,
+    ) -> Result<(), &'static str> {
+        let Some(sa) = shadow_mode.then_some(shadow_arena).flatten() else {
+            return Ok(());
+        };
+        if !sa.has_any() {
+            return Ok(());
+        }
+        let _ = sa.reconcile_coherent_cpu_writes();
+
+        // Check whether any bound graphics root descriptor needs in-band ReadModifyWrite promotion.
+        let active_params = self
+            .graphics_root
+            .pso_params
+            .as_deref()
+            .map(Vec::as_slice)
+            .unwrap_or(&self.graphics_root.params);
+        let mut root_promotions: Vec<(gantry_host_api::BufferId, u64, u64)> = Vec::new();
+        for (&param, &(address, size, buf_id_opt, _)) in &self.graphics_root.descriptors {
+            let Some(buf_id) = buf_id_opt else {
+                continue;
+            };
+            let Some(entry) = sa.get(buf_id) else {
+                continue;
+            };
+            let Some(slab_off) = address.checked_sub(entry.slab_host_bda) else {
+                return Err("invalid_shadow_offset");
+            };
+            let is_uav = matches!(
+                active_params.get(param as usize),
+                Some(crate::root_sig::RootParamMeta::Uav { .. })
+            );
+            let end = slab_off.saturating_add(size);
+            let class = entry.classify_range(slab_off, end);
+            let needs_shadow =
+                is_uav || class != super::super::shadow_arena::RangeClassification::AllGuest;
+            if needs_shadow {
+                match entry.resolve_range(slab_off, size) {
+                    Ok(_) => {}
+                    Err(super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
+                        return Err("shadow_chunk_crossing");
+                    }
+                    Err(_) => return Err("invalid_shadow_offset"),
+                }
+                if class != super::super::shadow_arena::RangeClassification::AllShadow {
+                    root_promotions.push((buf_id, slab_off, size));
+                }
+            }
+        }
+
+        // Check whether any bound graphics descriptor heap needs reconciliation.
+        let cur_gen = sa.generation();
+        let heaps_need_reconcile = self
+            .graphics_root
+            .tables
+            .values()
+            .map(|t| t.heap.as_ref())
+            .chain(self.bound_cbv_srv_uav_heap.as_deref())
+            .any(|h| {
+                h.desc.ty == crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                    && h.last_reconciled_shadow_gen
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        != cur_gen
+            });
+
+        // Check whether bound IA vertex/index buffers need shadow routing/re-binding.
+        let ia_needs_check = self.last_ia_shadow_generation != cur_gen
+            && (!self.vertex_buffers.is_empty() || self.index_buffer.is_some());
+        let mut ia_needs_copy_outside_pass = false;
+        if ia_needs_check {
+            for (_, views) in &self.vertex_buffers {
+                for vb in views {
+                    if let Some(entry) = sa.get(vb.buffer)
+                        && entry.classify_range(vb.offset, vb.offset.saturating_add(vb.size))
+                            == super::super::shadow_arena::RangeClassification::Mixed
+                    {
+                        ia_needs_copy_outside_pass = true;
+                    }
+                }
+            }
+            if let Some(ib) = self.index_buffer
+                && let Some(entry) = sa.get(ib.buffer)
+                && entry.classify_range(ib.offset, ib.offset.saturating_add(ib.size))
+                    == super::super::shadow_arena::RangeClassification::Mixed
+            {
+                ia_needs_copy_outside_pass = true;
+            }
+        }
+
+        if !root_promotions.is_empty() || heaps_need_reconcile || ia_needs_copy_outside_pass {
+            self.end_pass_if_active(host);
+            let Some(cmd) = self.ensure_segment_kind(host, CommandListKind::Graphics) else {
+                return Err("ensure_segment_failed");
+            };
+            for (buf_id, slab_off, size) in root_promotions {
+                if let Err(e) = sa.promote_range_to_shadow(
+                    host,
+                    cmd,
+                    CommandListKind::Graphics,
+                    buf_id,
+                    slab_off,
+                    size,
+                    super::super::shadow_arena::PromoteMode::ReadModifyWrite,
+                ) {
+                    let reason = crate::trace::classify_host_pipeline_error(&e);
+                    self.record_err_for("ShadowPromoteGraphicsRoot", Err(e));
+                    return Err(reason);
+                }
+            }
+            if heaps_need_reconcile {
+                let mut heap_refs: Vec<Arc<crate::heap::HeapEntry>> = self
+                    .graphics_root
+                    .tables
+                    .values()
+                    .map(|t| Arc::clone(&t.heap))
+                    .collect();
+                if let Some(h) = self.bound_cbv_srv_uav_heap.as_ref() {
+                    heap_refs.push(Arc::clone(h));
+                }
+                if let Err(e) = super::super::shadow_arena::reconcile_heaps_for_shadow(
+                    host,
+                    cmd,
+                    CommandListKind::Graphics,
+                    heap_refs.iter().map(Arc::as_ref),
+                    sa,
+                ) {
+                    let reason = crate::trace::classify_host_pipeline_error(&e);
+                    self.record_err_for("ShadowReconcileGraphicsTables", Err(e));
+                    return Err(reason);
+                }
+            }
+        }
+
+        if ia_needs_check
+            && let Some(cmd) = self.ensure_segment_kind(host, CommandListKind::Graphics)
+        {
+            let mut any_ia_shadow = false;
+            let mut resolved_vbs: Vec<(u32, Vec<gantry_host_api::command::VertexBufferView>)> =
+                Vec::new();
+            let mut vb_changed = false;
+            for (slot, views) in &self.vertex_buffers {
+                let mut new_views = Vec::with_capacity(views.len());
+                for vb in views {
+                    match sa.resolve_read_buffer(
+                        host,
+                        cmd,
+                        CommandListKind::Graphics,
+                        vb.buffer,
+                        vb.offset,
+                        vb.size,
+                    ) {
+                        Ok(Some(resolved)) => {
+                            any_ia_shadow |= resolved.is_shadow;
+                            if resolved.is_shadow || self.ia_shadow_redirected {
+                                vb_changed = true;
+                            }
+                            new_views.push(gantry_host_api::command::VertexBufferView {
+                                buffer: resolved.buffer_id,
+                                offset: resolved.offset,
+                                stride: vb.stride,
+                                size: vb.size,
+                            });
+                        }
+                        Ok(None) => new_views.push(*vb),
+                        Err(e) => {
+                            let reason = crate::trace::classify_host_pipeline_error(&e);
+                            self.record_err_for("ShadowResolveVertexBuffer", Err(e));
+                            return Err(reason);
+                        }
+                    }
+                }
+                resolved_vbs.push((*slot, new_views));
+            }
+            if vb_changed {
+                for (slot, views) in resolved_vbs {
+                    if let Err(e) = host.set_vertex_buffers(cmd, slot, &views) {
+                        let reason = crate::trace::classify_host_pipeline_error(&e);
+                        self.record_err_for("IASetVertexBuffers", Err(e));
+                        return Err(reason);
+                    }
+                }
+            }
+            if let Some(ib) = self.index_buffer {
+                match sa.resolve_read_buffer(
+                    host,
+                    cmd,
+                    CommandListKind::Graphics,
+                    ib.buffer,
+                    ib.offset,
+                    ib.size,
+                ) {
+                    Ok(Some(resolved)) => {
+                        any_ia_shadow |= resolved.is_shadow;
+                        if resolved.is_shadow || self.ia_shadow_redirected {
+                            let resolved_ib = gantry_host_api::command::IndexBufferView {
+                                buffer: resolved.buffer_id,
+                                offset: resolved.offset,
+                                size: ib.size,
+                                format: ib.format,
+                            };
+                            if let Err(e) = host.set_index_buffer(cmd, resolved_ib) {
+                                let reason = crate::trace::classify_host_pipeline_error(&e);
+                                self.record_err_for("IASetIndexBuffer", Err(e));
+                                return Err(reason);
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let reason = crate::trace::classify_host_pipeline_error(&e);
+                        self.record_err_for("ShadowResolveIndexBuffer", Err(e));
+                        return Err(reason);
+                    }
+                }
+            }
+            self.ia_shadow_redirected = any_ia_shadow;
+            self.last_ia_shadow_generation = sa.generation();
+        }
+
+        if sa.generation() != self.last_graphics_shadow_generation {
+            self.graphics_root.dirty = true;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(in crate::cmdlist) fn flush_graphics_root(
         &mut self,
         host: &Arc<dyn HostGpu>,
         cmd: CommandListId,
     ) -> Result<(), &'static str> {
+        self.flush_graphics_root_with_shadow(host, cmd, None, false)
+    }
+
+    pub(in crate::cmdlist) fn flush_graphics_root_with_shadow(
+        &mut self,
+        host: &Arc<dyn HostGpu>,
+        cmd: CommandListId,
+        shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
+        shadow_mode: bool,
+    ) -> Result<(), &'static str> {
         if self.graphics_pso.is_none() {
             return Err("no_graphics_pipeline");
         }
-        if !self.graphics_root.dirty {
+        let active_shadow = if shadow_mode { shadow_arena } else { None };
+        let shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
+        let shadow_changed =
+            active_shadow.is_some() && shadow_gen != self.last_graphics_shadow_generation;
+        if !self.graphics_root.dirty && !shadow_changed {
             return Ok(());
         }
         let pso_ordinal = if crate::trace::d3d12_trace_enabled() {
@@ -1786,17 +2030,25 @@ impl Recording {
         let res = self.graphics_root.replay_with_bound_tables(
             &**host,
             cmd,
+            CommandListKind::Graphics,
             "graphics",
             &mut ops,
             Some(&mut self.bound_table_ranges),
             pso_ordinal,
-            None,
+            active_shadow,
+            0,
+            false,
         );
         if let Some(seg) = self.segments.last_mut() {
             seg.replay_ops.extend(ops);
         }
         match res {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Some(sa) = active_shadow {
+                    self.last_graphics_shadow_generation = sa.generation();
+                }
+                Ok(())
+            }
             Err(e) => {
                 let reason = crate::trace::classify_host_pipeline_error(&e);
                 self.record_err_for("FlushGraphicsRoot", Err(e));
@@ -1816,25 +2068,75 @@ impl Recording {
             return Err("no_compute_pipeline");
         }
         let active_shadow = if shadow_mode { shadow_arena } else { None };
+        if let Some(sa) = active_shadow.filter(|sa| sa.has_any()) {
+            let _ = sa.reconcile_coherent_cpu_writes();
+            // Reconcile bound compute descriptor tables and bindless CBV/SRV/UAV heap against
+            // live `SlabOwnershipMap` (promoting UAV & Mixed SRV slots in-band outside render pass).
+            let mut heap_refs: Vec<Arc<crate::heap::HeapEntry>> = self
+                .compute_root
+                .tables
+                .values()
+                .map(|t| Arc::clone(&t.heap))
+                .collect();
+            if let Some(h) = self.bound_cbv_srv_uav_heap.as_ref() {
+                heap_refs.push(Arc::clone(h));
+            }
+            if !heap_refs.is_empty()
+                && let Err(e) = super::super::shadow_arena::reconcile_heaps_for_shadow(
+                    &**host,
+                    cmd,
+                    CommandListKind::Compute,
+                    heap_refs.iter().map(Arc::as_ref),
+                    sa,
+                )
+            {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                self.record_err_for("ShadowReconcileComputeTables", Err(e));
+                return Err(reason);
+            }
+        }
         let shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
         let shadow_changed = active_shadow.is_some() && shadow_gen != self.last_shadow_generation;
         if !self.compute_root.dirty && !shadow_changed {
             return Ok(());
         }
-        // Pre-validate every bound root descriptor against live shadows before emitting any host
-        // call so a chunk-crossing descriptor fails closed with zero partial root state flushed.
+        // Pre-validate bound root descriptors that will route to `S_shadow` (UAV/mutating or
+        // non-`AllGuest` CBV/SRV) so a chunk-crossing descriptor fails closed with zero partial
+        // root state flushed.
         if let Some(sa) = active_shadow.filter(|sa| sa.has_any()) {
-            for &(address, size, buf_id_opt, _) in self.compute_root.descriptors.values() {
-                if let Some(buf_id) = buf_id_opt {
-                    match sa.resolve_root_descriptor(buf_id, address, size) {
-                        Ok(_)
-                        | Err(super::super::shadow_arena::ShadowResolveError::NotShadowed) => {}
+            let active_params = self
+                .compute_root
+                .pso_params
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or(&self.compute_root.params);
+            for (&param, &(address, size, buf_id_opt, _)) in &self.compute_root.descriptors {
+                let Some(buf_id) = buf_id_opt else {
+                    continue;
+                };
+                let Some(entry) = sa.get(buf_id) else {
+                    continue;
+                };
+                let Some(slab_off) = address.checked_sub(entry.slab_host_bda) else {
+                    return Err("invalid_shadow_offset");
+                };
+                let is_uav = matches!(
+                    active_params.get(param as usize),
+                    Some(crate::root_sig::RootParamMeta::Uav { .. })
+                ) || (param < 64
+                    && (self.compute_pso_mutating_root_param_mask & (1u64 << param)) != 0);
+                let needs_shadow = is_uav
+                    || entry.classify_range(slab_off, slab_off.saturating_add(size))
+                        != super::super::shadow_arena::RangeClassification::AllGuest;
+                if needs_shadow {
+                    match entry.resolve_range(slab_off, size) {
+                        Ok(_) => {}
                         Err(
                             super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary,
-                        ) => return Err("shadow_chunk_crossing"),
-                        Err(super::super::shadow_arena::ShadowResolveError::InvalidOffset) => {
-                            return Err("invalid_shadow_offset");
+                        ) => {
+                            return Err("shadow_chunk_crossing");
                         }
+                        Err(_) => return Err("invalid_shadow_offset"),
                     }
                 }
             }
@@ -1850,14 +2152,19 @@ impl Recording {
         let res = self.compute_root.replay_with_bound_tables(
             &**host,
             cmd,
+            CommandListKind::Compute,
             "compute",
             &mut ops,
             Some(&mut self.bound_table_ranges),
             pso_ordinal,
             active_shadow,
+            self.compute_pso_mutating_root_param_mask,
+            true,
         );
         for op in &ops {
-            if let ReplayOp::SetRootDescriptor(desc) = op {
+            if let ReplayOp::SetRootDescriptor(desc) | ReplayOp::SetMutatingRootDescriptor(desc) =
+                op
+            {
                 self.segment_bound_descriptor_params.insert(desc.parameter);
             }
         }
@@ -1866,8 +2173,8 @@ impl Recording {
         }
         match res {
             Ok(()) => {
-                if active_shadow.is_some() {
-                    self.last_shadow_generation = shadow_gen;
+                if let Some(sa) = active_shadow {
+                    self.last_shadow_generation = sa.generation();
                 }
                 Ok(())
             }
@@ -1904,6 +2211,7 @@ impl Recording {
         else {
             return Err("missing_va_table_owner");
         };
+        va_owner.reconcile_shadow_before_sync();
         let current_gen = buffer_addrs.mutation_generation();
         let current_shadow_gen = va_owner.active_shadow_generation();
         let cached = if shadow_safe {

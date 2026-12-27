@@ -391,12 +391,24 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
         }
         return;
     }
+    let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
+        == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+    let active_shadow = obj.state.shadow_arena().map(Arc::as_ref);
+    if let Err(reason) =
+        rec.prepare_graphics_shadow_state(&*obj.state.host, active_shadow, shadow_mode)
+    {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", reason);
+        return;
+    }
     let Some(cmd) = rec.ensure_pass_open(&*obj.state.host) else {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "ensure_pass_open_failed");
         return;
     };
-    if let Err(reason) = rec.flush_graphics_root(&obj.state.host, cmd) {
+    if let Err(reason) =
+        rec.flush_graphics_root_with_shadow(&obj.state.host, cmd, active_shadow, shadow_mode)
+    {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", reason);
         return;
@@ -576,6 +588,16 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
         }
         return;
     }
+    let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
+        == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+    let active_shadow = obj.state.shadow_arena().map(Arc::as_ref);
+    if let Err(reason) =
+        rec.prepare_graphics_shadow_state(&*obj.state.host, active_shadow, shadow_mode)
+    {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", reason);
+        return;
+    }
     let Some(cmd) = rec.ensure_pass_open(&*obj.state.host) else {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected(
@@ -584,7 +606,9 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
         );
         return;
     };
-    if let Err(reason) = rec.flush_graphics_root(&obj.state.host, cmd) {
+    if let Err(reason) =
+        rec.flush_graphics_root_with_shadow(&obj.state.host, cmd, active_shadow, shadow_mode)
+    {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", reason);
         return;
@@ -839,6 +863,18 @@ pub(super) unsafe fn cmd_dispatch_inner(
         return;
     };
     let shadow_mode = diag_mode == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+    let active_sa = shadow_mode
+        .then(|| obj.state.shadow_arena().map(Arc::as_ref))
+        .flatten();
+    if let Err(e) =
+        pending_written.promote_in_band(&*obj.state.host, cmd, CommandListKind::Compute, active_sa)
+    {
+        let reason = crate::trace::classify_host_pipeline_error(&e);
+        rec.record_err_for("ShadowPromoteCompute", Err(e));
+        crate::trace::record_compute_dispatch_rejected();
+        crate::trace::trace_cmdlist_dispatch_rejected(reason);
+        return;
+    }
     if let Err(reason) = rec.flush_compute_root(
         &obj.state.host,
         cmd,
@@ -1508,6 +1544,7 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_index_buffer(
             .unwrap_or_else(|p| p.into_inner());
         rec.index_buffer = None;
         rec.guest_index_buffer = None;
+        rec.last_ia_shadow_generation = 0;
         crate::trace::trace_cmdlist_ia_set_index_buffer(false, 0, false);
         return;
     }
@@ -1548,6 +1585,7 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_index_buffer(
         .unwrap_or_else(|p| p.into_inner());
     rec.index_buffer = Some(ib_view);
     rec.guest_index_buffer = Some((ib_view, v));
+    rec.last_ia_shadow_generation = 0;
     rec.ensure_recording_epoch();
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
@@ -1629,6 +1667,7 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
         rec.guest_vertex_buffers
             .insert(start_slot + idx as u32, (*host_vb, *guest_vb));
     }
+    rec.last_ia_shadow_generation = 0;
     rec.ensure_recording_epoch();
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {

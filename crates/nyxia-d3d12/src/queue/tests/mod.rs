@@ -4625,6 +4625,7 @@ fn execute_query_resolves_mirrors_guest_va_when_host_map_fails() {
         },
         query: Some(query),
         pinner: Some(pinner),
+        shadow_arena: None,
     }]);
     assert!(guest_mem[0..8].iter().all(|&b| b == 0xAA));
     assert_eq!(
@@ -7334,8 +7335,8 @@ mod issue_1038_tests {
             assert_eq!((xvt.close)(cl.as_void_ptr()), crate::com::S_OK);
             submits_before_exec = host_impl.submit_count.load(Ordering::Acquire);
             assert_eq!(
-                submits_before_exec, 1,
-                "immediate shadow initial-fill copy must submit once during recording (#1046)"
+                submits_before_exec, 0,
+                "lazy shadow allocation performs zero blocking initial-fill submits during recording (#1066)"
             );
             let ptrs: [*mut c_void; 1] = [cl.as_void_ptr()];
             queue_execute_command_lists(queue.as_void_ptr(), 1, ptrs.as_ptr());

@@ -11,6 +11,9 @@
 //! slot `24` (`+0xC0`), `UpdatePageMappingsX` at slot `31` (`+0xF8`), `PresentX` at slot `32`
 //! (`+0x100`), and `ExecuteCommandListsX` at slot `35` (`+0x118`).
 
+#[cfg(test)]
+pub(crate) mod completion;
+#[cfg(not(test))]
 mod completion;
 mod diag;
 mod present;

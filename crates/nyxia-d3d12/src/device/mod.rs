@@ -938,8 +938,10 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             Arc::clone(&buffer_addrs),
             Arc::clone(&deferred_buffer_reaper),
         )
-        .with_device_timeline(Arc::clone(&device_timeline)),
+        .with_device_timeline(Arc::clone(&device_timeline))
+        .with_guest_memory_hooks(virtual_allocation_query.clone(), memory_pinner.clone()),
     );
+    upload_tracker.attach_shadow_arena(&shadow_arena);
     let va_table = Arc::new(GpuVaTableOwner::new(
         Arc::clone(&host),
         Arc::clone(&buffer_addrs),

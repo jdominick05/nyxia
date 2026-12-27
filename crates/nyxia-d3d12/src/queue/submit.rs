@@ -296,6 +296,18 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         );
         return;
     }
+    // Reconcile coherent zero-copy UMA CPU writes over active `Shadow` 4 KiB pages at submit
+    // boundary (`#1066`, zero-cost atomic fast path when no shadows exist).
+    if let Some(sa) = obj
+        .state
+        .upload_tracker
+        .shadow_arena()
+        .and_then(|w| w.upgrade())
+        && sa.has_any()
+    {
+        sa.advance_reconcile_epoch();
+        let _ = sa.reconcile_coherent_cpu_writes();
+    }
     // SAFETY: Caller passes `num_command_lists` valid `ID3D12GraphicsCommandList` pointers.
     let slice = unsafe { std::slice::from_raw_parts(command_lists, num_command_lists as usize) };
     let mut ids = Vec::new();
@@ -412,6 +424,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             .flat_map(|cl| {
                 let query = cl.state.virtual_allocation_query();
                 let pinner = cl.state.memory_pinner();
+                let shadow_arena = cl.state.shadow_arena().cloned();
                 cl.state
                     .snapshot_pending_uma_copies()
                     .into_iter()
@@ -419,6 +432,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         copy,
                         query: query.clone(),
                         pinner: pinner.clone(),
+                        shadow_arena: shadow_arena.clone(),
                     })
             })
             .collect();
@@ -427,6 +441,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             .flat_map(|cl| {
                 let query = cl.state.virtual_allocation_query();
                 let pinner = cl.state.memory_pinner();
+                let shadow_arena = cl.state.shadow_arena().cloned();
                 cl.state
                     .snapshot_pending_query_resolves()
                     .into_iter()
@@ -434,6 +449,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         resolve,
                         query: query.clone(),
                         pinner: pinner.clone(),
+                        shadow_arena: shadow_arena.clone(),
                     })
             })
             .collect();
@@ -987,6 +1003,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             .flat_map(|cl| {
                 let query = cl.state.virtual_allocation_query();
                 let pinner = cl.state.memory_pinner();
+                let shadow_arena = cl.state.shadow_arena().cloned();
                 cl.state
                     .snapshot_pending_uma_copies()
                     .into_iter()
@@ -994,6 +1011,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         copy,
                         query: query.clone(),
                         pinner: pinner.clone(),
+                        shadow_arena: shadow_arena.clone(),
                     })
             })
             .collect();
@@ -1002,6 +1020,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             .flat_map(|cl| {
                 let query = cl.state.virtual_allocation_query();
                 let pinner = cl.state.memory_pinner();
+                let shadow_arena = cl.state.shadow_arena().cloned();
                 cl.state
                     .snapshot_pending_query_resolves()
                     .into_iter()
@@ -1009,6 +1028,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         resolve,
                         query: query.clone(),
                         pinner: pinner.clone(),
+                        shadow_arena: shadow_arena.clone(),
                     })
             })
             .collect();
