@@ -9873,3 +9873,530 @@ fn shadow_arena_mixed_4kib_page_subpage_clamped_hashing_and_pinner_fail_closed()
     host.end_command_list(cmd).unwrap();
     host.destroy_command_list(cmd);
 }
+
+#[test]
+fn shadow_arena_boundary_expand_reconciles_prior_coherent_cpu_write_before_rebaselining() {
+    use crate::cmdlist::shadow_arena::{
+        PromoteMode, RangeClassification, SlabOwnershipMap, hash_page_bytes,
+    };
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+    use gantry_host_api::command::BufferRange;
+
+    struct OkPin;
+    impl GuestMemoryPin for OkPin {}
+    struct TestPinner;
+    impl GuestMemoryPinner for TestPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(OkPin))
+        }
+    }
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    // 1. Pure `SlabOwnershipMap::promote` unit check (plain adjacent expand + partial overlap):
+    {
+        let mut guest = vec![0x11u8; 8192];
+        let mut map = SlabOwnershipMap::new(8192);
+        assert!(map.promote(0, 100, &mut |s, e| hash_page_bytes(
+            &guest[s as usize..e as usize]
+        )));
+        // Coherent CPU write modifies `[0..100)` BEFORE any reconcile call.
+        guest[50] = 0xEE;
+        // Promoting adjacent `[100..200)` MUST detect the CPU write on `[0..100)`, invalidate
+        // `[0..100)` back to `RangeOwner::Guest`, and promote ONLY `[100..200)`.
+        assert!(map.promote(100, 200, &mut |s, e| hash_page_bytes(
+            &guest[s as usize..e as usize]
+        )));
+        assert_eq!(map.classify(0, 100), RangeClassification::AllGuest);
+        assert_eq!(map.classify(100, 200), RangeClassification::AllShadow);
+        assert_eq!(
+            map.ranges()
+                .iter()
+                .map(|r| (r.start, r.end))
+                .collect::<Vec<_>>(),
+            vec![(100, 200)]
+        );
+
+        // Partial overlap `[150..300)` after a CPU write to `[100..200)` invalidates `[100..200)`
+        // first, leaving `[100..150)` as `Guest` and promoting `[150..300)` to `Shadow`.
+        guest[120] = 0xDD;
+        assert!(map.promote(150, 300, &mut |s, e| hash_page_bytes(
+            &guest[s as usize..e as usize]
+        )));
+        assert_eq!(map.classify(100, 150), RangeClassification::AllGuest);
+        assert_eq!(map.classify(150, 300), RangeClassification::AllShadow);
+        assert_eq!(
+            map.ranges()
+                .iter()
+                .map(|r| (r.start, r.end))
+                .collect::<Vec<_>>(),
+            vec![(150, 300)]
+        );
+
+        // Unmodified boundary `[150..300)` still coalesces cleanly with adjacent `[300..400)`.
+        assert!(map.promote(300, 400, &mut |s, e| hash_page_bytes(
+            &guest[s as usize..e as usize]
+        )));
+        assert_eq!(
+            map.ranges()
+                .iter()
+                .map(|r| (r.start, r.end))
+                .collect::<Vec<_>>(),
+            vec![(150, 400)]
+        );
+    }
+
+    // 2. End-to-end `ShadowArenaOwner::promote_range_to_shadow` (plain expand + overlapping RMW +
+    //    FullOverwrite):
+    let test_host = Arc::new(ReplayTestHost::new());
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+
+    let slab_size = 2 * 4096u64;
+    let mut guest_ram = vec![0x22u8; slab_size as usize];
+    let base_va = guest_ram.as_mut_ptr() as u64;
+    let va_query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        let addr_u64 = addr as u64;
+        if (base_va..base_va + slab_size).contains(&addr_u64) {
+            Some(GuestVirtualAllocation {
+                allocation_base: base_va as usize,
+                allocation_size: slab_size as usize,
+                region_base: base_va as usize,
+                region_size: slab_size as usize,
+                committed: true,
+                protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
+            })
+        } else {
+            None
+        }
+    });
+
+    let shadow_arena = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline))
+        .with_guest_memory_hooks(Some(Arc::clone(&va_query)), Some(Arc::new(TestPinner))),
+    );
+    let va_table = Arc::new(GpuVaTableOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&reaper),
+    ));
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig::default()));
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
+
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let slab_bda = host.buffer_address(slab_buf).unwrap();
+    let dst_buf = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(base_va, slab_size, slab_buf);
+    let entry = shadow_arena.ensure_shadow(slab_buf).expect("shadow").entry;
+    let shadow_buf = entry.chunks[0].buffer_id;
+    let shadow_bda = entry.chunks[0].shadow_bda;
+
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+
+    // 2a. Promote `[0..100)`, coherent CPU write to `[0..100)`, then promote adjacent `[100..200)`
+    //     BEFORE submit reconcile -> `[0..100)` MUST be invalidated back to `RangeOwner::Guest`
+    //     (serving fresh CPU bytes via both `CopyBufferRegion` and VA table!) while `[100..200)`
+    //     becomes `RangeOwner::Shadow`.
+    assert!(
+        shadow_arena
+            .promote_range_to_shadow(
+                &*host,
+                cmd,
+                CommandListKind::Compute,
+                slab_buf,
+                0,
+                100,
+                PromoteMode::ReadModifyWrite,
+            )
+            .expect("promote [0..100)")
+    );
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 100)]);
+
+    for b in &mut guest_ram[0..100] {
+        *b = 0xAA;
+    }
+    let inv_before = shadow_arena
+        .ownership_telemetry()
+        .coherent_page_invalidations;
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    assert!(
+        shadow_arena
+            .promote_range_to_shadow(
+                &*host,
+                cmd,
+                CommandListKind::Compute,
+                slab_buf,
+                100,
+                100,
+                PromoteMode::ReadModifyWrite,
+            )
+            .expect("promote adjacent [100..200)")
+    );
+    assert_eq!(
+        shadow_arena
+            .ownership_telemetry()
+            .coherent_page_invalidations,
+        inv_before + 1
+    );
+    assert_eq!(entry.classify_range(0, 100), RangeClassification::AllGuest);
+    assert_eq!(
+        entry.classify_range(100, 200),
+        RangeClassification::AllShadow
+    );
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(100, 200)]);
+
+    let copy_plan = shadow_arena
+        .plan_shadow_aware_buffer_copies(slab_buf, 0, dst_buf, 0, 200)
+        .expect("plan after plain-expand reconcile");
+    assert_eq!(
+        copy_plan.copies,
+        vec![
+            BufferCopy::new(BufferRange::new(slab_buf, 0, 100), dst_buf, 0),
+            BufferCopy::new(BufferRange::new(shadow_buf, 100, 100), dst_buf, 100),
+        ],
+        "[0..100) MUST read fresh CPU bytes from live slab_buf, NOT laundered stale shadow_buf!"
+    );
+    va_table.sync_shadow_safe_snapshot().expect("va sync");
+    let snap = va_table.latest_shadow_safe_snapshot().unwrap();
+    assert!(matches!(
+        snap.lookup_guest_va(base_va, 100),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == slab_bda
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(base_va + 100, 100),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == shadow_bda + 100
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
+    ));
+
+    // 2b. Overlapping `ReadModifyWrite` promotion `[0..300)` after coherent CPU write to `[100..200)`:
+    //     `[100..200)` MUST be invalidated FIRST so the in-band `guest -> shadow` copy covers the
+    //     ENTIRE `[0..300)` (bringing fresh CPU bytes from `[100..200)` into `S_shadow`) instead
+    //     of skipping `[100..200)`!
+    guest_ram[150] = 0xBB;
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    assert!(
+        shadow_arena
+            .promote_range_to_shadow(
+                &*host,
+                cmd,
+                CommandListKind::Compute,
+                slab_buf,
+                0,
+                300,
+                PromoteMode::ReadModifyWrite,
+            )
+            .expect("overlapping rmw promote [0..300)")
+    );
+    assert_eq!(
+        *test_host.captured_buffer_copies.lock().unwrap(),
+        vec![BufferCopy::new(
+            BufferRange::new(slab_buf, 0, 300),
+            shadow_buf,
+            0,
+        )],
+        "invalidated [100..200) MUST be re-copied guest->shadow inside overlapping RMW [0..300)!"
+    );
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 300)]);
+
+    // 2c. Adjacent `FullOverwrite` promotion `[300..400)` after coherent CPU write to `[0..300)`:
+    //     `[0..300)` stays `RangeOwner::Guest` (fresh CPU bytes preserved!) and ONLY `[300..400)`
+    //     becomes `RangeOwner::Shadow`.
+    guest_ram[10] = 0xCC;
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    assert!(
+        shadow_arena
+            .promote_range_to_shadow(
+                &*host,
+                cmd,
+                CommandListKind::Compute,
+                slab_buf,
+                300,
+                100,
+                PromoteMode::FullOverwrite,
+            )
+            .expect("adjacent full-overwrite promote [300..400)")
+    );
+    assert!(
+        test_host.captured_buffer_copies.lock().unwrap().is_empty(),
+        "FullOverwrite [300..400) needs no pre-copy"
+    );
+    assert_eq!(entry.classify_range(0, 300), RangeClassification::AllGuest);
+    assert_eq!(
+        entry.classify_range(300, 400),
+        RangeClassification::AllShadow
+    );
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(300, 400)]);
+
+    host.end_command_list(cmd).unwrap();
+    host.destroy_command_list(cmd);
+}
+
+#[test]
+fn shadow_arena_cap_merge_reconciles_prior_coherent_cpu_write_before_rebaselining() {
+    use crate::cmdlist::shadow_arena::{
+        PromoteMode, RangeClassification, SlabOwnershipMap, hash_page_bytes,
+    };
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+    use gantry_host_api::command::BufferRange;
+
+    struct OkPin;
+    impl GuestMemoryPin for OkPin {}
+    struct TestPinner;
+    impl GuestMemoryPinner for TestPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(OkPin))
+        }
+    }
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    // 1. Pure `SlabOwnershipMap::promote` cap-merge unit check:
+    {
+        let mut guest = vec![0x33u8; 32 * 1024];
+        let mut map = SlabOwnershipMap::with_max_ranges(32 * 1024, 3);
+        // Fill `max_ranges = 3`: `[0..100)`, `[200..300)` (smallest gap = 100), `[8192..8292)`.
+        for &(s, e) in &[(0u64, 100u64), (200, 300), (8192, 8292)] {
+            assert!(map.promote(s, e, &mut |a, b| hash_page_bytes(
+                &guest[a as usize..b as usize]
+            )));
+        }
+        // Coherent CPU write modifies `[0..100)` BEFORE submit reconcile.
+        guest[42] = 0xF1;
+        // Promote disjoint `[16384..16484)` (would trigger cap-merge of `[0..100)` + `[200..300)`).
+        assert!(map.promote(16384, 16484, &mut |a, b| hash_page_bytes(
+            &guest[a as usize..b as usize]
+        )));
+        assert_eq!(map.classify(0, 100), RangeClassification::AllGuest);
+        assert_eq!(
+            map.ranges()
+                .iter()
+                .map(|r| (r.start, r.end))
+                .collect::<Vec<_>>(),
+            vec![(200, 300), (8192, 8292), (16384, 16484)]
+        );
+    }
+
+    // 2. End-to-end `ShadowArenaOwner::promote_range_to_shadow` cap-merge paths:
+    let test_host = Arc::new(ReplayTestHost::new());
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+
+    let slab_size = 32 * 1024u64;
+    let mut guest_ram = vec![0x44u8; slab_size as usize];
+    let base_va = guest_ram.as_mut_ptr() as u64;
+    let va_query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        let addr_u64 = addr as u64;
+        if (base_va..base_va + slab_size).contains(&addr_u64) {
+            Some(GuestVirtualAllocation {
+                allocation_base: base_va as usize,
+                allocation_size: slab_size as usize,
+                region_base: base_va as usize,
+                region_size: slab_size as usize,
+                committed: true,
+                protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
+            })
+        } else {
+            None
+        }
+    });
+
+    let shadow_arena = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline))
+        .with_guest_memory_hooks(Some(Arc::clone(&va_query)), Some(Arc::new(TestPinner))),
+    );
+
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let dst_buf = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(base_va, slab_size, slab_buf);
+    let entry = shadow_arena.ensure_shadow(slab_buf).expect("shadow").entry;
+    let shadow_buf = entry.chunks[0].buffer_id;
+
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+
+    // 2a. Single-page cap-merge invalidation: fill `max_ranges = 3` with `[0..100)`, `[200..300)`,
+    //     and `[8192..8292)`. Coherent CPU write modifies `[0..100)` BEFORE submit reconcile.
+    //     Promoting `[16384..16484)` MUST detect the CPU write on `[0..100)`, invalidate `[0..100)`
+    //     back to `RangeOwner::Guest`, and leave `[0..100)` serving fresh CPU bytes (never stale
+    //     `S_shadow`!).
+    entry.set_max_ownership_ranges_for_test(3);
+    for &(off, len) in &[(0u64, 100u64), (200, 100), (8192, 100)] {
+        assert!(
+            shadow_arena
+                .promote_range_to_shadow(
+                    &*host,
+                    cmd,
+                    CommandListKind::Compute,
+                    slab_buf,
+                    off,
+                    len,
+                    PromoteMode::FullOverwrite,
+                )
+                .expect("seed cap range")
+        );
+    }
+    guest_ram[25] = 0xE7;
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    assert!(
+        shadow_arena
+            .promote_range_to_shadow(
+                &*host,
+                cmd,
+                CommandListKind::Compute,
+                slab_buf,
+                16384,
+                100,
+                PromoteMode::FullOverwrite,
+            )
+            .expect("cap-merge trigger promote")
+    );
+    assert_eq!(entry.classify_range(0, 100), RangeClassification::AllGuest);
+    assert_eq!(
+        entry.shadow_ranges_snapshot(),
+        vec![(200, 300), (8192, 8292), (16384, 16484)]
+    );
+    assert!(
+        test_host.captured_buffer_copies.lock().unwrap().is_empty(),
+        "invalidating [0..100) freed a range slot so no cap-merge copy was needed"
+    );
+    let plan_after = shadow_arena
+        .plan_shadow_aware_buffer_copies(slab_buf, 0, dst_buf, 0, 300)
+        .expect("plan after cap-merge reconcile");
+    assert_eq!(
+        plan_after.copies,
+        vec![
+            BufferCopy::new(BufferRange::new(slab_buf, 0, 200), dst_buf, 0),
+            BufferCopy::new(BufferRange::new(shadow_buf, 200, 100), dst_buf, 200),
+        ],
+        "[0..100) MUST route to live slab_buf (fresh CPU bytes), NOT stale shadow_buf!"
+    );
+
+    // 2b. Multi-page cap-merge where `max_ranges = 2` STILL overflows after boundary invalidation:
+    //     Seed `[0..4200)` (page 0 `[0..4096)` + page 1 `[4096..4200)`) and `[4300..4400)`.
+    //     Coherent CPU write modifies `guest_ram[4150]` (inside `[4096..4200)`).
+    //     Promoting `[16384..16484)` (`FullOverwrite`) MUST invalidate `[4096..4200)` FIRST (trimming
+    //     `[0..4200)` to `[0..4096)`), then re-plan the cap-merge gap as `[4096..4300)` (NOT just
+    //     `[4200..4300)`!) and copy ALL of `[4096..4300)` `guest -> shadow` in-band BEFORE
+    //     re-baselining page 1!
+    let slab2_buf = make_slab_buf(&*host, slab_size);
+    let mut guest_ram2 = vec![0x55u8; slab_size as usize];
+    let base_va2 = guest_ram2.as_mut_ptr() as u64;
+    let va_query2: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        let addr_u64 = addr as u64;
+        if (base_va2..base_va2 + slab_size).contains(&addr_u64) {
+            Some(GuestVirtualAllocation {
+                allocation_base: base_va2 as usize,
+                allocation_size: slab_size as usize,
+                region_base: base_va2 as usize,
+                region_size: slab_size as usize,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        } else {
+            None
+        }
+    });
+    let addrs2 = Arc::new(BufferAddressRegistry::default());
+    let sa2 = Arc::new(
+        ShadowArenaOwner::new(Arc::clone(&host), Arc::clone(&addrs2), Arc::clone(&reaper))
+            .with_device_timeline(Arc::clone(&timeline))
+            .with_guest_memory_hooks(Some(va_query2), Some(Arc::new(TestPinner))),
+    );
+    addrs2.insert_uma_slab(base_va2, slab_size, slab2_buf);
+    let entry2 = sa2.ensure_shadow(slab2_buf).expect("shadow2").entry;
+    let shadow2_buf = entry2.chunks[0].buffer_id;
+    entry2.set_max_ownership_ranges_for_test(2);
+
+    assert!(
+        sa2.promote_range_to_shadow(
+            &*host,
+            cmd,
+            CommandListKind::Compute,
+            slab2_buf,
+            0,
+            4200,
+            PromoteMode::FullOverwrite,
+        )
+        .expect("seed [0..4200)")
+    );
+    assert!(
+        sa2.promote_range_to_shadow(
+            &*host,
+            cmd,
+            CommandListKind::Compute,
+            slab2_buf,
+            4300,
+            100,
+            PromoteMode::FullOverwrite,
+        )
+        .expect("seed [4300..4400)")
+    );
+
+    // Coherent CPU write inside `[4096..4200)` (page 1 tail of `[0..4200)`):
+    guest_ram2[4150] = 0x9D;
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    assert!(
+        sa2.promote_range_to_shadow(
+            &*host,
+            cmd,
+            CommandListKind::Compute,
+            slab2_buf,
+            16384,
+            100,
+            PromoteMode::FullOverwrite,
+        )
+        .expect("multi-page cap-merge promote")
+    );
+    assert_eq!(
+        *test_host.captured_buffer_copies.lock().unwrap(),
+        vec![BufferCopy::new(
+            BufferRange::new(slab2_buf, 4096, 204),
+            shadow2_buf,
+            4096,
+        )],
+        "invalidated [4096..4200) MUST be re-copied guest->shadow together with [4200..4300) as [4096..4300) before re-baselining!"
+    );
+    assert_eq!(
+        entry2.shadow_ranges_snapshot(),
+        vec![(0, 4400), (16384, 16484)]
+    );
+
+    // Page 0 (`[0..4096)`) preserved its original baseline hash: a coherent CPU write to page 0
+    // is still accurately detected by subsequent reconcile!
+    guest_ram2[10] = 0x7A;
+    sa2.advance_reconcile_epoch();
+    assert_eq!(sa2.reconcile_coherent_cpu_writes(), 1);
+    assert_eq!(
+        entry2.shadow_ranges_snapshot(),
+        vec![(4096, 4400), (16384, 16484)]
+    );
+
+    host.end_command_list(cmd).unwrap();
+    host.destroy_command_list(cmd);
+}

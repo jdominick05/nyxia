@@ -275,6 +275,14 @@ pub struct PromotePlan {
     /// enforcement merges. MUST ALWAYS be copied `guest -> shadow` before committing `Shadow`
     /// ownership — even under `PromoteMode::FullOverwrite`.
     pub cap_merge_gaps: Vec<(u64, u64)>,
+    /// Pre-existing tracked clamped boundary sub-pages `(old_start, old_end, stored_hash)` whose
+    /// clamped bounds would change (or whose hash would be dropped past
+    /// [`MAX_HASHED_PAGES_PER_RANGE`]) during this promotion (either by plain coalescing with
+    /// `[start, end)` or by `max_ranges` cap-merge). Callers MUST reconcile these against live
+    /// guest RAM and invalidate any mismatched sub-pages via
+    /// [`SlabOwnershipMap::apply_modified_subpages`] BEFORE emitting gap copies or re-baselining
+    /// hashes so coherent CPU writes are never laundered into a wider baseline.
+    pub boundary_subpages_to_verify: Vec<(u64, u64, u64)>,
     /// Clamped `(sub_start, sub_end)` sub-pages whose guest-RAM hashes must be computed outside
     /// locks prior to committing [`SlabOwnershipMap::promote`].
     pub subpages_to_hash: Vec<(u64, u64)>,
@@ -479,10 +487,130 @@ impl SlabOwnershipMap {
         self.plan_promote(start, end, false, false).cap_merge_gaps
     }
 
+    /// Collect every tracked clamped boundary sub-page `(old_start, old_end, stored_hash)` of
+    /// `ex` whose stored hash would not be preserved verbatim inside merged interval `[iv_s, iv_e)`
+    /// (either because its clamped `[sub_start, sub_end)` changed or because its page index fell
+    /// past [`MAX_HASHED_PAGES_PER_RANGE`]).
+    fn collect_changed_boundary_subpages(
+        ex: &ShadowRange,
+        iv_s: u64,
+        iv_e: u64,
+        out: &mut Vec<(u64, u64, u64)>,
+    ) {
+        if (iv_s == ex.start && iv_e == ex.end) || ex.guest_page_hashes.is_empty() {
+            return;
+        }
+        let ex_first = ex.first_page();
+        let iv_first = iv_s / OWNERSHIP_HASH_PAGE_BYTES;
+        let iv_last_excl = iv_e.div_ceil(OWNERSHIP_HASH_PAGE_BYTES);
+        let iv_page_span = iv_last_excl.saturating_sub(iv_first);
+        let iv_hashed_cap = iv_page_span.min(MAX_HASHED_PAGES_PER_RANGE as u64);
+
+        let check_page = |page_idx: u64, out: &mut Vec<(u64, u64, u64)>| {
+            let Some(h) = ex.page_hash(page_idx) else {
+                return;
+            };
+            if h == PAGE_HASH_UNTRACKED {
+                return;
+            }
+            let (old_s, old_e) = clamped_subpage_bounds(ex.start, ex.end, page_idx);
+            if old_s >= old_e {
+                return;
+            }
+            let (new_s, new_e) = clamped_subpage_bounds(iv_s, iv_e, page_idx);
+            let dropped_by_cap = page_idx
+                .checked_sub(iv_first)
+                .is_none_or(|d| d >= iv_hashed_cap);
+            if (old_s, old_e) != (new_s, new_e) || dropped_by_cap {
+                out.push((old_s, old_e, h));
+            }
+        };
+
+        if iv_page_span <= MAX_HASHED_PAGES_PER_RANGE as u64 {
+            let first_p = ex_first;
+            let last_p = ex.last_page_excl().saturating_sub(1);
+            check_page(first_p, out);
+            if last_p != first_p {
+                check_page(last_p, out);
+            }
+        } else {
+            for rel in 0..ex.guest_page_hashes.len() {
+                check_page(ex_first + rel as u64, out);
+            }
+        }
+    }
+
+    /// Return every pre-existing tracked clamped boundary sub-page `(old_start, old_end,
+    /// stored_hash)` whose clamped bounds would change (or whose hash would be dropped past
+    /// [`MAX_HASHED_PAGES_PER_RANGE`]) if `[start, end)` were promoted now (`#1070`).
+    #[must_use]
+    pub fn plan_promote_boundary_subpages_to_verify(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Vec<(u64, u64, u64)> {
+        let s = start.min(self.total_bytes);
+        let e = end.min(self.total_bytes);
+        if s >= e || self.ranges.is_empty() || self.classify(s, e) == RangeClassification::AllShadow
+        {
+            return Vec::new();
+        }
+        let idx = self.ranges.partition_point(|r| r.end < s);
+        let mut merged_start = s;
+        let mut merged_end = e;
+        let mut merge_end = idx;
+        while merge_end < self.ranges.len() && self.ranges[merge_end].start <= merged_end {
+            merged_start = merged_start.min(self.ranges[merge_end].start);
+            merged_end = merged_end.max(self.ranges[merge_end].end);
+            merge_end += 1;
+        }
+        let post_len = self.ranges.len() - (merge_end - idx) + 1;
+        let mut out = Vec::new();
+        if post_len <= self.max_ranges {
+            for ex in &self.ranges[idx..merge_end] {
+                Self::collect_changed_boundary_subpages(ex, merged_start, merged_end, &mut out);
+            }
+            return out;
+        }
+        let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(post_len);
+        for r in &self.ranges[..idx] {
+            intervals.push((r.start, r.end));
+        }
+        intervals.push((merged_start, merged_end));
+        for r in &self.ranges[merge_end..] {
+            intervals.push((r.start, r.end));
+        }
+        while intervals.len() > self.max_ranges {
+            let mut best_i = 0usize;
+            let mut best_gap = u64::MAX;
+            for i in 0..(intervals.len() - 1) {
+                let gap = intervals[i + 1].0.saturating_sub(intervals[i].1);
+                if gap < best_gap {
+                    best_gap = gap;
+                    best_i = i;
+                }
+            }
+            let (_, r_e) = intervals.remove(best_i + 1);
+            intervals[best_i].1 = r_e;
+        }
+        let mut iv_idx = 0usize;
+        for ex in &self.ranges {
+            while iv_idx < intervals.len() && intervals[iv_idx].1 < ex.end {
+                iv_idx += 1;
+            }
+            if let Some(&(iv_s, iv_e)) = intervals.get(iv_idx) {
+                Self::collect_changed_boundary_subpages(ex, iv_s, iv_e, &mut out);
+            }
+        }
+        out
+    }
+
     /// Compute the full pre-commit plan for promoting `[start, end)` (`#1070`):
     /// - `promote_gaps`: `Guest` gaps inside `[start, end)` (when `include_promote_gaps`).
     /// - `cap_merge_gaps`: `Guest` gaps `[left.end, right.start)` absorbed by `max_ranges` cap
     ///   merges (always populated, even under `FullOverwrite`).
+    /// - `boundary_subpages_to_verify`: pre-existing tracked clamped boundary sub-pages whose
+    ///   clamped bounds would change during plain coalescing or cap-merge (when `include_hashes`).
     /// - `subpages_to_hash`: clamped `(sub_start, sub_end)` sub-pages whose hashes must be
     ///   computed outside locks prior to committing [`Self::promote`] (when `include_hashes`).
     #[must_use]
@@ -538,6 +666,7 @@ impl SlabOwnershipMap {
 
         let post_len = self.ranges.len() - (merge_end - idx) + 1;
         let mut cap_merge_gaps = Vec::new();
+        let mut boundary_subpages_to_verify = Vec::new();
         if post_len > self.max_ranges {
             // Simulate the exact closest-adjacent-pair cap merges performed by `promote`.
             // Third tuple element records `Some(orig_idx)` if unmodified from `self.ranges`,
@@ -600,6 +729,31 @@ impl SlabOwnershipMap {
                 intervals[best_i] = (l_s, r_e, None);
             }
             normalize_spans(&mut cap_merge_gaps);
+            if include_hashes {
+                let mut iv_idx = 0usize;
+                for ex in &self.ranges {
+                    while iv_idx < intervals.len() && intervals[iv_idx].1 < ex.end {
+                        iv_idx += 1;
+                    }
+                    if let Some(&(iv_s, iv_e, _)) = intervals.get(iv_idx) {
+                        Self::collect_changed_boundary_subpages(
+                            ex,
+                            iv_s,
+                            iv_e,
+                            &mut boundary_subpages_to_verify,
+                        );
+                    }
+                }
+            }
+        } else if include_hashes {
+            for ex in &self.ranges[idx..merge_end] {
+                Self::collect_changed_boundary_subpages(
+                    ex,
+                    merged_start,
+                    merged_end,
+                    &mut boundary_subpages_to_verify,
+                );
+            }
         }
 
         if subpages_to_hash.len() > 1 {
@@ -609,6 +763,7 @@ impl SlabOwnershipMap {
         PromotePlan {
             promote_gaps,
             cap_merge_gaps,
+            boundary_subpages_to_verify,
             subpages_to_hash,
         }
     }
@@ -672,6 +827,30 @@ impl SlabOwnershipMap {
         }
         if self.classify(s, e) == RangeClassification::AllShadow {
             return false;
+        }
+        // Reconcile any pre-existing tracked boundary sub-pages whose clamped bounds would change
+        // (either by coalescing with `[s, e)` or by `max_ranges` cap-merge) BEFORE coalescing or
+        // re-baselining hashes so coherent CPU writes to pre-existing `Shadow` bytes are
+        // invalidated back to `RangeOwner::Guest` instead of being laundered into a wider hash
+        // (`#1070`).
+        loop {
+            let to_verify = self.plan_promote_boundary_subpages_to_verify(s, e);
+            if to_verify.is_empty() {
+                break;
+            }
+            let mut modified = Vec::new();
+            for (old_s, old_e, old_hash) in to_verify {
+                let cur_hash = subrange_hasher(old_s, old_e);
+                if cur_hash != PAGE_HASH_UNTRACKED && cur_hash != old_hash {
+                    modified.push((old_s, old_e, old_hash));
+                }
+            }
+            if modified.is_empty() {
+                break;
+            }
+            if self.apply_modified_subpages(&modified) == 0 {
+                break;
+            }
         }
         // First range with `r.end >= s` (adjacent `r.end == s` coalesces).
         let idx = self.ranges.partition_point(|r| r.end < s);
@@ -1277,9 +1456,10 @@ impl ShadowArenaEntry {
     }
 
     /// Record `[slab_offset, slab_offset + len)` as `Shadow`-owned without emitting a GPU copy
-    /// (metadata-only helper for unit tests; runtime paths MUST use
+    /// (test-only metadata helper; runtime paths MUST use
     /// [`ShadowArenaOwner::promote_range_to_shadow`] so any unpromoted or cap-merged gaps are
     /// copied `guest -> shadow` in-band before transitioning ownership).
+    #[cfg(test)]
     pub fn record_written_range(&self, slab_offset: u64, len: u64) -> bool {
         if len == 0 || self.total_bytes == 0 {
             return false;
@@ -2631,11 +2811,20 @@ impl ShadowArenaOwner {
 
         let mut copied_spans: Vec<(u64, u64)> = Vec::new();
         let mut precomputed_subpages: HashMap<(u64, u64), u64> = HashMap::new();
+        let mut verified_boundaries: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
         let mut observed_invalidation_seq: Option<u64> = None;
         let can_hash = self.core.can_hash_guest_memory();
 
         let changed = loop {
-            let (missing_copies, missing_subpages) = {
+            enum PromoteWork {
+                VerifyBoundaries(Vec<(u64, u64, u64)>),
+                CopyAndHash {
+                    missing_copies: Vec<(u64, u64)>,
+                    missing_subpages: Vec<(u64, u64)>,
+                },
+            }
+
+            let work = {
                 let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
                 if map.classify(clamped_start, clamped_end) == RangeClassification::AllShadow {
                     return Ok(false);
@@ -2644,6 +2833,7 @@ impl ShadowArenaOwner {
                 if observed_invalidation_seq.is_some_and(|prev| prev != cur_inv_seq) {
                     copied_spans.clear();
                     precomputed_subpages.clear();
+                    verified_boundaries.clear();
                 }
                 observed_invalidation_seq = Some(cur_inv_seq);
 
@@ -2653,46 +2843,107 @@ impl ShadowArenaOwner {
                     mode == PromoteMode::ReadModifyWrite,
                     can_hash,
                 );
-                let mut needed_copies = plan.promote_gaps;
-                needed_copies.extend(plan.cap_merge_gaps);
-                let missing_copies = subtract_sorted_spans(&mut needed_copies, &copied_spans);
-                let missing_subpages: Vec<(u64, u64)> = plan
-                    .subpages_to_hash
-                    .into_iter()
-                    .filter(|sub| !precomputed_subpages.contains_key(sub))
-                    .collect();
+                // 0. Reconcile any pre-existing tracked boundary sub-pages whose clamped bounds
+                //    would change (plain expand OR cap-merge) BEFORE emitting copies or
+                //    re-baselining hashes so coherent CPU writes are never laundered (`#1070`).
+                let unverified: Vec<(u64, u64, u64)> = if can_hash {
+                    plan.boundary_subpages_to_verify
+                        .into_iter()
+                        .filter(|&(old_s, old_e, old_h)| {
+                            !matches!(
+                                verified_boundaries.get(&(old_s, old_e)),
+                                Some(&(exp_h, _)) if exp_h == old_h
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !unverified.is_empty() {
+                    PromoteWork::VerifyBoundaries(unverified)
+                } else {
+                    let mut needed_copies = plan.promote_gaps;
+                    needed_copies.extend(plan.cap_merge_gaps);
+                    let missing_copies = subtract_sorted_spans(&mut needed_copies, &copied_spans);
+                    let missing_subpages: Vec<(u64, u64)> = plan
+                        .subpages_to_hash
+                        .into_iter()
+                        .filter(|sub| !precomputed_subpages.contains_key(sub))
+                        .collect();
 
-                if missing_copies.is_empty() && missing_subpages.is_empty() {
-                    break map.promote(clamped_start, clamped_end, &mut |sub_s, sub_e| {
-                        precomputed_subpages
-                            .get(&(sub_s, sub_e))
-                            .copied()
-                            .unwrap_or(PAGE_HASH_UNTRACKED)
-                    });
+                    if missing_copies.is_empty() && missing_subpages.is_empty() {
+                        break map.promote(clamped_start, clamped_end, &mut |sub_s, sub_e| {
+                            precomputed_subpages
+                                .get(&(sub_s, sub_e))
+                                .copied()
+                                .or_else(|| {
+                                    verified_boundaries
+                                        .get(&(sub_s, sub_e))
+                                        .map(|&(_, cur_h)| cur_h)
+                                })
+                                .unwrap_or(PAGE_HASH_UNTRACKED)
+                        });
+                    }
+                    PromoteWork::CopyAndHash {
+                        missing_copies,
+                        missing_subpages,
+                    }
                 }
-                (missing_copies, missing_subpages)
             };
 
-            // 1. Emit in-band gap copies (`guest slab -> shadow chunks`) + visibility barrier
-            //    strictly outside all locks.
-            if !missing_copies.is_empty() {
-                self.emit_in_band_guest_to_shadow_copies(
-                    host,
-                    cmd,
-                    cmd_kind,
-                    slab_id,
-                    &entry,
-                    &missing_copies,
-                )?;
-                merge_into_sorted_spans(&mut copied_spans, &missing_copies);
-            }
+            match work {
+                PromoteWork::VerifyBoundaries(unverified) => {
+                    let mut modified: Vec<(u64, u64, u64)> = Vec::new();
+                    for (old_s, old_e, old_h) in unverified {
+                        let cur_h = self
+                            .core
+                            .hash_guest_subrange(entry.guest_base, old_s, old_e);
+                        if cur_h != PAGE_HASH_UNTRACKED && cur_h != old_h {
+                            modified.push((old_s, old_e, old_h));
+                        } else {
+                            verified_boundaries.insert((old_s, old_e), (old_h, cur_h));
+                        }
+                    }
+                    if !modified.is_empty() {
+                        let inv = {
+                            let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                            map.apply_modified_subpages(&modified)
+                        };
+                        if inv > 0 {
+                            self.core
+                                .coherent_page_invalidations
+                                .fetch_add(inv, Ordering::Relaxed);
+                            self.core.generation.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+                PromoteWork::CopyAndHash {
+                    missing_copies,
+                    missing_subpages,
+                } => {
+                    // 1. Emit in-band gap copies (`guest slab -> shadow chunks`) + visibility
+                    //    barrier strictly outside all locks.
+                    if !missing_copies.is_empty() {
+                        self.emit_in_band_guest_to_shadow_copies(
+                            host,
+                            cmd,
+                            cmd_kind,
+                            slab_id,
+                            &entry,
+                            &missing_copies,
+                        )?;
+                        merge_into_sorted_spans(&mut copied_spans, &missing_copies);
+                    }
 
-            // 2. Hash missing clamped sub-pages strictly outside locks (under `GuestMemoryPinner`).
-            for (sub_s, sub_e) in missing_subpages {
-                let h = self
-                    .core
-                    .hash_guest_subrange(entry.guest_base, sub_s, sub_e);
-                precomputed_subpages.insert((sub_s, sub_e), h);
+                    // 2. Hash missing clamped sub-pages strictly outside locks (under
+                    //    `GuestMemoryPinner`).
+                    for (sub_s, sub_e) in missing_subpages {
+                        let h = self
+                            .core
+                            .hash_guest_subrange(entry.guest_base, sub_s, sub_e);
+                        precomputed_subpages.insert((sub_s, sub_e), h);
+                    }
+                }
             }
         };
 
@@ -3016,37 +3267,101 @@ impl ShadowArenaOwner {
         }
         let can_hash = self.core.can_hash_guest_memory();
         let mut precomputed: HashMap<(u64, u64), u64> = HashMap::new();
+        let mut verified_boundaries: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
+        let mut observed_invalidation_seq: Option<u64> = None;
         let changed = loop {
-            let missing_subpages = {
+            enum RecordWork {
+                VerifyBoundaries(Vec<(u64, u64, u64)>),
+                HashSubpages(Vec<(u64, u64)>),
+            }
+            let work = {
                 let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
                 if map.classify(s, e) == RangeClassification::AllShadow {
                     return;
                 }
+                let cur_inv_seq = map.invalidation_seq();
+                if observed_invalidation_seq.is_some_and(|prev| prev != cur_inv_seq) {
+                    precomputed.clear();
+                    verified_boundaries.clear();
+                }
+                observed_invalidation_seq = Some(cur_inv_seq);
+
                 let plan = map.plan_promote(s, e, false, can_hash);
-                if !plan.cap_merge_gaps.is_empty() {
-                    // Never silently transition uncopied cap-merge guest gaps to `Shadow`.
-                    return;
+                let unverified: Vec<(u64, u64, u64)> = if can_hash {
+                    plan.boundary_subpages_to_verify
+                        .into_iter()
+                        .filter(|&(old_s, old_e, old_h)| {
+                            !matches!(
+                                verified_boundaries.get(&(old_s, old_e)),
+                                Some(&(exp_h, _)) if exp_h == old_h
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !unverified.is_empty() {
+                    RecordWork::VerifyBoundaries(unverified)
+                } else {
+                    if !plan.cap_merge_gaps.is_empty() {
+                        // Never silently transition uncopied cap-merge guest gaps to `Shadow`.
+                        return;
+                    }
+                    let missing: Vec<(u64, u64)> = plan
+                        .subpages_to_hash
+                        .into_iter()
+                        .filter(|sub| !precomputed.contains_key(sub))
+                        .collect();
+                    if missing.is_empty() {
+                        break map.promote(s, e, &mut |sub_s, sub_e| {
+                            precomputed
+                                .get(&(sub_s, sub_e))
+                                .copied()
+                                .or_else(|| {
+                                    verified_boundaries
+                                        .get(&(sub_s, sub_e))
+                                        .map(|&(_, cur_h)| cur_h)
+                                })
+                                .unwrap_or(PAGE_HASH_UNTRACKED)
+                        });
+                    }
+                    RecordWork::HashSubpages(missing)
                 }
-                let missing: Vec<(u64, u64)> = plan
-                    .subpages_to_hash
-                    .into_iter()
-                    .filter(|sub| !precomputed.contains_key(sub))
-                    .collect();
-                if missing.is_empty() {
-                    break map.promote(s, e, &mut |sub_s, sub_e| {
-                        precomputed
-                            .get(&(sub_s, sub_e))
-                            .copied()
-                            .unwrap_or(PAGE_HASH_UNTRACKED)
-                    });
-                }
-                missing
             };
-            for (sub_s, sub_e) in missing_subpages {
-                let h = self
-                    .core
-                    .hash_guest_subrange(entry.guest_base, sub_s, sub_e);
-                precomputed.insert((sub_s, sub_e), h);
+            match work {
+                RecordWork::VerifyBoundaries(unverified) => {
+                    let mut modified = Vec::new();
+                    for (old_s, old_e, old_h) in unverified {
+                        let cur_h = self
+                            .core
+                            .hash_guest_subrange(entry.guest_base, old_s, old_e);
+                        if cur_h != PAGE_HASH_UNTRACKED && cur_h != old_h {
+                            modified.push((old_s, old_e, old_h));
+                        } else {
+                            verified_boundaries.insert((old_s, old_e), (old_h, cur_h));
+                        }
+                    }
+                    if !modified.is_empty() {
+                        let inv = {
+                            let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                            map.apply_modified_subpages(&modified)
+                        };
+                        if inv > 0 {
+                            self.core
+                                .coherent_page_invalidations
+                                .fetch_add(inv, Ordering::Relaxed);
+                            self.core.generation.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+                RecordWork::HashSubpages(missing_subpages) => {
+                    for (sub_s, sub_e) in missing_subpages {
+                        let h = self
+                            .core
+                            .hash_guest_subrange(entry.guest_base, sub_s, sub_e);
+                        precomputed.insert((sub_s, sub_e), h);
+                    }
+                }
             }
         };
         if changed {
