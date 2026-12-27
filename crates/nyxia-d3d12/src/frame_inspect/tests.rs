@@ -26,6 +26,7 @@ use super::graph::{
     serialize_report_json,
 };
 use super::png::{encode_rgba_png, estimate_rgba_png_bytes};
+use super::state::FrameMilestoneState;
 use super::{
     ActiveCapture, DEFAULT_MAX_BYTES, DEFAULT_PNG_TARGETS, FrameInspectConfig, InspectStateMachine,
     LocalSkipEvent, MachineAction, PsoInspectMeta, compute_skip_counter_deltas,
@@ -127,6 +128,8 @@ fn env_config_parser_validates_required_and_optional_fields() {
     assert_eq!(defaults.out_dir, "out_dir");
     assert_eq!(defaults.trigger_frame, Some(42));
     assert_eq!(defaults.trigger_file, None);
+    assert_eq!(defaults.trigger_after_3d_frames, None);
+    assert_eq!(defaults.trigger_after_rt_frames, None);
     assert_eq!(defaults.max_bytes, DEFAULT_MAX_BYTES);
     assert_eq!(defaults.png_targets, DEFAULT_PNG_TARGETS);
     assert!(!defaults.exit_after_capture);
@@ -142,9 +145,41 @@ fn env_config_parser_validates_required_and_optional_fields() {
     assert_eq!(custom.out_dir, "out2");
     assert_eq!(custom.trigger_file.as_deref(), Some("go.flag"));
     assert_eq!(custom.trigger_frame, None);
+    assert_eq!(custom.trigger_after_3d_frames, None);
+    assert_eq!(custom.trigger_after_rt_frames, None);
     assert_eq!(custom.max_bytes, 12_345);
     assert_eq!(custom.png_targets, 3);
     assert!(custom.exit_after_capture);
+
+    let after_3d = parse_frame_inspect_config(env_from(&[
+        ("NYXIA_FRAME_INSPECT_OUT", "out_3d"),
+        ("NYXIA_FRAME_INSPECT_TRIGGER_AFTER_3D_FRAMES", " 0 "),
+    ]))
+    .expect("trigger_after_3d_frames alone must arm inspector");
+    assert_eq!(after_3d.trigger_frame, None);
+    assert_eq!(after_3d.trigger_file, None);
+    assert_eq!(after_3d.trigger_after_3d_frames, Some(0));
+    assert_eq!(after_3d.trigger_after_rt_frames, None);
+
+    let after_rt = parse_frame_inspect_config(env_from(&[
+        ("NYXIA_FRAME_INSPECT_OUT", "out_rt"),
+        ("NYXIA_FRAME_INSPECT_TRIGGER_AFTER_RT_FRAMES", "5"),
+    ]))
+    .expect("trigger_after_rt_frames alone must arm inspector");
+    assert_eq!(after_rt.trigger_frame, None);
+    assert_eq!(after_rt.trigger_file, None);
+    assert_eq!(after_rt.trigger_after_3d_frames, None);
+    assert_eq!(after_rt.trigger_after_rt_frames, Some(5));
+
+    // Invalid/non-numeric milestone env values do not arm inspector when no other trigger is set.
+    assert!(
+        parse_frame_inspect_config(env_from(&[
+            ("NYXIA_FRAME_INSPECT_OUT", "out_bad"),
+            ("NYXIA_FRAME_INSPECT_TRIGGER_AFTER_3D_FRAMES", "abc"),
+            ("NYXIA_FRAME_INSPECT_TRIGGER_AFTER_RT_FRAMES", "-1"),
+        ]))
+        .is_none()
+    );
 }
 
 #[test]
@@ -173,6 +208,8 @@ fn state_machine_runs_single_frame_window_and_stops_polling_after_armed() {
         out_dir: "out".to_string(),
         trigger_file: Some("sentinel".to_string()),
         trigger_frame: None,
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: DEFAULT_PNG_TARGETS,
         exit_after_capture: false,
@@ -182,9 +219,10 @@ fn state_machine_runs_single_frame_window_and_stops_polling_after_armed() {
     };
     let mut sm = InspectStateMachine::new();
     let mut polls = 0usize;
+    let none_ms = FrameMilestoneState::default();
 
     assert_eq!(
-        sm.step(0, &cfg, || {
+        sm.step(0, &cfg, none_ms, || {
             polls += 1;
             false
         }),
@@ -193,7 +231,7 @@ fn state_machine_runs_single_frame_window_and_stops_polling_after_armed() {
     assert_eq!(polls, 1);
 
     assert_eq!(
-        sm.step(1, &cfg, || {
+        sm.step(1, &cfg, none_ms, || {
             polls += 1;
             true
         }),
@@ -202,7 +240,7 @@ fn state_machine_runs_single_frame_window_and_stops_polling_after_armed() {
     assert_eq!(polls, 2);
 
     assert_eq!(
-        sm.step(2, &cfg, || {
+        sm.step(2, &cfg, none_ms, || {
             polls += 1;
             true
         }),
@@ -214,7 +252,7 @@ fn state_machine_runs_single_frame_window_and_stops_polling_after_armed() {
     assert_eq!(polls, 2, "must not poll trigger file while Capturing");
 
     assert_eq!(
-        sm.step(3, &cfg, || {
+        sm.step(3, &cfg, none_ms, || {
             polls += 1;
             true
         }),
@@ -229,6 +267,8 @@ fn state_machine_triggers_on_frame_threshold() {
         out_dir: "out".to_string(),
         trigger_file: None,
         trigger_frame: Some(5),
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: DEFAULT_PNG_TARGETS,
         exit_after_capture: true,
@@ -237,19 +277,282 @@ fn state_machine_triggers_on_frame_threshold() {
         watch_psos: Vec::new(),
     };
     let mut sm = InspectStateMachine::new();
-    assert_eq!(sm.step(4, &cfg, || true), MachineAction::None);
+    let none_ms = FrameMilestoneState::default();
+    assert_eq!(sm.step(4, &cfg, none_ms, || true), MachineAction::None);
     assert_eq!(
-        sm.step(5, &cfg, || false),
+        sm.step(5, &cfg, none_ms, || false),
         MachineAction::Start { frame_index: 5 }
     );
     assert_eq!(
-        sm.step(6, &cfg, || false),
+        sm.step(6, &cfg, none_ms, || false),
         MachineAction::Finish {
             start_frame: 6,
             end_frame: 6
         }
     );
-    assert_eq!(sm.step(7, &cfg, || false), MachineAction::None);
+    assert_eq!(sm.step(7, &cfg, none_ms, || false), MachineAction::None);
+}
+
+#[test]
+fn state_machine_trigger_after_3d_frames_waits_through_pre_3d_loading_and_fires_after_n_presents() {
+    let base_cfg = FrameInspectConfig {
+        out_dir: "out".to_string(),
+        trigger_file: None,
+        trigger_frame: None,
+        trigger_after_3d_frames: Some(0),
+        trigger_after_rt_frames: None,
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets: DEFAULT_PNG_TARGETS,
+        exit_after_capture: true,
+        watch_tex_ids: Vec::new(),
+        watch_desc_slots: Vec::new(),
+        watch_psos: Vec::new(),
+    };
+    let pre_3d = FrameMilestoneState {
+        has_3d: false,
+        has_rt: false,
+    };
+    let with_3d = FrameMilestoneState {
+        has_3d: true,
+        has_rt: false,
+    };
+
+    // N = 0: 350 pre-3D loading/shader-compile presents do NOT fire prematurely; first 3D present fires immediately.
+    let mut sm0 = InspectStateMachine::new();
+    for frame in 0..350 {
+        assert_eq!(
+            sm0.step(frame, &base_cfg, pre_3d, || false),
+            MachineAction::None
+        );
+        assert!(sm0.needs_3d_poll());
+    }
+    assert_eq!(
+        sm0.step(350, &base_cfg, with_3d, || false),
+        MachineAction::Start { frame_index: 350 }
+    );
+    assert!(!sm0.needs_3d_poll());
+    assert_eq!(
+        sm0.step(351, &base_cfg, with_3d, || false),
+        MachineAction::Finish {
+            start_frame: 351,
+            end_frame: 351
+        }
+    );
+    assert_eq!(
+        sm0.step(352, &base_cfg, with_3d, || false),
+        MachineAction::None
+    );
+
+    // N = 4: arms on first 3D present and fires after exactly 4 additional presents.
+    let cfg_n4 = FrameInspectConfig {
+        trigger_after_3d_frames: Some(4),
+        ..base_cfg
+    };
+    let mut sm4 = InspectStateMachine::new();
+    for frame in 0..250 {
+        assert_eq!(
+            sm4.step(frame, &cfg_n4, pre_3d, || false),
+            MachineAction::None
+        );
+    }
+    // Frame 250 observes first 3D -> frames_since_3d = 0 (does not fire yet).
+    assert_eq!(
+        sm4.step(250, &cfg_n4, with_3d, || false),
+        MachineAction::None
+    );
+    assert!(
+        !sm4.needs_3d_poll(),
+        "milestone latch persists once observed"
+    );
+    // Even if subsequent presents pass has_3d = false (latched), counter keeps advancing.
+    assert_eq!(
+        sm4.step(251, &cfg_n4, pre_3d, || false),
+        MachineAction::None
+    );
+    assert_eq!(
+        sm4.step(252, &cfg_n4, with_3d, || false),
+        MachineAction::None
+    );
+    assert_eq!(
+        sm4.step(253, &cfg_n4, with_3d, || false),
+        MachineAction::None
+    );
+    // 4th additional present after first 3D -> fires!
+    assert_eq!(
+        sm4.step(254, &cfg_n4, with_3d, || false),
+        MachineAction::Start { frame_index: 254 }
+    );
+    assert_eq!(
+        sm4.step(255, &cfg_n4, with_3d, || false),
+        MachineAction::Finish {
+            start_frame: 255,
+            end_frame: 255
+        }
+    );
+    assert_eq!(
+        sm4.step(256, &cfg_n4, with_3d, || false),
+        MachineAction::None
+    );
+}
+
+#[test]
+fn state_machine_trigger_after_rt_frames_waits_for_rt_activity_and_combines_with_other_triggers() {
+    let cfg_rt = FrameInspectConfig {
+        out_dir: "out".to_string(),
+        trigger_file: None,
+        trigger_frame: None,
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: Some(2),
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets: DEFAULT_PNG_TARGETS,
+        exit_after_capture: false,
+        watch_tex_ids: Vec::new(),
+        watch_desc_slots: Vec::new(),
+        watch_psos: Vec::new(),
+    };
+    let only_3d = FrameMilestoneState {
+        has_3d: true,
+        has_rt: false,
+    };
+    let with_rt = FrameMilestoneState {
+        has_3d: true,
+        has_rt: true,
+    };
+
+    let mut sm = InspectStateMachine::new();
+    // 3D rendering without RT activity must not arm the RT trigger.
+    for frame in 0..100 {
+        assert_eq!(
+            sm.step(frame, &cfg_rt, only_3d, || false),
+            MachineAction::None
+        );
+        assert!(sm.needs_rt_poll());
+    }
+    // Frame 100 observes first RT activity -> counts 0, 1, then fires on 2 (frame 102).
+    assert_eq!(
+        sm.step(100, &cfg_rt, with_rt, || false),
+        MachineAction::None
+    );
+    assert!(!sm.needs_rt_poll());
+    assert_eq!(
+        sm.step(101, &cfg_rt, with_rt, || false),
+        MachineAction::None
+    );
+    assert_eq!(
+        sm.step(102, &cfg_rt, with_rt, || false),
+        MachineAction::Start { frame_index: 102 }
+    );
+    assert_eq!(
+        sm.step(103, &cfg_rt, with_rt, || false),
+        MachineAction::Finish {
+            start_frame: 103,
+            end_frame: 103
+        }
+    );
+
+    // Combined with trigger_file and trigger_frame: whichever fires first wins, and
+    // trigger_file polling is skipped when an in-memory trigger fires.
+    let combined = FrameInspectConfig {
+        trigger_file: Some("sentinel".to_string()),
+        trigger_frame: Some(50),
+        trigger_after_3d_frames: Some(10),
+        trigger_after_rt_frames: Some(0),
+        ..cfg_rt
+    };
+    let mut sm_combo = InspectStateMachine::new();
+    let mut polls = 0usize;
+    assert_eq!(
+        sm_combo.step(0, &combined, only_3d, || {
+            polls += 1;
+            false
+        }),
+        MachineAction::None
+    );
+    assert_eq!(polls, 1);
+    // RT milestone fires immediately (N = 0) before frame 50 or trigger_file, without polling file.
+    assert_eq!(
+        sm_combo.step(1, &combined, with_rt, || {
+            polls += 1;
+            true
+        }),
+        MachineAction::Start { frame_index: 1 }
+    );
+    assert_eq!(
+        polls, 1,
+        "must skip trigger_file poll when milestone trigger already fired"
+    );
+
+    // trigger_frame fallback still works if milestone has not fired yet.
+    let mut sm_frame_fallback = InspectStateMachine::new();
+    let no_ms = FrameMilestoneState::default();
+    assert_eq!(
+        sm_frame_fallback.step(49, &combined, no_ms, || false),
+        MachineAction::None
+    );
+    assert_eq!(
+        sm_frame_fallback.step(50, &combined, no_ms, || false),
+        MachineAction::Start { frame_index: 50 }
+    );
+
+    // trigger_file still fires before milestone/frame thresholds if sentinel appears.
+    let mut sm_file = InspectStateMachine::new();
+    assert_eq!(
+        sm_file.step(5, &combined, no_ms, || true),
+        MachineAction::Start { frame_index: 5 }
+    );
+}
+
+#[test]
+fn frame_milestone_classifier_matches_3d_and_rt_counters() {
+    let empty_gm = GpuExecutionMilestonesSnapshot::default();
+    let empty_ei = crate::trace::ExecuteIndirectTelemetrySnapshot::default();
+    assert_eq!(
+        FrameMilestoneState::from_snapshots(&empty_gm, &empty_ei, None, None),
+        FrameMilestoneState {
+            has_3d: false,
+            has_rt: false,
+        }
+    );
+
+    // Direct draws, mesh draws, compute dispatches, and recorded ExecuteIndirect all mark has_3d.
+    let mut gm = empty_gm;
+    gm.draw_calls = 1;
+    assert!(FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None).has_3d);
+    gm = empty_gm;
+    gm.mesh_draws_recorded = 1;
+    assert!(FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None).has_3d);
+    gm = empty_gm;
+    gm.compute_dispatches = 1;
+    assert!(FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None).has_3d);
+    let mut ei = empty_ei;
+    ei.draw_indexed.recorded = 1;
+    assert!(FrameMilestoneState::from_snapshots(&empty_gm, &ei, None, None).has_3d);
+
+    // RT activity via diag_psb_uma_admitted, diag_shadow_admitted, rt_timestamps, or bvh_validation.
+    gm = empty_gm;
+    gm.diag_psb_uma_admitted = 1;
+    assert!(FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None).has_rt);
+    gm = empty_gm;
+    gm.diag_shadow_admitted = 1;
+    assert!(FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None).has_rt);
+
+    let rt_builder = crate::rt_control::RtTimestampsSnapshot {
+        builder_dispatches: 1,
+        ..Default::default()
+    };
+    assert!(
+        FrameMilestoneState::from_snapshots(&empty_gm, &empty_ei, Some(&rt_builder), None).has_rt
+    );
+    let rt_trav = crate::rt_control::RtTimestampsSnapshot {
+        traversal_dispatches: 1,
+        ..Default::default()
+    };
+    assert!(FrameMilestoneState::from_snapshots(&empty_gm, &empty_ei, Some(&rt_trav), None).has_rt);
+    let bvh_val = crate::rt_control::BvhValidationSnapshot {
+        subranges_checked: 1,
+        ..Default::default()
+    };
+    assert!(FrameMilestoneState::from_snapshots(&empty_gm, &empty_ei, None, Some(&bvh_val)).has_rt);
 }
 
 #[test]
@@ -1422,6 +1725,8 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
         out_dir: dir.to_string_lossy().into_owned(),
         trigger_file: None,
         trigger_frame: Some(2),
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 4,
         exit_after_capture: false,
@@ -1510,6 +1815,8 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
         out_dir: dir.to_string_lossy().into_owned(),
         trigger_file: None,
         trigger_frame: Some(2),
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: None,
         max_bytes: 5000,
         png_targets: 4,
         exit_after_capture: false,
@@ -2907,6 +3214,8 @@ fn compute_written_integer_and_shared_exponent_uavs_are_inspected_end_to_end() {
         out_dir: dir.to_string_lossy().into_owned(),
         trigger_file: None,
         trigger_frame: Some(2),
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         // Only two PNG slots: the two lighting UAVs must take them, not the larger LDR target.
         png_targets: 2,
@@ -3626,6 +3935,8 @@ fn boundary_injection_brackets_the_pass_and_decodes_pre_and_post_patches() {
         out_dir: dir.to_string_lossy().into_owned(),
         trigger_file: None,
         trigger_frame: Some(0),
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,
@@ -3932,6 +4243,8 @@ fn boundary_injection_records_skip_reasons_without_copying() {
         out_dir: dir.to_string_lossy().into_owned(),
         trigger_file: None,
         trigger_frame: Some(0),
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,
@@ -4485,6 +4798,8 @@ fn buffer_readback_resolves_host_bda_rejects_guest_va_decodes_nan_inf_and_caps()
         out_dir: dir.to_string_lossy().into_owned(),
         trigger_file: None,
         trigger_frame: Some(0),
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,
@@ -4610,6 +4925,8 @@ fn boundary_multi_patch_deduplicates_small_textures() {
         out_dir: dir.to_string_lossy().into_owned(),
         trigger_file: None,
         trigger_frame: Some(0),
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,
@@ -4949,6 +5266,8 @@ fn indirect_args_gpu_readback_count_clamp_budget_cap_and_json_serialization() {
         out_dir: dir.to_string_lossy().into_owned(),
         trigger_file: None,
         trigger_frame: Some(0),
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,
@@ -5343,6 +5662,8 @@ fn indirect_dispatch_plan_decode_harvest_and_cap_enforcement() {
         out_dir: dir.to_string_lossy().into_owned(),
         trigger_file: None,
         trigger_frame: Some(0),
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,
@@ -5590,6 +5911,8 @@ fn compute_boundary_injection_restores_unordered_access_and_binds_pass_ordinals(
         out_dir: dir.to_string_lossy().into_owned(),
         trigger_file: None,
         trigger_frame: Some(0),
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,

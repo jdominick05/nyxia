@@ -123,7 +123,32 @@ impl CliLaunchState {
     }
 }
 
+/// Pre-stop RT diagnostic summaries captured while [`nyxia_d3d12::SessionHostGpu`] is still live.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct PreStopRtDiagnostics {
+    pub(crate) rt_timestamps: Option<crate::boot_summary::RtTimestampsSummary>,
+    pub(crate) bvh_telemetry: Option<crate::boot_summary::BvhTelemetrySummary>,
+    pub(crate) bvh_validation: Option<crate::boot_summary::BvhValidationSummary>,
+}
+
+fn snapshot_pre_stop_rt_diagnostics() -> PreStopRtDiagnostics {
+    let rt_snap = nyxia_d3d12::snapshot_global_rt_timestamps();
+    let rt_timestamps = (!rt_snap.is_empty() || nyxia_d3d12::rt_timestamps_env_enabled())
+        .then(|| crate::boot_summary::RtTimestampsSummary::from_snapshot(&rt_snap));
+    let bvh_telemetry = nyxia_d3d12::snapshot_global_bvh_telemetry()
+        .map(crate::boot_summary::BvhTelemetrySummary::from_snapshot);
+    let bvh_val_snap = nyxia_d3d12::snapshot_global_bvh_validation();
+    let bvh_validation = (!bvh_val_snap.is_empty() || nyxia_d3d12::rt_diag_validate_env_enabled())
+        .then(|| crate::boot_summary::BvhValidationSummary::from_snapshot(&bvh_val_snap));
+    PreStopRtDiagnostics {
+        rt_timestamps,
+        bvh_telemetry,
+        bvh_validation,
+    }
+}
+
 /// Build a privacy-safe [`BootProbeSummary`] from a completed `--launch` GUI session.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_launch_probe_summary(
     timed_out: bool,
@@ -147,6 +172,60 @@ pub(crate) fn build_launch_probe_summary(
     time_to_first_3d: Option<TimeToFirst3dSummary>,
     phase_timers: Option<PhaseTimersSummary>,
     frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
+) -> BootProbeSummary {
+    build_launch_probe_summary_with_rt(
+        timed_out,
+        timeout_ms,
+        elapsed_ms,
+        runtime_state,
+        telemetry,
+        trace_hle,
+        recent_calls_retained,
+        frames_presented,
+        nonblack_outcome,
+        late_outcome,
+        gpu_milestones,
+        host_resources,
+        fssm_shader_compilation,
+        upload_flush,
+        resource_memory_profile,
+        execute_indirect,
+        xbox_cmdlist_ext_slots,
+        dstorage,
+        time_to_first_3d,
+        phase_timers,
+        frame_time_stats,
+        PreStopRtDiagnostics::default(),
+    )
+}
+
+/// Build a privacy-safe [`BootProbeSummary`] from a completed `--launch` GUI session using
+/// pre-stop RT diagnostic snapshots (`rt_timestamps`, `bvh_telemetry`, `bvh_validation`) captured
+/// strictly before `SessionHostGpu` revocation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_launch_probe_summary_with_rt(
+    timed_out: bool,
+    timeout_ms: Option<u64>,
+    elapsed_ms: u64,
+    runtime_state: &RuntimeState,
+    telemetry: &LaunchSessionTelemetry,
+    trace_hle: bool,
+    recent_calls_retained: usize,
+    frames_presented: u64,
+    nonblack_outcome: &FirstNonBlackFrameDumpOutcome,
+    late_outcome: &LateFrameDumpOutcome,
+    gpu_milestones: BootGpuMilestonesSummary,
+    host_resources: Option<HostResourcesSummary>,
+    fssm_shader_compilation: FssmShaderCompilationSummary,
+    upload_flush: UploadFlushSummary,
+    resource_memory_profile: ResourceMemoryProfileSummary,
+    execute_indirect: ExecuteIndirectSummary,
+    xbox_cmdlist_ext_slots: Vec<XboxExtSlotSummary>,
+    dstorage: DStorageSummary,
+    time_to_first_3d: Option<TimeToFirst3dSummary>,
+    phase_timers: Option<PhaseTimersSummary>,
+    frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
+    rt_diagnostics: PreStopRtDiagnostics,
 ) -> BootProbeSummary {
     let status = if timed_out {
         BootProbeStatus::Timeout
@@ -207,18 +286,9 @@ pub(crate) fn build_launch_probe_summary(
         vk_pipeline_feedback: telemetry.vk_pipeline_feedback,
         time_to_first_3d,
         phase_timers,
-        rt_timestamps: {
-            let snap = nyxia_d3d12::snapshot_global_rt_timestamps();
-            (!snap.is_empty() || nyxia_d3d12::rt_timestamps_env_enabled())
-                .then(|| crate::boot_summary::RtTimestampsSummary::from_snapshot(&snap))
-        },
-        bvh_telemetry: nyxia_d3d12::snapshot_global_bvh_telemetry()
-            .map(crate::boot_summary::BvhTelemetrySummary::from_snapshot),
-        bvh_validation: {
-            let snap = nyxia_d3d12::snapshot_global_bvh_validation();
-            (!snap.is_empty() || nyxia_d3d12::rt_diag_validate_env_enabled())
-                .then(|| crate::boot_summary::BvhValidationSummary::from_snapshot(&snap))
-        },
+        rt_timestamps: rt_diagnostics.rt_timestamps,
+        bvh_telemetry: rt_diagnostics.bvh_telemetry,
+        bvh_validation: rt_diagnostics.bvh_validation,
         frame_time_stats,
     }
 }
@@ -244,6 +314,8 @@ struct PreStopLaunchSnapshot {
     fssm: FssmShaderCompilationSummary,
     time_to_first_3d: TimeToFirst3dSummary,
     phase_timers: PhaseTimersSummary,
+    rt_diagnostics: PreStopRtDiagnostics,
+    veh_faults: crate::boot_summary::BootFaultSummary,
     frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
     recent_calls_retained: usize,
 }
@@ -270,6 +342,12 @@ fn snapshot_pre_stop_launch_metrics_with(
         snapshot_gpu_execution_milestones().saturating_sub(cli_state.baseline_milestones),
     );
     let fssm = fssm_summary_delta(fssm_emit_counters(), cli_state.baseline_fssm);
+    let rt_diagnostics = if cli_state.probe_summary_json.is_some() {
+        snapshot_pre_stop_rt_diagnostics()
+    } else {
+        PreStopRtDiagnostics::default()
+    };
+    let veh_faults = crate::runtime::LaunchSession::live_veh_faults_snapshot();
     let frame_time_stats = cli_state.frame_time_tracker.as_ref().map(|t| t.snapshot());
     let recent_calls_retained = nyxia_hle::recent_hle_calls(usize::MAX).len();
     PreStopLaunchSnapshot {
@@ -283,6 +361,8 @@ fn snapshot_pre_stop_launch_metrics_with(
         fssm,
         time_to_first_3d,
         phase_timers,
+        rt_diagnostics,
+        veh_faults,
         frame_time_stats,
         recent_calls_retained,
     }
@@ -382,9 +462,12 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
 
     if let Some(pre) = pre_stop_snapshot {
         if let Some(summary_path) = cli_state.probe_summary_json.as_deref() {
-            // Read `telemetry_snapshot()` after `flush_caches(...)` so cache summaries capture
-            // the post-flush save outcome.
-            let telemetry = win.session.telemetry_snapshot();
+            // Read post-flush telemetry and merge both pre-stop and post-teardown live VEH
+            // fault counts element-wise via `.max(...)` so cache summaries capture post-flush
+            // saves while timed-out/stalled sessions never lose live `[nyxia-veh]` fault counts.
+            let mut telemetry = win.session.telemetry_snapshot_with_live_faults();
+            telemetry.faults =
+                crate::runtime::LaunchSession::merge_veh_faults(telemetry.faults, pre.veh_faults);
             let upload_flush = upload_flush_summary_from_snapshot(pre.delta_upload_flush);
             let resource_memory_profile =
                 ResourceMemoryProfileSummary::from_snapshot(pre.delta_resource_memory_profile);
@@ -393,7 +476,7 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
             let xbox_cmdlist_ext_slots =
                 xbox_ext_slot_summaries_from_stats(&pre.delta_xbox_ext_slots);
             let dstorage = DStorageSummary::from_snapshot(&pre.delta_dstorage);
-            let summary = build_launch_probe_summary(
+            let summary = build_launch_probe_summary_with_rt(
                 timed_out,
                 cli_state.timeout_ms,
                 pre.elapsed_ms,
@@ -415,6 +498,7 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
                 Some(pre.time_to_first_3d),
                 Some(pre.phase_timers),
                 pre.frame_time_stats,
+                pre.rt_diagnostics,
             );
             if write_summary_json(summary_path, &summary).is_err() {
                 eprintln!("[nyxia-launch] warning: failed to write --probe-summary-json");
@@ -434,11 +518,21 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::mock::MockHost;
+
     use super::*;
+
+    static LAUNCH_PRE_STOP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn pre_stop_snapshot_isolates_milestones_from_post_stop_mutations_while_keeping_post_flush_telemetry()
      {
+        let _lock = LAUNCH_PRE_STOP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let frame_sink = Arc::new(nyxia_d3d12::FrameSink::new());
         let req = LaunchRequest {
             path: PathBuf::from("dummy.xex"),
@@ -466,7 +560,7 @@ mod tests {
             &cli_state,
             started_at,
             pre_t3d.clone(),
-            pre_phases.clone(),
+            pre_phases,
         );
         let captured_completed = pre.milestones.completed_gpu_submissions;
         assert!(captured_completed >= 1);
@@ -493,7 +587,7 @@ mod tests {
             }),
             ..LaunchSessionTelemetry::default()
         };
-        let summary = build_launch_probe_summary(
+        let summary = build_launch_probe_summary_with_rt(
             false,
             cli_state.timeout_ms,
             pre.elapsed_ms,
@@ -515,6 +609,7 @@ mod tests {
             Some(pre.time_to_first_3d),
             Some(pre.phase_timers),
             pre.frame_time_stats,
+            pre.rt_diagnostics,
         );
         assert_eq!(
             summary.gpu_milestones.completed_gpu_submissions, captured_completed,
@@ -525,5 +620,159 @@ mod tests {
             Some(7),
             "summary must preserve post-flush telemetry cache outcome"
         );
+    }
+
+    #[test]
+    fn pre_stop_snapshot_preserves_bvh_telemetry_rt_timestamps_and_bvh_validation_across_host_revocation()
+     {
+        let _lock = LAUNCH_PRE_STOP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let frame_sink = Arc::new(nyxia_d3d12::FrameSink::new());
+        let req = LaunchRequest {
+            path: PathBuf::from("dummy.xex"),
+            entry: None,
+            device: None,
+            validation: false,
+            fullscreen: false,
+            timeout_ms: Some(1000),
+            trace_hle: false,
+            probe_summary_json: Some(PathBuf::from("summary.json")),
+            dump_first_nonblack_frame: None,
+            dump_last_frame: None,
+            dump_frame_at: Vec::new(),
+        };
+        let cli_state = CliLaunchState::from_request(&req, Arc::clone(&frame_sink));
+
+        // Allocate a live device-scoped BvhTelemetryBuffer behind a revocable SessionHostGpu.
+        let session_host = Arc::new(nyxia_d3d12::SessionHostGpu::new(Arc::new(MockHost::new())));
+        let bvh_buf =
+            nyxia_d3d12::BvhTelemetryBuffer::new(Arc::clone(&session_host) as Arc<dyn HostGpu>);
+        assert!(
+            bvh_buf.ensure_bda(true).is_some(),
+            "MockHost must allocate BvhTelemetryBuffer pre-stop"
+        );
+
+        let pre = snapshot_pre_stop_launch_metrics_with(
+            &cli_state,
+            std::time::Instant::now(),
+            TimeToFirst3dSummary::default(),
+            PhaseTimersSummary::default(),
+        );
+        assert!(
+            pre.rt_diagnostics.bvh_telemetry.is_some(),
+            "pre-stop snapshot must capture live bvh_telemetry before SessionHostGpu revocation"
+        );
+
+        // Revoke SessionHostGpu exactly like `win.session.stop()` does on `--launch` exit/timeout.
+        session_host.shutdown_quiesce(false);
+        assert!(
+            nyxia_d3d12::snapshot_global_bvh_telemetry().is_none(),
+            "post-stop readback fails once SessionHostGpu is revoked"
+        );
+        drop(bvh_buf);
+
+        // Also verify explicit non-empty pre-stop RT diagnostics survive post-stop session resets.
+        let expected_rt = PreStopRtDiagnostics {
+            rt_timestamps: Some(crate::boot_summary::RtTimestampsSummary {
+                builder_dispatches: 3,
+                traversal_dispatches: 9,
+                ..Default::default()
+            }),
+            bvh_telemetry: Some(crate::boot_summary::BvhTelemetrySummary {
+                box16_tests: 42,
+                box32_tests: 7,
+                tri_tests: 128,
+                tri_hits: 19,
+                box_hits: 31,
+                invalid_nodes: 2,
+            }),
+            bvh_validation: Some(crate::boot_summary::BvhValidationSummary {
+                subranges_checked: 4,
+                mutated_bytes: 512,
+                populated_granules: 8,
+                valid_child_ptrs: 12,
+                ..Default::default()
+            }),
+        };
+        nyxia_d3d12::begin_rt_timestamps_session();
+        nyxia_d3d12::begin_bvh_validation_session();
+        nyxia_d3d12::begin_bvh_telemetry_session();
+
+        let summary = build_launch_probe_summary_with_rt(
+            true,
+            cli_state.timeout_ms,
+            pre.elapsed_ms,
+            &RuntimeState::Stopped,
+            &LaunchSessionTelemetry::default(),
+            false,
+            0,
+            0,
+            &FirstNonBlackFrameDumpOutcome::default(),
+            &LateFrameDumpOutcome::default(),
+            pre.milestones,
+            None,
+            pre.fssm,
+            upload_flush_summary_from_snapshot(pre.delta_upload_flush),
+            ResourceMemoryProfileSummary::from_snapshot(pre.delta_resource_memory_profile),
+            ExecuteIndirectSummary::from_snapshot(pre.delta_execute_indirect),
+            xbox_ext_slot_summaries_from_stats(&pre.delta_xbox_ext_slots),
+            DStorageSummary::from_snapshot(&pre.delta_dstorage),
+            Some(pre.time_to_first_3d),
+            Some(pre.phase_timers),
+            pre.frame_time_stats,
+            expected_rt.clone(),
+        );
+        assert_eq!(summary.rt_timestamps, expected_rt.rt_timestamps);
+        assert_eq!(summary.bvh_telemetry, expected_rt.bvh_telemetry);
+        assert_eq!(summary.bvh_validation, expected_rt.bvh_validation);
+    }
+
+    #[test]
+    fn timed_out_launch_summary_merges_live_veh_faults_with_zero_stored_faults() {
+        let mut telemetry = LaunchSessionTelemetry {
+            resolved_entry: Some("bin/app.exe".to_string()),
+            exit_code: None,
+            faulted: false,
+            gpu_initialized: true,
+            faults: crate::boot_summary::BootFaultSummary::default(),
+            ..LaunchSessionTelemetry::default()
+        };
+        let pre_stop_live_faults = crate::boot_summary::BootFaultSummary {
+            host_fault_logs: 1,
+            guest_faults: 3,
+            guest_breakpoints: 2,
+        };
+        telemetry.faults =
+            crate::runtime::LaunchSession::merge_veh_faults(telemetry.faults, pre_stop_live_faults);
+        let summary = build_launch_probe_summary_with_rt(
+            true,
+            Some(5000),
+            5005,
+            &RuntimeState::Running {
+                adapter_name: "MockGPU".to_string(),
+            },
+            &telemetry,
+            false,
+            0,
+            0,
+            &FirstNonBlackFrameDumpOutcome::default(),
+            &LateFrameDumpOutcome::default(),
+            BootGpuMilestonesSummary::default(),
+            None,
+            FssmShaderCompilationSummary::default(),
+            UploadFlushSummary::default(),
+            ResourceMemoryProfileSummary::default(),
+            ExecuteIndirectSummary::default(),
+            Vec::new(),
+            DStorageSummary::default(),
+            None,
+            None,
+            None,
+            PreStopRtDiagnostics::default(),
+        );
+        assert_eq!(summary.status, BootProbeStatus::Timeout);
+        assert_eq!(summary.exit_code, None);
+        assert_eq!(summary.faults, pre_stop_live_faults);
     }
 }

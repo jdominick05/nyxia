@@ -145,6 +145,72 @@ fn snapshot_veh_faults() -> BootFaultSummary {
     BootFaultSummary::default()
 }
 
+/// Merge two [`BootFaultSummary`] snapshots using element-wise maximum so neither live VEH
+/// counts observed during a timeout/stall nor stored post-exit counts are ever lost.
+#[must_use]
+const fn merge_boot_fault_summaries(
+    stored: BootFaultSummary,
+    live: BootFaultSummary,
+) -> BootFaultSummary {
+    BootFaultSummary {
+        host_fault_logs: if stored.host_fault_logs >= live.host_fault_logs {
+            stored.host_fault_logs
+        } else {
+            live.host_fault_logs
+        },
+        guest_faults: if stored.guest_faults >= live.guest_faults {
+            stored.guest_faults
+        } else {
+            live.guest_faults
+        },
+        guest_breakpoints: if stored.guest_breakpoints >= live.guest_breakpoints {
+            stored.guest_breakpoints
+        } else {
+            live.guest_breakpoints
+        },
+    }
+}
+
+fn record_veh_faults_into(telemetry: &Mutex<LaunchSessionTelemetry>, live: BootFaultSummary) {
+    let mut tel = telemetry.lock().unwrap_or_else(|p| p.into_inner());
+    tel.faults = merge_boot_fault_summaries(tel.faults, live);
+}
+
+impl super::LaunchSession {
+    /// Snapshot live process VEH fault counters (`0` on non-Windows x86-64 hosts).
+    #[must_use]
+    pub(crate) fn live_veh_faults_snapshot() -> BootFaultSummary {
+        snapshot_veh_faults()
+    }
+
+    /// Element-wise maximum of two [`BootFaultSummary`] snapshots.
+    #[must_use]
+    pub(crate) const fn merge_veh_faults(
+        stored: BootFaultSummary,
+        live: BootFaultSummary,
+    ) -> BootFaultSummary {
+        merge_boot_fault_summaries(stored, live)
+    }
+
+    /// Snapshot privacy-safe runtime telemetry, merging live VEH fault counts element-wise via
+    /// `.max(...)` so timed-out or stalled `--launch` sessions never underreport faults.
+    #[must_use]
+    pub(crate) fn telemetry_snapshot_with_live_faults(&self) -> LaunchSessionTelemetry {
+        self.telemetry_snapshot_merged_with(snapshot_veh_faults())
+    }
+
+    /// Merge stored session telemetry with an explicit live [`BootFaultSummary`] snapshot.
+    #[must_use]
+    pub(crate) fn telemetry_snapshot_merged_with(
+        &self,
+        live_faults: BootFaultSummary,
+    ) -> LaunchSessionTelemetry {
+        let mut snap = self.telemetry_snapshot();
+        snap.faults = merge_boot_fault_summaries(snap.faults, live_faults);
+        snap
+    }
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) fn ensure_guest_stack_guarantee() {
     #[link(name = "kernel32")]
@@ -1033,7 +1099,7 @@ where
     let _tls_guard = match kernel.modules().enter_guest_static_tls() {
         Ok(guard) => guard,
         Err(e) => {
-            telemetry.lock().unwrap_or_else(|p| p.into_inner()).faults = snapshot_veh_faults();
+            record_veh_faults_into(telemetry, snapshot_veh_faults());
             return Err(e).with_context(|| format!("enter guest static TLS for '{exe_vfs_path}'"));
         }
     };
@@ -1047,7 +1113,7 @@ where
     let loaded = match unsafe { kernel.load_module(&exe_vfs_path, Some(load_opts)) } {
         Ok(img) => img,
         Err(e) => {
-            telemetry.lock().unwrap_or_else(|p| p.into_inner()).faults = snapshot_veh_faults();
+            record_veh_faults_into(telemetry, snapshot_veh_faults());
             // SAFETY: This thread owns module lifecycle; clean up any partially loaded modules.
             unsafe { kernel.unload_modules() };
             return Err(e).with_context(|| format!("load PE32+ executable {exe_vfs_path}"));
@@ -1055,7 +1121,7 @@ where
     };
 
     if loaded.entry_point_rva() == 0 {
-        telemetry.lock().unwrap_or_else(|p| p.into_inner()).faults = snapshot_veh_faults();
+        record_veh_faults_into(telemetry, snapshot_veh_faults());
         // SAFETY: This thread owns module lifecycle; no guest entry point will run.
         unsafe { kernel.unload_modules() };
         return Err(anyhow!(
@@ -1116,7 +1182,7 @@ where
             }
             let mut tel = telemetry.lock().unwrap_or_else(|p| p.into_inner());
             tel.exit_code = Some(code as i32);
-            tel.faults = faults;
+            tel.faults = merge_boot_fault_summaries(tel.faults, faults);
             tel.worker_fault_count = Some(worker_fault_count);
             drop(tel);
             push_log(logs, format!("Guest returned exit code {code}"));
@@ -1130,7 +1196,7 @@ where
             {
                 let mut tel = telemetry.lock().unwrap_or_else(|p| p.into_inner());
                 tel.faulted = true;
-                tel.faults = faults;
+                tel.faults = merge_boot_fault_summaries(tel.faults, faults);
             }
             let fault_rva = lookup_module_base_for_pc(rip).map(|base| rip.saturating_sub(base));
             let thread_summary = kernel.handles().try_thread_summary();
@@ -1208,7 +1274,7 @@ where
         }
         Err(e) => {
             let faults = snapshot_veh_faults();
-            telemetry.lock().unwrap_or_else(|p| p.into_inner()).faults = faults;
+            record_veh_faults_into(telemetry, faults);
             // SAFETY: This thread owns module lifecycle; clean up after invocation failure.
             unsafe { kernel.unload_modules() };
             Err(e).with_context(|| format!("execute {exe_vfs_path}"))
@@ -1304,5 +1370,81 @@ pub(super) fn inspect_unresolved_imports(
             imported_dlls,
             unresolved,
         }))
+    }
+}
+
+#[cfg(test)]
+mod veh_fault_tests {
+    use super::*;
+
+    #[test]
+    fn merge_boot_fault_summaries_uses_elementwise_max_for_timed_out_and_exited_sessions() {
+        // Timed-out / non-exited session: stored faults are zero while live VEH logged faults.
+        let stored_timed_out = BootFaultSummary::default();
+        let live_during_timeout = BootFaultSummary {
+            host_fault_logs: 1,
+            guest_faults: 4,
+            guest_breakpoints: 2,
+        };
+        assert_eq!(
+            merge_boot_fault_summaries(stored_timed_out, live_during_timeout),
+            live_during_timeout
+        );
+
+        // Post-exit stored counts preserved even if live counters were later reset to zero.
+        assert_eq!(
+            merge_boot_fault_summaries(live_during_timeout, BootFaultSummary::default()),
+            live_during_timeout
+        );
+
+        // Mixed element-wise max across all three fields.
+        let stored = BootFaultSummary {
+            host_fault_logs: 3,
+            guest_faults: 1,
+            guest_breakpoints: 5,
+        };
+        let live = BootFaultSummary {
+            host_fault_logs: 2,
+            guest_faults: 7,
+            guest_breakpoints: 4,
+        };
+        assert_eq!(
+            merge_boot_fault_summaries(stored, live),
+            BootFaultSummary {
+                host_fault_logs: 3,
+                guest_faults: 7,
+                guest_breakpoints: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn record_veh_faults_into_is_monotonic_across_repeated_snapshots() {
+        let telemetry = Mutex::new(LaunchSessionTelemetry::default());
+        record_veh_faults_into(
+            &telemetry,
+            BootFaultSummary {
+                host_fault_logs: 1,
+                guest_faults: 3,
+                guest_breakpoints: 1,
+            },
+        );
+        record_veh_faults_into(
+            &telemetry,
+            BootFaultSummary {
+                host_fault_logs: 0,
+                guest_faults: 5,
+                guest_breakpoints: 0,
+            },
+        );
+        let snap = telemetry.lock().unwrap().faults;
+        assert_eq!(
+            snap,
+            BootFaultSummary {
+                host_fault_logs: 1,
+                guest_faults: 5,
+                guest_breakpoints: 1,
+            }
+        );
     }
 }
