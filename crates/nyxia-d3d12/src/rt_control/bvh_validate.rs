@@ -21,12 +21,13 @@
 //! - Ray/hit/miss traversal counters are intentionally out of scope here (tracked separately in
 //!   `#1019`).
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use gantry_host_api::HostGpu;
 use gantry_host_api::command::{BufferCopy, BufferRange, CommandListKind, SubmitDesc};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
+use gantry_host_api::{BufferId, HostGpu};
 use gfx10_spv::spirv::BvhSpec;
 
 use crate::cmdlist::{
@@ -537,8 +538,9 @@ fn global_bvh_validation() -> &'static Mutex<GlobalBvhValidationState> {
     GLOBAL_BVH_VALIDATION.get_or_init(|| Mutex::new(GlobalBvhValidationState::default()))
 }
 
-/// Reset the process-global BVH validation accumulator and advance the session epoch at the start
-/// of a boot-probe or `--launch` session.
+/// Reset the process-global BVH validation accumulators (both `#1016` shadow-subrange and
+/// `#1067` 4-stage traversal progression) and advance the session epoch at the start of a
+/// boot-probe or `--launch` session.
 pub fn begin_bvh_validation_session() {
     let mut global = global_bvh_validation()
         .lock()
@@ -546,6 +548,11 @@ pub fn begin_bvh_validation_session() {
     global.epoch = global.epoch.wrapping_add(1).max(1);
     BVH_VALIDATION_EPOCH.store(global.epoch, Ordering::Release);
     global.accum = BvhValidationSnapshot::default();
+    drop(global);
+    let mut trav = global_bvh_traversal_validation()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *trav = BvhTraversalValidateSnapshot::default();
 }
 
 /// Return a snapshot of the process-global BVH validation accumulator (used by
@@ -803,6 +810,1145 @@ pub(crate) fn validate_and_record_subranges(
         rt_control.record_bvh_validation(&total);
     }
     total
+}
+
+// ============================================================================
+// 4-Stage RT Traversal Progression Walker (`#1067`, `NYXIA_RT_DIAG_VALIDATE=1`)
+// ============================================================================
+
+/// Maximum unique candidate TLAS root guest VAs harvested per submit (`#1067`).
+pub const MAX_TRAVERSAL_ROOTS: usize = 16;
+
+/// Maximum internal TLAS `box16`/`box32` nodes visited via bounded BFS per walk (`#1067`).
+pub const MAX_TLAS_NODES: usize = 4096;
+
+/// Maximum unique BLAS roots walked across all `InstanceNode`s per walk (`#1067`).
+pub const MAX_BLAS_WALKS: usize = 64;
+
+/// Maximum internal BLAS `box16`/`box32` nodes visited via bounded BFS across all BLAS walks
+/// (`#1067`).
+pub const MAX_BLAS_NODES: usize = 8192;
+
+/// Hard per-submit shadow staging readback byte budget (`2 MiB`) for the 4-stage traversal
+/// progression walker (`#1067`).
+pub const MAX_VALIDATE_READBACK_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Page size (`64 KiB`) used when caching shadow-chunk readback slices under
+/// [`MAX_VALIDATE_READBACK_BYTES`].
+const VALIDATE_READBACK_PAGE_BYTES: u64 = 65_536;
+
+/// Maximum canonical 48-bit GPU virtual address allowed for BVH nodes.
+const MAX_CANONICAL_VA_EXCLUSIVE: u64 = 1u64 << 48;
+
+/// Plain-data aggregate summary produced by the opt-in 4-stage `TLAS -> InstanceNode -> BLAS ->
+/// Triangle` traversal progression walker (`NYXIA_RT_DIAG_VALIDATE=1`, `#1067`).
+///
+/// Reports exact counts and rejection reasons at every stage transition using public RDNA2
+/// `BvhSpec::rdna2_public_spec()` (`box16` tag `4`, `box32` tag `5`, triangle tags `0..=3`) and
+/// public `D3D12_RAYTRACING_INSTANCE_DESC`-laid-out `InstanceNode` (tag `6`, 128 B).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BvhTraversalValidateSnapshot {
+    // Stage 1: TLAS Root
+    /// Candidate TLAS root guest VAs inspected.
+    pub tlas_roots_inspected: u64,
+    /// Candidate TLAS roots whose initial 128 B could not be read (unmapped / out of budget).
+    pub tlas_root_unmapped: u64,
+    /// Candidate TLAS roots whose initial 128 B were all zero.
+    pub tlas_root_zeroed: u64,
+    /// Candidate TLAS root box nodes containing at least one inverted child AABB (`min > max`).
+    pub tlas_root_inverted_aabb: u64,
+    // Stage 2: TLAS Internal (box16/box32, bounded BFS MAX_TLAS_NODES = 4096)
+    /// TLAS `box16` internal nodes walked.
+    pub tlas_box16_nodes: u64,
+    /// TLAS `box32` internal nodes walked.
+    pub tlas_box32_nodes: u64,
+    /// TLAS non-empty child slots rejected for an inverted AABB (`min > max` on any axis).
+    pub tlas_box_inverted_aabb: u64,
+    /// TLAS box child pointers whose target node bytes were unmapped / unreadable.
+    pub tlas_child_unmapped: u64,
+    /// TLAS box child pointers whose target node bytes were all zero.
+    pub tlas_child_zeroed: u64,
+    /// Histogram of non-empty TLAS child pointer 3-bit tags (`0..8`).
+    pub tlas_child_tag_counts: [u64; 8],
+    // Stage 3: InstanceNode (tag 6, 128 B)
+    /// Unique `InstanceNode`s (tag `6`) inspected from TLAS children.
+    pub instance_nodes_inspected: u64,
+    /// `InstanceNode` targets whose 128 B could not be read.
+    pub instance_node_unmapped: u64,
+    /// `InstanceNode` targets whose 128 B were all zero.
+    pub instance_node_zeroed: u64,
+    /// `InstanceNode`s rejected for a non-finite or all-zero 3x4 transform at `+0x00..+0x30`.
+    pub instance_xform_invalid: u64,
+    /// `InstanceNode`s rejected because the 8-bit `InstanceMask` (`+0x30` bits `[24..32]`) was 0.
+    pub instance_mask_zero: u64,
+    /// `InstanceNode`s rejected because `+0x38` BLAS pointer was a sentinel (`0`, `0x3FFF_FFFF`, or `0xFFFF_FFFF`).
+    pub instance_blas_sentinel: u64,
+    /// `InstanceNode`s whose non-sentinel BLAS root address was unmapped / unreadable.
+    pub instance_blas_unmapped: u64,
+    /// `InstanceNode`s whose non-sentinel BLAS root 128 B were all zero.
+    pub instance_blas_zeroed: u64,
+    // Stage 4: BLAS Root -> Internal -> Triangle Leaves (tags 0..=3, MAX_BLAS_NODES = 8192)
+    /// Unique mapped non-zero BLAS roots reached from valid `InstanceNode`s (capped at `64`).
+    pub unique_blas_reached: u64,
+    /// BLAS root box nodes containing at least one inverted child AABB (`min > max`).
+    pub blas_root_inverted_aabb: u64,
+    /// BLAS non-empty child slots rejected for an inverted AABB (`min > max` on any axis).
+    pub blas_box_inverted_aabb: u64,
+    /// BLAS child pointers (box or triangle) whose target node bytes were unmapped / unreadable.
+    pub blas_child_unmapped: u64,
+    /// BLAS internal box child pointers whose target node bytes were all zero.
+    pub blas_child_zeroed: u64,
+    /// Valid, finite, non-zero, non-degenerate triangle leaf nodes (tags `0..=3`) reached.
+    pub blas_reachable_tri_nodes: u64,
+    /// Triangle leaf targets (tags `0..=3`) whose 64 B payload was all zero.
+    pub blas_tri_zeroed: u64,
+    /// Non-zero triangle leaf targets whose vertices were non-finite or had zero cross-product area.
+    pub blas_tri_degenerate: u64,
+}
+
+impl BvhTraversalValidateSnapshot {
+    /// Returns `true` when every counter is zero.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.tlas_roots_inspected == 0
+            && self.tlas_root_unmapped == 0
+            && self.tlas_root_zeroed == 0
+            && self.tlas_root_inverted_aabb == 0
+            && self.tlas_box16_nodes == 0
+            && self.tlas_box32_nodes == 0
+            && self.tlas_box_inverted_aabb == 0
+            && self.tlas_child_unmapped == 0
+            && self.tlas_child_zeroed == 0
+            && self.tlas_child_tag_counts[0] == 0
+            && self.tlas_child_tag_counts[1] == 0
+            && self.tlas_child_tag_counts[2] == 0
+            && self.tlas_child_tag_counts[3] == 0
+            && self.tlas_child_tag_counts[4] == 0
+            && self.tlas_child_tag_counts[5] == 0
+            && self.tlas_child_tag_counts[6] == 0
+            && self.tlas_child_tag_counts[7] == 0
+            && self.instance_nodes_inspected == 0
+            && self.instance_node_unmapped == 0
+            && self.instance_node_zeroed == 0
+            && self.instance_xform_invalid == 0
+            && self.instance_mask_zero == 0
+            && self.instance_blas_sentinel == 0
+            && self.instance_blas_unmapped == 0
+            && self.instance_blas_zeroed == 0
+            && self.unique_blas_reached == 0
+            && self.blas_root_inverted_aabb == 0
+            && self.blas_box_inverted_aabb == 0
+            && self.blas_child_unmapped == 0
+            && self.blas_child_zeroed == 0
+            && self.blas_reachable_tri_nodes == 0
+            && self.blas_tri_zeroed == 0
+            && self.blas_tri_degenerate == 0
+    }
+
+    /// Accumulate `other` into `self` with saturating arithmetic.
+    pub fn merge(&mut self, other: &Self) {
+        self.tlas_roots_inspected = self
+            .tlas_roots_inspected
+            .saturating_add(other.tlas_roots_inspected);
+        self.tlas_root_unmapped = self
+            .tlas_root_unmapped
+            .saturating_add(other.tlas_root_unmapped);
+        self.tlas_root_zeroed = self.tlas_root_zeroed.saturating_add(other.tlas_root_zeroed);
+        self.tlas_root_inverted_aabb = self
+            .tlas_root_inverted_aabb
+            .saturating_add(other.tlas_root_inverted_aabb);
+        self.tlas_box16_nodes = self.tlas_box16_nodes.saturating_add(other.tlas_box16_nodes);
+        self.tlas_box32_nodes = self.tlas_box32_nodes.saturating_add(other.tlas_box32_nodes);
+        self.tlas_box_inverted_aabb = self
+            .tlas_box_inverted_aabb
+            .saturating_add(other.tlas_box_inverted_aabb);
+        self.tlas_child_unmapped = self
+            .tlas_child_unmapped
+            .saturating_add(other.tlas_child_unmapped);
+        self.tlas_child_zeroed = self
+            .tlas_child_zeroed
+            .saturating_add(other.tlas_child_zeroed);
+        for (dst, src) in self
+            .tlas_child_tag_counts
+            .iter_mut()
+            .zip(other.tlas_child_tag_counts)
+        {
+            *dst = dst.saturating_add(src);
+        }
+        self.instance_nodes_inspected = self
+            .instance_nodes_inspected
+            .saturating_add(other.instance_nodes_inspected);
+        self.instance_node_unmapped = self
+            .instance_node_unmapped
+            .saturating_add(other.instance_node_unmapped);
+        self.instance_node_zeroed = self
+            .instance_node_zeroed
+            .saturating_add(other.instance_node_zeroed);
+        self.instance_xform_invalid = self
+            .instance_xform_invalid
+            .saturating_add(other.instance_xform_invalid);
+        self.instance_mask_zero = self
+            .instance_mask_zero
+            .saturating_add(other.instance_mask_zero);
+        self.instance_blas_sentinel = self
+            .instance_blas_sentinel
+            .saturating_add(other.instance_blas_sentinel);
+        self.instance_blas_unmapped = self
+            .instance_blas_unmapped
+            .saturating_add(other.instance_blas_unmapped);
+        self.instance_blas_zeroed = self
+            .instance_blas_zeroed
+            .saturating_add(other.instance_blas_zeroed);
+        self.unique_blas_reached = self
+            .unique_blas_reached
+            .saturating_add(other.unique_blas_reached);
+        self.blas_root_inverted_aabb = self
+            .blas_root_inverted_aabb
+            .saturating_add(other.blas_root_inverted_aabb);
+        self.blas_box_inverted_aabb = self
+            .blas_box_inverted_aabb
+            .saturating_add(other.blas_box_inverted_aabb);
+        self.blas_child_unmapped = self
+            .blas_child_unmapped
+            .saturating_add(other.blas_child_unmapped);
+        self.blas_child_zeroed = self
+            .blas_child_zeroed
+            .saturating_add(other.blas_child_zeroed);
+        self.blas_reachable_tri_nodes = self
+            .blas_reachable_tri_nodes
+            .saturating_add(other.blas_reachable_tri_nodes);
+        self.blas_tri_zeroed = self.blas_tri_zeroed.saturating_add(other.blas_tri_zeroed);
+        self.blas_tri_degenerate = self
+            .blas_tri_degenerate
+            .saturating_add(other.blas_tri_degenerate);
+    }
+}
+
+static GLOBAL_BVH_TRAVERSAL_VALIDATION: OnceLock<Mutex<BvhTraversalValidateSnapshot>> =
+    OnceLock::new();
+
+fn global_bvh_traversal_validation() -> &'static Mutex<BvhTraversalValidateSnapshot> {
+    GLOBAL_BVH_TRAVERSAL_VALIDATION
+        .get_or_init(|| Mutex::new(BvhTraversalValidateSnapshot::default()))
+}
+
+/// Return a snapshot of the process-global 4-stage BVH traversal validation accumulator (used by
+/// `--probe-summary-json` and `--launch` summary export).
+#[must_use]
+pub fn snapshot_global_bvh_traversal_validation() -> BvhTraversalValidateSnapshot {
+    *global_bvh_traversal_validation()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+pub(crate) fn record_global_bvh_traversal_validation(delta: &BvhTraversalValidateSnapshot) {
+    if delta.is_empty() {
+        return;
+    }
+    let mut global = global_bvh_traversal_validation()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    global.merge(delta);
+}
+
+/// Read-only guest-VA memory reader used by [`walk_tlas_to_triangles`].
+pub trait GuestBvhReader {
+    /// Read `dst.len()` bytes starting at `guest_va` into `dst`.
+    /// Returns `true` when the full `[guest_va, guest_va + dst.len())` span is mapped and
+    /// readable; returns `false` on unmapped, out-of-budget, or unreadable addresses.
+    fn read_bytes(&mut self, guest_va: u64, dst: &mut [u8]) -> bool;
+}
+
+/// Exact IEEE-754 binary16 -> `f32` conversion for RDNA2 `box16` AABB validation.
+#[inline]
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign)
+        } else {
+            let val = (mant as f32) * f32::from_bits(0x3380_0000); // 2^-24
+            if sign != 0 { -val } else { val }
+        }
+    } else if exp == 31 {
+        if mant == 0 {
+            f32::from_bits(sign | 0x7F80_0000)
+        } else {
+            f32::from_bits(sign | 0x7FC0_0000 | (mant << 13))
+        }
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+#[inline]
+fn read_u32_le_at(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn read_u64_le_at(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+#[inline]
+fn read_f32_le_at(buf: &[u8], off: usize) -> f32 {
+    f32::from_bits(read_u32_le_at(buf, off))
+}
+
+#[inline]
+fn read_box16_bounds(node: &[u8], slot: usize) -> [f32; 6] {
+    let base = 16 + slot * 12;
+    let mut out = [0.0f32; 6];
+    for (k, dst) in out.iter_mut().enumerate() {
+        let off = base + k * 2;
+        *dst = f16_to_f32(u16::from_le_bytes([node[off], node[off + 1]]));
+    }
+    out
+}
+
+#[inline]
+fn read_box32_bounds(node: &[u8], slot: usize) -> [f32; 6] {
+    let base = 16 + slot * 24;
+    let mut out = [0.0f32; 6];
+    for (k, dst) in out.iter_mut().enumerate() {
+        *dst = read_f32_le_at(node, base + k * 4);
+    }
+    out
+}
+
+/// Returns `true` when any axis has canonical `min > max` (non-NaN; `-0.0` equals `+0.0`).
+#[inline]
+fn bounds_are_inverted(b: [f32; 6]) -> bool {
+    (0..3).any(|a| !b[a].is_nan() && !b[a + 3].is_nan() && b[a] > b[a + 3])
+}
+
+/// Returns `true` when `node` structurally resembles an RDNA2 `box32` node (`128` B):
+/// child pointers at `[0..16]` are either empty (`u32::MAX` / `0`) or plausible tags (`0..=6`)
+/// with plausible granule indices (`< 1 << 24`), and every non-empty child slot carries finite
+/// `f32` AABB bounds (including inverted finite AABBs so inverted roots are still classified).
+fn looks_like_box32_node(node: &[u8; 128]) -> bool {
+    let mut non_empty = 0usize;
+    let mut all_empty_sentinel = true;
+    for slot in 0..4 {
+        let ptr = read_u32_le_at(node, slot * 4);
+        if ptr != u32::MAX {
+            all_empty_sentinel = false;
+        }
+        if ptr == 0 || ptr == u32::MAX {
+            continue;
+        }
+        let tag = ptr & 0x7;
+        let gran = ptr >> 3;
+        if tag > 6 || gran >= (1 << 24) {
+            return false;
+        }
+        let b = read_box32_bounds(node, slot);
+        if b.iter()
+            .any(|v| !v.is_finite() || (*v != 0.0 && v.is_subnormal()))
+        {
+            return false;
+        }
+        non_empty += 1;
+    }
+    non_empty > 0 || all_empty_sentinel
+}
+
+/// Returns `true` when `node` structurally resembles an RDNA2 `box16` node (`64` B).
+fn looks_like_box16_node(node: &[u8]) -> bool {
+    if node.len() < 64 {
+        return false;
+    }
+    let mut non_empty = 0usize;
+    let mut all_empty_sentinel = true;
+    for slot in 0..4 {
+        let ptr = read_u32_le_at(node, slot * 4);
+        if ptr != u32::MAX {
+            all_empty_sentinel = false;
+        }
+        if ptr == 0 || ptr == u32::MAX {
+            continue;
+        }
+        let tag = ptr & 0x7;
+        let gran = ptr >> 3;
+        if tag > 6 || gran >= (1 << 24) {
+            return false;
+        }
+        let b = read_box16_bounds(node, slot);
+        if b.iter()
+            .any(|v| !v.is_finite() || (*v != 0.0 && v.abs() < 6.1035156e-5))
+        {
+            return false;
+        }
+        non_empty += 1;
+    }
+    non_empty > 0 || all_empty_sentinel
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoxNodeKind {
+    Box16,
+    Box32,
+}
+
+/// Classify whether a 128-byte candidate starting at granule `node_gran` (relative to `bvh_base`)
+/// is a `box32` node, a `box16` node, or neither (e.g., an acceleration-structure header).
+///
+/// Uses two structural invariants to disambiguate `box32` vs `box16`:
+/// 1. A 128-byte `box32` node occupies granules `node_gran` and `node_gran + 1`, so none of its
+///    child pointers can target `node_gran` or `node_gran + 1`. A 64-byte `box16` node occupies
+///    only `node_gran`, so `node_gran + 1` is a valid child granule.
+/// 2. When both encodings look structurally plausible, prefer the encoding whose child AABBs are
+///    not inverted (interpreting `f16` bounds as `f32` or vice versa typically yields inverted
+///    bounds).
+fn classify_root_box_candidate(buf: &[u8; 128], node_gran: u64) -> Option<BoxNodeKind> {
+    let mut b32_ok = looks_like_box32_node(buf);
+    if b32_ok {
+        for slot in 0..4 {
+            let ptr = read_u32_le_at(buf, slot * 4);
+            if ptr == 0 || ptr == u32::MAX {
+                continue;
+            }
+            let gran = u64::from(ptr >> 3);
+            if gran == node_gran || gran == node_gran.saturating_add(1) {
+                b32_ok = false;
+                break;
+            }
+        }
+    }
+    let mut b16_ok = looks_like_box16_node(&buf[..64]);
+    if b16_ok {
+        for slot in 0..4 {
+            let ptr = read_u32_le_at(buf, slot * 4);
+            if ptr == 0 || ptr == u32::MAX {
+                continue;
+            }
+            let gran = u64::from(ptr >> 3);
+            if gran == node_gran {
+                b16_ok = false;
+                break;
+            }
+        }
+    }
+    match (b32_ok, b16_ok) {
+        (true, false) => Some(BoxNodeKind::Box32),
+        (false, true) => Some(BoxNodeKind::Box16),
+        (false, false) => None,
+        (true, true) => {
+            let b32_any_inv = (0..4).any(|s| {
+                let ptr = read_u32_le_at(buf, s * 4);
+                ptr != 0 && ptr != u32::MAX && bounds_are_inverted(read_box32_bounds(buf, s))
+            });
+            let b16_any_inv = (0..4).any(|s| {
+                let ptr = read_u32_le_at(buf, s * 4);
+                ptr != 0 && ptr != u32::MAX && bounds_are_inverted(read_box16_bounds(buf, s))
+            });
+            if b32_any_inv && !b16_any_inv {
+                Some(BoxNodeKind::Box16)
+            } else {
+                Some(BoxNodeKind::Box32)
+            }
+        }
+    }
+}
+
+/// Resolve whether `bvh_base` starts directly with a root `box32`/`box16` node or with a
+/// 128-byte (or GPURT-style) header preceding the root box node.
+///
+/// Returns `(root_node_va, root_kind, root_bytes)`.
+fn resolve_bvh_root_node(
+    bvh_base: u64,
+    first_128: [u8; 128],
+    reader: &mut dyn GuestBvhReader,
+) -> (u64, BoxNodeKind, [u8; 128]) {
+    if let Some(kind) = classify_root_box_candidate(&first_128, 0) {
+        return (bvh_base, kind, first_128);
+    }
+    // Header probe: check candidate internal-node offsets from standard 128-byte / GPURT headers
+    // (header fields at +0x28 / +0x30 if 64-byte aligned in 64..=4096, then fixed 128 and 256).
+    let mut candidates = [0u64; 4];
+    let mut cand_len = 0usize;
+    for hdr_off in [0x28usize, 0x30usize] {
+        let off = u64::from(read_u32_le_at(&first_128, hdr_off));
+        if (64..=4096).contains(&off)
+            && off.is_multiple_of(64)
+            && !candidates[..cand_len].contains(&off)
+        {
+            candidates[cand_len] = off;
+            cand_len += 1;
+        }
+    }
+    for fixed in [128u64, 256u64] {
+        if !candidates[..cand_len].contains(&fixed) && cand_len < candidates.len() {
+            candidates[cand_len] = fixed;
+            cand_len += 1;
+        }
+    }
+    let mut fallback_128: Option<(u64, [u8; 128])> = None;
+    for &off in &candidates[..cand_len] {
+        let Some(cand_va) = bvh_base.checked_add(off) else {
+            continue;
+        };
+        let mut buf = [0u8; 128];
+        if !reader.read_bytes(cand_va, &mut buf) || !buf.iter().any(|&b| b != 0) {
+            continue;
+        }
+        if let Some(kind) = classify_root_box_candidate(&buf, off / 64) {
+            return (cand_va, kind, buf);
+        }
+        if off == 128 && fallback_128.is_none() {
+            fallback_128 = Some((cand_va, buf));
+        }
+    }
+    if let Some((va, buf)) = fallback_128 {
+        return (va, BoxNodeKind::Box32, buf);
+    }
+    (bvh_base, BoxNodeKind::Box32, first_128)
+}
+
+/// Pure, bounded 4-stage `TLAS -> InstanceNode -> BLAS -> Triangle` traversal progression walker
+/// (`NYXIA_RT_DIAG_VALIDATE=1`, `#1067`).
+///
+/// Inspects up to [`MAX_TRAVERSAL_ROOTS`] unique candidate TLAS root guest VAs using `reader`:
+/// 1. **Stage 1 (TLAS Root):** validates mapping, non-zero payload, header vs direct root box,
+///    and inverted root AABBs.
+/// 2. **Stage 2 (TLAS Internal `box16`/`box32`):** bounded BFS up to [`MAX_TLAS_NODES`],
+///    recording box counts, inverted child AABBs, child tag histograms, and unmapped/zeroed children.
+/// 3. **Stage 3 (`InstanceNode`, tag `6`, 128 B):** validates mapping, non-zero payload, finite
+///    non-zero 3x4 transform (`+0x00..+0x30`), non-zero 8-bit `InstanceMask` (`+0x30` bits
+///    `[24..32]`), non-sentinel BLAS pointer (`+0x38` != `0`, `0x3FFF_FFFF`, `0xFFFF_FFFF`), and
+///    deduplicates up to [`MAX_BLAS_WALKS`] unique BLAS roots.
+/// 4. **Stage 4 (BLAS Root -> Internal -> Triangle Leaves tags `0..=3`):** bounded BFS up to
+///    [`MAX_BLAS_NODES`], recording inverted AABBs, unmapped/zeroed children, zeroed/degenerate
+///    triangles, and valid reachable triangle leaves.
+#[must_use]
+pub fn walk_tlas_to_triangles(
+    roots: &[u64],
+    reader: &mut dyn GuestBvhReader,
+) -> BvhTraversalValidateSnapshot {
+    let mut snap = BvhTraversalValidateSnapshot::default();
+    let mut seen_roots: HashSet<u64> = HashSet::new();
+    let mut seen_blas: HashSet<u64> = HashSet::new();
+    let mut total_blas_nodes_walked: usize = 0;
+
+    for &root_va in roots {
+        if root_va == 0 || root_va >= MAX_CANONICAL_VA_EXCLUSIVE {
+            continue;
+        }
+        if !seen_roots.insert(root_va) {
+            continue;
+        }
+        if seen_roots.len() > MAX_TRAVERSAL_ROOTS {
+            break;
+        }
+
+        // Stage 1: TLAS Root
+        snap.tlas_roots_inspected = snap.tlas_roots_inspected.saturating_add(1);
+        let mut first_128 = [0u8; 128];
+        if !reader.read_bytes(root_va, &mut first_128) {
+            snap.tlas_root_unmapped = snap.tlas_root_unmapped.saturating_add(1);
+            continue;
+        }
+        if !first_128.iter().any(|&b| b != 0) {
+            snap.tlas_root_zeroed = snap.tlas_root_zeroed.saturating_add(1);
+            continue;
+        }
+
+        let (root_node_va, root_kind, root_bytes) =
+            resolve_bvh_root_node(root_va, first_128, reader);
+
+        // Stage 2: TLAS Internal bounded BFS
+        let mut tlas_visited: HashSet<u64> = HashSet::new();
+        let mut tlas_instances_seen: HashSet<u64> = HashSet::new();
+        let mut tlas_queue: VecDeque<(u64, BoxNodeKind, [u8; 128], bool)> = VecDeque::new();
+        tlas_visited.insert(root_node_va);
+        tlas_queue.push_back((root_node_va, root_kind, root_bytes, true));
+        let mut tlas_nodes_walked: usize = 0;
+
+        while let Some((_node_va, kind, node_bytes, is_root)) = tlas_queue.pop_front() {
+            if tlas_nodes_walked >= MAX_TLAS_NODES {
+                break;
+            }
+            tlas_nodes_walked += 1;
+            match kind {
+                BoxNodeKind::Box16 => {
+                    snap.tlas_box16_nodes = snap.tlas_box16_nodes.saturating_add(1);
+                }
+                BoxNodeKind::Box32 => {
+                    snap.tlas_box32_nodes = snap.tlas_box32_nodes.saturating_add(1);
+                }
+            }
+
+            let mut root_had_inverted = false;
+            for slot in 0..4 {
+                let ptr = read_u32_le_at(&node_bytes, slot * 4);
+                if ptr == 0 || ptr == u32::MAX {
+                    continue;
+                }
+                let tag = (ptr & 0x7) as usize;
+                let gran_idx = u64::from(ptr >> 3);
+                snap.tlas_child_tag_counts[tag] = snap.tlas_child_tag_counts[tag].saturating_add(1);
+
+                let bounds = match kind {
+                    BoxNodeKind::Box16 => read_box16_bounds(&node_bytes, slot),
+                    BoxNodeKind::Box32 => read_box32_bounds(&node_bytes, slot),
+                };
+                if bounds_are_inverted(bounds) {
+                    snap.tlas_box_inverted_aabb = snap.tlas_box_inverted_aabb.saturating_add(1);
+                    if is_root {
+                        root_had_inverted = true;
+                    }
+                    continue;
+                }
+
+                let Some(child_off) = gran_idx.checked_mul(64) else {
+                    snap.tlas_child_unmapped = snap.tlas_child_unmapped.saturating_add(1);
+                    continue;
+                };
+                let Some(child_va) = root_va.checked_add(child_off) else {
+                    snap.tlas_child_unmapped = snap.tlas_child_unmapped.saturating_add(1);
+                    continue;
+                };
+
+                match tag {
+                    4 => {
+                        if !tlas_visited.insert(child_va)
+                            || tlas_nodes_walked + tlas_queue.len() >= MAX_TLAS_NODES
+                        {
+                            continue;
+                        }
+                        let mut buf = [0u8; 128];
+                        if !reader.read_bytes(child_va, &mut buf[..64]) {
+                            snap.tlas_child_unmapped = snap.tlas_child_unmapped.saturating_add(1);
+                            continue;
+                        }
+                        if !buf[..64].iter().any(|&b| b != 0) {
+                            snap.tlas_child_zeroed = snap.tlas_child_zeroed.saturating_add(1);
+                            continue;
+                        }
+                        tlas_queue.push_back((child_va, BoxNodeKind::Box16, buf, false));
+                    }
+                    5 => {
+                        if !tlas_visited.insert(child_va)
+                            || tlas_nodes_walked + tlas_queue.len() >= MAX_TLAS_NODES
+                        {
+                            continue;
+                        }
+                        let mut buf = [0u8; 128];
+                        if !reader.read_bytes(child_va, &mut buf) {
+                            snap.tlas_child_unmapped = snap.tlas_child_unmapped.saturating_add(1);
+                            continue;
+                        }
+                        if !buf.iter().any(|&b| b != 0) {
+                            snap.tlas_child_zeroed = snap.tlas_child_zeroed.saturating_add(1);
+                            continue;
+                        }
+                        tlas_queue.push_back((child_va, BoxNodeKind::Box32, buf, false));
+                    }
+                    6 => {
+                        // Stage 3: InstanceNode (tag 6, 128 B)
+                        if !tlas_instances_seen.insert(child_va)
+                            || tlas_instances_seen.len() > MAX_TLAS_NODES
+                        {
+                            continue;
+                        }
+                        snap.instance_nodes_inspected =
+                            snap.instance_nodes_inspected.saturating_add(1);
+                        let mut inst_buf = [0u8; 128];
+                        if !reader.read_bytes(child_va, &mut inst_buf) {
+                            snap.instance_node_unmapped =
+                                snap.instance_node_unmapped.saturating_add(1);
+                            continue;
+                        }
+                        if !inst_buf.iter().any(|&b| b != 0) {
+                            snap.instance_node_zeroed = snap.instance_node_zeroed.saturating_add(1);
+                            continue;
+                        }
+
+                        // +0x00..+0x30: 3x4 row-major f32 transform (12 floats).
+                        let mut any_non_finite = false;
+                        let mut all_zero_xform = true;
+                        for f_idx in 0..12 {
+                            let v = read_f32_le_at(&inst_buf, f_idx * 4);
+                            if !v.is_finite() {
+                                any_non_finite = true;
+                            }
+                            if v != 0.0 {
+                                all_zero_xform = false;
+                            }
+                        }
+                        if any_non_finite || all_zero_xform {
+                            snap.instance_xform_invalid =
+                                snap.instance_xform_invalid.saturating_add(1);
+                            continue;
+                        }
+
+                        // +0x30: InstanceID:24 | InstanceMask:8 (`D3D12_RAYTRACING_INSTANCE_DESC`).
+                        let id_and_mask = read_u32_le_at(&inst_buf, 0x30);
+                        let mask = (id_and_mask >> 24) & 0xFF;
+                        if mask == 0 {
+                            snap.instance_mask_zero = snap.instance_mask_zero.saturating_add(1);
+                            continue;
+                        }
+
+                        // +0x38: 64-bit BLAS pointer (canonical 48-bit VA; upper bits may carry flags).
+                        let raw_blas_ptr = read_u64_le_at(&inst_buf, 0x38);
+                        let blas_va = raw_blas_ptr & 0x0000_FFFF_FFFF_FFFF;
+                        let is_sentinel = raw_blas_ptr == 0
+                            || raw_blas_ptr == 0x3FFF_FFFF
+                            || raw_blas_ptr == 0xFFFF_FFFF
+                            || raw_blas_ptr == u64::MAX
+                            || blas_va == 0
+                            || blas_va == 0x3FFF_FFFF
+                            || blas_va == 0xFFFF_FFFF;
+                        if is_sentinel {
+                            snap.instance_blas_sentinel =
+                                snap.instance_blas_sentinel.saturating_add(1);
+                            continue;
+                        }
+
+                        if seen_blas.contains(&blas_va) || seen_blas.len() >= MAX_BLAS_WALKS {
+                            continue;
+                        }
+                        let mut blas_first_128 = [0u8; 128];
+                        if !reader.read_bytes(blas_va, &mut blas_first_128) {
+                            snap.instance_blas_unmapped =
+                                snap.instance_blas_unmapped.saturating_add(1);
+                            continue;
+                        }
+                        if !blas_first_128.iter().any(|&b| b != 0) {
+                            snap.instance_blas_zeroed = snap.instance_blas_zeroed.saturating_add(1);
+                            continue;
+                        }
+
+                        // Stage 4: BLAS Root -> Internal -> Triangle Leaves
+                        seen_blas.insert(blas_va);
+                        snap.unique_blas_reached = snap.unique_blas_reached.saturating_add(1);
+                        walk_single_blas(
+                            blas_va,
+                            blas_first_128,
+                            reader,
+                            &mut total_blas_nodes_walked,
+                            &mut snap,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if is_root && root_had_inverted {
+                snap.tlas_root_inverted_aabb = snap.tlas_root_inverted_aabb.saturating_add(1);
+            }
+        }
+    }
+
+    snap
+}
+
+fn walk_single_blas(
+    blas_base: u64,
+    first_128: [u8; 128],
+    reader: &mut dyn GuestBvhReader,
+    total_blas_nodes_walked: &mut usize,
+    snap: &mut BvhTraversalValidateSnapshot,
+) {
+    let (root_node_va, root_kind, root_bytes) = resolve_bvh_root_node(blas_base, first_128, reader);
+
+    let mut visited_boxes: HashSet<u64> = HashSet::new();
+    let mut visited_tris: HashSet<u64> = HashSet::new();
+    let mut queue: VecDeque<(u64, BoxNodeKind, [u8; 128], bool)> = VecDeque::new();
+    visited_boxes.insert(root_node_va);
+    queue.push_back((root_node_va, root_kind, root_bytes, true));
+
+    while let Some((_node_va, kind, node_bytes, is_root)) = queue.pop_front() {
+        if *total_blas_nodes_walked >= MAX_BLAS_NODES {
+            break;
+        }
+        *total_blas_nodes_walked += 1;
+
+        let mut root_had_inverted = false;
+        for slot in 0..4 {
+            let ptr = read_u32_le_at(&node_bytes, slot * 4);
+            if ptr == 0 || ptr == u32::MAX {
+                continue;
+            }
+            let tag = ptr & 0x7;
+            let gran_idx = u64::from(ptr >> 3);
+
+            let bounds = match kind {
+                BoxNodeKind::Box16 => read_box16_bounds(&node_bytes, slot),
+                BoxNodeKind::Box32 => read_box32_bounds(&node_bytes, slot),
+            };
+            if bounds_are_inverted(bounds) {
+                snap.blas_box_inverted_aabb = snap.blas_box_inverted_aabb.saturating_add(1);
+                if is_root {
+                    root_had_inverted = true;
+                }
+                continue;
+            }
+
+            let Some(child_off) = gran_idx.checked_mul(64) else {
+                snap.blas_child_unmapped = snap.blas_child_unmapped.saturating_add(1);
+                continue;
+            };
+            let Some(child_va) = blas_base.checked_add(child_off) else {
+                snap.blas_child_unmapped = snap.blas_child_unmapped.saturating_add(1);
+                continue;
+            };
+
+            match tag {
+                0..=3 => {
+                    // Triangle leaf (64 B): vertices at +0, +12, +24 (`BvhSpec::rdna2_public_spec`).
+                    if !visited_tris.insert(child_va) || visited_tris.len() > MAX_BLAS_NODES {
+                        continue;
+                    }
+                    let mut tri_buf = [0u8; 64];
+                    if !reader.read_bytes(child_va, &mut tri_buf) {
+                        snap.blas_child_unmapped = snap.blas_child_unmapped.saturating_add(1);
+                        continue;
+                    }
+                    if !tri_buf.iter().any(|&b| b != 0) {
+                        snap.blas_tri_zeroed = snap.blas_tri_zeroed.saturating_add(1);
+                        continue;
+                    }
+                    let v0 = [
+                        read_f32_le_at(&tri_buf, 0),
+                        read_f32_le_at(&tri_buf, 4),
+                        read_f32_le_at(&tri_buf, 8),
+                    ];
+                    let v1 = [
+                        read_f32_le_at(&tri_buf, 12),
+                        read_f32_le_at(&tri_buf, 16),
+                        read_f32_le_at(&tri_buf, 20),
+                    ];
+                    let v2 = [
+                        read_f32_le_at(&tri_buf, 24),
+                        read_f32_le_at(&tri_buf, 28),
+                        read_f32_le_at(&tri_buf, 32),
+                    ];
+                    let all_finite = v0.iter().chain(&v1).chain(&v2).all(|v| v.is_finite());
+                    if !all_finite {
+                        snap.blas_tri_degenerate = snap.blas_tri_degenerate.saturating_add(1);
+                        continue;
+                    }
+                    let e1 = [
+                        f64::from(v1[0]) - f64::from(v0[0]),
+                        f64::from(v1[1]) - f64::from(v0[1]),
+                        f64::from(v1[2]) - f64::from(v0[2]),
+                    ];
+                    let e2 = [
+                        f64::from(v2[0]) - f64::from(v0[0]),
+                        f64::from(v2[1]) - f64::from(v0[1]),
+                        f64::from(v2[2]) - f64::from(v0[2]),
+                    ];
+                    let cx = e1[1] * e2[2] - e1[2] * e2[1];
+                    let cy = e1[2] * e2[0] - e1[0] * e2[2];
+                    let cz = e1[0] * e2[1] - e1[1] * e2[0];
+                    let area_sq = cx * cx + cy * cy + cz * cz;
+                    if !(area_sq > 0.0 && area_sq.is_finite()) {
+                        snap.blas_tri_degenerate = snap.blas_tri_degenerate.saturating_add(1);
+                        continue;
+                    }
+                    snap.blas_reachable_tri_nodes = snap.blas_reachable_tri_nodes.saturating_add(1);
+                }
+                4 => {
+                    if !visited_boxes.insert(child_va)
+                        || *total_blas_nodes_walked + queue.len() >= MAX_BLAS_NODES
+                    {
+                        continue;
+                    }
+                    let mut buf = [0u8; 128];
+                    if !reader.read_bytes(child_va, &mut buf[..64]) {
+                        snap.blas_child_unmapped = snap.blas_child_unmapped.saturating_add(1);
+                        continue;
+                    }
+                    if !buf[..64].iter().any(|&b| b != 0) {
+                        snap.blas_child_zeroed = snap.blas_child_zeroed.saturating_add(1);
+                        continue;
+                    }
+                    queue.push_back((child_va, BoxNodeKind::Box16, buf, false));
+                }
+                5 => {
+                    if !visited_boxes.insert(child_va)
+                        || *total_blas_nodes_walked + queue.len() >= MAX_BLAS_NODES
+                    {
+                        continue;
+                    }
+                    let mut buf = [0u8; 128];
+                    if !reader.read_bytes(child_va, &mut buf) {
+                        snap.blas_child_unmapped = snap.blas_child_unmapped.saturating_add(1);
+                        continue;
+                    }
+                    if !buf.iter().any(|&b| b != 0) {
+                        snap.blas_child_zeroed = snap.blas_child_zeroed.saturating_add(1);
+                        continue;
+                    }
+                    queue.push_back((child_va, BoxNodeKind::Box32, buf, false));
+                }
+                _ => {}
+            }
+        }
+        if is_root && root_had_inverted {
+            snap.blas_root_inverted_aabb = snap.blas_root_inverted_aabb.saturating_add(1);
+        }
+    }
+}
+
+/// Bounded post-submit [`GuestBvhReader`] reading shadow-backed slabs via cached `64 KiB` staging
+/// readbacks (strictly capped at [`MAX_VALIDATE_READBACK_BYTES`] per submit) and unshadowed guest
+/// memory via safe readable pinning (`pin_readable`).
+struct SubmitBvhGuestReader<'a> {
+    host: &'a dyn HostGpu,
+    buffer_addrs: &'a crate::cmdlist::BufferAddressRegistry,
+    shadow_arena: Option<&'a crate::cmdlist::ShadowArenaOwner>,
+    device_timeline: Option<&'a crate::resource::DeviceTimeline>,
+    va_query: Option<&'a crate::exports::VirtualAllocationQueryCallback>,
+    memory_pinner: Option<&'a dyn crate::exports::GuestMemoryPinner>,
+    remaining_readback_budget: u64,
+    /// Cached `64 KiB` shadow-chunk readback pages keyed by `(chunk_buffer_id, page_offset)`.
+    shadow_page_cache: HashMap<(BufferId, u64), Option<Vec<u8>>>,
+}
+
+impl<'a> SubmitBvhGuestReader<'a> {
+    fn new(
+        host: &'a dyn HostGpu,
+        buffer_addrs: &'a crate::cmdlist::BufferAddressRegistry,
+        shadow_arena: Option<&'a crate::cmdlist::ShadowArenaOwner>,
+        device_timeline: Option<&'a crate::resource::DeviceTimeline>,
+        va_query: Option<&'a crate::exports::VirtualAllocationQueryCallback>,
+        memory_pinner: Option<&'a dyn crate::exports::GuestMemoryPinner>,
+    ) -> Self {
+        Self {
+            host,
+            buffer_addrs,
+            shadow_arena,
+            device_timeline,
+            va_query,
+            memory_pinner,
+            remaining_readback_budget: MAX_VALIDATE_READBACK_BYTES,
+            shadow_page_cache: HashMap::new(),
+        }
+    }
+
+    fn read_shadow_chunk_page(
+        &mut self,
+        slab_id: BufferId,
+        chunk_buf: BufferId,
+        page_off: u64,
+        page_len: u64,
+    ) -> Option<&[u8]> {
+        let key = (chunk_buf, page_off);
+        if !self.shadow_page_cache.contains_key(&key) {
+            if page_len == 0 || page_len > self.remaining_readback_budget {
+                self.shadow_page_cache.insert(key, None);
+                return None;
+            }
+            let effective_timeline = self.device_timeline.or_else(|| {
+                self.shadow_arena
+                    .and_then(|sa| sa.device_timeline().map(std::sync::Arc::as_ref))
+            });
+            let _epoch_pin = ReadbackEpochPinGuard::pin(effective_timeline);
+            let still_live = self.shadow_arena.is_some_and(|sa| {
+                sa.get(slab_id)
+                    .is_some_and(|entry| entry.chunks.iter().any(|c| c.buffer_id == chunk_buf))
+            });
+            let fetched = if still_live {
+                self.remaining_readback_budget =
+                    self.remaining_readback_budget.saturating_sub(page_len);
+                read_single_buffer_range_raw(self.host, chunk_buf, page_off, page_len)
+            } else {
+                None
+            };
+            self.shadow_page_cache.insert(key, fetched);
+        }
+        self.shadow_page_cache.get(&key).and_then(Option::as_deref)
+    }
+
+    fn try_read_from_shadow(&mut self, guest_va: u64, dst: &mut [u8]) -> Option<bool> {
+        let sa = self.shadow_arena.filter(|sa| sa.has_any())?;
+        let len = dst.len() as u64;
+        let (slab_id, slab_off, _rem) = self.buffer_addrs.resolve_covering(guest_va, len)?;
+        let entry = sa.get(slab_id)?;
+        let chunk = entry.chunks.iter().find(|c| {
+            slab_off >= c.offset
+                && c.offset
+                    .checked_add(c.size)
+                    .is_some_and(|end| slab_off < end)
+        })?;
+        let off_in_chunk = slab_off - chunk.offset;
+        let chunk_rem = chunk.size.saturating_sub(off_in_chunk);
+        if len > chunk_rem {
+            return Some(false);
+        }
+        let chunk_buf = chunk.buffer_id;
+        let chunk_size = chunk.size;
+        let mut written = 0usize;
+        while written < dst.len() {
+            let cur_off = off_in_chunk + (written as u64);
+            let page_off = cur_off & !(VALIDATE_READBACK_PAGE_BYTES - 1);
+            let page_len = VALIDATE_READBACK_PAGE_BYTES.min(chunk_size.saturating_sub(page_off));
+            let in_page = (cur_off - page_off) as usize;
+            let take = (dst.len() - written).min((page_len as usize).saturating_sub(in_page));
+            if take == 0 {
+                return Some(false);
+            }
+            let Some(page) = self.read_shadow_chunk_page(slab_id, chunk_buf, page_off, page_len)
+            else {
+                return Some(false);
+            };
+            if in_page + take > page.len() {
+                return Some(false);
+            }
+            dst[written..written + take].copy_from_slice(&page[in_page..in_page + take]);
+            written += take;
+        }
+        Some(true)
+    }
+}
+
+impl GuestBvhReader for SubmitBvhGuestReader<'_> {
+    fn read_bytes(&mut self, guest_va: u64, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
+        if guest_va == 0 || guest_va >= MAX_CANONICAL_VA_EXCLUSIVE {
+            return false;
+        }
+        if let Some(res) = self.try_read_from_shadow(guest_va, dst) {
+            return res;
+        }
+        // Unshadowed guest-backed memory: require explicit readable pin (fail closed if absent).
+        let Some(pinner) = self.memory_pinner else {
+            return false;
+        };
+        let len = dst.len() as u64;
+        if let Some(query) = self.va_query
+            && !crate::resource::is_committed_readable_guest_range(query, guest_va, len)
+        {
+            return false;
+        }
+        let Ok(addr_usize) = usize::try_from(guest_va) else {
+            return false;
+        };
+        let Some(_pin) = pinner.pin_readable(addr_usize, dst.len()) else {
+            return false;
+        };
+        // SAFETY: `pin_readable(addr_usize, dst.len())` succeeded and the pin guard stays live
+        // across this copy, guaranteeing `[addr_usize, addr_usize + dst.len())` is mapped and
+        // readable for the duration of the read.
+        unsafe {
+            std::ptr::copy_nonoverlapping(addr_usize as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
+    }
+}
+
+fn read_single_buffer_range_raw(
+    host: &dyn HostGpu,
+    src_buf: BufferId,
+    src_offset: u64,
+    len: u64,
+) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let staging_desc = BufferDesc::new(
+        len,
+        BufferUsage {
+            copy_dest: true,
+            ..BufferUsage::NONE
+        },
+    )
+    .in_memory(MemoryClass::Readback);
+    let staging = host.create_buffer(&staging_desc).ok()?;
+    let cmd = match host.create_command_list(CommandListKind::Copy) {
+        Ok(c) => c,
+        Err(_) => {
+            host.destroy_buffer(staging);
+            return None;
+        }
+    };
+    let fence = match host.create_fence(0) {
+        Ok(f) => f,
+        Err(_) => {
+            host.destroy_command_list(cmd);
+            host.destroy_buffer(staging);
+            return None;
+        }
+    };
+    let copy = BufferCopy {
+        src: BufferRange::new(src_buf, src_offset, len),
+        dst_buffer: staging,
+        dst_offset: 0,
+    };
+    let mut out = None;
+    if host.begin_command_list(cmd).is_ok()
+        && host.copy_buffer(cmd, &copy).is_ok()
+        && host.end_command_list(cmd).is_ok()
+    {
+        let cmds = [cmd];
+        let submit = SubmitDesc::new(&cmds).signalling(fence, 1);
+        if host.submit(&submit).is_ok() {
+            if host.wait_fence(fence, 1, None).is_ok() {
+                if let Ok(mut mapped) = host.map_buffer(staging, 0, len) {
+                    let mut bytes = vec![0u8; len as usize];
+                    if mapped.read(0, &mut bytes).is_ok() {
+                        out = Some(bytes);
+                    }
+                    host.unmap_buffer(mapped);
+                }
+            } else {
+                let _ = host.wait_idle();
+            }
+        }
+    }
+    host.destroy_fence(fence);
+    host.destroy_command_list(cmd);
+    host.destroy_buffer(staging);
+    out
+}
+
+/// Run the opt-in post-submit 4-stage `TLAS -> InstanceNode -> BLAS -> Triangle` walker over
+/// harvested candidate TLAS roots and record the aggregate result into `rt_control` and the
+/// process-global accumulator (`#1067`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_and_record_traversal_roots(
+    rt_control: &RtControlState,
+    host: &dyn HostGpu,
+    buffer_addrs: &crate::cmdlist::BufferAddressRegistry,
+    shadow_arena: Option<&crate::cmdlist::ShadowArenaOwner>,
+    device_timeline: Option<&crate::resource::DeviceTimeline>,
+    va_query: Option<&crate::exports::VirtualAllocationQueryCallback>,
+    memory_pinner: Option<&dyn crate::exports::GuestMemoryPinner>,
+    roots: &[u64],
+) -> BvhTraversalValidateSnapshot {
+    if roots.is_empty() {
+        return BvhTraversalValidateSnapshot::default();
+    }
+    let mut reader = SubmitBvhGuestReader::new(
+        host,
+        buffer_addrs,
+        shadow_arena,
+        device_timeline,
+        va_query,
+        memory_pinner,
+    );
+    let snap = walk_tlas_to_triangles(roots, &mut reader);
+    if !snap.is_empty() {
+        rt_control.record_bvh_traversal_validation(&snap);
+    }
+    snap
 }
 
 #[cfg(test)]
@@ -1216,5 +2362,383 @@ mod tests {
         let total = snapshot_global_bvh_validation();
         assert_eq!(total.subranges_checked, 2);
         assert_eq!(total.subranges_unchecked, 1);
+    }
+
+    // ------------------------------------------------------------------------
+    // `#1067` 4-stage `walk_tlas_to_triangles` synthetic unit tests
+    // ------------------------------------------------------------------------
+
+    struct MapGuestReader {
+        regions: Vec<(u64, Vec<u8>)>,
+    }
+
+    impl MapGuestReader {
+        fn new() -> Self {
+            Self {
+                regions: Vec::new(),
+            }
+        }
+
+        fn insert(&mut self, base: u64, bytes: Vec<u8>) {
+            self.regions.push((base, bytes));
+        }
+    }
+
+    impl GuestBvhReader for MapGuestReader {
+        fn read_bytes(&mut self, guest_va: u64, dst: &mut [u8]) -> bool {
+            let Some(end) = guest_va.checked_add(dst.len() as u64) else {
+                return false;
+            };
+            for (base, data) in &self.regions {
+                let Some(reg_end) = base.checked_add(data.len() as u64) else {
+                    continue;
+                };
+                if guest_va >= *base && end <= reg_end {
+                    let off = (guest_va - *base) as usize;
+                    dst.copy_from_slice(&data[off..off + dst.len()]);
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32;
+        let mant = bits & 0x007F_FFFF;
+        if exp == 0 {
+            return sign;
+        }
+        if exp == 255 {
+            return sign | 0x7C00 | if mant != 0 { 1 } else { 0 };
+        }
+        let new_exp = exp - 127 + 15;
+        if new_exp <= 0 {
+            sign
+        } else if new_exp >= 31 {
+            sign | 0x7C00
+        } else {
+            sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)
+        }
+    }
+
+    fn make_box32(children: [(u32, [f32; 6]); 4]) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        for (slot, (ptr, bounds)) in children.into_iter().enumerate() {
+            write_u32(&mut out, slot * 4, ptr);
+            for (k, v) in bounds.into_iter().enumerate() {
+                write_u32(&mut out, 16 + slot * 24 + k * 4, v.to_bits());
+            }
+        }
+        out
+    }
+
+    fn make_box16(children: [(u32, [f32; 6]); 4]) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        for (slot, (ptr, bounds)) in children.into_iter().enumerate() {
+            write_u32(&mut out, slot * 4, ptr);
+            for (k, v) in bounds.into_iter().enumerate() {
+                let h = f32_to_f16_bits(v).to_le_bytes();
+                let off = 16 + slot * 12 + k * 2;
+                out[off] = h[0];
+                out[off + 1] = h[1];
+            }
+        }
+        out
+    }
+
+    fn make_instance_node(xform: [f32; 12], mask: u8, blas_va: u64) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        for (i, v) in xform.into_iter().enumerate() {
+            write_u32(&mut out, i * 4, v.to_bits());
+        }
+        let id_mask = (u32::from(mask) << 24) | 1;
+        write_u32(&mut out, 0x30, id_mask);
+        out[0x38..0x40].copy_from_slice(&blas_va.to_le_bytes());
+        out
+    }
+
+    fn identity_3x4() -> [f32; 12] {
+        [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    }
+
+    fn make_triangle_node(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        for (i, v) in v0.into_iter().chain(v1).chain(v2).enumerate() {
+            write_u32(&mut out, i * 4, v.to_bits());
+        }
+        out
+    }
+
+    #[test]
+    fn walk_tlas_to_triangles_rejects_unmapped_zeroed_and_inverted_roots() {
+        let mut reader = MapGuestReader::new();
+        let va_unmapped = 0x1_0000_0000u64;
+        let va_zeroed = 0x2_0000_0000u64;
+        let va_inverted = 0x3_0000_0000u64;
+
+        reader.insert(va_zeroed, vec![0u8; 128]);
+        let inv_box = make_box32([
+            (encode_ptr(2, 6), [10.0, -1.0, -1.0, -10.0, 1.0, 1.0]), // inverted X
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+        ]);
+        reader.insert(va_inverted, inv_box.to_vec());
+
+        // Duplicates and zero VA must be ignored/deduped cleanly.
+        let snap = walk_tlas_to_triangles(
+            &[0, va_unmapped, va_unmapped, va_zeroed, va_inverted],
+            &mut reader,
+        );
+        assert_eq!(snap.tlas_roots_inspected, 3);
+        assert_eq!(snap.tlas_root_unmapped, 1);
+        assert_eq!(snap.tlas_root_zeroed, 1);
+        assert_eq!(snap.tlas_root_inverted_aabb, 1);
+        assert_eq!(snap.tlas_box32_nodes, 1);
+        assert_eq!(snap.tlas_box_inverted_aabb, 1);
+        assert_eq!(snap.tlas_child_tag_counts[6], 1);
+        assert_eq!(snap.instance_nodes_inspected, 0);
+        assert_eq!(snap.unique_blas_reached, 0);
+        assert_eq!(snap.blas_reachable_tri_nodes, 0);
+    }
+
+    #[test]
+    fn walk_tlas_to_triangles_rejects_all_instance_and_blas_failure_modes() {
+        let mut reader = MapGuestReader::new();
+        let tlas_va = 0x4_0000_0000u64;
+        let unit = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+
+        // TLAS root (box32 @ +0) has:
+        // - slot 0: box16 @ granule 2 (+128) -> holds 4 bad instances
+        // - slot 1: box16 @ granule 3 (+192) -> holds 4 more bad instances
+        // - slot 2: box16 @ granule 4 (+256) -> zeroed internal box child
+        // - slot 3: box16 @ granule 50 (+3200) -> unmapped internal box child
+        let mut tlas = vec![0u8; 2048];
+        let root_b32 = make_box32([
+            (encode_ptr(2, 4), unit),
+            (encode_ptr(3, 4), unit),
+            (encode_ptr(4, 4), unit),
+            (encode_ptr(50, 4), unit),
+        ]);
+        tlas[0..128].copy_from_slice(&root_b32);
+
+        // Box16 A (@ +128):
+        // - slot 0: InstanceNode @ granule 60 (unmapped)
+        // - slot 1: InstanceNode @ granule 6 (+384, zeroed 128B)
+        // - slot 2: InstanceNode @ granule 8 (+512, NaN xform)
+        // - slot 3: InstanceNode @ granule 10 (+640, all-zero xform)
+        let box_a = make_box16([
+            (encode_ptr(60, 6), unit),
+            (encode_ptr(6, 6), unit),
+            (encode_ptr(8, 6), unit),
+            (encode_ptr(10, 6), unit),
+        ]);
+        tlas[128..192].copy_from_slice(&box_a);
+
+        // Box16 B (@ +192):
+        // - slot 0: InstanceNode @ granule 12 (+768, mask == 0)
+        // - slot 1: InstanceNode @ granule 14 (+896, BLAS sentinel 0x3FFF_FFFF)
+        // - slot 2: InstanceNode @ granule 16 (+1024, BLAS unmapped)
+        // - slot 3: InstanceNode @ granule 18 (+1152, BLAS zeroed)
+        let box_b = make_box16([
+            (encode_ptr(12, 6), unit),
+            (encode_ptr(14, 6), unit),
+            (encode_ptr(16, 6), unit),
+            (encode_ptr(18, 6), unit),
+        ]);
+        tlas[192..256].copy_from_slice(&box_b);
+
+        // granule 8 (+512): NaN xform
+        let mut nan_xf = identity_3x4();
+        nan_xf[0] = f32::NAN;
+        tlas[512..640].copy_from_slice(&make_instance_node(nan_xf, 0xFF, 0x5_0000_0000));
+        // granule 10 (+640): all-zero xform (non-zero payload via mask/id)
+        tlas[640..768].copy_from_slice(&make_instance_node([0.0; 12], 0xFF, 0x5_0000_0000));
+        // granule 12 (+768): mask == 0
+        tlas[768..896].copy_from_slice(&make_instance_node(identity_3x4(), 0x00, 0x5_0000_0000));
+        // granule 14 (+896): BLAS sentinel 0x3FFF_FFFF
+        tlas[896..1024].copy_from_slice(&make_instance_node(identity_3x4(), 0xFF, 0x3FFF_FFFF));
+        // granule 16 (+1024): BLAS unmapped
+        tlas[1024..1152].copy_from_slice(&make_instance_node(identity_3x4(), 0xFF, 0x6_0000_0000));
+        // granule 18 (+1152): BLAS zeroed
+        let blas_zero_va = 0x7_0000_0000u64;
+        tlas[1152..1280].copy_from_slice(&make_instance_node(identity_3x4(), 0xFF, blas_zero_va));
+
+        reader.insert(tlas_va, tlas);
+        reader.insert(blas_zero_va, vec![0u8; 128]);
+
+        let snap = walk_tlas_to_triangles(&[tlas_va], &mut reader);
+        assert_eq!(snap.tlas_roots_inspected, 1);
+        assert_eq!(snap.tlas_box32_nodes, 1);
+        assert_eq!(snap.tlas_box16_nodes, 2);
+        assert_eq!(snap.tlas_child_zeroed, 1);
+        assert_eq!(snap.tlas_child_unmapped, 1);
+        assert_eq!(snap.tlas_child_tag_counts[4], 4);
+        assert_eq!(snap.tlas_child_tag_counts[6], 8);
+        assert_eq!(snap.instance_nodes_inspected, 8);
+        assert_eq!(snap.instance_node_unmapped, 1);
+        assert_eq!(snap.instance_node_zeroed, 1);
+        assert_eq!(snap.instance_xform_invalid, 2);
+        assert_eq!(snap.instance_mask_zero, 1);
+        assert_eq!(snap.instance_blas_sentinel, 1);
+        assert_eq!(snap.instance_blas_unmapped, 1);
+        assert_eq!(snap.instance_blas_zeroed, 1);
+        assert_eq!(snap.unique_blas_reached, 0);
+        assert_eq!(snap.blas_reachable_tri_nodes, 0);
+
+        // Also verify BLAS-side failures (inverted root AABB, unmapped/zeroed child, zeroed tri,
+        // degenerate tri) and remaining BLAS sentinels (0 and 0xFFFF_FFFF).
+        let tlas2_va = 0x8_0000_0000u64;
+        let blas_bad_va = 0x9_0000_0000u64;
+        let mut tlas2 = vec![0u8; 1024];
+        tlas2[0..128].copy_from_slice(&make_box32([
+            (encode_ptr(2, 6), unit),
+            (encode_ptr(4, 6), unit),
+            (encode_ptr(6, 6), unit),
+            (u32::MAX, [0.0; 6]),
+        ]));
+        tlas2[128..256].copy_from_slice(&make_instance_node(identity_3x4(), 0xFF, 0));
+        tlas2[256..384].copy_from_slice(&make_instance_node(identity_3x4(), 0xFF, 0xFFFF_FFFF));
+        tlas2[384..512].copy_from_slice(&make_instance_node(identity_3x4(), 0xFF, blas_bad_va));
+
+        let mut blas_bad = vec![0u8; 512];
+        // BLAS root box32 @ +0:
+        // - slot 0: inverted AABB
+        // - slot 1: box16 @ granule 2 (+128, valid box16 containing zeroed tri, degen tri, unmapped tri, zeroed box16)
+        // - slot 2: box16 @ granule 4 (+256, zeroed)
+        // - slot 3: box16 @ granule 30 (unmapped)
+        blas_bad[0..128].copy_from_slice(&make_box32([
+            (encode_ptr(6, 0), [5.0, 0.0, 0.0, -5.0, 1.0, 1.0]), // inverted
+            (encode_ptr(2, 4), unit),
+            (encode_ptr(4, 4), unit),
+            (encode_ptr(30, 4), unit),
+        ]));
+        blas_bad[128..192].copy_from_slice(&make_box16([
+            (encode_ptr(5, 0), unit),  // zeroed tri @ +320
+            (encode_ptr(6, 1), unit),  // collinear degenerate tri @ +384
+            (encode_ptr(40, 2), unit), // unmapped tri
+            (encode_ptr(7, 4), unit),  // zeroed box16 @ +448
+        ]));
+        blas_bad[384..448].copy_from_slice(&make_triangle_node(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0], // collinear -> area == 0
+        ));
+
+        reader.insert(tlas2_va, tlas2);
+        reader.insert(blas_bad_va, blas_bad);
+
+        let snap2 = walk_tlas_to_triangles(&[tlas2_va], &mut reader);
+        assert_eq!(snap2.instance_blas_sentinel, 2);
+        assert_eq!(snap2.unique_blas_reached, 1);
+        assert_eq!(snap2.blas_root_inverted_aabb, 1);
+        assert_eq!(snap2.blas_box_inverted_aabb, 1);
+        assert_eq!(snap2.blas_child_zeroed, 2);
+        assert_eq!(snap2.blas_child_unmapped, 2);
+        assert_eq!(snap2.blas_tri_zeroed, 1);
+        assert_eq!(snap2.blas_tri_degenerate, 1);
+        assert_eq!(snap2.blas_reachable_tri_nodes, 0);
+    }
+
+    #[test]
+    fn walk_tlas_to_triangles_valid_direct_and_headered_tlas_reaches_triangles() {
+        let mut reader = MapGuestReader::new();
+        let unit = [-10.0, -10.0, -10.0, 10.0, 10.0, 10.0];
+
+        // 1. Direct root TLAS `box32` -> `InstanceNode` -> direct BLAS `box16` -> valid triangle!
+        let direct_tlas_va = 0xA_0000_0000u64;
+        let direct_blas_va = 0xB_0000_0000u64;
+        let mut direct_tlas = vec![0u8; 512];
+        direct_tlas[0..128].copy_from_slice(&make_box32([
+            (encode_ptr(2, 6), unit), // InstanceNode @ +128
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+        ]));
+        direct_tlas[128..256].copy_from_slice(&make_instance_node(
+            identity_3x4(),
+            0xFF,
+            direct_blas_va,
+        ));
+        let mut direct_blas = vec![0u8; 256];
+        direct_blas[0..64].copy_from_slice(&make_box16([
+            (encode_ptr(1, 0), unit), // Triangle leaf @ +64
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+        ]));
+        direct_blas[64..128].copy_from_slice(&make_triangle_node(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ));
+        reader.insert(direct_tlas_va, direct_tlas);
+        reader.insert(direct_blas_va, direct_blas);
+
+        let snap_direct = walk_tlas_to_triangles(&[direct_tlas_va], &mut reader);
+        assert_eq!(snap_direct.tlas_roots_inspected, 1);
+        assert_eq!(snap_direct.tlas_box32_nodes, 1);
+        assert_eq!(snap_direct.instance_nodes_inspected, 1);
+        assert_eq!(snap_direct.unique_blas_reached, 1);
+        assert_eq!(snap_direct.blas_reachable_tri_nodes, 1);
+        assert_eq!(snap_direct.tlas_root_inverted_aabb, 0);
+        assert_eq!(snap_direct.blas_tri_degenerate, 0);
+
+        // 2. 128-byte headered TLAS (+128 root box32) -> InstanceNode (with upper flag bits on
+        //    BLAS VA) -> 128-byte headered BLAS (+128 root box16) -> 2 valid triangles!
+        let hdr_tlas_va = 0xC_0000_0000u64;
+        let hdr_blas_va = 0xD_0000_0000u64;
+        let mut hdr_tlas = vec![0u8; 512];
+        // Synthetic GPURT-style 128-byte header at +0..+128 (integer fields, subnormal as f32).
+        write_u32(&mut hdr_tlas, 0x00, 128); // metadata_size
+        write_u32(&mut hdr_tlas, 0x04, 512); // file_size
+        write_u32(&mut hdr_tlas, 0x10, 1); // num_primitives (subnormal as f32!)
+        write_u32(&mut hdr_tlas, 0x28, 128); // internal_nodes_offset = 128
+        hdr_tlas[128..256].copy_from_slice(&make_box32([
+            (encode_ptr(4, 6), unit), // InstanceNode @ granule 4 (+256)
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+        ]));
+        let flagged_blas_ptr = hdr_blas_va | (0x0003u64 << 48);
+        hdr_tlas[256..384].copy_from_slice(&make_instance_node(
+            identity_3x4(),
+            0x01,
+            flagged_blas_ptr,
+        ));
+
+        let mut hdr_blas = vec![0u8; 512];
+        write_u32(&mut hdr_blas, 0x00, 128);
+        write_u32(&mut hdr_blas, 0x04, 512);
+        write_u32(&mut hdr_blas, 0x10, 2);
+        write_u32(&mut hdr_blas, 0x28, 128);
+        hdr_blas[128..192].copy_from_slice(&make_box16([
+            (encode_ptr(3, 0), unit), // tri0 @ +192
+            (encode_ptr(4, 3), unit), // tri1 @ +256 (tag 3)
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+        ]));
+        hdr_blas[192..256].copy_from_slice(&make_triangle_node(
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0],
+        ));
+        hdr_blas[256..320].copy_from_slice(&make_triangle_node(
+            [1.0, 1.0, 1.0],
+            [1.0, 2.0, 1.0],
+            [1.0, 1.0, 4.0],
+        ));
+        reader.insert(hdr_tlas_va, hdr_tlas);
+        reader.insert(hdr_blas_va, hdr_blas);
+
+        let snap_hdr = walk_tlas_to_triangles(&[hdr_tlas_va], &mut reader);
+        assert_eq!(snap_hdr.tlas_roots_inspected, 1);
+        assert_eq!(snap_hdr.tlas_box32_nodes, 1);
+        assert_eq!(snap_hdr.instance_nodes_inspected, 1);
+        assert_eq!(snap_hdr.unique_blas_reached, 1);
+        assert_eq!(snap_hdr.blas_reachable_tri_nodes, 2);
     }
 }

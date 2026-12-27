@@ -129,6 +129,7 @@ pub(crate) struct PreStopRtDiagnostics {
     pub(crate) rt_timestamps: Option<crate::boot_summary::RtTimestampsSummary>,
     pub(crate) bvh_telemetry: Option<crate::boot_summary::BvhTelemetrySummary>,
     pub(crate) bvh_validation: Option<crate::boot_summary::BvhValidationSummary>,
+    pub(crate) bvh_traversal_validate: Option<crate::boot_summary::BvhTraversalValidateSummary>,
 }
 
 fn snapshot_pre_stop_rt_diagnostics() -> PreStopRtDiagnostics {
@@ -140,10 +141,15 @@ fn snapshot_pre_stop_rt_diagnostics() -> PreStopRtDiagnostics {
     let bvh_val_snap = nyxia_d3d12::snapshot_global_bvh_validation();
     let bvh_validation = (!bvh_val_snap.is_empty() || nyxia_d3d12::rt_diag_validate_env_enabled())
         .then(|| crate::boot_summary::BvhValidationSummary::from_snapshot(&bvh_val_snap));
+    let bvh_trav_snap = nyxia_d3d12::snapshot_global_bvh_traversal_validation();
+    let bvh_traversal_validate = (!bvh_trav_snap.is_empty()
+        || nyxia_d3d12::rt_diag_validate_env_enabled())
+    .then(|| crate::boot_summary::BvhTraversalValidateSummary::from_snapshot(&bvh_trav_snap));
     PreStopRtDiagnostics {
         rt_timestamps,
         bvh_telemetry,
         bvh_validation,
+        bvh_traversal_validate,
     }
 }
 
@@ -237,6 +243,7 @@ pub(crate) fn build_launch_probe_summary(
         rt_timestamps: rt_diagnostics.rt_timestamps,
         bvh_telemetry: rt_diagnostics.bvh_telemetry,
         bvh_validation: rt_diagnostics.bvh_validation,
+        bvh_traversal_validate: rt_diagnostics.bvh_traversal_validate,
         frame_time_stats,
     }
 }
@@ -636,12 +643,18 @@ mod tests {
                 invalid_nodes: 2,
                 tri_bad_or_degenerate: 5,
                 translate_invalid_nodes: 1,
+                ..Default::default()
             }),
             bvh_validation: Some(crate::boot_summary::BvhValidationSummary {
                 subranges_checked: 4,
                 mutated_bytes: 512,
                 populated_granules: 8,
                 valid_child_ptrs: 12,
+                ..Default::default()
+            }),
+            bvh_traversal_validate: Some(crate::boot_summary::BvhTraversalValidateSummary {
+                tlas_roots_inspected: 1,
+                blas_reachable_tri_nodes: 3,
                 ..Default::default()
             }),
         };
@@ -676,6 +689,10 @@ mod tests {
         assert_eq!(summary.rt_timestamps, expected_rt.rt_timestamps);
         assert_eq!(summary.bvh_telemetry, expected_rt.bvh_telemetry);
         assert_eq!(summary.bvh_validation, expected_rt.bvh_validation);
+        assert_eq!(
+            summary.bvh_traversal_validate,
+            expected_rt.bvh_traversal_validate
+        );
     }
 
     #[test]

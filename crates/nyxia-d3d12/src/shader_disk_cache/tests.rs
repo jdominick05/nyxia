@@ -1025,11 +1025,11 @@ fn v6_cross_build_retention_bvh_only_bump_and_compiler_epoch_invalidation() {
 }
 
 #[test]
-fn v6_pinned_gantry_epochs_invalidate_only_bvh_entries_from_epoch_2_to_3() {
+fn v6_pinned_gantry_epochs_invalidate_only_bvh_entries_from_epoch_3_to_4() {
     assert_eq!(gfx10_spv::SPIRV_COMPILER_EPOCH, 3);
-    assert_eq!(gfx10_spv::SPIRV_BVH_EPOCH, 3);
+    assert_eq!(gfx10_spv::SPIRV_BVH_EPOCH, 4);
 
-    let dir = unique_temp_dir("bvh-epoch-2-to-3");
+    let dir = unique_temp_dir("bvh-epoch-3-to-4");
     let path = dir.join("upgrade.spvcache");
     let entries = vec![
         (
@@ -1044,11 +1044,11 @@ fn v6_pinned_gantry_epochs_invalidate_only_bvh_entries_from_epoch_2_to_3() {
     let (encoded, _) = encode_shader_cache_entries_with_bvh_epoch(
         &entries,
         SHADER_CACHE_BUCKET_FINGERPRINTS,
-        2,
+        3,
         MAX_SHADER_CACHE_BYTES,
     )
-    .expect("encode epoch-2 v6 cache");
-    fs::write(&path, &encoded).expect("write epoch-2 v6 cache");
+    .expect("encode epoch-3 v6 cache");
+    fs::write(&path, &encoded).expect("write epoch-3 v6 cache");
 
     let (cache, outcome) = load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
         &path,

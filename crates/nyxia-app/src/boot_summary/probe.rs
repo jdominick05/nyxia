@@ -14,8 +14,8 @@ use super::resources::{
     UploadFlushSummary,
 };
 use super::telemetry::{
-    BvhTelemetrySummary, BvhValidationSummary, PipelineCacheSummary, RtTimestampsSummary,
-    ShaderCacheSummary, VkPipelineFeedbackSummary,
+    BvhTelemetrySummary, BvhTraversalValidateSummary, BvhValidationSummary, PipelineCacheSummary,
+    RtTimestampsSummary, ShaderCacheSummary, VkPipelineFeedbackSummary,
 };
 use super::timeline::{PhaseTimersSummary, TimeToFirst3dSummary};
 
@@ -145,6 +145,10 @@ pub(crate) struct BootProbeSummary {
     /// Opt-in bounded BVH shadow-subrange validation summary (`NYXIA_RT_DIAG_VALIDATE=1`, `#1016`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bvh_validation: Option<BvhValidationSummary>,
+    /// Opt-in 4-stage `TLAS -> InstanceNode -> BLAS -> Triangle` traversal progression summary
+    /// (`NYXIA_RT_DIAG_VALIDATE=1`, `#1067`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bvh_traversal_validate: Option<BvhTraversalValidateSummary>,
     /// Opt-in per-present frame-time P50/P95/P99 split into streaming/warmup and steady-state
     /// intervals (`--probe-summary-json` runs only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +207,7 @@ impl BootProbeSummary {
             rt_timestamps: None,
             bvh_telemetry: None,
             bvh_validation: None,
+            bvh_traversal_validate: None,
             frame_time_stats: None,
         }
     }

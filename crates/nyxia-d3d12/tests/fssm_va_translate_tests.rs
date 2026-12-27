@@ -2794,3 +2794,147 @@ fn bvh64_fssm_telemetry_counters_at_wave32_and_wave64_with_va_rewrite() {
     assert_eq!(w64_meta.va_table_root_param, Some(1));
     assert_eq!(w64_meta.bvh_telemetry_root_param, Some(2));
 }
+
+#[test]
+fn fssm_va_rewrite_fva_telemetry_zero_overhead_and_tamper_matrix() {
+    use nyxia_d3d12::pipeline::rewrite_fssm_compute_va_table_with_telemetry;
+
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+
+    // 1. Non-BVH unrooted FSSM compute shader (models a VA BVH builder): loads a guest VA from
+    //    rooted UAV s[0:3], reads + writes via unrooted global_load/global_store.
+    let mut builder_isa = Vec::new();
+    builder_isa.push(0x7E02_0280); // v_mov_b32 v1, 0
+    builder_isa.extend_from_slice(&enc_mubuf_load(2, 1, 0, 0)); // guest VA lo
+    builder_isa.extend_from_slice(&enc_mubuf_load(3, 1, 0, 4)); // guest VA hi
+    builder_isa.extend_from_slice(&enc_global_load_dword(4, 2, 0));
+    builder_isa.extend_from_slice(&enc_global_store_dword(2, 4, 4));
+    builder_isa.push(S_ENDPGM);
+
+    let (dxbc, dxil) = build_fssm_compute_dxbc(&builder_isa, 1, 4, &[(0, 4, 0, 0)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse builder dxbc");
+
+    // Telemetry OFF must emit ZERO extra words and be byte-identical to `rewrite_fssm_compute_va_table`.
+    let off = compile_nobc_fssm_to_spirv_with_options_meta(
+        &container,
+        &dxil,
+        ShaderStage::Compute,
+        Some(&rs),
+        ShaderCompileOptions::default(),
+    )
+    .expect("compile builder telemetry off");
+    validate_spirv_if_available("fva_builder_telem_off", &off.words);
+    let off_meta = parse_compute_spirv_meta_with_roots(&off.words, Some(&rs.parameters));
+    assert!(!off_meta.uses_unrooted_bda);
+    assert!(!off_meta.uses_unguarded_psb_bitcast);
+    assert!(off_meta.uses_va_translated_bda);
+    assert!(!off_meta.uses_bvh_software_traversal);
+    assert_eq!(off_meta.va_table_root_param, Some(1));
+    assert_eq!(off_meta.bvh_telemetry_root_param, None);
+
+    // Confirm raw `rewrite_fssm_compute_va_table` and `..._with_telemetry(..., false)` are
+    // byte-identical on raw `gfx10-spv` output.
+    {
+        let root_uav = RootBlock::layout(&[RootShape::Descriptor], false).expect("root");
+        let bindings_uav = [
+            (0u8, SgprBinding::Descriptor { field: 0, dword: 0 }),
+            (1u8, SgprBinding::Descriptor { field: 0, dword: 1 }),
+            (2u8, SgprBinding::Descriptor { field: 0, dword: 2 }),
+            (3u8, SgprBinding::Descriptor { field: 0, dword: 3 }),
+        ];
+        let prog = ir::build(&words_to_bytes(&builder_isa), false, 256).expect("ir::build");
+        let raw = emit_compute_root_with(
+            &prog,
+            &Io {
+                inputs: Vec::new(),
+                interps: Vec::new(),
+                exports: Vec::new(),
+                initialized_sgprs: None,
+            },
+            &root_uav,
+            &bindings_uav,
+            [1, 1, 1],
+            0,
+            EmitOptions::default(),
+        )
+        .expect("raw emit");
+        assert_eq!(
+            rewrite_fssm_compute_va_table(&raw.words, &rs.parameters),
+            rewrite_fssm_compute_va_table_with_telemetry(&raw.words, &rs.parameters, false),
+            "telemetry=false must be strictly byte-identical to rewrite_fssm_compute_va_table"
+        );
+    }
+
+    // Telemetry ON: non-BVH FSSM compute shader gets guarded `F_va` telemetry increments at
+    // {64, 68, 72}, passes `spirv-val`, and passes `parse_compute_spirv_meta_with_roots` cleanly!
+    let on = compile_nobc_fssm_to_spirv_with_options_meta(
+        &container,
+        &dxil,
+        ShaderStage::Compute,
+        Some(&rs),
+        ShaderCompileOptions {
+            bvh_telemetry: true,
+            ..ShaderCompileOptions::default()
+        },
+    )
+    .expect("compile builder telemetry on");
+    validate_spirv_if_available("fva_builder_telem_on", &on.words);
+    assert_ne!(on.words, off.words);
+    let on_meta = parse_compute_spirv_meta_with_roots(&on.words, Some(&rs.parameters));
+    assert!(!on_meta.uses_unrooted_bda, "{on_meta:?}");
+    assert!(!on_meta.uses_unguarded_psb_bitcast, "{on_meta:?}");
+    assert!(on_meta.uses_va_translated_bda, "{on_meta:?}");
+    assert!(!on_meta.uses_bvh_software_traversal, "{on_meta:?}");
+    assert_eq!(on_meta.va_table_root_param, Some(1), "{on_meta:?}");
+    assert_eq!(on_meta.bvh_telemetry_root_param, Some(2), "{on_meta:?}");
+
+    // Locate the `u64` constant instructions for `{64, 68, 72}` emitted for `F_va` telemetry,
+    // and prove tampering ANY of them to out-of-range `{60, 76, 80}` fails closed!
+    let mut u64_ty = 0u32;
+    let mut const64_pos = None;
+    let mut const68_pos = None;
+    let mut const72_pos = None;
+    let mut pos = 5usize;
+    while pos < on.words.len() {
+        let wc = (on.words[pos] >> 16) as usize;
+        let op = on.words[pos] & 0xFFFF;
+        let ops = &on.words[pos + 1..pos + wc];
+        if op == OP_TYPE_INT && ops.len() == 3 && ops[1] == 64 && ops[2] == 0 {
+            u64_ty = ops[0];
+        } else if op == OP_CONSTANT && ops.len() == 4 && ops[0] == u64_ty && ops[3] == 0 {
+            match ops[2] {
+                64 => const64_pos = Some(pos + 3),
+                68 => const68_pos = Some(pos + 3),
+                72 => const72_pos = Some(pos + 3),
+                _ => {}
+            }
+        } else if op == OP_FUNCTION {
+            break;
+        }
+        pos += wc;
+    }
+    let pos64 = const64_pos.expect("F_va telemetry u64 constant 64");
+    let pos68 = const68_pos.expect("F_va telemetry u64 constant 68");
+    let pos72 = const72_pos.expect("F_va telemetry u64 constant 72");
+
+    for (label, idx, bad_off) in [
+        ("fva_off_60", pos64, 60u32),
+        ("fva_off_76", pos68, 76u32),
+        ("fva_off_80", pos72, 80u32),
+    ] {
+        let mut tampered = on.words.clone();
+        tampered[idx] = bad_off;
+        validate_spirv_if_available(label, &tampered);
+        let m = parse_compute_spirv_meta_with_roots(&tampered, Some(&rs.parameters));
+        assert!(
+            m.bvh_telemetry_root_param.is_none() && m.uses_unrooted_bda,
+            "{label}: tampering F_va telemetry offset to {bad_off} must fail closed: {m:?}"
+        );
+    }
+}

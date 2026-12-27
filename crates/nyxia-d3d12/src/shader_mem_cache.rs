@@ -1127,12 +1127,16 @@ impl ShaderCache {
             && (effective_force_bvh_stub
                 || norm_bvh_float_mode == gfx10_spv::spirv::BvhFloatMode::NativeFloatPreserve
                 || norm_bvh_telemetry);
+        // Keep `bvh_telemetry` active on non-BVH rooted compute DXBC shaders too so `#1067` `F_va`
+        // read-miss / write-protect counters instrument VA builders when `NYXIA_RT_BVH_TELEMETRY=1`,
+        // while keeping `force_bvh_stub` and `bvh_float_mode` strictly BVH-only (and keeping
+        // `bvh_telemetry == false` 100% unsalted / zero-overhead).
         let (effective_force_bvh_stub, norm_bvh_float_mode, norm_bvh_telemetry) =
             if would_salt_bvh && !is_bvh {
                 (
                     false,
                     gfx10_spv::spirv::BvhFloatMode::CheckedPortable,
-                    false,
+                    compute_with_rs && options.bvh_telemetry,
                 )
             } else {
                 (
@@ -2102,8 +2106,11 @@ mod tests {
         };
         let (k_nb_telem, norm_nb_telem) =
             ShaderCache::make_cache_key(&non_bvh_cs, ShaderStage::Compute, Some(&rs), opts_telem);
-        assert_eq!(k_nb_telem, expected_hash(&non_bvh_cs, false, None));
-        assert!(!norm_nb_telem.bvh_telemetry);
+        assert_eq!(
+            k_nb_telem,
+            expected_hash(&non_bvh_cs, false, Some(b"NYXIBVH\0TELEM\x01"))
+        );
+        assert!(norm_nb_telem.bvh_telemetry);
         for bvh_blob in [&bvh_cs, &bvh64_cs] {
             let (k_def, _) = ShaderCache::make_cache_key(
                 bvh_blob,

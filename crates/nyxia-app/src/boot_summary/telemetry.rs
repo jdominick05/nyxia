@@ -524,11 +524,110 @@ impl ShaderCacheSummary {
     }
 }
 
-/// Opt-in cumulative software BVH intersection telemetry counters since device creation
-/// (`NYXIA_RT_BVH_TELEMETRY=1`, `#1019`).
+/// Opt-in 4-stage `TLAS -> InstanceNode -> BLAS -> Triangle` traversal progression validation
+/// summary (`NYXIA_RT_DIAG_VALIDATE=1`, `#1067`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BvhTraversalValidateSummary {
+    // Stage 1: TLAS Root
+    #[serde(default)]
+    pub(crate) tlas_roots_inspected: u64,
+    #[serde(default)]
+    pub(crate) tlas_root_unmapped: u64,
+    #[serde(default)]
+    pub(crate) tlas_root_zeroed: u64,
+    #[serde(default)]
+    pub(crate) tlas_root_inverted_aabb: u64,
+    // Stage 2: TLAS Internal
+    #[serde(default)]
+    pub(crate) tlas_box16_nodes: u64,
+    #[serde(default)]
+    pub(crate) tlas_box32_nodes: u64,
+    #[serde(default)]
+    pub(crate) tlas_box_inverted_aabb: u64,
+    #[serde(default)]
+    pub(crate) tlas_child_unmapped: u64,
+    #[serde(default)]
+    pub(crate) tlas_child_zeroed: u64,
+    #[serde(default)]
+    pub(crate) tlas_child_tag_counts: [u64; 8],
+    // Stage 3: InstanceNode
+    #[serde(default)]
+    pub(crate) instance_nodes_inspected: u64,
+    #[serde(default)]
+    pub(crate) instance_node_unmapped: u64,
+    #[serde(default)]
+    pub(crate) instance_node_zeroed: u64,
+    #[serde(default)]
+    pub(crate) instance_xform_invalid: u64,
+    #[serde(default)]
+    pub(crate) instance_mask_zero: u64,
+    #[serde(default)]
+    pub(crate) instance_blas_sentinel: u64,
+    #[serde(default)]
+    pub(crate) instance_blas_unmapped: u64,
+    #[serde(default)]
+    pub(crate) instance_blas_zeroed: u64,
+    // Stage 4: BLAS -> Triangle
+    #[serde(default)]
+    pub(crate) unique_blas_reached: u64,
+    #[serde(default)]
+    pub(crate) blas_root_inverted_aabb: u64,
+    #[serde(default)]
+    pub(crate) blas_box_inverted_aabb: u64,
+    #[serde(default)]
+    pub(crate) blas_child_unmapped: u64,
+    #[serde(default)]
+    pub(crate) blas_child_zeroed: u64,
+    #[serde(default)]
+    pub(crate) blas_reachable_tri_nodes: u64,
+    #[serde(default)]
+    pub(crate) blas_tri_zeroed: u64,
+    #[serde(default)]
+    pub(crate) blas_tri_degenerate: u64,
+}
+
+impl BvhTraversalValidateSummary {
+    /// Construct a JSON-serializable summary from
+    /// [`nyxia_d3d12::BvhTraversalValidateSnapshot`].
+    pub(crate) const fn from_snapshot(snap: &nyxia_d3d12::BvhTraversalValidateSnapshot) -> Self {
+        Self {
+            tlas_roots_inspected: snap.tlas_roots_inspected,
+            tlas_root_unmapped: snap.tlas_root_unmapped,
+            tlas_root_zeroed: snap.tlas_root_zeroed,
+            tlas_root_inverted_aabb: snap.tlas_root_inverted_aabb,
+            tlas_box16_nodes: snap.tlas_box16_nodes,
+            tlas_box32_nodes: snap.tlas_box32_nodes,
+            tlas_box_inverted_aabb: snap.tlas_box_inverted_aabb,
+            tlas_child_unmapped: snap.tlas_child_unmapped,
+            tlas_child_zeroed: snap.tlas_child_zeroed,
+            tlas_child_tag_counts: snap.tlas_child_tag_counts,
+            instance_nodes_inspected: snap.instance_nodes_inspected,
+            instance_node_unmapped: snap.instance_node_unmapped,
+            instance_node_zeroed: snap.instance_node_zeroed,
+            instance_xform_invalid: snap.instance_xform_invalid,
+            instance_mask_zero: snap.instance_mask_zero,
+            instance_blas_sentinel: snap.instance_blas_sentinel,
+            instance_blas_unmapped: snap.instance_blas_unmapped,
+            instance_blas_zeroed: snap.instance_blas_zeroed,
+            unique_blas_reached: snap.unique_blas_reached,
+            blas_root_inverted_aabb: snap.blas_root_inverted_aabb,
+            blas_box_inverted_aabb: snap.blas_box_inverted_aabb,
+            blas_child_unmapped: snap.blas_child_unmapped,
+            blas_child_zeroed: snap.blas_child_zeroed,
+            blas_reachable_tri_nodes: snap.blas_reachable_tri_nodes,
+            blas_tri_zeroed: snap.blas_tri_zeroed,
+            blas_tri_degenerate: snap.blas_tri_degenerate,
+        }
+    }
+}
+
+/// Opt-in cumulative software BVH + `F_va` telemetry counters since device creation
+/// (`NYXIA_RT_BVH_TELEMETRY=1`, `#1019`, `#1067`).
 ///
-/// Matches upstream `gfx10-spv` `BvhTelemetry::CountersAt` slot layout. Per-device counters are
-/// cumulative `u32` device-scope atomics since device creation and may wrap on very long runs.
+/// Slots `[0..16]` match upstream `gfx10-spv` `BvhTelemetry::CountersAt` (`gantry#236`);
+/// slots `[16..19]` report Nyxia `F_va` read/write misses and write-protect drops alongside
+/// derived `fva_read_misses_non_bvh`. Per-device counters are cumulative `u32` device-scope
+/// atomics since device creation and may wrap on very long runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BvhTelemetrySummary {
     /// Non-empty `box16` child slab tests (empty `u32::MAX` slots skipped).
@@ -549,6 +648,42 @@ pub(crate) struct BvhTelemetrySummary {
     /// Active lanes where `BvhAddressMode::GuestVaHook` returned `0` (a subset of `invalid_nodes`).
     #[serde(default)]
     pub(crate) translate_invalid_nodes: u32,
+    /// Non-empty box child tests rejected for canonical `min > max` on any axis.
+    #[serde(default)]
+    pub(crate) box_inverted_bounds_rejected: u32,
+    /// `box_hits` whose child pointer tag matches `box16` or `box32`.
+    #[serde(default)]
+    pub(crate) box_hit_child_box: u32,
+    /// `box_hits` whose child pointer tag lies in triangle tags `0..=3`.
+    #[serde(default)]
+    pub(crate) box_hit_child_tri: u32,
+    /// `box_hits` whose child pointer tag is `6` (`InstanceNode`).
+    #[serde(default)]
+    pub(crate) box_hit_child_instance: u32,
+    /// `box_hits` with any other child pointer tag (e.g. tag `7`).
+    #[serde(default)]
+    pub(crate) box_hit_child_other: u32,
+    /// Non-empty box child tests with valid ray where at least one bound was NaN.
+    #[serde(default)]
+    pub(crate) box_nan_bounds_rejected: u32,
+    /// Non-empty box child tests where the ray failed R1 input guards.
+    #[serde(default)]
+    pub(crate) box_ray_bad_rejected: u32,
+    /// Non-empty box child tests with valid ray and valid non-inverted bounds that missed.
+    #[serde(default)]
+    pub(crate) box_miss_slab: u32,
+    /// Total `F_va(..., is_write = false)` unmapped read misses across BVH and non-BVH shaders.
+    #[serde(default)]
+    pub(crate) fva_all_read_misses: u32,
+    /// Derived non-BVH `F_va` read misses (`fva_all_read_misses.saturating_sub(translate_invalid_nodes)`).
+    #[serde(default)]
+    pub(crate) fva_read_misses_non_bvh: u32,
+    /// `F_va(..., is_write = true)` hits on mapped `VA_ENTRY_FLAG_WRITE_PROTECTED` entries.
+    #[serde(default)]
+    pub(crate) fva_wp_dropped_writes: u32,
+    /// `F_va(..., is_write = true)` unmapped write misses.
+    #[serde(default)]
+    pub(crate) fva_write_misses_unmapped: u32,
 }
 
 impl BvhTelemetrySummary {
@@ -563,6 +698,18 @@ impl BvhTelemetrySummary {
             invalid_nodes: snap.invalid_nodes,
             tri_bad_or_degenerate: snap.tri_bad_or_degenerate,
             translate_invalid_nodes: snap.translate_invalid_nodes,
+            box_inverted_bounds_rejected: snap.box_inverted_bounds_rejected,
+            box_hit_child_box: snap.box_hit_child_box,
+            box_hit_child_tri: snap.box_hit_child_tri,
+            box_hit_child_instance: snap.box_hit_child_instance,
+            box_hit_child_other: snap.box_hit_child_other,
+            box_nan_bounds_rejected: snap.box_nan_bounds_rejected,
+            box_ray_bad_rejected: snap.box_ray_bad_rejected,
+            box_miss_slab: snap.box_miss_slab,
+            fva_all_read_misses: snap.fva_all_read_misses,
+            fva_read_misses_non_bvh: snap.fva_read_misses_non_bvh(),
+            fva_wp_dropped_writes: snap.fva_wp_dropped_writes,
+            fva_write_misses_unmapped: snap.fva_write_misses_unmapped,
         }
     }
 }

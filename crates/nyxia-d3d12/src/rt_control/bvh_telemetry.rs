@@ -1,5 +1,7 @@
-//! Opt-in device-scoped `u32[8]` GPU counter buffer for Gantry software BVH telemetry
-//! (`BvhTelemetry::CountersAt`, `NYXIA_RT_BVH_TELEMETRY=1`, `#1019`).
+//! Opt-in device-scoped `u32[20]` (`80` B) GPU counter buffer for Gantry software BVH
+//! telemetry (`BvhTelemetry::CountersAt`, `u32[16]` at `[0..16]`) plus Nyxia `F_va` VA-table
+//! translation miss/write-protect telemetry (`[16..20]`, `NYXIA_RT_BVH_TELEMETRY=1`, `#1019`,
+//! `#1067`).
 //!
 //! Counters are **cumulative `u32` device-scope relaxed atomics since device creation** (they may
 //! wrap on very long runs). Zero host buffers are allocated unless `bvh_telemetry_enabled` is true.
@@ -12,44 +14,89 @@ use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use gantry_host_api::{BufferId, HostGpu};
 
-/// Number of `u32` counter slots in the Gantry `BvhTelemetry` block.
-pub const BVH_TELEMETRY_COUNTER_COUNT: usize = 8;
-/// Byte size of the `u32[8]` counter buffer (`32` bytes).
+/// Number of `u32` counter slots written by upstream Gantry `BvhTelemetry::CountersAt` (`[0..16]`).
+pub const GANTRY_BVH_TELEMETRY_COUNTER_COUNT: usize = 16;
+/// Byte size of upstream Gantry's `u32[16]` counter prefix (`64` bytes, offsets `{0..=60}` step 4).
+pub const GANTRY_BVH_TELEMETRY_BUFFER_BYTES: u64 = (GANTRY_BVH_TELEMETRY_COUNTER_COUNT * 4) as u64;
+/// Total number of `u32` counter slots in Nyxia's telemetry buffer (`16` Gantry + `4` Nyxia `F_va`).
+pub const BVH_TELEMETRY_COUNTER_COUNT: usize = 20;
+/// Byte size of the `u32[20]` counter buffer (`80` bytes).
 pub const BVH_TELEMETRY_BUFFER_BYTES: u64 = (BVH_TELEMETRY_COUNTER_COUNT * 4) as u64;
 /// Number of 32-bit root-constant dwords holding the 64-bit counter-buffer BDA (`[lo, hi]`).
 pub const BVH_TELEMETRY_BINDING_DWORDS: u32 = 2;
 
+/// Byte offset (`+64`, slot `[16]`) for `F_va` total read misses (`is_write == false`).
+pub const FVA_TELEMETRY_OFFSET_ALL_READ_MISSES: u64 = 64;
+/// Byte offset (`+68`, slot `[17]`) for `F_va` writes dropped by `VA_ENTRY_FLAG_WRITE_PROTECTED`.
+pub const FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES: u64 = 68;
+/// Byte offset (`+72`, slot `[18]`) for `F_va` unmapped write misses (`is_write == true`).
+pub const FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED: u64 = 72;
+
 /// Maximum canonical 48-bit GPU virtual address allowed by Gantry.
 const MAX_BDA_EXCLUSIVE: u64 = 1u64 << 48;
 
-/// Decoded `u32[8]` software BVH intersection telemetry counter block.
+/// Decoded `u32[20]` (`80` B) software BVH + `F_va` telemetry counter block (`#1019`, `#1067`).
 ///
-/// Matches upstream `gfx10-spv` `BvhTelemetry::CountersAt` slot order:
-/// `[box16_tests, box32_tests, tri_tests, tri_hits, box_hits, invalid_nodes, tri_bad_or_degenerate, translate_invalid_nodes]`.
+/// Slots `[0..16]` match upstream `gfx10-spv` `BvhTelemetry::CountersAt` (`gantry#236`);
+/// slots `[16..20]` hold Nyxia's `F_va` translation counters (`[19]` reserved `0`).
 /// Per-device counters are cumulative `u32` device-scope atomics since device creation and may wrap
 /// on very long runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BvhTelemetrySnapshot {
-    /// Non-empty `box16` child slab tests (empty `u32::MAX` slots skipped).
+    /// Non-empty `box16` child slab tests (empty `u32::MAX` slots skipped, slot `[0]`, `+0`).
     pub box16_tests: u32,
-    /// Non-empty `box32` child slab tests (empty `u32::MAX` slots skipped).
+    /// Non-empty `box32` child slab tests (empty `u32::MAX` slots skipped, slot `[1]`, `+4`).
     pub box32_tests: u32,
-    /// Triangle node tests entered (including bad-ray entries).
+    /// Triangle node tests entered (including bad-ray entries, slot `[2]`, `+8`).
     pub tri_tests: u32,
-    /// Triangle node tests where `hit` is true.
+    /// Triangle node tests where `hit` is true (slot `[3]`, `+12`).
     pub tri_hits: u32,
-    /// Non-empty box child slab tests that hit.
+    /// Non-empty box child slab tests that hit (slot `[4]`, `+16`).
     pub box_hits: u32,
-    /// Active lanes reaching `invalid_blk` or `GuestVaHook` returning `0`.
+    /// Active lanes reaching `invalid_blk` or `GuestVaHook` returning `0` (slot `[5]`, `+20`).
     pub invalid_nodes: u32,
-    /// Active lanes in `tri_tests` where T1/T2 input guards failed or `t_denom == 0.0` (slot `[6]`, byte offset 24).
+    /// Active lanes in `tri_tests` where T1/T2 input guards failed or `t_denom == 0.0` (slot `[6]`, `+24`).
     pub tri_bad_or_degenerate: u32,
-    /// Active lanes where `BvhAddressMode::GuestVaHook` returned `0`, a subset of `invalid_nodes` (slot `[7]`, byte offset 28).
+    /// Active lanes where `BvhAddressMode::GuestVaHook` returned `0`, a subset of `invalid_nodes` (slot `[7]`, `+28`).
     pub translate_invalid_nodes: u32,
+    /// Non-empty box child tests with valid ray and non-NaN bounds where canonical `min > max` on
+    /// at least one axis (slot `[8]`, `+32`).
+    pub box_inverted_bounds_rejected: u32,
+    /// `box_hits` whose child pointer tag matches `box16` or `box32` (slot `[9]`, `+36`).
+    pub box_hit_child_box: u32,
+    /// `box_hits` whose child pointer tag lies in triangle tags `0..=3` (slot `[10]`, `+40`).
+    pub box_hit_child_tri: u32,
+    /// `box_hits` whose child pointer tag is `6` (`InstanceNode`, slot `[11]`, `+44`).
+    pub box_hit_child_instance: u32,
+    /// `box_hits` with any other child pointer tag (e.g. tag `7`, slot `[12]`, `+48`).
+    pub box_hit_child_other: u32,
+    /// Non-empty box child tests with valid ray where at least one bound is NaN (slot `[13]`, `+52`).
+    pub box_nan_bounds_rejected: u32,
+    /// Non-empty box child tests where the ray failed R1 input guards (slot `[14]`, `+56`).
+    pub box_ray_bad_rejected: u32,
+    /// Non-empty box child tests with valid ray and valid non-inverted bounds that missed the slab
+    /// test (slot `[15]`, `+60`).
+    pub box_miss_slab: u32,
+    /// Total `F_va(..., is_write = false)` unmapped read misses across BVH and non-BVH shaders
+    /// (slot `[16]`, `+64`).
+    pub fva_all_read_misses: u32,
+    /// `F_va(..., is_write = true)` hits on mapped entries with `VA_ENTRY_FLAG_WRITE_PROTECTED`
+    /// set (dropped to `sink_sentinel`, slot `[17]`, `+68`).
+    pub fva_wp_dropped_writes: u32,
+    /// `F_va(..., is_write = true)` unmapped write misses (slot `[18]`, `+72`).
+    pub fva_write_misses_unmapped: u32,
 }
 
 impl BvhTelemetrySnapshot {
-    /// Decode from 8 `u32` words in Gantry's fixed counter order.
+    /// Derived non-BVH `F_va` read misses (`fva_all_read_misses.saturating_sub(translate_invalid_nodes)`).
+    #[inline]
+    #[must_use]
+    pub const fn fva_read_misses_non_bvh(self) -> u32 {
+        self.fva_all_read_misses
+            .saturating_sub(self.translate_invalid_nodes)
+    }
+
+    /// Decode from 20 `u32` words in fixed Gantry (`[0..16]`) + Nyxia `F_va` (`[16..20]`) order.
     #[inline]
     #[must_use]
     pub const fn from_words(words: [u32; BVH_TELEMETRY_COUNTER_COUNT]) -> Self {
@@ -62,13 +109,24 @@ impl BvhTelemetrySnapshot {
             invalid_nodes: words[5],
             tri_bad_or_degenerate: words[6],
             translate_invalid_nodes: words[7],
+            box_inverted_bounds_rejected: words[8],
+            box_hit_child_box: words[9],
+            box_hit_child_tri: words[10],
+            box_hit_child_instance: words[11],
+            box_hit_child_other: words[12],
+            box_nan_bounds_rejected: words[13],
+            box_ray_bad_rejected: words[14],
+            box_miss_slab: words[15],
+            fva_all_read_misses: words[16],
+            fva_wp_dropped_writes: words[17],
+            fva_write_misses_unmapped: words[18],
         }
     }
 
-    /// Decode from 32 little-endian bytes read back from the GPU counter buffer.
+    /// Decode from 80 little-endian bytes read back from the GPU counter buffer.
     #[inline]
     #[must_use]
-    pub fn from_le_bytes(bytes: &[u8; 32]) -> Self {
+    pub fn from_le_bytes(bytes: &[u8; BVH_TELEMETRY_BUFFER_BYTES as usize]) -> Self {
         let mut words = [0u32; BVH_TELEMETRY_COUNTER_COUNT];
         for (i, word) in words.iter_mut().enumerate() {
             let off = i * 4;
@@ -78,7 +136,7 @@ impl BvhTelemetrySnapshot {
         Self::from_words(words)
     }
 
-    /// Encode back to 8 `u32` words in Gantry's fixed counter order.
+    /// Encode back to 20 `u32` words in fixed counter order (slot `[19]` reserved `0`).
     #[inline]
     #[must_use]
     pub const fn to_words(self) -> [u32; BVH_TELEMETRY_COUNTER_COUNT] {
@@ -91,6 +149,18 @@ impl BvhTelemetrySnapshot {
             self.invalid_nodes,
             self.tri_bad_or_degenerate,
             self.translate_invalid_nodes,
+            self.box_inverted_bounds_rejected,
+            self.box_hit_child_box,
+            self.box_hit_child_tri,
+            self.box_hit_child_instance,
+            self.box_hit_child_other,
+            self.box_nan_bounds_rejected,
+            self.box_ray_bad_rejected,
+            self.box_miss_slab,
+            self.fva_all_read_misses,
+            self.fva_wp_dropped_writes,
+            self.fva_write_misses_unmapped,
+            0,
         ]
     }
 
@@ -111,6 +181,37 @@ impl BvhTelemetrySnapshot {
             translate_invalid_nodes: self
                 .translate_invalid_nodes
                 .saturating_add(other.translate_invalid_nodes),
+            box_inverted_bounds_rejected: self
+                .box_inverted_bounds_rejected
+                .saturating_add(other.box_inverted_bounds_rejected),
+            box_hit_child_box: self
+                .box_hit_child_box
+                .saturating_add(other.box_hit_child_box),
+            box_hit_child_tri: self
+                .box_hit_child_tri
+                .saturating_add(other.box_hit_child_tri),
+            box_hit_child_instance: self
+                .box_hit_child_instance
+                .saturating_add(other.box_hit_child_instance),
+            box_hit_child_other: self
+                .box_hit_child_other
+                .saturating_add(other.box_hit_child_other),
+            box_nan_bounds_rejected: self
+                .box_nan_bounds_rejected
+                .saturating_add(other.box_nan_bounds_rejected),
+            box_ray_bad_rejected: self
+                .box_ray_bad_rejected
+                .saturating_add(other.box_ray_bad_rejected),
+            box_miss_slab: self.box_miss_slab.saturating_add(other.box_miss_slab),
+            fva_all_read_misses: self
+                .fva_all_read_misses
+                .saturating_add(other.fva_all_read_misses),
+            fva_wp_dropped_writes: self
+                .fva_wp_dropped_writes
+                .saturating_add(other.fva_wp_dropped_writes),
+            fva_write_misses_unmapped: self
+                .fva_write_misses_unmapped
+                .saturating_add(other.fva_write_misses_unmapped),
         }
     }
 
@@ -126,6 +227,17 @@ impl BvhTelemetrySnapshot {
             && self.invalid_nodes == 0
             && self.tri_bad_or_degenerate == 0
             && self.translate_invalid_nodes == 0
+            && self.box_inverted_bounds_rejected == 0
+            && self.box_hit_child_box == 0
+            && self.box_hit_child_tri == 0
+            && self.box_hit_child_instance == 0
+            && self.box_hit_child_other == 0
+            && self.box_nan_bounds_rejected == 0
+            && self.box_ray_bad_rejected == 0
+            && self.box_miss_slab == 0
+            && self.fva_all_read_misses == 0
+            && self.fva_wp_dropped_writes == 0
+            && self.fva_write_misses_unmapped == 0
     }
 }
 
@@ -223,7 +335,7 @@ pub fn snapshot_global_bvh_telemetry() -> Option<BvhTelemetrySnapshot> {
     combined
 }
 
-/// Device-scoped lazy owner for the 32-byte (`u32[8]`) software BVH telemetry counter buffer.
+/// Device-scoped lazy owner for the 80-byte (`u32[20]`) software BVH + `F_va` telemetry counter buffer.
 ///
 /// Allocates **zero** host buffers when `bvh_telemetry_enabled` is false (default).
 pub struct BvhTelemetryBuffer {
@@ -281,7 +393,7 @@ impl BvhTelemetryBuffer {
         self.cached_bda.load(Ordering::Acquire)
     }
 
-    /// Ensure the zero-initialized `u32[8]` counter buffer is allocated and return its canonical
+    /// Ensure the zero-initialized `u32[20]` counter buffer is allocated and return its canonical
     /// non-zero 48-bit BDA. Returns `None` (zero allocation) when `enabled` is `false`, or when
     /// the host lacks `buffer_device_address` or initialization fails.
     pub fn ensure_bda(&self, enabled: bool) -> Option<u64> {
@@ -315,7 +427,7 @@ impl BvhTelemetryBuffer {
         }
     }
 
-    /// Read back the cumulative `u32[8]` counter block via a staging copy and fence wait.
+    /// Read back the cumulative `u32[20]` counter block via a staging copy and fence wait.
     ///
     /// Returns `None` if unallocated, destroyed, or any host operation fails (never fails a probe
     /// or `frame_inspect` capture).
@@ -450,7 +562,7 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Option<AllocatedBuffers> {
     };
 
     // Zero-initialize via an Upload staging copy + fence wait so both `VkHost` and `MockHost`
-    // start from `[0u32; 8]` regardless of `transfer_clears_and_resolve`.
+    // start from `[0u32; 20]` regardless of `transfer_clears_and_resolve`.
     let zero_desc = BufferDesc::new(
         BVH_TELEMETRY_BUFFER_BYTES,
         BufferUsage {

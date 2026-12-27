@@ -1106,7 +1106,7 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         out.push_str(",\n  \"bvh_telemetry\": {");
         let _ = write!(
             out,
-            "\"box16_tests\":{},\"box32_tests\":{},\"tri_tests\":{},\"tri_hits\":{},\"box_hits\":{},\"invalid_nodes\":{},\"tri_bad_or_degenerate\":{},\"translate_invalid_nodes\":{}",
+            "\"box16_tests\":{},\"box32_tests\":{},\"tri_tests\":{},\"tri_hits\":{},\"box_hits\":{},\"invalid_nodes\":{},\"tri_bad_or_degenerate\":{},\"translate_invalid_nodes\":{},\"box_inverted_bounds_rejected\":{},\"box_hit_child_box\":{},\"box_hit_child_tri\":{},\"box_hit_child_instance\":{},\"box_hit_child_other\":{},\"box_nan_bounds_rejected\":{},\"box_ray_bad_rejected\":{},\"box_miss_slab\":{},\"fva_all_read_misses\":{},\"fva_read_misses_non_bvh\":{},\"fva_wp_dropped_writes\":{},\"fva_write_misses_unmapped\":{}",
             bvh_telem.box16_tests,
             bvh_telem.box32_tests,
             bvh_telem.tri_tests,
@@ -1114,7 +1114,19 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
             bvh_telem.box_hits,
             bvh_telem.invalid_nodes,
             bvh_telem.tri_bad_or_degenerate,
-            bvh_telem.translate_invalid_nodes
+            bvh_telem.translate_invalid_nodes,
+            bvh_telem.box_inverted_bounds_rejected,
+            bvh_telem.box_hit_child_box,
+            bvh_telem.box_hit_child_tri,
+            bvh_telem.box_hit_child_instance,
+            bvh_telem.box_hit_child_other,
+            bvh_telem.box_nan_bounds_rejected,
+            bvh_telem.box_ray_bad_rejected,
+            bvh_telem.box_miss_slab,
+            bvh_telem.fva_all_read_misses,
+            bvh_telem.fva_read_misses_non_bvh(),
+            bvh_telem.fva_wp_dropped_writes,
+            bvh_telem.fva_write_misses_unmapped,
         );
         out.push('}');
     }

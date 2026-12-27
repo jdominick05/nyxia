@@ -18594,7 +18594,7 @@ fn bvh_telemetry_init_atomic_dispatch_readback_stress() {
         .expect("create compute cmdlist");
     let fence = host.create_fence(0).expect("create fence");
 
-    let mut expected = [0u32; 8];
+    let mut expected = [0u32; 20];
     let mut fence_val = 0u64;
     let mut total_dispatches = 0usize;
 
@@ -18637,7 +18637,7 @@ fn bvh_telemetry_init_atomic_dispatch_readback_stress() {
 
             if pass_bda != 0 {
                 let hits_per_slot = groups_x * 8; // 64 threads / 8 slots = 8 hits/slot/group
-                for (slot, total) in expected.iter_mut().enumerate() {
+                for (slot, total) in expected[..8].iter_mut().enumerate() {
                     if ((mask >> slot) & 1) != 0 {
                         *total = total.wrapping_add(hits_per_slot * (inc_base + slot as u32));
                     }
@@ -18678,7 +18678,7 @@ fn bvh_telemetry_init_atomic_dispatch_readback_stress() {
         "final telemetry total mismatch"
     );
     assert!(total_dispatches >= 64);
-    assert!(expected.iter().all(|&v| v > 0));
+    assert!(expected[..8].iter().all(|&v| v > 0));
 
     host.destroy_fence(fence);
     host.destroy_command_list(cmd);

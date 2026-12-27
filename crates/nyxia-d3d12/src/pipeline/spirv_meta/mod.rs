@@ -19,7 +19,7 @@ pub use entry::{
 pub(crate) use entry::{parse_graphics_spirv_meta_with_roots, sanitize_workgroup_size};
 pub use fssm_va_rewrite::{
     FssmVaRewriteOutcome, FssmVaRewriteStats, MAX_FSSM_VA_HELPER_WORDS,
-    rewrite_fssm_compute_va_table,
+    rewrite_fssm_compute_va_table, rewrite_fssm_compute_va_table_with_telemetry,
 };
 #[allow(unused_imports)]
 pub(super) use provenance::{AddrOrigin, ClauseSet, ParamClause};

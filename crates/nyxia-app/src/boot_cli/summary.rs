@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use crate::boot_summary::{
     BootFaultSummary, BootGpuMilestonesSummary, BootProbeStatus, BvhTelemetrySummary,
-    BvhValidationSummary, DStorageSummary, ExecuteIndirectSummary, FssmShaderCompilationSummary,
-    GpuRuntimeKind, HostResourcesSummary, PhaseTimersSummary, PipelineCacheSummary,
-    ResourceCounterSummary, ResourceMemoryProfileSummary, RtTimestampsSummary, ShaderCacheSummary,
-    TimeToFirst3dSummary, TimeToFirst3dTracker, UploadFlushSummary, VkPipelineFeedbackSummary,
-    Wave67StderrTelemetry, XboxExtSlotSummary, dstorage_telemetry_delta, xbox_ext_slot_stats_delta,
-    xbox_ext_slot_summaries_from_stats,
+    BvhTraversalValidateSummary, BvhValidationSummary, DStorageSummary, ExecuteIndirectSummary,
+    FssmShaderCompilationSummary, GpuRuntimeKind, HostResourcesSummary, PhaseTimersSummary,
+    PipelineCacheSummary, ResourceCounterSummary, ResourceMemoryProfileSummary,
+    RtTimestampsSummary, ShaderCacheSummary, TimeToFirst3dSummary, TimeToFirst3dTracker,
+    UploadFlushSummary, VkPipelineFeedbackSummary, Wave67StderrTelemetry, XboxExtSlotSummary,
+    dstorage_telemetry_delta, xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
 };
 use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver, UsageJournalSaver};
 use nyxia_d3d12::SessionHostGpu;
@@ -198,6 +198,7 @@ pub(crate) struct BootProbeFacts {
     pub(super) rt_timestamps: Option<RtTimestampsSummary>,
     pub(super) bvh_telemetry: Option<BvhTelemetrySummary>,
     pub(super) bvh_validation: Option<BvhValidationSummary>,
+    pub(super) bvh_traversal_validate: Option<BvhTraversalValidateSummary>,
     pub(super) frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
 }
 
@@ -802,6 +803,33 @@ impl BvhValidationGuard<'_> {
 }
 
 impl Drop for BvhValidationGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(super) struct BvhTraversalValidateGuard<'a> {
+    pub(super) enabled: bool,
+    pub(super) out: &'a mut Option<BvhTraversalValidateSummary>,
+    pub(super) finalized: bool,
+}
+
+impl BvhTraversalValidateGuard<'_> {
+    pub(super) fn finalize(&mut self) -> Option<BvhTraversalValidateSummary> {
+        if !self.finalized {
+            self.finalized = true;
+            if self.enabled {
+                let snap = nyxia_d3d12::snapshot_global_bvh_traversal_validation();
+                if !snap.is_empty() || nyxia_d3d12::rt_diag_validate_env_enabled() {
+                    *self.out = Some(BvhTraversalValidateSummary::from_snapshot(&snap));
+                }
+            }
+        }
+        self.out.clone()
+    }
+}
+
+impl Drop for BvhTraversalValidateGuard<'_> {
     fn drop(&mut self) {
         let _ = self.finalize();
     }

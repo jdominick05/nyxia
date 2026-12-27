@@ -946,6 +946,9 @@ pub(super) unsafe fn cmd_dispatch_inner(
                     active_sa.map_or(0, super::shadow_arena::ShadowArenaOwner::live_slab_count),
                 );
             }
+            if obj.state.rt_control.diag_validate_enabled() {
+                rec.harvest_traversal_roots_for_validate();
+            }
             rec.push_replay_op(ReplayOp::Dispatch(args));
             rec.increment_active_segment_dispatch_count();
             let ordinal = crate::trace::record_compute_dispatch_with_ordinal();

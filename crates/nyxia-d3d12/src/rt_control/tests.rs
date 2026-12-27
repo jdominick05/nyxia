@@ -1436,7 +1436,7 @@ struct MockBvhTelemetryHost {
     fail_readback_wait_fence: AtomicBool,
     readback_cmds: Mutex<std::collections::HashSet<CommandListId>>,
     readback_fences: Mutex<std::collections::HashSet<FenceId>>,
-    inject_words: Mutex<Option<[u32; 8]>>,
+    inject_words: Mutex<Option<[u32; 20]>>,
     last_counter_buf: Mutex<Option<BufferId>>,
     pending_readback_dst: Mutex<Option<(BufferId, u64)>>,
 }
@@ -1822,11 +1822,11 @@ impl HostGpu for MockBvhTelemetryHost {
             && let Some((dst, off)) = self.pending_readback_dst.lock().unwrap().take()
             && let Some(words) = *self.inject_words.lock().unwrap()
         {
-            let mut bytes = [0u8; 32];
+            let mut bytes = [0u8; 80];
             for (i, w) in words.into_iter().enumerate() {
                 bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
             }
-            if let Ok(mut mapped) = self.inner.map_buffer(dst, off, 32) {
+            if let Ok(mut mapped) = self.inner.map_buffer(dst, off, 80) {
                 let _ = mapped.write(0, &bytes);
                 self.inner.unmap_buffer(mapped);
             }
@@ -1979,8 +1979,11 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
         &[(2, vec![bda as u32, (bda >> 32) as u32])]
     );
 
-    // Decode all 8 counter slots cleanly from GPU readback (including slots [6] and [7]).
-    *host.inject_words.lock().unwrap() = Some([11, 22, 33, 14, 19, 3, 7, 9]);
+    // Decode all 20 counter slots cleanly from GPU readback (Gantry [0..16] + Nyxia F_va [16..20]).
+    let sample_words: [u32; 20] = [
+        11, 22, 33, 14, 19, 3, 7, 9, 41, 42, 43, 44, 45, 46, 47, 48, 25, 6, 8, 999,
+    ];
+    *host.inject_words.lock().unwrap() = Some(sample_words);
     let snap = buf.readback().expect("readback ok");
     assert_eq!(
         snap,
@@ -1993,9 +1996,23 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
             invalid_nodes: 3,
             tri_bad_or_degenerate: 7,
             translate_invalid_nodes: 9,
+            box_inverted_bounds_rejected: 41,
+            box_hit_child_box: 42,
+            box_hit_child_tri: 43,
+            box_hit_child_instance: 44,
+            box_hit_child_other: 45,
+            box_nan_bounds_rejected: 46,
+            box_ray_bad_rejected: 47,
+            box_miss_slab: 48,
+            fva_all_read_misses: 25,
+            fva_wp_dropped_writes: 6,
+            fva_write_misses_unmapped: 8,
         }
     );
-    assert_eq!(snap.to_words(), [11, 22, 33, 14, 19, 3, 7, 9]);
+    assert_eq!(snap.fva_read_misses_non_bvh(), 16);
+    let mut expected_words = sample_words;
+    expected_words[19] = 0; // reserved slot always serializes as 0
+    assert_eq!(snap.to_words(), expected_words);
     assert!(!snap.is_zero());
     assert!(BvhTelemetrySnapshot::default().is_zero());
     assert!(
@@ -2012,19 +2029,62 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
         }
         .is_zero()
     );
-    let mut raw_le = [0u8; 32];
+    assert!(
+        !BvhTelemetrySnapshot {
+            box_inverted_bounds_rejected: 1,
+            ..Default::default()
+        }
+        .is_zero()
+    );
+    assert!(
+        !BvhTelemetrySnapshot {
+            fva_wp_dropped_writes: 1,
+            ..Default::default()
+        }
+        .is_zero()
+    );
+    // `fva_read_misses_non_bvh` saturates at 0 if `translate_invalid_nodes > fva_all_read_misses`.
+    assert_eq!(
+        BvhTelemetrySnapshot {
+            translate_invalid_nodes: 10,
+            fva_all_read_misses: 4,
+            ..Default::default()
+        }
+        .fva_read_misses_non_bvh(),
+        0
+    );
+    let mut raw_le = [0u8; 80];
     raw_le[24..28].copy_from_slice(&0x1234_5678u32.to_le_bytes());
     raw_le[28..32].copy_from_slice(&0x9ABC_DEF0u32.to_le_bytes());
+    raw_le[32..36].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+    raw_le[60..64].copy_from_slice(&0x0506_0708u32.to_le_bytes());
+    raw_le[64..68].copy_from_slice(&0x1111_2222u32.to_le_bytes());
+    raw_le[68..72].copy_from_slice(&0x3333_4444u32.to_le_bytes());
+    raw_le[72..76].copy_from_slice(&0x5555_6666u32.to_le_bytes());
     let from_bytes = BvhTelemetrySnapshot::from_le_bytes(&raw_le);
     assert_eq!(from_bytes.tri_bad_or_degenerate, 0x1234_5678);
     assert_eq!(from_bytes.translate_invalid_nodes, 0x9ABC_DEF0);
+    assert_eq!(from_bytes.box_inverted_bounds_rejected, 0x0102_0304);
+    assert_eq!(from_bytes.box_miss_slab, 0x0506_0708);
+    assert_eq!(from_bytes.fva_all_read_misses, 0x1111_2222);
+    assert_eq!(from_bytes.fva_wp_dropped_writes, 0x3333_4444);
+    assert_eq!(from_bytes.fva_write_misses_unmapped, 0x5555_6666);
     let added = snap.saturating_add(BvhTelemetrySnapshot {
         tri_bad_or_degenerate: u32::MAX - 2,
         translate_invalid_nodes: 4,
+        box_inverted_bounds_rejected: u32::MAX - 5,
+        fva_all_read_misses: 5,
+        fva_wp_dropped_writes: u32::MAX,
+        fva_write_misses_unmapped: 2,
         ..Default::default()
     });
     assert_eq!(added.tri_bad_or_degenerate, u32::MAX);
     assert_eq!(added.translate_invalid_nodes, 13);
+    assert_eq!(added.box_inverted_bounds_rejected, u32::MAX);
+    assert_eq!(added.fva_all_read_misses, 30);
+    assert_eq!(added.fva_read_misses_non_bvh(), 17);
+    assert_eq!(added.fva_wp_dropped_writes, u32::MAX);
+    assert_eq!(added.fva_write_misses_unmapped, 10);
 
     // Readback failure returns None without panicking.
     host.fail_readback_copy.store(true, Ordering::Relaxed);
@@ -3439,4 +3499,224 @@ fn observed_rt_bvh_traversal_counter_tracks_admitted_traversal_only_and_resets()
     assert_eq!(observed_rt_bvh_traversal_dispatches(), 1);
     begin_rt_timestamps_session();
     assert_eq!(observed_rt_bvh_traversal_dispatches(), 0);
+}
+
+#[test]
+fn bvh_traversal_validate_mock_host_harvests_roots_and_zero_overhead_when_off() {
+    use crate::cmdlist::shadow_arena::ShadowArenaOwner;
+    use crate::cmdlist::{
+        UmaAutoImporter, new_xbox_command_list_with_uma_allocator_reaper_and_timeline,
+    };
+    use crate::host_handle::DeferredHostHandleReaper;
+    use crate::pipeline::new_compute_pipeline_with_root_params_and_meta;
+    use crate::queue::new_command_queue_for_device;
+    use crate::resource::{DeferredBufferReaper, DeviceTimeline, UploadTracker};
+    use crate::root_sig::{RootParamMeta, new_root_signature};
+    use crate::types::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC};
+    use gantry_host_api::resource::BufferUsage;
+    use std::sync::RwLock;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _bvh_guard = super::bvh_validate::GLOBAL_BVH_VALIDATION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    begin_bvh_validation_session();
+
+    let test_host = Arc::new(BvhValidateTestHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&test_host) as Arc<dyn HostGpu>;
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let buf_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let handle_reaper = Arc::new(DeferredHostHandleReaper::new());
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig::default()));
+    let shadow_arena = Arc::new(ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&buf_reaper),
+    ));
+    let va_table = Arc::new(crate::cmdlist::va_table::GpuVaTableOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&buf_reaper),
+    ));
+
+    // Allocate a 64 KiB UMA slab holding TLAS @ +0 and BLAS @ +1024, shadowed into device memory.
+    let slab_va = 0x7900_0000u64;
+    let blas_va = slab_va + 1024;
+    let slab_size = 64 * 1024u64;
+    let slab_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                slab_size,
+                BufferUsage {
+                    shader_read: true,
+                    unordered_access: true,
+                    constant: true,
+                    copy_source: true,
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .unwrap();
+    let mut slab_bytes = vec![0u8; slab_size as usize];
+    let put_u32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let put_f32 = |buf: &mut [u8], off: usize, v: f32| {
+        put_u32(buf, off, v.to_bits());
+    };
+    // TLAS direct box32 @ +0 -> InstanceNode (tag 6) @ granule 2 (+128)
+    put_u32(&mut slab_bytes, 0, (2u32 << 3) | 6);
+    put_u32(&mut slab_bytes, 4, u32::MAX);
+    put_u32(&mut slab_bytes, 8, u32::MAX);
+    put_u32(&mut slab_bytes, 12, u32::MAX);
+    for (k, v) in [-5.0f32, -5.0, -5.0, 5.0, 5.0, 5.0].into_iter().enumerate() {
+        put_f32(&mut slab_bytes, 16 + k * 4, v);
+    }
+    // InstanceNode @ +128: identity 3x4, mask 0xFF, BLAS VA = slab_va + 1024
+    put_f32(&mut slab_bytes, 128, 1.0);
+    put_f32(&mut slab_bytes, 128 + 20, 1.0);
+    put_f32(&mut slab_bytes, 128 + 40, 1.0);
+    put_u32(&mut slab_bytes, 128 + 0x30, 0xFF00_0001);
+    slab_bytes[128 + 0x38..128 + 0x40].copy_from_slice(&blas_va.to_le_bytes());
+    // BLAS direct box32 @ +1024 -> Triangle leaf (tag 0) @ granule 2 (+1152)
+    put_u32(&mut slab_bytes, 1024, 2u32 << 3);
+    put_u32(&mut slab_bytes, 1028, u32::MAX);
+    put_u32(&mut slab_bytes, 1032, u32::MAX);
+    put_u32(&mut slab_bytes, 1036, u32::MAX);
+    for (k, v) in [-1.0f32, -1.0, -1.0, 1.0, 1.0, 1.0].into_iter().enumerate() {
+        put_f32(&mut slab_bytes, 1024 + 16 + k * 4, v);
+    }
+    // Valid triangle @ +1152: (0,0,0), (1,0,0), (0,1,0)
+    put_f32(&mut slab_bytes, 1152 + 12, 1.0);
+    put_f32(&mut slab_bytes, 1152 + 28, 1.0);
+
+    test_host.set_buffer_bytes(slab_buf, 0, &slab_bytes);
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let shadow_entry = shadow_arena.ensure_shadow(slab_buf).expect("shadow").entry;
+    test_host.set_buffer_bytes(shadow_entry.chunks[0].buffer_id, 0, &slab_bytes);
+
+    let rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(&[
+            gantry_host_api::pipeline::RootParameter::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 0,
+                register_space: 1,
+                dword_count: 8,
+            },
+        ]))
+        .unwrap();
+    let root_params = vec![RootParamMeta::Srv {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    let rs = new_root_signature(Arc::clone(&host), rs_id, root_params.clone(), Vec::new());
+    let spirv: [u32; 5] = [0x0723_0203, 0x0001_0500, 0, 1, 0];
+    let pso_id = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&spirv), "main"),
+        ))
+        .unwrap();
+    let pso = new_compute_pipeline_with_root_params_and_meta(
+        Arc::clone(&host),
+        pso_id,
+        root_params,
+        ComputeSpirvMeta {
+            uses_unguarded_psb_bitcast: false,
+            uses_va_translated_bda: true,
+            uses_bvh_software_traversal: true,
+            va_table_root_param: Some(1),
+            mutating_unknown_root: false,
+            ..ComputeSpirvMeta::default()
+        },
+    );
+
+    let make_cl = || {
+        let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+            Arc::clone(&host),
+            Arc::clone(&descriptors),
+            Arc::clone(&buffer_addrs),
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(Arc::new(UmaAutoImporter::new(
+                Arc::clone(&host),
+                Arc::clone(&buffer_addrs),
+                None,
+                None,
+                true,
+            ))),
+            None,
+            Arc::clone(&handle_reaper),
+            Some(Arc::clone(&timeline)),
+            Some(Arc::clone(&va_table)),
+            Arc::clone(&rt_control),
+            None,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        cl.state.set_shadow_arena(Arc::clone(&shadow_arena));
+        unsafe {
+            let xvt = &*(cl.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+            (xvt.set_compute_root_signature)(cl.as_void_ptr(), rs.as_void_ptr());
+            (xvt.set_pipeline_state)(cl.as_void_ptr(), pso.as_void_ptr());
+        }
+        cl
+    };
+
+    let q = new_command_queue_for_device(
+        Arc::clone(&host),
+        Arc::new(UploadTracker::with_dirty_page_tracker(None)),
+        Arc::clone(&descriptors),
+        D3D12_COMMAND_QUEUE_DESC::default(),
+        crate::device::DeviceOrigin::Xbox,
+        None,
+        Some(Arc::clone(&buffer_addrs)),
+        None,
+    );
+
+    // 1. Default-off (`diag_validate_enabled == false`): ZERO roots harvested, ZERO validation readbacks.
+    let cl_off = make_cl();
+    unsafe {
+        let xvt = &*(cl_off.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.set_compute_root_shader_resource_view)(cl_off.as_void_ptr(), 0, slab_va);
+        (xvt.dispatch)(cl_off.as_void_ptr(), 1, 1, 1);
+        assert_eq!((xvt.close)(cl_off.as_void_ptr()), S_OK);
+        let ptrs = [cl_off.as_void_ptr()];
+        ((*q.vtbl).execute_command_lists)(q.as_void_ptr(), 1, ptrs.as_ptr());
+    }
+    assert!(rt_control.bvh_traversal_validation_snapshot().is_empty());
+    assert!(snapshot_global_bvh_traversal_validation().is_empty());
+
+    // 2. Opt-in (`diag_validate_enabled == true`): harvests TLAS root SRV and walks TLAS -> Instance -> BLAS -> Triangle!
+    rt_control.set_diag_validate_enabled(true);
+    let cl_on = make_cl();
+    unsafe {
+        let xvt = &*(cl_on.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.set_compute_root_shader_resource_view)(cl_on.as_void_ptr(), 0, slab_va);
+        (xvt.dispatch)(cl_on.as_void_ptr(), 1, 1, 1);
+        assert_eq!(
+            cl_on.state.snapshot_recorded_traversal_roots(),
+            vec![slab_va],
+            "expected traversal root to be harvested during dispatch"
+        );
+        assert_eq!((xvt.close)(cl_on.as_void_ptr()), S_OK);
+        let ptrs = [cl_on.as_void_ptr()];
+        ((*q.vtbl).execute_command_lists)(q.as_void_ptr(), 1, ptrs.as_ptr());
+    }
+    let snap = rt_control.bvh_traversal_validation_snapshot();
+    assert_eq!(snap.tlas_roots_inspected, 1, "snap={snap:?}");
+    assert_eq!(snap.tlas_box32_nodes, 1);
+    assert_eq!(snap.instance_nodes_inspected, 1);
+    assert_eq!(snap.unique_blas_reached, 1);
+    assert_eq!(snap.blas_reachable_tri_nodes, 1);
+    assert_eq!(snapshot_global_bvh_traversal_validation(), snap);
 }

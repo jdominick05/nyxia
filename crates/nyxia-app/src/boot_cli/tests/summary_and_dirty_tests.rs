@@ -897,6 +897,7 @@ fn wave67_telemetry_json_roundtrip_includes_all_fields_and_seven_execute_indirec
         rt_timestamps: None,
         bvh_telemetry: None,
         bvh_validation: None,
+        bvh_traversal_validate: None,
         frame_time_stats: None,
     };
 
