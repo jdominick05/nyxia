@@ -416,6 +416,7 @@ pub fn begin_rt_timestamps_session() {
     global.accum.reset();
     global.capture_window = None;
     RT_TIMESTAMP_CAPTURE_WINDOW_ID.store(0, Ordering::Release);
+    super::config::reset_observed_rt_bvh_traversal_dispatches();
 }
 
 /// Harvest all live registered collectors and return the process-global RT timestamp accumulator

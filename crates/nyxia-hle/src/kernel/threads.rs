@@ -26,14 +26,19 @@ use super::{
 pub(crate) const MIN_GUEST_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 /// Format a privacy-safe single-line stderr diagnostic when `worker_fault_recovery` catches
-/// and terminates a faulting guest worker thread.
-fn format_worker_fault_recovery_line(tid: u32, exception_code: u32, rva: Option<usize>) -> String {
+/// and terminates a faulting guest worker thread, including the shared monotonic `t_ms` clock.
+fn format_worker_fault_recovery_line(
+    t_ms: u64,
+    tid: u32,
+    exception_code: u32,
+    rva: Option<usize>,
+) -> String {
     match rva {
         Some(rva) => format!(
-            "[nyxia-kernel] worker_fault_recovery tid={tid} code=0x{exception_code:08X} rva=0x{rva:X}"
+            "[nyxia-kernel] worker_fault_recovery t_ms={t_ms} tid={tid} code=0x{exception_code:08X} rva=0x{rva:X}"
         ),
         None => format!(
-            "[nyxia-kernel] worker_fault_recovery tid={tid} code=0x{exception_code:08X} rva=unknown"
+            "[nyxia-kernel] worker_fault_recovery t_ms={t_ms} tid={tid} code=0x{exception_code:08X} rva=unknown"
         ),
     }
 }
@@ -231,12 +236,18 @@ impl KernelContext {
                                 state_child
                                     .exit_code
                                     .store(exception_code, Ordering::Release);
+                                let t_ms = crate::trace::diag_elapsed_ms();
                                 let rva = crate::seh::lookup_module_base_for_pc(rip)
                                     .map(|base| rip.saturating_sub(base));
                                 let _ = writeln!(
                                     std::io::stderr().lock(),
                                     "{}",
-                                    format_worker_fault_recovery_line(tid, exception_code, rva)
+                                    format_worker_fault_recovery_line(
+                                        t_ms,
+                                        tid,
+                                        exception_code,
+                                        rva
+                                    )
                                 );
                                 if crate::trace::should_trace_capped(
                                     crate::trace::HleTraceCategory::Exception,
@@ -320,12 +331,12 @@ mod worker_fault_recovery_diag_tests {
     #[test]
     fn format_worker_fault_recovery_line_matches_privacy_safe_contract() {
         assert_eq!(
-            format_worker_fault_recovery_line(1234, 0xC000_0005, Some(0x1A2B3C)),
-            "[nyxia-kernel] worker_fault_recovery tid=1234 code=0xC0000005 rva=0x1A2B3C"
+            format_worker_fault_recovery_line(4210, 1234, 0xC000_0005, Some(0x1A2B3C)),
+            "[nyxia-kernel] worker_fault_recovery t_ms=4210 tid=1234 code=0xC0000005 rva=0x1A2B3C"
         );
         assert_eq!(
-            format_worker_fault_recovery_line(77, 0x8000_0003, None),
-            "[nyxia-kernel] worker_fault_recovery tid=77 code=0x80000003 rva=unknown"
+            format_worker_fault_recovery_line(99, 77, 0x8000_0003, None),
+            "[nyxia-kernel] worker_fault_recovery t_ms=99 tid=77 code=0x80000003 rva=unknown"
         );
     }
 }

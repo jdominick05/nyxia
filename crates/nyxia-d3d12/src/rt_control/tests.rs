@@ -3250,8 +3250,7 @@ fn bvh_validate_shadow_arena_end_to_end_threads_allocation_len_for_taxonomy() {
 
 #[test]
 fn observed_rt_bvh_traversal_counter_tracks_admitted_traversal_only_and_resets() {
-    static TRAVERSAL_COUNTER_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = TRAVERSAL_COUNTER_LOCK
+    let _guard = super::timestamps::GLOBAL_RT_TIMESTAMPS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
 
@@ -3337,9 +3336,13 @@ fn observed_rt_bvh_traversal_counter_tracks_admitted_traversal_only_and_resets()
     ));
     assert_eq!(observed_rt_bvh_traversal_dispatches(), 2);
 
-    // Explicit direct helper + session reset.
+    // Explicit direct helper + session reset (both direct and via canonical begin_rt_timestamps_session).
     record_observed_rt_bvh_traversal_dispatch();
     assert_eq!(observed_rt_bvh_traversal_dispatches(), 3);
     reset_observed_rt_bvh_traversal_dispatches();
+    assert_eq!(observed_rt_bvh_traversal_dispatches(), 0);
+    record_observed_rt_bvh_traversal_dispatch();
+    assert_eq!(observed_rt_bvh_traversal_dispatches(), 1);
+    begin_rt_timestamps_session();
     assert_eq!(observed_rt_bvh_traversal_dispatches(), 0);
 }

@@ -100,7 +100,6 @@ impl CliLaunchState {
         nyxia_d3d12::begin_rt_timestamps_session();
         nyxia_d3d12::begin_bvh_validation_session();
         nyxia_d3d12::begin_bvh_telemetry_session();
-        nyxia_d3d12::rt_control::reset_observed_rt_bvh_traversal_dispatches();
 
         Self {
             timeout_ms: req.timeout_ms,
@@ -647,7 +646,6 @@ mod tests {
         nyxia_d3d12::begin_rt_timestamps_session();
         nyxia_d3d12::begin_bvh_validation_session();
         nyxia_d3d12::begin_bvh_telemetry_session();
-        nyxia_d3d12::rt_control::reset_observed_rt_bvh_traversal_dispatches();
 
         let summary = build_launch_probe_summary(
             true,

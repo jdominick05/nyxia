@@ -25,6 +25,91 @@ pub(super) mod veh_sibling {
     pub(in crate::boot_cli) const MBI_META_BUF_LEN: usize = 512;
     pub(in crate::boot_cli) const RIP_OPCODE_MAX_BYTES: usize = 16;
     pub(in crate::boot_cli) const REG_DUMP_MAX_BYTES: usize = 64;
+    pub(in crate::boot_cli) const MAX_VEH_ACTIVE_TIDS: usize = 16;
+
+    /// Outcome of attempting to enter [`VehActiveTidTable`] for the current thread ID.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::boot_cli) enum VehReentrancyOutcome {
+        /// First entry on this thread; holds `slot` and releases it on drop.
+        Entered { slot: usize },
+        /// Current thread is already inside `diagnostic_veh_handler` (recursive fault, e.g. from
+        /// a concurrent unmap TOCTOU during VEH memory inspection).
+        Reentrant,
+        /// All [`MAX_VEH_ACTIVE_TIDS`] slots are simultaneously occupied by other faulting threads;
+        /// fail closed by skipping speculative memory reads on this invocation.
+        TableFull,
+    }
+
+    /// Fixed-size, lock-free active-TID table detecting per-thread reentrancy inside
+    /// `diagnostic_veh_handler` with zero heap allocations and zero locks.
+    pub(in crate::boot_cli) struct VehActiveTidTable {
+        slots: [AtomicU32; MAX_VEH_ACTIVE_TIDS],
+    }
+
+    impl VehActiveTidTable {
+        pub(in crate::boot_cli) const fn new() -> Self {
+            Self {
+                slots: [const { AtomicU32::new(0) }; MAX_VEH_ACTIVE_TIDS],
+            }
+        }
+
+        pub(in crate::boot_cli) fn enter(&self, tid: u32) -> VehReentrancyOutcome {
+            if tid == 0 {
+                return VehReentrancyOutcome::TableFull;
+            }
+            for slot in &self.slots {
+                if slot.load(Ordering::Acquire) == tid {
+                    return VehReentrancyOutcome::Reentrant;
+                }
+            }
+            for (idx, slot) in self.slots.iter().enumerate() {
+                match slot.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return VehReentrancyOutcome::Entered { slot: idx },
+                    Err(cur) if cur == tid => return VehReentrancyOutcome::Reentrant,
+                    Err(_) => {}
+                }
+            }
+            VehReentrancyOutcome::TableFull
+        }
+
+        pub(in crate::boot_cli) fn leave(&self, slot: usize) {
+            if let Some(cell) = self.slots.get(slot) {
+                cell.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    /// Stack RAII guard paired with [`VehActiveTidTable`] so active-TID slots are always released
+    /// on every return path from `diagnostic_veh_handler`.
+    pub(in crate::boot_cli) struct VehReentrancyGuard<'a> {
+        table: &'a VehActiveTidTable,
+        outcome: VehReentrancyOutcome,
+    }
+
+    impl<'a> VehReentrancyGuard<'a> {
+        pub(in crate::boot_cli) fn enter(table: &'a VehActiveTidTable, tid: u32) -> Self {
+            let outcome = table.enter(tid);
+            Self { table, outcome }
+        }
+
+        #[inline]
+        pub(in crate::boot_cli) const fn is_reentrant(&self) -> bool {
+            matches!(self.outcome, VehReentrancyOutcome::Reentrant)
+        }
+
+        #[inline]
+        pub(in crate::boot_cli) const fn allows_mem_reads(&self) -> bool {
+            matches!(self.outcome, VehReentrancyOutcome::Entered { .. })
+        }
+    }
+
+    impl Drop for VehReentrancyGuard<'_> {
+        fn drop(&mut self) {
+            if let VehReentrancyOutcome::Entered { slot } = self.outcome {
+                self.table.leave(slot);
+            }
+        }
+    }
 
     pub(in crate::boot_cli) const MEM_COMMIT_FLAG: u32 = 0x1000;
     pub(in crate::boot_cli) const PAGE_READONLY_FLAG: u32 = 0x02;
@@ -41,7 +126,8 @@ pub(super) mod veh_sibling {
         | PAGE_EXECUTE_READWRITE_FLAG
         | PAGE_EXECUTE_WRITECOPY_FLAG;
 
-    /// Compute monotonic elapsed milliseconds from a VEH-install baseline tick (`0` if unset).
+    /// Compute monotonic elapsed milliseconds from a baseline tick (`0` if unset).
+    #[cfg(test)]
     #[inline]
     pub(in crate::boot_cli) const fn elapsed_ms_since(start_ms: u64, now_ms: u64) -> u64 {
         if start_ms == 0 {
@@ -308,9 +394,6 @@ pub(super) mod veh_sibling {
 
     /// Format shadow-arena VA membership (`shadow_va=yes|no|contended`) into a caller-provided
     /// stack cursor with zero heap allocations.
-    ///
-    /// Ready to wire directly to `nyxia_d3d12::try_query_shadowed_guest_va` once `#1046` lands.
-    #[allow(dead_code)]
     pub(in crate::boot_cli) fn write_shadow_va_status<W: std::io::Write>(
         cursor: &mut W,
         label: &str,
@@ -436,11 +519,12 @@ pub(super) mod veh {
     use std::ffi::c_void;
     use std::io::{Cursor, Write as _};
     use std::mem::{offset_of, size_of};
-    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-    use nyxia_hle::{LoadedImage, lookup_module_base_for_pc};
+    use nyxia_hle::{LoadedImage, diag_elapsed_ms, init_diag_clock, lookup_module_base_for_pc};
 
-    static VEH_INSTALL_TICK_MS: AtomicU64 = AtomicU64::new(0);
+    static VEH_ACTIVE_TIDS: super::veh_sibling::VehActiveTidTable =
+        super::veh_sibling::VehActiveTidTable::new();
     static VEH_HOST_TLS_SLOT0: AtomicUsize = AtomicUsize::new(0);
     static VEH_GUEST_TLS_BLOCK: AtomicUsize = AtomicUsize::new(0);
     static VEH_GUEST_TLS_INDEX: AtomicU32 = AtomicU32::new(0);
@@ -670,7 +754,6 @@ pub(super) mod veh {
         fn GetCurrentProcess() -> *mut c_void;
         fn GetCurrentProcessId() -> u32;
         fn GetCurrentThreadId() -> u32;
-        fn GetTickCount64() -> u64;
         fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
         fn Thread32First(h_snapshot: *mut c_void, lpte: *mut ThreadEntry32) -> i32;
         fn Thread32Next(h_snapshot: *mut c_void, lpte: *mut ThreadEntry32) -> i32;
@@ -800,9 +883,13 @@ pub(super) mod veh {
         addr >= mbi.base && end <= region_end
     }
 
-    /// Safely read up to `out.len()` bytes starting at `addr`, validating every 4 KiB page via
-    /// `VirtualQuery` (`MEM_COMMIT`, readable protection, non-guard) so the VEH handler itself
-    /// can never trigger a secondary fault.
+    /// Best-effort read of up to `out.len()` bytes starting at `addr`, checking every touched
+    /// 4 KiB page via `VirtualQuery` (`MEM_COMMIT`, readable protection, non-guard) before copying.
+    ///
+    /// Residual TOCTOU note: because guest threads are not suspended during `VirtualQuery` +
+    /// `copy_nonoverlapping`, a concurrent thread could unmap or decommit a page in between and
+    /// fault the read; `VEH_ACTIVE_TIDS` detects per-thread reentrancy immediately and suppresses
+    /// memory inspection so a concurrent unmap can never cascade recursively.
     unsafe fn try_read_bytes_safe(addr: usize, out: &mut [u8]) -> usize {
         let mut copied = 0usize;
         while copied < out.len() {
@@ -1003,12 +1090,27 @@ pub(super) mod veh {
         }
         let num_params =
             (record.number_parameters as usize).min(record.exception_information.len());
-        // SAFETY: `GetCurrentThreadId` and `GetTickCount64` are always safe and lock-free.
-        let (tid, now_ms) = unsafe { (GetCurrentThreadId(), GetTickCount64()) };
-        let t_ms = super::veh_sibling::elapsed_ms_since(
-            VEH_INSTALL_TICK_MS.load(Ordering::Acquire),
-            now_ms,
-        );
+        // SAFETY: `GetCurrentThreadId` is always safe and lock-free; `diag_elapsed_ms` uses
+        // lock-free `GetTickCount64` + `AtomicU64` shared with XMem and `worker_fault_recovery`.
+        let tid = unsafe { GetCurrentThreadId() };
+        let t_ms = diag_elapsed_ms();
+        let reentrancy = super::veh_sibling::VehReentrancyGuard::enter(&VEH_ACTIVE_TIDS, tid);
+        if reentrancy.is_reentrant() {
+            let mut re_buf = [0u8; 160];
+            let len = {
+                let mut cursor = Cursor::new(&mut re_buf[..]);
+                let _ = writeln!(
+                    cursor,
+                    "[nyxia-veh] reentrant fault (0x{code:08X}) tid={tid} t_ms={t_ms} rip=0x{:016X} - skipping memory inspection",
+                    ctx.rip
+                );
+                cursor.position() as usize
+            };
+            // SAFETY: `re_buf[..len]` is valid formatted output on the stack.
+            unsafe { write_stderr(&re_buf[..len]) };
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let allow_mem_reads = reentrancy.allows_mem_reads();
         let (host_base, host_size) = if module_base.is_none() {
             (
                 VEH_HOST_IMAGE_BASE.load(Ordering::Acquire),
@@ -1097,12 +1199,16 @@ pub(super) mod veh {
             unsafe { write_stderr(&meta_buf[..len]) };
         }
         if module_base.is_some() && code == EXCEPTION_ACCESS_VIOLATION {
-            let mut rip_bytes = [0u8; super::veh_sibling::RIP_OPCODE_MAX_BYTES];
-            // SAFETY: `try_read_bytes_safe` validates every touched 4 KiB page via `VirtualQuery`.
-            let rip_read = unsafe { try_read_bytes_safe(rip, &mut rip_bytes) };
-            let len = super::veh_sibling::format_rip_bytes(&rip_bytes[..rip_read], &mut meta_buf);
-            // SAFETY: `meta_buf[..len]` is valid formatted output on the stack.
-            unsafe { write_stderr(&meta_buf[..len]) };
+            if allow_mem_reads {
+                let mut rip_bytes = [0u8; super::veh_sibling::RIP_OPCODE_MAX_BYTES];
+                // SAFETY: `try_read_bytes_safe` validates each 4 KiB page via `VirtualQuery`, and
+                // `VEH_ACTIVE_TIDS` guards against recursive faults on a concurrent unmap TOCTOU.
+                let rip_read = unsafe { try_read_bytes_safe(rip, &mut rip_bytes) };
+                let len =
+                    super::veh_sibling::format_rip_bytes(&rip_bytes[..rip_read], &mut meta_buf);
+                // SAFETY: `meta_buf[..len]` is valid formatted output on the stack.
+                unsafe { write_stderr(&meta_buf[..len]) };
+            }
 
             if ctx.rax != 0
                 && super::veh_sibling::is_canonical_va(ctx.rax)
@@ -1121,27 +1227,61 @@ pub(super) mod veh {
                 unsafe { write_stderr(&meta_buf[..len]) };
             }
 
-            let mut dump_buf = [0u8; super::veh_sibling::REG_DUMP_MAX_BYTES];
-            let reg_candidates = [
-                ("rax", ctx.rax, true),
-                ("rcx", ctx.rcx, ctx.rcx != ctx.rax),
-                ("rdx", ctx.rdx, ctx.rdx != ctx.rax && ctx.rdx != ctx.rcx),
-            ];
-            for (label, val, distinct) in reg_candidates {
-                if !distinct || !super::veh_sibling::is_canonical_user_va(val) {
-                    continue;
-                }
-                // SAFETY: `try_read_bytes_safe` validates every touched 4 KiB page via `VirtualQuery`.
-                let n = unsafe { try_read_bytes_safe(val as usize, &mut dump_buf) };
-                if n > 0 {
-                    let len = super::veh_sibling::format_reg_mem_dump(
-                        label,
-                        val,
-                        &dump_buf[..n],
-                        &mut meta_buf,
+            let shadow_len = {
+                let mut cursor = Cursor::new(&mut meta_buf[..]);
+                if num_params >= 2 {
+                    super::veh_sibling::write_shadow_va_status(
+                        &mut cursor,
+                        "fault",
+                        record.exception_information[1] as u64,
+                        nyxia_d3d12::try_query_shadowed_guest_va,
                     );
-                    // SAFETY: `meta_buf[..len]` is valid formatted output on the stack.
-                    unsafe { write_stderr(&meta_buf[..len]) };
+                }
+                if ctx.rax != 0 && super::veh_sibling::is_canonical_va(ctx.rax) {
+                    super::veh_sibling::write_shadow_va_status(
+                        &mut cursor,
+                        "rax",
+                        ctx.rax,
+                        nyxia_d3d12::try_query_shadowed_guest_va,
+                    );
+                }
+                if ctx.rcx != 0 && super::veh_sibling::is_canonical_va(ctx.rcx) {
+                    super::veh_sibling::write_shadow_va_status(
+                        &mut cursor,
+                        "rcx",
+                        ctx.rcx,
+                        nyxia_d3d12::try_query_shadowed_guest_va,
+                    );
+                }
+                cursor.position() as usize
+            };
+            // SAFETY: `meta_buf[..shadow_len]` is valid formatted output on the stack.
+            unsafe { write_stderr(&meta_buf[..shadow_len]) };
+
+            if allow_mem_reads {
+                let mut dump_buf = [0u8; super::veh_sibling::REG_DUMP_MAX_BYTES];
+                let reg_candidates = [
+                    ("rax", ctx.rax, true),
+                    ("rcx", ctx.rcx, ctx.rcx != ctx.rax),
+                    ("rdx", ctx.rdx, ctx.rdx != ctx.rax && ctx.rdx != ctx.rcx),
+                ];
+                for (label, val, distinct) in reg_candidates {
+                    if !distinct || !super::veh_sibling::is_canonical_user_va(val) {
+                        continue;
+                    }
+                    // SAFETY: `try_read_bytes_safe` checks each 4 KiB page via `VirtualQuery`, and
+                    // `VEH_ACTIVE_TIDS` guards against recursive faults on a concurrent unmap TOCTOU.
+                    let n = unsafe { try_read_bytes_safe(val as usize, &mut dump_buf) };
+                    if n > 0 {
+                        let len = super::veh_sibling::format_reg_mem_dump(
+                            label,
+                            val,
+                            &dump_buf[..n],
+                            &mut meta_buf,
+                        );
+                        // SAFETY: `meta_buf[..len]` is valid formatted output on the stack.
+                        unsafe { write_stderr(&meta_buf[..len]) };
+                    }
                 }
             }
         }
@@ -1151,7 +1291,7 @@ pub(super) mod veh {
                 // SAFETY: `meta_buf[..len]` is valid formatted output on the stack.
                 unsafe { write_stderr(&meta_buf[..len]) };
             }
-            if code != EXCEPTION_STACK_OVERFLOW {
+            if code != EXCEPTION_STACK_OVERFLOW && allow_mem_reads {
                 // SAFETY: `try_read_u64_safe` validates the 8-byte read with `VirtualQuery`.
                 if let Some(ret0) = unsafe { try_read_u64_safe(ctx.rsp as usize) }
                     && lookup_module_base_for_pc(ret0 as usize).is_none()
@@ -1171,8 +1311,10 @@ pub(super) mod veh {
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
-        // SAFETY: Stack scan validates every qword address via `VirtualQuery` before reading.
-        unsafe { emit_stack_scan(ctx.rsp as usize) };
+        if allow_mem_reads {
+            // SAFETY: Stack scan validates every qword address via `VirtualQuery` before reading.
+            unsafe { emit_stack_scan(ctx.rsp as usize) };
+        }
         if module_base.is_some() && super::veh_sibling::try_claim_dump() {
             // SAFETY: Bounded to `MAX_SIBLING_DUMPS` dumps per session, skips the faulting thread,
             // resumes each sibling before resolving spans or writing stderr, and uses stack buffers only.
@@ -1231,8 +1373,7 @@ pub(super) mod veh {
     impl DiagnosticVehGuard {
         pub(crate) fn install() -> Self {
             reset_host_fault_log_count();
-            // SAFETY: `GetTickCount64` is always safe and lock-free.
-            VEH_INSTALL_TICK_MS.store(unsafe { GetTickCount64() }, Ordering::Release);
+            init_diag_clock();
             let _ = snapshot_host_image_bounds();
             // SAFETY: `diagnostic_veh_handler` has `extern "system"` ABI and never unwinds.
             let handle = unsafe { AddVectoredExceptionHandler(1, diagnostic_veh_handler) };
@@ -1316,11 +1457,57 @@ mod unit_tests {
     use std::io::Cursor;
 
     use super::veh_sibling::{
-        MBI_META_BUF_LEN, MEM_COMMIT_FLAG, MbiSummary, PAGE_EXECUTE_READ_FLAG, PAGE_GUARD_FLAG,
-        PAGE_READWRITE_FLAG, REG_DUMP_MAX_BYTES, RIP_OPCODE_MAX_BYTES, elapsed_ms_since,
+        MAX_VEH_ACTIVE_TIDS, MBI_META_BUF_LEN, MEM_COMMIT_FLAG, MbiSummary, PAGE_EXECUTE_READ_FLAG,
+        PAGE_GUARD_FLAG, PAGE_READWRITE_FLAG, REG_DUMP_MAX_BYTES, RIP_OPCODE_MAX_BYTES,
+        VehActiveTidTable, VehReentrancyGuard, VehReentrancyOutcome, elapsed_ms_since,
         format_reg_mbi, format_reg_mem_dump, format_rip_bytes, is_canonical_user_va,
         is_canonical_va, is_mbi_readable, safe_readable_len_in_page, write_shadow_va_status,
     };
+
+    #[test]
+    fn veh_active_tid_table_detects_reentrancy_releases_on_drop_and_fails_closed_when_full() {
+        let table = VehActiveTidTable::new();
+        assert_eq!(table.enter(0), VehReentrancyOutcome::TableFull);
+
+        {
+            let g1 = VehReentrancyGuard::enter(&table, 100);
+            assert!(!g1.is_reentrant());
+            assert!(g1.allows_mem_reads());
+
+            // Same TID re-entering must be classified as Reentrant and suppress memory reads.
+            let g_re = VehReentrancyGuard::enter(&table, 100);
+            assert!(g_re.is_reentrant());
+            assert!(!g_re.allows_mem_reads());
+            drop(g_re);
+
+            // Different TID enters a fresh slot cleanly.
+            let g2 = VehReentrancyGuard::enter(&table, 200);
+            assert!(!g2.is_reentrant());
+            assert!(g2.allows_mem_reads());
+        }
+
+        // After guards drop, TID 100 can enter cleanly again.
+        let g_after = VehReentrancyGuard::enter(&table, 100);
+        assert!(!g_after.is_reentrant());
+        assert!(g_after.allows_mem_reads());
+        drop(g_after);
+
+        // Filling all MAX_VEH_ACTIVE_TIDS slots causes a new TID to fail closed (`TableFull`).
+        let mut guards = Vec::new();
+        for tid in 1..=(MAX_VEH_ACTIVE_TIDS as u32) {
+            let g = VehReentrancyGuard::enter(&table, tid);
+            assert!(g.allows_mem_reads());
+            guards.push(g);
+        }
+        let overflow = VehReentrancyGuard::enter(&table, 999);
+        assert!(!overflow.is_reentrant());
+        assert!(!overflow.allows_mem_reads());
+        // Already-active TID is still recognized as Reentrant even when the table is full.
+        let active_re = VehReentrancyGuard::enter(&table, 1);
+        assert!(active_re.is_reentrant());
+        assert!(!active_re.allows_mem_reads());
+        drop(guards);
+    }
 
     #[test]
     fn veh_elapsed_ms_handles_unset_normal_and_saturating() {

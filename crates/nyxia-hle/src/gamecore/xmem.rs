@@ -5,8 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use nyxia_os::{
     ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping, PhysicalSection,
@@ -35,7 +34,6 @@ const XMEM_MAX_PAGES_PER_CALL: u64 = 262_144; // 16 GiB physical / 64 KiB page
 const XMEM_DIAG_WARN_CAP: u32 = 32;
 
 static XMEM_DIAG_WARN_COUNT: AtomicU32 = AtomicU32::new(0);
-static XMEM_DIAG_START: OnceLock<Instant> = OnceLock::new();
 
 fn try_claim_xmem_diag_warn_slot(counter: &AtomicU32, cap: u32) -> bool {
     counter
@@ -45,16 +43,11 @@ fn try_claim_xmem_diag_warn_slot(counter: &AtomicU32, cap: u32) -> bool {
         .is_ok()
 }
 
-fn xmem_diag_elapsed_ms() -> u64 {
-    let start = XMEM_DIAG_START.get_or_init(Instant::now);
-    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
 fn emit_xmem_diag_warn(render: impl FnOnce(u64) -> String) {
     if !try_claim_xmem_diag_warn_slot(&XMEM_DIAG_WARN_COUNT, XMEM_DIAG_WARN_CAP) {
         return;
     }
-    let t_ms = xmem_diag_elapsed_ms();
+    let t_ms = crate::trace::diag_elapsed_ms();
     let line = render(t_ms);
     let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
