@@ -241,16 +241,16 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     if uses_unguarded {
         return DiagComputePsbDecision::Skip("unbounded_psb_bitcast");
     }
-    let require_shadow_safe_va = !mutating_unknown_root && mutating_va_translated;
     let has_unclamped_uma = phase_root.has_unclamped_uma_root_descriptor();
-    if !uses_guarded_mutating || (!has_unclamped_uma && !require_shadow_safe_va) {
+    let require_shadow_safe_va = mutating_va_translated;
+    if !uses_guarded_mutating && !require_shadow_safe_va {
         return DiagComputePsbDecision::Admit {
             via_diag: false,
             zero_unbound_params: Vec::new(),
             use_shadow_safe_va_table: false,
         };
     }
-    if mutating_unknown_root {
+    if (has_unclamped_uma || require_shadow_safe_va) && mutating_unknown_root {
         return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
     }
     let active_params = phase_root
