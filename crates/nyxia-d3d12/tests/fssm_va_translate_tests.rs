@@ -1511,6 +1511,67 @@ fn negative_tamper_matrix_all_rejected_fail_closed() {
         validate_spirv_if_available("tamper_narrowing_uconvert_byte_len", &t);
         assert_refused("bvh_helper_narrowing_uconvert_byte_len", &t);
     }
+
+    // Tamper 14: Weakening the `VA_ENTRY_FLAG_WRITE_PROTECTED` check inside `F_va` (`#1051`):
+    // (a) replacing `flags_lo` lane index `2` with `3` (`flags_hi`),
+    // (b) replacing `c_wp_flag` mask in `OpBitwiseAnd(flags_lo, wp_mask)` with `c_u32_4`,
+    // (c) replacing `p_is_write` in `write_denied = OpLogicalAnd(p_is_write, is_wp)` with `false`.
+    {
+        const OP_LOGICAL_AND: u32 = 167;
+        const OP_BITWISE_AND: u32 = 199;
+        let p_is_write = compiled.words[va_start + 5 + 3 + 3 + 2]; // 3rd OpFunctionParameter result ID
+        let mut flags_lo_pos = None;
+        let mut flags_lo_id = 0u32;
+        let mut wp_and_pos = None;
+        let mut write_denied_pos = None;
+        let mut pos = va_start;
+        while pos < va_end {
+            let wc = (compiled.words[pos] >> 16) as usize;
+            let op = compiled.words[pos] & 0xFFFF;
+            if op == OP_COMPOSITE_EXTRACT && wc == 5 && compiled.words[pos + 4] == 2 {
+                // `flags_lo` is the lane-2 extract from `c_vec1` (after `len_lo` which is lane 2 of `c_vec0`).
+                flags_lo_pos = Some(pos);
+                flags_lo_id = compiled.words[pos + 2];
+            } else if op == OP_BITWISE_AND
+                && wc == 5
+                && flags_lo_id != 0
+                && compiled.words[pos + 3] == flags_lo_id
+            {
+                wp_and_pos = Some(pos);
+            } else if op == OP_LOGICAL_AND
+                && wc == 5
+                && (compiled.words[pos + 3] == p_is_write || compiled.words[pos + 4] == p_is_write)
+            {
+                write_denied_pos = Some(pos);
+            }
+            pos += wc;
+        }
+        let flags_lo_pos = flags_lo_pos.expect("locate flags_lo extract in F_va");
+        let wp_and_pos = wp_and_pos.expect("locate wp_bits OpBitwiseAnd in F_va");
+        let write_denied_pos = write_denied_pos.expect("locate write_denied OpLogicalAnd in F_va");
+
+        // (a) Wrong flags lane (`2 -> 3`).
+        let mut t_lane = compiled.words.clone();
+        t_lane[flags_lo_pos + 4] = 3;
+        validate_spirv_if_available("tamper_wp_wrong_flags_lane", &t_lane);
+        assert_refused("f_va_wp_wrong_flags_lane", &t_lane);
+
+        // (b) Wrong write-protect bitmask (`16 -> 4`).
+        let mut t_mask = compiled.words.clone();
+        t_mask[wp_and_pos + 4] = c_u32_4;
+        validate_spirv_if_available("tamper_wp_wrong_mask", &t_mask);
+        assert_refused("f_va_wp_wrong_bitmask", &t_mask);
+
+        // (c) Bypassing `p_is_write` (`p_is_write -> const_false`).
+        let mut t_bypass = compiled.words.clone();
+        if t_bypass[write_denied_pos + 3] == p_is_write {
+            t_bypass[write_denied_pos + 3] = const_false;
+        } else {
+            t_bypass[write_denied_pos + 4] = const_false;
+        }
+        validate_spirv_if_available("tamper_wp_bypass_is_write", &t_bypass);
+        assert_refused("f_va_wp_bypass_is_write", &t_bypass);
+    }
 }
 
 #[test]

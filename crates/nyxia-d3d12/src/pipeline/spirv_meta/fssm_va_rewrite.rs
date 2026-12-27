@@ -36,7 +36,9 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use crate::cmdlist::va_table::{VA_SENTINEL_OFFSET_MASK_16, VA_TABLE_SHADER_BINDING_DWORDS};
+use crate::cmdlist::va_table::{
+    VA_ENTRY_FLAG_WRITE_PROTECTED, VA_SENTINEL_OFFSET_MASK_16, VA_TABLE_SHADER_BINDING_DWORDS,
+};
 use crate::root_sig::RootParamMeta;
 
 use super::entry::parse_compute_spirv_meta_with_roots;
@@ -99,6 +101,7 @@ const OP_I_ADD_CARRY: u32 = 149;
 const OP_I_SUB_BORROW: u32 = 150;
 const OP_LOGICAL_OR: u32 = 166;
 const OP_LOGICAL_AND: u32 = 167;
+const OP_LOGICAL_NOT: u32 = 168;
 const OP_SELECT: u32 = 169;
 const OP_I_EQUAL: u32 = 170;
 const OP_I_NOT_EQUAL: u32 = 171;
@@ -1106,6 +1109,7 @@ impl SpirvEditor {
         let c_u32_5 = self.get_u32_const(5);
         let c_u32_16 = self.get_u32_const(16);
         let c_u32_27 = self.get_u32_const(27);
+        let c_wp_flag = self.get_u32_const(VA_ENTRY_FLAG_WRITE_PROTECTED as u32);
         let c_sentinel_mask = self.get_u32_const(VA_SENTINEL_OFFSET_MASK_16 as u32);
         let m_table_lo = self.get_u32_const(va_base as u32);
         let m_table_hi = self.get_u32_const((va_base + 1) as u32);
@@ -1551,6 +1555,12 @@ impl SpirvEditor {
             OP_COMPOSITE_EXTRACT,
             &[ty_u32, host_hi, c_vec1, 1],
         );
+        let flags_lo = self.alloc();
+        push(
+            &mut body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_u32, flags_lo, c_vec1, 2],
+        );
 
         let (off_lo, off_hi) = sub64(self, &mut body, guest_lo, guest_hi, start_lo, start_hi);
         let off_lt_len = cmp64_u(
@@ -1581,11 +1591,43 @@ impl SpirvEditor {
             OP_LOGICAL_OR,
             &[ty_bool, fits, rem_hi_nz, access_le_rem_lo],
         );
+        let in_bounds = self.alloc();
+        push(
+            &mut body,
+            OP_LOGICAL_AND,
+            &[ty_bool, in_bounds, off_lt_len, fits],
+        );
+        // Enforce `VA_ENTRY_FLAG_WRITE_PROTECTED`: `is_write == false` loads hit `host_bda`,
+        // while `is_write == true` stores/atomics fail closed to `sink_sentinel` (`#1051`).
+        let wp_bits = self.alloc();
+        push(
+            &mut body,
+            OP_BITWISE_AND,
+            &[ty_u32, wp_bits, flags_lo, c_wp_flag],
+        );
+        let is_wp = self.alloc();
+        push(
+            &mut body,
+            OP_I_NOT_EQUAL,
+            &[ty_bool, is_wp, wp_bits, c_u32_0],
+        );
+        let write_denied = self.alloc();
+        push(
+            &mut body,
+            OP_LOGICAL_AND,
+            &[ty_bool, write_denied, p_is_write, is_wp],
+        );
+        let not_write_denied = self.alloc();
+        push(
+            &mut body,
+            OP_LOGICAL_NOT,
+            &[ty_bool, not_write_denied, write_denied],
+        );
         let is_hit = self.alloc();
         push(
             &mut body,
             OP_LOGICAL_AND,
-            &[ty_bool, is_hit, off_lt_len, fits],
+            &[ty_bool, is_hit, in_bounds, not_write_denied],
         );
 
         let (hit_lo, hit_hi) = add64(self, &mut body, host_lo, host_hi, off_lo, off_hi);

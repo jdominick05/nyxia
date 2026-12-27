@@ -24,7 +24,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::parse::{SpirvFunc, SpirvFuncInst};
 use crate::cmdlist::va_table::{
-    VA_SENTINEL_OFFSET_MASK_16, VA_SENTINEL_TAIL_SLACK_BYTES, VA_TABLE_SHADER_BINDING_DWORDS,
+    VA_ENTRY_FLAG_WRITE_PROTECTED, VA_SENTINEL_OFFSET_MASK_16, VA_SENTINEL_TAIL_SLACK_BYTES,
+    VA_TABLE_SHADER_BINDING_DWORDS,
 };
 use crate::root_sig::RootParamMeta;
 
@@ -47,6 +48,7 @@ const OP_I_ADD_CARRY: u32 = 149;
 const OP_I_SUB_BORROW: u32 = 150;
 const OP_LOGICAL_OR: u32 = 166;
 const OP_LOGICAL_AND: u32 = 167;
+const OP_LOGICAL_NOT: u32 = 168;
 const OP_SELECT: u32 = 169;
 const OP_I_EQUAL: u32 = 170;
 const OP_I_NOT_EQUAL: u32 = 171;
@@ -689,6 +691,7 @@ pub(super) fn is_verified_va_translate_helper(
             | OP_I_SUB_BORROW
             | OP_LOGICAL_OR
             | OP_LOGICAL_AND
+            | OP_LOGICAL_NOT
             | OP_SELECT
             | OP_I_EQUAL
             | OP_I_NOT_EQUAL
@@ -1085,10 +1088,18 @@ pub(super) fn is_verified_va_translate_helper(
             .then_some(ops[2])
     };
 
-    // Returns `Some((vec0_id, off_lo, off_hi))` when `cond_id` is a valid interval+size bounds
-    // check (`offset < byte_len && access_bytes <= byte_len - offset`).
-    let match_is_hit = |cond_id: u32| -> Option<(u32, u32, u32)> {
-        let and_ops = get_def(cond_id, OP_LOGICAL_AND)?;
+    // Returns `Some((vec0_id, vec1_flags, off_lo, off_hi))` when `cond_id` is a valid interval,
+    // size bounds, AND `VA_ENTRY_FLAG_WRITE_PROTECTED` check:
+    // `(offset < byte_len && access_bytes <= byte_len - offset) && !(p_is_write && is_wp)`.
+    let match_is_hit = |cond_id: u32| -> Option<(u32, u32, u32, u32)> {
+        let top_and = get_def(cond_id, OP_LOGICAL_AND)?;
+        if top_and.len() != 4 {
+            return None;
+        }
+        let in_bounds_id = top_and[2];
+        let not_write_denied_id = top_and[3];
+
+        let and_ops = get_def(in_bounds_id, OP_LOGICAL_AND)?;
         if and_ops.len() != 4 {
             return None;
         }
@@ -1146,7 +1157,52 @@ pub(super) fn is_verified_va_translate_helper(
         if rsub_lhs != (len_lo, len_hi) || rsub_rhs != (off_lo, off_hi) {
             return None;
         }
-        Some((vec0_len, off_lo, off_hi))
+
+        // `not_write_denied = !(p_is_write && ((flags_lo & VA_ENTRY_FLAG_WRITE_PROTECTED) != 0))`
+        // where `flags_lo` is lane 2 of the SAME candidate entry's `vec1` load (`#1051`).
+        let not_ops = get_def(not_write_denied_id, OP_LOGICAL_NOT)?;
+        if not_ops.len() != 3 {
+            return None;
+        }
+        let denied_ops = get_def(not_ops[2], OP_LOGICAL_AND)?;
+        if denied_ops.len() != 4 {
+            return None;
+        }
+        let is_wp_id = if denied_ops[2] == p_is_write {
+            denied_ops[3]
+        } else if denied_ops[3] == p_is_write {
+            denied_ops[2]
+        } else {
+            return None;
+        };
+        let wp_ne = get_def(is_wp_id, OP_I_NOT_EQUAL)?;
+        if wp_ne.len() != 4 {
+            return None;
+        }
+        let wp_bits_id = if const_u32_val(wp_ne[3]) == Some(0) {
+            wp_ne[2]
+        } else if const_u32_val(wp_ne[2]) == Some(0) {
+            wp_ne[3]
+        } else {
+            return None;
+        };
+        let wp_and = get_def(wp_bits_id, OP_BITWISE_AND)?;
+        if wp_and.len() != 4 {
+            return None;
+        }
+        let wp_mask = VA_ENTRY_FLAG_WRITE_PROTECTED as u32;
+        let flags_lo_id = if const_u32_val(wp_and[3]) == Some(wp_mask) {
+            wp_and[2]
+        } else if const_u32_val(wp_and[2]) == Some(wp_mask) {
+            wp_and[3]
+        } else {
+            return None;
+        };
+        let vec1_flags = extract_table_vec1_lane(flags_lo_id, 2)?;
+        if table_vec0_loads.get(&vec0_len) != table_vec1_loads.get(&vec1_flags) {
+            return None;
+        }
+        Some((vec0_len, vec1_flags, off_lo, off_hi))
     };
 
     //    (c) `cand_bda = OpCompositeConstruct(OpSelect(is_hit, hit_lo, sent_lo),
@@ -1168,7 +1224,7 @@ pub(super) fn is_verified_va_translate_helper(
         if sel_lo.len() != 5 || sel_hi.len() != 5 || sel_lo[2] != sel_hi[2] {
             return false;
         }
-        let Some((vec0_id, off_lo, off_hi)) = match_is_hit(sel_lo[2]) else {
+        let Some((vec0_id, vec1_flags, off_lo, off_hi)) = match_is_hit(sel_lo[2]) else {
             return false;
         };
         if !is_sentinel_pair(sel_lo[4], sel_hi[4]) {
@@ -1184,6 +1240,7 @@ pub(super) fn is_verified_va_translate_helper(
             return false;
         };
         extract_table_vec1_lane(hit_lhs.1, 1) == Some(vec1)
+            && vec1 == vec1_flags
             && table_vec0_loads.get(&vec0_id) == table_vec1_loads.get(&vec1)
     };
 

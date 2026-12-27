@@ -9,8 +9,8 @@ use gantry_host_api::{BufferId, HostGpu};
 
 use super::{
     VA_ENTRY_FLAG_CHUNK_SPLIT, VA_ENTRY_FLAG_PLACED_CLAMPED, VA_ENTRY_FLAG_SPARSE_ALIAS,
-    VA_ENTRY_FLAG_UMA_SLAB, VA_TABLE_ENTRY_STRIDE_BYTES, VaTableEntry, sentinel_load_bda,
-    sentinel_store_bda,
+    VA_ENTRY_FLAG_UMA_SLAB, VA_ENTRY_FLAG_WRITE_PROTECTED, VA_TABLE_ENTRY_STRIDE_BYTES,
+    VaTableEntry, sentinel_load_bda, sentinel_store_bda,
 };
 use crate::cmdlist::uma::{
     BufferAddressRegistry, BufferAddressRegistryTelemetry, RawBackingEntry, RawPlacedExtent,
@@ -162,7 +162,8 @@ impl VaTableSnapshot {
     }
 
     /// Translate `guest_va` for a load or store of `access_bytes`, returning
-    /// `(resolved_host_bda, is_hit, probes)` with misses routed safely to the dedicated
+    /// `(resolved_host_bda, is_hit, probes)` with misses — and writes (`is_write == true`)
+    /// targeting a [`VA_ENTRY_FLAG_WRITE_PROTECTED`] entry — routed safely to the dedicated
     /// `zero_sentinel_bda` (loads) or `sink_sentinel_bda` (stores/atomics).
     #[must_use]
     pub fn lookup_or_sentinel(
@@ -175,9 +176,14 @@ impl VaTableSnapshot {
     ) -> (u64, bool, u32) {
         match self.lookup_guest_va(guest_va, access_bytes) {
             VaLookupResult::Hit {
-                host_bda, probes, ..
-            } => (host_bda, true, probes),
-            VaLookupResult::Miss { probes } => {
+                host_bda,
+                flags,
+                probes,
+                ..
+            } if !(is_write && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)) => {
+                (host_bda, true, probes)
+            }
+            VaLookupResult::Hit { probes, .. } | VaLookupResult::Miss { probes } => {
                 let bda = if is_write {
                     sentinel_store_bda(sink_sentinel_bda, guest_va)
                 } else {
@@ -537,11 +543,14 @@ pub fn build_va_table_snapshot_with_cap(
 /// (`#1015`) so VA-translated readers (including software BVH traversal) resolve shadowed slabs
 /// to their GPU-only shadow chunk BDA(s).
 ///
-/// When `exclude_unshadowed_uma_slabs` is `true` (`#1036`), any `is_uma_slab == true` entry
-/// lacking a matching `shadow_overrides` entry is omitted from the table (and cannot be resolved
-/// by sparse aliases), so VA-translated writes targeting unshadowed UMA slabs miss harmlessly
-/// into the dedicated GPU-only `sink_sentinel` while non-UMA device-local buffers and shadowed
-/// UMA slabs remain mapped.
+/// When `exclude_unshadowed_uma_slabs` is `true` (`#1036` / `#1051`), any `is_uma_slab == true`
+/// entry lacking a valid matching `shadow_overrides` entry is retained in the table with
+/// [`VA_ENTRY_FLAG_WRITE_PROTECTED`] set (inherited by sparse aliases, placed-extent clamping, and
+/// chunk splits): `F_va` allows `is_write == false` loads to read the live host slab (e.g. BVH
+/// builders reading vertices, transforms, and child BLAS bounds) while failing closed every
+/// `is_write == true` store or atomic into the dedicated GPU-only `sink_sentinel`. Non-UMA
+/// device-local buffers and shadowed UMA slabs keep [`VA_ENTRY_FLAG_WRITE_PROTECTED`] cleared so
+/// both reads and writes proceed normally.
 #[must_use]
 pub fn build_va_table_snapshot_with_overrides(
     registry: &BufferAddressRegistry,
@@ -626,11 +635,14 @@ pub fn build_va_table_snapshot_with_overrides(
             }
             continue;
         }
-        if exclude_unshadowed_uma_slabs && *is_uma_slab {
-            // Omit unshadowed host-imported UMA slabs so mutating VA-translated shaders miss
-            // harmlessly into GPU-only `sink_sentinel` instead of corrupting live guest memory.
-            continue;
-        }
+        let flags = if exclude_unshadowed_uma_slabs && *is_uma_slab {
+            // Keep unshadowed host-imported UMA slabs readable under `shadow_safe` VA translation
+            // while write-protecting them: `F_va` allows `is_write == false` loads and routes
+            // `is_write == true` stores/atomics fail-closed to GPU-only `sink_sentinel` (`#1051`).
+            flags | VA_ENTRY_FLAG_WRITE_PROTECTED
+        } else {
+            flags
+        };
         let resolved = *resolved_ids.entry(*id).or_insert_with(|| {
             let host_bda = host.buffer_address(*id).ok().filter(|&b| b != 0)?;
             let host_size = host

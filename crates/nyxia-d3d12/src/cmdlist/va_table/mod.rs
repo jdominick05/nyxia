@@ -91,6 +91,9 @@ pub const VA_ENTRY_FLAG_PLACED_CLAMPED: u64 = 1 << 1;
 pub const VA_ENTRY_FLAG_SPARSE_ALIAS: u64 = 1 << 2;
 /// Entry was split at a `host.features().max_buffer_bytes` host `VkBuffer` chunk boundary.
 pub const VA_ENTRY_FLAG_CHUNK_SPLIT: u64 = 1 << 3;
+/// Entry is read-only under `shadow_safe` VA translation: `is_write == false` reads resolve to
+/// `host_bda_start`, while `is_write == true` writes fail closed to `sink_sentinel`.
+pub const VA_ENTRY_FLAG_WRITE_PROTECTED: u64 = 1 << 4;
 
 /// Usable masked offset window of both OOB sentinel buffers (`64 KiB`).
 pub const VA_SENTINEL_WINDOW_BYTES: u64 = 64 * 1024;
@@ -267,4 +270,5 @@ const _: () = {
     assert!(VA_SENTINEL_OFFSET_MASK + 1 == VA_SENTINEL_WINDOW_BYTES);
     assert!(VA_SENTINEL_OFFSET_MASK_16 <= VA_SENTINEL_OFFSET_MASK);
     assert!(VA_SENTINEL_OFFSET_MASK_16.is_multiple_of(16));
+    assert!(VA_ENTRY_FLAG_WRITE_PROTECTED <= u32::MAX as u64);
 };
