@@ -1,22 +1,27 @@
 //! CPU-only MockHost unit tests for `#1083` (inline Xbox texture cache residency telemetry,
-//! `texture_addrs` miss breakdown, SRV-reuses-UAV dedup, bounded LRU eviction, view purging,
-//! `upload_tracker` unregistration, and timeline-gated deferred retirement).
+//! `texture_addrs` miss breakdown, SRV/UAV upload-tracking isolation, bounded LRU eviction,
+//! eviction-time view scrubbing, late-view scrubbing during reap, `upload_tracker` unregistration,
+//! and timeline-gated deferred retirement).
 
 use std::sync::{Arc, Mutex};
 
-use gantry_host_api::descriptor::Descriptor;
+use gantry_host_api::descriptor::{BufferView, Descriptor};
 use gantry_host_api::resource::{TextureDimension, TextureViewDimension};
 
 use super::super::resources::resolve_or_create_xbox_texture;
 use super::*;
 use crate::exports::GuestVirtualAllocation;
+use crate::heap::{CpuDescriptorSlot, new_test_heap_entry};
 use crate::queue::ScratchBufferReaper;
 use crate::types::{DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+type WriteDescriptorsHook = Box<dyn FnOnce(u32, &[Descriptor]) + Send>;
 
 struct DestroyTrackingHost {
     inner: MockHost,
     destroyed_textures: Mutex<Vec<TextureId>>,
     destroyed_views: Mutex<Vec<TextureViewId>>,
+    write_hook: Mutex<Option<WriteDescriptorsHook>>,
 }
 
 impl DestroyTrackingHost {
@@ -25,7 +30,12 @@ impl DestroyTrackingHost {
             inner: MockHost::new(),
             destroyed_textures: Mutex::new(Vec::new()),
             destroyed_views: Mutex::new(Vec::new()),
+            write_hook: Mutex::new(None),
         }
+    }
+
+    fn set_write_hook(&self, hook: WriteDescriptorsHook) {
+        *self.write_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
     }
 
     fn destroyed_textures(&self) -> Vec<TextureId> {
@@ -96,7 +106,16 @@ impl HostGpu for DestroyTrackingHost {
         first: u32,
         descriptors: &[Descriptor],
     ) -> GpuResult<()> {
-        self.inner.write_descriptors(heap, first, descriptors)
+        let res = self.inner.write_descriptors(heap, first, descriptors);
+        let hook = self
+            .write_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook(first, descriptors);
+        }
+        res
     }
 
     fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
@@ -535,13 +554,42 @@ fn deferred_retirement_respects_epoch_and_inflight_ticket_and_late_view() {
 }
 
 #[test]
-fn srv_reuses_uav_inline_texture_with_sampled_flag() {
+fn srv_and_uav_inline_textures_stay_distinct_for_upload_tracking() {
     let raw = Arc::new(DestroyTrackingHost::new());
     let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let buf1 = vec![0xAAu8; 4096];
+    let buf2 = vec![0xBBu8; 4096];
+    let addr1 = buf1.as_ptr() as usize;
+    let addr2 = buf2.as_ptr() as usize;
+    let va_query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        if addr >= addr1 && addr < addr1 + 4096 {
+            Some(GuestVirtualAllocation {
+                allocation_base: addr1,
+                allocation_size: 4096,
+                region_base: addr1,
+                region_size: 4096,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        } else if addr >= addr2 && addr < addr2 + 4096 {
+            Some(GuestVirtualAllocation {
+                allocation_base: addr2,
+                allocation_size: 4096,
+                region_base: addr2,
+                region_size: 4096,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        } else {
+            None
+        }
+    });
     let dev = create_device_with_callbacks_and_origin(
         host,
         None,
-        None,
+        Some(va_query),
         None,
         None,
         None,
@@ -549,49 +597,170 @@ fn srv_reuses_uav_inline_texture_with_sampled_flag() {
     );
 
     let desc = make_linear_rgba8_2d_desc(16, 16);
-    // UAV first -> creates texture with unordered_access = true AND sampled = true.
+    // UAV first -> GPU-writable, must NOT be registered as non-writable in UploadTracker.
     let (uav_entry, _, _) = resolve_or_create_xbox_texture(
         &dev.state,
         &desc,
-        0x33_0000,
+        addr1 as u64,
         DXGI_FORMAT_R8G8B8A8_UNORM,
         true,
     )
     .expect("uav create");
-    // SRV second -> must reuse the existing UAV texture without duplicating.
+    assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 0);
+    // SRV second at same VA/desc -> must NOT reuse the UAV entry, and MUST register in
+    // UploadTracker so linear CPU guest updates are never lost.
     let (srv_entry, _, _) = resolve_or_create_xbox_texture(
         &dev.state,
         &desc,
-        0x33_0000,
+        addr1 as u64,
         DXGI_FORMAT_R8G8B8A8_UNORM,
         false,
     )
-    .expect("srv reuse");
-    assert_eq!(srv_entry.texture_id, uav_entry.texture_id);
+    .expect("srv distinct");
+    assert_ne!(srv_entry.texture_id, uav_entry.texture_id);
+    assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 1);
 
-    // Reverse order (SRV first, then UAV) must create a distinct UAV-capable texture.
+    // Reverse order (SRV first, then UAV) also stays distinct and tracks only the SRV.
     let (srv_only, _, _) = resolve_or_create_xbox_texture(
         &dev.state,
         &desc,
-        0x44_0000,
+        addr2 as u64,
         DXGI_FORMAT_R8G8B8A8_UNORM,
         false,
     )
     .expect("srv only");
+    assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 2);
     let (uav_separate, _, _) = resolve_or_create_xbox_texture(
         &dev.state,
         &desc,
-        0x44_0000,
+        addr2 as u64,
         DXGI_FORMAT_R8G8B8A8_UNORM,
         true,
     )
     .expect("uav separate");
     assert_ne!(srv_only.texture_id, uav_separate.texture_id);
+    assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 2);
+
+    // Repeating exact SRV key hits cache.
+    let (srv_hit, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        addr1 as u64,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("srv hit");
+    assert_eq!(srv_hit.texture_id, srv_entry.texture_id);
 
     let snap = dev.state.inline_texture_residency_snapshot();
-    assert_eq!(snap.created, 3);
+    assert_eq!(snap.created, 4);
     assert_eq!(snap.cache_hits, 1);
-    assert_eq!(snap.cache_misses, 3);
+    assert_eq!(snap.cache_misses, 4);
+}
+
+#[test]
+fn eviction_scrubs_before_arm_and_late_view_during_reap_is_scrubbed() {
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    dev.state.set_inline_texture_limits(0, 1);
+
+    let heap = new_test_heap_entry(&host, 4);
+    let _heap_id = dev
+        .state
+        .descriptors
+        .insert(Arc::clone(&heap))
+        .expect("insert test heap");
+    let null_slot = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0, 0)));
+
+    let desc = make_linear_rgba8_2d_desc(16, 16);
+    let (e1, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        0x81_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e1");
+    let v1 = make_view_for_tex(&*host, e1.texture_id);
+    heap.slots.write().unwrap_or_else(|p| p.into_inner())[0] =
+        CpuDescriptorSlot::Shader(Descriptor::Texture(v1));
+    dev.state
+        .xbox_inline_textures
+        .register_view(e1.texture_id, v1);
+
+    // Pin recording epoch so e1 stays retired/pending and cannot be destroyed at eviction time.
+    let epoch = dev.state.device_timeline.pin_recording_epoch();
+    let (_e2, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        0x82_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e2");
+
+    // Eviction MUST have scrubbed v1 from DescriptorRegistry BEFORE arming while e1/v1 remain
+    // alive for any already-open command list covered by the pinned epoch.
+    assert_eq!(
+        heap.slots.read().unwrap_or_else(|p| p.into_inner())[0],
+        null_slot
+    );
+    assert_eq!(dev.state.xbox_inline_textures.pending_retire_count(), 1);
+    assert!(!raw.destroyed_views().contains(&v1));
+    assert!(!raw.destroyed_textures().contains(&e1.texture_id));
+
+    // Attach a post-eviction view v_pre_reap in slot 1, and prepare v_during_reap in slot 2 to be
+    // registered mid-reap while `reaping == true` and `inner` is NOT held during scrubbing.
+    let v_pre_reap = make_view_for_tex(&*host, e1.texture_id);
+    heap.slots.write().unwrap_or_else(|p| p.into_inner())[1] =
+        CpuDescriptorSlot::Shader(Descriptor::Texture(v_pre_reap));
+    dev.state
+        .xbox_inline_textures
+        .register_view(e1.texture_id, v_pre_reap);
+
+    let v_during_reap = make_view_for_tex(&*host, e1.texture_id);
+    heap.slots.write().unwrap_or_else(|p| p.into_inner())[2] =
+        CpuDescriptorSlot::Shader(Descriptor::Texture(v_during_reap));
+    let cache_for_hook = Arc::clone(&dev.state.xbox_inline_textures);
+    let e1_id = e1.texture_id;
+    raw.set_write_hook(Box::new(move |first, _descs| {
+        assert_eq!(first, 1, "reap scrub pass should hit slot 1 first");
+        cache_for_hook.register_view(e1_id, v_during_reap);
+    }));
+
+    // Release epoch and reap: v_pre_reap is scrubbed first, triggering v_during_reap registration
+    // while `e1` is still in `pending_retired` (`reaping = true`). Reap MUST re-scrub slot 2 and
+    // destroy all three views plus e1 without leaking v_during_reap into `unindexed_views`.
+    dev.state.device_timeline.release_recording_epoch(epoch);
+    assert_eq!(dev.state.reap_retired_inline_textures(), 1);
+    assert_eq!(
+        heap.slots.read().unwrap_or_else(|p| p.into_inner())[1],
+        null_slot
+    );
+    assert_eq!(
+        heap.slots.read().unwrap_or_else(|p| p.into_inner())[2],
+        null_slot
+    );
+    assert!(raw.destroyed_views().contains(&v1));
+    assert!(raw.destroyed_views().contains(&v_pre_reap));
+    assert!(raw.destroyed_views().contains(&v_during_reap));
+    assert!(raw.destroyed_textures().contains(&e1.texture_id));
+    assert_eq!(dev.state.xbox_inline_textures.unindexed_view_count(), 0);
+    assert_eq!(dev.state.xbox_inline_textures.pending_retire_count(), 0);
+
+    let snap = dev.state.inline_texture_residency_snapshot();
+    assert_eq!(snap.views_purged_count, 3);
+    assert_eq!(snap.views_live_count, 0);
+    assert_eq!(snap.retired_destroyed_count, 1);
 }
 
 #[test]

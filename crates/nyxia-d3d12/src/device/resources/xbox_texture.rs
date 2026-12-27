@@ -75,7 +75,6 @@ struct InlineTextureCacheEntry {
     entry: TextureVaEntry,
     backing: Option<Arc<XboxTextureGuestBacking>>,
     estimated_bytes: u64,
-    sampled: bool,
     last_used_tick: u64,
     cached_views: Vec<TextureViewId>,
 }
@@ -89,6 +88,7 @@ struct PendingRetiredInlineTexture {
     retire_epoch: u64,
     tickets: TimelineTicketSnapshot,
     armed: bool,
+    reaping: bool,
 }
 
 pub(crate) struct EvictedInlineVictim {
@@ -261,8 +261,17 @@ impl InlineTextureCache {
             .map_or(0, |entry| entry.cached_views.len())
     }
 
-    /// Look up `key`, or (when `!key.unordered_access`) safely reuse an existing UAV-capable
-    /// entry for the exact same descriptor with `sampled == true`. Promotes the hit in LRU order.
+    #[cfg(test)]
+    pub(crate) fn unindexed_view_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unindexed_views
+            .len()
+    }
+
+    /// Look up `key` by exact match (keeping `unordered_access` distinct so SRV upload-tracking
+    /// and GPU-writable UAV semantics never conflate). Promotes the hit in LRU order.
     fn lookup_and_touch(
         &self,
         key: &InlineTextureKey,
@@ -271,29 +280,20 @@ impl InlineTextureCache {
         if inner.entries.contains_key(key) {
             return inner.touch(*key);
         }
-        if !key.unordered_access {
-            let uav_key = InlineTextureKey {
-                unordered_access: true,
-                ..*key
-            };
-            if inner.entries.get(&uav_key).is_some_and(|e| e.sampled) {
-                return inner.touch(uav_key);
-            }
-        }
         None
     }
 
     /// Insert a newly created inline texture into the cache (or return the winning entry if a
-    /// concurrent thread inserted the same key first) and move any LRU victims beyond configured
-    /// caps into `pending_retired` (unarmed until the caller unregisters upload tracking and
-    /// snapshots the device timeline outside `inner`).
+    /// concurrent thread inserted the exact same key first) and move any LRU victims beyond
+    /// configured caps into `pending_retired` (unarmed until the caller unregisters upload
+    /// tracking, scrubs views from `DescriptorRegistry`, and snapshots the device timeline
+    /// outside `inner`).
     fn insert_and_evict(
         &self,
         key: InlineTextureKey,
         entry: TextureVaEntry,
         backing: Option<Arc<XboxTextureGuestBacking>>,
         estimated_bytes: u64,
-        sampled: bool,
     ) -> (
         Option<(TextureVaEntry, Option<Arc<XboxTextureGuestBacking>>)>,
         Vec<EvictedInlineVictim>,
@@ -304,16 +304,6 @@ impl InlineTextureCache {
         if inner.entries.contains_key(&key) {
             let existing = inner.touch(key);
             return (existing, Vec::new());
-        }
-        if !key.unordered_access {
-            let uav_key = InlineTextureKey {
-                unordered_access: true,
-                ..key
-            };
-            if inner.entries.get(&uav_key).is_some_and(|e| e.sampled) {
-                let existing = inner.touch(uav_key);
-                return (existing, Vec::new());
-            }
         }
         let tick = inner.next_tick;
         inner.next_tick = inner.next_tick.saturating_add(1);
@@ -326,7 +316,6 @@ impl InlineTextureCache {
                 entry,
                 backing,
                 estimated_bytes,
-                sampled,
                 last_used_tick: tick,
                 cached_views: Vec::new(),
             },
@@ -363,6 +352,7 @@ impl InlineTextureCache {
                 retire_epoch: u64::MAX,
                 tickets: Vec::new(),
                 armed: false,
+                reaping: false,
             });
             self.telemetry
                 .record_evicted(victim.estimated_bytes, purged_views);
@@ -372,6 +362,42 @@ impl InlineTextureCache {
             });
         }
         (None, victims)
+    }
+
+    /// Scrub every view attached to the given pending `retire_ids` from `DescriptorRegistry`
+    /// strictly outside `inner`, looping until no newly registered views remain unscrubbed.
+    fn scrub_retired_views_until_clean(&self, host: &dyn HostGpu, retire_ids: &[u64]) {
+        if retire_ids.is_empty() {
+            return;
+        }
+        let Some(descriptors) = self.descriptors.upgrade() else {
+            return;
+        };
+        let mut scrubbed_views = HashSet::new();
+        loop {
+            let to_scrub: HashSet<TextureViewId> = {
+                let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if inner.closed || inner.quiesce_failed {
+                    return;
+                }
+                let mut unscrubbed = HashSet::new();
+                for pending in &inner.pending_retired {
+                    if retire_ids.contains(&pending.retire_id) {
+                        for &view_id in &pending.view_ids {
+                            if !scrubbed_views.contains(&view_id) {
+                                unscrubbed.insert(view_id);
+                            }
+                        }
+                    }
+                }
+                unscrubbed
+            };
+            if to_scrub.is_empty() {
+                return;
+            }
+            let _ = descriptors.scrub_texture_views(host, &to_scrub);
+            scrubbed_views.extend(to_scrub);
+        }
     }
 
     fn arm_retired(&self, retire_ids: &[u64], retire_epoch: u64, tickets: &TimelineTicketSnapshot) {
@@ -390,9 +416,10 @@ impl InlineTextureCache {
 
     /// Associate a newly created inline [`TextureViewId`] with its owning inline [`TextureId`].
     ///
-    /// If the owning texture was concurrently evicted into `pending_retired` (whether armed or
-    /// unarmed), the view attaches directly to that pending entry so it is scrubbed and destroyed
-    /// with the texture only after the timeline completes.
+    /// If the owning texture was concurrently evicted into `pending_retired` (whether armed,
+    /// unarmed, or actively reaping during view scrubbing), the view attaches directly to that
+    /// pending entry so it is scrubbed and destroyed with the texture only after the timeline
+    /// completes.
     pub(crate) fn register_view(&self, texture_id: TextureId, view_id: TextureViewId) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.closed || inner.quiesce_failed {
@@ -422,53 +449,75 @@ impl InlineTextureCache {
 
     /// Non-blockingly scrub and destroy any armed retired inline textures whose recording epoch
     /// and submission tickets have completed. Never calls `wait_idle()` or `wait_fence()`.
+    ///
+    /// Preserves `inner`'s lock-ordering invariant: `DeviceTimeline` polling,
+    /// `DescriptorRegistry::scrub_texture_views`, and `HostGpu` destruction all run strictly
+    /// outside `inner`. Entries stay in `pending_retired` marked `reaping = true` until view
+    /// scrubbing finishes and no unscrubbed late views remain, preventing concurrent
+    /// `register_view` calls from escaping into `unindexed_views`.
     pub(crate) fn reap_completed(&self, host: &dyn HostGpu) -> usize {
         let Ok(_drain_guard) = self.drain_lock.try_lock() else {
             return 0;
         };
-        let (ready, failed_entries) = {
-            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let candidates: Vec<(u64, u64, TimelineTicketSnapshot)> = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.quiesce_failed || inner.closed || inner.pending_retired.is_empty() {
                 return 0;
             }
-            let mut ready = Vec::new();
-            let mut failed = Vec::new();
-            let mut i = 0;
-            while i < inner.pending_retired.len() {
-                if !inner.pending_retired[i].armed {
-                    i += 1;
-                    continue;
+            inner
+                .pending_retired
+                .iter()
+                .filter(|p| p.armed && !p.reaping)
+                .map(|p| (p.retire_id, p.retire_epoch, p.tickets.clone()))
+                .collect()
+        };
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut ready_ids = HashSet::new();
+        let mut timeline_failed = false;
+        for (retire_id, retire_epoch, tickets) in candidates {
+            let tickets_res = self.timeline.tickets_completed(&tickets);
+            let completed_res = match tickets_res {
+                Ok(true) => self.timeline.epoch_completed(retire_epoch),
+                other => other,
+            };
+            match completed_res {
+                Ok(true) => {
+                    ready_ids.insert(retire_id);
                 }
-                let tickets_res = self
-                    .timeline
-                    .tickets_completed(&inner.pending_retired[i].tickets);
-                let completed_res = match tickets_res {
-                    Ok(true) => self
-                        .timeline
-                        .epoch_completed(inner.pending_retired[i].retire_epoch),
-                    other => other,
-                };
-                match completed_res {
-                    Ok(true) => {
-                        let entry = inner.pending_retired.swap_remove(i);
-                        ready.push(entry);
-                    }
-                    Ok(false) => {
-                        i += 1;
-                    }
-                    Err(()) => {
-                        inner.quiesce_failed = true;
-                        failed = std::mem::take(&mut inner.pending_retired);
-                        break;
-                    }
+                Ok(false) => {}
+                Err(()) => {
+                    timeline_failed = true;
+                    break;
                 }
             }
-            (ready, failed)
+        }
+        let (reaping_ids, failed_entries) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.quiesce_failed || inner.closed {
+                return 0;
+            }
+            if timeline_failed {
+                inner.quiesce_failed = true;
+                (HashSet::new(), std::mem::take(&mut inner.pending_retired))
+            } else if ready_ids.is_empty() {
+                return 0;
+            } else {
+                let mut reaping_ids = HashSet::new();
+                for pending in &mut inner.pending_retired {
+                    if pending.armed && !pending.reaping && ready_ids.contains(&pending.retire_id) {
+                        pending.reaping = true;
+                        reaping_ids.insert(pending.retire_id);
+                    }
+                }
+                (reaping_ids, Vec::new())
+            }
         };
         if !failed_entries.is_empty() {
             let mut failed_count = 0u64;
             let mut failed_bytes = 0u64;
-            for entry in ready.into_iter().chain(failed_entries) {
+            for entry in failed_entries {
                 failed_count = failed_count.saturating_add(1);
                 failed_bytes = failed_bytes.saturating_add(entry.estimated_bytes);
                 if let Some(backing) = entry.backing.as_ref() {
@@ -479,17 +528,56 @@ impl InlineTextureCache {
                 .record_retired_failed_closed(failed_count, failed_bytes);
             return 0;
         }
-        if ready.is_empty() {
+        if reaping_ids.is_empty() {
             return 0;
         }
-        let mut dead_views = HashSet::new();
-        for entry in &ready {
-            dead_views.extend(entry.view_ids.iter().copied());
-        }
-        if !dead_views.is_empty()
-            && let Some(descriptors) = self.descriptors.upgrade()
-        {
-            let _ = descriptors.scrub_texture_views(host, &dead_views);
+        let mut scrubbed_views = HashSet::new();
+        let descriptors = self.descriptors.upgrade();
+        let ready: Vec<PendingRetiredInlineTexture> = loop {
+            let (to_scrub, extracted) = {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if inner.quiesce_failed || inner.closed {
+                    return 0;
+                }
+                let mut unscrubbed = HashSet::new();
+                if descriptors.is_some() {
+                    for pending in &inner.pending_retired {
+                        if pending.reaping && reaping_ids.contains(&pending.retire_id) {
+                            for &view_id in &pending.view_ids {
+                                if !scrubbed_views.contains(&view_id) {
+                                    unscrubbed.insert(view_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !unscrubbed.is_empty() {
+                    (unscrubbed, None)
+                } else {
+                    let mut extracted = Vec::new();
+                    let mut i = 0;
+                    while i < inner.pending_retired.len() {
+                        if inner.pending_retired[i].reaping
+                            && reaping_ids.contains(&inner.pending_retired[i].retire_id)
+                        {
+                            extracted.push(inner.pending_retired.swap_remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    (HashSet::new(), Some(extracted))
+                }
+            };
+            if let Some(extracted) = extracted {
+                break extracted;
+            }
+            if let Some(ref registry) = descriptors {
+                let _ = registry.scrub_texture_views(host, &to_scrub);
+            }
+            scrubbed_views.extend(to_scrub);
+        };
+        if ready.is_empty() {
+            return 0;
         }
         let mut destroyed_count = 0u64;
         let mut destroyed_bytes = 0u64;
@@ -775,13 +863,10 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
             .with_memory_pinner(state.memory_pinner.clone()),
         )
     });
-    let (existing, victims) = state.xbox_inline_textures.insert_and_evict(
-        key,
-        entry,
-        backing.clone(),
-        estimated_bytes,
-        tex_desc.usage.sampled,
-    );
+    let (existing, victims) =
+        state
+            .xbox_inline_textures
+            .insert_and_evict(key, entry, backing.clone(), estimated_bytes);
     if let Some((winner, winner_backing)) = existing {
         // Unexposed losing handle: destroy immediately outside all locks.
         state.host.destroy_texture(tex_id);
@@ -800,6 +885,13 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
                 state.upload_tracker.unregister_inline_xbox_texture(b);
             }
         }
+        // Scrub evicted views from `DescriptorRegistry` strictly BEFORE snapshotting
+        // `(retire_epoch, tickets)` so no command list recorded after the scrub can bind or copy
+        // an evicted view handle, and every command list recorded before it is covered by the
+        // snapshot.
+        state
+            .xbox_inline_textures
+            .scrub_retired_views_until_clean(&*state.host, &retire_ids);
         // Strict `DeviceTimeline` invariant: read `current_epoch()` BEFORE `snapshot_tickets()`
         // so any active recording command list is tracked in either `active` or `in_flight`.
         let retire_epoch = state.device_timeline.current_epoch();
