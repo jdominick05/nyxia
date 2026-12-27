@@ -159,7 +159,16 @@ pub(super) struct DescriptorTokenTable {
     view_to_tokens: HashMap<TextureViewId, Vec<u32>>,
 }
 
-fn descriptor_texture_view_id(desc: Descriptor) -> Option<TextureViewId> {
+/// Sentinel stored in `HeapEntry::last_synced` for a slot whose texture view was retired at
+/// eviction time so post-eviction `sync_heap_range` cannot take either the `w1 == prev` fast path
+/// (when the old invalidated token remains in guest memory) or the `w0 != MAGIC && prev == 0` skip
+/// path (when guest memory is zeroed before reap).
+///
+/// Valid Xbox tokens encode `token_id in 1..=MAX_XBOX_DESC_TOKENS` and `generation in 1..u32::MAX`,
+/// so `packed_w1` can never equal `u64::MAX`.
+pub(super) const RETIRED_LAST_SYNCED_SENTINEL: u64 = u64::MAX;
+
+pub(crate) fn descriptor_texture_view_id(desc: Descriptor) -> Option<TextureViewId> {
     match desc {
         Descriptor::Texture(view) | Descriptor::StorageTexture(view) => Some(view),
         _ => None,
@@ -227,6 +236,13 @@ impl DescriptorTokenTable {
         Some(*rec)
     }
 
+    fn is_invalidated_token(&self, token_id: u32, generation: u32) -> bool {
+        if generation != self.generation || token_id == 0 {
+            return false;
+        }
+        matches!(self.records.get((token_id - 1) as usize), Some(None))
+    }
+
     fn invalidate_texture_views(&mut self, dead_views: &HashSet<TextureViewId>) -> usize {
         if dead_views.is_empty() || self.view_to_tokens.is_empty() {
             return 0;
@@ -288,13 +304,18 @@ pub struct ResolvedCpuDescriptor {
 /// Device-owned registry mapping numeric heap IDs to [`HeapEntry`] records and owning the
 /// Xbox-origin immutable CPU descriptor token table.
 ///
-/// Lock ordering: `scrub_gate` -> `heaps` -> `all_cbv_srv_uav_heaps` (leaf) / `tokens` ->
-/// per-heap `slots` -> `uav_subresources` / `last_synced`.
+/// Lock ordering: `scrub_gate` -> `heaps` -> `all_cbv_srv_uav_heaps` (leaf) /
+/// `retired_texture_views` -> `tokens` -> per-heap `slots` -> `texture_view_slots` /
+/// `uav_subresources` / `last_synced`.
 pub struct DescriptorRegistry {
     pub(super) next_id: AtomicU32,
     scrub_gate: RwLock<()>,
     pub(super) heaps: RwLock<HashMap<u32, Arc<HeapEntry>>>,
     pub(super) all_cbv_srv_uav_heaps: Mutex<Vec<Weak<HeapEntry>>>,
+    /// Texture views evicted/retired and awaiting reap-time host destruction (`#1089`).
+    /// Prevents post-eviction `CopyDescriptors`, `sync_heap_range`, token interning, and late
+    /// descriptor writes from resurrecting retired views before `destroy_texture_view` completes.
+    retired_texture_views: RwLock<HashSet<TextureViewId>>,
     pub(super) tokens: RwLock<DescriptorTokenTable>,
     placed_range_query: RwLock<Option<VirtualAllocationQueryCallback>>,
     memory_pinner: RwLock<Option<Arc<dyn GuestMemoryPinner>>>,
@@ -328,7 +349,7 @@ struct ClearedTokenCandidate {
     prev_w1: u64,
 }
 
-fn null_descriptor_for_heap(heap_type: u32) -> Option<Descriptor> {
+pub(crate) fn null_descriptor_for_heap(heap_type: u32) -> Option<Descriptor> {
     match heap_type {
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => Some(Descriptor::Buffer(BufferView::raw(0, 0))),
         D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => Some(Descriptor::Sampler(SamplerDesc::default())),
@@ -344,10 +365,72 @@ impl DescriptorRegistry {
             scrub_gate: RwLock::new(()),
             heaps: RwLock::new(HashMap::new()),
             all_cbv_srv_uav_heaps: Mutex::new(Vec::new()),
+            retired_texture_views: RwLock::new(HashSet::new()),
             tokens: RwLock::new(DescriptorTokenTable::new()),
             placed_range_query: RwLock::new(None),
             memory_pinner: RwLock::new(None),
         }
+    }
+
+    /// Return `true` if `view` has been retired pending deferred destruction (`#1089`).
+    #[inline]
+    pub(crate) fn is_texture_view_retired(&self, view: TextureViewId) -> bool {
+        self.retired_texture_views
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&view)
+    }
+
+    /// Remove destroyed [`TextureViewId`] handles from `retired_texture_views` after
+    /// [`HostGpu::destroy_texture_view`] completes so the set stays bounded (`#1089`).
+    pub(crate) fn clear_retired_texture_views(
+        &self,
+        views: impl IntoIterator<Item = TextureViewId>,
+    ) {
+        let mut iter = views.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let mut retired = self
+            .retired_texture_views
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        for view in iter {
+            retired.remove(&view);
+        }
+    }
+
+    /// Inspect a `CopyDescriptors` source snapshot once under `retired_texture_views.read()`.
+    ///
+    /// Returns `None` on the common fast path when no snapshot slot references a retired view;
+    /// otherwise returns a per-slot mask marking retired entries so callers write `null_desc`
+    /// without calling `host.copy_descriptors` or re-interning a token (`#1089`).
+    pub(crate) fn filter_retired_slots(&self, snapshot: &[CpuDescriptorSlot]) -> Option<Vec<bool>> {
+        let retired = self
+            .retired_texture_views
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        if retired.is_empty() {
+            return None;
+        }
+        let mut mask: Option<Vec<bool>> = None;
+        for (i, &slot) in snapshot.iter().enumerate() {
+            if let Some(view) = slot_texture_view_id(slot)
+                && retired.contains(&view)
+            {
+                let vec = mask.get_or_insert_with(|| vec![false; snapshot.len()]);
+                vec[i] = true;
+            }
+        }
+        mask
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retired_texture_view_count(&self) -> usize {
+        self.retired_texture_views
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     /// Acquire the shared read side of the outermost descriptor scrub gate so descriptor writes,
@@ -389,6 +472,8 @@ impl DescriptorRegistry {
     }
 
     /// Intern an immutable Xbox CPU descriptor token carrying optional sparse [`BufferViewMeta`].
+    ///
+    /// Refuses to intern tokens for any [`TextureViewId`] currently marked retired (`#1089`).
     pub(crate) fn intern_xbox_token_with_meta(
         &self,
         heap_type: u32,
@@ -396,6 +481,19 @@ impl DescriptorRegistry {
         uav_subresource: Option<UavTextureSubresource>,
         buffer_view_meta: Option<BufferViewMeta>,
     ) -> Option<[u64; 4]> {
+        // Preserve strict lock order: `retired_texture_views` -> `tokens`.
+        let retired_guard = descriptor_texture_view_id(desc).map(|view| {
+            let guard = self
+                .retired_texture_views
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (view, guard)
+        });
+        if let Some((view, ref retired)) = retired_guard
+            && retired.contains(&view)
+        {
+            return None;
+        }
         let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
         let (token_id, generation) =
             table.intern(heap_type, desc, uav_subresource, buffer_view_meta)?;
@@ -766,21 +864,40 @@ impl DescriptorRegistry {
         {
             let _scrub_guard = self.lock_scrub_read();
             let resolved: Vec<ResolvedMirrorEntry> = {
+                // Preserve strict lock order: `retired_texture_views` -> `tokens`.
+                let retired = self
+                    .retired_texture_views
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
                 let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
-                changed
-                    .into_iter()
-                    .filter_map(|c| {
-                        let rec = table.resolve(c.token_id, c.generation, entry.desc.ty)?;
-                        Some(ResolvedMirrorEntry {
+                let mut out = Vec::new();
+                for c in changed {
+                    if let Some(rec) = table.resolve(c.token_id, c.generation, entry.desc.ty) {
+                        let is_retired = descriptor_texture_view_id(rec.desc)
+                            .is_some_and(|v| retired.contains(&v));
+                        if is_retired {
+                            cleared.push(ClearedTokenCandidate {
+                                slot: c.slot,
+                                prev_w1: c.prev_w1,
+                            });
+                        } else {
+                            out.push(ResolvedMirrorEntry {
+                                slot: c.slot,
+                                prev_w1: c.prev_w1,
+                                packed_w1: c.packed_w1,
+                                desc: rec.desc,
+                                uav_subresource: rec.uav_subresource,
+                                buffer_view_meta: rec.buffer_view_meta,
+                            });
+                        }
+                    } else if table.is_invalidated_token(c.token_id, c.generation) {
+                        cleared.push(ClearedTokenCandidate {
                             slot: c.slot,
                             prev_w1: c.prev_w1,
-                            packed_w1: c.packed_w1,
-                            desc: rec.desc,
-                            uav_subresource: rec.uav_subresource,
-                            buffer_view_meta: rec.buffer_view_meta,
-                        })
-                    })
-                    .collect()
+                        });
+                    }
+                }
+                out
             };
             if resolved.is_empty() && cleared.is_empty() {
                 return;
@@ -892,6 +1009,12 @@ impl DescriptorRegistry {
                 }
             }
             for item in &cleared {
+                let already_clear = slots.get(item.slot as usize).is_none_or(|s| {
+                    matches!(s, CpuDescriptorSlot::Empty)
+                        || (*s == CpuDescriptorSlot::Shader(null_desc)
+                            && entry.get_uav_subresource(item.slot).is_none()
+                            && entry.get_buffer_view_meta(item.slot).is_none())
+                });
                 if uses_last_synced {
                     let cur = entry
                         .last_synced
@@ -903,15 +1026,14 @@ impl DescriptorRegistry {
                     if cur != item.prev_w1 {
                         continue;
                     }
-                } else {
-                    let already_clear = slots.get(item.slot as usize).is_none_or(|s| {
-                        matches!(s, CpuDescriptorSlot::Empty)
-                            || (*s == CpuDescriptorSlot::Shader(null_desc)
-                                && entry.get_uav_subresource(item.slot).is_none())
-                    });
                     if already_clear {
+                        if item.prev_w1 != 0 {
+                            entry.set_last_synced_word(item.slot, 0);
+                        }
                         continue;
                     }
+                } else if already_clear {
+                    continue;
                 }
                 if host
                     .write_descriptors(host_heap, item.slot, &[null_desc])
@@ -1003,13 +1125,48 @@ impl DescriptorRegistry {
             .is_some()
     }
 
-    /// Invalidate Xbox CPU descriptor tokens referencing any [`TextureViewId`] in `dead_views`
-    /// without mutating live shader-visible host descriptor heaps (`#1087`).
+    /// Snapshot all live and detached `CBV_SRV_UAV` heaps while pruning expired weak references.
     ///
-    /// Acquires `scrub_gate` write lock strictly around the O(dead_views + matching_tokens) CPU
-    /// token-table update so concurrent [`Self::sync_heap_range`] or descriptor writes/copies are
-    /// serialized with the caller's retirement snapshot, while zero `host.write_descriptors` calls
-    /// execute on live GPU heaps.
+    /// Caller holds `scrub_gate` write lock; preserves lock order `heaps` (read+drop) ->
+    /// `all_cbv_srv_uav_heaps` (lock+drop).
+    fn snapshot_cbv_srv_uav_heaps(&self) -> Vec<Arc<HeapEntry>> {
+        let mut seen_ptrs = HashSet::new();
+        let mut snapshot: Vec<Arc<HeapEntry>> = {
+            let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
+            heaps
+                .values()
+                .filter(|entry| entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                .map(|entry| {
+                    seen_ptrs.insert(Arc::as_ptr(entry) as usize);
+                    Arc::clone(entry)
+                })
+                .collect()
+        };
+        let mut all_heaps = self
+            .all_cbv_srv_uav_heaps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        all_heaps.retain(|weak| {
+            let Some(entry) = weak.upgrade() else {
+                return false;
+            };
+            if seen_ptrs.insert(Arc::as_ptr(&entry) as usize) {
+                snapshot.push(entry);
+            }
+            true
+        });
+        snapshot
+    }
+
+    /// Mark every [`TextureViewId`] in `dead_views` retired, invalidate their Xbox CPU descriptor
+    /// tokens, and poison affected `last_synced` entries without mutating live shader-visible host
+    /// descriptor heaps (`#1087`, `#1089`).
+    ///
+    /// Preserves strict lock ordering (`scrub_gate` write -> `heaps` snapshot+drop ->
+    /// `all_cbv_srv_uav_heaps` upgrade+prune+drop -> `retired_texture_views` write+drop ->
+    /// `tokens` write+drop -> per-heap `slots` read -> `texture_view_slots` read -> `last_synced`)
+    /// with zero `host.write_descriptors` calls. `slots` and `texture_view_slots` stay intact so
+    /// [`Self::scrub_texture_views`] still scrubs every host slot at reap time.
     pub(crate) fn invalidate_texture_view_tokens(
         &self,
         dead_views: &HashSet<TextureViewId>,
@@ -1018,8 +1175,57 @@ impl DescriptorRegistry {
             return 0;
         }
         let _scrub_guard = self.scrub_gate.write().unwrap_or_else(|p| p.into_inner());
-        let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
-        table.invalidate_texture_views(dead_views)
+        let snapshot = self.snapshot_cbv_srv_uav_heaps();
+        {
+            let mut retired = self
+                .retired_texture_views
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            retired.extend(dead_views.iter().copied());
+        }
+        let invalidated = {
+            let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
+            table.invalidate_texture_views(dead_views)
+        };
+        for entry in snapshot {
+            let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
+            let mut matching: Vec<u32> = Vec::new();
+            {
+                let index = entry
+                    .texture_view_slots
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                if index.is_empty() {
+                    continue;
+                }
+                for view in dead_views {
+                    if let Some(slot_set) = index.get(view) {
+                        matching.extend(slot_set);
+                    }
+                }
+            }
+            if matching.is_empty() {
+                continue;
+            }
+            matching.retain(|&s| {
+                slots
+                    .get(s as usize)
+                    .and_then(|slot| slot_texture_view_id(*slot))
+                    .is_some_and(|view| dead_views.contains(&view))
+            });
+            if matching.is_empty() {
+                continue;
+            }
+            let mut last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+            if !last_synced.is_empty() {
+                for s in matching {
+                    if let Some(word) = last_synced.get_mut(s as usize) {
+                        *word = RETIRED_LAST_SYNCED_SENTINEL;
+                    }
+                }
+            }
+        }
+        invalidated
     }
 
     /// Scrub every live `CBV_SRV_UAV` descriptor slot (including heaps detached from `heaps`
@@ -1045,33 +1251,7 @@ impl DescriptorRegistry {
             return 0;
         }
         let _scrub_guard = self.scrub_gate.write().unwrap_or_else(|p| p.into_inner());
-        let mut seen_ptrs = HashSet::new();
-        let mut snapshot: Vec<Arc<HeapEntry>> = {
-            let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
-            heaps
-                .values()
-                .filter(|entry| entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                .map(|entry| {
-                    seen_ptrs.insert(Arc::as_ptr(entry) as usize);
-                    Arc::clone(entry)
-                })
-                .collect()
-        };
-        {
-            let mut all_heaps = self
-                .all_cbv_srv_uav_heaps
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            all_heaps.retain(|weak| {
-                let Some(entry) = weak.upgrade() else {
-                    return false;
-                };
-                if seen_ptrs.insert(Arc::as_ptr(&entry) as usize) {
-                    snapshot.push(entry);
-                }
-                true
-            });
-        }
+        let snapshot = self.snapshot_cbv_srv_uav_heaps();
         {
             let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
             table.invalidate_texture_views(dead_views);

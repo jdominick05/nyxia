@@ -620,6 +620,10 @@ impl Drop for DeviceState {
                         retired_failed_bytes = retired_failed_bytes.saturating_add(estimated_bytes);
                     }
                 }
+                if !dead_inline_views.is_empty() {
+                    self.descriptors
+                        .clear_retired_texture_views(dead_inline_views);
+                }
                 self.xbox_inline_textures.record_drop_retired_destroyed(
                     retired_destroyed_count,
                     retired_destroyed_bytes,

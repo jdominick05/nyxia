@@ -607,9 +607,11 @@ impl InlineTextureCache {
         let mut destroyed_bytes = 0u64;
         let mut failed_count = 0u64;
         let mut failed_bytes = 0u64;
+        let mut destroyed_views = Vec::new();
         for entry in ready {
             for view_id in entry.view_ids {
                 host.destroy_texture_view(view_id);
+                destroyed_views.push(view_id);
             }
             let can_destroy = entry
                 .backing
@@ -623,6 +625,9 @@ impl InlineTextureCache {
                 failed_count = failed_count.saturating_add(1);
                 failed_bytes = failed_bytes.saturating_add(entry.estimated_bytes);
             }
+        }
+        if let Some(ref registry) = descriptors {
+            registry.clear_retired_texture_views(destroyed_views);
         }
         if destroyed_count > 0 {
             self.telemetry
