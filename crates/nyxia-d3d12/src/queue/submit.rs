@@ -436,22 +436,13 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             let sa_has_any = sa.has_any();
             let mut collected: Vec<Arc<crate::heap::HeapEntry>> = Vec::new();
             let mut any_patched = false;
-            if sa_has_any
-                || validated_lists.iter().any(|cl| {
-                    cl.state
-                        .snapshot_referenced_cbv_srv_uav_heaps()
-                        .iter()
-                        .any(|h| h.has_shadow_patched_slots())
-                })
-            {
-                for cl in &validated_lists {
-                    for h in cl.state.snapshot_referenced_cbv_srv_uav_heaps() {
-                        if h.has_shadow_patched_slots() {
-                            any_patched = true;
-                        }
-                        if !collected.iter().any(|e| Arc::ptr_eq(e, &h)) {
-                            collected.push(h);
-                        }
+            for cl in &validated_lists {
+                for h in cl.state.snapshot_referenced_cbv_srv_uav_heaps() {
+                    if h.has_shadow_patched_slots() {
+                        any_patched = true;
+                    }
+                    if !collected.iter().any(|e| Arc::ptr_eq(e, &h)) {
+                        collected.push(h);
                     }
                 }
             }
@@ -571,6 +562,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     );
                     return;
                 }
+                referenced_shadow_heaps = collected;
+            } else {
+                // Always retain referenced shader-visible `CBV_SRV_UAV` heaps whenever
+                // `ShadowArena` is configured on the device — even before `sa.has_any()` becomes
+                // true — so pre-activation submissions record timeline tickets and are drained
+                // before the first post-activation descriptor patch (`#1084`).
                 referenced_shadow_heaps = collected;
             }
         }
@@ -857,6 +854,17 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             || pending_replay_epochs.iter().any(|g| g.is_pinned());
 
         if needs_timeline {
+            // Hold a shared `heap_reconcile_gate` read guard across `{ host.submit;
+            // record_heap_submit_ticket }` so concurrent Phase D reconciliation on another queue
+            // cannot snapshot tickets and patch a live heap while this submission slips in.
+            // Lock order: `heap_reconcile_gate.read()` -> `queue.timeline` -> `HEAP_SHADOW_TICKETS`.
+            let _reconcile_read_guard = if !referenced_shadow_heaps.is_empty() {
+                batch_shadow_arena
+                    .as_deref()
+                    .map(|sa| sa.read_reconcile_gate())
+            } else {
+                None
+            };
             // Hold `timeline` across lazy-init, ticket allocation, submit, and FIFO enqueue so
             // monotonic timeline tickets always match host submission order. The completion worker
             // thread never locks `timeline`.
@@ -973,6 +981,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                             heap, &tl.reaper, ticket,
                         );
                     }
+                    drop(_reconcile_read_guard);
                     for cl in &validated_lists {
                         cl.state
                             .transition_recording_epoch_to_submitted(&tl.reaper, ticket);

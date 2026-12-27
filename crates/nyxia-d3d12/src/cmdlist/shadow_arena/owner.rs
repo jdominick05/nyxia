@@ -567,6 +567,15 @@ pub(super) struct ShadowArenaCore {
     /// Per-slab single-flight map coordinating concurrent creations of the same `slab_id` without
     /// serializing distinct slabs or holding locks across GPU allocations.
     in_flight: Mutex<HashMap<BufferId, Arc<SlabInFlight>>>,
+    /// Coordinates submit-time in-place descriptor heap patching (exclusive `write()` guard across
+    /// Phase D's final ticket snapshot, drain, and `host.write_descriptors`) with concurrent queue
+    /// submissions referencing shadow-tracked heaps (shared `read()` guard strictly around
+    /// `{ host.submit(...); record_heap_submit_ticket(...); }`) (`#1084`).
+    ///
+    /// Lock order: `heap_reconcile_gate` -> `queue.timeline` (on normal submit) /
+    /// `HEAP_SHADOW_TICKETS` (dropped immediately) -> `heap.slots` -> `heap.buffer_view_meta`.
+    /// Never acquired while holding `queue.timeline`, `heap.slots`, or `heap.buffer_view_meta`.
+    heap_reconcile_gate: RwLock<()>,
 }
 
 struct SingleFlightGuard<'a> {
@@ -998,11 +1007,32 @@ impl ShadowArenaOwner {
             coherent_page_invalidations: AtomicU64::new(0),
             query,
             in_flight: Mutex::new(HashMap::new()),
+            heap_reconcile_gate: RwLock::new(()),
         });
         let weak_evict: Weak<dyn ShadowEvictTarget> =
             Arc::downgrade(&core) as Weak<dyn ShadowEvictTarget>;
         buffer_addrs.attach_shadow_evict_hook(weak_evict);
         Self { core }
+    }
+
+    /// Acquire a shared read guard preventing Phase D in-place descriptor heap patches while a
+    /// queue submission calls `host.submit` and records its heap fence tickets (`#1084`).
+    #[inline]
+    pub(crate) fn read_reconcile_gate(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.core
+            .heap_reconcile_gate
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Acquire an exclusive write guard blocking new queue submissions referencing shadow-tracked
+    /// heaps across Phase D's final ticket snapshot, drain, and `host.write_descriptors` (`#1084`).
+    #[inline]
+    pub(crate) fn write_reconcile_gate(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.core
+            .heap_reconcile_gate
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// Attach the owning device's [`DeviceTimeline`] so shadow queries and BVH readbacks can pin

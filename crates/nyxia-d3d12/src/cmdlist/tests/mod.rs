@@ -2,7 +2,7 @@ mod indirect_tests;
 mod pointer_validation_tests;
 mod rebar_tests;
 mod root_bounds_tests;
-mod shadow_arena_tests;
+pub(crate) mod shadow_arena_tests;
 mod uma_sparse_tests;
 mod xbox_slots_tests;
 

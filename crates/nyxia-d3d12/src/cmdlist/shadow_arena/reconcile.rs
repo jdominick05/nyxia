@@ -230,10 +230,20 @@ fn slot_current_bda(slots: &[CpuDescriptorSlot], slot: u32) -> u64 {
 ///    drained with a bounded wait (no heap or shadow locks held across the wait).
 /// 4. **RTAS preservation:** `meta.is_rtas == true` views are never promoted, rewritten, or mutated
 ///    in `buffer_view_meta`, `heap.slots`, or host descriptors.
-/// 5. **Lock order:** writes acquire `heap.slots.write()` -> `heap.buffer_view_meta.write()`
-///    (matching `device/descriptors/copy.rs`), re-verify `expected_meta` and live ownership before
-///    patching, and leave `last_reconciled_shadow_gen` unadvanced if any slot raced or failed so
-///    the next submit retries cleanly.
+/// 5. **Cross-queue TOCTOU closure & lock order (`#1084`):**
+///    - Normal submits acquire `shadow_arena.read_reconcile_gate()` strictly across
+///      `{ queue.timeline.lock(); host.submit(...); record_heap_submit_ticket(...); }`.
+///    - Phase C waits on `gap_cmd` and drains currently visible heap tickets outside the gate so
+///      other queues remain unblocked during long GPU waits.
+///    - Phase D (only when at least one heap has applicable dirty patches) acquires
+///      `shadow_arena.write_reconcile_gate()`, re-snapshots any live tickets that arrived before
+///      the write lock was acquired, drains them via `wait_for_ticket_gpu` (zero `slots`,
+///      `buffer_view_meta`, `queue.timeline`, or `ShadowArena` locks held across the wait), and
+///      only then writes descriptors under `heap.slots.write()` -> `heap.buffer_view_meta.write()`
+///      (matching `device/descriptors/copy.rs`).
+///    - Both the initial snapshot and Phase D acquire `heap.slots` before `heap.buffer_view_meta`
+///      and leave `last_reconciled_shadow_gen` unadvanced if any slot raced or failed so the next
+///      submit retries cleanly.
 pub(crate) fn reconcile_heaps_for_submit<F>(
     host: &dyn HostGpu,
     heaps: &[Arc<HeapEntry>],
@@ -270,18 +280,19 @@ where
         return SubmitHeapReconcileOutcome::Ok;
     }
 
-    // Snapshot sparse buffer-view metadata + current written BDAs deterministically.
+    // Snapshot sparse buffer-view metadata + current written BDAs deterministically, preserving
+    // `slots` -> `buffer_view_meta` lock order to match Phase D and `device/descriptors/copy.rs`.
     let mut snapshots: Vec<Vec<HeapSlotSnapshot>> = Vec::with_capacity(dirty_heaps.len());
     let mut initial_any_shadow_meta: Vec<bool> = Vec::with_capacity(dirty_heaps.len());
     for heap in &dirty_heaps {
         let mut items: Vec<HeapSlotSnapshot> = Vec::new();
         let mut any_shadow = false;
+        let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
         let meta_map = heap
             .buffer_view_meta
             .read()
             .unwrap_or_else(|p| p.into_inner());
         if !meta_map.is_empty() {
-            let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
             for (&slot, &meta) in meta_map.iter() {
                 if meta.currently_shadow {
                     any_shadow = true;
@@ -295,9 +306,9 @@ where
                     cur_bda: slot_current_bda(&slots, slot),
                 });
             }
-            drop(slots);
         }
         drop(meta_map);
+        drop(slots);
         items.sort_unstable_by_key(|s| s.slot);
         snapshots.push(items);
         initial_any_shadow_meta.push(any_shadow);
@@ -533,8 +544,55 @@ where
         }
     }
 
-    // Phase D: apply minimal dirty descriptor patches while zero GPU work references each target
-    // heap, preserving `slots.write()` -> `buffer_view_meta.write()` lock order.
+    // Phase D: acquire the exclusive `heap_reconcile_gate` write guard only when at least one heap
+    // has dirty descriptor patches to apply. Re-snapshot and drain any live tickets that arrived
+    // on other queues after Phase C before mutating host descriptors so zero concurrent submits can
+    // slip into the snapshot-to-patch window (`#1084`). Preserves `heap_reconcile_gate.write()` ->
+    // `HEAP_SHADOW_TICKETS` (dropped immediately) -> `wait_for_ticket_gpu` -> `slots.write()` ->
+    // `buffer_view_meta.write()` lock order.
+    let has_applicable_patches = patches_per_heap
+        .iter()
+        .enumerate()
+        .any(|(idx, p)| !p.is_empty() && !heap_skip_patches[idx]);
+    let _reconcile_write_guard =
+        has_applicable_patches.then(|| shadow_arena.write_reconcile_gate());
+    if has_applicable_patches {
+        for (heap_idx, (heap, patches)) in
+            dirty_heaps.iter().zip(patches_per_heap.iter()).enumerate()
+        {
+            if patches.is_empty() || heap_skip_patches[heap_idx] {
+                continue;
+            }
+            let live_tickets = snapshot_heap_submit_tickets(heap);
+            for (reaper_key, reaper, ticket) in live_tickets {
+                if drained_tickets
+                    .get(&reaper_key)
+                    .is_some_and(|&done| done >= ticket)
+                {
+                    prune_completed_heap_ticket(heap, reaper_key, ticket);
+                    continue;
+                }
+                match reaper.wait_for_ticket_gpu(ticket, SHADOW_DESC_WAIT_TIMEOUT) {
+                    Ok(()) => {
+                        drained_tickets
+                            .entry(reaper_key)
+                            .and_modify(|v| *v = (*v).max(ticket))
+                            .or_insert(ticket);
+                        prune_completed_heap_ticket(heap, reaper_key, ticket);
+                    }
+                    Err(GpuError::DeviceLost) => {
+                        return SubmitHeapReconcileOutcome::DeviceLost;
+                    }
+                    Err(_) => {
+                        heap_skip_patches[heap_idx] = true;
+                        heap_had_error[heap_idx] = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     for (heap_idx, (heap, patches)) in dirty_heaps
         .iter()
         .zip(patches_per_heap.into_iter())

@@ -26,7 +26,7 @@ use crate::resource::{DeferredBufferReaper, DeviceTimeline};
 use crate::rt_control::{DiagPsbUmaMode, RtControlConfig, RtControlState};
 use crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT;
 
-fn make_slab_buf(host: &dyn HostGpu, size: u64) -> BufferId {
+pub(crate) fn make_slab_buf(host: &dyn HostGpu, size: u64) -> BufferId {
     host.create_buffer(
         &BufferDesc::new(
             size,
@@ -10433,7 +10433,7 @@ fn barrier_buffer_id(b: &Barrier) -> Option<BufferId> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ShadowOrderEvent {
+pub(crate) enum ShadowOrderEvent {
     Barrier(Barrier),
     Copy(BufferCopy),
     WriteDescriptors(DescriptorHeapId, u32, usize),
@@ -10445,15 +10445,15 @@ enum ShadowOrderEvent {
     WaitFence(u64),
 }
 
-struct ShadowOrderSpyHost {
+pub(crate) struct ShadowOrderSpyHost {
     inner: gantry_host_api::mock::MockHost,
     events: Mutex<Vec<ShadowOrderEvent>>,
     /// When `!= u64::MAX`, overrides `fence_value()` so tests can force `wait_fence()` calls.
-    reported_fence_value: std::sync::atomic::AtomicU64,
+    pub(crate) reported_fence_value: std::sync::atomic::AtomicU64,
 }
 
 impl ShadowOrderSpyHost {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: gantry_host_api::mock::MockHost::new(),
             events: Mutex::new(Vec::new()),
@@ -10461,7 +10461,7 @@ impl ShadowOrderSpyHost {
         }
     }
 
-    fn take_events(&self) -> Vec<ShadowOrderEvent> {
+    pub(crate) fn take_events(&self) -> Vec<ShadowOrderEvent> {
         std::mem::take(&mut *self.events.lock().unwrap())
     }
 }
@@ -11445,7 +11445,7 @@ fn shadow_arena_1072_live_heap_zero_write_descriptors_on_gen_change() {
     host.destroy_command_list(cmd);
 }
 
-fn make_test_sv_heap(
+pub(crate) fn make_test_sv_heap(
     host: &Arc<dyn HostGpu>,
     handle_reaper: &Arc<crate::host_handle::DeferredHostHandleReaper>,
     num_slots: u32,
@@ -11973,4 +11973,124 @@ fn shadow_arena_1084_cross_chunk_view_never_patched_to_shadow() {
         "in-chunk AllShadow view must patch to S_shadow"
     );
     assert!(heap.get_buffer_view_meta(1).unwrap().currently_shadow);
+}
+
+#[test]
+fn shadow_arena_1084_phase_d_write_gate_blocks_concurrent_submit() {
+    use crate::cmdlist::shadow_arena::{
+        SubmitHeapReconcileOutcome, reconcile_heaps_for_submit, record_heap_submit_ticket,
+    };
+    use crate::heap::BufferViewMeta;
+    use gantry_host_api::descriptor::BufferView;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    spy.reported_fence_value.store(0, Ordering::Release);
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let handle_reaper = Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached());
+    let sa = Arc::new(ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        reaper,
+    ));
+
+    let slab_size = 16 * 1024u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let slab_bda = host.buffer_address(slab_buf).unwrap();
+    let slab_va = 0x7_6400_0000u64;
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let ensure = sa.ensure_shadow(slab_buf).expect("shadow");
+    sa.record_gpu_written_range(slab_buf, 0, 4096);
+    let (shadow_bda_0, _, _) = ensure.entry.resolve_range(0, 4096).unwrap();
+
+    let (host_heap, heap) = make_test_sv_heap(&host, &handle_reaper, 1);
+    {
+        let mut slots = heap.slots.write().unwrap();
+        slots[0] = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_bda, 4096)));
+    }
+    heap.set_buffer_view_meta(
+        0,
+        Some(BufferViewMeta {
+            slab_id: Some(slab_buf),
+            slab_offset: 0,
+            size: 4096,
+            stride: 0,
+            format: None,
+            is_uav: false,
+            is_rtas: false,
+            guest_va: slab_va,
+            guest_host_bda: slab_bda,
+            currently_shadow: false,
+        }),
+    );
+
+    // 1. Verify an exclusive Phase D write guard blocks a concurrent read-guarded submit until
+    //    released, preventing the TOCTOU snapshot-to-patch race across queues.
+    let write_guard = sa.write_reconcile_gate();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (acquired_tx, acquired_rx) = mpsc::channel();
+    let sa_bg = Arc::clone(&sa);
+    let handle = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let _r = sa_bg.read_reconcile_gate();
+        acquired_tx.send(()).unwrap();
+    });
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        acquired_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "read_reconcile_gate MUST block while Phase D write_reconcile_gate is held"
+    );
+    drop(write_guard);
+    acquired_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("read_reconcile_gate must unblock once write guard drops");
+    handle.join().unwrap();
+
+    // 2. Verify a late ticket recorded right before Phase D acquires write_reconcile_gate is
+    //    still drained strictly before write_descriptors mutates the live heap.
+    let fence = host.create_fence(0).unwrap();
+    let q_reaper = Arc::new(crate::queue::ScratchBufferReaper::new(
+        Arc::clone(&host),
+        fence,
+    ));
+    let cmd = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    host.end_command_list(cmd).unwrap();
+    host.submit(&gantry_host_api::command::SubmitDesc::new(&[cmd]).signalling(fence, 7))
+        .unwrap();
+    q_reaper.record_submitted(7);
+    record_heap_submit_ticket(&heap, &q_reaper, 7);
+    spy.take_events();
+
+    assert_eq!(
+        reconcile_heaps_for_submit(&*host, &[Arc::clone(&heap)], &sa, |_, _| {
+            panic!("AllShadow slot must not emit gap_cmd")
+        }),
+        SubmitHeapReconcileOutcome::Ok
+    );
+    let evs = spy.take_events();
+    let wait_pos = evs
+        .iter()
+        .position(|e| matches!(e, ShadowOrderEvent::WaitFence(7)))
+        .expect("Phase D must drain ticket 7 before patching");
+    let write_pos = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::WriteDescriptorBda(h, 0, bda)
+                    if *h == host_heap && *bda == shadow_bda_0
+            )
+        })
+        .expect("slot 0 must patch to shadow_bda");
+    assert!(
+        wait_pos < write_pos,
+        "WaitFence(7) must precede WriteDescriptorBda: {evs:?}"
+    );
+    host.destroy_command_list(cmd);
+    drop(q_reaper);
+    host.destroy_fence(fence);
 }

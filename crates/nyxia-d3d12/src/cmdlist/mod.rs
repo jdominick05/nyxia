@@ -15,7 +15,7 @@ mod vtable;
 mod xbox_slots;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, GUID, HRESULT, IID_ID3D12COMMAND_LIST,
