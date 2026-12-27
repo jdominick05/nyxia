@@ -380,7 +380,8 @@ pub(in crate::cmdlist) struct AdmittedComputePsb<'a> {
 }
 
 /// Evaluate the pure `shadow_arena` compute admission predicate under `rec` without allocating
-/// buffers or emitting host commands (`#1015`, `#1036`, `#1058`, `#1060`, `#1062`, `#1064`).
+/// buffers or emitting host commands (`#1015`, `#1036`, `#1058`, `#1060`, `#1062`, `#1064`,
+/// `#1075`).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     is_xbox: bool,
@@ -396,6 +397,40 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     phase_root: &PhaseRootState,
     shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
 ) -> DiagComputePsbDecision {
+    diag_compute_psb_shadow_decision_with_rebar(
+        is_xbox,
+        uses_unguarded,
+        uses_guarded_mutating,
+        mutating_root_param_mask,
+        mutating_unknown_root,
+        mutating_va_translated,
+        mutating_root_const_va_pairs,
+        indirect_ctx,
+        shadow_loop3_enabled,
+        shadow_ordinary_uav_enabled,
+        phase_root,
+        shadow_arena,
+    )
+    .0
+}
+
+/// Same as [`diag_compute_psb_shadow_decision`], also returning the number of ReBAR-coherent
+/// `ShadowArena` bypasses observed during admission (`#1075`).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar(
+    is_xbox: bool,
+    uses_unguarded: bool,
+    uses_guarded_mutating: bool,
+    mutating_root_param_mask: u64,
+    mutating_unknown_root: bool,
+    mutating_va_translated: bool,
+    mutating_root_const_va_pairs: &[crate::pipeline::RootConstVaPair],
+    indirect_ctx: Option<IndirectVaDispatchCtx<'_>>,
+    shadow_loop3_enabled: bool,
+    shadow_ordinary_uav_enabled: bool,
+    phase_root: &PhaseRootState,
+    shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
+) -> (DiagComputePsbDecision, u64) {
     const MIN_CANDIDATE_GUEST_VA: u64 = 0x1_0000;
     const MAX_CANDIDATE_GUEST_VA_EXCLUSIVE: u64 = 1u64 << 48;
     const MAX_INDIRECT_VA_TASKS: u64 = 4096;
@@ -403,15 +438,18 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     const MAX_INDIRECT_WRITTEN_RANGES: usize = 4096;
 
     if !is_xbox {
-        return DiagComputePsbDecision::Admit {
-            via_diag: false,
-            zero_unbound_params: Vec::new(),
-            use_shadow_safe_va_table: false,
-            pending_written: PendingShadowWrittenIntervals::default(),
-        };
+        return (
+            DiagComputePsbDecision::Admit {
+                via_diag: false,
+                zero_unbound_params: Vec::new(),
+                use_shadow_safe_va_table: false,
+                pending_written: PendingShadowWrittenIntervals::default(),
+            },
+            0,
+        );
     }
     if uses_unguarded {
-        return DiagComputePsbDecision::Skip("unbounded_psb_bitcast");
+        return (DiagComputePsbDecision::Skip("unbounded_psb_bitcast"), 0);
     }
     let active_params = phase_root
         .pso_params
@@ -431,27 +469,36 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             shadow_ordinary_uav_enabled,
             &mut bounded_host_ranges,
         );
-        return DiagComputePsbDecision::Admit {
-            via_diag: false,
-            zero_unbound_params: Vec::new(),
-            use_shadow_safe_va_table: false,
-            pending_written: PendingShadowWrittenIntervals {
-                bounded_host_ranges,
-                slab_ranges: Vec::new(),
+        return (
+            DiagComputePsbDecision::Admit {
+                via_diag: false,
+                zero_unbound_params: Vec::new(),
+                use_shadow_safe_va_table: false,
+                pending_written: PendingShadowWrittenIntervals {
+                    bounded_host_ranges,
+                    slab_ranges: Vec::new(),
+                },
             },
-        };
+            0,
+        );
     }
     if (has_uma_slab || require_shadow_safe_va) && mutating_unknown_root {
-        return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+        return (
+            DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
+            0,
+        );
     }
     let mut missing_shadows: Vec<gantry_host_api::BufferId> = Vec::new();
     let mut mutating_refs: Vec<(gantry_host_api::BufferId, u64, u64, bool)> = Vec::new();
     let mut written_slab_ranges: Vec<(gantry_host_api::BufferId, u64, u64)> = Vec::new();
     let mut shadow_only_slabs: Vec<gantry_host_api::BufferId> = Vec::new();
     let mut zero_unbound_params: Vec<u32> = Vec::new();
+    let mut rebar_bypasses: u64 = 0;
     // Loop 1: route EVERY mutating UMA-slab root descriptor (`sparse_alias`, `xmem_alloc`,
     // `xmem_mapping`, `virtual_region`, AND `ImportedUmaSlab`-backed placed buffers) into
     // `ShadowArenaOwner` so `ShadowArena` mode never writes directly to live guest memory (`#1050`).
+    // ReBAR-coherent descriptors (`is_rebar_coherent == true, is_uma_slab == false`) bypass
+    // `ShadowArena` completely while keeping bounds validation intact (`#1075`).
     let mut rem = mutating_root_param_mask;
     while rem != 0 {
         let param = rem.trailing_zeros();
@@ -466,17 +513,71 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
                 )
             });
             if !is_root_desc {
-                return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+                return (
+                    DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
+                    rebar_bypasses,
+                );
             }
             zero_unbound_params.push(param);
             continue;
         };
-        if phase_root.uma_slab_descriptors.contains(&param) {
-            let Some(slab_id) = buf_id_opt else {
-                return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+        if phase_root.rebar_coherent_descriptors.contains(&param) {
+            if size == 0 {
+                return (
+                    DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
+                    rebar_bypasses,
+                );
+            }
+            let Some(buf_id) = buf_id_opt else {
+                return (
+                    DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
+                    rebar_bypasses,
+                );
             };
             let Some(sa) = shadow_arena else {
-                return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+                return (
+                    DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
+                    rebar_bypasses,
+                );
+            };
+            let valid_rebar_bounds =
+                sa.buffer_addrs()
+                    .lookup_backing_by_id(buf_id)
+                    .is_some_and(|raw| {
+                        let base_bda = if raw.rebar_gpu_bda != 0 {
+                            raw.rebar_gpu_bda
+                        } else {
+                            sa.host_buffer_address(buf_id).unwrap_or(0)
+                        };
+                        raw.is_rebar_coherent
+                            && base_bda != 0
+                            && host_addr >= base_bda
+                            && host_addr
+                                .checked_sub(base_bda)
+                                .and_then(|off| off.checked_add(size))
+                                .is_some_and(|end| end <= raw.size)
+                    });
+            if !valid_rebar_bounds {
+                return (
+                    DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
+                    rebar_bypasses,
+                );
+            }
+            rebar_bypasses = rebar_bypasses.saturating_add(1);
+            continue;
+        }
+        if phase_root.uma_slab_descriptors.contains(&param) {
+            let Some(slab_id) = buf_id_opt else {
+                return (
+                    DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
+                    rebar_bypasses,
+                );
+            };
+            let Some(sa) = shadow_arena else {
+                return (
+                    DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
+                    rebar_bypasses,
+                );
             };
             if !sa.has_current_shadow(slab_id) {
                 if !missing_shadows.contains(&slab_id) {
@@ -491,10 +592,16 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             match sa.resolve_root_descriptor(slab_id, host_addr, size) {
                 Ok(_) => mutating_refs.push((slab_id, host_addr, size, is_placed_bounded)),
                 Err(super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
-                    return DiagComputePsbDecision::Skip("shadow_chunk_crossing");
+                    return (
+                        DiagComputePsbDecision::Skip("shadow_chunk_crossing"),
+                        rebar_bypasses,
+                    );
                 }
                 Err(_) => {
-                    return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+                    return (
+                        DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
+                        rebar_bypasses,
+                    );
                 }
             }
         }
@@ -535,6 +642,9 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             }
             let Some((slab_id, slab_off)) = buffer_addrs.resolve_uma_slab_for_va(candidate_va)
             else {
+                if buffer_addrs.is_rebar_va(candidate_va) {
+                    rebar_bypasses = rebar_bypasses.saturating_add(1);
+                }
                 continue;
             };
             if !sa.has_current_shadow(slab_id) {
@@ -695,6 +805,9 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
                     let Some((slab_id, slab_off)) =
                         buffer_addrs.resolve_uma_slab_for_va(candidate_va)
                     else {
+                        if buffer_addrs.is_rebar_va(candidate_va) {
+                            rebar_bypasses = rebar_bypasses.saturating_add(1);
+                        }
                         continue;
                     };
                     if !seen_indirect_slabs.contains(&slab_id) {
@@ -728,7 +841,10 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
         }
     }
     if !missing_shadows.is_empty() {
-        return DiagComputePsbDecision::NeedsShadows(missing_shadows);
+        return (
+            DiagComputePsbDecision::NeedsShadows(missing_shadows),
+            rebar_bypasses,
+        );
     }
     let mut uav_bounded_host_ranges = Vec::new();
     collect_already_shadowed_uav_writes(
@@ -743,7 +859,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
         bounded_host_ranges: uav_bounded_host_ranges,
         slab_ranges: written_slab_ranges,
     };
-    if mutating_refs.is_empty() && shadow_only_slabs.is_empty() {
+    let decision = if mutating_refs.is_empty() && shadow_only_slabs.is_empty() {
         DiagComputePsbDecision::Admit {
             via_diag: has_unclamped_uma,
             zero_unbound_params,
@@ -757,7 +873,8 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             zero_unbound_params,
             use_shadow_safe_va_table: require_shadow_safe_va,
         }
-    }
+    };
+    (decision, rebar_bypasses)
 }
 
 /// Two-phase compute PSB-bitcast admission guard shared by `Dispatch`/`DispatchX` and
@@ -807,7 +924,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
         va_query: va_query.as_ref(),
         memory_pinner: memory_pinner.as_deref(),
     });
-    let decision = diag_compute_psb_shadow_decision(
+    let (decision, rebar_bypasses) = diag_compute_psb_shadow_decision_with_rebar(
         rec.is_xbox,
         rec.compute_pso_uses_unguarded_psb_bitcast,
         rec.compute_pso_uses_guarded_mutating_psb_bitcast,
@@ -821,6 +938,14 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
         &rec.compute_root,
         sa.map(Arc::as_ref),
     );
+    // Defer bypass telemetry on `NeedsShadows` so the Phase 1 dry-run and Phase 2 re-validation
+    // never double-count the same dispatch.
+    if !matches!(decision, DiagComputePsbDecision::NeedsShadows(_))
+        && rebar_bypasses > 0
+        && let Some(sa) = sa
+    {
+        sa.rebar_telemetry().record_shadow_bypass(rebar_bypasses);
+    }
     match decision {
         DiagComputePsbDecision::Admit {
             via_diag,
@@ -944,7 +1069,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 memory_pinner: memory_pinner_p2.as_deref(),
             });
             // Phase 2: strictly single re-validation (never loops).
-            match diag_compute_psb_shadow_decision(
+            let (p2_decision, p2_rebar_bypasses) = diag_compute_psb_shadow_decision_with_rebar(
                 rec.is_xbox,
                 rec.compute_pso_uses_unguarded_psb_bitcast,
                 rec.compute_pso_uses_guarded_mutating_psb_bitcast,
@@ -957,7 +1082,11 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 ordinary_uav_enabled,
                 &rec.compute_root,
                 Some(sa.as_ref()),
-            ) {
+            );
+            if p2_rebar_bypasses > 0 {
+                sa.rebar_telemetry().record_shadow_bypass(p2_rebar_bypasses);
+            }
+            match p2_decision {
                 DiagComputePsbDecision::Admit {
                     via_diag,
                     zero_unbound_params,

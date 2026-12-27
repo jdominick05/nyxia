@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use gantry_host_api::HostGpu;
 
@@ -13,8 +13,7 @@ use crate::com::{
     S_FALSE, S_OK,
 };
 use crate::device::{
-    DeviceOrigin, DeviceState, ID3D12Device,
-    create_device_with_callbacks_and_origin_and_shader_cache,
+    DeviceOrigin, DeviceState, ID3D12Device, create_device_with_callbacks_and_origin_and_rebar,
 };
 use crate::dxgi::{FrameSink, create_dxgi_factory4};
 use crate::fence::FenceEventSignaler;
@@ -257,6 +256,95 @@ pub enum BackingAlias {
 /// live `UpdatePageMappingsX` physical-page aliases.
 pub type BackingAliasResolver = Arc<dyn Fn(u64, u64) -> BackingAlias + Send + Sync>;
 
+/// Pre-allocated ReBAR slab backing owned by the host/HLE allocator (`#1075`).
+///
+/// The backing `buffer_id` is owned and retired by the allocator (never destroyed by
+/// `UmaAutoImporter` or individual aliased `ID3D12Resource` instances).
+///
+/// # Coherency precondition
+/// `base_va` **must** equal the persistently-mapped CPU pointer returned by
+/// `HostGpu::buffer_host_ptr(buffer_id)` so D3D12 `Map` calls returning `guest_va` directly are
+/// CPU/GPU coherent without copying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RebarSlabBacking {
+    /// Host GPU buffer handle backing the entire ReBAR slab.
+    pub buffer_id: gantry_host_api::BufferId,
+    /// Guest virtual base address of the ReBAR slab.
+    pub base_va: usize,
+    /// Total byte length of the ReBAR slab.
+    pub size: usize,
+    /// Verified non-zero host GPU buffer device address (`VkDeviceAddress`) at `base_va`.
+    pub gpu_bda: u64,
+}
+
+/// Optional callback resolving `(guest_va, byte_size)` to the owning live ReBAR slab when
+/// `[guest_va .. guest_va + byte_size)` lies completely inside
+/// `[slab.base_va .. slab.base_va + slab.size)`.
+pub type RebarBackingResolver = Arc<dyn Fn(usize, usize) -> Option<RebarSlabBacking> + Send + Sync>;
+
+/// Privacy-safe provenance category describing which guest allocator created a virtual address
+/// range (`#1075`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GuestAllocationOrigin {
+    /// `XMemAlloc` graphics allocation (`xmem_graphics`).
+    XMemGraphics,
+    /// `XMemVirtualAlloc` (`xmem_virtual_alloc`).
+    XMemVirtualAlloc,
+    /// Win32 `VirtualAlloc` (`virtual_alloc`).
+    VirtualAlloc,
+    /// `XMemAllocDefault` (`xmem_alloc_default`).
+    XMemAllocDefault,
+    /// `MEM_PHYSICAL` reservation (`mem_physical`).
+    MemPhysical,
+    /// Origin unknown or no query callback installed (`unknown`).
+    #[default]
+    Unknown,
+}
+
+impl GuestAllocationOrigin {
+    /// Privacy-safe static token suitable for telemetry and diagnostics.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::XMemGraphics => "xmem_graphics",
+            Self::XMemVirtualAlloc => "xmem_virtual_alloc",
+            Self::VirtualAlloc => "virtual_alloc",
+            Self::XMemAllocDefault => "xmem_alloc_default",
+            Self::MemPhysical => "mem_physical",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Dense array index matching `ShadowSlabOriginStats` buckets (`0..6`).
+    #[inline]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::XMemGraphics => 0,
+            Self::XMemVirtualAlloc => 1,
+            Self::VirtualAlloc => 2,
+            Self::XMemAllocDefault => 3,
+            Self::MemPhysical => 4,
+            Self::Unknown => 5,
+        }
+    }
+
+    /// All origin variants in canonical index order.
+    pub const ALL: [Self; 6] = [
+        Self::XMemGraphics,
+        Self::XMemVirtualAlloc,
+        Self::VirtualAlloc,
+        Self::XMemAllocDefault,
+        Self::MemPhysical,
+        Self::Unknown,
+    ];
+}
+
+/// Optional read-only callback returning the allocator origin of a guest virtual address.
+pub type GuestAllocationOriginQueryCallback =
+    Arc<dyn Fn(usize) -> Option<GuestAllocationOrigin> + Send + Sync>;
+
 /// Active D3D12/DXGI runtime state bound during guest PE32+ execution.
 pub struct D3D12RuntimeContext {
     /// Host GPU backend (`VkHost` or `MockHost`).
@@ -285,6 +373,10 @@ pub struct D3D12RuntimeContext {
     pub backing_alias_resolver: Option<BackingAliasResolver>,
     /// Optional persistent pipeline usage journal (recorder and predictive prewarm source).
     pub usage_journal: Option<Arc<PipelineUsageJournal>>,
+    /// Optional direct ReBAR slab backing resolver (`#1075`).
+    rebar_resolver: RwLock<Option<RebarBackingResolver>>,
+    /// Optional guest allocation-origin query for `ShadowArena` slab diagnostics (`#1075`).
+    allocation_origin_query: RwLock<Option<GuestAllocationOriginQueryCallback>>,
 }
 
 thread_local! {
@@ -332,6 +424,98 @@ impl D3D12RuntimeContext {
             xbox_vm_mapper: None,
             backing_alias_resolver: None,
             usage_journal: None,
+            rebar_resolver: RwLock::new(None),
+            allocation_origin_query: RwLock::new(None),
+        })
+    }
+
+    /// Install or replace the optional [`RebarBackingResolver`] on this context (`#1075`).
+    ///
+    /// **Snapshot semantics:** devices snapshot this callback at device creation time. Install
+    /// (or update) it before creating an `ID3D12Device`; later changes do not affect
+    /// already-created devices.
+    pub fn set_rebar_resolver(&self, resolver: Option<RebarBackingResolver>) {
+        *self
+            .rebar_resolver
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = resolver;
+    }
+
+    /// Return the currently installed [`RebarBackingResolver`], if any (`#1075`).
+    #[must_use]
+    pub fn rebar_resolver(&self) -> Option<RebarBackingResolver> {
+        self.rebar_resolver
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Return a new context sharing this context's existing callbacks and caches with
+    /// `resolver` installed for direct ReBAR slab resolution (`#1075`). Call before `enter()`.
+    #[must_use]
+    pub fn with_rebar_resolver(self: Arc<Self>, resolver: RebarBackingResolver) -> Arc<Self> {
+        Arc::new(Self {
+            host: Arc::clone(&self.host),
+            frame_sink: Arc::clone(&self.frame_sink),
+            event_signaler: self.event_signaler.clone(),
+            virtual_allocation_query: self.virtual_allocation_query.clone(),
+            guest_logical_extent_query: self.guest_logical_extent_query.clone(),
+            resource_allocator: self.resource_allocator.clone(),
+            memory_pinner: self.memory_pinner.clone(),
+            dirty_page_tracker: self.dirty_page_tracker.clone(),
+            shader_cache: self.shader_cache.clone(),
+            xbox_vm_mapper: self.xbox_vm_mapper.clone(),
+            backing_alias_resolver: self.backing_alias_resolver.clone(),
+            usage_journal: self.usage_journal.clone(),
+            rebar_resolver: RwLock::new(Some(resolver)),
+            allocation_origin_query: RwLock::new(self.allocation_origin_query()),
+        })
+    }
+
+    /// Install or replace the optional [`GuestAllocationOriginQueryCallback`] on this context
+    /// (`#1075`).
+    ///
+    /// **Snapshot semantics:** devices snapshot this callback at device creation time. Install
+    /// (or update) it before creating an `ID3D12Device`; later changes do not affect
+    /// already-created devices.
+    pub fn set_allocation_origin_query(&self, query: Option<GuestAllocationOriginQueryCallback>) {
+        *self
+            .allocation_origin_query
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = query;
+    }
+
+    /// Return the currently installed [`GuestAllocationOriginQueryCallback`], if any (`#1075`).
+    #[must_use]
+    pub fn allocation_origin_query(&self) -> Option<GuestAllocationOriginQueryCallback> {
+        self.allocation_origin_query
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Return a new context sharing this context's existing callbacks and caches with
+    /// `query` installed for `ShadowArena` slab-origin telemetry (`#1075`). Call before `enter()`.
+    #[must_use]
+    pub fn with_allocation_origin_query(
+        self: Arc<Self>,
+        query: GuestAllocationOriginQueryCallback,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            host: Arc::clone(&self.host),
+            frame_sink: Arc::clone(&self.frame_sink),
+            event_signaler: self.event_signaler.clone(),
+            virtual_allocation_query: self.virtual_allocation_query.clone(),
+            guest_logical_extent_query: self.guest_logical_extent_query.clone(),
+            resource_allocator: self.resource_allocator.clone(),
+            memory_pinner: self.memory_pinner.clone(),
+            dirty_page_tracker: self.dirty_page_tracker.clone(),
+            shader_cache: self.shader_cache.clone(),
+            xbox_vm_mapper: self.xbox_vm_mapper.clone(),
+            backing_alias_resolver: self.backing_alias_resolver.clone(),
+            usage_journal: self.usage_journal.clone(),
+            rebar_resolver: RwLock::new(self.rebar_resolver()),
+            allocation_origin_query: RwLock::new(Some(query)),
         })
     }
 
@@ -356,6 +540,8 @@ impl D3D12RuntimeContext {
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
             usage_journal: self.usage_journal.clone(),
+            rebar_resolver: RwLock::new(self.rebar_resolver()),
+            allocation_origin_query: RwLock::new(self.allocation_origin_query()),
         })
     }
 
@@ -379,6 +565,8 @@ impl D3D12RuntimeContext {
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
             usage_journal: self.usage_journal.clone(),
+            rebar_resolver: RwLock::new(self.rebar_resolver()),
+            allocation_origin_query: RwLock::new(self.allocation_origin_query()),
         })
     }
 
@@ -403,6 +591,8 @@ impl D3D12RuntimeContext {
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
             usage_journal: self.usage_journal.clone(),
+            rebar_resolver: RwLock::new(self.rebar_resolver()),
+            allocation_origin_query: RwLock::new(self.allocation_origin_query()),
         })
     }
 
@@ -427,6 +617,8 @@ impl D3D12RuntimeContext {
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
             usage_journal: self.usage_journal.clone(),
+            rebar_resolver: RwLock::new(self.rebar_resolver()),
+            allocation_origin_query: RwLock::new(self.allocation_origin_query()),
         })
     }
 
@@ -451,6 +643,8 @@ impl D3D12RuntimeContext {
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
             usage_journal: self.usage_journal.clone(),
+            rebar_resolver: RwLock::new(self.rebar_resolver()),
+            allocation_origin_query: RwLock::new(self.allocation_origin_query()),
         })
     }
 
@@ -472,6 +666,8 @@ impl D3D12RuntimeContext {
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
             usage_journal: self.usage_journal.clone(),
+            rebar_resolver: RwLock::new(self.rebar_resolver()),
+            allocation_origin_query: RwLock::new(self.allocation_origin_query()),
         })
     }
 
@@ -495,6 +691,8 @@ impl D3D12RuntimeContext {
             xbox_vm_mapper: Some(mapper),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
             usage_journal: self.usage_journal.clone(),
+            rebar_resolver: RwLock::new(self.rebar_resolver()),
+            allocation_origin_query: RwLock::new(self.allocation_origin_query()),
         })
     }
 
@@ -519,6 +717,8 @@ impl D3D12RuntimeContext {
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: Some(resolver),
             usage_journal: self.usage_journal.clone(),
+            rebar_resolver: RwLock::new(self.rebar_resolver()),
+            allocation_origin_query: RwLock::new(self.allocation_origin_query()),
         })
     }
 
@@ -540,6 +740,8 @@ impl D3D12RuntimeContext {
             xbox_vm_mapper: self.xbox_vm_mapper.clone(),
             backing_alias_resolver: self.backing_alias_resolver.clone(),
             usage_journal: Some(journal),
+            rebar_resolver: RwLock::new(self.rebar_resolver()),
+            allocation_origin_query: RwLock::new(self.allocation_origin_query()),
         })
     }
 
@@ -588,7 +790,7 @@ pub(crate) fn create_runtime_device(
             })
         });
 
-    let dev = create_device_with_callbacks_and_origin_and_shader_cache(
+    let dev = create_device_with_callbacks_and_origin_and_rebar(
         Arc::clone(&ctx.host),
         fence_signaler,
         ctx.virtual_allocation_query.clone(),
@@ -598,6 +800,8 @@ pub(crate) fn create_runtime_device(
         ctx.dirty_page_tracker.clone(),
         ctx.shader_cache.clone(),
         ctx.backing_alias_resolver.clone(),
+        ctx.rebar_resolver(),
+        ctx.allocation_origin_query(),
         device_origin,
     );
     if let Some(journal) = &ctx.usage_journal {

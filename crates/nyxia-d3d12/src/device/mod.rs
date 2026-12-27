@@ -451,6 +451,12 @@ pub struct DeviceState {
     /// `BufferAddressRegistry`, `UmaAutoImporter`, and `CreatePlacedResourceX`.
     #[allow(dead_code)]
     pub(crate) backing_alias_resolver: Option<crate::exports::BackingAliasResolver>,
+    /// Optional direct ReBAR slab backing resolver (`#1075`).
+    pub rebar_resolver: Option<crate::exports::RebarBackingResolver>,
+    /// Optional guest allocation-origin query for `ShadowArena` slab diagnostics (`#1075`).
+    pub allocation_origin_query: Option<crate::exports::GuestAllocationOriginQueryCallback>,
+    /// Shared per-device ReBAR telemetry counter block (`#1075`).
+    pub rebar_telemetry: Arc<crate::trace::RebarTelemetry>,
     /// Device-wide active imported host-buffer range tracker enforcing non-overlap across
     /// committed, placed, and auto-imported host buffers.
     pub(crate) active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
@@ -744,6 +750,42 @@ impl DeviceState {
         self.bvh_telemetry.readback()
     }
 
+    /// Snapshot this device's ReBAR direct-aliasing and bypass telemetry counters (`#1075`).
+    #[must_use]
+    pub fn rebar_telemetry_snapshot(&self) -> crate::trace::RebarTelemetrySnapshot {
+        self.rebar_telemetry.snapshot()
+    }
+
+    /// Snapshot this device's `ShadowArena` slab creation counts and bytes grouped by allocator
+    /// origin (`#1075`).
+    #[must_use]
+    pub fn shadow_slabs_by_origin_snapshot(&self) -> crate::trace::ShadowSlabOriginSnapshot {
+        self.shadow_arena.origin_stats_snapshot()
+    }
+
+    /// Snapshot combined ReBAR and `ShadowArena` slab-origin telemetry for this device (`#1075`).
+    #[must_use]
+    pub fn telemetry_summary(&self) -> crate::trace::D3D12TelemetrySummary {
+        crate::trace::D3D12TelemetrySummary {
+            rebar: self.rebar_telemetry_snapshot(),
+            shadow_slabs_by_origin: self.shadow_slabs_by_origin_snapshot(),
+        }
+    }
+
+    /// Evict `buf_id` from `buffer_addrs` and retire it through this device's
+    /// [`DeferredBufferReaper`] timeline without blocking mid-frame (`#1075`).
+    ///
+    /// Intended for zero-UAF retirement of allocator-owned ReBAR slab buffers.
+    pub fn rebar_retire_on_timeline(
+        &self,
+        buf_id: gantry_host_api::BufferId,
+        estimated_bytes: u64,
+    ) {
+        self.buffer_addrs.remove_by_id(buf_id);
+        self.deferred_buffer_reaper
+            .retire_buffer(&*self.host, buf_id, estimated_bytes);
+    }
+
     /// Attach the persistent usage journal. Only the first attach wins, and nothing is attached
     /// when `NYXIA_PIPELINE_USAGE_DISABLE` is truthy (A/B diagnostic toggle). Call before any
     /// `Create*PipelineState` so every canonical template gets a usage identity. Returns `true`
@@ -878,6 +920,37 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
     backing_alias_resolver: Option<crate::exports::BackingAliasResolver>,
     device_origin: DeviceOrigin,
 ) -> ComPtr<ID3D12Device> {
+    create_device_with_callbacks_and_origin_and_rebar(
+        host,
+        event_signaler,
+        virtual_allocation_query,
+        guest_logical_extent_query,
+        resource_allocator,
+        memory_pinner,
+        dirty_page_tracker,
+        shader_cache,
+        backing_alias_resolver,
+        None,
+        None,
+        device_origin,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
+    host: Arc<dyn HostGpu>,
+    event_signaler: Option<FenceEventSignaler>,
+    virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+    guest_logical_extent_query: Option<crate::exports::GuestLogicalExtentQueryCallback>,
+    resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
+    memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    dirty_page_tracker: Option<Arc<dyn crate::exports::DirtyPageTracker>>,
+    shader_cache: Option<Arc<ShaderCache>>,
+    backing_alias_resolver: Option<crate::exports::BackingAliasResolver>,
+    rebar_resolver: Option<crate::exports::RebarBackingResolver>,
+    allocation_origin_query: Option<crate::exports::GuestAllocationOriginQueryCallback>,
+    device_origin: DeviceOrigin,
+) -> ComPtr<ID3D12Device> {
     let vtbl: &'static ID3D12DeviceVtbl = match device_origin {
         DeviceOrigin::Windows => &DEVICE_VTBL,
         DeviceOrigin::Xbox => &XBOX_DEVICE_VTBL,
@@ -896,6 +969,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         Arc::clone(&device_timeline),
         Arc::clone(&deferred_buffer_reaper),
     ));
+    let rebar_telemetry = Arc::new(crate::trace::RebarTelemetry::new());
     let uma_importer = Arc::new(
         UmaAutoImporter::new(
             Arc::clone(&host),
@@ -909,7 +983,10 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         .with_device_timeline(Arc::clone(&device_timeline))
         .with_deferred_buffer_reaper(Arc::clone(&deferred_buffer_reaper))
         .with_backing_alias_resolver(backing_alias_resolver.clone())
-        .with_guest_logical_extent_query(guest_logical_extent_query.clone()),
+        .with_guest_logical_extent_query(guest_logical_extent_query.clone())
+        .with_rebar_resolver(rebar_resolver.clone())
+        .with_allocation_origin_query(allocation_origin_query.clone())
+        .with_rebar_telemetry(Arc::clone(&rebar_telemetry)),
     );
     let descriptors = Arc::new(DescriptorRegistry::new());
     if device_origin == DeviceOrigin::Xbox {
@@ -939,7 +1016,9 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             Arc::clone(&deferred_buffer_reaper),
         )
         .with_device_timeline(Arc::clone(&device_timeline))
-        .with_guest_memory_hooks(virtual_allocation_query.clone(), memory_pinner.clone()),
+        .with_guest_memory_hooks(virtual_allocation_query.clone(), memory_pinner.clone())
+        .with_allocation_origin_query(allocation_origin_query.clone())
+        .with_rebar_telemetry(Arc::clone(&rebar_telemetry)),
     );
     upload_tracker.attach_shadow_arena(&shadow_arena);
     let va_table = Arc::new(GpuVaTableOwner::new(
@@ -989,6 +1068,9 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             xbox_virtual_mappings: Mutex::new(Vec::new()),
             uma_importer,
             backing_alias_resolver,
+            rebar_resolver,
+            allocation_origin_query,
+            rebar_telemetry,
             active_host_imports,
             inline_sampler_root_sigs: Arc::new(Mutex::new(HashMap::new())),
             graphics_pso_registry: crate::graphics_pso_registry::GraphicsPsoRegistry::default(),

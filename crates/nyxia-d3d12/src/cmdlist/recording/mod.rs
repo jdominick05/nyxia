@@ -9,7 +9,8 @@ pub(in crate::cmdlist) use state::{
 };
 #[cfg(test)]
 pub(in crate::cmdlist) use state::{
-    IndirectVaDispatchCtx, derive_attachmentless_render_area, diag_xbox_psb_bitcast_skip_reason,
+    IndirectVaDispatchCtx, derive_attachmentless_render_area,
+    diag_compute_psb_shadow_decision_with_rebar, diag_xbox_psb_bitcast_skip_reason,
     xbox_psb_bitcast_skip_reason,
 };
 
@@ -538,6 +539,10 @@ pub(super) struct PhaseRootState {
     /// trustworthy logical extent (`sparse_alias`, `xmem_alloc`, or `xmem_mapping`) while
     /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` was active (`#1009`). Always empty when `Off`.
     pub(super) verified_bounded_descriptors: HashSet<u32>,
+    /// Bound root descriptor parameter indices backed by a pre-allocated ReBAR-coherent slab
+    /// (`is_rebar_coherent == true, is_uma_slab == false`) (`#1075`). Bypass `ShadowArena`
+    /// while preserving full `unbounded_psb_bitcast` and slab-bounds validation.
+    pub(super) rebar_coherent_descriptors: HashSet<u32>,
     pub(super) tables: HashMap<u32, BoundTable>,
     pub(super) dirty: bool,
 }
@@ -552,6 +557,7 @@ impl PhaseRootState {
         self.unclamped_uma_descriptors.clear();
         self.uma_slab_descriptors.clear();
         self.verified_bounded_descriptors.clear();
+        self.rebar_coherent_descriptors.clear();
         self.tables.clear();
         self.dirty = false;
     }
@@ -591,7 +597,14 @@ impl PhaseRootState {
         }
         // Any rebind clears prior diagnostic verification until the caller explicitly re-marks it.
         self.verified_bounded_descriptors.remove(&param);
+        self.rebar_coherent_descriptors.remove(&param);
         self.dirty = true;
+    }
+
+    /// Record that `param` resolved to a ReBAR-coherent slab (`#1075`).
+    #[inline]
+    pub(super) fn mark_rebar_coherent(&mut self, param: u32) {
+        self.rebar_coherent_descriptors.insert(param);
     }
 
     /// Record that `param` (bound as an unclamped UMA root descriptor) was clamped to a

@@ -1,10 +1,14 @@
 //! `BufferAddressRegistry`, `UmaAutoImporter`, `GuestVaSync` fallback, and UMA slab aliasing.
 
-use crate::exports::{BackingAlias, BackingAliasResolver, XboxPageMappingOp};
+use crate::exports::{
+    BackingAlias, BackingAliasResolver, GuestAllocationOriginQueryCallback, RebarBackingResolver,
+    RebarSlabBacking, XboxPageMappingOp,
+};
 use crate::resource::{
     ExternalHostImportBacking, ResourceInner, is_committed_readable_guest_range,
     is_readable_page_protection, range_touches_physical_allocation,
 };
+use crate::trace::RebarTelemetry;
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{BufferId, GpuError, HostGpu};
 use std::collections::{BTreeMap, HashMap};
@@ -17,16 +21,66 @@ use super::copy::align_up_u64;
 /// (e.g. 4 GiB) never widen the `BTreeMap` predecessor search window for small buffers.
 const BUFFER_ADDR_LARGE_THRESHOLD: u64 = 16 * 1024 * 1024;
 
+/// Internal provenance metadata stored alongside each [`BufferAddressRegistry`] backing entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct BackingProvenance {
+    is_uma_slab: bool,
+    is_rebar_coherent: bool,
+    rebar_gpu_bda: u64,
+}
+
+impl BackingProvenance {
+    const BOUNDED: Self = Self {
+        is_uma_slab: false,
+        is_rebar_coherent: false,
+        rebar_gpu_bda: 0,
+    };
+
+    const UMA_SLAB: Self = Self {
+        is_uma_slab: true,
+        is_rebar_coherent: false,
+        rebar_gpu_bda: 0,
+    };
+
+    const fn rebar(gpu_bda: u64) -> Self {
+        Self {
+            is_uma_slab: false,
+            is_rebar_coherent: true,
+            rebar_gpu_bda: gpu_bda,
+        }
+    }
+}
+
+/// Validate that `slab` is non-empty, carries a non-zero `gpu_bda`, does not overflow address
+/// arithmetic, and completely covers `[va .. va + size)`.
+///
+/// Returns `Some(va - slab.base_va)` when valid, or `None` otherwise so callers fail closed to
+/// the non-ReBAR path.
+#[inline]
+pub fn validate_rebar_slab_covers(slab: RebarSlabBacking, va: u64, size: u64) -> Option<u64> {
+    if slab.base_va == 0 || slab.size == 0 || slab.gpu_bda == 0 || va == 0 || size == 0 {
+        return None;
+    }
+    let slab_base = slab.base_va as u64;
+    let slab_end = slab_base.checked_add(slab.size as u64)?;
+    let req_end = va.checked_add(size)?;
+    if va < slab_base || req_end > slab_end {
+        return None;
+    }
+    slab.gpu_bda.checked_add(slab.size as u64)?;
+    Some(va - slab_base)
+}
+
 #[derive(Default)]
 struct BufferAddressRegistryInner {
     /// Small/normal ranges (`size <= BUFFER_ADDR_LARGE_THRESHOLD`) keyed by base VA.
-    /// Each bucket stores `(seq, size, id, is_uma_slab)` in ascending insertion order.
-    by_base: BTreeMap<u64, Vec<(u64, u64, BufferId, bool)>>,
+    /// Each bucket stores `(seq, size, id, prov)` in ascending insertion order.
+    by_base: BTreeMap<u64, Vec<(u64, u64, BufferId, BackingProvenance)>>,
     /// Global maximum size of any entry currently in `by_base` (monotonically bounded by
     /// `BUFFER_ADDR_LARGE_THRESHOLD` unless empty).
     small_max_size: u64,
-    /// Large ranges (`size > BUFFER_ADDR_LARGE_THRESHOLD`): `(seq, base, size, id, is_uma_slab)`.
-    large: Vec<(u64, u64, u64, BufferId, bool)>,
+    /// Large ranges (`size > BUFFER_ADDR_LARGE_THRESHOLD`): `(seq, base, size, id, prov)`.
+    large: Vec<(u64, u64, u64, BufferId, BackingProvenance)>,
     /// Reverse index from `BufferId` to `(base, is_large)` for O(log N) drop removal.
     by_id: HashMap<BufferId, Vec<(u64, bool)>>,
     /// Monotonic sequence counter preserving LIFO newest-covering-entry resolution.
@@ -36,21 +90,21 @@ struct BufferAddressRegistryInner {
 impl BufferAddressRegistryInner {
     fn for_each_covering<F>(&self, address: u64, mut f: F)
     where
-        F: FnMut(u64, u64, u64, BufferId, bool),
+        F: FnMut(u64, u64, u64, BufferId, BackingProvenance),
     {
         if self.small_max_size > 0 {
             let min_base = address.saturating_sub(self.small_max_size.saturating_sub(1));
             for (&base, bucket) in self.by_base.range(min_base..=address).rev() {
-                for &(seq, size, id, is_uma_slab) in bucket.iter().rev() {
+                for &(seq, size, id, prov) in bucket.iter().rev() {
                     if address >= base && address < base.saturating_add(size) {
-                        f(seq, base, size, id, is_uma_slab);
+                        f(seq, base, size, id, prov);
                     }
                 }
             }
         }
-        for &(seq, base, size, id, is_uma_slab) in self.large.iter().rev() {
+        for &(seq, base, size, id, prov) in self.large.iter().rev() {
             if address >= base && address < base.saturating_add(size) {
-                f(seq, base, size, id, is_uma_slab);
+                f(seq, base, size, id, prov);
             }
         }
     }
@@ -119,6 +173,8 @@ pub(crate) struct RawBackingEntry {
     pub(crate) size: u64,
     pub(crate) id: BufferId,
     pub(crate) is_uma_slab: bool,
+    pub(crate) is_rebar_coherent: bool,
+    pub(crate) rebar_gpu_bda: u64,
 }
 
 /// Raw placed-buffer logical extent captured from [`BufferAddressRegistry`].
@@ -370,7 +426,7 @@ impl BufferAddressRegistry {
 
     /// Register a logically bounded buffer's `(gpu_address, size, id)` (`is_uma_slab = false`).
     pub fn insert(&self, address: u64, size: u64, id: BufferId) {
-        self.insert_with_provenance(address, size, id, false);
+        self.insert_with_provenance(address, size, id, BackingProvenance::BOUNDED);
     }
 
     /// Register an auto-imported UMA slab or `GuestVaSync` fallback buffer (`is_uma_slab = true`).
@@ -378,10 +434,105 @@ impl BufferAddressRegistry {
     /// Used exclusively by [`UmaAutoImporter`] so root-descriptor provenance can distinguish
     /// unclamped UMA slab remainders from logically bounded committed/placed/inline buffers.
     pub fn insert_uma_slab(&self, address: u64, size: u64, id: BufferId) {
-        self.insert_with_provenance(address, size, id, true);
+        self.insert_with_provenance(address, size, id, BackingProvenance::UMA_SLAB);
     }
 
-    fn insert_with_provenance(&self, address: u64, size: u64, id: BufferId, is_uma_slab: bool) {
+    /// Register a pre-allocated ReBAR-coherent slab `(base_va, size, id, gpu_bda)`
+    /// (`is_uma_slab = false, is_rebar_coherent = true`).
+    ///
+    /// Returns `true` when a new registration (or replacement of a mismatched entry for `id`) was
+    /// recorded, or `false` when an identical live ReBAR entry already existed or the arguments
+    /// were invalid. Never marks the entry as owned by `UmaAutoImporter` or `ShadowArena`.
+    pub fn insert_rebar_slab(&self, base_va: u64, size: u64, id: BufferId, gpu_bda: u64) -> bool {
+        if base_va == 0 || size == 0 || gpu_bda == 0 {
+            return false;
+        }
+        if base_va.checked_add(size).is_none() || gpu_bda.checked_add(size).is_none() {
+            return false;
+        }
+        let mut inner = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(locations) = inner.by_id.get(&id).cloned() {
+            let mut exact_match = false;
+            for (loc_base, is_large) in &locations {
+                if *is_large {
+                    for &(_, lbase, lsize, entry_id, prov) in &inner.large {
+                        if entry_id == id
+                            && lbase == *loc_base
+                            && lbase == base_va
+                            && lsize == size
+                            && prov.is_rebar_coherent
+                            && !prov.is_uma_slab
+                            && prov.rebar_gpu_bda == gpu_bda
+                        {
+                            exact_match = true;
+                        }
+                    }
+                } else if let Some(bucket) = inner.by_base.get(loc_base) {
+                    for &(_, bsize, entry_id, prov) in bucket {
+                        if entry_id == id
+                            && *loc_base == base_va
+                            && bsize == size
+                            && prov.is_rebar_coherent
+                            && !prov.is_uma_slab
+                            && prov.rebar_gpu_bda == gpu_bda
+                        {
+                            exact_match = true;
+                        }
+                    }
+                }
+            }
+            if exact_match && locations.len() == 1 {
+                return false;
+            }
+            // Replace stale entry for the same recycled/updated `BufferId`.
+            inner.by_id.remove(&id);
+            let mut had_large = false;
+            for (old_base, is_large) in locations {
+                if is_large {
+                    had_large = true;
+                } else if let Some(bucket) = inner.by_base.get_mut(&old_base) {
+                    bucket.retain(|&(_, _, entry_id, _)| entry_id != id);
+                    if bucket.is_empty() {
+                        inner.by_base.remove(&old_base);
+                    }
+                }
+            }
+            if had_large {
+                inner.large.retain(|&(_, _, _, entry_id, _)| entry_id != id);
+            }
+            if inner.by_base.is_empty() {
+                inner.small_max_size = 0;
+            }
+        }
+        inner.next_seq = inner.next_seq.wrapping_add(1);
+        let seq = inner.next_seq;
+        let prov = BackingProvenance::rebar(gpu_bda);
+        let is_large = size > BUFFER_ADDR_LARGE_THRESHOLD;
+        if is_large {
+            inner.large.push((seq, base_va, size, id, prov));
+        } else {
+            if size > inner.small_max_size {
+                inner.small_max_size = size;
+            }
+            inner
+                .by_base
+                .entry(base_va)
+                .or_default()
+                .push((seq, size, id, prov));
+        }
+        inner.by_id.entry(id).or_default().push((base_va, is_large));
+        self.telemetry.insert_count.fetch_add(1, Ordering::Relaxed);
+        self.telemetry.mutation_gen.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    fn insert_with_provenance(
+        &self,
+        address: u64,
+        size: u64,
+        id: BufferId,
+        prov: BackingProvenance,
+    ) {
         if address == 0 || size == 0 {
             return;
         }
@@ -390,7 +541,7 @@ impl BufferAddressRegistry {
         let seq = inner.next_seq;
         let is_large = size > BUFFER_ADDR_LARGE_THRESHOLD;
         if is_large {
-            inner.large.push((seq, address, size, id, is_uma_slab));
+            inner.large.push((seq, address, size, id, prov));
         } else {
             if size > inner.small_max_size {
                 inner.small_max_size = size;
@@ -399,7 +550,7 @@ impl BufferAddressRegistry {
                 .by_base
                 .entry(address)
                 .or_default()
-                .push((seq, size, id, is_uma_slab));
+                .push((seq, size, id, prov));
         }
         inner.by_id.entry(id).or_default().push((address, is_large));
         self.telemetry.insert_count.fetch_add(1, Ordering::Relaxed);
@@ -616,23 +767,27 @@ impl BufferAddressRegistry {
             entries_guard.by_base.values().map(Vec::len).sum::<usize>() + entries_guard.large.len();
         let mut entries = Vec::with_capacity(total_entries);
         for (&base, bucket) in &entries_guard.by_base {
-            for &(seq, size, id, is_uma_slab) in bucket {
+            for &(seq, size, id, prov) in bucket {
                 entries.push(RawBackingEntry {
                     seq,
                     base,
                     size,
                     id,
-                    is_uma_slab,
+                    is_uma_slab: prov.is_uma_slab,
+                    is_rebar_coherent: prov.is_rebar_coherent,
+                    rebar_gpu_bda: prov.rebar_gpu_bda,
                 });
             }
         }
-        for &(seq, base, size, id, is_uma_slab) in &entries_guard.large {
+        for &(seq, base, size, id, prov) in &entries_guard.large {
             entries.push(RawBackingEntry {
                 seq,
                 base,
                 size,
                 id,
-                is_uma_slab,
+                is_uma_slab: prov.is_uma_slab,
+                is_rebar_coherent: prov.is_rebar_coherent,
+                rebar_gpu_bda: prov.rebar_gpu_bda,
             });
         }
         let live_id_count = entries_guard.by_id.len();
@@ -703,19 +858,27 @@ impl BufferAddressRegistry {
         }
     }
 
+    pub(super) fn resolve_raw_with_full_provenance(
+        &self,
+        address: u64,
+    ) -> Option<(BufferId, u64, u64, BackingProvenance)> {
+        let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let mut best: Option<(u64, BufferId, u64, u64, BackingProvenance)> = None;
+        inner.for_each_covering(address, |seq, base, size, id, prov| {
+            if best.is_none_or(|(best_seq, _, _, _, _)| seq > best_seq) {
+                let offset = address - base;
+                best = Some((seq, id, offset, size - offset, prov));
+            }
+        });
+        best.map(|(_, id, offset, rem, prov)| (id, offset, rem, prov))
+    }
+
     pub(super) fn resolve_raw_with_provenance(
         &self,
         address: u64,
     ) -> Option<(BufferId, u64, u64, bool)> {
-        let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        let mut best: Option<(u64, BufferId, u64, u64, bool)> = None;
-        inner.for_each_covering(address, |seq, base, size, id, is_uma_slab| {
-            if best.is_none_or(|(best_seq, _, _, _, _)| seq > best_seq) {
-                let offset = address - base;
-                best = Some((seq, id, offset, size - offset, is_uma_slab));
-            }
-        });
-        best.map(|(_, id, offset, rem, is_uma_slab)| (id, offset, rem, is_uma_slab))
+        self.resolve_raw_with_full_provenance(address)
+            .map(|(id, offset, rem, prov)| (id, offset, rem, prov.is_uma_slab))
     }
 
     /// Look up the newest live backing entry registered for `id` (O(1) in the common case).
@@ -725,32 +888,75 @@ impl BufferAddressRegistry {
         let mut best: Option<RawBackingEntry> = None;
         for &(base, is_large) in locations {
             if is_large {
-                for &(seq, lbase, size, entry_id, is_uma_slab) in &inner.large {
+                for &(seq, lbase, size, entry_id, prov) in &inner.large {
                     if entry_id == id && lbase == base && best.is_none_or(|prev| seq > prev.seq) {
                         best = Some(RawBackingEntry {
                             seq,
                             base: lbase,
                             size,
                             id: entry_id,
-                            is_uma_slab,
+                            is_uma_slab: prov.is_uma_slab,
+                            is_rebar_coherent: prov.is_rebar_coherent,
+                            rebar_gpu_bda: prov.rebar_gpu_bda,
                         });
                     }
                 }
             } else if let Some(bucket) = inner.by_base.get(&base) {
-                for &(seq, size, entry_id, is_uma_slab) in bucket {
+                for &(seq, size, entry_id, prov) in bucket {
                     if entry_id == id && best.is_none_or(|prev| seq > prev.seq) {
                         best = Some(RawBackingEntry {
                             seq,
                             base,
                             size,
                             id: entry_id,
-                            is_uma_slab,
+                            is_uma_slab: prov.is_uma_slab,
+                            is_rebar_coherent: prov.is_rebar_coherent,
+                            rebar_gpu_bda: prov.rebar_gpu_bda,
                         });
                     }
                 }
             }
         }
         best
+    }
+
+    /// Return `true` when the newest live backing entry covering `va` is a ReBAR-coherent slab.
+    #[must_use]
+    pub fn is_rebar_va(&self, va: u64) -> bool {
+        if va == 0 {
+            return false;
+        }
+        let effective = self.translate_lookup_va(va, 1);
+        self.resolve_raw_with_full_provenance(effective)
+            .is_some_and(|(_, _, _, prov)| prov.is_rebar_coherent)
+    }
+
+    /// Return `true` when `id` currently maps to a ReBAR-coherent slab entry.
+    #[must_use]
+    pub fn is_rebar_buffer(&self, id: BufferId) -> bool {
+        self.lookup_backing_by_id(id)
+            .is_some_and(|entry| entry.is_rebar_coherent)
+    }
+
+    /// Return all live ReBAR-coherent backing entries covering `va` (used for stale eviction
+    /// checks when `rebar_resolver` stops reporting a slab).
+    pub(super) fn rebar_entries_covering(&self, va: u64) -> Vec<RawBackingEntry> {
+        let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::new();
+        inner.for_each_covering(va, |seq, base, size, id, prov| {
+            if prov.is_rebar_coherent {
+                out.push(RawBackingEntry {
+                    seq,
+                    base,
+                    size,
+                    id,
+                    is_uma_slab: prov.is_uma_slab,
+                    is_rebar_coherent: true,
+                    rebar_gpu_bda: prov.rebar_gpu_bda,
+                });
+            }
+        });
+        out
     }
 
     pub(super) fn resolve_raw(&self, address: u64) -> Option<(BufferId, u64, u64)> {
@@ -775,15 +981,58 @@ impl BufferAddressRegistry {
         best.map(|(_, id, offset, rem)| (id, offset, rem))
     }
 
+    pub(super) fn resolve_host_address_raw_with_full_provenance(
+        &self,
+        host: &dyn HostGpu,
+        gpu_va: u64,
+    ) -> Option<(BufferId, u64, u64, BackingProvenance)> {
+        let (buf_id, offset, rem, prov) = self.resolve_raw_with_full_provenance(gpu_va)?;
+        let base = if prov.is_rebar_coherent && prov.rebar_gpu_bda != 0 {
+            prov.rebar_gpu_bda
+        } else {
+            host.buffer_address(buf_id).ok().filter(|&b| b != 0)?
+        };
+        base.checked_add(offset)
+            .map(|addr| (buf_id, addr, rem, prov))
+    }
+
+    pub(super) fn resolve_host_address_covering_raw_with_full_provenance(
+        &self,
+        host: &dyn HostGpu,
+        gpu_va: u64,
+        min_span: u64,
+    ) -> Option<(BufferId, u64, u64, BackingProvenance)> {
+        let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let mut best: Option<(u64, BufferId, u64, u64, BackingProvenance)> = None;
+        inner.for_each_covering(gpu_va, |seq, base, size, id, prov| {
+            if best.is_some_and(|(best_seq, _, _, _, _)| seq <= best_seq) {
+                return;
+            }
+            let offset = gpu_va - base;
+            let rem = size - offset;
+            if rem >= min_span {
+                let host_base = if prov.is_rebar_coherent && prov.rebar_gpu_bda != 0 {
+                    Some(prov.rebar_gpu_bda)
+                } else {
+                    host.buffer_address(id).ok().filter(|&b| b != 0)
+                };
+                if let Some(host_base) = host_base
+                    && let Some(addr) = host_base.checked_add(offset)
+                {
+                    best = Some((seq, id, addr, rem, prov));
+                }
+            }
+        });
+        best.map(|(_, id, addr, rem, prov)| (id, addr, rem, prov))
+    }
+
     pub(super) fn resolve_host_address_raw_with_provenance(
         &self,
         host: &dyn HostGpu,
         gpu_va: u64,
     ) -> Option<(BufferId, u64, u64, bool)> {
-        let (buf_id, offset, rem, is_uma_slab) = self.resolve_raw_with_provenance(gpu_va)?;
-        let base = host.buffer_address(buf_id).ok().filter(|&b| b != 0)?;
-        base.checked_add(offset)
-            .map(|addr| (buf_id, addr, rem, is_uma_slab))
+        self.resolve_host_address_raw_with_full_provenance(host, gpu_va)
+            .map(|(id, addr, rem, prov)| (id, addr, rem, prov.is_uma_slab))
     }
 
     pub(super) fn resolve_host_address_covering_raw_with_provenance(
@@ -792,23 +1041,8 @@ impl BufferAddressRegistry {
         gpu_va: u64,
         min_span: u64,
     ) -> Option<(BufferId, u64, u64, bool)> {
-        let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        let mut best: Option<(u64, BufferId, u64, u64, bool)> = None;
-        inner.for_each_covering(gpu_va, |seq, base, size, id, is_uma_slab| {
-            if best.is_some_and(|(best_seq, _, _, _, _)| seq <= best_seq) {
-                return;
-            }
-            let offset = gpu_va - base;
-            let rem = size - offset;
-            if rem >= min_span
-                && let Ok(host_base) = host.buffer_address(id)
-                && host_base != 0
-                && let Some(addr) = host_base.checked_add(offset)
-            {
-                best = Some((seq, id, addr, rem, is_uma_slab));
-            }
-        });
-        best.map(|(_, id, addr, rem, is_uma_slab)| (id, addr, rem, is_uma_slab))
+        self.resolve_host_address_covering_raw_with_full_provenance(host, gpu_va, min_span)
+            .map(|(id, addr, rem, prov)| (id, addr, rem, prov.is_uma_slab))
     }
 
     /// Resolve a GPU virtual address to `(BufferId, offset, remaining_size)`.
@@ -834,6 +1068,18 @@ impl BufferAddressRegistry {
         self.resolve_host_address_raw_with_provenance(host, effective)
     }
 
+    /// Resolve a guest GPU virtual address to
+    /// `(BufferId, host_addr, remaining_size, is_uma_slab, is_rebar_coherent)`.
+    pub fn resolve_host_address_with_rebar_provenance(
+        &self,
+        host: &dyn HostGpu,
+        gpu_va: u64,
+    ) -> Option<(BufferId, u64, u64, bool, bool)> {
+        let effective = self.translate_lookup_va(gpu_va, 1);
+        self.resolve_host_address_raw_with_full_provenance(host, effective)
+            .map(|(id, addr, rem, prov)| (id, addr, rem, prov.is_uma_slab, prov.is_rebar_coherent))
+    }
+
     /// Resolve a guest GPU virtual address to its live host buffer device address and remaining
     /// byte count.
     ///
@@ -854,6 +1100,20 @@ impl BufferAddressRegistry {
     ) -> Option<(BufferId, u64, u64, bool)> {
         let effective = self.translate_lookup_va(gpu_va, min_span);
         self.resolve_host_address_covering_raw_with_provenance(host, effective, min_span)
+    }
+
+    /// Resolve a guest GPU virtual address to
+    /// `(BufferId, host_addr, remaining_size, is_uma_slab, is_rebar_coherent)`,
+    /// preferring the newest host-valid entry whose `remaining_size >= min_span`.
+    pub fn resolve_host_address_covering_with_rebar_provenance(
+        &self,
+        host: &dyn HostGpu,
+        gpu_va: u64,
+        min_span: u64,
+    ) -> Option<(BufferId, u64, u64, bool, bool)> {
+        let effective = self.translate_lookup_va(gpu_va, min_span);
+        self.resolve_host_address_covering_raw_with_full_provenance(host, effective, min_span)
+            .map(|(id, addr, rem, prov)| (id, addr, rem, prov.is_uma_slab, prov.is_rebar_coherent))
     }
 
     /// Resolve a guest GPU virtual address to its live host buffer device address and remaining
@@ -1447,6 +1707,14 @@ pub struct UmaAutoImporter {
     pub(super) device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
     pub(super) deferred_buffer_reaper: Option<Arc<crate::resource::DeferredBufferReaper>>,
     pub(super) backing_alias_resolver: Option<BackingAliasResolver>,
+    /// Optional direct ReBAR slab resolver checked before `contiguous_committed_readable_span` /
+    /// `import_host_buffer` (`#1075`). ReBAR slabs are owned by the allocator, never added to
+    /// `imported_regions.slabs`.
+    pub(super) rebar_resolver: Option<RebarBackingResolver>,
+    /// Optional guest allocation-origin query retained for diagnostics (`#1075`).
+    pub(super) allocation_origin_query: Option<GuestAllocationOriginQueryCallback>,
+    /// Shared per-device ReBAR telemetry counter block (`#1075`).
+    pub(super) rebar_telemetry: Arc<RebarTelemetry>,
     /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss, paired
     /// with their base/size, lifetime pins, and non-overlap range reservations, plus bounded
     /// `GuestVaSync` fallback buffers for `import_overlap`, `no_import_align`,
@@ -1486,6 +1754,9 @@ impl UmaAutoImporter {
             device_timeline: None,
             deferred_buffer_reaper: None,
             backing_alias_resolver: None,
+            rebar_resolver: None,
+            allocation_origin_query: None,
+            rebar_telemetry: Arc::new(RebarTelemetry::new()),
             imported_regions: Mutex::new(UmaImporterState::default()),
         }
     }
@@ -1550,6 +1821,94 @@ impl UmaAutoImporter {
     ) -> Self {
         self.backing_alias_resolver = backing_alias_resolver;
         self
+    }
+
+    /// Install the optional direct [`RebarBackingResolver`] checked before
+    /// `contiguous_committed_readable_span` / `import_host_buffer` (`#1075`).
+    pub fn with_rebar_resolver(mut self, rebar_resolver: Option<RebarBackingResolver>) -> Self {
+        self.rebar_resolver = rebar_resolver;
+        self
+    }
+
+    /// Install the optional [`GuestAllocationOriginQueryCallback`] (`#1075`).
+    pub fn with_allocation_origin_query(
+        mut self,
+        allocation_origin_query: Option<GuestAllocationOriginQueryCallback>,
+    ) -> Self {
+        self.allocation_origin_query = allocation_origin_query;
+        self
+    }
+
+    /// Share the device's [`RebarTelemetry`] counter block (`#1075`).
+    pub fn with_rebar_telemetry(mut self, rebar_telemetry: Arc<RebarTelemetry>) -> Self {
+        self.rebar_telemetry = rebar_telemetry;
+        self
+    }
+
+    /// Resolve `[va .. va + size)` directly through `rebar_resolver`, validating full containment
+    /// and registering the slab in `buffer_addrs` as ReBAR-coherent (`is_uma_slab = false,
+    /// is_rebar_coherent = true`) without inserting into `imported_regions.slabs`.
+    ///
+    /// Evicts any stale ReBAR entry covering `va` whose backing no longer matches `rebar_resolver`.
+    /// Partial-outside-bounds queries never evict a still-live slab and never blindly alias as
+    /// ReBAR.
+    fn try_resolve_and_register_rebar(&self, va: u64, size: u64) -> Option<RebarSlabBacking> {
+        let resolver = self.rebar_resolver.as_ref()?;
+        let va_usize = usize::try_from(va).ok()?;
+        let size_usize = usize::try_from(size.max(1)).ok()?;
+        if let Some(slab) = resolver(va_usize, size_usize)
+            && validate_rebar_slab_covers(slab, va, size.max(1)).is_some()
+        {
+            // Evict any stale ReBAR entries covering `va` that no longer match this slab.
+            for existing in self.buffer_addrs.rebar_entries_covering(va) {
+                if existing.id != slab.buffer_id
+                    || existing.base != slab.base_va as u64
+                    || existing.size != slab.size as u64
+                    || existing.rebar_gpu_bda != slab.gpu_bda
+                {
+                    self.buffer_addrs.remove_by_id(existing.id);
+                }
+            }
+            if self.buffer_addrs.insert_rebar_slab(
+                slab.base_va as u64,
+                slab.size as u64,
+                slab.buffer_id,
+                slab.gpu_bda,
+            ) {
+                self.rebar_telemetry
+                    .record_slab_registered(slab.size as u64);
+            }
+            return Some(slab);
+        }
+        // `rebar_resolver` returned `None` (or failed full containment). Evict only entries that
+        // `rebar_resolver` confirms are no longer live, leaving still-live slabs intact when the
+        // request merely extends past `[slab.base_va .. slab.base_va + slab.size)`.
+        self.evict_stale_rebar_covering(va);
+        None
+    }
+
+    fn evict_stale_rebar_covering(&self, va: u64) {
+        let Some(resolver) = self.rebar_resolver.as_ref() else {
+            return;
+        };
+        for existing in self.buffer_addrs.rebar_entries_covering(va) {
+            let (Ok(old_base), Ok(old_size)) = (
+                usize::try_from(existing.base),
+                usize::try_from(existing.size),
+            ) else {
+                self.buffer_addrs.remove_by_id(existing.id);
+                continue;
+            };
+            let still_live = resolver(old_base, old_size).is_some_and(|s| {
+                s.buffer_id == existing.id
+                    && s.base_va == old_base
+                    && s.size == old_size
+                    && s.gpu_bda == existing.rebar_gpu_bda
+            });
+            if !still_live {
+                self.buffer_addrs.remove_by_id(existing.id);
+            }
+        }
     }
 
     /// Resolve `[va .. va + size)` through the installed backing-VA alias resolver, returning
@@ -2297,6 +2656,19 @@ impl UmaAutoImporter {
                 BackingAlias::NotAliased => (guest_va, false),
                 BackingAlias::NonContiguousOrUnmapped => (guest_va, true),
             };
+            if self.is_xbox
+                && self.rebar_resolver.is_some()
+                && self
+                    .try_resolve_and_register_rebar(target_va, min_span)
+                    .is_some()
+            {
+                self.rebar_telemetry.record_uma_direct_hit();
+                if let Some(res) =
+                    resolve_covering_raw(&self.buffer_addrs, &*self.host, target_va, min_span)
+                {
+                    return Ok(res);
+                }
+            }
             if let Some(res) =
                 resolve_covering_raw(&self.buffer_addrs, &*self.host, target_va, min_span)
             {
@@ -2435,6 +2807,19 @@ impl UmaAutoImporter {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             // Double-checked locking prevents duplicate concurrent imports of the same region.
+            if self.is_xbox
+                && self.rebar_resolver.is_some()
+                && self
+                    .try_resolve_and_register_rebar(target_va, min_span)
+                    .is_some()
+            {
+                self.rebar_telemetry.record_uma_direct_hit();
+                if let Some(res) =
+                    resolve_covering_raw(&self.buffer_addrs, &*self.host, target_va, min_span)
+                {
+                    return Ok(res);
+                }
+            }
             if let Some(res) =
                 resolve_covering_raw(&self.buffer_addrs, &*self.host, target_va, min_span)
             {
@@ -2501,12 +2886,11 @@ impl UmaAutoImporter {
             return None;
         }
         let _ = va.checked_add(size)?;
+        let query = self.virtual_allocation_query.as_ref();
         let align = self
             .host
             .host_memory_import_alignment()
-            .filter(|&a| a != 0 && a.is_power_of_two())?;
-        let query = self.virtual_allocation_query.as_ref()?;
-        self.memory_pinner.as_ref()?;
+            .filter(|&a| a != 0 && a.is_power_of_two());
         for attempt in 0..3usize {
             let target_va = match self.resolve_backing_alias(va, size) {
                 BackingAlias::ContiguousBacking { backing_va } => {
@@ -2519,6 +2903,13 @@ impl UmaAutoImporter {
                 BackingAlias::NonContiguousOrUnmapped => return None,
                 BackingAlias::NotAliased => va,
             };
+            if let Some(slab) = self.try_resolve_and_register_rebar(target_va, size) {
+                self.rebar_telemetry.record_uma_direct_hit();
+                return Some((slab.buffer_id, target_va - slab.base_va as u64, target_va));
+            }
+            let align = align?;
+            let query = query?;
+            self.memory_pinner.as_ref()?;
             {
                 let state = self
                     .imported_regions
@@ -2626,6 +3017,35 @@ impl UmaAutoImporter {
         .map(|((id, off), rem)| (id, off, rem))
     }
 
+    /// Resolve a guest VA to
+    /// `(BufferId, host_device_address, remaining_size, is_uma_slab, is_rebar_coherent)`,
+    /// auto-importing a committed readable Xbox UMA window on miss (or resolving directly through
+    /// `rebar_resolver` without host import).
+    pub fn resolve_or_auto_import_host_address_with_rebar_provenance(
+        &self,
+        guest_va: u64,
+        min_span_bytes: u64,
+    ) -> Result<(BufferId, u64, u64, bool, bool), &'static str> {
+        self.ensure_imported(
+            guest_va,
+            min_span_bytes,
+            false,
+            |reg, host, va, span| {
+                reg.resolve_host_address_covering_raw_with_full_provenance(host, va, span)
+                    .map(|(id, addr, rem, prov)| {
+                        ((id, addr, prov.is_uma_slab, prov.is_rebar_coherent), rem)
+                    })
+            },
+            |reg, host, va| {
+                reg.resolve_host_address_raw_with_full_provenance(host, va)
+                    .map(|(id, addr, rem, prov)| {
+                        ((id, addr, prov.is_uma_slab, prov.is_rebar_coherent), rem)
+                    })
+            },
+        )
+        .map(|((id, addr, is_uma, is_rebar), rem)| (id, addr, rem, is_uma, is_rebar))
+    }
+
     /// Resolve a guest VA to `(BufferId, host_device_address, remaining_size, is_uma_slab)`,
     /// auto-importing a committed readable Xbox UMA window on miss or when a prior capped window
     /// ends before `min_span_bytes` inside a larger committed guest region.
@@ -2634,20 +3054,8 @@ impl UmaAutoImporter {
         guest_va: u64,
         min_span_bytes: u64,
     ) -> Result<(BufferId, u64, u64, bool), &'static str> {
-        self.ensure_imported(
-            guest_va,
-            min_span_bytes,
-            false,
-            |reg, host, va, span| {
-                reg.resolve_host_address_covering_raw_with_provenance(host, va, span)
-                    .map(|(id, addr, rem, is_uma)| ((id, addr, is_uma), rem))
-            },
-            |reg, host, va| {
-                reg.resolve_host_address_raw_with_provenance(host, va)
-                    .map(|(id, addr, rem, is_uma)| ((id, addr, is_uma), rem))
-            },
-        )
-        .map(|((id, addr, is_uma), rem)| (id, addr, rem, is_uma))
+        self.resolve_or_auto_import_host_address_with_rebar_provenance(guest_va, min_span_bytes)
+            .map(|(id, addr, rem, is_uma, _)| (id, addr, rem, is_uma))
     }
 
     /// Resolve a guest VA to `(host_device_address, remaining_size)`, auto-importing a committed

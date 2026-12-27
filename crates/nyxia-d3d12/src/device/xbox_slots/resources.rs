@@ -299,281 +299,109 @@ unsafe fn xbox_create_placed_resource_x_inner(
     };
     let res = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => {
-            let alias = dev
-                .state
-                .uma_importer
-                .resolve_backing_alias(resource_location, rd.width);
-            let (effective_va, is_contiguous_alias, is_non_contiguous_alias) = match alias {
-                BackingAlias::ContiguousBacking { backing_va } => (backing_va, true, false),
-                BackingAlias::NonContiguousOrUnmapped => (resource_location, false, true),
-                BackingAlias::NotAliased => (resource_location, false, false),
-            };
-            if let Some(query) = dev
-                .state
-                .virtual_allocation_query
-                .as_ref()
-                .cloned()
-                .filter(|q| is_committed_readable_guest_range(q, effective_va, rd.width))
-            {
+            // ReBAR direct slab aliasing (`#1075`): check `rebar_resolver` first and validate full
+            // containment `[resource_location .. resource_location + rd.width)` inside the slab.
+            // Aliased placed resources MUST NOT destroy `slab.buffer_id` or call
+            // `buffer_addrs.remove_by_id(slab.buffer_id)` on drop.
+            let rebar_match = dev.state.rebar_resolver.as_ref().and_then(|resolver| {
+                let va_usize = usize::try_from(resource_location).ok()?;
+                let size_usize = usize::try_from(rd.width).ok()?;
+                let slab = resolver(va_usize, size_usize)?;
+                let offset =
+                    crate::cmdlist::validate_rebar_slab_covers(slab, resource_location, rd.width)?;
+                Some((slab, offset))
+            });
+            if let Some((slab, slab_offset)) = rebar_match {
+                let slab_base = slab.base_va as u64;
+                let slab_size = slab.size as u64;
+                if dev.state.buffer_addrs.insert_rebar_slab(
+                    slab_base,
+                    slab_size,
+                    slab.buffer_id,
+                    slab.gpu_bda,
+                ) {
+                    dev.state.rebar_telemetry.record_slab_registered(slab_size);
+                }
+                dev.state.rebar_telemetry.record_placed_alias_hit();
                 diag.memory_class = Some(MemoryClass::Upload);
                 diag.heap = Some(ResourceHeapDiag::XboxPlacedX {
                     memory_class: MemoryClass::Upload,
                     location_present: true,
                 });
-                let upload_buf_desc = BufferDesc {
-                    memory: MemoryClass::Upload,
-                    ..buf_desc
+                trace.backing = "buffer-rebar-alias";
+                let on_drop = register_placed_buffer_drop_hook(
+                    &dev.state.buffer_addrs,
+                    resource_location,
+                    rd.width,
+                    None,
+                );
+                new_resource_with_aliased_host_import_and_drop_hook(
+                    Arc::clone(&dev.state.host),
+                    ResourceHandle::Buffer(slab.buffer_id),
+                    slab_offset,
+                    rd,
+                    D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                    D3D12_HEAP_FLAG_NONE,
+                    MemoryClass::Upload,
+                    resource_location,
+                    &dev.state.upload_tracker,
+                    resource_location as usize,
+                    Arc::clone(&dev.state.uma_importer) as Arc<dyn std::any::Any + Send + Sync>,
+                    Some(on_drop),
+                )
+            } else {
+                let alias = dev
+                    .state
+                    .uma_importer
+                    .resolve_backing_alias(resource_location, rd.width);
+                let (effective_va, is_contiguous_alias, is_non_contiguous_alias) = match alias {
+                    BackingAlias::ContiguousBacking { backing_va } => (backing_va, true, false),
+                    BackingAlias::NonContiguousOrUnmapped => (resource_location, false, true),
+                    BackingAlias::NotAliased => (resource_location, false, false),
                 };
-                let req_touches_physical =
-                    range_touches_physical_allocation(&query, effective_va, rd.width);
-                // Translate via `backing_alias_resolver` FIRST:
-                // - `ContiguousBacking { backing_va }`: resolve/import/alias a zero-copy slab in
-                //   the stable backing pool at `backing_va` (NEVER pinning or importing `dest_va`).
-                // - `NonContiguousOrUnmapped`: skip zero-copy imports and fall back cleanly to
-                //   transient-pinned `buffer-upload-sync`.
-                // - `NotAliased`: alias a non-physical slab directly, or for static `MEM_PHYSICAL`
-                //   reuse any covering slab first, then prefer evictable direct import (falling
-                //   back to `resolve_or_import_slab` for unaligned/overlapping static physical).
-                let initial_slab = if is_non_contiguous_alias {
-                    None
-                } else if is_contiguous_alias || !req_touches_physical {
-                    dev.state
-                        .uma_importer
-                        .resolve_or_import_slab_with_va(resource_location, rd.width)
-                } else {
-                    dev.state
-                        .uma_importer
-                        .find_existing_slab(effective_va, rd.width)
-                        .map(|(buf_id, offset)| (buf_id, offset, effective_va))
-                };
-                if let Some((slab_buf_id, slab_offset, slab_va)) = initial_slab {
-                    // Do not insert `(slab_va, rd.width, slab_buf_id)` into `buffer_addrs`:
-                    // `UmaAutoImporter` already registered the covering `(slab_base, slab_size,
-                    // slab_buf_id)` entry (keyed by `backing_va` for aliased ranges), and
-                    // `BufferAddressRegistry` translates `dest_va -> backing_va` automatically.
-                    trace.backing = "buffer-uma-alias";
-                    let on_drop = register_placed_buffer_drop_hook(
-                        &dev.state.buffer_addrs,
-                        resource_location,
-                        rd.width,
-                        None,
-                    );
-                    new_resource_with_aliased_host_import_and_drop_hook(
-                        Arc::clone(&dev.state.host),
-                        ResourceHandle::Buffer(slab_buf_id),
-                        slab_offset,
-                        rd,
-                        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
-                        D3D12_HEAP_FLAG_NONE,
-                        MemoryClass::Upload,
-                        resource_location,
-                        &dev.state.upload_tracker,
-                        slab_va as usize,
-                        Arc::clone(&dev.state.uma_importer) as Arc<dyn std::any::Any + Send + Sync>,
-                        Some(on_drop),
-                    )
-                } else {
-                    let candidate_import_size = (!is_non_contiguous_alias)
-                        .then(|| {
-                            compute_placed_buffer_import_size(
-                                effective_va,
-                                rd.width,
-                                dev.state.host.host_memory_import_alignment(),
-                            )
-                        })
-                        .flatten();
-                    let import_touches_physical = candidate_import_size.is_some_and(|size| {
-                        range_touches_physical_allocation(&query, effective_va, size)
+                if let Some(query) = dev
+                    .state
+                    .virtual_allocation_query
+                    .as_ref()
+                    .cloned()
+                    .filter(|q| is_committed_readable_guest_range(q, effective_va, rd.width))
+                {
+                    diag.memory_class = Some(MemoryClass::Upload);
+                    diag.heap = Some(ResourceHeapDiag::XboxPlacedX {
+                        memory_class: MemoryClass::Upload,
+                        location_present: true,
                     });
-                    let tail_bleeds_other_physical = candidate_import_size.is_some_and(|size| {
-                        if size <= rd.width {
-                            return false;
-                        }
-                        let Some(tail_start) = effective_va.checked_add(rd.width) else {
-                            return true;
-                        };
-                        let tail_len = size - rd.width;
-                        let last_req_phys_base = usize::try_from(tail_start - 1)
-                            .ok()
-                            .and_then(|addr| query(addr))
-                            .filter(|info| info.is_physical)
-                            .map(|info| info.allocation_base);
-                        range_touches_other_physical_allocation(
-                            &query,
-                            tail_start,
-                            tail_len,
-                            last_req_phys_base,
-                        )
-                    });
-                    let import_size = candidate_import_size.filter(|&size| {
-                        !tail_bleeds_other_physical
-                            && is_committed_readable_guest_range(&query, effective_va, size)
-                            && dev
-                                .state
-                                .uma_importer
-                                .resolve_backing_alias(effective_va, size)
-                                == BackingAlias::NotAliased
-                    });
-                    enum PlacedExternalImport {
-                        Direct(
-                            gantry_host_api::BufferId,
-                            Box<dyn crate::exports::GuestMemoryPin>,
-                            crate::resource::HostImportRangeGuard,
-                        ),
-                        Evictable(
-                            gantry_host_api::BufferId,
-                            crate::resource::EvictableExternalHostImport,
-                        ),
-                    }
-                    let imported_backing = if let Some(import_size) = import_size {
-                        if let Some(range_guard) = dev
-                            .state
-                            .active_host_imports
-                            .try_reserve(effective_va as usize, import_size as usize)
-                        {
-                            // Tail pages past `rd.width` up to the rounded `import_size` stay pinned
-                            // for the lifetime of the imported buffer (or until evicted by
-                            // `UpdatePageMappingsX` for a previously static `MEM_PHYSICAL` range).
-                            if let Some(pin) = dev.state.memory_pinner.as_ref().and_then(|p| {
-                                p.pin_readable(effective_va as usize, import_size as usize)
-                            }) {
-                                // Post-pin ABA guard: verify `effective_va` did not become an
-                                // `UpdatePageMappingsX` destination just before `pin` was acquired.
-                                if dev
-                                    .state
-                                    .uma_importer
-                                    .resolve_backing_alias(effective_va, import_size)
-                                    != BackingAlias::NotAliased
-                                {
-                                    drop(pin);
-                                    drop(range_guard);
-                                    None
-                                } else {
-                                    let import_buf_desc = BufferDesc {
-                                        size: import_size,
-                                        ..upload_buf_desc
-                                    };
-                                    // SAFETY: `is_committed_readable_guest_range` verified coverage
-                                    // for `[effective_va .. effective_va + import_size)`,
-                                    // `range_guard` reserves that range against overlapping live
-                                    // host imports across the device, and `pin` prevents release,
-                                    // decommit, or readability revocation until after `wait_idle()`
-                                    // and `destroy_buffer()` in `ResourceInner::drop` or
-                                    // `evict_overlapping_slabs` (both leak via `mem::forget` if
-                                    // `wait_idle()` fails); base and `import_size` are multiples
-                                    // of `host_memory_import_alignment()`.
-                                    match unsafe {
-                                        dev.state.host.import_host_buffer(
-                                            &import_buf_desc,
-                                            effective_va as usize,
-                                        )
-                                    } {
-                                        Ok(buf_id) => {
-                                            dev.state.buffer_addrs.insert(
-                                                effective_va,
-                                                rd.width,
-                                                buf_id,
-                                            );
-                                            if import_touches_physical {
-                                                let evictable = Arc::new(Mutex::new(Some(
-                                                    ExternalHostImportBacking {
-                                                        base: effective_va,
-                                                        size: import_size,
-                                                        buf_id,
-                                                        pin,
-                                                        range_guard,
-                                                    },
-                                                )));
-                                                dev.state
-                                                    .uma_importer
-                                                    .register_evictable_placed_import(
-                                                        Arc::downgrade(&evictable),
-                                                    );
-                                                Some(PlacedExternalImport::Evictable(
-                                                    buf_id, evictable,
-                                                ))
-                                            } else {
-                                                Some(PlacedExternalImport::Direct(
-                                                    buf_id,
-                                                    pin,
-                                                    range_guard,
-                                                ))
-                                            }
-                                        }
-                                        Err(_) => {
-                                            drop(pin);
-                                            drop(range_guard);
-                                            None
-                                        }
-                                    }
-                                }
-                            } else {
-                                drop(range_guard);
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
+                    let upload_buf_desc = BufferDesc {
+                        memory: MemoryClass::Upload,
+                        ..buf_desc
                     };
-                    if let Some(imported) = imported_backing {
-                        trace.backing = "buffer-imported";
-                        match imported {
-                            PlacedExternalImport::Direct(buf_id, pin, range_guard) => {
-                                let on_drop = register_placed_buffer_drop_hook(
-                                    &dev.state.buffer_addrs,
-                                    resource_location,
-                                    rd.width,
-                                    Some(buf_id),
-                                );
-                                new_resource_with_external_host_import_and_drop_hook(
-                                    Arc::clone(&dev.state.host),
-                                    ResourceHandle::Buffer(buf_id),
-                                    rd,
-                                    D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
-                                    D3D12_HEAP_FLAG_NONE,
-                                    MemoryClass::Upload,
-                                    resource_location,
-                                    &dev.state.upload_tracker,
-                                    effective_va as usize,
-                                    pin,
-                                    range_guard,
-                                    Some(on_drop),
-                                )
-                            }
-                            PlacedExternalImport::Evictable(buf_id, evictable) => {
-                                let on_drop = register_placed_buffer_drop_hook(
-                                    &dev.state.buffer_addrs,
-                                    resource_location,
-                                    rd.width,
-                                    Some(buf_id),
-                                );
-                                new_resource_with_evictable_external_host_import(
-                                    Arc::clone(&dev.state.host),
-                                    ResourceHandle::Buffer(buf_id),
-                                    rd,
-                                    D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
-                                    D3D12_HEAP_FLAG_NONE,
-                                    MemoryClass::Upload,
-                                    resource_location,
-                                    &dev.state.upload_tracker,
-                                    effective_va as usize,
-                                    evictable,
-                                    on_drop,
-                                )
-                            }
-                        }
-                    } else if !is_non_contiguous_alias
-                        && !is_contiguous_alias
-                        && req_touches_physical
-                        && let Some((slab_buf_id, slab_offset, slab_va)) = dev
-                            .state
+                    let req_touches_physical =
+                        range_touches_physical_allocation(&query, effective_va, rd.width);
+                    // Translate via `backing_alias_resolver` FIRST:
+                    // - `ContiguousBacking { backing_va }`: resolve/import/alias a zero-copy slab in
+                    //   the stable backing pool at `backing_va` (NEVER pinning or importing `dest_va`).
+                    // - `NonContiguousOrUnmapped`: skip zero-copy imports and fall back cleanly to
+                    //   transient-pinned `buffer-upload-sync`.
+                    // - `NotAliased`: alias a non-physical slab directly, or for static `MEM_PHYSICAL`
+                    //   reuse any covering slab first, then prefer evictable direct import (falling
+                    //   back to `resolve_or_import_slab` for unaligned/overlapping static physical).
+                    let initial_slab = if is_non_contiguous_alias {
+                        None
+                    } else if is_contiguous_alias || !req_touches_physical {
+                        dev.state
                             .uma_importer
                             .resolve_or_import_slab_with_va(resource_location, rd.width)
-                    {
-                        // Unaligned or overlapping static `MEM_PHYSICAL` placed buffer: coalesce
-                        // onto a bounded zero-copy slab instead of falling back to `GuestVaSync`.
+                    } else {
+                        dev.state
+                            .uma_importer
+                            .find_existing_slab(effective_va, rd.width)
+                            .map(|(buf_id, offset)| (buf_id, offset, effective_va))
+                    };
+                    if let Some((slab_buf_id, slab_offset, slab_va)) = initial_slab {
+                        // Do not insert `(slab_va, rd.width, slab_buf_id)` into `buffer_addrs`:
+                        // `UmaAutoImporter` already registered the covering `(slab_base, slab_size,
+                        // slab_buf_id)` entry (keyed by `backing_va` for aliased ranges), and
+                        // `BufferAddressRegistry` translates `dest_va -> backing_va` automatically.
                         trace.backing = "buffer-uma-alias";
                         let on_drop = register_placed_buffer_drop_hook(
                             &dev.state.buffer_addrs,
@@ -597,178 +425,406 @@ unsafe fn xbox_create_placed_resource_x_inner(
                             Some(on_drop),
                         )
                     } else {
-                        let buf_id = match dev.state.host.create_buffer(&upload_buf_desc) {
-                            Ok(id) => id,
-                            Err(error) => {
-                                trace.backing = "none";
-                                return fail_resource_create_host(
-                                    &mut diag,
-                                    "host_create_buffer_failed",
-                                    error,
-                                    map_resource_host_error(error),
-                                );
-                            }
-                        };
-                        let use_transient_pinner = req_touches_physical
-                            || import_touches_physical
-                            || is_non_contiguous_alias;
-                        let initial_bytes: Option<Vec<u8>> =
-                            if is_committed_readable_guest_range(&query, effective_va, rd.width) {
-                                if use_transient_pinner
-                                    && let Some(pinner) = dev.state.memory_pinner.as_ref()
-                                {
-                                    // Hold a short-lived transient pin across the initial snapshot
-                                    // read and drop it BEFORE mapping/uploading to the host buffer.
-                                    if let Some(transient_pin) = pinner
-                                        .pin_readable(effective_va as usize, rd.width as usize)
+                        let candidate_import_size = (!is_non_contiguous_alias)
+                            .then(|| {
+                                compute_placed_buffer_import_size(
+                                    effective_va,
+                                    rd.width,
+                                    dev.state.host.host_memory_import_alignment(),
+                                )
+                            })
+                            .flatten();
+                        let import_touches_physical = candidate_import_size.is_some_and(|size| {
+                            range_touches_physical_allocation(&query, effective_va, size)
+                        });
+                        let tail_bleeds_other_physical =
+                            candidate_import_size.is_some_and(|size| {
+                                if size <= rd.width {
+                                    return false;
+                                }
+                                let Some(tail_start) = effective_va.checked_add(rd.width) else {
+                                    return true;
+                                };
+                                let tail_len = size - rd.width;
+                                let last_req_phys_base = usize::try_from(tail_start - 1)
+                                    .ok()
+                                    .and_then(|addr| query(addr))
+                                    .filter(|info| info.is_physical)
+                                    .map(|info| info.allocation_base);
+                                range_touches_other_physical_allocation(
+                                    &query,
+                                    tail_start,
+                                    tail_len,
+                                    last_req_phys_base,
+                                )
+                            });
+                        let import_size = candidate_import_size.filter(|&size| {
+                            !tail_bleeds_other_physical
+                                && is_committed_readable_guest_range(&query, effective_va, size)
+                                && dev
+                                    .state
+                                    .uma_importer
+                                    .resolve_backing_alias(effective_va, size)
+                                    == BackingAlias::NotAliased
+                        });
+                        enum PlacedExternalImport {
+                            Direct(
+                                gantry_host_api::BufferId,
+                                Box<dyn crate::exports::GuestMemoryPin>,
+                                crate::resource::HostImportRangeGuard,
+                            ),
+                            Evictable(
+                                gantry_host_api::BufferId,
+                                crate::resource::EvictableExternalHostImport,
+                            ),
+                        }
+                        let imported_backing = if let Some(import_size) = import_size {
+                            if let Some(range_guard) = dev
+                                .state
+                                .active_host_imports
+                                .try_reserve(effective_va as usize, import_size as usize)
+                            {
+                                // Tail pages past `rd.width` up to the rounded `import_size` stay pinned
+                                // for the lifetime of the imported buffer (or until evicted by
+                                // `UpdatePageMappingsX` for a previously static `MEM_PHYSICAL` range).
+                                if let Some(pin) = dev.state.memory_pinner.as_ref().and_then(|p| {
+                                    p.pin_readable(effective_va as usize, import_size as usize)
+                                }) {
+                                    // Post-pin ABA guard: verify `effective_va` did not become an
+                                    // `UpdatePageMappingsX` destination just before `pin` was acquired.
+                                    if dev
+                                        .state
+                                        .uma_importer
+                                        .resolve_backing_alias(effective_va, import_size)
+                                        != BackingAlias::NotAliased
                                     {
-                                        let bytes = if is_committed_readable_guest_range(
-                                            &query,
-                                            effective_va,
-                                            rd.width,
-                                        ) {
-                                            // SAFETY: `transient_pin` keeps
-                                            // `[effective_va .. effective_va + rd.width)` committed
-                                            // and CPU-readable, and
-                                            // `is_committed_readable_guest_range` verified the span.
-                                            let src = unsafe {
-                                                std::slice::from_raw_parts(
-                                                    effective_va as usize as *const u8,
-                                                    rd.width as usize,
-                                                )
-                                            };
-                                            Some(src.to_vec())
-                                        } else {
-                                            None
-                                        };
-                                        drop(transient_pin);
-                                        bytes
-                                    } else {
+                                        drop(pin);
+                                        drop(range_guard);
                                         None
+                                    } else {
+                                        let import_buf_desc = BufferDesc {
+                                            size: import_size,
+                                            ..upload_buf_desc
+                                        };
+                                        // SAFETY: `is_committed_readable_guest_range` verified coverage
+                                        // for `[effective_va .. effective_va + import_size)`,
+                                        // `range_guard` reserves that range against overlapping live
+                                        // host imports across the device, and `pin` prevents release,
+                                        // decommit, or readability revocation until after `wait_idle()`
+                                        // and `destroy_buffer()` in `ResourceInner::drop` or
+                                        // `evict_overlapping_slabs` (both leak via `mem::forget` if
+                                        // `wait_idle()` fails); base and `import_size` are multiples
+                                        // of `host_memory_import_alignment()`.
+                                        match unsafe {
+                                            dev.state.host.import_host_buffer(
+                                                &import_buf_desc,
+                                                effective_va as usize,
+                                            )
+                                        } {
+                                            Ok(buf_id) => {
+                                                dev.state.buffer_addrs.insert(
+                                                    effective_va,
+                                                    rd.width,
+                                                    buf_id,
+                                                );
+                                                if import_touches_physical {
+                                                    let evictable = Arc::new(Mutex::new(Some(
+                                                        ExternalHostImportBacking {
+                                                            base: effective_va,
+                                                            size: import_size,
+                                                            buf_id,
+                                                            pin,
+                                                            range_guard,
+                                                        },
+                                                    )));
+                                                    dev.state
+                                                        .uma_importer
+                                                        .register_evictable_placed_import(
+                                                            Arc::downgrade(&evictable),
+                                                        );
+                                                    Some(PlacedExternalImport::Evictable(
+                                                        buf_id, evictable,
+                                                    ))
+                                                } else {
+                                                    Some(PlacedExternalImport::Direct(
+                                                        buf_id,
+                                                        pin,
+                                                        range_guard,
+                                                    ))
+                                                }
+                                            }
+                                            Err(_) => {
+                                                drop(pin);
+                                                drop(range_guard);
+                                                None
+                                            }
+                                        }
                                     }
                                 } else {
-                                    // SAFETY: `is_committed_readable_guest_range` verified that
-                                    // `[effective_va .. effective_va + rd.width)` is committed,
-                                    // CPU-readable, and fits in `usize`.
-                                    let src = unsafe {
-                                        std::slice::from_raw_parts(
-                                            effective_va as usize as *const u8,
-                                            rd.width as usize,
-                                        )
-                                    };
-                                    // Snapshot once so `last_flushed` matches the exact bytes uploaded
-                                    // to host even if the guest mutates `effective_va` concurrently.
-                                    Some(src.to_vec())
+                                    drop(range_guard);
+                                    None
                                 }
                             } else {
                                 None
-                            };
-                        let mut initial_snapshot = None;
-                        if let Some(initial) = initial_bytes {
-                            let mut mapped = match dev.state.host.map_buffer(buf_id, 0, rd.width) {
-                                Ok(m) => m,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(imported) = imported_backing {
+                            trace.backing = "buffer-imported";
+                            match imported {
+                                PlacedExternalImport::Direct(buf_id, pin, range_guard) => {
+                                    let on_drop = register_placed_buffer_drop_hook(
+                                        &dev.state.buffer_addrs,
+                                        resource_location,
+                                        rd.width,
+                                        Some(buf_id),
+                                    );
+                                    new_resource_with_external_host_import_and_drop_hook(
+                                        Arc::clone(&dev.state.host),
+                                        ResourceHandle::Buffer(buf_id),
+                                        rd,
+                                        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                                        D3D12_HEAP_FLAG_NONE,
+                                        MemoryClass::Upload,
+                                        resource_location,
+                                        &dev.state.upload_tracker,
+                                        effective_va as usize,
+                                        pin,
+                                        range_guard,
+                                        Some(on_drop),
+                                    )
+                                }
+                                PlacedExternalImport::Evictable(buf_id, evictable) => {
+                                    let on_drop = register_placed_buffer_drop_hook(
+                                        &dev.state.buffer_addrs,
+                                        resource_location,
+                                        rd.width,
+                                        Some(buf_id),
+                                    );
+                                    new_resource_with_evictable_external_host_import(
+                                        Arc::clone(&dev.state.host),
+                                        ResourceHandle::Buffer(buf_id),
+                                        rd,
+                                        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                                        D3D12_HEAP_FLAG_NONE,
+                                        MemoryClass::Upload,
+                                        resource_location,
+                                        &dev.state.upload_tracker,
+                                        effective_va as usize,
+                                        evictable,
+                                        on_drop,
+                                    )
+                                }
+                            }
+                        } else if !is_non_contiguous_alias
+                            && !is_contiguous_alias
+                            && req_touches_physical
+                            && let Some((slab_buf_id, slab_offset, slab_va)) = dev
+                                .state
+                                .uma_importer
+                                .resolve_or_import_slab_with_va(resource_location, rd.width)
+                        {
+                            // Unaligned or overlapping static `MEM_PHYSICAL` placed buffer: coalesce
+                            // onto a bounded zero-copy slab instead of falling back to `GuestVaSync`.
+                            trace.backing = "buffer-uma-alias";
+                            let on_drop = register_placed_buffer_drop_hook(
+                                &dev.state.buffer_addrs,
+                                resource_location,
+                                rd.width,
+                                None,
+                            );
+                            new_resource_with_aliased_host_import_and_drop_hook(
+                                Arc::clone(&dev.state.host),
+                                ResourceHandle::Buffer(slab_buf_id),
+                                slab_offset,
+                                rd,
+                                D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                                D3D12_HEAP_FLAG_NONE,
+                                MemoryClass::Upload,
+                                resource_location,
+                                &dev.state.upload_tracker,
+                                slab_va as usize,
+                                Arc::clone(&dev.state.uma_importer)
+                                    as Arc<dyn std::any::Any + Send + Sync>,
+                                Some(on_drop),
+                            )
+                        } else {
+                            let buf_id = match dev.state.host.create_buffer(&upload_buf_desc) {
+                                Ok(id) => id,
                                 Err(error) => {
-                                    dev.state.host.destroy_buffer(buf_id);
                                     trace.backing = "none";
                                     return fail_resource_create_host(
                                         &mut diag,
-                                        "host_map_failed",
+                                        "host_create_buffer_failed",
                                         error,
                                         map_resource_host_error(error),
                                     );
                                 }
                             };
-                            let write_res = mapped.write(0, &initial);
-                            dev.state.host.unmap_buffer(mapped);
-                            if let Err(error) = write_res {
-                                dev.state.host.destroy_buffer(buf_id);
-                                trace.backing = "none";
-                                return fail_resource_create_host(
-                                    &mut diag,
-                                    "host_write_failed",
-                                    error,
-                                    map_resource_host_error(error),
-                                );
+                            let use_transient_pinner = req_touches_physical
+                                || import_touches_physical
+                                || is_non_contiguous_alias;
+                            let initial_bytes: Option<Vec<u8>> =
+                                if is_committed_readable_guest_range(&query, effective_va, rd.width)
+                                {
+                                    if use_transient_pinner
+                                        && let Some(pinner) = dev.state.memory_pinner.as_ref()
+                                    {
+                                        // Hold a short-lived transient pin across the initial snapshot
+                                        // read and drop it BEFORE mapping/uploading to the host buffer.
+                                        if let Some(transient_pin) = pinner
+                                            .pin_readable(effective_va as usize, rd.width as usize)
+                                        {
+                                            let bytes = if is_committed_readable_guest_range(
+                                                &query,
+                                                effective_va,
+                                                rd.width,
+                                            ) {
+                                                // SAFETY: `transient_pin` keeps
+                                                // `[effective_va .. effective_va + rd.width)` committed
+                                                // and CPU-readable, and
+                                                // `is_committed_readable_guest_range` verified the span.
+                                                let src = unsafe {
+                                                    std::slice::from_raw_parts(
+                                                        effective_va as usize as *const u8,
+                                                        rd.width as usize,
+                                                    )
+                                                };
+                                                Some(src.to_vec())
+                                            } else {
+                                                None
+                                            };
+                                            drop(transient_pin);
+                                            bytes
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        // SAFETY: `is_committed_readable_guest_range` verified that
+                                        // `[effective_va .. effective_va + rd.width)` is committed,
+                                        // CPU-readable, and fits in `usize`.
+                                        let src = unsafe {
+                                            std::slice::from_raw_parts(
+                                                effective_va as usize as *const u8,
+                                                rd.width as usize,
+                                            )
+                                        };
+                                        // Snapshot once so `last_flushed` matches the exact bytes uploaded
+                                        // to host even if the guest mutates `effective_va` concurrently.
+                                        Some(src.to_vec())
+                                    }
+                                } else {
+                                    None
+                                };
+                            let mut initial_snapshot = None;
+                            if let Some(initial) = initial_bytes {
+                                let mut mapped =
+                                    match dev.state.host.map_buffer(buf_id, 0, rd.width) {
+                                        Ok(m) => m,
+                                        Err(error) => {
+                                            dev.state.host.destroy_buffer(buf_id);
+                                            trace.backing = "none";
+                                            return fail_resource_create_host(
+                                                &mut diag,
+                                                "host_map_failed",
+                                                error,
+                                                map_resource_host_error(error),
+                                            );
+                                        }
+                                    };
+                                let write_res = mapped.write(0, &initial);
+                                dev.state.host.unmap_buffer(mapped);
+                                if let Err(error) = write_res {
+                                    dev.state.host.destroy_buffer(buf_id);
+                                    trace.backing = "none";
+                                    return fail_resource_create_host(
+                                        &mut diag,
+                                        "host_write_failed",
+                                        error,
+                                        map_resource_host_error(error),
+                                    );
+                                }
+                                initial_snapshot = Some(initial);
                             }
-                            initial_snapshot = Some(initial);
+                            dev.state
+                                .buffer_addrs
+                                .insert(effective_va, rd.width, buf_id);
+                            trace.backing = "buffer-upload-sync";
+                            let transient_pinner = use_transient_pinner
+                                .then(|| dev.state.memory_pinner.clone())
+                                .flatten();
+                            let guest_va_sync = match initial_snapshot {
+                                Some(initial) => GuestVaSync::with_initial_and_transient_pinner(
+                                    effective_va as usize,
+                                    rd.width as usize,
+                                    query,
+                                    initial,
+                                    transient_pinner,
+                                ),
+                                None => GuestVaSync::with_transient_pinner(
+                                    effective_va as usize,
+                                    rd.width as usize,
+                                    query,
+                                    transient_pinner,
+                                ),
+                            };
+                            let on_drop = register_placed_buffer_drop_hook(
+                                &dev.state.buffer_addrs,
+                                resource_location,
+                                rd.width,
+                                Some(buf_id),
+                            );
+                            new_resource_with_guest_va_sync_and_drop_hook(
+                                Arc::clone(&dev.state.host),
+                                ResourceHandle::Buffer(buf_id),
+                                rd,
+                                D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                                D3D12_HEAP_FLAG_NONE,
+                                MemoryClass::Upload,
+                                resource_location,
+                                &dev.state.upload_tracker,
+                                guest_va_sync,
+                                Some(on_drop),
+                            )
                         }
-                        dev.state
-                            .buffer_addrs
-                            .insert(effective_va, rd.width, buf_id);
-                        trace.backing = "buffer-upload-sync";
-                        let transient_pinner = use_transient_pinner
-                            .then(|| dev.state.memory_pinner.clone())
-                            .flatten();
-                        let guest_va_sync = match initial_snapshot {
-                            Some(initial) => GuestVaSync::with_initial_and_transient_pinner(
-                                effective_va as usize,
-                                rd.width as usize,
-                                query,
-                                initial,
-                                transient_pinner,
-                            ),
-                            None => GuestVaSync::with_transient_pinner(
-                                effective_va as usize,
-                                rd.width as usize,
-                                query,
-                                transient_pinner,
-                            ),
-                        };
-                        let on_drop = register_placed_buffer_drop_hook(
-                            &dev.state.buffer_addrs,
-                            resource_location,
-                            rd.width,
-                            Some(buf_id),
-                        );
-                        new_resource_with_guest_va_sync_and_drop_hook(
-                            Arc::clone(&dev.state.host),
-                            ResourceHandle::Buffer(buf_id),
-                            rd,
-                            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
-                            D3D12_HEAP_FLAG_NONE,
-                            MemoryClass::Upload,
-                            resource_location,
-                            &dev.state.upload_tracker,
-                            guest_va_sync,
-                            Some(on_drop),
-                        )
                     }
+                } else {
+                    let buf_id = match dev.state.host.create_buffer(&buf_desc) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            trace.backing = "none";
+                            return fail_resource_create_host(
+                                &mut diag,
+                                "host_create_buffer_failed",
+                                error,
+                                map_resource_host_error(error),
+                            );
+                        }
+                    };
+                    dev.state
+                        .buffer_addrs
+                        .insert(resource_location, rd.width, buf_id);
+                    trace.backing = "buffer";
+                    let on_drop = register_placed_buffer_drop_hook(
+                        &dev.state.buffer_addrs,
+                        resource_location,
+                        rd.width,
+                        Some(buf_id),
+                    );
+                    new_resource_with_drop_hook(
+                        Arc::clone(&dev.state.host),
+                        ResourceHandle::Buffer(buf_id),
+                        rd,
+                        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                        D3D12_HEAP_FLAG_NONE,
+                        MemoryClass::Device,
+                        resource_location,
+                        &dev.state.upload_tracker,
+                        on_drop,
+                        Arc::clone(&dev.state.deferred_texture_reaper),
+                    )
                 }
-            } else {
-                let buf_id = match dev.state.host.create_buffer(&buf_desc) {
-                    Ok(id) => id,
-                    Err(error) => {
-                        trace.backing = "none";
-                        return fail_resource_create_host(
-                            &mut diag,
-                            "host_create_buffer_failed",
-                            error,
-                            map_resource_host_error(error),
-                        );
-                    }
-                };
-                dev.state
-                    .buffer_addrs
-                    .insert(resource_location, rd.width, buf_id);
-                trace.backing = "buffer";
-                let on_drop = register_placed_buffer_drop_hook(
-                    &dev.state.buffer_addrs,
-                    resource_location,
-                    rd.width,
-                    Some(buf_id),
-                );
-                new_resource_with_drop_hook(
-                    Arc::clone(&dev.state.host),
-                    ResourceHandle::Buffer(buf_id),
-                    rd,
-                    D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
-                    D3D12_HEAP_FLAG_NONE,
-                    MemoryClass::Device,
-                    resource_location,
-                    &dev.state.upload_tracker,
-                    on_drop,
-                    Arc::clone(&dev.state.deferred_texture_reaper),
-                )
             }
         }
         GantryResourceDesc::Texture(mut tex_desc, format) => {

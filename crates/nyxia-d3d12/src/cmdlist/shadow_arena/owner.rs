@@ -21,8 +21,12 @@ use super::{
     MAX_RECORDED_MUTATING_SHADOW_SUBRANGES, PAGE_HASH_UNTRACKED,
 };
 use crate::cmdlist::uma::{BufferAddressRegistry, ShadowEvictTarget};
-use crate::exports::{GuestMemoryPinner, VirtualAllocationQueryCallback};
+use crate::exports::{
+    GuestAllocationOrigin, GuestAllocationOriginQueryCallback, GuestMemoryPinner,
+    VirtualAllocationQueryCallback,
+};
 use crate::resource::{DeferredBufferReaper, DeviceTimeline, is_committed_readable_guest_range};
+use crate::trace::{RebarTelemetry, ShadowSlabOriginSnapshot, ShadowSlabOriginStats};
 
 /// One GPU-only (`MemoryClass::Device`) chunk backing part or all of a shadowed UMA slab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -536,7 +540,11 @@ pub(super) struct ShadowArenaCore {
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
     device_timeline: OnceLock<Arc<DeviceTimeline>>,
     virtual_allocation_query: OnceLock<VirtualAllocationQueryCallback>,
+    allocation_origin_query: OnceLock<GuestAllocationOriginQueryCallback>,
     memory_pinner: OnceLock<Arc<dyn GuestMemoryPinner>>,
+    origin_stats: Arc<ShadowSlabOriginStats>,
+    rebar_telemetry: OnceLock<Arc<RebarTelemetry>>,
+    fallback_rebar_telemetry: Arc<RebarTelemetry>,
     /// Monotonic generation bumped on every shadow creation, replacement, eviction, promotion,
     /// invalidation, or teardown.
     pub(super) generation: AtomicU64,
@@ -638,6 +646,13 @@ impl Drop for CopyEpochPinGuard<'_> {
 }
 
 impl ShadowArenaCore {
+    #[inline]
+    fn rebar_telemetry_arc(&self) -> &Arc<RebarTelemetry> {
+        self.rebar_telemetry
+            .get()
+            .unwrap_or(&self.fallback_rebar_telemetry)
+    }
+
     fn evict_shadow(&self, slab_id: BufferId) -> bool {
         let removed = {
             let mut state = self.query.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -755,6 +770,12 @@ impl ShadowArenaCore {
             };
             if raw.size == 0 {
                 return Err(GpuError::InvalidArgument("shadow slab has zero size"));
+            }
+            if raw.is_rebar_coherent {
+                self.rebar_telemetry_arc().record_shadow_bypass(1);
+                return Err(GpuError::Unsupported(
+                    "rebar coherent slab bypasses shadow arena",
+                ));
             }
             if let Some(existing) = state.entries.get(&slab_id)
                 && existing.guest_base == raw.base
@@ -905,6 +926,20 @@ impl ShadowArenaCore {
         let (installed, outcome_created, outcome_refreshed, entry) = pub_outcome?;
         if installed {
             crate::trace::record_diag_shadow_slab_created(entry.total_bytes);
+            let origin = self
+                .allocation_origin_query
+                .get()
+                .and_then(|q| usize::try_from(entry.guest_base).ok().and_then(|va| q(va)))
+                .or_else(|| {
+                    self.virtual_allocation_query.get().and_then(|q| {
+                        let va = usize::try_from(entry.guest_base).ok()?;
+                        q(va)
+                            .filter(|info| info.is_physical)
+                            .map(|_| GuestAllocationOrigin::MemPhysical)
+                    })
+                })
+                .unwrap_or(GuestAllocationOrigin::Unknown);
+            self.origin_stats.record(origin, entry.total_bytes);
             if outcome_refreshed {
                 crate::trace::record_diag_shadow_refresh();
             }
@@ -945,7 +980,11 @@ impl ShadowArenaOwner {
             deferred_buffer_reaper,
             device_timeline: OnceLock::new(),
             virtual_allocation_query: OnceLock::new(),
+            allocation_origin_query: OnceLock::new(),
             memory_pinner: OnceLock::new(),
+            origin_stats: Arc::new(ShadowSlabOriginStats::new()),
+            rebar_telemetry: OnceLock::new(),
+            fallback_rebar_telemetry: Arc::new(RebarTelemetry::new()),
             generation: AtomicU64::new(0),
             next_entry_id: AtomicU64::new(1),
             initial_fill_timeout_ns: AtomicU64::new(
@@ -990,6 +1029,40 @@ impl ShadowArenaOwner {
             let _ = self.core.memory_pinner.set(p);
         }
         self
+    }
+
+    /// Attach the optional [`GuestAllocationOriginQueryCallback`] used to break down created
+    /// `ShadowArena` slabs by allocator origin (`#1075`).
+    #[must_use]
+    pub fn with_allocation_origin_query(
+        self,
+        allocation_origin_query: Option<GuestAllocationOriginQueryCallback>,
+    ) -> Self {
+        if let Some(q) = allocation_origin_query {
+            let _ = self.core.allocation_origin_query.set(q);
+        }
+        self
+    }
+
+    /// Attach the device's shared [`RebarTelemetry`] counter block (`#1075`).
+    #[must_use]
+    pub fn with_rebar_telemetry(self, rebar_telemetry: Arc<RebarTelemetry>) -> Self {
+        let _ = self.core.rebar_telemetry.set(rebar_telemetry);
+        self
+    }
+
+    /// Access the shared [`RebarTelemetry`] counter block (`#1075`).
+    #[inline]
+    #[must_use]
+    pub fn rebar_telemetry(&self) -> &Arc<RebarTelemetry> {
+        self.core.rebar_telemetry_arc()
+    }
+
+    /// Snapshot `ShadowArena` slab counts and bytes grouped by [`GuestAllocationOrigin`]
+    /// (`#1075`).
+    #[must_use]
+    pub fn origin_stats_snapshot(&self) -> ShadowSlabOriginSnapshot {
+        self.core.origin_stats.snapshot()
     }
 
     /// Snapshot internal range-ownership telemetry counters (`#1066`).
@@ -1669,6 +1742,12 @@ impl ShadowArenaOwner {
                 };
                 if raw.size == 0 {
                     return Err(GpuError::InvalidArgument("shadow slab has zero size"));
+                }
+                if raw.is_rebar_coherent {
+                    self.core.rebar_telemetry_arc().record_shadow_bypass(1);
+                    return Err(GpuError::Unsupported(
+                        "rebar coherent slab bypasses shadow arena",
+                    ));
                 }
                 if let Some(existing) = state.entries.get(&slab_id)
                     && existing.guest_base == raw.base
