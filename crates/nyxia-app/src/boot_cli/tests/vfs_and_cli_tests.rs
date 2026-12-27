@@ -716,6 +716,7 @@ fn boot_probe_summary_status_mapping_renders_all_terminal_states() {
         rebar_allocator: None,
         rebar_d3d12: None,
         shadow_slabs_by_origin: None,
+        vram_residency: None,
     };
 
     let init = build(

@@ -66,8 +66,8 @@ pub use upload::{
     parse_upload_pending_budget_bytes, upload_force_full_flush, upload_pending_budget_bytes,
 };
 pub(crate) use upload::{
-    GuestAllocation, GuestVaSync, UploadFlushOutcome, coalesce_dirty_pages,
-    committed_readable_prefix_len, is_committed_readable_guest_range,
+    DeferredInlineTextureReaper, GuestAllocation, GuestVaSync, UploadFlushOutcome,
+    coalesce_dirty_pages, committed_readable_prefix_len, is_committed_readable_guest_range,
     is_committed_writable_guest_range, is_readable_page_protection, normalize_written_range,
     range_touches_physical_allocation,
 };

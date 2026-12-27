@@ -252,6 +252,7 @@ macro_rules! forward_hostgpu_rest {
 }
 
 mod cold_compute_prewarm;
+mod inline_texture_eviction;
 mod rtas_srv;
 mod uav_dimensions;
 
@@ -2403,21 +2404,26 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
         let prewarm_host = Arc::clone(&host);
         let rt_timestamps = crate::rt_control::RtTimestampCollector::new(Arc::clone(&host));
         let bvh_telemetry = crate::rt_control::BvhTelemetryBuffer::new(Arc::clone(&host));
+        let descriptors = Arc::new(DescriptorRegistry::default());
+        let device_timeline = Arc::new(crate::resource::DeviceTimeline::new());
+        let xbox_inline_textures = Arc::new(InlineTextureCache::from_env(
+            Arc::clone(&device_timeline),
+            Arc::downgrade(&descriptors),
+        ));
         DeviceState {
             xbox_inline_null_cbv_va: AtomicU64::new(0),
             xbox_out_of_line_flags: std::array::from_fn(|i| AtomicU32::new(u32::from(i == 0))),
             host,
             shader_cache: Arc::new(ShaderCache::new()),
-            descriptors: Arc::new(DescriptorRegistry::default()),
+            descriptors,
             upload_tracker: Arc::new(UploadTracker::default()),
             buffer_addrs,
             texture_addrs: Arc::new(TextureAddressRegistry::default()),
             dual_depth_uav_textures: Arc::new(RwLock::new(HashMap::new())),
-            xbox_inline_textures: Mutex::new(HashMap::new()),
-            xbox_inline_texture_views: Mutex::new(Vec::new()),
+            xbox_inline_textures,
             deferred_view_reaper: Arc::new(DeferredTextureViewReaper::new()),
             deferred_texture_reaper: Arc::new(DeferredTextureReaper::new()),
-            device_timeline: Arc::new(crate::resource::DeviceTimeline::new()),
+            device_timeline,
             deferred_buffer_reaper,
             deferred_host_handle_reaper: Arc::clone(&deferred_host_handle_reaper),
             root_sig_owners: Arc::new(Mutex::new(HashMap::new())),

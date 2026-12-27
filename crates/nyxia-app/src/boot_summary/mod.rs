@@ -40,8 +40,9 @@ pub(crate) use self::render::{
     render_boot_probe_stdout, verbose_diagnostic_line,
 };
 pub(crate) use self::resources::{
-    FssmShaderCompilationSummary, HostResourcesSummary, ResourceCounterSummary,
-    ResourceMemoryProfileSummary, UploadFlushSummary,
+    BufferResidencySummary, FssmShaderCompilationSummary, HostResourcesSummary,
+    InlineTextureResidencySummary, ResourceCounterSummary, ResourceMemoryProfileSummary,
+    UploadFlushSummary, VramResidencySummary,
 };
 #[allow(unused_imports)]
 pub(crate) use self::telemetry::{

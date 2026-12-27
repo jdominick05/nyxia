@@ -29,7 +29,7 @@ use gantry_host_api::{
     TextureId, TextureViewId, TilePoolId,
 };
 
-use super::counters::{ResourceTracker, estimate_texture_bytes};
+use super::counters::{BufferResidencyKind, ResourceTracker, estimate_texture_bytes};
 use super::{ActiveMapping, MappingKey, SessionHostGpu};
 
 struct InFlightCompileGuard<'a>(&'a AtomicU64);
@@ -68,14 +68,7 @@ impl HostGpu for SessionHostGpu {
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
         let id = self.require_inner()?.create_buffer(desc)?;
         self.track_resources(|t| {
-            ResourceTracker::insert_sized(
-                &mut t.buffers,
-                &mut t.stats.buffers,
-                &mut t.stats.live_buffer_bytes,
-                &mut t.stats.peak_buffer_bytes,
-                id,
-                desc.size,
-            );
+            t.insert_buffer(id, desc.size, BufferResidencyKind::Allocated);
         });
         Ok(id)
     }
@@ -84,12 +77,7 @@ impl HostGpu for SessionHostGpu {
         if let Some(inner) = self.inner_arc() {
             inner.destroy_buffer(buffer);
             self.track_resources(|t| {
-                ResourceTracker::remove_sized(
-                    &mut t.buffers,
-                    &mut t.stats.buffers,
-                    &mut t.stats.live_buffer_bytes,
-                    buffer,
-                );
+                t.remove_buffer(buffer);
             });
         }
     }
@@ -248,12 +236,10 @@ impl HostGpu for SessionHostGpu {
 
     fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
         let id = self.require_inner()?.create_descriptor_heap(desc)?;
+        let stride = if desc.kind.is_sampler() { 16u64 } else { 32u64 };
+        let estimated_bytes = u64::from(desc.count).saturating_mul(stride);
         self.track_resources(|t| {
-            ResourceTracker::insert_handle(
-                &mut t.descriptor_heaps,
-                &mut t.stats.descriptor_heaps,
-                id,
-            );
+            t.insert_descriptor_heap(id, estimated_bytes);
         });
         Ok(id)
     }
@@ -262,11 +248,7 @@ impl HostGpu for SessionHostGpu {
         if let Some(inner) = self.inner_arc() {
             inner.destroy_descriptor_heap(heap);
             self.track_resources(|t| {
-                ResourceTracker::remove_handle(
-                    &mut t.descriptor_heaps,
-                    &mut t.stats.descriptor_heaps,
-                    heap,
-                );
+                t.remove_descriptor_heap(heap);
             });
         }
     }
@@ -723,14 +705,7 @@ impl HostGpu for SessionHostGpu {
     fn create_reserved_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
         let id = self.require_inner()?.create_reserved_buffer(desc)?;
         self.track_resources(|t| {
-            ResourceTracker::insert_sized(
-                &mut t.buffers,
-                &mut t.stats.buffers,
-                &mut t.stats.live_buffer_bytes,
-                &mut t.stats.peak_buffer_bytes,
-                id,
-                desc.size,
-            );
+            t.insert_buffer(id, desc.size, BufferResidencyKind::Allocated);
         });
         Ok(id)
     }
@@ -895,14 +870,7 @@ impl HostGpu for SessionHostGpu {
         // SAFETY: caller upholds `HostGpu::import_host_buffer` preconditions.
         let id = unsafe { inner.import_host_buffer(desc, host_ptr)? };
         self.track_resources(|t| {
-            ResourceTracker::insert_sized(
-                &mut t.buffers,
-                &mut t.stats.buffers,
-                &mut t.stats.live_buffer_bytes,
-                &mut t.stats.peak_buffer_bytes,
-                id,
-                desc.size,
-            );
+            t.insert_buffer(id, desc.size, BufferResidencyKind::ImportedHost);
         });
         Ok(id)
     }
@@ -957,14 +925,7 @@ impl HostGpu for SessionHostGpu {
             .create_placed_buffer(heap, offset, desc)?;
         // Placed buffers share backing memory with `heap` (already counted in `live_heap_bytes`).
         self.track_resources(|t| {
-            ResourceTracker::insert_sized(
-                &mut t.buffers,
-                &mut t.stats.buffers,
-                &mut t.stats.live_buffer_bytes,
-                &mut t.stats.peak_buffer_bytes,
-                id,
-                0,
-            );
+            t.insert_buffer(id, 0, BufferResidencyKind::Placed);
         });
         Ok(id)
     }

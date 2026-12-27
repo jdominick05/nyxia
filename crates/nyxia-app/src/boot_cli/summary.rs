@@ -217,6 +217,8 @@ pub(super) struct Wave67ProbeOutcomes {
     pub(super) rebar_allocator: Option<RebarAllocatorSummary>,
     pub(super) rebar_d3d12: Option<RebarD3d12Summary>,
     pub(super) shadow_slabs_by_origin: Option<ShadowSlabsByOriginSummary>,
+    pub(super) inline_textures: Option<crate::boot_summary::InlineTextureResidencySummary>,
+    pub(super) buffer_residency: Option<crate::boot_summary::BufferResidencySummary>,
     pub(super) stderr: Wave67StderrTelemetry,
 }
 
@@ -279,6 +281,7 @@ pub(crate) fn fssm_summary_delta(
 pub(super) struct HostResourcesSnapshotGuard<'a> {
     pub(super) host: Option<Arc<SessionHostGpu>>,
     pub(super) out: &'a mut Option<HostResourcesSummary>,
+    pub(super) out_buffer_residency: &'a mut Option<crate::boot_summary::BufferResidencySummary>,
     pub(super) finalized: bool,
 }
 
@@ -286,10 +289,15 @@ impl HostResourcesSnapshotGuard<'_> {
     pub(super) fn finalize(&mut self) -> Option<HostResourcesSummary> {
         if !self.finalized {
             self.finalized = true;
-            *self.out = self
-                .host
-                .as_ref()
-                .map(|host| host_resources_summary_from_stats(host.resource_stats()));
+            if let Some(host) = self.host.as_ref() {
+                let stats = host.resource_stats();
+                *self.out = Some(host_resources_summary_from_stats(stats));
+                *self.out_buffer_residency =
+                    Some(crate::boot_summary::BufferResidencySummary::from_host_stats(stats));
+            } else {
+                *self.out = None;
+                *self.out_buffer_residency = None;
+            }
         }
         *self.out
     }
@@ -901,6 +909,8 @@ pub(super) struct RebarTelemetryDeltaGuard<'a> {
     pub(super) out_alloc: &'a mut Option<RebarAllocatorSummary>,
     pub(super) out_d3d12: &'a mut Option<RebarD3d12Summary>,
     pub(super) out_origins: &'a mut Option<ShadowSlabsByOriginSummary>,
+    pub(super) out_inline_textures:
+        &'a mut Option<crate::boot_summary::InlineTextureResidencySummary>,
     pub(super) finalized: bool,
 }
 
@@ -920,9 +930,14 @@ impl RebarTelemetryDeltaGuard<'_> {
                         .shadow_slabs_by_origin
                         .saturating_sub(before.shadow_slabs_by_origin),
                 );
+                let inline_summary =
+                    crate::boot_summary::InlineTextureResidencySummary::from_snapshot(
+                        after.inline_textures.delta_since(before.inline_textures),
+                    );
                 *self.out_alloc = Some(alloc_summary);
                 *self.out_d3d12 = Some(d3d12_summary);
                 *self.out_origins = Some(origin_summary);
+                *self.out_inline_textures = Some(inline_summary);
             }
         }
     }

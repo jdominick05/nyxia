@@ -1,0 +1,904 @@
+//! CPU-only MockHost unit tests for `#1083` (inline Xbox texture cache residency telemetry,
+//! `texture_addrs` miss breakdown, SRV/UAV upload-tracking isolation, bounded LRU eviction,
+//! eviction-time view scrubbing, late-view scrubbing during reap, `upload_tracker` unregistration,
+//! and timeline-gated deferred retirement).
+
+use std::sync::{Arc, Mutex};
+
+use gantry_host_api::descriptor::{BufferView, Descriptor};
+use gantry_host_api::resource::{TextureDimension, TextureViewDimension};
+
+use super::super::resources::resolve_or_create_xbox_texture;
+use super::*;
+use crate::exports::GuestVirtualAllocation;
+use crate::heap::{CpuDescriptorSlot, new_test_heap_entry};
+use crate::queue::ScratchBufferReaper;
+use crate::types::{DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+type WriteDescriptorsHook = Box<dyn FnOnce(u32, &[Descriptor]) + Send>;
+
+struct DestroyTrackingHost {
+    inner: MockHost,
+    destroyed_textures: Mutex<Vec<TextureId>>,
+    destroyed_views: Mutex<Vec<TextureViewId>>,
+    write_hook: Mutex<Option<WriteDescriptorsHook>>,
+}
+
+impl DestroyTrackingHost {
+    fn new() -> Self {
+        Self {
+            inner: MockHost::new(),
+            destroyed_textures: Mutex::new(Vec::new()),
+            destroyed_views: Mutex::new(Vec::new()),
+            write_hook: Mutex::new(None),
+        }
+    }
+
+    fn set_write_hook(&self, hook: WriteDescriptorsHook) {
+        *self.write_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    fn destroyed_textures(&self) -> Vec<TextureId> {
+        self.destroyed_textures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn destroyed_views(&self) -> Vec<TextureViewId> {
+        self.destroyed_views
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+impl HostGpu for DestroyTrackingHost {
+    forward_hostgpu_rest!();
+
+    fn features(&self) -> &Features {
+        self.inner.features()
+    }
+
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.inner.destroy_buffer(buffer);
+    }
+
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+
+    fn destroy_texture(&self, texture: TextureId) {
+        self.destroyed_textures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(texture);
+        self.inner.destroy_texture(texture);
+    }
+
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        self.destroyed_views
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(view);
+        self.inner.destroy_texture_view(view);
+    }
+
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        let res = self.inner.write_descriptors(heap, first, descriptors);
+        let hook = self
+            .write_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook(first, descriptors);
+        }
+        res
+    }
+
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+}
+
+fn make_rgba8_2d_desc(width: u64, height: u32) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        width,
+        height,
+        D3D12_RESOURCE_FLAG_NONE,
+    )
+}
+
+fn make_linear_rgba8_2d_desc(width: u64, height: u32) -> D3D12_RESOURCE_DESC {
+    let mut desc = make_rgba8_2d_desc(width, height);
+    desc.mip_levels = 1;
+    desc.layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc
+}
+
+fn make_view_for_tex(host: &dyn HostGpu, texture: TextureId) -> TextureViewId {
+    host.create_texture_view(&TextureViewDesc {
+        texture,
+        dimension: TextureViewDimension::D2,
+        format: Format::R8G8B8A8Unorm,
+        aspect: gantry_host_api::resource::TextureAspect::Color,
+        base_mip: 0,
+        mip_count: 1,
+        base_layer: 0,
+        layer_count: 1,
+    })
+    .expect("create_texture_view")
+}
+
+#[test]
+fn parse_inline_texture_env_caps() {
+    assert_eq!(
+        parse_inline_texture_budget_bytes(None),
+        DEFAULT_INLINE_TEXTURE_BUDGET_BYTES
+    );
+    assert_eq!(
+        parse_inline_texture_budget_bytes(Some("")),
+        DEFAULT_INLINE_TEXTURE_BUDGET_BYTES
+    );
+    assert_eq!(parse_inline_texture_budget_bytes(Some("0")), 0);
+    assert_eq!(
+        parse_inline_texture_budget_bytes(Some(" 512 ")),
+        512 * 1024 * 1024
+    );
+    assert_eq!(
+        parse_inline_texture_budget_bytes(Some("bogus")),
+        DEFAULT_INLINE_TEXTURE_BUDGET_BYTES
+    );
+
+    assert_eq!(
+        parse_inline_texture_max_entries(None),
+        DEFAULT_INLINE_TEXTURE_MAX_ENTRIES
+    );
+    assert_eq!(parse_inline_texture_max_entries(Some("0")), 0);
+    assert_eq!(parse_inline_texture_max_entries(Some("4096")), 4096);
+    assert_eq!(
+        parse_inline_texture_max_entries(Some("nope")),
+        DEFAULT_INLINE_TEXTURE_MAX_ENTRIES
+    );
+}
+
+#[test]
+fn lru_eviction_by_max_entries_and_byte_budget() {
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+
+    // 1. Entry-count cap = 2: touch entry 1 so entry 2 becomes LRU and gets evicted by entry 3.
+    dev.state.set_inline_texture_limits(0, 2);
+    let desc = make_linear_rgba8_2d_desc(16, 16); // 1024 B each
+    let (e1, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        0x10_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e1");
+    let (e2, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        0x20_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e2");
+    // Promote e1 via cache hit.
+    let (e1_hit, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        0x10_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e1 hit");
+    assert_eq!(e1_hit.texture_id, e1.texture_id);
+
+    // Inserting e3 must evict e2 (LRU), keeping e1 and e3.
+    let (e3, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        0x30_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e3");
+    assert_eq!(dev.state.xbox_inline_textures.live_entry_count(), 2);
+    assert!(raw.destroyed_textures().contains(&e2.texture_id));
+    assert!(!raw.destroyed_textures().contains(&e1.texture_id));
+    assert!(!raw.destroyed_textures().contains(&e3.texture_id));
+
+    let snap = dev.state.inline_texture_residency_snapshot();
+    assert_eq!(snap.created, 3);
+    assert_eq!(snap.cache_hits, 1);
+    assert_eq!(snap.cache_misses, 3);
+    assert_eq!(snap.live_count, 2);
+    assert_eq!(snap.live_estimated_bytes, 2 * 1024);
+    assert_eq!(snap.peak_live_count, 3);
+    assert_eq!(snap.evicted_count, 1);
+    assert_eq!(snap.evicted_bytes, 1024);
+
+    // 2. Byte budget cap = 4096 B: inserting a 32x32 (4096 B) texture must evict both 16x16 entries.
+    dev.state.set_inline_texture_limits(4096, 0);
+    let big_desc = make_linear_rgba8_2d_desc(32, 32); // 4096 B
+    let (e4, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &big_desc,
+        0x40_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e4");
+    assert_eq!(dev.state.xbox_inline_textures.live_entry_count(), 1);
+    let snap2 = dev.state.inline_texture_residency_snapshot();
+    assert_eq!(snap2.live_estimated_bytes, 4096);
+    assert_eq!(snap2.evicted_count, 3);
+    assert!(raw.destroyed_textures().contains(&e1.texture_id));
+    assert!(raw.destroyed_textures().contains(&e3.texture_id));
+    assert!(!raw.destroyed_textures().contains(&e4.texture_id));
+}
+
+#[test]
+fn eviction_purges_cached_views_and_unregisters_upload_tracker() {
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let buf1 = vec![0xAAu8; 4096];
+    let buf2 = vec![0xBBu8; 4096];
+    let addr1 = buf1.as_ptr() as usize;
+    let addr2 = buf2.as_ptr() as usize;
+    let va_query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        if addr >= addr1 && addr < addr1 + 4096 {
+            Some(GuestVirtualAllocation {
+                allocation_base: addr1,
+                allocation_size: 4096,
+                region_base: addr1,
+                region_size: 4096,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        } else if addr >= addr2 && addr < addr2 + 4096 {
+            Some(GuestVirtualAllocation {
+                allocation_base: addr2,
+                allocation_size: 4096,
+                region_base: addr2,
+                region_size: 4096,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        } else {
+            None
+        }
+    });
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        Some(va_query),
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    dev.state.set_inline_texture_limits(0, 1);
+
+    let desc = make_linear_rgba8_2d_desc(16, 16);
+    let (e1, is_inline1, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        addr1 as u64,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e1");
+    assert!(is_inline1);
+    let v1 = make_view_for_tex(&*host, e1.texture_id);
+    dev.state
+        .xbox_inline_textures
+        .register_view(e1.texture_id, v1);
+    assert_eq!(
+        dev.state
+            .xbox_inline_textures
+            .live_view_count_for_texture(e1.texture_id),
+        1
+    );
+    assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 1);
+
+    // Hold an active recording epoch so deferred retirement keeps e1 & v1 pending while evicted.
+    let epoch = dev.state.device_timeline.pin_recording_epoch();
+    let (e2, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        addr2 as u64,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e2");
+    assert_ne!(e1.texture_id, e2.texture_id);
+
+    // View must be purged from live cache AND upload_tracker entry unregistered immediately.
+    assert_eq!(
+        dev.state
+            .xbox_inline_textures
+            .live_view_count_for_texture(e1.texture_id),
+        0
+    );
+    assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 1);
+    let snap = dev.state.inline_texture_residency_snapshot();
+    assert_eq!(snap.views_purged_count, 1);
+    assert_eq!(snap.views_live_count, 0);
+    assert_eq!(snap.pending_retire_count, 1);
+    assert!(!raw.destroyed_views().contains(&v1));
+    assert!(!raw.destroyed_textures().contains(&e1.texture_id));
+
+    // Releasing epoch allows deferred reap to destroy v1 and e1 cleanly.
+    dev.state.device_timeline.release_recording_epoch(epoch);
+    assert_eq!(dev.state.reap_retired_inline_textures(), 1);
+    assert!(raw.destroyed_views().contains(&v1));
+    assert!(raw.destroyed_textures().contains(&e1.texture_id));
+}
+
+#[test]
+fn deferred_retirement_respects_epoch_and_inflight_ticket_and_late_view() {
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    dev.state.set_inline_texture_limits(0, 1);
+
+    let fence = host.create_fence(0).expect("create_fence");
+    let queue_reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&host), fence));
+    dev.state.device_timeline.register_queue(&queue_reaper);
+
+    let desc = make_linear_rgba8_2d_desc(16, 16);
+    let (e1, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        0x11_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e1");
+    let v1 = make_view_for_tex(&*host, e1.texture_id);
+    dev.state
+        .xbox_inline_textures
+        .register_view(e1.texture_id, v1);
+
+    // Pin active recording epoch (simulating open unsubmitted command list referencing e1).
+    let epoch = dev.state.device_timeline.pin_recording_epoch();
+    // Evict e1 by creating e2.
+    let (_e2, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        0x22_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e2");
+
+    // Simulate a late view registration racing with eviction.
+    let v1_late = make_view_for_tex(&*host, e1.texture_id);
+    dev.state
+        .xbox_inline_textures
+        .register_view(e1.texture_id, v1_late);
+
+    // While epoch is pinned, reap must NOT destroy e1, v1, or v1_late.
+    assert_eq!(dev.state.reap_retired_inline_textures(), 0);
+    assert!(raw.destroyed_textures().is_empty());
+    assert!(raw.destroyed_views().is_empty());
+    assert_eq!(dev.state.xbox_inline_textures.pending_retire_count(), 1);
+
+    // Re-requesting evicted VA/key must create a fresh non-aliased host texture while e1 stays pending.
+    let (e1_recreated, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        0x11_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e1 recreated");
+    assert_ne!(e1_recreated.texture_id, e1.texture_id);
+    assert!(!raw.destroyed_textures().contains(&e1.texture_id));
+
+    // Transition active epoch to submitted queue ticket 1 (GPU fence still at 0).
+    queue_reaper.record_submitted(1);
+    dev.state
+        .device_timeline
+        .transition_epoch_to_submitted(epoch, &queue_reaper, 1);
+
+    // Still in flight -> must NOT destroy e1 or its views!
+    assert_eq!(dev.state.reap_retired_inline_textures(), 0);
+    assert!(!raw.destroyed_textures().contains(&e1.texture_id));
+    assert!(!raw.destroyed_views().contains(&v1));
+    assert!(!raw.destroyed_views().contains(&v1_late));
+
+    // Complete fence value 1 -> now reap MUST destroy e1, v1, and v1_late!
+    host.submit(&SubmitDesc {
+        command_lists: &[],
+        wait: None,
+        signal: Some(gantry_host_api::command::FenceSignal { fence, value: 1 }),
+    })
+    .expect("submit signal fence");
+    let reaped = dev.state.reap_retired_inline_textures();
+    assert!(reaped >= 1);
+    assert!(raw.destroyed_textures().contains(&e1.texture_id));
+    assert!(raw.destroyed_views().contains(&v1));
+    assert!(raw.destroyed_views().contains(&v1_late));
+    assert!(!raw.destroyed_textures().contains(&e1_recreated.texture_id));
+    let snap = dev.state.inline_texture_residency_snapshot();
+    assert_eq!(snap.pending_retire_count, 0);
+    assert_eq!(snap.retired_destroyed_count, 2);
+    assert_eq!(snap.retired_destroyed_bytes, 2 * 1024);
+}
+
+#[test]
+fn srv_and_uav_inline_textures_stay_distinct_for_upload_tracking() {
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let buf1 = vec![0xAAu8; 4096];
+    let buf2 = vec![0xBBu8; 4096];
+    let addr1 = buf1.as_ptr() as usize;
+    let addr2 = buf2.as_ptr() as usize;
+    let va_query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        if addr >= addr1 && addr < addr1 + 4096 {
+            Some(GuestVirtualAllocation {
+                allocation_base: addr1,
+                allocation_size: 4096,
+                region_base: addr1,
+                region_size: 4096,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        } else if addr >= addr2 && addr < addr2 + 4096 {
+            Some(GuestVirtualAllocation {
+                allocation_base: addr2,
+                allocation_size: 4096,
+                region_base: addr2,
+                region_size: 4096,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        } else {
+            None
+        }
+    });
+    let dev = create_device_with_callbacks_and_origin(
+        host,
+        None,
+        Some(va_query),
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+
+    let desc = make_linear_rgba8_2d_desc(16, 16);
+    // UAV first -> GPU-writable, must NOT be registered as non-writable in UploadTracker.
+    let (uav_entry, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        addr1 as u64,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        true,
+    )
+    .expect("uav create");
+    assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 0);
+    // SRV second at same VA/desc -> must NOT reuse the UAV entry, and MUST register in
+    // UploadTracker so linear CPU guest updates are never lost.
+    let (srv_entry, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        addr1 as u64,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("srv distinct");
+    assert_ne!(srv_entry.texture_id, uav_entry.texture_id);
+    assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 1);
+
+    // Reverse order (SRV first, then UAV) also stays distinct and tracks only the SRV.
+    let (srv_only, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        addr2 as u64,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("srv only");
+    assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 2);
+    let (uav_separate, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        addr2 as u64,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        true,
+    )
+    .expect("uav separate");
+    assert_ne!(srv_only.texture_id, uav_separate.texture_id);
+    assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 2);
+
+    // Repeating exact SRV key hits cache.
+    let (srv_hit, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        addr1 as u64,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("srv hit");
+    assert_eq!(srv_hit.texture_id, srv_entry.texture_id);
+
+    let snap = dev.state.inline_texture_residency_snapshot();
+    assert_eq!(snap.created, 4);
+    assert_eq!(snap.cache_hits, 1);
+    assert_eq!(snap.cache_misses, 4);
+}
+
+#[test]
+fn eviction_scrubs_before_arm_and_late_view_during_reap_is_scrubbed() {
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    dev.state.set_inline_texture_limits(0, 1);
+
+    let heap = new_test_heap_entry(&host, 4);
+    let _heap_id = dev
+        .state
+        .descriptors
+        .insert(Arc::clone(&heap))
+        .expect("insert test heap");
+    let null_slot = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0, 0)));
+
+    let desc = make_linear_rgba8_2d_desc(16, 16);
+    let (e1, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        0x81_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e1");
+    let v1 = make_view_for_tex(&*host, e1.texture_id);
+    heap.slots.write().unwrap_or_else(|p| p.into_inner())[0] =
+        CpuDescriptorSlot::Shader(Descriptor::Texture(v1));
+    dev.state
+        .xbox_inline_textures
+        .register_view(e1.texture_id, v1);
+
+    // Pin recording epoch so e1 stays retired/pending and cannot be destroyed at eviction time.
+    let epoch = dev.state.device_timeline.pin_recording_epoch();
+    let (_e2, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        0x82_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e2");
+
+    // Eviction MUST have scrubbed v1 from DescriptorRegistry BEFORE arming while e1/v1 remain
+    // alive for any already-open command list covered by the pinned epoch.
+    assert_eq!(
+        heap.slots.read().unwrap_or_else(|p| p.into_inner())[0],
+        null_slot
+    );
+    assert_eq!(dev.state.xbox_inline_textures.pending_retire_count(), 1);
+    assert!(!raw.destroyed_views().contains(&v1));
+    assert!(!raw.destroyed_textures().contains(&e1.texture_id));
+
+    // Attach a post-eviction view v_pre_reap in slot 1, and prepare v_during_reap in slot 2 to be
+    // registered mid-reap while `reaping == true` and `inner` is NOT held during scrubbing.
+    let v_pre_reap = make_view_for_tex(&*host, e1.texture_id);
+    heap.slots.write().unwrap_or_else(|p| p.into_inner())[1] =
+        CpuDescriptorSlot::Shader(Descriptor::Texture(v_pre_reap));
+    dev.state
+        .xbox_inline_textures
+        .register_view(e1.texture_id, v_pre_reap);
+
+    let v_during_reap = make_view_for_tex(&*host, e1.texture_id);
+    heap.slots.write().unwrap_or_else(|p| p.into_inner())[2] =
+        CpuDescriptorSlot::Shader(Descriptor::Texture(v_during_reap));
+    let cache_for_hook = Arc::clone(&dev.state.xbox_inline_textures);
+    let e1_id = e1.texture_id;
+    raw.set_write_hook(Box::new(move |first, _descs| {
+        assert_eq!(first, 1, "reap scrub pass should hit slot 1 first");
+        cache_for_hook.register_view(e1_id, v_during_reap);
+    }));
+
+    // Release epoch and reap: v_pre_reap is scrubbed first, triggering v_during_reap registration
+    // while `e1` is still in `pending_retired` (`reaping = true`). Reap MUST re-scrub slot 2 and
+    // destroy all three views plus e1 without leaking v_during_reap into `unindexed_views`.
+    dev.state.device_timeline.release_recording_epoch(epoch);
+    assert_eq!(dev.state.reap_retired_inline_textures(), 1);
+    assert_eq!(
+        heap.slots.read().unwrap_or_else(|p| p.into_inner())[1],
+        null_slot
+    );
+    assert_eq!(
+        heap.slots.read().unwrap_or_else(|p| p.into_inner())[2],
+        null_slot
+    );
+    assert!(raw.destroyed_views().contains(&v1));
+    assert!(raw.destroyed_views().contains(&v_pre_reap));
+    assert!(raw.destroyed_views().contains(&v_during_reap));
+    assert!(raw.destroyed_textures().contains(&e1.texture_id));
+    assert_eq!(dev.state.xbox_inline_textures.unindexed_view_count(), 0);
+    assert_eq!(dev.state.xbox_inline_textures.pending_retire_count(), 0);
+
+    let snap = dev.state.inline_texture_residency_snapshot();
+    assert_eq!(snap.views_purged_count, 3);
+    assert_eq!(snap.views_live_count, 0);
+    assert_eq!(snap.retired_destroyed_count, 1);
+}
+
+#[test]
+fn texture_addr_miss_breakdown_counts_all_categories() {
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+
+    let tex_no_uav = host
+        .create_texture(&TextureDesc {
+            dimension: TextureDimension::D2,
+            format: Format::R8G8B8A8Unorm,
+            width: 8,
+            height: 8,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            sample_count: 1,
+            usage: TextureUsage {
+                sampled: true,
+                ..TextureUsage::NONE
+            },
+            memory: MemoryClass::Device,
+            initial_state: ResourceState::Common,
+        })
+        .expect("tex_no_uav");
+    dev.state.texture_addrs.insert(
+        0x50_0000,
+        TextureVaEntry {
+            texture_id: tex_no_uav,
+            format: Format::R8G8B8A8Unorm,
+            dimension: make_linear_rgba8_2d_desc(8, 8).dimension,
+            width: 8,
+            height: 8,
+            depth_or_array: 1,
+            mip_levels: 1,
+        },
+    );
+
+    let desc_8x8 = make_linear_rgba8_2d_desc(8, 8);
+    let desc_16x16 = make_linear_rgba8_2d_desc(16, 16);
+
+    // 1. Hit texture_addrs
+    let (_, is_inline, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc_8x8,
+        0x50_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("hit");
+    assert!(!is_inline);
+    // 2. Miss: untracked VA
+    let _ = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc_8x8,
+        0x60_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("untracked");
+    // 3. Miss: descriptor mismatch
+    let _ = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc_16x16,
+        0x50_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("mismatch");
+    // 4. Miss: UAV unsupported on non-UAV tracked texture
+    let err = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc_8x8,
+        0x50_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        true,
+    )
+    .expect_err("uav unsupported");
+    assert_eq!(err, "unsupported_usage");
+
+    // 5. BC1 UAV also counts as uav_unsupported when matching entry is BC1
+    let bc_tex = host
+        .create_texture(&TextureDesc {
+            dimension: TextureDimension::D2,
+            format: Format::Bc1Unorm,
+            width: 8,
+            height: 8,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            sample_count: 1,
+            usage: TextureUsage {
+                sampled: true,
+                ..TextureUsage::NONE
+            },
+            memory: MemoryClass::Device,
+            initial_state: ResourceState::Common,
+        })
+        .expect("bc_tex");
+    dev.state.texture_addrs.insert(
+        0x70_0000,
+        TextureVaEntry {
+            texture_id: bc_tex,
+            format: Format::Bc1Unorm,
+            dimension: desc_8x8.dimension,
+            width: 8,
+            height: 8,
+            depth_or_array: 1,
+            mip_levels: 1,
+        },
+    );
+    let mut bc_desc = desc_8x8;
+    bc_desc.format = DXGI_FORMAT_BC1_UNORM;
+    let err_bc = resolve_or_create_xbox_texture(
+        &dev.state,
+        &bc_desc,
+        0x70_0000,
+        DXGI_FORMAT_BC1_UNORM,
+        true,
+    )
+    .expect_err("bc uav unsupported");
+    assert_eq!(err_bc, "unsupported_format");
+
+    let snap = dev.state.inline_texture_residency_snapshot();
+    assert_eq!(snap.texture_addr_hits, 1);
+    assert_eq!(snap.texture_addr_miss_untracked, 1);
+    assert_eq!(snap.texture_addr_miss_desc_mismatch, 1);
+    assert_eq!(snap.texture_addr_miss_uav_unsupported, 2);
+
+    host.destroy_texture(tex_no_uav);
+    host.destroy_texture(bc_tex);
+}

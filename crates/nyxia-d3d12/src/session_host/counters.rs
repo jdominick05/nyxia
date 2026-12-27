@@ -75,24 +75,171 @@ pub struct SessionHostResourceStats {
     pub fences: ResourceCounterSnapshot,
     /// Tracked root signatures.
     pub root_signatures: ResourceCounterSnapshot,
+    /// Live zero-copy imported host buffers (`import_host_buffer`) (`#1083`).
+    pub imported_host_buffers_live_count: u64,
+    /// Live bytes of zero-copy imported host buffers (`import_host_buffer`, Shared GPU Memory) (`#1083`).
+    pub imported_host_buffers_live_bytes: u64,
+    /// Live allocated dedicated/reserved host buffers (`create_buffer` / `create_reserved_buffer`) (`#1083`).
+    pub allocated_buffers_live_count: u64,
+    /// Live bytes of allocated dedicated/reserved host buffers (`#1083`).
+    pub allocated_buffers_live_bytes: u64,
+    /// Live descriptor heaps count (`#1083`).
+    pub descriptor_heaps_live_count: u64,
+    /// Estimated live descriptor heap backing bytes (`16` B/sampler slot, `32` B/view slot) (`#1083`).
+    pub descriptor_heaps_live_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BufferResidencyKind {
+    ImportedHost,
+    Allocated,
+    Placed,
 }
 
 #[derive(Default)]
 pub(super) struct ResourceTracker {
-    pub(super) buffers: HashMap<BufferId, u64>,
+    pub(super) buffers: HashMap<BufferId, (u64, BufferResidencyKind)>,
     pub(super) textures: HashMap<TextureId, u64>,
     pub(super) texture_views: HashSet<TextureViewId>,
     pub(super) command_lists: HashSet<CommandListId>,
     pub(super) graphics_pipelines: HashSet<GraphicsPipelineId>,
     pub(super) compute_pipelines: HashSet<ComputePipelineId>,
     pub(super) heaps: HashMap<HeapId, u64>,
-    pub(super) descriptor_heaps: HashSet<DescriptorHeapId>,
+    pub(super) descriptor_heaps: HashMap<DescriptorHeapId, u64>,
     pub(super) fences: HashSet<FenceId>,
     pub(super) root_signatures: HashSet<RootSignatureId>,
     pub(super) stats: SessionHostResourceStats,
 }
 
 impl ResourceTracker {
+    pub(super) fn insert_buffer(&mut self, id: BufferId, bytes: u64, kind: BufferResidencyKind) {
+        if let Some((prev_bytes, prev_kind)) = self.buffers.insert(id, (bytes, kind)) {
+            self.stats.live_buffer_bytes = self
+                .stats
+                .live_buffer_bytes
+                .saturating_sub(prev_bytes)
+                .saturating_add(bytes);
+            match prev_kind {
+                BufferResidencyKind::ImportedHost => {
+                    self.stats.imported_host_buffers_live_count = self
+                        .stats
+                        .imported_host_buffers_live_count
+                        .saturating_sub(1);
+                    self.stats.imported_host_buffers_live_bytes = self
+                        .stats
+                        .imported_host_buffers_live_bytes
+                        .saturating_sub(prev_bytes);
+                }
+                BufferResidencyKind::Allocated => {
+                    self.stats.allocated_buffers_live_count =
+                        self.stats.allocated_buffers_live_count.saturating_sub(1);
+                    self.stats.allocated_buffers_live_bytes = self
+                        .stats
+                        .allocated_buffers_live_bytes
+                        .saturating_sub(prev_bytes);
+                }
+                BufferResidencyKind::Placed => {}
+            }
+        } else {
+            self.stats.buffers.created = self.stats.buffers.created.saturating_add(1);
+            self.stats.live_buffer_bytes = self.stats.live_buffer_bytes.saturating_add(bytes);
+        }
+        match kind {
+            BufferResidencyKind::ImportedHost => {
+                self.stats.imported_host_buffers_live_count = self
+                    .stats
+                    .imported_host_buffers_live_count
+                    .saturating_add(1);
+                self.stats.imported_host_buffers_live_bytes = self
+                    .stats
+                    .imported_host_buffers_live_bytes
+                    .saturating_add(bytes);
+            }
+            BufferResidencyKind::Allocated => {
+                self.stats.allocated_buffers_live_count =
+                    self.stats.allocated_buffers_live_count.saturating_add(1);
+                self.stats.allocated_buffers_live_bytes = self
+                    .stats
+                    .allocated_buffers_live_bytes
+                    .saturating_add(bytes);
+            }
+            BufferResidencyKind::Placed => {}
+        }
+        self.stats.buffers.live = self.buffers.len() as u64;
+        if self.stats.buffers.live > self.stats.buffers.peak {
+            self.stats.buffers.peak = self.stats.buffers.live;
+        }
+        if self.stats.live_buffer_bytes > self.stats.peak_buffer_bytes {
+            self.stats.peak_buffer_bytes = self.stats.live_buffer_bytes;
+        }
+    }
+
+    pub(super) fn remove_buffer(&mut self, id: BufferId) {
+        if let Some((prev_bytes, prev_kind)) = self.buffers.remove(&id) {
+            self.stats.buffers.destroyed = self.stats.buffers.destroyed.saturating_add(1);
+            self.stats.live_buffer_bytes = self.stats.live_buffer_bytes.saturating_sub(prev_bytes);
+            match prev_kind {
+                BufferResidencyKind::ImportedHost => {
+                    self.stats.imported_host_buffers_live_count = self
+                        .stats
+                        .imported_host_buffers_live_count
+                        .saturating_sub(1);
+                    self.stats.imported_host_buffers_live_bytes = self
+                        .stats
+                        .imported_host_buffers_live_bytes
+                        .saturating_sub(prev_bytes);
+                }
+                BufferResidencyKind::Allocated => {
+                    self.stats.allocated_buffers_live_count =
+                        self.stats.allocated_buffers_live_count.saturating_sub(1);
+                    self.stats.allocated_buffers_live_bytes = self
+                        .stats
+                        .allocated_buffers_live_bytes
+                        .saturating_sub(prev_bytes);
+                }
+                BufferResidencyKind::Placed => {}
+            }
+            self.stats.buffers.live = self.buffers.len() as u64;
+        }
+    }
+
+    pub(super) fn insert_descriptor_heap(&mut self, id: DescriptorHeapId, estimated_bytes: u64) {
+        if let Some(prev_bytes) = self.descriptor_heaps.insert(id, estimated_bytes) {
+            self.stats.descriptor_heaps_live_bytes = self
+                .stats
+                .descriptor_heaps_live_bytes
+                .saturating_sub(prev_bytes)
+                .saturating_add(estimated_bytes);
+        } else {
+            self.stats.descriptor_heaps.created =
+                self.stats.descriptor_heaps.created.saturating_add(1);
+            self.stats.descriptor_heaps_live_bytes = self
+                .stats
+                .descriptor_heaps_live_bytes
+                .saturating_add(estimated_bytes);
+        }
+        let live = self.descriptor_heaps.len() as u64;
+        self.stats.descriptor_heaps.live = live;
+        self.stats.descriptor_heaps_live_count = live;
+        if live > self.stats.descriptor_heaps.peak {
+            self.stats.descriptor_heaps.peak = live;
+        }
+    }
+
+    pub(super) fn remove_descriptor_heap(&mut self, id: DescriptorHeapId) {
+        if let Some(prev_bytes) = self.descriptor_heaps.remove(&id) {
+            self.stats.descriptor_heaps.destroyed =
+                self.stats.descriptor_heaps.destroyed.saturating_add(1);
+            self.stats.descriptor_heaps_live_bytes = self
+                .stats
+                .descriptor_heaps_live_bytes
+                .saturating_sub(prev_bytes);
+            let live = self.descriptor_heaps.len() as u64;
+            self.stats.descriptor_heaps.live = live;
+            self.stats.descriptor_heaps_live_count = live;
+        }
+    }
+
     pub(super) fn insert_sized<K: Copy + Eq + Hash>(
         map: &mut HashMap<K, u64>,
         counter: &mut ResourceCounterSnapshot,

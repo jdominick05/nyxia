@@ -107,15 +107,18 @@ fn host_resources_and_fssm_telemetry_guards_and_delta_conversion() {
 
     // `HostResourcesSnapshotGuard` yields `None` in CPU-only mode.
     let mut cpu_out = None;
+    let mut cpu_buf_res = None;
     {
         let mut guard = HostResourcesSnapshotGuard {
             host: None,
             out: &mut cpu_out,
+            out_buffer_residency: &mut cpu_buf_res,
             finalized: false,
         };
         assert_eq!(guard.finalize(), None);
     }
     assert_eq!(cpu_out, None);
+    assert_eq!(cpu_buf_res, None);
 
     // Populated mode captures live/peak/bytes even after `shutdown()`.
     struct MiniHost {
@@ -496,10 +499,12 @@ fn host_resources_and_fssm_telemetry_guards_and_delta_conversion() {
     let _ = cl;
 
     let mut gpu_out = None;
+    let mut gpu_buf_res = None;
     {
         let mut guard = HostResourcesSnapshotGuard {
             host: Some(session),
             out: &mut gpu_out,
+            out_buffer_residency: &mut gpu_buf_res,
             finalized: false,
         };
         let _ = guard.finalize();
@@ -902,6 +907,7 @@ fn wave67_telemetry_json_roundtrip_includes_all_fields_and_seven_execute_indirec
         rebar_allocator: None,
         rebar_d3d12: None,
         shadow_slabs_by_origin: None,
+        vram_residency: None,
     };
 
     let json = serde_json::to_string_pretty(&summary).expect("serialize summary");

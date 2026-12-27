@@ -23,8 +23,8 @@ use crate::fence::FenceEventSignaler;
 use crate::heap::{DeferredTextureViewReaper, DescriptorRegistry};
 use crate::host_handle::{DeferredHostHandleReaper, RootSignatureOwnerMap};
 use crate::resource::{
-    DeferredBufferReaper, DeferredTextureReaper, DeviceTimeline, DualDepthUavRegistry,
-    ID3D12Resource, UploadTracker, XboxTextureGuestBacking, destroy_retired_buffer,
+    DeferredBufferReaper, DeferredInlineTextureReaper, DeferredTextureReaper, DeviceTimeline,
+    DualDepthUavRegistry, ID3D12Resource, UploadTracker, destroy_retired_buffer,
     destroy_retired_texture, fail_closed_retired_buffer, fail_closed_retired_texture,
 };
 #[cfg(test)]
@@ -73,7 +73,7 @@ use crate::types::{
     DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
 };
 use gantry_host_api::resource::Format;
-use gantry_host_api::{HostGpu, TextureId, TextureViewId};
+use gantry_host_api::{HostGpu, TextureId};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -88,6 +88,10 @@ pub use pipelines::{
 pub(crate) use pipelines::{dev_create_pipeline_state, sanitize_d3d12_depth_state};
 pub(crate) use pipelines::{
     exceeds_host_spirv_word_budget, peek_paired_ps_param_widths, synthesize_empty_fragment_spirv,
+};
+pub use resources::{
+    DEFAULT_INLINE_TEXTURE_BUDGET_BYTES, DEFAULT_INLINE_TEXTURE_MAX_ENTRIES, InlineTextureCache,
+    parse_inline_texture_budget_bytes, parse_inline_texture_max_entries,
 };
 pub(crate) use sync::dev_xbox_get_resource_allocation_info1;
 pub use vtable::{
@@ -391,12 +395,10 @@ pub struct DeviceState {
     pub texture_addrs: Arc<TextureAddressRegistry>,
     /// Live Xbox slot-133 dual depth+UAV companion texture states keyed by primary `depth_id`.
     pub dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
-    /// Device-owned textures synthesized inline by Xbox-origin `CreateShaderResourceViewX` and
-    /// `CreateUnorderedAccessViewX`, paired with their optional guest UMA upload backing.
-    pub(crate) xbox_inline_textures:
-        Mutex<HashMap<InlineTextureKey, (TextureVaEntry, Option<Arc<XboxTextureGuestBacking>>)>>,
-    /// Device-owned texture views created over `xbox_inline_textures`, destroyed before them on drop.
-    pub(crate) xbox_inline_texture_views: Mutex<Vec<TextureViewId>>,
+    /// Bounded LRU cache and timeline-gated deferred retirement queue for device-owned textures
+    /// synthesized inline by Xbox-origin `CreateShaderResourceViewX` / `CreateUnorderedAccessViewX`
+    /// and their cached child texture views (`#1083`).
+    pub(crate) xbox_inline_textures: Arc<InlineTextureCache>,
     /// Deferred destruction queue for previously-exposed RTV/DSV texture views overwritten or
     /// released while open or in-flight command lists may still reference them.
     pub deferred_view_reaper: Arc<DeferredTextureViewReaper>,
@@ -547,14 +549,7 @@ impl Drop for DeviceState {
         let deferred_textures = self.deferred_texture_reaper.take_for_device_drop();
         let deferred_buffers = self.deferred_buffer_reaper.take_for_device_drop();
         let deferred_handles = self.deferred_host_handle_reaper.take_for_device_drop();
-        let inline_views = self
-            .xbox_inline_texture_views
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner());
-        let inline_textures = self
-            .xbox_inline_textures
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner());
+        let inline_drop = self.xbox_inline_textures.take_for_device_drop();
         let drain_uma_here =
             Arc::strong_count(&self.uma_importer) == 1 && self.uma_importer.has_pending_imports();
         let drain_rt_timestamps = self.rt_timestamps.has_allocated_host_resources();
@@ -564,8 +559,7 @@ impl Drop for DeviceState {
             || !deferred_textures.is_empty()
             || !deferred_buffers.is_empty()
             || !deferred_handles.is_empty()
-            || !inline_views.is_empty()
-            || !inline_textures.is_empty()
+            || !inline_drop.is_empty()
             || drain_uma_here
             || drain_rt_timestamps
             || drain_bvh_telemetry
@@ -580,10 +574,10 @@ impl Drop for DeviceState {
                 for view in deferred_views {
                     self.host.destroy_texture_view(view);
                 }
-                for view in inline_views.drain(..) {
+                for view in inline_drop.live_views {
                     self.host.destroy_texture_view(view);
                 }
-                for (_, (entry, backing)) in inline_textures.drain() {
+                for (entry, backing) in inline_drop.live_textures {
                     let can_destroy = backing
                         .as_ref()
                         .is_none_or(|b| b.destroy_host_resources(&*self.host));
@@ -591,6 +585,33 @@ impl Drop for DeviceState {
                         self.host.destroy_texture(entry.texture_id);
                     }
                 }
+                let mut retired_destroyed_count = 0u64;
+                let mut retired_destroyed_bytes = 0u64;
+                let mut retired_failed_count = 0u64;
+                let mut retired_failed_bytes = 0u64;
+                for (tex_id, backing, view_ids, estimated_bytes) in inline_drop.pending_retired {
+                    for view in view_ids {
+                        self.host.destroy_texture_view(view);
+                    }
+                    let can_destroy = backing
+                        .as_ref()
+                        .is_none_or(|b| b.destroy_host_resources(&*self.host));
+                    if can_destroy {
+                        self.host.destroy_texture(tex_id);
+                        retired_destroyed_count = retired_destroyed_count.saturating_add(1);
+                        retired_destroyed_bytes =
+                            retired_destroyed_bytes.saturating_add(estimated_bytes);
+                    } else {
+                        retired_failed_count = retired_failed_count.saturating_add(1);
+                        retired_failed_bytes = retired_failed_bytes.saturating_add(estimated_bytes);
+                    }
+                }
+                self.xbox_inline_textures.record_drop_retired_destroyed(
+                    retired_destroyed_count,
+                    retired_destroyed_bytes,
+                );
+                self.xbox_inline_textures
+                    .record_drop_retired_failed_closed(retired_failed_count, retired_failed_bytes);
                 for entry in deferred_textures {
                     destroy_retired_texture(&*self.host, entry);
                 }
@@ -614,12 +635,22 @@ impl Drop for DeviceState {
                 for entry in deferred_buffers {
                     fail_closed_retired_buffer(entry);
                 }
-                for (_, (_, backing)) in inline_textures.drain() {
+                for (_, backing) in inline_drop.live_textures {
                     if let Some(b) = backing.as_ref() {
                         b.mark_destroyed();
                     }
                 }
-                inline_views.clear();
+                let mut retired_failed_count = 0u64;
+                let mut retired_failed_bytes = 0u64;
+                for (_, backing, _, estimated_bytes) in inline_drop.pending_retired {
+                    retired_failed_count = retired_failed_count.saturating_add(1);
+                    retired_failed_bytes = retired_failed_bytes.saturating_add(estimated_bytes);
+                    if let Some(b) = backing.as_ref() {
+                        b.mark_destroyed();
+                    }
+                }
+                self.xbox_inline_textures
+                    .record_drop_retired_failed_closed(retired_failed_count, retired_failed_bytes);
                 if drain_uma_here {
                     self.uma_importer.fail_closed_on_quiesce_failure();
                 }
@@ -763,12 +794,35 @@ impl DeviceState {
         self.shadow_arena.origin_stats_snapshot()
     }
 
-    /// Snapshot combined ReBAR and `ShadowArena` slab-origin telemetry for this device (`#1075`).
+    /// Snapshot this device's inline Xbox texture cache residency counters (`#1083`).
+    #[must_use]
+    pub fn inline_texture_residency_snapshot(
+        &self,
+    ) -> crate::trace::InlineTextureResidencySnapshot {
+        self.xbox_inline_textures.telemetry_snapshot()
+    }
+
+    /// Override this device's inline Xbox texture cache budget and entry count caps (`0` =
+    /// unbounded on that axis) for diagnostics and tests (`#1083`).
+    pub fn set_inline_texture_limits(&self, budget_bytes: u64, max_entries: usize) {
+        self.xbox_inline_textures
+            .set_limits(budget_bytes, max_entries);
+    }
+
+    /// Non-blockingly reap any evicted inline Xbox textures whose timeline fence and recording
+    /// epoch have completed (`#1083`).
+    pub fn reap_retired_inline_textures(&self) -> usize {
+        self.xbox_inline_textures.reap_completed(&*self.host)
+    }
+
+    /// Snapshot combined ReBAR, `ShadowArena` slab-origin, and inline texture residency telemetry
+    /// for this device (`#1075`, `#1083`).
     #[must_use]
     pub fn telemetry_summary(&self) -> crate::trace::D3D12TelemetrySummary {
         crate::trace::D3D12TelemetrySummary {
             rebar: self.rebar_telemetry_snapshot(),
             shadow_slabs_by_origin: self.shadow_slabs_by_origin_snapshot(),
+            inline_textures: self.inline_texture_residency_snapshot(),
         }
     }
 
@@ -997,6 +1051,13 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
         Arc::clone(&device_timeline),
     ));
     upload_tracker.attach_deferred_texture_reaper(&deferred_texture_reaper);
+    let xbox_inline_textures = Arc::new(InlineTextureCache::from_env(
+        Arc::clone(&device_timeline),
+        Arc::downgrade(&descriptors),
+    ));
+    let inline_reaper_hook: Arc<dyn DeferredInlineTextureReaper> =
+        Arc::clone(&xbox_inline_textures) as Arc<dyn DeferredInlineTextureReaper>;
+    upload_tracker.attach_inline_texture_reaper(&inline_reaper_hook);
     let deferred_host_handle_reaper = Arc::new(DeferredHostHandleReaper::new());
     let prewarm = crate::pipeline_prewarm::PipelinePrewarmPool::new(
         Arc::clone(&host),
@@ -1045,8 +1106,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
             buffer_addrs,
             texture_addrs: Arc::new(TextureAddressRegistry::default()),
             dual_depth_uav_textures: Arc::new(RwLock::new(HashMap::new())),
-            xbox_inline_textures: Mutex::new(HashMap::new()),
-            xbox_inline_texture_views: Mutex::new(Vec::new()),
+            xbox_inline_textures,
             deferred_view_reaper: Arc::new(DeferredTextureViewReaper::new()),
             deferred_texture_reaper,
             device_timeline,

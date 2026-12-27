@@ -838,10 +838,8 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
             }
             if is_inline {
                 dev.state
-                    .xbox_inline_texture_views
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(view_id);
+                    .xbox_inline_textures
+                    .register_view(target_id, view_id);
             }
             crate::frame_inspect::register_shader_view_if_enabled(
                 &dev.state.host,
@@ -1373,10 +1371,8 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             }
             if is_inline {
                 dev.state
-                    .xbox_inline_texture_views
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(view_id);
+                    .xbox_inline_textures
+                    .register_view(target_id, view_id);
             }
             crate::frame_inspect::register_shader_view_if_enabled(
                 &dev.state.host,
