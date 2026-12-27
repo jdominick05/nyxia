@@ -5,7 +5,7 @@ use egui::{Key, Pos2, Rect, Vec2};
 use nyxia_d3d12::dxgi::PresentedFrame;
 use nyxia_d3d12::trace::{GpuExecutionMilestonesSnapshot, snapshot_gpu_execution_milestones};
 use nyxia_d3d12::{FssmEmitCounters, fssm_emit_counters};
-use nyxia_os::GamepadState;
+use nyxia_os::{GamepadState, merge_gamepad_with_keyboard};
 
 use crate::boot_summary::write_bytes_atomic;
 use crate::config::{GameWindowConfig, MouseReleaseShortcut};
@@ -46,6 +46,7 @@ pub struct GameWindowState {
     pub screenshot_seq: u32,
     pub suppressed_hotkey_keys: SuppressedHotkeyKeys,
     pub last_native_represent_at: Option<Instant>,
+    pub diag_auto_press_a: DiagAutoPressA,
 }
 
 impl GameWindowState {
@@ -76,6 +77,7 @@ impl GameWindowState {
             screenshot_seq: 0,
             suppressed_hotkey_keys: SuppressedHotkeyKeys::default(),
             last_native_represent_at: None,
+            diag_auto_press_a: DiagAutoPressA::from_env(),
         }
     }
 }
@@ -112,6 +114,116 @@ pub(super) const BTN_A: u32 = 0x1000;
 pub(super) const BTN_B: u32 = 0x2000;
 pub(super) const BTN_X: u32 = 0x4000;
 pub(super) const BTN_Y: u32 = 0x8000;
+
+/// Duration in milliseconds that each opt-in diagnostic `BTN_A` pulse stays asserted.
+pub(super) const DIAG_AUTO_PRESS_A_HOLD_MS: u64 = 300;
+/// Maximum number of pulse timestamps accepted from `NYXIA_DIAG_AUTO_PRESS_A_MS`.
+pub(super) const DIAG_AUTO_PRESS_A_MAX_PULSES: usize = 8;
+
+/// Parse comma-separated non-negative millisecond offsets for `NYXIA_DIAG_AUTO_PRESS_A_MS`.
+///
+/// Blank tokens are ignored. Fails closed (returns an empty `Vec`) if any non-empty token fails
+/// to parse as a `u64`. Results are sorted, deduplicated, and capped at
+/// [`DIAG_AUTO_PRESS_A_MAX_PULSES`].
+#[must_use]
+pub fn parse_diag_auto_press_a_ms(raw: Option<&str>) -> Vec<u64> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let mut pulses = Vec::new();
+    for token in raw.split(',') {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(ms) = trimmed.parse::<u64>() else {
+            return Vec::new();
+        };
+        pulses.push(ms);
+    }
+    pulses.sort_unstable();
+    pulses.dedup();
+    pulses.truncate(DIAG_AUTO_PRESS_A_MAX_PULSES);
+    pulses
+}
+
+/// Opt-in schedule of virtual `BTN_A` pulses used for unattended diagnostic captures when the
+/// game window lacks OS foreground focus.
+#[derive(Debug, Clone)]
+pub struct DiagAutoPressA {
+    pulses_ms: Vec<u64>,
+    started_at: Instant,
+}
+
+impl DiagAutoPressA {
+    /// Initialize from `NYXIA_DIAG_AUTO_PRESS_A_MS` once at window creation.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_pulses(parse_diag_auto_press_a_ms(
+            std::env::var("NYXIA_DIAG_AUTO_PRESS_A_MS").ok().as_deref(),
+        ))
+    }
+
+    #[must_use]
+    pub(super) fn from_pulses(pulses_ms: Vec<u64>) -> Self {
+        Self {
+            pulses_ms,
+            started_at: Instant::now(),
+        }
+    }
+
+    /// Return `true` iff `elapsed_ms` falls within `[t, t + DIAG_AUTO_PRESS_A_HOLD_MS)` for any
+    /// configured pulse timestamp `t`.
+    #[must_use]
+    pub fn active_at(&self, elapsed_ms: u64) -> bool {
+        self.pulses_ms
+            .iter()
+            .any(|&t| elapsed_ms >= t && elapsed_ms < t.saturating_add(DIAG_AUTO_PRESS_A_HOLD_MS))
+    }
+
+    /// Return `true` iff a diagnostic pulse is currently active.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        if self.pulses_ms.is_empty() {
+            return false;
+        }
+        let elapsed_ms = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.active_at(elapsed_ms)
+    }
+}
+
+/// Compute the slot-0 [`GamepadState`] to forward this frame, or `None` when all slots should be
+/// cleared to `GamepadState::default()`.
+#[must_use]
+pub fn resolve_slot0_gamepad_input(
+    single_window: bool,
+    vp_focused: bool,
+    overlay_open: bool,
+    diag_auto_a: bool,
+    hw_slot0: GamepadState,
+    kb_state: GamepadState,
+) -> Option<GamepadState> {
+    if overlay_open {
+        return None;
+    }
+    let accept_live_input = single_window || vp_focused;
+    if !accept_live_input && !diag_auto_a {
+        return None;
+    }
+    let mut merged = if accept_live_input {
+        merge_gamepad_with_keyboard(hw_slot0, kb_state)
+    } else {
+        GamepadState {
+            connected: true,
+            ..Default::default()
+        }
+    };
+    if diag_auto_a {
+        merged.connected = true;
+        merged.buttons |= BTN_A;
+    }
+    Some(merged)
+}
 
 fn digital_axis(neg: bool, pos: bool) -> i16 {
     match (neg, pos) {

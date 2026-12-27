@@ -9,7 +9,7 @@ use egui::{
 use nyxia_d3d12::dxgi::PresentedFrame;
 use nyxia_d3d12::fssm_emit_counters;
 use nyxia_d3d12::trace::snapshot_gpu_execution_milestones;
-use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS, merge_gamepad_with_keyboard};
+use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS};
 
 use crate::artwork;
 use crate::bench::BenchPage;
@@ -38,7 +38,7 @@ use super::pill::{
 use super::state::{
     BTN_LEFT_SHOULDER, BTN_RIGHT_SHOULDER, LaunchTarget, compute_aspect_letterbox_rect,
     keyboard_to_gamepad_state_suppressed, mouse_release_shortcut_pressed, resolve_screenshots_dir,
-    save_frame_screenshot_atomic,
+    resolve_slot0_gamepad_input, save_frame_screenshot_atomic,
 };
 
 /// Outcome returned by [`show_launch_viewports`] so `NyxiaApp` can apply config changes,
@@ -284,13 +284,25 @@ pub fn show_launch_viewports(
                 win.game_window.mouse_captured = false;
             }
 
-            // Forward merged physical XInput + keyboard gamepad input when overlay is closed.
-            if (single_window || vp_focused) && !win.game_window.overlay.open {
-                let merged_slot0 = merge_gamepad_with_keyboard(env.hw_slots[0], kb_state);
+            // Forward merged physical XInput + keyboard gamepad input when overlay is closed,
+            // or an opt-in diagnostic BTN_A pulse even when the window lacks OS focus.
+            let accept_live_input = single_window || vp_focused;
+            let diag_auto_a =
+                !win.game_window.overlay.open && win.game_window.diag_auto_press_a.is_active();
+            if let Some(merged_slot0) = resolve_slot0_gamepad_input(
+                single_window,
+                vp_focused,
+                win.game_window.overlay.open,
+                diag_auto_a,
+                env.hw_slots[0],
+                kb_state,
+            ) {
                 let newly_pressed = merged_slot0.buttons & !win.prev_gamepad_buttons;
                 win.prev_gamepad_buttons = merged_slot0.buttons;
 
-                if let Some(bench_cfg) = &win.session.bench_settings {
+                if accept_live_input
+                    && let Some(bench_cfg) = &win.session.bench_settings
+                {
                     let mut cfg = bench_cfg.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(p) = direct_page {
                         cfg.active_page = p;
@@ -304,7 +316,12 @@ pub fn show_launch_viewports(
                 if let Some(input) = win.session.input() {
                     let _ = input.set_gamepad_state(0, merged_slot0);
                     for (slot_idx, gp) in env.hw_slots.iter().enumerate().skip(1) {
-                        let _ = input.set_gamepad_state(slot_idx as u8, *gp);
+                        let slot_state = if accept_live_input {
+                            *gp
+                        } else {
+                            GamepadState::default()
+                        };
+                        let _ = input.set_gamepad_state(slot_idx as u8, slot_state);
                     }
                 }
             } else {
