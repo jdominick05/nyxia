@@ -907,6 +907,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         .with_active_host_imports(Arc::clone(&active_host_imports))
         .with_upload_tracker(Arc::clone(&upload_tracker))
         .with_device_timeline(Arc::clone(&device_timeline))
+        .with_deferred_buffer_reaper(Arc::clone(&deferred_buffer_reaper))
         .with_backing_alias_resolver(backing_alias_resolver.clone())
         .with_guest_logical_extent_query(guest_logical_extent_query.clone()),
     );
@@ -931,11 +932,14 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         ),
     );
     crate::trace::record_pso_prewarm_cold_compute_mode(u64::from(prewarm_cold_compute_mode));
-    let shadow_arena = Arc::new(crate::cmdlist::ShadowArenaOwner::new(
-        Arc::clone(&host),
-        Arc::clone(&buffer_addrs),
-        Arc::clone(&deferred_buffer_reaper),
-    ));
+    let shadow_arena = Arc::new(
+        crate::cmdlist::ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&deferred_buffer_reaper),
+        )
+        .with_device_timeline(Arc::clone(&device_timeline)),
+    );
     let va_table = Arc::new(GpuVaTableOwner::new(
         Arc::clone(&host),
         Arc::clone(&buffer_addrs),

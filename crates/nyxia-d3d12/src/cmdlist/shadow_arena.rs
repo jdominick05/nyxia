@@ -1,31 +1,38 @@
 //! Device-scoped retained GPU-only shadow arena cache for diagnostic execution of
-//! `#715`-guarded mutating compute dispatches targeting coarse host-imported UMA slabs (`#1015`).
+//! `#715`-guarded mutating compute dispatches targeting coarse host-imported UMA slabs (`#1015`,
+//! `#1046`).
 //!
-//! # Coherence Contract (Creation-Only, One-Way)
+//! # Coherence Contract (Creation-Only, One-Way, Immediately Synchronized)
 //!
 //! - When a shadow entry is first allocated for a slab `BufferId` (or refreshed because the slab's
 //!   `(guest_base, slab_size, slab_generation)` changed), each GPU-only (`MemoryClass::Device`)
-//!   shadow chunk is initialized once via a host `copy_buffer` from the host-imported guest slab
-//!   on the active recording command list before the dispatch (no CPU staging).
+//!   shadow chunk is initialized once via an immediate `CommandListKind::Copy` `copy_buffer`
+//!   submission (`guest slab -> shadow chunks`) with a bounded fence wait **before** the entry is
+//!   published into [`ShadowArenaOwner`].
+//! - Publication revalidates `(guest_base, slab_size, slab_generation)` against
+//!   [`BufferAddressRegistry`] under lock so slabs evicted or replaced mid-copy are never
+//!   published; superseded or rejected chunks retire strictly through [`DeferredBufferReaper`].
 //! - **Shadow writes are NEVER copied back to live guest CPU memory.**
 //! - Subsequent dispatches targeting an already-shadowed slab reuse the retained shadow chunks
-//!   without re-copying, preserving GPU writes across builder -> traversal sequences.
+//!   without re-copying, preserving GPU writes across builder -> traversal sequences and
+//!   `ExecuteCommandLists([CL, CL])` / watched-frame replays.
 //! - Guest CPU writes to a zero-copy imported slab after shadow creation are not cheaply
 //!   detectable; this creation-only one-way coherence is an intentional diagnostic limitation.
-//! - Eviction, replacement, and device drop retire shadow chunk buffers strictly through the
-//!   shared [`DeferredBufferReaper`] timeline (never destroying live GPU buffers synchronously).
+//! - Eviction (automatically triggered on [`BufferAddressRegistry::remove_by_id`]), replacement,
+//!   and device drop retire shadow chunk buffers strictly through the shared
+//!   [`DeferredBufferReaper`] timeline (never destroying live GPU buffers synchronously).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
 
-use gantry_host_api::command::{Barrier, BufferCopy, BufferRange};
-use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
-use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
-use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
+use gantry_host_api::command::{BufferCopy, BufferRange, CommandListKind, SubmitDesc};
+use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
+use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu};
 
-use super::uma::BufferAddressRegistry;
-use crate::resource::DeferredBufferReaper;
+use super::uma::{BufferAddressRegistry, ShadowEvictTarget};
+use crate::resource::{DeferredBufferReaper, DeviceTimeline};
 
 /// Hard cap on distinct admitted mutating shadow subranges retained for follow-up validation
 /// (`#1016`).
@@ -33,6 +40,10 @@ pub const MAX_RECORDED_MUTATING_SHADOW_SUBRANGES: usize = 16;
 
 /// Maximum byte length recorded per admitted mutating shadow subrange (`#1016`).
 pub const MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES: u64 = 65_536;
+
+/// Default bounded fence wait timeout for immediate one-way shadow initial-fill copy submissions
+/// (`#1046`).
+pub const DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One GPU-only (`MemoryClass::Device`) chunk backing part or all of a shadowed UMA slab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,10 +77,6 @@ pub struct ShadowArenaEntry {
     pub chunks: Vec<ShadowChunk>,
     /// Total shadowed byte length (`sum(chunk.size)`).
     pub total_bytes: u64,
-    /// Guards one-time creation `copy_buffer` emission when the first submit is forced through
-    /// replay materialization (e.g., watched-frame capture). Once `true`, subsequent replays never
-    /// re-emit the initial fill and never overwrite GPU-written shadow contents.
-    replay_filled: AtomicBool,
 }
 
 /// Error returned when resolving a root descriptor against [`ShadowArenaOwner`].
@@ -159,6 +166,9 @@ pub struct ShadowVaOverride {
 pub struct MutatingShadowSubrange {
     /// Backing guest slab `BufferId`.
     pub slab_id: BufferId,
+    /// Monotonic [`ShadowArenaEntry::entry_id`] identifying the exact live shadow generation from
+    /// which `chunk_buffer_id` was resolved (`#1046`).
+    pub entry_id: u64,
     /// GPU-only shadow chunk `BufferId` holding `slab_offset`.
     pub chunk_buffer_id: BufferId,
     /// Exact byte offset of the bound UAV/root descriptor inside the slab.
@@ -167,20 +177,44 @@ pub struct MutatingShadowSubrange {
     pub chunk_offset: u64,
     /// Bounded span starting at `slab_offset` (`<= MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES`).
     pub len: u64,
-    /// Remaining shadowed allocation extent starting at `slab_offset`
+    /// Bound descriptor's clamped extent inside the shadowed slab starting at `slab_offset`
     /// (`bound_size.min(entry.slab_size.min(entry.total_bytes).saturating_sub(slab_offset))`,
-    /// always `>= len`), allowing `#1043`'s BVH validator to distinguish sampled-window truncation
-    /// from genuine out-of-allocation child pointers.
+    /// always `>= len`), allowing `#1043`/`#1044`'s BVH validator to distinguish sampled-window
+    /// truncation from pointers extending past the bound descriptor's clamped extent.
     pub allocation_len: u64,
 }
 
-/// Outcome returned by [`ShadowArenaOwner::ensure_shadow_on_cmd`].
+/// Insert `sub` into a bounded [`MutatingShadowSubrange`] list deduplicated by canonical identity
+/// `(slab_id, entry_id, slab_offset, len)`.
+///
+/// When an entry with the same canonical key already exists, updates its `allocation_len` in place
+/// to the maximum observed clamped bound extent so multiple dispatches or command lists in one
+/// batch never double-count the same byte slice (`#1046`).
+pub(crate) fn push_or_merge_mutating_subrange(
+    list: &mut Vec<MutatingShadowSubrange>,
+    sub: MutatingShadowSubrange,
+) {
+    if let Some(existing) = list.iter_mut().find(|r| {
+        r.slab_id == sub.slab_id
+            && r.entry_id == sub.entry_id
+            && r.slab_offset == sub.slab_offset
+            && r.len == sub.len
+    }) {
+        existing.allocation_len = existing.allocation_len.max(sub.allocation_len);
+        return;
+    }
+    if list.len() < MAX_RECORDED_MUTATING_SHADOW_SUBRANGES {
+        list.push(sub);
+    }
+}
+
+/// Outcome returned by [`ShadowArenaOwner::ensure_shadow`].
 #[derive(Clone, Debug)]
 pub struct ShadowArenaEnsureOutcome {
-    /// `true` when new shadow chunk buffer(s) were allocated and filled on `cmd`.
+    /// `true` when new shadow chunk buffer(s) were allocated, filled, and published.
     pub created_new: bool,
-    /// `true` when an existing shadow entry for the same `BufferId` was replaced because its
-    /// `(guest_base, slab_size, slab_generation)` changed.
+    /// `true` when an existing shadow entry for the same `BufferId` was replaced in place because
+    /// its `(guest_base, slab_size, slab_generation)` changed.
     pub refreshed: bool,
     /// Live retained shadow entry.
     pub entry: Arc<ShadowArenaEntry>,
@@ -245,233 +279,280 @@ struct ShadowArenaState {
     retired_for_drop: bool,
 }
 
-/// Record one-way creation-time `copy_buffer` fills (`guest slab -> shadow chunks`) followed by
-/// a compute visibility barrier onto `cmd`.
-///
-/// Returns `(recorded_any_copy, result)`. Callers must retire chunks via `DeferredBufferReaper`
-/// whenever `recorded_any_copy` is `true` and `result` is `Err(_)`.
-fn record_shadow_initial_fill_and_barrier(
-    host: &dyn HostGpu,
-    slab_id: BufferId,
-    chunks: &[ShadowChunk],
-    cmd: CommandListId,
-) -> (bool, GpuResult<()>) {
-    let mut recorded_any = false;
-    for chunk in chunks {
-        let copy = BufferCopy::new(
-            BufferRange::new(slab_id, chunk.offset, chunk.size),
-            chunk.buffer_id,
-            0,
-        );
-        if let Err(err) = host.copy_buffer(cmd, &copy) {
-            return (recorded_any, Err(err));
-        }
-        recorded_any = true;
-    }
-    let barrier_res = if host.features().global_barriers {
-        let gb = GlobalBarrier {
-            before: SyncStages::COPY,
-            before_access: MemoryAccess::COPY_WRITE,
-            after: SyncStages::COMPUTE_SHADING,
-            after_access: MemoryAccess::SHADER_READ.union(MemoryAccess::SHADER_WRITE),
-        };
-        host.global_barriers(cmd, &[gb])
-    } else {
-        let barriers: Vec<Barrier> = chunks
-            .iter()
-            .map(|c| {
-                Barrier::buffer(
-                    c.buffer_id,
-                    ResourceState::CopyDest,
-                    ResourceState::UnorderedAccess,
-                )
-            })
-            .collect();
-        host.barriers(cmd, &barriers)
-    };
-    (recorded_any, barrier_res)
-}
-
-/// Device-scoped owner for retained GPU-only shadow arenas (`#1015`).
-pub struct ShadowArenaOwner {
-    host: Arc<dyn HostGpu>,
-    buffer_addrs: Arc<BufferAddressRegistry>,
-    deferred_buffer_reaper: Arc<DeferredBufferReaper>,
-    /// Monotonic generation bumped on every shadow creation, replacement, eviction, or teardown.
-    generation: AtomicU64,
-    /// Monotonic unique ID assigned to each newly created/refreshed [`ShadowArenaEntry`].
-    next_entry_id: AtomicU64,
+/// Lightweight POD query slice registered weakly in [`ACTIVE_SHADOW_ARENAS`] so Windows VEH
+/// handlers can inspect shadowed guest VA membership strictly via `try_lock` without ever
+/// retaining or dropping `HostGpu`, `BufferAddressRegistry`, or `DeferredBufferReaper` handles.
+struct ShadowArenaQueryState {
     /// Lock-free fast-path indicator (`false` while no shadow entries exist).
     has_shadows: AtomicBool,
     state: Mutex<ShadowArenaState>,
 }
 
-impl ShadowArenaOwner {
-    /// Construct a new lazily-initialized [`ShadowArenaOwner`] sharing the device's
-    /// [`BufferAddressRegistry`] and [`DeferredBufferReaper`].
-    #[must_use]
-    pub fn new(
-        host: Arc<dyn HostGpu>,
-        buffer_addrs: Arc<BufferAddressRegistry>,
-        deferred_buffer_reaper: Arc<DeferredBufferReaper>,
-    ) -> Self {
+impl Default for ShadowArenaQueryState {
+    fn default() -> Self {
         Self {
-            host,
-            buffer_addrs,
-            deferred_buffer_reaper,
-            generation: AtomicU64::new(0),
-            next_entry_id: AtomicU64::new(1),
             has_shadows: AtomicBool::new(false),
             state: Mutex::new(ShadowArenaState::default()),
         }
     }
+}
 
-    /// Monotonic generation counter bumped whenever a shadow entry is created, replaced, or
-    /// evicted. Used to invalidate root-flush caches and GPU VA->BDA table snapshots.
-    #[inline]
-    #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+static ACTIVE_SHADOW_ARENAS: OnceLock<RwLock<Vec<Weak<ShadowArenaQueryState>>>> = OnceLock::new();
+
+fn active_shadow_arenas() -> &'static RwLock<Vec<Weak<ShadowArenaQueryState>>> {
+    ACTIVE_SHADOW_ARENAS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn register_active_shadow_arena(query: &Arc<ShadowArenaQueryState>) {
+    let mut guard = active_shadow_arenas()
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.retain(|w| w.strong_count() > 0);
+    let weak = Arc::downgrade(query);
+    if !guard.iter().any(|w| Weak::ptr_eq(w, &weak)) {
+        guard.push(weak);
     }
+}
 
-    /// Lock-free fast check returning `true` when at least one shadow entry is live.
-    #[inline]
-    #[must_use]
-    pub fn has_any(&self) -> bool {
-        self.has_shadows.load(Ordering::Acquire)
+fn unregister_active_shadow_arena(query: &Arc<ShadowArenaQueryState>) {
+    let Some(registry) = ACTIVE_SHADOW_ARENAS.get() else {
+        return;
+    };
+    let mut guard = registry.write().unwrap_or_else(|p| p.into_inner());
+    let weak = Arc::downgrade(query);
+    guard.retain(|w| w.strong_count() > 0 && !Weak::ptr_eq(w, &weak));
+}
+
+/// Non-blocking query returning whether `va` falls within `[entry.guest_base, entry.guest_base +
+/// entry.slab_size)` of any currently live shadow arena entry across active devices (`#1046`).
+///
+/// Safe to invoke from a Windows VEH handler: uses strictly `try_read()` / `try_lock()` and
+/// returns `None` if any lock is contended rather than blocking.
+#[must_use]
+pub fn try_query_shadowed_guest_va(va: u64) -> Option<bool> {
+    if va == 0 {
+        return Some(false);
     }
-
-    /// Look up the live shadow entry for `slab_id`, if any.
-    #[must_use]
-    pub fn get(&self, slab_id: BufferId) -> Option<Arc<ShadowArenaEntry>> {
-        if !self.has_any() {
-            return None;
-        }
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.entries.get(&slab_id).cloned()
-    }
-
-    /// Return `true` when a live shadow entry already exists for `slab_id` and matches its
-    /// current `(guest_base, slab_size, slab_generation)` metadata in [`BufferAddressRegistry`].
-    #[must_use]
-    pub fn has_current_shadow(&self, slab_id: BufferId) -> bool {
-        if !self.has_any() {
-            return false;
-        }
-        let Some(raw) = self.buffer_addrs.lookup_backing_by_id(slab_id) else {
-            return false;
+    let Some(registry) = ACTIVE_SHADOW_ARENAS.get() else {
+        return Some(false);
+    };
+    let Ok(guard) = registry.try_read() else {
+        return None;
+    };
+    let mut saw_contended = false;
+    for weak in guard.iter() {
+        let Some(query) = weak.upgrade() else {
+            continue;
         };
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.entries.get(&slab_id).is_some_and(|e| {
-            e.guest_base == raw.base && e.slab_size == raw.size && e.slab_generation == raw.seq
-        })
-    }
-
-    /// Snapshot all live shadow entries as a VA-table override map keyed by slab `BufferId`.
-    ///
-    /// Lock-free and allocation-free when no shadow entries exist.
-    #[must_use]
-    pub fn snapshot_va_overrides(&self) -> HashMap<BufferId, ShadowVaOverride> {
-        if !self.has_any() {
-            return HashMap::new();
+        if !query.has_shadows.load(Ordering::Acquire) {
+            continue;
         }
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .entries
-            .iter()
-            .map(|(&id, entry)| (id, entry.to_va_override()))
-            .collect()
-    }
-
-    /// Resolve a bound root descriptor referencing `slab_id` to its shadow `(bda, size, chunk_id)`.
-    ///
-    /// Fails closed with [`ShadowResolveError::CrossesChunkBoundary`] when `[offset, offset + size)`
-    /// crosses a chunk boundary.
-    pub fn resolve_root_descriptor(
-        &self,
-        slab_id: BufferId,
-        orig_host_addr: u64,
-        size: u64,
-    ) -> Result<(u64, u64, BufferId), ShadowResolveError> {
-        if !self.has_any() {
-            return Err(ShadowResolveError::NotShadowed);
-        }
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = state.entries.get(&slab_id) else {
-            return Err(ShadowResolveError::NotShadowed);
+        let Ok(state) = query.state.try_lock() else {
+            saw_contended = true;
+            continue;
         };
-        entry.resolve_host_addr(orig_host_addr, size)
-    }
-
-    /// Resolve a raw host BDA during command-list replay when only `(address, size)` is retained.
-    ///
-    /// Returns `Ok(Some((shadow_bda, shadow_size)))` if `orig_host_addr` falls inside a live
-    /// shadowed slab's original host BDA range, `Ok(None)` if it does not match any live shadowed
-    /// slab (idempotent for already-redirected shadow BDAs), or `Err(CrossesChunkBoundary)` if a
-    /// matching descriptor crosses a chunk boundary.
-    pub fn resolve_by_slab_bda(
-        &self,
-        orig_host_addr: u64,
-        size: u64,
-    ) -> Result<Option<(u64, u64)>, ShadowResolveError> {
-        if !self.has_any() {
-            return Ok(None);
-        }
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for entry in state.entries.values() {
-            if let Some(end) = entry.slab_host_bda.checked_add(entry.total_bytes)
-                && orig_host_addr >= entry.slab_host_bda
-                && orig_host_addr < end
+            if entry.guest_base != 0
+                && va >= entry.guest_base
+                && entry
+                    .guest_base
+                    .checked_add(entry.slab_size)
+                    .is_some_and(|end| va < end)
             {
-                let (bda, sz, _) = entry.resolve_host_addr(orig_host_addr, size)?;
-                return Ok(Some((bda, sz)));
+                return Some(true);
             }
         }
-        Ok(None)
+    }
+    if saw_contended { None } else { Some(false) }
+}
+
+struct SlabInFlightState {
+    done: bool,
+    result: Option<Result<(), GpuError>>,
+}
+
+struct SlabInFlight {
+    state: Mutex<SlabInFlightState>,
+    cv: Condvar,
+}
+
+struct ShadowArenaCore {
+    host: Arc<dyn HostGpu>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    deferred_buffer_reaper: Arc<DeferredBufferReaper>,
+    device_timeline: OnceLock<Arc<DeviceTimeline>>,
+    /// Monotonic generation bumped on every shadow creation, replacement, eviction, or teardown.
+    generation: AtomicU64,
+    /// Monotonic unique ID assigned to each newly created/refreshed [`ShadowArenaEntry`].
+    next_entry_id: AtomicU64,
+    /// Bounded wait timeout (in nanoseconds) for immediate one-way shadow initial-fill copies.
+    initial_fill_timeout_ns: AtomicU64,
+    query: Arc<ShadowArenaQueryState>,
+    /// Per-slab single-flight map coordinating concurrent creations of the same `slab_id` without
+    /// serializing distinct slabs or holding locks across GPU allocations / fence waits.
+    in_flight: Mutex<HashMap<BufferId, Arc<SlabInFlight>>>,
+}
+
+struct SingleFlightGuard<'a> {
+    core: &'a ShadowArenaCore,
+    slab_id: BufferId,
+    slot: Arc<SlabInFlight>,
+    completed: bool,
+}
+
+impl SingleFlightGuard<'_> {
+    fn finish(mut self, res: Result<(), GpuError>) {
+        self.completed = true;
+        {
+            let mut map = self
+                .core
+                .in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if map
+                .get(&self.slab_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+            {
+                map.remove(&self.slab_id);
+            }
+        }
+        let mut st = self.slot.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.done = true;
+        st.result = Some(res);
+        self.slot.cv.notify_all();
+    }
+}
+
+impl Drop for SingleFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut map = self
+                    .core
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if map
+                    .get(&self.slab_id)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+                {
+                    map.remove(&self.slab_id);
+                }
+            }
+            let mut st = self.slot.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.done = true;
+            st.result = Some(Err(GpuError::InvalidHandle));
+            self.slot.cv.notify_all();
+        }
+    }
+}
+
+struct CopyEpochPinGuard<'a> {
+    timeline: Option<&'a DeviceTimeline>,
+    epoch: u64,
+}
+
+impl<'a> CopyEpochPinGuard<'a> {
+    fn pin(timeline: Option<&'a DeviceTimeline>) -> Self {
+        let epoch = timeline.map_or(0, DeviceTimeline::pin_recording_epoch);
+        Self { timeline, epoch }
+    }
+}
+
+impl Drop for CopyEpochPinGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tl) = self.timeline
+            && self.epoch != 0
+        {
+            tl.release_recording_epoch(self.epoch);
+        }
+    }
+}
+
+impl ShadowArenaCore {
+    fn evict_shadow(&self, slab_id: BufferId) -> bool {
+        let removed = {
+            let mut state = self.query.state.lock().unwrap_or_else(|p| p.into_inner());
+            let old = state.entries.remove(&slab_id);
+            if old.is_some() {
+                self.query
+                    .has_shadows
+                    .store(!state.entries.is_empty(), Ordering::Release);
+                self.generation.fetch_add(1, Ordering::AcqRel);
+            }
+            old
+        };
+        if let Some(entry) = removed {
+            for c in &entry.chunks {
+                self.deferred_buffer_reaper
+                    .retire_buffer(&*self.host, c.buffer_id, c.size);
+            }
+            true
+        } else {
+            false
+        }
     }
 
-    /// Ensure a retained GPU-only shadow arena exists for `slab_id`, allocating chunked
-    /// `MemoryClass::Device` buffers at `host.features().max_buffer_bytes` and recording a
-    /// creation-time one-way `copy_buffer` fill + visibility barrier directly onto `cmd`.
-    ///
-    /// Must be called **outside** the command-list `recording` mutex. Never copies shadow writes
-    /// back to guest CPU memory. On replacement or racing duplicate installation, superseded chunk
-    /// buffers are retired strictly through [`DeferredBufferReaper`].
-    pub fn ensure_shadow_on_cmd(
-        &self,
-        cmd: CommandListId,
-        slab_id: BufferId,
-    ) -> GpuResult<ShadowArenaEnsureOutcome> {
-        let Some(raw) = self.buffer_addrs.lookup_backing_by_id(slab_id) else {
-            return Err(GpuError::InvalidHandle);
-        };
-        if raw.size == 0 {
-            return Err(GpuError::InvalidArgument("shadow slab has zero size"));
+    fn retire_all_for_device_drop(&self) {
+        let mut to_retire = Vec::new();
+        {
+            let mut state = self.query.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.retired_for_drop {
+                return;
+            }
+            state.retired_for_drop = true;
+            for (_, entry) in state.entries.drain() {
+                for c in &entry.chunks {
+                    to_retire.push((c.buffer_id, c.size));
+                }
+            }
+            state.mutating_subranges.clear();
+            self.query.has_shadows.store(false, Ordering::Release);
+            self.generation.fetch_add(1, Ordering::AcqRel);
         }
+        for (buf_id, size) in to_retire {
+            self.deferred_buffer_reaper
+                .retire_buffer(&*self.host, buf_id, size);
+        }
+    }
 
-        let refreshed = {
-            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+    fn build_and_publish_shadow(
+        &self,
+        slab_id: BufferId,
+        timeout: Duration,
+    ) -> GpuResult<ShadowArenaEnsureOutcome> {
+        // Re-check fast path under `state -> buffer_addrs` before allocating GPU buffers.
+        let raw = {
+            let state = self.query.state.lock().unwrap_or_else(|p| p.into_inner());
             if state.retired_for_drop {
                 return Err(GpuError::DeviceLost);
             }
-            if let Some(existing) = state.entries.get(&slab_id) {
-                if existing.guest_base == raw.base
-                    && existing.slab_size == raw.size
-                    && existing.slab_generation == raw.seq
-                {
-                    return Ok(ShadowArenaEnsureOutcome {
-                        created_new: false,
-                        refreshed: false,
-                        entry: Arc::clone(existing),
-                    });
-                }
-                true
-            } else {
-                false
+            let Some(raw) = self.buffer_addrs.lookup_backing_by_id(slab_id) else {
+                return Err(GpuError::InvalidHandle);
+            };
+            if raw.size == 0 {
+                return Err(GpuError::InvalidArgument("shadow slab has zero size"));
             }
+            if let Some(existing) = state.entries.get(&slab_id)
+                && existing.guest_base == raw.base
+                && existing.slab_size == raw.size
+                && existing.slab_generation == raw.seq
+            {
+                return Ok(ShadowArenaEnsureOutcome {
+                    created_new: false,
+                    refreshed: false,
+                    entry: Arc::clone(existing),
+                });
+            }
+            raw
         };
 
-        // Allocate and record the one-way initial fill strictly outside `self.state`.
+        // Pin a recording epoch (when wired) across GPU queries, copy submission, and fence wait
+        // so concurrent `UmaAutoImporter::evict_overlapping_slabs` cannot synchronously destroy
+        // `slab_id` while the immediate copy is reading from it.
+        let epoch_pin = CopyEpochPinGuard::pin(self.device_timeline.get().map(Arc::as_ref));
+
+        // Allocate and execute the immediate one-way initial fill strictly outside ALL locks.
         let slab_host_bda = self.host.buffer_address(slab_id)?;
         if slab_host_bda == 0 {
             return Err(GpuError::Unsupported("shadow slab missing BDA"));
@@ -535,25 +616,94 @@ impl ShadowArenaOwner {
             offset += chunk_len;
         }
 
-        // One-way creation-time initial fill (`guest slab -> shadow chunk`), paired with a
-        // `ReplayOp::EnsureShadowInitialFill` guard so a first submit forced through replay
-        // materialization (e.g., watched-frame capture) still fills once, while subsequent
-        // resubmissions never overwrite GPU-written shadow contents.
-        let (recorded_any, fill_res) =
-            record_shadow_initial_fill_and_barrier(&*self.host, slab_id, &chunks, cmd);
-        if let Err(err) = fill_res {
-            if recorded_any {
-                for c in chunks {
-                    self.deferred_buffer_reaper
-                        .retire_buffer(&*self.host, c.buffer_id, c.size);
-                }
-            } else {
+        // Record and immediately submit the one-way initial fill (`guest slab -> shadow chunks`)
+        // on a dedicated `CommandListKind::Copy` command list with a bounded fence wait BEFORE
+        // publishing `new_entry` into `state.entries`.
+        let cmd = match self.host.create_command_list(CommandListKind::Copy) {
+            Ok(c) => c,
+            Err(err) => {
                 for c in chunks {
                     self.host.destroy_buffer(c.buffer_id);
                 }
+                return Err(err);
+            }
+        };
+        let fence = match self.host.create_fence(0) {
+            Ok(f) => f,
+            Err(err) => {
+                self.host.destroy_command_list(cmd);
+                for c in chunks {
+                    self.host.destroy_buffer(c.buffer_id);
+                }
+                return Err(err);
+            }
+        };
+
+        let record_res = (|| -> GpuResult<()> {
+            self.host.begin_command_list(cmd)?;
+            for chunk in &chunks {
+                let copy = BufferCopy::new(
+                    BufferRange::new(slab_id, chunk.offset, chunk.size),
+                    chunk.buffer_id,
+                    0,
+                );
+                self.host.copy_buffer(cmd, &copy)?;
+            }
+            self.host.end_command_list(cmd)?;
+            Ok(())
+        })();
+        if let Err(err) = record_res {
+            self.host.destroy_fence(fence);
+            self.host.destroy_command_list(cmd);
+            drop(epoch_pin);
+            for c in chunks {
+                self.deferred_buffer_reaper
+                    .retire_buffer(&*self.host, c.buffer_id, c.size);
             }
             return Err(err);
         }
+
+        let fill_start = Instant::now();
+        let cmds = [cmd];
+        let submit_desc = SubmitDesc::new(&cmds).signalling(fence, 1);
+        if let Err(err) = self.host.submit(&submit_desc) {
+            let quiesced = self.host.wait_idle().is_ok();
+            if quiesced {
+                self.host.destroy_fence(fence);
+                self.host.destroy_command_list(cmd);
+            } else {
+                self.deferred_buffer_reaper.mark_quiesce_failed();
+            }
+            drop(epoch_pin);
+            for c in chunks {
+                self.deferred_buffer_reaper
+                    .retire_buffer(&*self.host, c.buffer_id, c.size);
+            }
+            return Err(err);
+        }
+
+        let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        if let Err(err) = self.host.wait_fence(fence, 1, Some(timeout_ns)) {
+            let quiesced = self.host.wait_idle().is_ok();
+            if quiesced {
+                self.host.destroy_fence(fence);
+                self.host.destroy_command_list(cmd);
+            } else {
+                self.deferred_buffer_reaper.mark_quiesce_failed();
+            }
+            drop(epoch_pin);
+            for c in chunks {
+                self.deferred_buffer_reaper
+                    .retire_buffer(&*self.host, c.buffer_id, c.size);
+            }
+            return Err(err);
+        }
+
+        let elapsed_us = u64::try_from(fill_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        crate::trace::record_diag_shadow_initial_fill(elapsed_us);
+        self.host.destroy_fence(fence);
+        self.host.destroy_command_list(cmd);
+        drop(epoch_pin);
 
         let entry_id = self.next_entry_id.fetch_add(1, Ordering::Relaxed);
         let new_entry = Arc::new(ShadowArenaEntry {
@@ -565,17 +715,31 @@ impl ShadowArenaOwner {
             slab_host_bda,
             chunks,
             total_bytes: eff_size,
-            replay_filled: AtomicBool::new(false),
         });
 
         let mut to_retire: Vec<(BufferId, u64)> = Vec::new();
-        let (installed, outcome_created, outcome_refreshed, outcome_entry) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let pub_outcome: Result<(bool, bool, bool, Arc<ShadowArenaEntry>), GpuError> = {
+            let mut state = self.query.state.lock().unwrap_or_else(|p| p.into_inner());
+            // Revalidate `BufferAddressRegistry` strictly under `state` lock (`state ->
+            // buffer_addrs.entries.read()`, linearizable with `remove_by_id` which drops
+            // `entries.write()` before calling `evict_shadow`) so evicted or generation-changed
+            // slabs can never be published as zombie entries (`#1046`).
+            let still_valid = self
+                .buffer_addrs
+                .lookup_backing_by_id(slab_id)
+                .is_some_and(|cur| {
+                    cur.base == raw.base && cur.size == raw.size && cur.seq == raw.seq
+                });
             if state.retired_for_drop {
                 for c in &new_entry.chunks {
                     to_retire.push((c.buffer_id, c.size));
                 }
-                (false, false, false, None)
+                Err(GpuError::DeviceLost)
+            } else if !still_valid {
+                for c in &new_entry.chunks {
+                    to_retire.push((c.buffer_id, c.size));
+                }
+                Err(GpuError::InvalidHandle)
             } else if let Some(existing) = state.entries.get(&slab_id)
                 && existing.guest_base == raw.base
                 && existing.slab_size == raw.size
@@ -584,7 +748,7 @@ impl ShadowArenaOwner {
                 for c in &new_entry.chunks {
                     to_retire.push((c.buffer_id, c.size));
                 }
-                (false, false, false, Some(Arc::clone(existing)))
+                Ok((false, false, false, Arc::clone(existing)))
             } else {
                 let replaced = state.entries.insert(slab_id, Arc::clone(&new_entry));
                 let was_refresh = replaced.is_some();
@@ -593,9 +757,9 @@ impl ShadowArenaOwner {
                         to_retire.push((c.buffer_id, c.size));
                     }
                 }
-                self.has_shadows.store(true, Ordering::Release);
+                self.query.has_shadows.store(true, Ordering::Release);
                 self.generation.fetch_add(1, Ordering::AcqRel);
-                (true, true, was_refresh || refreshed, Some(new_entry))
+                Ok((true, true, was_refresh, new_entry))
             }
         };
 
@@ -604,14 +768,12 @@ impl ShadowArenaOwner {
                 .retire_buffer(&*self.host, buf_id, size);
         }
 
-        let Some(entry) = outcome_entry else {
-            return Err(GpuError::DeviceLost);
-        };
+        let (installed, outcome_created, outcome_refreshed, entry) = pub_outcome?;
         if installed {
             crate::trace::record_diag_shadow_slab_created(entry.total_bytes);
-            // Count every one-way guest -> shadow fill (1 on initial creation, incremented on
-            // each metadata/generation refresh).
-            crate::trace::record_diag_shadow_refresh();
+            if outcome_refreshed {
+                crate::trace::record_diag_shadow_refresh();
+            }
         }
         Ok(ShadowArenaEnsureOutcome {
             created_new: outcome_created,
@@ -619,66 +781,359 @@ impl ShadowArenaOwner {
             entry,
         })
     }
+}
 
-    /// Emit the one-way creation fill onto a replay-materialized command list `cmd` strictly once
-    /// for `(slab_id, entry_id)` (used when the first submit is forced through replay
-    /// materialization, e.g., watched-frame capture). Subsequent replays and stale/evicted entry
-    /// IDs are guaranteed no-ops so GPU-written shadow contents are never overwritten.
-    pub fn try_record_initial_fill_on_replay(
-        &self,
-        cmd: CommandListId,
-        slab_id: BufferId,
-        entry_id: u64,
-    ) -> GpuResult<()> {
-        let Some(entry) = self.get(slab_id) else {
-            return Ok(());
+impl ShadowEvictTarget for ShadowArenaCore {
+    fn evict_slab(&self, slab_id: BufferId) {
+        let _ = self.evict_shadow(slab_id);
+    }
+}
+
+/// Device-scoped owner for retained GPU-only shadow arenas (`#1015`, `#1046`).
+pub struct ShadowArenaOwner {
+    core: Arc<ShadowArenaCore>,
+}
+
+impl ShadowArenaOwner {
+    /// Construct a new lazily-initialized [`ShadowArenaOwner`] sharing the device's
+    /// [`BufferAddressRegistry`] and [`DeferredBufferReaper`].
+    ///
+    /// Automatically wires a weak eviction hook into `buffer_addrs` (so every `remove_by_id`
+    /// evicts the matching shadow entry) and registers a lightweight VEH query slice in the
+    /// process-global shadow VA registry.
+    #[must_use]
+    pub fn new(
+        host: Arc<dyn HostGpu>,
+        buffer_addrs: Arc<BufferAddressRegistry>,
+        deferred_buffer_reaper: Arc<DeferredBufferReaper>,
+    ) -> Self {
+        let query = Arc::new(ShadowArenaQueryState::default());
+        register_active_shadow_arena(&query);
+        let core = Arc::new(ShadowArenaCore {
+            host,
+            buffer_addrs: Arc::clone(&buffer_addrs),
+            deferred_buffer_reaper,
+            device_timeline: OnceLock::new(),
+            generation: AtomicU64::new(0),
+            next_entry_id: AtomicU64::new(1),
+            initial_fill_timeout_ns: AtomicU64::new(
+                u64::try_from(DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT.as_nanos()).unwrap_or(u64::MAX),
+            ),
+            query,
+            in_flight: Mutex::new(HashMap::new()),
+        });
+        let weak_evict: Weak<dyn ShadowEvictTarget> =
+            Arc::downgrade(&core) as Weak<dyn ShadowEvictTarget>;
+        buffer_addrs.attach_shadow_evict_hook(weak_evict);
+        Self { core }
+    }
+
+    /// Attach the owning device's [`DeviceTimeline`] so immediate initial-fill copies pin an
+    /// active recording epoch while reading from the source guest slab and BVH readbacks can pin
+    /// chunks against concurrent eviction.
+    #[must_use]
+    pub fn with_device_timeline(self, timeline: Arc<DeviceTimeline>) -> Self {
+        let _ = self.core.device_timeline.set(timeline);
+        self
+    }
+
+    /// Access the attached [`DeviceTimeline`], if wired.
+    #[inline]
+    pub(crate) fn device_timeline(&self) -> Option<&Arc<DeviceTimeline>> {
+        self.core.device_timeline.get()
+    }
+
+    /// Override the bounded fence wait timeout used by [`Self::ensure_shadow`] (for tests and
+    /// diagnostics).
+    pub fn set_initial_fill_timeout(&self, timeout: Duration) {
+        let ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        self.core
+            .initial_fill_timeout_ns
+            .store(ns, Ordering::Release);
+    }
+
+    fn configured_initial_fill_timeout(&self) -> Duration {
+        Duration::from_nanos(self.core.initial_fill_timeout_ns.load(Ordering::Acquire))
+    }
+
+    /// Monotonic generation counter bumped whenever a shadow entry is created, replaced, or
+    /// evicted. Used to invalidate root-flush caches and GPU VA->BDA table snapshots.
+    #[inline]
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.core.generation.load(Ordering::Acquire)
+    }
+
+    /// Lock-free fast check returning `true` when at least one shadow entry is live.
+    #[inline]
+    #[must_use]
+    pub fn has_any(&self) -> bool {
+        self.core.query.has_shadows.load(Ordering::Acquire)
+    }
+
+    /// Look up the live shadow entry for `slab_id`, if any.
+    #[must_use]
+    pub fn get(&self, slab_id: BufferId) -> Option<Arc<ShadowArenaEntry>> {
+        if !self.has_any() {
+            return None;
+        }
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.entries.get(&slab_id).cloned()
+    }
+
+    /// Return `true` when a live shadow entry already exists for `slab_id` and matches its
+    /// current `(guest_base, slab_size, slab_generation)` metadata in [`BufferAddressRegistry`].
+    #[must_use]
+    pub fn has_current_shadow(&self, slab_id: BufferId) -> bool {
+        if !self.has_any() {
+            return false;
+        }
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(existing) = state.entries.get(&slab_id) else {
+            return false;
         };
-        if entry.entry_id != entry_id {
-            return Ok(());
+        let Some(raw) = self.core.buffer_addrs.lookup_backing_by_id(slab_id) else {
+            return false;
+        };
+        existing.guest_base == raw.base
+            && existing.slab_size == raw.size
+            && existing.slab_generation == raw.seq
+    }
+
+    /// Return `true` when `subrange` still references the currently live shadow entry for
+    /// `subrange.slab_id` with matching `entry_id` and a live chunk `subrange.chunk_buffer_id`
+    /// covering `[subrange.chunk_offset .. subrange.chunk_offset + subrange.len)` (`#1046`).
+    #[must_use]
+    pub fn is_subrange_live(&self, subrange: &MutatingShadowSubrange) -> bool {
+        if !self.has_any() {
+            return false;
         }
-        if entry
-            .replay_filled
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Ok(());
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state.entries.get(&subrange.slab_id) else {
+            return false;
+        };
+        if entry.entry_id != subrange.entry_id {
+            return false;
         }
-        let (recorded_any, res) =
-            record_shadow_initial_fill_and_barrier(&*self.host, slab_id, &entry.chunks, cmd);
-        if res.is_err() && !recorded_any {
-            entry.replay_filled.store(false, Ordering::Release);
+        entry.chunks.iter().any(|c| {
+            c.buffer_id == subrange.chunk_buffer_id
+                && subrange
+                    .chunk_offset
+                    .checked_add(subrange.len)
+                    .is_some_and(|end| end <= c.size)
+        })
+    }
+
+    /// Snapshot all live shadow entries as a VA-table override map keyed by slab `BufferId`.
+    ///
+    /// Lock-free and allocation-free when no shadow entries exist.
+    #[must_use]
+    pub fn snapshot_va_overrides(&self) -> HashMap<BufferId, ShadowVaOverride> {
+        if !self.has_any() {
+            return HashMap::new();
         }
-        res
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state
+            .entries
+            .iter()
+            .map(|(&id, entry)| (id, entry.to_va_override()))
+            .collect()
+    }
+
+    /// Resolve a bound root descriptor referencing `slab_id` to its shadow `(bda, size, chunk_id)`.
+    ///
+    /// Fails closed with [`ShadowResolveError::CrossesChunkBoundary`] when `[offset, offset + size)`
+    /// crosses a chunk boundary.
+    pub fn resolve_root_descriptor(
+        &self,
+        slab_id: BufferId,
+        orig_host_addr: u64,
+        size: u64,
+    ) -> Result<(u64, u64, BufferId), ShadowResolveError> {
+        if !self.has_any() {
+            return Err(ShadowResolveError::NotShadowed);
+        }
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state.entries.get(&slab_id) else {
+            return Err(ShadowResolveError::NotShadowed);
+        };
+        entry.resolve_host_addr(orig_host_addr, size)
+    }
+
+    /// Resolve a raw host BDA during command-list replay when only `(address, size)` is retained.
+    ///
+    /// Returns `Ok(Some((shadow_bda, shadow_size)))` if `orig_host_addr` falls inside a live
+    /// shadowed slab's original host BDA range, `Ok(None)` if it does not match any live shadowed
+    /// slab (idempotent for already-redirected shadow BDAs), or `Err(CrossesChunkBoundary)` if a
+    /// matching descriptor crosses a chunk boundary.
+    pub fn resolve_by_slab_bda(
+        &self,
+        orig_host_addr: u64,
+        size: u64,
+    ) -> Result<Option<(u64, u64)>, ShadowResolveError> {
+        if !self.has_any() {
+            return Ok(None);
+        }
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for entry in state.entries.values() {
+            if let Some(end) = entry.slab_host_bda.checked_add(entry.total_bytes)
+                && orig_host_addr >= entry.slab_host_bda
+                && orig_host_addr < end
+            {
+                let (bda, sz, _) = entry.resolve_host_addr(orig_host_addr, size)?;
+                return Ok(Some((bda, sz)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Ensure a retained GPU-only shadow arena exists for `slab_id`, allocating chunked
+    /// `MemoryClass::Device` buffers at `host.features().max_buffer_bytes`, immediately submitting
+    /// a one-way `CommandListKind::Copy` fill (`guest slab -> shadow chunks`) with a bounded fence
+    /// wait, and revalidating `(guest_base, slab_size, slab_generation)` before publication.
+    ///
+    /// Must be called **outside** the command-list `recording` mutex. Never holds
+    /// [`ShadowArenaOwner`] or [`BufferAddressRegistry`] locks across GPU buffer allocation or
+    /// fence waits, and coordinates concurrent creation per `slab_id` without serializing distinct
+    /// slabs.
+    pub fn ensure_shadow(&self, slab_id: BufferId) -> GpuResult<ShadowArenaEnsureOutcome> {
+        self.ensure_shadow_with_timeout(slab_id, self.configured_initial_fill_timeout())
+    }
+
+    /// Same as [`Self::ensure_shadow`] with an explicit bounded fence wait `timeout`.
+    pub fn ensure_shadow_with_timeout(
+        &self,
+        slab_id: BufferId,
+        timeout: Duration,
+    ) -> GpuResult<ShadowArenaEnsureOutcome> {
+        for _attempt in 0..3 {
+            // Fast path: already shadowed at the current `(guest_base, slab_size, seq)`.
+            {
+                let state = self
+                    .core
+                    .query
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if state.retired_for_drop {
+                    return Err(GpuError::DeviceLost);
+                }
+                let Some(raw) = self.core.buffer_addrs.lookup_backing_by_id(slab_id) else {
+                    return Err(GpuError::InvalidHandle);
+                };
+                if raw.size == 0 {
+                    return Err(GpuError::InvalidArgument("shadow slab has zero size"));
+                }
+                if let Some(existing) = state.entries.get(&slab_id)
+                    && existing.guest_base == raw.base
+                    && existing.slab_size == raw.size
+                    && existing.slab_generation == raw.seq
+                {
+                    return Ok(ShadowArenaEnsureOutcome {
+                        created_new: false,
+                        refreshed: false,
+                        entry: Arc::clone(existing),
+                    });
+                }
+            }
+
+            enum FlightRole {
+                Leader(Arc<SlabInFlight>),
+                Waiter(Arc<SlabInFlight>),
+            }
+
+            let role = {
+                let mut map = self
+                    .core
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(existing) = map.get(&slab_id) {
+                    FlightRole::Waiter(Arc::clone(existing))
+                } else {
+                    let slot = Arc::new(SlabInFlight {
+                        state: Mutex::new(SlabInFlightState {
+                            done: false,
+                            result: None,
+                        }),
+                        cv: Condvar::new(),
+                    });
+                    map.insert(slab_id, Arc::clone(&slot));
+                    FlightRole::Leader(slot)
+                }
+            };
+
+            match role {
+                FlightRole::Waiter(slot) => {
+                    let res = {
+                        let mut st = slot.state.lock().unwrap_or_else(|p| p.into_inner());
+                        while !st.done {
+                            st = slot.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                        }
+                        st.result.unwrap_or(Err(GpuError::InvalidHandle))
+                    };
+                    match res {
+                        Ok(()) => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                FlightRole::Leader(slot) => {
+                    let guard = SingleFlightGuard {
+                        core: &self.core,
+                        slab_id,
+                        slot,
+                        completed: false,
+                    };
+                    let outcome = self.core.build_and_publish_shadow(slab_id, timeout);
+                    guard.finish(outcome.as_ref().map(|_| ()).map_err(|&e| e));
+                    return outcome;
+                }
+            }
+        }
+        Err(GpuError::InvalidHandle)
     }
 
     /// Evict the shadow entry for `slab_id` (if present), bump the generation counter so VA tables
     /// and root flushes observe the eviction, and retire all chunk buffers via
     /// [`DeferredBufferReaper`].
     pub fn evict_shadow(&self, slab_id: BufferId) -> bool {
-        let removed = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let old = state.entries.remove(&slab_id);
-            if old.is_some() {
-                self.has_shadows
-                    .store(!state.entries.is_empty(), Ordering::Release);
-                self.generation.fetch_add(1, Ordering::AcqRel);
-            }
-            old
-        };
-        if let Some(entry) = removed {
-            for c in &entry.chunks {
-                self.deferred_buffer_reaper
-                    .retire_buffer(&*self.host, c.buffer_id, c.size);
-            }
-            true
-        } else {
-            false
-        }
+        self.core.evict_shadow(slab_id)
     }
 
     /// Record an admitted mutating shadow root-descriptor subrange (bounded to
-    /// [`MAX_RECORDED_MUTATING_SHADOW_SUBRANGES`] distinct `(slab_id, slab_offset, len)` entries
-    /// with `len <= MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES`) for `#1016`'s BVH validator.
+    /// [`MAX_RECORDED_MUTATING_SHADOW_SUBRANGES`] distinct `(slab_id, entry_id, slab_offset, len)`
+    /// entries with `len <= MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES`) for `#1016`'s BVH
+    /// validator.
     pub fn record_mutating_subrange(
         &self,
         slab_id: BufferId,
@@ -689,7 +1144,8 @@ impl ShadowArenaOwner {
     }
 
     /// Resolve a mutating shadow root-descriptor subrange and record it in the arena-wide bounded
-    /// list (if below [`MAX_RECORDED_MUTATING_SHADOW_SUBRANGES`]).
+    /// list (deduplicated by `(slab_id, entry_id, slab_offset, len)` keeping the maximum clamped
+    /// `allocation_len`).
     ///
     /// Always returns the resolved [`MutatingShadowSubrange`] when the slab/offset is valid — even
     /// after the arena-wide lifetime list reaches its cap — so per-command-list tracking in
@@ -703,8 +1159,14 @@ impl ShadowArenaOwner {
         if !self.has_any() {
             return None;
         }
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let entry = state.entries.get(&slab_id)?;
+        let entry_id = entry.entry_id;
         let slab_offset = orig_host_addr.checked_sub(entry.slab_host_bda)?;
         let chunk = entry.chunks.iter().find(|c| {
             slab_offset >= c.offset
@@ -726,62 +1188,40 @@ impl ShadowArenaOwner {
         let allocation_len = bound_size.min(remaining_allocation).max(len);
         let subrange = MutatingShadowSubrange {
             slab_id,
+            entry_id,
             chunk_buffer_id,
             slab_offset,
             chunk_offset,
             len,
             allocation_len,
         };
-        if state.mutating_subranges.len() < MAX_RECORDED_MUTATING_SHADOW_SUBRANGES {
-            let exists = state.mutating_subranges.iter().any(|r| {
-                r.slab_id == slab_id
-                    && r.slab_offset == slab_offset
-                    && r.len == len
-                    && r.allocation_len == allocation_len
-            });
-            if !exists {
-                state.mutating_subranges.push(subrange);
-            }
-        }
+        push_or_merge_mutating_subrange(&mut state.mutating_subranges, subrange);
         Some(subrange)
     }
 
     /// Snapshot the bounded list of admitted mutating shadow subranges (`#1016`).
     #[must_use]
     pub fn recorded_mutating_subranges(&self) -> Vec<MutatingShadowSubrange> {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         state.mutating_subranges.clone()
     }
 
     /// Retire every retained shadow chunk buffer into [`DeferredBufferReaper`] so
     /// `DeviceState::drop` destroys them under its single `wait_idle()` quiesce pass.
     pub(crate) fn retire_all_for_device_drop(&self) {
-        let mut to_retire = Vec::new();
-        {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.retired_for_drop {
-                return;
-            }
-            state.retired_for_drop = true;
-            for (_, entry) in state.entries.drain() {
-                for c in &entry.chunks {
-                    to_retire.push((c.buffer_id, c.size));
-                }
-            }
-            state.mutating_subranges.clear();
-            self.has_shadows.store(false, Ordering::Release);
-            self.generation.fetch_add(1, Ordering::AcqRel);
-        }
-        for (buf_id, size) in to_retire {
-            self.deferred_buffer_reaper
-                .retire_buffer(&*self.host, buf_id, size);
-        }
+        self.core.retire_all_for_device_drop();
     }
 }
 
 impl Drop for ShadowArenaOwner {
     fn drop(&mut self) {
-        self.retire_all_for_device_drop();
+        self.core.retire_all_for_device_drop();
+        unregister_active_shadow_arena(&self.core.query);
     }
 }
 
@@ -792,6 +1232,9 @@ mod tests {
 
     #[test]
     fn record_mutating_subrange_captures_remaining_allocation_len() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
         let buffer_addrs = Arc::new(BufferAddressRegistry::default());
         let reaper = Arc::new(DeferredBufferReaper::new_detached());
@@ -820,20 +1263,14 @@ mod tests {
         let slab_bda = host.buffer_address(slab_buf).expect("slab bda");
         buffer_addrs.insert_uma_slab(0x4000_0000, slab_size, slab_buf);
 
-        let cmd = host
-            .create_command_list(gantry_host_api::command::CommandListKind::Compute)
-            .expect("create cmd");
-        host.begin_command_list(cmd).expect("begin cmd");
-        owner
-            .ensure_shadow_on_cmd(cmd, slab_buf)
-            .expect("ensure shadow");
-        host.end_command_list(cmd).expect("end cmd");
+        let outcome = owner.ensure_shadow(slab_buf).expect("ensure shadow");
 
         // 1. Bound span larger than the 64 KiB readback window but within the slab:
         //    `len` caps at 64 KiB, `allocation_len` preserves the full bound span (160 KiB).
         let sub_large = owner
             .record_and_resolve_mutating_subrange(slab_buf, slab_bda + 4096, 160 * 1024)
             .expect("large subrange");
+        assert_eq!(sub_large.entry_id, outcome.entry.entry_id);
         assert_eq!(sub_large.slab_offset, 4096);
         assert_eq!(sub_large.len, MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES);
         assert_eq!(sub_large.allocation_len, 160 * 1024);
@@ -854,10 +1291,11 @@ mod tests {
         assert_eq!(sub_small.len, 2048);
         assert_eq!(sub_small.allocation_len, 2048);
 
-        // 4. Same `(slab_id, slab_offset, len)` with a different `allocation_len` is kept distinct.
+        // 4. Same canonical `(slab_id, entry_id, slab_offset, len)` with a larger `allocation_len`
+        //    merges in place keeping max `allocation_len` (no double-counting).
         let sub_diff_alloc = owner
             .record_and_resolve_mutating_subrange(slab_buf, slab_bda + 4096, 200 * 1024)
-            .expect("distinct allocation_len subrange");
+            .expect("merged allocation_len subrange");
         assert_eq!(
             sub_diff_alloc.len,
             MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES
@@ -865,13 +1303,11 @@ mod tests {
         assert_eq!(sub_diff_alloc.allocation_len, 200 * 1024);
 
         let recorded = owner.recorded_mutating_subranges();
-        assert_eq!(recorded.len(), 4);
-        assert_eq!(recorded[0], sub_large);
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0], sub_diff_alloc);
         assert_eq!(recorded[1], sub_clamped);
         assert_eq!(recorded[2], sub_small);
-        assert_eq!(recorded[3], sub_diff_alloc);
 
-        host.destroy_command_list(cmd);
         host.destroy_buffer(slab_buf);
     }
 }

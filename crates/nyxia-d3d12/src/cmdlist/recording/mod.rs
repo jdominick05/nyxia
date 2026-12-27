@@ -100,10 +100,6 @@ pub(crate) enum ReplayOp {
         /// snapshot excluding unshadowed host-imported UMA slabs (`#1036`).
         shadow_safe: bool,
     },
-    EnsureShadowInitialFill {
-        slab_id: BufferId,
-        entry_id: u64,
-    },
     SetRootDescriptor(RootDescriptor),
     SetDescriptorTable {
         parameter: u32,
@@ -156,7 +152,6 @@ impl ReplayOp {
             ReplayOp::SetRootConstants { .. } | ReplayOp::SetVaTableRootConstants { .. } => {
                 "SetRootConstants"
             }
-            ReplayOp::EnsureShadowInitialFill { .. } => "EnsureShadowInitialFill",
             ReplayOp::SetRootDescriptor(_) => "SetRootDescriptor",
             ReplayOp::SetDescriptorTable { .. } => "SetDescriptorTable",
             ReplayOp::SetViewports(_) => "RSSetViewports",
@@ -228,7 +223,6 @@ impl ReplayOp {
                 host.set_root_constants(cmd, RootConstants::new(*parameter, data))
             }
             ReplayOp::SetVaTableRootConstants { .. } => Err(GpuError::InvalidHandle),
-            ReplayOp::EnsureShadowInitialFill { .. } => Ok(()),
             ReplayOp::SetRootDescriptor(desc) => host.set_root_descriptor(cmd, *desc),
             ReplayOp::SetDescriptorTable { parameter, ranges } => {
                 host.set_descriptor_table(cmd, DescriptorTable::new(*parameter, ranges))

@@ -97,11 +97,14 @@ fn setup_shadow_harness(
     let rt_control = Arc::new(RtControlState::with_config(
         crate::rt_control::RtControlConfig::default(),
     ));
-    let shadow_arena = Arc::new(ShadowArenaOwner::new(
-        Arc::clone(&host),
-        Arc::clone(&buffer_addrs),
-        Arc::clone(&buf_reaper),
-    ));
+    let shadow_arena = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&buf_reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline)),
+    );
     let va_table = Arc::new(GpuVaTableOwner::new(
         Arc::clone(&host),
         Arc::clone(&buffer_addrs),
@@ -114,13 +117,17 @@ fn setup_shadow_harness(
         Arc::clone(&descriptors),
         Arc::clone(&buffer_addrs),
         Arc::new(RwLock::new(HashMap::new())),
-        Some(Arc::new(UmaAutoImporter::new(
-            Arc::clone(&host),
-            Arc::clone(&buffer_addrs),
-            None,
-            None,
-            true,
-        ))),
+        Some(Arc::new(
+            UmaAutoImporter::new(
+                Arc::clone(&host),
+                Arc::clone(&buffer_addrs),
+                None,
+                None,
+                true,
+            )
+            .with_device_timeline(Arc::clone(&timeline))
+            .with_deferred_buffer_reaper(Arc::clone(&buf_reaper)),
+        )),
         None,
         handle_reaper,
         Some(timeline),
@@ -515,7 +522,6 @@ fn shadow_arena_all_readers_root_va_table_and_replay_redirection() {
         None,
         Some(shadow_arena.as_ref()),
         true,
-        false,
     )
     .expect("replay ok");
     host.destroy_command_list(replay_cl);
@@ -782,10 +788,8 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
     assert!(!shadow_arena.has_any());
 
     // 6. Generation/metadata change triggers shadow refresh and retires old chunk via reaper.
-    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
-    host.begin_command_list(cmd).unwrap();
     let before_refresh = crate::trace::snapshot_gpu_execution_milestones();
-    let first = shadow_arena.ensure_shadow_on_cmd(cmd, slab_buf).unwrap();
+    let first = shadow_arena.ensure_shadow(slab_buf).unwrap();
     assert!(first.created_new);
     assert!(!first.refreshed);
     let gen_after_first = shadow_arena.generation();
@@ -793,18 +797,17 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
     // Re-register the same BufferId with a bumped sequence number.
     buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
     let pending_before = buf_reaper.pending_count();
-    let second = shadow_arena.ensure_shadow_on_cmd(cmd, slab_buf).unwrap();
+    let second = shadow_arena.ensure_shadow(slab_buf).unwrap();
     assert!(second.created_new);
     assert!(second.refreshed);
     assert!(shadow_arena.generation() > gen_after_first);
-    assert!(buf_reaper.pending_count() > pending_before);
-    host.end_command_list(cmd).unwrap();
-    host.destroy_command_list(cmd);
+    assert!(buf_reaper.pending_count() >= pending_before);
 
     let delta_refresh =
         crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before_refresh);
     assert_eq!(delta_refresh.diag_shadow_slabs_created, 2);
-    assert_eq!(delta_refresh.diag_shadow_refreshes, 2);
+    assert_eq!(delta_refresh.diag_shadow_refreshes, 1);
+    assert_eq!(delta_refresh.diag_shadow_initial_fill_submits, 2);
     assert_eq!(delta_refresh.diag_shadow_bytes_allocated, slab_size * 2);
 }
 
@@ -924,8 +927,9 @@ fn shadow_arena_slot_73_create_command_list_x_attaches_and_admits() {
     let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
     assert!(dev.state.shadow_arena.get(slab_buf).is_some());
     assert_eq!(delta.diag_shadow_admitted, 1);
-    assert_eq!(delta.diag_shadow_refreshes, 1);
+    assert_eq!(delta.diag_shadow_refreshes, 0);
     assert_eq!(delta.diag_shadow_slabs_created, 1);
+    assert_eq!(delta.diag_shadow_initial_fill_submits, 1);
     assert_eq!(test_host.captured_dispatches.lock().unwrap().len(), 1);
     unsafe {
         ((*cl_ptr.vtbl).unknown.release)(cl_raw);
@@ -981,18 +985,18 @@ fn shadow_arena_replay_resolves_original_descriptor_across_refresh_evict_and_fir
         crate::com::S_OK
     );
 
-    // Recorded replay op MUST retain the ORIGINAL pre-redirect slab BDA, not the baked-in shadow BDA.
+    // Recorded replay op MUST retain the ORIGINAL pre-redirect slab BDA (never the baked-in
+    // shadow BDA) and MUST contain ZERO initial-fill copies (because initial fill already
+    // submitted and fence-completed before publication, `#1046`).
     {
         let rec = cl.state.recording.lock().unwrap();
-        let mut saw_fill = false;
         let mut saw_orig_root = false;
         for seg in &rec.segments {
             for op in &seg.replay_ops {
-                if let ReplayOp::EnsureShadowInitialFill { slab_id, entry_id } = op {
-                    assert_eq!(*slab_id, slab_buf);
-                    assert_eq!(*entry_id, first_entry.entry_id);
-                    saw_fill = true;
-                }
+                assert!(
+                    !matches!(op, ReplayOp::CopyBuffer(_)),
+                    "initial fill must not live in command-list replay ops"
+                );
                 if let ReplayOp::SetRootDescriptor(desc) = op {
                     assert_eq!(desc.address, slab_bda + 256);
                     assert_ne!(desc.address, first_shadow_bda + 256);
@@ -1000,15 +1004,14 @@ fn shadow_arena_replay_resolves_original_descriptor_across_refresh_evict_and_fir
                 }
             }
         }
-        assert!(saw_fill, "expected EnsureShadowInitialFill replay op");
         assert!(
             saw_orig_root,
             "expected original slab BDA in SetRootDescriptor replay op"
         );
     }
 
-    // First submit forced through replay materialization (`!submitted_since_reset`) emits the
-    // creation fill ONCE onto the materialized command list and binds the live shadow BDA.
+    // First submit forced through replay materialization emits ZERO extra initial-fill copies
+    // (the shadow was already filled before publication) and binds the live shadow BDA.
     test_host.captured_buffer_copies.lock().unwrap().clear();
     test_host.root_descriptor_calls.lock().unwrap().clear();
     let mat1 = cl
@@ -1018,7 +1021,7 @@ fn shadow_arena_replay_resolves_original_descriptor_across_refresh_evict_and_fir
     for id in mat1 {
         host.destroy_command_list(id);
     }
-    assert_eq!(test_host.captured_buffer_copies.lock().unwrap().len(), 1);
+    assert_eq!(test_host.captured_buffer_copies.lock().unwrap().len(), 0);
     assert_eq!(
         test_host
             .root_descriptor_calls
@@ -1055,14 +1058,7 @@ fn shadow_arena_replay_resolves_original_descriptor_across_refresh_evict_and_fir
 
     // After shadow refresh, replay resolves to the NEW shadow chunk BDA (never the retired chunk).
     buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
-    let refresh_cmd = host.create_command_list(CommandListKind::Compute).unwrap();
-    host.begin_command_list(refresh_cmd).unwrap();
-    let second_entry = shadow_arena
-        .ensure_shadow_on_cmd(refresh_cmd, slab_buf)
-        .expect("refresh")
-        .entry;
-    host.end_command_list(refresh_cmd).unwrap();
-    host.destroy_command_list(refresh_cmd);
+    let second_entry = shadow_arena.ensure_shadow(slab_buf).expect("refresh").entry;
     let second_shadow_bda = second_entry.chunks[0].shadow_bda;
     assert_ne!(second_shadow_bda, first_shadow_bda);
 
@@ -1108,7 +1104,7 @@ fn shadow_arena_replay_resolves_original_descriptor_across_refresh_evict_and_fir
 }
 
 #[test]
-fn shadow_arena_va_table_overrides_all_aliases_of_shadowed_buffer_id() {
+fn shadow_arena_va_table_checks_exact_generation_and_redirects_sparse_aliases() {
     let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -1119,29 +1115,32 @@ fn shadow_arena_va_table_overrides_all_aliases_of_shadowed_buffer_id() {
     let host: Arc<dyn HostGpu> = test_host.clone();
     let slab_size = 65536u64;
     let slab_buf = make_slab_buf(&*host, slab_size);
-    let alias_a = 0x6800_0000u64; // lower seq
-    let alias_b = 0x6900_0000u64; // higher seq (different base, same BufferId)
-    let alias_c = 0x6A00_0000u64; // sub-range alias (smaller size, same BufferId)
-    buffer_addrs.insert_uma_slab(alias_a, slab_size, slab_buf);
-    buffer_addrs.insert_uma_slab(alias_b, slab_size, slab_buf);
-    buffer_addrs.insert_uma_slab(alias_c, 16384, slab_buf);
+    let slab_bda = host.buffer_address(slab_buf).expect("slab bda");
+    let stale_va = 0x6800_0000u64; // older seq (different base)
+    let live_va = 0x6900_0000u64; // newest seq matching shadow_arena entry
+    let sparse_dest_va = 0x6A00_0000u64; // UpdatePageMappingsX sparse alias -> live_va
+    buffer_addrs.insert_uma_slab(stale_va, slab_size, slab_buf);
+    buffer_addrs.insert_uma_slab(live_va, slab_size, slab_buf);
+    buffer_addrs.apply_page_mapping_ops(&[crate::exports::XboxPageMappingOp::Map {
+        dest_va: sparse_dest_va,
+        backing_va: live_va,
+        byte_len: slab_size,
+    }]);
 
-    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
-    host.begin_command_list(cmd).unwrap();
-    let entry = shadow_arena
-        .ensure_shadow_on_cmd(cmd, slab_buf)
-        .expect("shadow")
-        .entry;
-    host.end_command_list(cmd).unwrap();
-    host.destroy_command_list(cmd);
+    let entry = shadow_arena.ensure_shadow(slab_buf).expect("shadow").entry;
     let shadow_bda = entry.chunks[0].shadow_bda;
 
     va_table.sync_snapshot().expect("va sync");
     let snap = va_table.latest_snapshot().expect("va snap");
+    // Exact `(BufferId, guest_base, slab_size, slab_generation)` entry AND its sparse alias
+    // redirect to the shadow chunk BDA.
     for (va, off, label) in [
-        (alias_a + 512, 512u64, "alias_a (older seq)"),
-        (alias_b + 1024, 1024u64, "alias_b (newer seq)"),
-        (alias_c + 256, 256u64, "alias_c (sub-range alias)"),
+        (live_va + 1024, 1024u64, "live_va (exact generation)"),
+        (
+            sparse_dest_va + 256,
+            256u64,
+            "sparse_dest_va (sparse alias)",
+        ),
     ] {
         match snap.lookup_guest_va(va, 16) {
             VaLookupResult::Hit { host_bda, .. } => {
@@ -1149,6 +1148,17 @@ fn shadow_arena_va_table_overrides_all_aliases_of_shadowed_buffer_id() {
             }
             other => panic!("expected shadow hit for {label}, got {other:?}"),
         }
+    }
+    // Older mismatched `(seq, base)` registration MUST NOT inherit the shadow override (`#1046`).
+    match snap.lookup_guest_va(stale_va + 512, 16) {
+        VaLookupResult::Hit { host_bda, .. } => {
+            assert_eq!(
+                host_bda,
+                slab_bda + 512,
+                "stale entry must not use shadow override"
+            );
+        }
+        other => panic!("expected original slab hit for stale_va, got {other:?}"),
     }
 }
 
@@ -1303,7 +1313,8 @@ fn shadow_arena_cross_submission_coherence_preserves_gpu_writes() {
     assert_eq!(test_host.captured_buffer_copies.lock().unwrap().len(), 1);
     let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
     assert_eq!(delta.diag_shadow_slabs_created, 1);
-    assert_eq!(delta.diag_shadow_refreshes, 1);
+    assert_eq!(delta.diag_shadow_refreshes, 0);
+    assert_eq!(delta.diag_shadow_initial_fill_submits, 1);
     assert_eq!(delta.diag_shadow_admitted, 2);
 
     // Submission 2's root-descriptor reader AND VA-table reader both resolve to the shadow buffer
@@ -1764,7 +1775,6 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
         None,
         Some(shadow_arena.as_ref()),
         true,
-        false,
     )
     .expect("shadow-safe va replay ok");
     host.destroy_command_list(replay_cl);
@@ -1795,7 +1805,6 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
         None,
         Some(shadow_arena.as_ref()),
         true,
-        false,
     )
     .expect("normal va replay ok");
     host.destroy_command_list(replay_cl2);
@@ -2158,11 +2167,14 @@ fn compute_segment_split_restores_heaps_pso_roots_va_table_and_bvh_telemetry() {
             ..crate::rt_control::RtControlConfig::default()
         },
     ));
-    let shadow_arena = Arc::new(ShadowArenaOwner::new(
-        Arc::clone(&host),
-        Arc::clone(&buffer_addrs),
-        Arc::clone(&buf_reaper),
-    ));
+    let shadow_arena = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&buf_reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline)),
+    );
     let va_table = Arc::new(GpuVaTableOwner::new(
         Arc::clone(&host),
         Arc::clone(&buffer_addrs),
@@ -2175,13 +2187,17 @@ fn compute_segment_split_restores_heaps_pso_roots_va_table_and_bvh_telemetry() {
         Arc::clone(&descriptors),
         Arc::clone(&buffer_addrs),
         Arc::new(RwLock::new(HashMap::new())),
-        Some(Arc::new(UmaAutoImporter::new(
-            Arc::clone(&host),
-            Arc::clone(&buffer_addrs),
-            None,
-            None,
-            true,
-        ))),
+        Some(Arc::new(
+            UmaAutoImporter::new(
+                Arc::clone(&host),
+                Arc::clone(&buffer_addrs),
+                None,
+                None,
+                true,
+            )
+            .with_device_timeline(Arc::clone(&timeline))
+            .with_deferred_buffer_reaper(Arc::clone(&buf_reaper)),
+        )),
         None,
         handle_reaper,
         Some(timeline),
@@ -2772,4 +2788,1183 @@ fn va_table_buffer_lifetime_waits_for_submission_ticket_and_never_destroys_on_de
         destroyed_before_fail,
         "failed queue / DeviceLost must NEVER destroy retired VA table buffers"
     );
+}
+
+/// Custom `MockHost`-backed test host exposing deterministic hooks for `wait_fence`, `submit`,
+/// `wait_idle`, `copy_buffer`, `destroy_buffer`, and synthetic recycled host BDA overrides
+/// (`#1046`).
+struct ShadowHookHost {
+    inner: gantry_host_api::mock::MockHost,
+    created_cmd_kinds: Mutex<Vec<(CommandListId, CommandListKind)>>,
+    copied_buffers: Mutex<Vec<BufferCopy>>,
+    destroyed_buffers: Mutex<Vec<BufferId>>,
+    wait_fence_timeouts: Mutex<Vec<Option<u64>>>,
+    wait_idle_calls: AtomicUsize,
+    submit_error: Mutex<Option<GpuError>>,
+    wait_fence_error: Mutex<Option<GpuError>>,
+    fail_wait_idle: AtomicBool,
+    wait_fence_hook: Mutex<Option<Box<dyn FnMut(FenceId, u64, Option<u64>) + Send>>>,
+    bda_overrides: Mutex<HashMap<BufferId, u64>>,
+    dispatches: Mutex<Vec<(CommandListId, DispatchArgs)>>,
+    root_descriptors: Mutex<Vec<RootDescriptor>>,
+}
+
+impl ShadowHookHost {
+    fn new() -> Self {
+        Self {
+            inner: gantry_host_api::mock::MockHost::new(),
+            created_cmd_kinds: Mutex::new(Vec::new()),
+            copied_buffers: Mutex::new(Vec::new()),
+            destroyed_buffers: Mutex::new(Vec::new()),
+            wait_fence_timeouts: Mutex::new(Vec::new()),
+            wait_idle_calls: AtomicUsize::new(0),
+            submit_error: Mutex::new(None),
+            wait_fence_error: Mutex::new(None),
+            fail_wait_idle: AtomicBool::new(false),
+            wait_fence_hook: Mutex::new(None),
+            bda_overrides: Mutex::new(HashMap::new()),
+            dispatches: Mutex::new(Vec::new()),
+            root_descriptors: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl HostGpu for ShadowHookHost {
+    fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &gantry_host_api::device::Features {
+        self.inner.features()
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.destroyed_buffers.lock().unwrap().push(buffer);
+        self.inner.destroy_buffer(buffer);
+    }
+    fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<gantry_host_api::resource::GpuAddress> {
+        if let Some(&addr) = self.bda_overrides.lock().unwrap().get(&buffer) {
+            return Ok(addr);
+        }
+        self.inner.buffer_address(buffer)
+    }
+    fn map_buffer(
+        &self,
+        buffer: BufferId,
+        offset: u64,
+        size: u64,
+    ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+        self.inner.map_buffer(buffer, offset, size)
+    }
+    fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(
+        &self,
+        desc: &gantry_host_api::resource::TextureDesc,
+    ) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, texture: TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+    fn texture_desc(
+        &self,
+        texture: TextureId,
+    ) -> GpuResult<gantry_host_api::resource::TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+    fn create_texture_view(
+        &self,
+        desc: &gantry_host_api::resource::TextureViewDesc,
+    ) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        self.inner.destroy_texture_view(view);
+    }
+    fn create_descriptor_heap(
+        &self,
+        desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+    ) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first, descriptors)
+    }
+    fn copy_descriptors(
+        &self,
+        copies: &[gantry_host_api::descriptor::DescriptorCopy],
+    ) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn create_root_signature(
+        &self,
+        desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+    ) -> GpuResult<gantry_host_api::RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, signature: gantry_host_api::RootSignatureId) {
+        self.inner.destroy_root_signature(signature);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(pipeline);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(pipeline);
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        let id = self.inner.create_command_list(kind)?;
+        self.created_cmd_kinds.lock().unwrap().push((id, kind));
+        Ok(id)
+    }
+    fn destroy_command_list(&self, list: CommandListId) {
+        self.inner.destroy_command_list(list);
+    }
+    fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+    fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.copied_buffers.lock().unwrap().push(*copy);
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn set_blend_factor(&self, list: CommandListId, factor: [f32; 4]) -> GpuResult<()> {
+        self.inner.set_blend_factor(list, factor)
+    }
+    fn set_stencil_reference(&self, list: CommandListId, reference: u32) -> GpuResult<()> {
+        self.inner.set_stencil_reference(list, reference)
+    }
+    fn set_depth_bounds(
+        &self,
+        list: CommandListId,
+        min_depth: f32,
+        max_depth: f32,
+    ) -> GpuResult<()> {
+        self.inner.set_depth_bounds(list, min_depth, max_depth)
+    }
+    fn set_descriptor_heaps(
+        &self,
+        list: CommandListId,
+        heaps: &[DescriptorHeapId],
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_heaps(list, heaps)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.root_descriptors.lock().unwrap().push(descriptor);
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+    fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        self.dispatches.lock().unwrap().push((list, args));
+        self.inner.dispatch(list, args)
+    }
+    fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+        self.inner.create_fence(initial_value)
+    }
+    fn destroy_fence(&self, fence: FenceId) {
+        self.inner.destroy_fence(fence);
+    }
+    fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+        self.inner.fence_value(fence)
+    }
+    fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
+        if let Some(err) = self.submit_error.lock().unwrap().take() {
+            return Err(err);
+        }
+        self.inner.submit(desc)
+    }
+    fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.wait_fence_timeouts.lock().unwrap().push(timeout_ns);
+        let hook = self.wait_fence_hook.lock().unwrap().take();
+        if let Some(mut f) = hook {
+            f(fence, value, timeout_ns);
+        }
+        if let Some(err) = self.wait_fence_error.lock().unwrap().take() {
+            return Err(err);
+        }
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.wait_idle_calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail_wait_idle.load(Ordering::Acquire) {
+            return Err(GpuError::DeviceLost);
+        }
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(
+        &self,
+        desc: &gantry_host_api::swapchain::SwapchainDesc,
+    ) -> GpuResult<gantry_host_api::SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+        self.inner.destroy_swapchain(swapchain);
+    }
+    fn swapchain_info(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+    ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        image: gantry_host_api::swapchain::AcquiredImage,
+    ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
+
+#[test]
+fn shadow_arena_immediate_fill_lock_free_wait_and_concurrent_distinct_slabs() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hook_host = Arc::new(ShadowHookHost::new());
+    let host: Arc<dyn HostGpu> = hook_host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let owner = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline)),
+    );
+
+    let slab_a_va = 0x1_1000_0000u64;
+    let slab_b_va = 0x1_2000_0000u64;
+    let slab_size = 65536u64;
+    let slab_a = make_slab_buf(&*host, slab_size);
+    let slab_b = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(slab_a_va, slab_size, slab_a);
+    buffer_addrs.insert_uma_slab(slab_b_va, slab_size, slab_b);
+
+    let owner_in_wait = Arc::clone(&owner);
+    let inner_b_published = Arc::new(AtomicBool::new(false));
+    let inner_b_flag = Arc::clone(&inner_b_published);
+    *hook_host.wait_fence_hook.lock().unwrap() = Some(Box::new(move |_f, _v, timeout_ns| {
+        // Must use a bounded fence wait timeout.
+        assert!(timeout_ns.is_some(), "initial fill must use bounded wait");
+        // Entry for slab_a MUST NOT be published before its copy fence completes!
+        assert!(!owner_in_wait.has_any());
+        assert!(owner_in_wait.get(slab_a).is_none());
+        // VEH try_lock query MUST succeed (not contended!) while waiting on GPU fence.
+        assert_eq!(try_query_shadowed_guest_va(slab_a_va + 64), Some(false));
+        // Concurrent creation of a DISTINCT slab_b INSIDE wait_fence proves zero global lock
+        // holding across GPU wait and no cross-slab serialization!
+        let out_b = owner_in_wait
+            .ensure_shadow(slab_b)
+            .expect("distinct slab_b ensure_shadow inside slab_a wait_fence");
+        assert!(out_b.created_new);
+        assert!(!out_b.refreshed);
+        assert_eq!(try_query_shadowed_guest_va(slab_b_va + 64), Some(true));
+        inner_b_flag.store(true, Ordering::Release);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }));
+
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let out_a = owner.ensure_shadow(slab_a).expect("slab_a ensure_shadow");
+    assert!(out_a.created_new);
+    assert!(!out_a.refreshed);
+    assert!(inner_b_published.load(Ordering::Acquire));
+    assert!(owner.get(slab_a).is_some());
+    assert!(owner.get(slab_b).is_some());
+    assert_eq!(try_query_shadowed_guest_va(slab_a_va + 64), Some(true));
+    assert_eq!(try_query_shadowed_guest_va(slab_b_va + 64), Some(true));
+
+    // Both immediate fills ran on dedicated CommandListKind::Copy command lists with bounded waits.
+    let kinds = hook_host.created_cmd_kinds.lock().unwrap();
+    assert_eq!(kinds.len(), 2);
+    assert!(kinds.iter().all(|&(_, k)| k == CommandListKind::Copy));
+    assert!(
+        hook_host
+            .wait_fence_timeouts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(Option::is_some)
+    );
+
+    let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(delta.diag_shadow_slabs_created, 2);
+    assert_eq!(delta.diag_shadow_refreshes, 0);
+    assert_eq!(delta.diag_shadow_initial_fill_submits, 2);
+    assert!(delta.diag_shadow_initial_fill_us_total > 0);
+    assert!(delta.diag_shadow_initial_fill_us_max > 0);
+    assert!(delta.diag_shadow_initial_fill_us_max <= delta.diag_shadow_initial_fill_us_total);
+}
+
+#[test]
+fn shadow_arena_concurrent_eviction_and_generation_mismatch_during_fill_fails_closed() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hook_host = Arc::new(ShadowHookHost::new());
+    let host: Arc<dyn HostGpu> = hook_host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let owner = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline)),
+    );
+
+    // Hold a live recording epoch so retired chunks stay observable in `reaper.pending_count()`
+    // rather than being synchronously destroyed inside `reap_completed`.
+    let pin_epoch = timeline.pin_recording_epoch();
+
+    // Case A: slab evicted concurrently during initial-fill `wait_fence`.
+    let slab_a_va = 0x1_3000_0000u64;
+    let slab_a = make_slab_buf(&*host, 65536);
+    buffer_addrs.insert_uma_slab(slab_a_va, 65536, slab_a);
+    let addrs_evict = Arc::clone(&buffer_addrs);
+    *hook_host.wait_fence_hook.lock().unwrap() = Some(Box::new(move |_, _, _| {
+        addrs_evict.remove_by_id(slab_a);
+    }));
+    let pending_before_a = reaper.pending_count();
+    let err_a = owner.ensure_shadow(slab_a).unwrap_err();
+    assert_eq!(err_a, GpuError::InvalidHandle);
+    assert!(owner.get(slab_a).is_none());
+    assert!(!owner.has_any());
+    assert!(
+        reaper.pending_count() > pending_before_a,
+        "evicted mid-copy shadow chunk must retire via DeferredBufferReaper"
+    );
+
+    // Case B: slab generation (`seq`) changes concurrently during initial-fill `wait_fence`.
+    let slab_b_va = 0x1_4000_0000u64;
+    let slab_b = make_slab_buf(&*host, 65536);
+    buffer_addrs.insert_uma_slab(slab_b_va, 65536, slab_b);
+    let addrs_bump = Arc::clone(&buffer_addrs);
+    *hook_host.wait_fence_hook.lock().unwrap() = Some(Box::new(move |_, _, _| {
+        addrs_bump.insert_uma_slab(slab_b_va, 65536, slab_b);
+    }));
+    let pending_before_b = reaper.pending_count();
+    let err_b = owner.ensure_shadow(slab_b).unwrap_err();
+    assert_eq!(err_b, GpuError::InvalidHandle);
+    assert!(owner.get(slab_b).is_none());
+    assert!(
+        reaper.pending_count() > pending_before_b,
+        "generation-mismatched shadow chunk must retire via DeferredBufferReaper"
+    );
+
+    timeline.release_recording_epoch(pin_epoch);
+    let _ = reaper.reap_completed(&*host);
+    assert_eq!(reaper.pending_count(), 0);
+}
+
+#[test]
+fn shadow_arena_bounded_wait_timeout_and_submit_error_fail_closed() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hook_host = Arc::new(ShadowHookHost::new());
+    let host: Arc<dyn HostGpu> = hook_host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let owner = ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&reaper),
+    )
+    .with_device_timeline(Arc::clone(&timeline));
+    owner.set_initial_fill_timeout(std::time::Duration::from_millis(7));
+
+    let slab_va = 0x1_5000_0000u64;
+    let slab_buf = make_slab_buf(&*host, 65536);
+    buffer_addrs.insert_uma_slab(slab_va, 65536, slab_buf);
+
+    let pin_epoch = timeline.pin_recording_epoch();
+
+    // Case A: bounded wait timeout -> wait_idle quiesces, chunks retired via reaper, not published.
+    *hook_host.wait_fence_error.lock().unwrap() = Some(GpuError::Timeout);
+    let err_to = owner.ensure_shadow(slab_buf).unwrap_err();
+    assert_eq!(err_to, GpuError::Timeout);
+    assert!(owner.get(slab_buf).is_none());
+    assert!(!owner.has_any());
+    assert_eq!(hook_host.wait_idle_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(reaper.pending_count(), 1);
+    assert_eq!(
+        *hook_host
+            .wait_fence_timeouts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap(),
+        Some(7_000_000)
+    );
+
+    // Case B: submit failure -> fail-closed, chunks retired via reaper, not published.
+    *hook_host.submit_error.lock().unwrap() = Some(GpuError::DeviceLost);
+    let err_sub = owner.ensure_shadow(slab_buf).unwrap_err();
+    assert_eq!(err_sub, GpuError::DeviceLost);
+    assert!(owner.get(slab_buf).is_none());
+    assert_eq!(reaper.pending_count(), 2);
+
+    // Releasing epoch allows quiesced chunks from Cases A & B to destroy cleanly.
+    timeline.release_recording_epoch(pin_epoch);
+    assert_eq!(reaper.reap_completed(&*host), 2);
+    let destroyed_before_c = hook_host.destroyed_buffers.lock().unwrap().len();
+
+    // Case C: wait_fence timeout AND wait_idle failure -> fail-closed without destroying chunks!
+    *hook_host.wait_fence_error.lock().unwrap() = Some(GpuError::Timeout);
+    hook_host.fail_wait_idle.store(true, Ordering::Release);
+    let err_c = owner.ensure_shadow(slab_buf).unwrap_err();
+    assert_eq!(err_c, GpuError::Timeout);
+    assert!(owner.get(slab_buf).is_none());
+    assert_eq!(
+        hook_host.destroyed_buffers.lock().unwrap().len(),
+        destroyed_before_c,
+        "unquiesced timed-out shadow chunk must NEVER be destroyed"
+    );
+}
+
+#[test]
+fn shadow_arena_eviction_hook_recycled_bda_and_va_generation_rejection() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hook_host = Arc::new(ShadowHookHost::new());
+    let host: Arc<dyn HostGpu> = hook_host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let owner = ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&reaper),
+    );
+
+    let recycled_bda = 0x0000_0020_0000_0000u64;
+    let slab_va = 0x1_6000_0000u64;
+    let slab_size = 65536u64;
+    let slab_old = make_slab_buf(&*host, slab_size);
+    hook_host
+        .bda_overrides
+        .lock()
+        .unwrap()
+        .insert(slab_old, recycled_bda);
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_old);
+
+    let outcome = owner.ensure_shadow(slab_old).expect("shadow old slab");
+    let old_shadow_bda = outcome.entry.chunks[0].shadow_bda;
+    let old_override = outcome.entry.to_va_override();
+    assert_eq!(
+        owner.resolve_by_slab_bda(recycled_bda + 0x100, 64),
+        Ok(Some((old_shadow_bda + 0x100, 64)))
+    );
+
+    // Removing `slab_old` from BufferAddressRegistry MUST automatically evict its shadow entry!
+    let gen_before_evict = owner.generation();
+    buffer_addrs.remove_by_id(slab_old);
+    assert!(owner.get(slab_old).is_none());
+    assert!(!owner.has_any());
+    assert!(owner.generation() > gen_before_evict);
+
+    // A brand-new buffer allocated at the exact same recycled host BDA must NOT match any zombie
+    // shadow entry in `resolve_by_slab_bda`.
+    let buf_new = make_slab_buf(&*host, slab_size);
+    hook_host
+        .bda_overrides
+        .lock()
+        .unwrap()
+        .insert(buf_new, recycled_bda);
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, buf_new);
+    assert_eq!(
+        owner.resolve_by_slab_bda(recycled_bda + 0x100, 64),
+        Ok(None)
+    );
+
+    // Stale `ShadowVaOverride` whose `slab_generation` does not match `RawBackingEntry::seq` must
+    // be rejected by `build_va_table_snapshot_with_overrides`.
+    let mut stale_overrides = HashMap::new();
+    stale_overrides.insert(buf_new, old_override);
+    let snap = build_va_table_snapshot_with_overrides(
+        &buffer_addrs,
+        &*host,
+        1,
+        1024 * 1024,
+        Some(&stale_overrides),
+        false,
+    );
+    match snap.lookup_guest_va(slab_va + 0x100, 64) {
+        VaLookupResult::Hit { host_bda, .. } => {
+            assert_eq!(host_bda, recycled_bda + 0x100);
+            assert_ne!(host_bda, old_shadow_bda + 0x100);
+        }
+        other => panic!("expected non-shadowed hit on generation mismatch, got {other:?}"),
+    }
+    // Under `exclude_unshadowed_uma_slabs = true`, a mismatched override omits the UMA slab safely.
+    let safe_snap = build_va_table_snapshot_with_overrides(
+        &buffer_addrs,
+        &*host,
+        2,
+        1024 * 1024,
+        Some(&stale_overrides),
+        true,
+    );
+    assert!(matches!(
+        safe_snap.lookup_guest_va(slab_va + 0x100, 64),
+        VaLookupResult::Miss { .. }
+    ));
+}
+
+#[test]
+fn uma_evict_overlapping_slabs_defers_destruction_during_active_recording_epoch() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+
+    const ALIGN: usize = 64 * 1024;
+    const PAGE_READWRITE: u32 = 0x04;
+
+    struct TrackedPin(Arc<AtomicUsize>);
+    impl Drop for TrackedPin {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    impl GuestMemoryPin for TrackedPin {}
+    struct TrackedPinner(Arc<AtomicUsize>);
+    impl GuestMemoryPinner for TrackedPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Some(Box::new(TrackedPin(Arc::clone(&self.0))))
+        }
+        fn pin_writable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Some(Box::new(TrackedPin(Arc::clone(&self.0))))
+        }
+    }
+
+    let backing = vec![0x77u8; 2 * ALIGN];
+    let phys_va = (backing.as_ptr() as usize + (ALIGN - 1)) & !(ALIGN - 1);
+    let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+        if (phys_va..phys_va + ALIGN).contains(&addr) {
+            Some(GuestVirtualAllocation {
+                allocation_base: phys_va,
+                allocation_size: ALIGN,
+                region_base: phys_va,
+                region_size: ALIGN,
+                committed: true,
+                protection: PAGE_READWRITE,
+                is_physical: true,
+            })
+        } else {
+            None
+        }
+    });
+
+    let test_host = Arc::new(ReplayTestHost::new());
+    *test_host.import_align.lock().unwrap() = Some(ALIGN as u64);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let buf_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let shadow_arena = ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&buf_reaper),
+    )
+    .with_device_timeline(Arc::clone(&timeline));
+    let live_pins = Arc::new(AtomicUsize::new(0));
+    let uma = UmaAutoImporter::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Some(query),
+        Some(Arc::new(TrackedPinner(Arc::clone(&live_pins)))),
+        true,
+    )
+    .with_device_timeline(Arc::clone(&timeline))
+    .with_deferred_buffer_reaper(Arc::clone(&buf_reaper));
+
+    let (slab_buf, _, _) = uma
+        .resolve_or_auto_import_buffer((phys_va + 64) as u64, 128)
+        .expect("static MEM_PHYSICAL slab import");
+    assert_eq!(live_pins.load(Ordering::Acquire), 1);
+    let _ = shadow_arena.ensure_shadow(slab_buf).expect("shadow slab");
+    assert!(shadow_arena.get(slab_buf).is_some());
+
+    // Simulate an open command list holding an active recording epoch.
+    let epoch = timeline.pin_recording_epoch();
+    let destroyed_before = test_host.destroyed_buffers.load(Ordering::Relaxed);
+
+    // Evicting the overlapping slab MUST remove it from BufferAddressRegistry and evict its
+    // shadow, while deferring BOTH `destroy_buffer(slab_buf)` and `drop(slab.pin)` until the
+    // active recording epoch finishes (`#1046`).
+    assert_eq!(
+        uma.evict_overlapping_slabs(&[(phys_va as u64, (phys_va + ALIGN) as u64)]),
+        1
+    );
+    assert!(buffer_addrs.resolve((phys_va + 64) as u64).is_none());
+    assert!(shadow_arena.get(slab_buf).is_none());
+    assert_eq!(
+        test_host.destroyed_buffers.load(Ordering::Relaxed),
+        destroyed_before,
+        "slab buffer and shadow chunks must NOT be destroyed while recording epoch is active"
+    );
+    assert_eq!(
+        live_pins.load(Ordering::Acquire),
+        1,
+        "slab pin must remain held while recording epoch is active so UpdatePageMappingsX observes OverlappingPin"
+    );
+    assert_eq!(
+        buf_reaper.pending_count(),
+        2,
+        "both evicted slab buffer and retired shadow chunk must sit in DeferredBufferReaper"
+    );
+
+    // Releasing the recording epoch lets the next retry reap both buffers and drop the pin.
+    timeline.release_recording_epoch(epoch);
+    assert_eq!(
+        uma.evict_overlapping_slabs(&[(phys_va as u64, (phys_va + ALIGN) as u64)]),
+        0
+    );
+    assert_eq!(buf_reaper.pending_count(), 0);
+    assert_eq!(live_pins.load(Ordering::Acquire), 0);
+    assert_eq!(
+        test_host.destroyed_buffers.load(Ordering::Relaxed),
+        destroyed_before + 2
+    );
+}
+
+#[test]
+fn shadow_arena_dup_in_batch_preserves_gpu_writes_without_double_initial_fill() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hook_host = Arc::new(ShadowHookHost::new());
+    let host: Arc<dyn HostGpu> = hook_host.clone();
+    let dev = crate::device::create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        crate::device::DeviceOrigin::Xbox,
+    );
+    dev.state
+        .rt_control
+        .set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+
+    let slab_va = 0x1_7000_0000u64;
+    let slab_size = 65536u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    dev.state
+        .buffer_addrs
+        .insert_uma_slab(slab_va, slab_size, slab_buf);
+
+    let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::clone(&dev.state.descriptors),
+        Arc::clone(&dev.state.buffer_addrs),
+        Arc::clone(&dev.state.dual_depth_uav_textures),
+        Some(Arc::clone(&dev.state.uma_importer)),
+        None,
+        Arc::clone(&dev.state.deferred_host_handle_reaper),
+        Some(Arc::clone(&dev.state.device_timeline)),
+        Some(Arc::clone(&dev.state.va_table)),
+        Arc::clone(&dev.state.rt_control),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cl");
+    cl.state
+        .set_shadow_arena(Arc::clone(&dev.state.shadow_arena));
+
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &dev.state.deferred_host_handle_reaper,
+        &[gantry_host_api::pipeline::RootParameter::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+    );
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(pso);
+        rec.compute_root.params = vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }];
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = 1u64 << 0;
+        rec.compute_pso_mutating_unknown_root = false;
+    }
+
+    // Recording the dispatch runs the ONE-TIME immediate Copy initial fill BEFORE publication.
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, slab_va + 256);
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+        assert_eq!(((*cl.vtbl).close)(cl.as_void_ptr()), crate::com::S_OK);
+    }
+    let shadow_bda = dev
+        .state
+        .shadow_arena
+        .get(slab_buf)
+        .expect("shadow live")
+        .chunks[0]
+        .shadow_bda;
+    assert_eq!(hook_host.copied_buffers.lock().unwrap().len(), 1);
+
+    // Create a real command queue and execute `[CL, CL]` in a single batch (`dup_in_batch`).
+    let queue = crate::queue::new_command_queue_for_origin(
+        Arc::clone(&host),
+        Arc::clone(&dev.state.upload_tracker),
+        crate::types::D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+        crate::device::DeviceOrigin::Xbox,
+    );
+    hook_host.copied_buffers.lock().unwrap().clear();
+    hook_host.root_descriptors.lock().unwrap().clear();
+    hook_host.dispatches.lock().unwrap().clear();
+
+    let batch = [cl.as_void_ptr(), cl.as_void_ptr()];
+    unsafe {
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 2, batch.as_ptr());
+    }
+
+    // ZERO initial-fill copies during ExecuteCommandLists([CL, CL])! Index 1's replay targets the
+    // exact same shadow BDA without overwriting index 0's GPU writes.
+    assert_eq!(
+        hook_host.copied_buffers.lock().unwrap().len(),
+        0,
+        "ExecuteCommandLists([CL, CL]) must emit zero initial-fill copies"
+    );
+    assert_eq!(
+        hook_host.dispatches.lock().unwrap().len(),
+        1,
+        "index 1 replays dispatch onto fresh handle while index 0 executes pre-recorded segment"
+    );
+    let replayed_roots = hook_host.root_descriptors.lock().unwrap();
+    assert_eq!(replayed_roots.len(), 1);
+    assert_eq!(replayed_roots[0].address, shadow_bda + 256);
+}
+
+#[test]
+fn bvh_validate_evicted_or_refreshed_shadow_counts_unchecked_and_dedups_batch() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hook_host = Arc::new(ShadowHookHost::new());
+    let host: Arc<dyn HostGpu> = hook_host.clone();
+    let dev = crate::device::create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        crate::device::DeviceOrigin::Xbox,
+    );
+    dev.state
+        .rt_control
+        .set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    dev.state.rt_control.set_diag_validate_enabled(true);
+    let queue = crate::queue::new_command_queue_for_origin(
+        Arc::clone(&host),
+        Arc::clone(&dev.state.upload_tracker),
+        crate::types::D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+        crate::device::DeviceOrigin::Xbox,
+    );
+
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &dev.state.deferred_host_handle_reaper,
+        &[gantry_host_api::pipeline::RootParameter::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+    );
+
+    let make_cl = || {
+        let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+            Arc::clone(&host),
+            Arc::clone(&dev.state.descriptors),
+            Arc::clone(&dev.state.buffer_addrs),
+            Arc::clone(&dev.state.dual_depth_uav_textures),
+            Some(Arc::clone(&dev.state.uma_importer)),
+            None,
+            Arc::clone(&dev.state.deferred_host_handle_reaper),
+            Some(Arc::clone(&dev.state.device_timeline)),
+            Some(Arc::clone(&dev.state.va_table)),
+            Arc::clone(&dev.state.rt_control),
+            None,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("cl");
+        cl.state
+            .set_shadow_arena(Arc::clone(&dev.state.shadow_arena));
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            rec.retain_root_signature(&rs);
+            rec.compute_pso = Some(Arc::clone(&pso));
+            rec.compute_root.params = vec![RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            }];
+            rec.compute_pso_uses_unguarded_psb_bitcast = false;
+            rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+            rec.compute_pso_mutating_root_param_mask = 1u64 << 0;
+            rec.compute_pso_mutating_unknown_root = false;
+        }
+        cl
+    };
+
+    // Sub-case A: shadow evicted BEFORE ExecuteCommandLists -> counted as subranges_unchecked,
+    // ZERO copy_buffer calls touching the retired chunk!
+    let slab_a_va = 0x1_8000_0000u64;
+    let slab_a = make_slab_buf(&*host, 65536);
+    dev.state
+        .buffer_addrs
+        .insert_uma_slab(slab_a_va, 65536, slab_a);
+    let cl_a = make_cl();
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl_a.as_void_ptr(), 0, slab_a_va + 256);
+        cmd_dispatch_inner(cl_a.as_void_ptr(), 1, 1, 1, None);
+        assert_eq!(((*cl_a.vtbl).close)(cl_a.as_void_ptr()), crate::com::S_OK);
+    }
+    let retired_chunk_a = dev.state.shadow_arena.get(slab_a).expect("shadow a").chunks[0].buffer_id;
+    dev.state.buffer_addrs.remove_by_id(slab_a);
+    assert!(dev.state.shadow_arena.get(slab_a).is_none());
+
+    hook_host.copied_buffers.lock().unwrap().clear();
+    let snap_before_a = dev.state.rt_control.bvh_validation_snapshot();
+    let list_a = [cl_a.as_void_ptr()];
+    unsafe {
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, list_a.as_ptr());
+    }
+    let delta_a = dev
+        .state
+        .rt_control
+        .bvh_validation_snapshot()
+        .saturating_sub(&snap_before_a);
+    assert_eq!(delta_a.subranges_checked, 0);
+    assert_eq!(delta_a.subranges_unchecked, 1);
+    assert!(
+        !hook_host
+            .copied_buffers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.src.buffer == retired_chunk_a),
+        "retired chunk must never be copied in before_reads or after_reads"
+    );
+
+    // Sub-case B: shadow refreshed BETWEEN before_reads and after_reads -> after_reads skips
+    // retired chunk, counts cleanly as subranges_unchecked!
+    let slab_b_va = 0x1_9000_0000u64;
+    let slab_b = make_slab_buf(&*host, 65536);
+    dev.state
+        .buffer_addrs
+        .insert_uma_slab(slab_b_va, 65536, slab_b);
+    let cl_b = make_cl();
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl_b.as_void_ptr(), 0, slab_b_va + 512);
+        cmd_dispatch_inner(cl_b.as_void_ptr(), 1, 1, 1, None);
+        assert_eq!(((*cl_b.vtbl).close)(cl_b.as_void_ptr()), crate::com::S_OK);
+    }
+    let old_chunk_b = dev.state.shadow_arena.get(slab_b).expect("shadow b").chunks[0].buffer_id;
+
+    // Hook runs on `before_reads` wait_fence (1st wait_fence) -> evicts `slab_b` BEFORE
+    // `after_reads` executes!
+    let sa_b = Arc::clone(&dev.state.shadow_arena);
+    *hook_host.wait_fence_hook.lock().unwrap() = Some(Box::new(move |_, _, _| {
+        assert!(sa_b.evict_shadow(slab_b));
+    }));
+    hook_host.copied_buffers.lock().unwrap().clear();
+    let snap_before_b = dev.state.rt_control.bvh_validation_snapshot();
+    let list_b = [cl_b.as_void_ptr()];
+    unsafe {
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, list_b.as_ptr());
+    }
+    let delta_b = dev
+        .state
+        .rt_control
+        .bvh_validation_snapshot()
+        .saturating_sub(&snap_before_b);
+    assert_eq!(delta_b.subranges_checked, 0);
+    assert_eq!(delta_b.subranges_unchecked, 1);
+    // Only before_reads (1 copy) touched old_chunk_b; after_reads skipped it completely!
+    let copies_on_old_b = hook_host
+        .copied_buffers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.src.buffer == old_chunk_b)
+        .count();
+    assert_eq!(copies_on_old_b, 1);
+
+    // Sub-case C: two command lists in ONE batch touching the exact same
+    // `(slab_id, entry_id, slab_offset, len)` with different `allocation_len` dedup to ONE
+    // checked subrange (zero double-counting, `#1044`/`#1046`).
+    let slab_c_va = 0x1_A000_0000u64;
+    let slab_c_size = 256 * 1024u64;
+    let slab_c = make_slab_buf(&*host, slab_c_size);
+    dev.state
+        .buffer_addrs
+        .insert_uma_slab(slab_c_va, slab_c_size, slab_c);
+    let _ = dev
+        .state
+        .shadow_arena
+        .ensure_shadow(slab_c)
+        .expect("shadow c");
+    let cl_c1 = make_cl();
+    let cl_c2 = make_cl();
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl_c1.as_void_ptr(), 0, slab_c_va + 4096);
+        cmd_dispatch_inner(cl_c1.as_void_ptr(), 1, 1, 1, None);
+        assert_eq!(((*cl_c1.vtbl).close)(cl_c1.as_void_ptr()), crate::com::S_OK);
+    }
+    // Set distinct `allocation_len` (160 KiB vs 200 KiB) at the exact same canonical
+    // `(slab_id, entry_id, slab_offset, len)` across two command lists in the same batch.
+    {
+        let slab_c_bda = host.buffer_address(slab_c).unwrap();
+        let sub_160k = dev
+            .state
+            .shadow_arena
+            .record_and_resolve_mutating_subrange(slab_c, slab_c_bda + 4096, 160 * 1024)
+            .expect("sub 160k");
+        let sub_200k = dev
+            .state
+            .shadow_arena
+            .record_and_resolve_mutating_subrange(slab_c, slab_c_bda + 4096, 200 * 1024)
+            .expect("sub 200k");
+        assert_eq!(sub_160k.len, sub_200k.len);
+        assert_ne!(sub_160k.allocation_len, sub_200k.allocation_len);
+        let mut rec1 = cl_c1.state.recording.lock().unwrap();
+        rec1.diag_psb_uma_admitted_in_list = true;
+        rec1.recorded_mutating_shadow_subranges.clear();
+        rec1.recorded_mutating_shadow_subranges.push(sub_160k);
+        let mut rec2 = cl_c2.state.recording.lock().unwrap();
+        rec2.diag_psb_uma_admitted_in_list = true;
+        rec2.recorded_mutating_shadow_subranges.push(sub_200k);
+    }
+    unsafe {
+        assert_eq!(((*cl_c2.vtbl).close)(cl_c2.as_void_ptr()), crate::com::S_OK);
+    }
+    let snap_before_c = dev.state.rt_control.bvh_validation_snapshot();
+    let batch_c = [cl_c1.as_void_ptr(), cl_c2.as_void_ptr()];
+    unsafe {
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 2, batch_c.as_ptr());
+    }
+    let delta_c = dev
+        .state
+        .rt_control
+        .bvh_validation_snapshot()
+        .saturating_sub(&snap_before_c);
+    assert_eq!(
+        delta_c.subranges_checked, 1,
+        "identical (slab_id, entry_id, slab_offset, len) across 2 lists must dedup to 1 checked subrange"
+    );
+    assert_eq!(delta_c.subranges_unchecked, 0);
+}
+
+#[test]
+fn try_query_shadowed_guest_va_membership_and_eviction() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host: Arc<dyn HostGpu> = Arc::new(gantry_host_api::mock::MockHost::new());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let owner = ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&reaper),
+    );
+
+    let slab_va = 0x1_B000_0000u64;
+    let slab_size = 65536u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+
+    assert_eq!(try_query_shadowed_guest_va(0), Some(false));
+    assert_eq!(try_query_shadowed_guest_va(slab_va + 64), Some(false));
+
+    let _ = owner.ensure_shadow(slab_buf).expect("ensure shadow");
+    assert_eq!(try_query_shadowed_guest_va(slab_va), Some(true));
+    assert_eq!(
+        try_query_shadowed_guest_va(slab_va + slab_size - 1),
+        Some(true)
+    );
+    assert_eq!(try_query_shadowed_guest_va(slab_va - 1), Some(false));
+    assert_eq!(
+        try_query_shadowed_guest_va(slab_va + slab_size),
+        Some(false)
+    );
+
+    buffer_addrs.remove_by_id(slab_buf);
+    assert_eq!(try_query_shadowed_guest_va(slab_va + 64), Some(false));
 }

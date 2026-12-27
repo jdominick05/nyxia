@@ -463,39 +463,26 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 record_compute_psb_skip(obj, rec, "guarded_mutating_psb_unclamped_uma", gx, gy, gz);
                 return None;
             };
-            rec.end_pass_if_active(&*obj.state.host);
-            let Some(cmd) = rec.ensure_compute_segment_for_dispatch(&*obj.state.host) else {
-                crate::trace::record_compute_dispatch_rejected();
-                crate::trace::trace_cmdlist_dispatch_rejected("ensure_segment_failed");
-                return None;
-            };
-            // Drop `rec` strictly before allocating shadow buffers and recording initial fills.
+            // Drop `rec` strictly before allocating shadow buffers, submitting immediate copy
+            // fills, and waiting on the copy fence (`#1046`).
             drop(rec);
-            let mut created_fills: Vec<(gantry_host_api::BufferId, u64)> = Vec::new();
             for slab_id in slab_ids {
-                match sa.ensure_shadow_on_cmd(cmd, slab_id) {
-                    Ok(outcome) => {
-                        if outcome.created_new {
-                            created_fills.push((slab_id, outcome.entry.entry_id));
-                        }
-                    }
-                    Err(_) => {
-                        let rec = obj
-                            .state
-                            .recording
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        crate::trace::record_diag_psb_uma_rejected_unknown();
-                        record_compute_psb_skip(
-                            obj,
-                            rec,
-                            "guarded_mutating_psb_unclamped_uma",
-                            gx,
-                            gy,
-                            gz,
-                        );
-                        return None;
-                    }
+                if sa.ensure_shadow(slab_id).is_err() {
+                    let rec = obj
+                        .state
+                        .recording
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    crate::trace::record_diag_psb_uma_rejected_unknown();
+                    record_compute_psb_skip(
+                        obj,
+                        rec,
+                        "guarded_mutating_psb_unclamped_uma",
+                        gx,
+                        gy,
+                        gz,
+                    );
+                    return None;
                 }
             }
             let mut rec = obj
@@ -507,9 +494,6 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 crate::trace::record_compute_dispatch_rejected();
                 crate::trace::trace_cmdlist_dispatch_rejected("closed");
                 return None;
-            }
-            for (slab_id, entry_id) in created_fills {
-                rec.push_replay_op(ReplayOp::EnsureShadowInitialFill { slab_id, entry_id });
             }
             if rec.compute_pso.is_none() {
                 crate::trace::record_compute_dispatch_rejected();
@@ -596,21 +580,10 @@ fn record_subrange_on_list(
     rec: &mut Recording,
     sub: super::super::shadow_arena::MutatingShadowSubrange,
 ) {
-    if rec.recorded_mutating_shadow_subranges.len()
-        >= super::super::shadow_arena::MAX_RECORDED_MUTATING_SHADOW_SUBRANGES
-    {
-        return;
-    }
-    let exists = rec.recorded_mutating_shadow_subranges.iter().any(|r| {
-        r.slab_id == sub.slab_id
-            && r.chunk_buffer_id == sub.chunk_buffer_id
-            && r.slab_offset == sub.slab_offset
-            && r.chunk_offset == sub.chunk_offset
-            && r.len == sub.len
-    });
-    if !exists {
-        rec.recorded_mutating_shadow_subranges.push(sub);
-    }
+    super::super::shadow_arena::push_or_merge_mutating_subrange(
+        &mut rec.recorded_mutating_shadow_subranges,
+        sub,
+    );
 }
 
 fn record_compute_psb_skip(
@@ -1918,15 +1891,6 @@ impl Recording {
         let next_id = self.ensure_segment_kind(host, CommandListKind::Compute)?;
         self.has_split_compute_segments = true;
         Some(next_id)
-    }
-
-    /// Return the active open `Compute` segment for a dispatch, splitting onto a fresh `Compute`
-    /// segment first if the current segment already reached [`COMPUTE_SEGMENT_MAX_DISPATCHES`].
-    pub(in crate::cmdlist) fn ensure_compute_segment_for_dispatch(
-        &mut self,
-        host: &dyn HostGpu,
-    ) -> Option<CommandListId> {
-        self.ensure_compute_segment_for_dispatch_with_zero_params(host, &[])
     }
 
     /// Return the active open `Compute` segment for a dispatch, splitting onto a fresh `Compute`

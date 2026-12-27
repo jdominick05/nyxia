@@ -7031,7 +7031,6 @@ mod issue_1038_tests {
         let before = crate::trace::snapshot_gpu_execution_milestones();
 
         let host_impl = Arc::new(FaultInjectingQueueHost::new());
-        *host_impl.fail_wait_fence.lock().unwrap() = Some(GpuError::DeviceLost);
         let host: Arc<dyn HostGpu> = host_impl.clone();
 
         let device_timeline = Arc::new(crate::resource::DeviceTimeline::new());
@@ -7153,6 +7152,9 @@ mod issue_1038_tests {
             (xvt.set_compute_root_unordered_access_view)(cl.as_void_ptr(), 0, slab_va + 512);
             (xvt.dispatch)(cl.as_void_ptr(), 1, 1, 1);
             assert_eq!((xvt.close)(cl.as_void_ptr()), crate::com::S_OK);
+            // Arm wait_fence failure after recording (and its immediate shadow initial-fill copy)
+            // so this test exercises the post-submit BVH-validation wait_fence path (#1038, #1046).
+            *host_impl.fail_wait_fence.lock().unwrap() = Some(GpuError::DeviceLost);
             let ptrs: [*mut c_void; 1] = [cl.as_void_ptr()];
             queue_execute_command_lists(queue.as_void_ptr(), 1, ptrs.as_ptr());
         }
@@ -7322,6 +7324,7 @@ mod issue_1038_tests {
         )
         .expect("cl");
         cl.state.set_shadow_arena(shadow_arena);
+        let submits_before_exec;
         unsafe {
             let xvt = &*(cl.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
             (xvt.set_compute_root_signature)(cl.as_void_ptr(), rs.as_void_ptr());
@@ -7329,13 +7332,18 @@ mod issue_1038_tests {
             (xvt.set_compute_root_unordered_access_view)(cl.as_void_ptr(), 0, slab_va + 512);
             (xvt.dispatch)(cl.as_void_ptr(), 1, 1, 1);
             assert_eq!((xvt.close)(cl.as_void_ptr()), crate::com::S_OK);
+            submits_before_exec = host_impl.submit_count.load(Ordering::Acquire);
+            assert_eq!(
+                submits_before_exec, 1,
+                "immediate shadow initial-fill copy must submit once during recording (#1046)"
+            );
             let ptrs: [*mut c_void; 1] = [cl.as_void_ptr()];
             queue_execute_command_lists(queue.as_void_ptr(), 1, ptrs.as_ptr());
         }
 
         assert_eq!(
             host_impl.submit_count.load(Ordering::Acquire),
-            0,
+            submits_before_exec,
             "pre-submit wait_idle DeviceLost must abort without calling host.submit"
         );
         assert!(
