@@ -2,7 +2,7 @@
 //! (`NYXIA_RT_ALLOW_PSO` / `NYXIA_RT_DENY_PSO`), and opt-in timestamp toggle
 //! (`NYXIA_RT_TIMESTAMPS`).
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Environment variable selecting the incremental RT bringup stage (`0`/`off`, `1`/`builders`,
@@ -468,6 +468,33 @@ pub fn rt_diag_validate_env_enabled() -> bool {
     env_rt_control_config().diag_validate_enabled
 }
 
+static OBSERVED_RT_BVH_TRAVERSAL_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Increment the process-global counter of admitted [`RtPassKind::BvhTraversal`] dispatches.
+///
+/// Recorded unconditionally on every admitted traversal dispatch regardless of
+/// `NYXIA_RT_TIMESTAMPS` so traversal-specific `frame_inspect` triggers work on both
+/// instrumented and uninstrumented runs.
+#[inline]
+pub fn record_observed_rt_bvh_traversal_dispatch() {
+    OBSERVED_RT_BVH_TRAVERSAL_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Return the number of admitted [`RtPassKind::BvhTraversal`] dispatches observed in the
+/// current session.
+#[inline]
+#[must_use]
+pub fn observed_rt_bvh_traversal_dispatches() -> u64 {
+    OBSERVED_RT_BVH_TRAVERSAL_DISPATCHES.load(Ordering::Relaxed)
+}
+
+/// Reset the process-global admitted [`RtPassKind::BvhTraversal`] dispatch counter at session
+/// begin so prior sessions cannot leak into a new run.
+#[inline]
+pub fn reset_observed_rt_bvh_traversal_dispatches() {
+    OBSERVED_RT_BVH_TRAVERSAL_DISPATCHES.store(0, Ordering::Release);
+}
+
 /// Device-scoped RT diagnostic control holder supporting lock-free hot-path checks and
 /// race-free per-device test overrides (`DeviceState::set_rt_control`).
 pub struct RtControlState {
@@ -601,7 +628,9 @@ impl RtControlState {
 
     /// Evaluate the RT dispatch gate for a `uses_va_translated_bda` compute dispatch.
     ///
-    /// Takes zero locks on the default hot path (`stage == All`, no allow/deny filters).
+    /// Takes zero locks on the default hot path (`stage == All`, no allow/deny filters), and
+    /// increments [`observed_rt_bvh_traversal_dispatches`] whenever an
+    /// [`RtPassKind::BvhTraversal`] dispatch is admitted.
     #[inline]
     #[must_use]
     pub fn evaluate_va_compute(
@@ -609,10 +638,15 @@ impl RtControlState {
         uses_bvh_software_traversal: bool,
         shader_digest: Option<[u8; 32]>,
     ) -> RtGateDecision {
-        if !self.is_gate_active() {
-            return RtGateDecision::Admit;
+        let decision = if !self.is_gate_active() {
+            RtGateDecision::Admit
+        } else {
+            let cfg = self.config.read().unwrap_or_else(|p| p.into_inner());
+            cfg.evaluate_va_compute(uses_bvh_software_traversal, shader_digest)
+        };
+        if uses_bvh_software_traversal && matches!(decision, RtGateDecision::Admit) {
+            record_observed_rt_bvh_traversal_dispatch();
         }
-        let cfg = self.config.read().unwrap_or_else(|p| p.into_inner());
-        cfg.evaluate_va_compute(uses_bvh_software_traversal, shader_digest)
+        decision
     }
 }

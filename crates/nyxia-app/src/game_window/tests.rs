@@ -16,7 +16,7 @@ use crate::config::MouseReleaseShortcut;
 use crate::input_mapping::{BindableKey, InputMapping};
 use crate::runtime::{LaunchSessionTelemetry, RuntimeState};
 
-use super::launch::build_launch_probe_summary;
+use super::launch::{PreStopRtDiagnostics, build_launch_probe_summary};
 use super::pill::{
     COMPILATION_PILL_FADE_DURATION, COMPILATION_PILL_IDLE_GRACE, CompilationPillState,
     NATIVE_OVERLAY_REPRESENT_INTERVAL, NATIVE_OVERLAY_REPRESENT_STALL_THRESHOLD,
@@ -1290,6 +1290,7 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
         }),
         Some(crate::boot_summary::PhaseTimersSummary::default()),
         None,
+        PreStopRtDiagnostics::default(),
     );
     assert_eq!(ok.stage, BootStage::Entry);
     assert_eq!(ok.status, BootProbeStatus::Exited);
@@ -1361,6 +1362,7 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
         None,
         None,
         None,
+        PreStopRtDiagnostics::default(),
     );
     assert_eq!(timed_out.status, BootProbeStatus::Timeout);
 
@@ -1387,6 +1389,7 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
         None,
         None,
         None,
+        PreStopRtDiagnostics::default(),
     );
     assert_eq!(faulted.status, BootProbeStatus::Faulted);
     assert_eq!(faulted.timeout_ms, 0);
@@ -1415,6 +1418,7 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
         None,
         None,
         None,
+        PreStopRtDiagnostics::default(),
     );
     assert_eq!(errored.status, BootProbeStatus::Error);
     assert_eq!(errored.gpu_runtime, GpuRuntimeKind::Unknown);

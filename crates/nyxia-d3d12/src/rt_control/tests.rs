@@ -3247,3 +3247,99 @@ fn bvh_validate_shadow_arena_end_to_end_threads_allocation_len_for_taxonomy() {
     assert_eq!(snap.invalid_arithmetic_overflow, 0);
     assert_eq!(snap.invalid_outside_allocation, 1);
 }
+
+#[test]
+fn observed_rt_bvh_traversal_counter_tracks_admitted_traversal_only_and_resets() {
+    static TRAVERSAL_COUNTER_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = TRAVERSAL_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let builder_digest = digest_from_hex_prefix("aaaa111122223333");
+    let trav_digest = digest_from_hex_prefix("bbbb444455556666");
+
+    reset_observed_rt_bvh_traversal_dispatches();
+    assert_eq!(observed_rt_bvh_traversal_dispatches(), 0);
+
+    // Default fast path (is_gate_active == false, timestamps_enabled == false):
+    // builder dispatches do NOT increment; traversal dispatches DO increment.
+    let state = RtControlState::with_config(RtControlConfig::default());
+    assert!(!state.is_gate_active());
+    assert!(!state.timestamps_enabled());
+    assert_eq!(
+        state.evaluate_va_compute(false, Some(builder_digest)),
+        RtGateDecision::Admit
+    );
+    assert_eq!(observed_rt_bvh_traversal_dispatches(), 0);
+
+    assert_eq!(
+        state.evaluate_va_compute(true, Some(trav_digest)),
+        RtGateDecision::Admit
+    );
+    assert_eq!(observed_rt_bvh_traversal_dispatches(), 1);
+
+    // Gated paths: skipped traversal dispatches must NOT increment.
+    state.set_config(RtControlConfig {
+        stage: RtStage::BuildersOnly,
+        ..Default::default()
+    });
+    assert!(matches!(
+        state.evaluate_va_compute(true, Some(trav_digest)),
+        RtGateDecision::Skip {
+            reason: RtGateSkipReason::BuildersOnly,
+            ..
+        }
+    ));
+    assert_eq!(
+        state.evaluate_va_compute(false, Some(builder_digest)),
+        RtGateDecision::Admit
+    );
+    assert_eq!(observed_rt_bvh_traversal_dispatches(), 1);
+
+    state.set_config(RtControlConfig {
+        stage: RtStage::Off,
+        ..Default::default()
+    });
+    assert!(matches!(
+        state.evaluate_va_compute(true, Some(trav_digest)),
+        RtGateDecision::Skip {
+            reason: RtGateSkipReason::StageOff,
+            ..
+        }
+    ));
+    assert_eq!(observed_rt_bvh_traversal_dispatches(), 1);
+
+    // Active allowlist admitting traversal increments; denylist skipping traversal does not.
+    state.set_config(RtControlConfig {
+        stage: RtStage::All,
+        allow_pso: Some(vec!["bbbb".to_string()]),
+        deny_pso: Vec::new(),
+        ..Default::default()
+    });
+    assert_eq!(
+        state.evaluate_va_compute(true, Some(trav_digest)),
+        RtGateDecision::Admit
+    );
+    assert_eq!(observed_rt_bvh_traversal_dispatches(), 2);
+
+    state.set_config(RtControlConfig {
+        stage: RtStage::All,
+        allow_pso: Some(vec!["bbbb".to_string()]),
+        deny_pso: vec!["bbbb44".to_string()],
+        ..Default::default()
+    });
+    assert!(matches!(
+        state.evaluate_va_compute(true, Some(trav_digest)),
+        RtGateDecision::Skip {
+            reason: RtGateSkipReason::PsoDenied,
+            ..
+        }
+    ));
+    assert_eq!(observed_rt_bvh_traversal_dispatches(), 2);
+
+    // Explicit direct helper + session reset.
+    record_observed_rt_bvh_traversal_dispatch();
+    assert_eq!(observed_rt_bvh_traversal_dispatches(), 3);
+    reset_observed_rt_bvh_traversal_dispatches();
+    assert_eq!(observed_rt_bvh_traversal_dispatches(), 0);
+}

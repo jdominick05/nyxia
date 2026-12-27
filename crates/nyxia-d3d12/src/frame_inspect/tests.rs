@@ -130,6 +130,7 @@ fn env_config_parser_validates_required_and_optional_fields() {
     assert_eq!(defaults.trigger_file, None);
     assert_eq!(defaults.trigger_after_3d_frames, None);
     assert_eq!(defaults.trigger_after_rt_frames, None);
+    assert_eq!(defaults.trigger_after_rt_traversal_frames, None);
     assert_eq!(defaults.max_bytes, DEFAULT_MAX_BYTES);
     assert_eq!(defaults.png_targets, DEFAULT_PNG_TARGETS);
     assert!(!defaults.exit_after_capture);
@@ -147,6 +148,7 @@ fn env_config_parser_validates_required_and_optional_fields() {
     assert_eq!(custom.trigger_frame, None);
     assert_eq!(custom.trigger_after_3d_frames, None);
     assert_eq!(custom.trigger_after_rt_frames, None);
+    assert_eq!(custom.trigger_after_rt_traversal_frames, None);
     assert_eq!(custom.max_bytes, 12_345);
     assert_eq!(custom.png_targets, 3);
     assert!(custom.exit_after_capture);
@@ -160,6 +162,7 @@ fn env_config_parser_validates_required_and_optional_fields() {
     assert_eq!(after_3d.trigger_file, None);
     assert_eq!(after_3d.trigger_after_3d_frames, Some(0));
     assert_eq!(after_3d.trigger_after_rt_frames, None);
+    assert_eq!(after_3d.trigger_after_rt_traversal_frames, None);
 
     let after_rt = parse_frame_inspect_config(env_from(&[
         ("NYXIA_FRAME_INSPECT_OUT", "out_rt"),
@@ -170,6 +173,30 @@ fn env_config_parser_validates_required_and_optional_fields() {
     assert_eq!(after_rt.trigger_file, None);
     assert_eq!(after_rt.trigger_after_3d_frames, None);
     assert_eq!(after_rt.trigger_after_rt_frames, Some(5));
+    assert_eq!(after_rt.trigger_after_rt_traversal_frames, None);
+
+    let after_rt_trav = parse_frame_inspect_config(env_from(&[
+        ("NYXIA_FRAME_INSPECT_OUT", "out_rt_trav"),
+        (
+            "NYXIA_FRAME_INSPECT_TRIGGER_AFTER_RT_TRAVERSAL_FRAMES",
+            " 3 ",
+        ),
+    ]))
+    .expect("trigger_after_rt_traversal_frames alone must arm inspector");
+    assert_eq!(after_rt_trav.trigger_frame, None);
+    assert_eq!(after_rt_trav.trigger_file, None);
+    assert_eq!(after_rt_trav.trigger_after_3d_frames, None);
+    assert_eq!(after_rt_trav.trigger_after_rt_frames, None);
+    assert_eq!(after_rt_trav.trigger_after_rt_traversal_frames, Some(3));
+
+    let combined_triggers = parse_frame_inspect_config(env_from(&[
+        ("NYXIA_FRAME_INSPECT_OUT", "out_combo"),
+        ("NYXIA_FRAME_INSPECT_FRAME", "120"),
+        ("NYXIA_FRAME_INSPECT_TRIGGER_AFTER_RT_TRAVERSAL_FRAMES", "0"),
+    ]))
+    .expect("trigger_after_rt_traversal_frames combined with other triggers");
+    assert_eq!(combined_triggers.trigger_frame, Some(120));
+    assert_eq!(combined_triggers.trigger_after_rt_traversal_frames, Some(0));
 
     // Invalid/non-numeric milestone env values do not arm inspector when no other trigger is set.
     assert!(
@@ -177,6 +204,10 @@ fn env_config_parser_validates_required_and_optional_fields() {
             ("NYXIA_FRAME_INSPECT_OUT", "out_bad"),
             ("NYXIA_FRAME_INSPECT_TRIGGER_AFTER_3D_FRAMES", "abc"),
             ("NYXIA_FRAME_INSPECT_TRIGGER_AFTER_RT_FRAMES", "-1"),
+            (
+                "NYXIA_FRAME_INSPECT_TRIGGER_AFTER_RT_TRAVERSAL_FRAMES",
+                "nan"
+            ),
         ]))
         .is_none()
     );
@@ -210,6 +241,7 @@ fn state_machine_runs_single_frame_window_and_stops_polling_after_armed() {
         trigger_frame: None,
         trigger_after_3d_frames: None,
         trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: DEFAULT_PNG_TARGETS,
         exit_after_capture: false,
@@ -269,6 +301,7 @@ fn state_machine_triggers_on_frame_threshold() {
         trigger_frame: Some(5),
         trigger_after_3d_frames: None,
         trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: DEFAULT_PNG_TARGETS,
         exit_after_capture: true,
@@ -301,6 +334,7 @@ fn state_machine_trigger_after_3d_frames_waits_through_pre_3d_loading_and_fires_
         trigger_frame: None,
         trigger_after_3d_frames: Some(0),
         trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: DEFAULT_PNG_TARGETS,
         exit_after_capture: true,
@@ -311,10 +345,12 @@ fn state_machine_trigger_after_3d_frames_waits_through_pre_3d_loading_and_fires_
     let pre_3d = FrameMilestoneState {
         has_3d: false,
         has_rt: false,
+        has_rt_traversal: false,
     };
     let with_3d = FrameMilestoneState {
         has_3d: true,
         has_rt: false,
+        has_rt_traversal: false,
     };
 
     // N = 0: 350 pre-3D loading/shader-compile presents do NOT fire prematurely; first 3D present fires immediately.
@@ -403,6 +439,7 @@ fn state_machine_trigger_after_rt_frames_waits_for_rt_activity_and_combines_with
         trigger_frame: None,
         trigger_after_3d_frames: None,
         trigger_after_rt_frames: Some(2),
+        trigger_after_rt_traversal_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: DEFAULT_PNG_TARGETS,
         exit_after_capture: false,
@@ -413,10 +450,12 @@ fn state_machine_trigger_after_rt_frames_waits_for_rt_activity_and_combines_with
     let only_3d = FrameMilestoneState {
         has_3d: true,
         has_rt: false,
+        has_rt_traversal: false,
     };
     let with_rt = FrameMilestoneState {
         has_3d: true,
         has_rt: true,
+        has_rt_traversal: false,
     };
 
     let mut sm = InspectStateMachine::new();
@@ -503,56 +542,172 @@ fn state_machine_trigger_after_rt_frames_waits_for_rt_activity_and_combines_with
 }
 
 #[test]
+fn state_machine_trigger_after_rt_traversal_ignores_builder_only_and_fires_after_n_presents() {
+    let base_cfg = FrameInspectConfig {
+        out_dir: "out".to_string(),
+        trigger_file: None,
+        trigger_frame: None,
+        trigger_after_3d_frames: None,
+        trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: Some(0),
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets: DEFAULT_PNG_TARGETS,
+        exit_after_capture: true,
+        watch_tex_ids: Vec::new(),
+        watch_desc_slots: Vec::new(),
+        watch_psos: Vec::new(),
+    };
+    let builder_only = FrameMilestoneState {
+        has_3d: true,
+        has_rt: true,
+        has_rt_traversal: false,
+    };
+    let with_traversal = FrameMilestoneState {
+        has_3d: true,
+        has_rt: true,
+        has_rt_traversal: true,
+    };
+
+    // N = 0: hundreds of builder-only RT presents MUST NOT trigger capture;
+    // the first present with has_rt_traversal == true fires immediately.
+    let mut sm0 = InspectStateMachine::new();
+    for frame in 0..400 {
+        assert_eq!(
+            sm0.step(frame, &base_cfg, builder_only, || false),
+            MachineAction::None
+        );
+        assert!(sm0.needs_rt_traversal_poll());
+    }
+    assert_eq!(
+        sm0.step(400, &base_cfg, with_traversal, || false),
+        MachineAction::Start { frame_index: 400 }
+    );
+    assert!(!sm0.needs_rt_traversal_poll());
+    assert_eq!(
+        sm0.step(401, &base_cfg, with_traversal, || false),
+        MachineAction::Finish {
+            start_frame: 401,
+            end_frame: 401,
+        }
+    );
+    assert_eq!(
+        sm0.step(402, &base_cfg, with_traversal, || false),
+        MachineAction::None
+    );
+
+    // N = 3: latches on first traversal present and fires after exactly 3 additional presents
+    // even if subsequent presents report has_rt_traversal == false.
+    let cfg_n3 = FrameInspectConfig {
+        trigger_after_rt_traversal_frames: Some(3),
+        ..base_cfg
+    };
+    let mut sm3 = InspectStateMachine::new();
+    for frame in 0..250 {
+        assert_eq!(
+            sm3.step(frame, &cfg_n3, builder_only, || false),
+            MachineAction::None
+        );
+        assert!(sm3.needs_rt_traversal_poll());
+    }
+    assert_eq!(
+        sm3.step(250, &cfg_n3, with_traversal, || false),
+        MachineAction::None
+    );
+    assert!(
+        !sm3.needs_rt_traversal_poll(),
+        "traversal milestone latch must persist once observed"
+    );
+    assert_eq!(
+        sm3.step(251, &cfg_n3, builder_only, || false),
+        MachineAction::None
+    );
+    assert_eq!(
+        sm3.step(252, &cfg_n3, builder_only, || false),
+        MachineAction::None
+    );
+    assert_eq!(
+        sm3.step(253, &cfg_n3, builder_only, || false),
+        MachineAction::Start { frame_index: 253 }
+    );
+    assert_eq!(
+        sm3.step(254, &cfg_n3, builder_only, || false),
+        MachineAction::Finish {
+            start_frame: 254,
+            end_frame: 254,
+        }
+    );
+}
+
+#[test]
 fn frame_milestone_classifier_matches_3d_and_rt_counters() {
     let empty_gm = GpuExecutionMilestonesSnapshot::default();
     let empty_ei = crate::trace::ExecuteIndirectTelemetrySnapshot::default();
     assert_eq!(
-        FrameMilestoneState::from_snapshots(&empty_gm, &empty_ei, None, None),
+        FrameMilestoneState::from_snapshots(&empty_gm, &empty_ei, None, None, 0),
         FrameMilestoneState {
             has_3d: false,
             has_rt: false,
+            has_rt_traversal: false,
         }
     );
 
     // Direct draws, mesh draws, compute dispatches, and recorded ExecuteIndirect all mark has_3d.
     let mut gm = empty_gm;
     gm.draw_calls = 1;
-    assert!(FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None).has_3d);
+    assert!(FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None, 0).has_3d);
     gm = empty_gm;
     gm.mesh_draws_recorded = 1;
-    assert!(FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None).has_3d);
+    assert!(FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None, 0).has_3d);
     gm = empty_gm;
     gm.compute_dispatches = 1;
-    assert!(FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None).has_3d);
+    assert!(FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None, 0).has_3d);
     let mut ei = empty_ei;
     ei.draw_indexed.recorded = 1;
-    assert!(FrameMilestoneState::from_snapshots(&empty_gm, &ei, None, None).has_3d);
+    assert!(FrameMilestoneState::from_snapshots(&empty_gm, &ei, None, None, 0).has_3d);
 
-    // RT activity via diag_psb_uma_admitted, diag_shadow_admitted, rt_timestamps, or bvh_validation.
+    // Builder-only RT activity sets has_rt == true but MUST keep has_rt_traversal == false.
     gm = empty_gm;
     gm.diag_psb_uma_admitted = 1;
-    assert!(FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None).has_rt);
+    let ms = FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None, 0);
+    assert!(ms.has_rt);
+    assert!(!ms.has_rt_traversal);
     gm = empty_gm;
     gm.diag_shadow_admitted = 1;
-    assert!(FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None).has_rt);
+    let ms = FrameMilestoneState::from_snapshots(&gm, &empty_ei, None, None, 0);
+    assert!(ms.has_rt);
+    assert!(!ms.has_rt_traversal);
 
     let rt_builder = crate::rt_control::RtTimestampsSnapshot {
-        builder_dispatches: 1,
+        builder_dispatches: 5,
         ..Default::default()
     };
-    assert!(
-        FrameMilestoneState::from_snapshots(&empty_gm, &empty_ei, Some(&rt_builder), None).has_rt
-    );
-    let rt_trav = crate::rt_control::RtTimestampsSnapshot {
-        traversal_dispatches: 1,
-        ..Default::default()
-    };
-    assert!(FrameMilestoneState::from_snapshots(&empty_gm, &empty_ei, Some(&rt_trav), None).has_rt);
+    let ms_builder =
+        FrameMilestoneState::from_snapshots(&empty_gm, &empty_ei, Some(&rt_builder), None, 0);
+    assert!(ms_builder.has_rt);
+    assert!(!ms_builder.has_rt_traversal);
+
     let bvh_val = crate::rt_control::BvhValidationSnapshot {
         subranges_checked: 1,
         ..Default::default()
     };
-    assert!(FrameMilestoneState::from_snapshots(&empty_gm, &empty_ei, None, Some(&bvh_val)).has_rt);
+    let ms_val = FrameMilestoneState::from_snapshots(&empty_gm, &empty_ei, None, Some(&bvh_val), 0);
+    assert!(ms_val.has_rt);
+    assert!(!ms_val.has_rt_traversal);
+
+    // Traversal sets BOTH has_rt and has_rt_traversal via either rt_timestamps OR the
+    // uninstrumented observed_rt_bvh_traversal_dispatches atomic counter.
+    let rt_trav = crate::rt_control::RtTimestampsSnapshot {
+        traversal_dispatches: 1,
+        ..Default::default()
+    };
+    let ms_trav_ts =
+        FrameMilestoneState::from_snapshots(&empty_gm, &empty_ei, Some(&rt_trav), None, 0);
+    assert!(ms_trav_ts.has_rt);
+    assert!(ms_trav_ts.has_rt_traversal);
+
+    let ms_trav_atomic = FrameMilestoneState::from_snapshots(&empty_gm, &empty_ei, None, None, 1);
+    assert!(ms_trav_atomic.has_rt);
+    assert!(ms_trav_atomic.has_rt_traversal);
 }
 
 #[test]
@@ -1727,6 +1882,7 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
         trigger_frame: Some(2),
         trigger_after_3d_frames: None,
         trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 4,
         exit_after_capture: false,
@@ -1817,6 +1973,7 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
         trigger_frame: Some(2),
         trigger_after_3d_frames: None,
         trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: None,
         max_bytes: 5000,
         png_targets: 4,
         exit_after_capture: false,
@@ -3216,6 +3373,7 @@ fn compute_written_integer_and_shared_exponent_uavs_are_inspected_end_to_end() {
         trigger_frame: Some(2),
         trigger_after_3d_frames: None,
         trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         // Only two PNG slots: the two lighting UAVs must take them, not the larger LDR target.
         png_targets: 2,
@@ -3937,6 +4095,7 @@ fn boundary_injection_brackets_the_pass_and_decodes_pre_and_post_patches() {
         trigger_frame: Some(0),
         trigger_after_3d_frames: None,
         trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,
@@ -4245,6 +4404,7 @@ fn boundary_injection_records_skip_reasons_without_copying() {
         trigger_frame: Some(0),
         trigger_after_3d_frames: None,
         trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,
@@ -4800,6 +4960,7 @@ fn buffer_readback_resolves_host_bda_rejects_guest_va_decodes_nan_inf_and_caps()
         trigger_frame: Some(0),
         trigger_after_3d_frames: None,
         trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,
@@ -4927,6 +5088,7 @@ fn boundary_multi_patch_deduplicates_small_textures() {
         trigger_frame: Some(0),
         trigger_after_3d_frames: None,
         trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,
@@ -5268,6 +5430,7 @@ fn indirect_args_gpu_readback_count_clamp_budget_cap_and_json_serialization() {
         trigger_frame: Some(0),
         trigger_after_3d_frames: None,
         trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,
@@ -5664,6 +5827,7 @@ fn indirect_dispatch_plan_decode_harvest_and_cap_enforcement() {
         trigger_frame: Some(0),
         trigger_after_3d_frames: None,
         trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,
@@ -5913,6 +6077,7 @@ fn compute_boundary_injection_restores_unordered_access_and_binds_pass_ordinals(
         trigger_frame: Some(0),
         trigger_after_3d_frames: None,
         trigger_after_rt_frames: None,
+        trigger_after_rt_traversal_frames: None,
         max_bytes: DEFAULT_MAX_BYTES,
         png_targets: 0,
         exit_after_capture: false,

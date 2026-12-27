@@ -3,7 +3,10 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::io::Write as _;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::Instant;
 
 use nyxia_os::{
     ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping, PhysicalSection,
@@ -29,6 +32,32 @@ const XMEM_PAGE_CLASS_2M: u64 = 0x8000;
 const XMEM_CLASS_2M_ALIGNMENT: usize = 2 * 1024 * 1024;
 const XMEM_HOOK_TABLE_SYMBOL: &str = "__XMemAllocationHooks__";
 const XMEM_MAX_PAGES_PER_CALL: u64 = 262_144; // 16 GiB physical / 64 KiB page
+const XMEM_DIAG_WARN_CAP: u32 = 32;
+
+static XMEM_DIAG_WARN_COUNT: AtomicU32 = AtomicU32::new(0);
+static XMEM_DIAG_START: OnceLock<Instant> = OnceLock::new();
+
+fn try_claim_xmem_diag_warn_slot(counter: &AtomicU32, cap: u32) -> bool {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < cap).then_some(count + 1)
+        })
+        .is_ok()
+}
+
+fn xmem_diag_elapsed_ms() -> u64 {
+    let start = XMEM_DIAG_START.get_or_init(Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn emit_xmem_diag_warn(render: impl FnOnce(u64) -> String) {
+    if !try_claim_xmem_diag_warn_slot(&XMEM_DIAG_WARN_COUNT, XMEM_DIAG_WARN_CAP) {
+        return;
+    }
+    let t_ms = xmem_diag_elapsed_ms();
+    let line = render(t_ms);
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
 
 // ============================================================================
 // `xmem.dll` — GameCore Physical / Virtual Memory HLE
@@ -1093,6 +1122,11 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages(
             }
             PhysicalMapTargetOutcome::NotPhysical => {
                 if !ctx.virtual_free(va, total_size, MEM_DECOMMIT) {
+                    emit_xmem_diag_warn(|t_ms| {
+                        format!(
+                            "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPages reason=unmap_decommit_failed va=0x{va:x} pages={num_pages} size=0x{total_size:x}"
+                        )
+                    });
                     trace_result(0);
                     return std::ptr::null_mut();
                 }
@@ -1101,17 +1135,32 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages(
                 return va as *mut c_void;
             }
             PhysicalMapTargetOutcome::Failed => {
+                emit_xmem_diag_warn(|t_ms| {
+                    format!(
+                        "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPages reason=unmap_physical_failed va=0x{va:x} pages={num_pages} size=0x{total_size:x}"
+                    )
+                });
                 trace_result(0);
                 return std::ptr::null_mut();
             }
         }
     }
     let Some(is_physical) = ctx.is_physical_range(va, total_size) else {
+        emit_xmem_diag_warn(|t_ms| {
+            format!(
+                "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPages reason=unknown_va_range va=0x{va:x} pages={num_pages} size=0x{total_size:x}"
+            )
+        });
         trace_result(0);
         return std::ptr::null_mut();
     };
     if is_physical {
         if !va.is_multiple_of(ALLOCATION_GRANULARITY) {
+            emit_xmem_diag_warn(|t_ms| {
+                format!(
+                    "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPages reason=misaligned_physical_va va=0x{va:x} pages={num_pages} size=0x{total_size:x}"
+                )
+            });
             set_last_error(ERROR_INVALID_PARAMETER);
             trace_result(0);
             return std::ptr::null_mut();
@@ -1121,6 +1170,11 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages(
             .map(|index| unsafe { *page_numbers.add(index) })
             .collect();
         let Some(resolved) = resolve_physical_pfns(&pfns) else {
+            emit_xmem_diag_warn(|t_ms| {
+                format!(
+                    "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPages reason=resolve_pfns_failed va=0x{va:x} pages={num_pages} size=0x{total_size:x}"
+                )
+            });
             set_last_error(ERROR_INVALID_PARAMETER);
             trace_result(0);
             return std::ptr::null_mut();
@@ -1141,6 +1195,11 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages(
                 return va as *mut c_void;
             }
             PhysicalMapTargetOutcome::NotPhysical | PhysicalMapTargetOutcome::Failed => {
+                emit_xmem_diag_warn(|t_ms| {
+                    format!(
+                        "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPages reason=map_physical_runs_failed va=0x{va:x} pages={num_pages} size=0x{total_size:x}"
+                    )
+                });
                 trace_result(0);
                 return std::ptr::null_mut();
             }
@@ -1148,11 +1207,21 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages(
     }
     // Non-physical reservation fallback: unmap existing pages first, then commit the range.
     if !ctx.virtual_free(va, total_size, MEM_DECOMMIT) {
+        emit_xmem_diag_warn(|t_ms| {
+            format!(
+                "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPages reason=fallback_decommit_failed va=0x{va:x} pages={num_pages} size=0x{total_size:x}"
+            )
+        });
         trace_result(0);
         return std::ptr::null_mut();
     }
     let mapped = ctx.virtual_alloc(va, total_size, MEM_COMMIT, PAGE_READWRITE);
     if mapped == 0 {
+        emit_xmem_diag_warn(|t_ms| {
+            format!(
+                "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPages reason=fallback_commit_failed va=0x{va:x} pages={num_pages} size=0x{total_size:x}"
+            )
+        });
         xmem_apply_mapping_ops(&[XMemMappingOp::Unmap { start: va, end }]);
         trace_result(0);
         return std::ptr::null_mut();
@@ -1210,6 +1279,7 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
     let mut resolved_sections: Vec<Option<(Arc<PhysicalSection>, usize)>> = vec![None; num_pages];
     let mut target_kinds: Vec<Option<bool>> = Vec::with_capacity(num_pages);
     let mut failed = false;
+    let mut fail_diag: Option<(&'static str, usize, usize)> = None;
     for (index, &va) in vas.iter().enumerate() {
         if va == 0 || va.checked_add(XMEM_PAGE_SIZE_DEFAULT).is_none() {
             target_kinds.push(None);
@@ -1221,6 +1291,7 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
             continue;
         }
         if !va.is_multiple_of(ALLOCATION_GRANULARITY) {
+            fail_diag = Some(("misaligned_physical_va", index, va));
             failed = true;
             break;
         }
@@ -1233,10 +1304,12 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
                 guard.lookup_pfn(pfn)
             };
             let Some((lazy_sec, page_idx)) = lazy else {
+                fail_diag = Some(("invalid_pfn", index, va));
                 failed = true;
                 break;
             };
             let Ok(sec) = lazy_sec.get_or_alloc() else {
+                fail_diag = Some(("section_alloc_failed", index, va));
                 failed = true;
                 break;
             };
@@ -1244,6 +1317,13 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
         }
     }
     if failed {
+        if let Some((reason, index, va)) = fail_diag {
+            emit_xmem_diag_warn(|t_ms| {
+                format!(
+                    "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPagesScatter reason={reason} page_idx={index} pages={num_pages} va=0x{va:x}"
+                )
+            });
+        }
         set_last_error(ERROR_INVALID_PARAMETER);
         trace_result(0);
         return 0;
@@ -1276,6 +1356,7 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
                         });
                     }
                     _ => {
+                        fail_diag = Some(("unmap_physical_failed", i, va));
                         failed = true;
                         break;
                     }
@@ -1284,6 +1365,7 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
                 continue;
             }
             let Some((sec, page_idx)) = resolved_sections[i].take() else {
+                fail_diag = Some(("missing_resolved_section", i, va));
                 failed = true;
                 break;
             };
@@ -1320,6 +1402,7 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
                     });
                 }
                 _ => {
+                    fail_diag = Some(("map_physical_runs_failed", i, va));
                     failed = true;
                     break;
                 }
@@ -1329,15 +1412,18 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
         }
 
         let Some(end) = va.checked_add(XMEM_PAGE_SIZE_DEFAULT) else {
+            fail_diag = Some(("va_overflow", i, va));
             failed = true;
             break;
         };
         if target_kinds[i].is_none() {
+            fail_diag = Some(("unknown_va_range", i, va));
             failed = true;
             break;
         }
         if pfn == 0 {
             if !ctx.virtual_free(va, XMEM_PAGE_SIZE_DEFAULT, MEM_DECOMMIT) {
+                fail_diag = Some(("unmap_decommit_failed", i, va));
                 failed = true;
                 break;
             }
@@ -1345,11 +1431,13 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
         } else {
             // Non-physical reservation fallback: unmap existing page first, then commit.
             if !ctx.virtual_free(va, XMEM_PAGE_SIZE_DEFAULT, MEM_DECOMMIT) {
+                fail_diag = Some(("fallback_decommit_failed", i, va));
                 failed = true;
                 break;
             }
             let mapped = ctx.virtual_alloc(va, XMEM_PAGE_SIZE_DEFAULT, MEM_COMMIT, PAGE_READWRITE);
             if mapped == 0 {
+                fail_diag = Some(("fallback_commit_failed", i, va));
                 ops.push(XMemMappingOp::Unmap { start: va, end });
                 failed = true;
                 break;
@@ -1366,6 +1454,13 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
     // with invalid/freed PFNs or misaligned VAs were rejected during pre-validation above.
     xmem_apply_mapping_ops(&ops);
     if failed {
+        if let Some((reason, index, va)) = fail_diag {
+            emit_xmem_diag_warn(|t_ms| {
+                format!(
+                    "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPagesScatter reason={reason} page_idx={index} pages={num_pages} va=0x{va:x}"
+                )
+            });
+        }
         trace_result(0);
         0
     } else {
@@ -1552,7 +1647,9 @@ pub(super) unsafe extern "win64" fn win64_xmem_virtual_alloc(
     };
     let prot = normalize_xmem_protect(alloc_bits, fl_protect);
 
+    let mut had_kernel_ctx = false;
     if let Some(ctx) = KernelContext::current() {
+        had_kernel_ctx = true;
         let ptr = ctx.virtual_alloc(preferred, dw_size, alloc_bits, prot);
         if ptr != 0 {
             trace_xmem_virtual_alloc(
@@ -1579,13 +1676,22 @@ pub(super) unsafe extern "win64" fn win64_xmem_virtual_alloc(
     }
     // Fallback to tracked XMem allocation without `XMemAlloc` trace double-logging.
     let ptr = xmem_alloc_default(dw_size, 0, None);
+    let result = ptr as usize;
+    if had_kernel_ctx {
+        let addr_changed = preferred != 0 && result != preferred;
+        emit_xmem_diag_warn(|t_ms| {
+            format!(
+                "[nyxia-xmem] warn t_ms={t_ms} op=XMemVirtualAlloc reason=commit_fallback_default preferred=0x{preferred:x} size=0x{dw_size:x} alloc_type=0x{fl_allocation_type:x} prot=0x{fl_protect:x} result=0x{result:x} addr_changed={addr_changed}"
+            )
+        });
+    }
     trace_xmem_virtual_alloc(
         preferred,
         dw_size,
         fl_allocation_type,
         xmem_flags,
         fl_protect,
-        ptr as usize,
+        result,
     );
     ptr
 }
@@ -1845,5 +1951,21 @@ mod logical_extent_tests {
         // Alignment tail beyond `requested_size` returns None when no mapping covers it.
         assert_eq!(state.query_logical_extent(alloc_base + 128), None);
         assert_eq!(state.query_logical_extent(alloc_base + 512), None);
+    }
+
+    #[test]
+    fn xmem_diag_warn_rate_limiter_caps_strictly_at_limit() {
+        let counter = AtomicU32::new(0);
+        for i in 0..XMEM_DIAG_WARN_CAP {
+            assert!(
+                try_claim_xmem_diag_warn_slot(&counter, XMEM_DIAG_WARN_CAP),
+                "warning slot {i} within cap must succeed"
+            );
+        }
+        assert!(
+            !try_claim_xmem_diag_warn_slot(&counter, XMEM_DIAG_WARN_CAP),
+            "warning past cap must be suppressed"
+        );
+        assert_eq!(counter.load(Ordering::Acquire), XMEM_DIAG_WARN_CAP);
     }
 }

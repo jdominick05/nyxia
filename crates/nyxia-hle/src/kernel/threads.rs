@@ -1,5 +1,6 @@
 //! Guest thread creation, lifecycle, stack sizing, and worker-thread context guards.
 
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +24,19 @@ use super::{
 /// `ThreadConfig::stack_size` caps the total host stack reservation, so honoring small guest
 /// values (e.g. 64 KiB) causes immediate stack overflow inside deep HLE paths.
 pub(crate) const MIN_GUEST_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Format a privacy-safe single-line stderr diagnostic when `worker_fault_recovery` catches
+/// and terminates a faulting guest worker thread.
+fn format_worker_fault_recovery_line(tid: u32, exception_code: u32, rva: Option<usize>) -> String {
+    match rva {
+        Some(rva) => format!(
+            "[nyxia-kernel] worker_fault_recovery tid={tid} code=0x{exception_code:08X} rva=0x{rva:X}"
+        ),
+        None => format!(
+            "[nyxia-kernel] worker_fault_recovery tid={tid} code=0x{exception_code:08X} rva=unknown"
+        ),
+    }
+}
 
 /// Computes the effective host stack reservation for a guest-requested `dwStackSize`.
 ///
@@ -217,6 +231,13 @@ impl KernelContext {
                                 state_child
                                     .exit_code
                                     .store(exception_code, Ordering::Release);
+                                let rva = crate::seh::lookup_module_base_for_pc(rip)
+                                    .map(|base| rip.saturating_sub(base));
+                                let _ = writeln!(
+                                    std::io::stderr().lock(),
+                                    "{}",
+                                    format_worker_fault_recovery_line(tid, exception_code, rva)
+                                );
                                 if crate::trace::should_trace_capped(
                                     crate::trace::HleTraceCategory::Exception,
                                 ) {
@@ -289,5 +310,22 @@ impl KernelContext {
         let code = th.exit_code().unwrap_or(STILL_ACTIVE);
         set_last_error(ERROR_SUCCESS);
         Ok(code)
+    }
+}
+
+#[cfg(test)]
+mod worker_fault_recovery_diag_tests {
+    use super::format_worker_fault_recovery_line;
+
+    #[test]
+    fn format_worker_fault_recovery_line_matches_privacy_safe_contract() {
+        assert_eq!(
+            format_worker_fault_recovery_line(1234, 0xC000_0005, Some(0x1A2B3C)),
+            "[nyxia-kernel] worker_fault_recovery tid=1234 code=0xC0000005 rva=0x1A2B3C"
+        );
+        assert_eq!(
+            format_worker_fault_recovery_line(77, 0x8000_0003, None),
+            "[nyxia-kernel] worker_fault_recovery tid=77 code=0x80000003 rva=unknown"
+        );
     }
 }

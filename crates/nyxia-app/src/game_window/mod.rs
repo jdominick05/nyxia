@@ -14,7 +14,9 @@ pub use frame::LaunchViewportOutcome;
 pub use frame::{LaunchViewportEnv, show_launch_viewports};
 pub(crate) use launch::finalize_cli_launch_on_close;
 #[allow(unused_imports)]
-pub(crate) use launch::{CLI_LAUNCH_CACHE_FLUSH_TIMEOUT, build_launch_probe_summary};
+pub(crate) use launch::{
+    CLI_LAUNCH_CACHE_FLUSH_TIMEOUT, PreStopRtDiagnostics, build_launch_probe_summary,
+};
 pub use launch::{CliLaunchState, LaunchRequest};
 #[allow(unused_imports)]
 pub(crate) use pill::{
