@@ -252,6 +252,7 @@ pub fn run_homebrew_demo_cli(
     let session_host = Arc::new(Mutex::new(None));
     let kernel_slot = Arc::new(Mutex::new(None));
     let shader_cache_slot = Arc::new(Mutex::new(None));
+    let rebar_allocator_slot = Arc::new(Mutex::new(None));
     let cache_savers = CacheSaverSlots::new();
     let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
     let handle = std::thread::Builder::new()
@@ -278,6 +279,7 @@ pub fn run_homebrew_demo_cli(
                 session_host,
                 kernel_slot,
                 shader_cache_slot,
+                rebar_allocator_slot,
                 cache_savers,
                 telemetry,
             );
@@ -360,6 +362,7 @@ pub(super) fn run_session_thread(
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
     kernel_slot: Arc<Mutex<Option<Weak<KernelContext>>>>,
     shader_cache_slot: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
+    rebar_allocator_slot: Arc<Mutex<Option<Weak<super::rebar::RebarGpuHeapAllocator>>>>,
     cache_savers: Arc<CacheSaverSlots>,
     telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
 ) {
@@ -611,6 +614,7 @@ pub(super) fn run_session_thread(
         session_host_slot,
         kernel_slot,
         shader_cache_slot,
+        rebar_allocator_slot,
         cache_savers,
         telemetry,
     );
@@ -642,6 +646,7 @@ pub(super) fn run_session_with_host(
 ) {
     let kernel_slot = Arc::new(Mutex::new(None));
     let shader_cache_slot = Arc::new(Mutex::new(None));
+    let rebar_allocator_slot = Arc::new(Mutex::new(None));
     let cache_savers = CacheSaverSlots::new();
     let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
     run_session_thread_with_init(
@@ -670,6 +675,7 @@ pub(super) fn run_session_with_host(
         session_host_slot,
         kernel_slot,
         shader_cache_slot,
+        rebar_allocator_slot,
         cache_savers,
         telemetry,
     );
@@ -691,6 +697,7 @@ fn run_session_thread_with_init<F>(
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
     kernel_slot: Arc<Mutex<Option<Weak<KernelContext>>>>,
     shader_cache_slot: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
+    rebar_allocator_slot: Arc<Mutex<Option<Weak<super::rebar::RebarGpuHeapAllocator>>>>,
     cache_savers: Arc<CacheSaverSlots>,
     telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
 ) where
@@ -711,6 +718,7 @@ fn run_session_thread_with_init<F>(
         &session_host_slot,
         &kernel_slot,
         &shader_cache_slot,
+        &rebar_allocator_slot,
         &cache_savers,
         &telemetry,
     );
@@ -797,6 +805,7 @@ fn run_session_inner<F>(
     session_host_slot: &Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
     kernel_slot: &Arc<Mutex<Option<Weak<KernelContext>>>>,
     shader_cache_slot: &Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
+    rebar_allocator_slot: &Arc<Mutex<Option<Weak<super::rebar::RebarGpuHeapAllocator>>>>,
     cache_savers: &Arc<CacheSaverSlots>,
     telemetry: &Arc<Mutex<LaunchSessionTelemetry>>,
 ) -> Result<()>
@@ -988,15 +997,30 @@ where
 
     let memory: Arc<dyn HostMemory> = Arc::from(default_memory());
     let clock: Arc<dyn HostClock> = Arc::from(default_clock());
-    struct RebarStatsLogGuard(Option<Arc<super::rebar::RebarGpuHeapAllocator>>);
+    struct RebarStatsLogGuard {
+        allocator: Option<Arc<super::rebar::RebarGpuHeapAllocator>>,
+        slot: Arc<Mutex<Option<Weak<super::rebar::RebarGpuHeapAllocator>>>>,
+        telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
+    }
     impl Drop for RebarStatsLogGuard {
         fn drop(&mut self) {
-            if let Some(alloc) = &self.0 {
+            if let Some(alloc) = self.allocator.take() {
+                let summary = crate::boot_summary::RebarAllocatorSummary::from_allocator(&alloc);
+                self.telemetry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .rebar_allocator_summary = Some(summary);
+                *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 eprintln!("{}", alloc.format_stats());
+                drop(alloc);
             }
         }
     }
-    let mut rebar_stats_guard = RebarStatsLogGuard(None);
+    let mut rebar_stats_guard = RebarStatsLogGuard {
+        allocator: None,
+        slot: Arc::clone(rebar_allocator_slot),
+        telemetry: Arc::clone(telemetry),
+    };
     let kernel = match save_slot_paths.as_ref() {
         Some(slot) => {
             push_log(
@@ -1024,8 +1048,20 @@ where
     };
     *kernel_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&kernel));
     let session_host_for_rebar: Arc<dyn HostGpu> = Arc::clone(&session_host) as Arc<dyn HostGpu>;
-    rebar_stats_guard.0 =
-        super::rebar::maybe_install_rebar_allocator(&session_host_for_rebar, &kernel);
+    if let Some(alloc) =
+        super::rebar::maybe_install_rebar_allocator(&session_host_for_rebar, &kernel)
+    {
+        telemetry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .rebar_allocator_summary = Some(
+            crate::boot_summary::RebarAllocatorSummary::from_allocator(&alloc),
+        );
+        *rebar_allocator_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&alloc));
+        rebar_stats_guard.allocator = Some(alloc);
+    }
     struct KernelFaultSnapshotGuard {
         kernel: Weak<KernelContext>,
         slot: Arc<Mutex<Option<Weak<KernelContext>>>>,
@@ -1096,7 +1132,7 @@ where
         // The device attaches the journal before the guest can create any pipeline.
         d3d_ctx = d3d_ctx.with_usage_journal(journal);
     }
-    if let Some(rebar_alloc) = rebar_stats_guard.0.as_ref() {
+    if let Some(rebar_alloc) = rebar_stats_guard.allocator.as_ref() {
         super::context::install_rebar_context_wiring(&d3d_ctx, rebar_alloc);
     }
 

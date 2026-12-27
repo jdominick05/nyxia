@@ -719,8 +719,12 @@ impl BvhTelemetrySummary {
 pub(crate) struct RebarAllocatorSummary {
     pub(crate) enabled: bool,
     pub(crate) budget_bytes: u64,
+    #[serde(default)]
+    pub(crate) attempts: u64,
     pub(crate) allocs: u64,
     pub(crate) bytes_allocated: u64,
+    #[serde(default)]
+    pub(crate) live_bytes: u64,
     pub(crate) peak_bytes: u64,
     pub(crate) fallbacks_budget: u64,
     pub(crate) fallbacks_headroom: u64,
@@ -737,8 +741,10 @@ impl RebarAllocatorSummary {
         Self {
             enabled: false,
             budget_bytes: 0,
+            attempts: 0,
             allocs: 0,
             bytes_allocated: 0,
+            live_bytes: 0,
             peak_bytes: 0,
             fallbacks_budget: 0,
             fallbacks_headroom: 0,
@@ -756,8 +762,10 @@ impl RebarAllocatorSummary {
         Self {
             enabled: true,
             budget_bytes: alloc.effective_budget_bytes(),
+            attempts: s.attempts,
             allocs: s.allocs,
             bytes_allocated: s.bytes_allocated,
+            live_bytes: s.live_bytes,
             peak_bytes: s.peak_bytes,
             fallbacks_budget: s.fallbacks_budget,
             fallbacks_headroom: s.fallbacks_headroom,
@@ -767,6 +775,27 @@ impl RebarAllocatorSummary {
             retires: s.retires,
             destroyed: s.destroyed,
         }
+    }
+
+    /// Format a concise `stderr` summary line for allocator counters.
+    pub(crate) fn format_stderr_line(self) -> String {
+        format!(
+            "[nyxia-rebar] enabled={} budget_mib={} attempts={} allocs={} bytes_mib={} live_mib={} peak_mib={} retires={} destroyed={} fallbacks(budget={},headroom={},va_ceiling={},small={},driver={})",
+            self.enabled,
+            self.budget_bytes >> 20,
+            self.attempts,
+            self.allocs,
+            self.bytes_allocated >> 20,
+            self.live_bytes >> 20,
+            self.peak_bytes >> 20,
+            self.retires,
+            self.destroyed,
+            self.fallbacks_budget,
+            self.fallbacks_headroom,
+            self.fallbacks_va_ceiling,
+            self.fallbacks_small,
+            self.fallbacks_driver,
+        )
     }
 }
 
@@ -887,4 +916,47 @@ pub(crate) fn format_rebar_d3d12_stderr_line(s: RebarD3d12Summary) -> String {
         s.slabs_registered,
         s.bytes_registered >> 20,
     )
+}
+
+/// Format concise `stderr` summary lines for ReBAR allocator, D3D12 bypass, and
+/// `shadow_slabs_by_origin` telemetry when enabled or active (`#1078`, `#1081`).
+pub(crate) fn format_rebar_telemetry_stderr_lines(
+    rebar_allocator: Option<RebarAllocatorSummary>,
+    rebar_d3d12: Option<RebarD3d12Summary>,
+    shadow_slabs_by_origin: Option<ShadowSlabsByOriginSummary>,
+    d3d12_trace_enabled: bool,
+) -> Vec<String> {
+    let rebar_enabled = rebar_allocator.is_some_and(|a| a.enabled);
+    let has_shadow_slabs = shadow_slabs_by_origin.is_some_and(|o| o.total_count() > 0);
+    if !(rebar_enabled || has_shadow_slabs || d3d12_trace_enabled) {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    if let Some(a) = rebar_allocator {
+        lines.push(a.format_stderr_line());
+    }
+    if let Some(d) = rebar_d3d12 {
+        lines.push(format_rebar_d3d12_stderr_line(d));
+    }
+    if let Some(o) = shadow_slabs_by_origin {
+        lines.push(o.format_stderr_line());
+    }
+    lines
+}
+
+/// Emit concise ReBAR and `shadow_slabs_by_origin` diagnostic lines to `stderr`.
+pub(crate) fn emit_rebar_telemetry_stderr(
+    rebar_allocator: Option<RebarAllocatorSummary>,
+    rebar_d3d12: Option<RebarD3d12Summary>,
+    shadow_slabs_by_origin: Option<ShadowSlabsByOriginSummary>,
+    d3d12_trace_enabled: bool,
+) {
+    for line in format_rebar_telemetry_stderr_lines(
+        rebar_allocator,
+        rebar_d3d12,
+        shadow_slabs_by_origin,
+        d3d12_trace_enabled,
+    ) {
+        eprintln!("{line}");
+    }
 }

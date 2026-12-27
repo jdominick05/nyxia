@@ -210,6 +210,8 @@ pub trait DeferredRetirementHook: Send + Sync {
 /// Snapshot of [`RebarGpuHeapAllocator`] counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RebarAllocatorStatsSnapshot {
+    /// Total `try_alloc` calls attempted.
+    pub attempts: u64,
     /// Total successful slab allocations.
     pub allocs: u64,
     /// Cumulative bytes allocated across all successful slabs.
@@ -236,6 +238,7 @@ pub struct RebarAllocatorStatsSnapshot {
 
 #[derive(Default)]
 struct RebarAllocatorStats {
+    attempts: AtomicU64,
     allocs: AtomicU64,
     bytes_allocated: AtomicU64,
     live_bytes: AtomicU64,
@@ -252,6 +255,7 @@ struct RebarAllocatorStats {
 impl RebarAllocatorStats {
     fn snapshot(&self) -> RebarAllocatorStatsSnapshot {
         RebarAllocatorStatsSnapshot {
+            attempts: self.attempts.load(Ordering::Relaxed),
             allocs: self.allocs.load(Ordering::Relaxed),
             bytes_allocated: self.bytes_allocated.load(Ordering::Relaxed),
             live_bytes: self.live_bytes.load(Ordering::Relaxed),
@@ -393,8 +397,9 @@ impl RebarGpuHeapAllocator {
     pub fn format_stats(&self) -> String {
         let s = self.stats();
         format!(
-            "[nyxia-rebar] budget_mib={} allocs={} bytes_mib={} live_mib={} peak_mib={} retires={} destroyed={} fallbacks(budget={},headroom={},va_ceiling={},small={},driver={})",
+            "[nyxia-rebar] budget_mib={} attempts={} allocs={} bytes_mib={} live_mib={} peak_mib={} retires={} destroyed={} fallbacks(budget={},headroom={},va_ceiling={},small={},driver={})",
             self.effective_budget_bytes >> 20,
+            s.attempts,
             s.allocs,
             s.bytes_allocated >> 20,
             s.live_bytes >> 20,
@@ -506,11 +511,15 @@ impl RebarGpuHeapAllocator {
 
 impl GuestGpuHeapAllocator for RebarGpuHeapAllocator {
     fn try_alloc(&self, size: usize, alignment: usize) -> Option<GpuHeapAllocation> {
+        self.stats.attempts.fetch_add(1, Ordering::Relaxed);
         if self.retirement_hook.get().is_some() {
             let _ = self.drain_completed();
         }
         let required_align = alignment.max(ALLOCATION_GRANULARITY);
-        let aligned_size = align_up_usize(size, required_align)?;
+        let Some(aligned_size) = align_up_usize(size, required_align) else {
+            self.stats.fallbacks_driver.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
         if aligned_size < self.config.min_slab_bytes {
             self.stats.fallbacks_small.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -698,6 +707,7 @@ mod tests {
         base_va: AtomicU64,
         stride: u64,
         budget: Mutex<Option<MemoryBudgetUsage>>,
+        fail_create_buffer: AtomicBool,
         fail_wait_idle: AtomicBool,
         on_wait_idle: Mutex<Option<WaitIdleHook>>,
         destroyed: Mutex<Vec<BufferId>>,
@@ -712,6 +722,7 @@ mod tests {
                 base_va: AtomicU64::new(base_va),
                 stride: 16 << 20,
                 budget: Mutex::new(None),
+                fail_create_buffer: AtomicBool::new(false),
                 fail_wait_idle: AtomicBool::new(false),
                 on_wait_idle: Mutex::new(None),
                 destroyed: Mutex::new(Vec::new()),
@@ -776,6 +787,9 @@ mod tests {
             self.inner.create_buffer(desc)
         }
         fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            if self.fail_create_buffer.load(Ordering::Acquire) {
+                return Err(GpuError::OutOfMemory);
+            }
             self.inner.create_buffer(desc)
         }
         fn destroy_buffer(&self, buffer: BufferId) {
@@ -1738,5 +1752,84 @@ mod tests {
         drop(dev2);
         drop(d3d_ctx);
         drop(rebar_alloc);
+    }
+
+    #[test]
+    fn stats_snapshot_accounts_for_every_attempt_across_all_fallback_reasons() {
+        // Heap = 16 MiB -> effective budget = 8 MiB.
+        let host = TestHost::new(16 << 20, 0x2000_0000);
+        let alloc = RebarGpuHeapAllocator::new(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            RebarConfig {
+                enabled: true,
+                budget_bytes: 4096 << 20,
+                min_slab_bytes: 1 << 20,
+                min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+            },
+        )
+        .expect("rebar allocator should initialize");
+
+        // 1. Success (4 MiB).
+        let s1 = alloc
+            .try_alloc(4 << 20, ALLOCATION_GRANULARITY)
+            .expect("4 MiB slab");
+        // 2. Small fallback (< 1 MiB).
+        assert!(alloc.try_alloc(256 << 10, ALLOCATION_GRANULARITY).is_none());
+        // 3. Headroom fallback.
+        host.set_budget(Some(MemoryBudgetUsage {
+            device_local_usage: 15 << 30,
+            device_local_budget: 16 << 30,
+        }));
+        assert!(alloc.try_alloc(2 << 20, ALLOCATION_GRANULARITY).is_none());
+        host.set_budget(None);
+        // 4. Budget fallback (request 5 MiB while 4 MiB / 8 MiB is live).
+        assert!(alloc.try_alloc(5 << 20, ALLOCATION_GRANULARITY).is_none());
+        // 5. VA ceiling fallback.
+        host.base_va
+            .store(GUEST_VA_LIMIT_40BIT - (1 << 20), Ordering::Relaxed);
+        assert!(alloc.try_alloc(2 << 20, ALLOCATION_GRANULARITY).is_none());
+        host.base_va.store(0x3000_0000, Ordering::Relaxed);
+        // 6. Driver failure (create_buffer error).
+        host.fail_create_buffer.store(true, Ordering::Release);
+        assert!(alloc.try_alloc(2 << 20, ALLOCATION_GRANULARITY).is_none());
+        host.fail_create_buffer.store(false, Ordering::Release);
+        // 7. Driver failure (align_up_usize overflow).
+        assert!(
+            alloc
+                .try_alloc(usize::MAX, ALLOCATION_GRANULARITY)
+                .is_none()
+        );
+
+        let s = alloc.stats();
+        assert_eq!(s.attempts, 7);
+        assert_eq!(s.allocs, 1);
+        assert_eq!(s.bytes_allocated, 4 << 20);
+        assert_eq!(s.live_bytes, 4 << 20);
+        assert_eq!(s.peak_bytes, 4 << 20);
+        assert_eq!(s.fallbacks_small, 1);
+        assert_eq!(s.fallbacks_headroom, 1);
+        assert_eq!(s.fallbacks_budget, 1);
+        assert_eq!(s.fallbacks_va_ceiling, 1);
+        assert_eq!(s.fallbacks_driver, 2);
+        assert_eq!(
+            s.attempts,
+            s.allocs
+                + s.fallbacks_small
+                + s.fallbacks_headroom
+                + s.fallbacks_budget
+                + s.fallbacks_va_ceiling
+                + s.fallbacks_driver
+        );
+
+        let line = alloc.format_stats();
+        assert!(line.contains("attempts=7"), "missing attempts: {line}");
+        assert!(line.contains("live_mib=4"), "missing live_mib: {line}");
+
+        alloc.retire(s1);
+        let after = alloc.stats();
+        assert_eq!(after.retires, 1);
+        assert_eq!(after.destroyed, 1);
+        assert_eq!(after.live_bytes, 0);
+        assert_eq!(after.peak_bytes, 4 << 20);
     }
 }
