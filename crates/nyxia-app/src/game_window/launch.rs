@@ -14,9 +14,11 @@ use crate::boot_summary::{
     BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootGpuMilestonesSummary, BootHleSummary,
     BootProbeStatus, BootProbeSummary, DStorageSummary, ExecuteIndirectSummary,
     FssmShaderCompilationSummary, GpuRuntimeKind, HostResourcesSummary, PhaseTimersSummary,
-    ResourceMemoryProfileSummary, TimeToFirst3dSummary, UploadFlushSummary, Wave67StderrTelemetry,
-    XboxExtSlotSummary, dstorage_telemetry_delta, emit_wave67_telemetry_stderr, write_summary_json,
-    xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
+    RebarAllocatorSummary, RebarD3d12Summary, ResourceMemoryProfileSummary,
+    ShadowSlabsByOriginSummary, TimeToFirst3dSummary, UploadFlushSummary, Wave67StderrTelemetry,
+    XboxExtSlotSummary, dstorage_telemetry_delta, emit_rebar_telemetry_stderr,
+    emit_wave67_telemetry_stderr, write_summary_json, xbox_ext_slot_stats_delta,
+    xbox_ext_slot_summaries_from_stats,
 };
 use crate::runtime::{LaunchSessionTelemetry, RuntimeState};
 use crate::ui::TitleWindowSession;
@@ -53,6 +55,7 @@ pub struct CliLaunchState {
     baseline_execute_indirect: nyxia_d3d12::trace::ExecuteIndirectTelemetrySnapshot,
     baseline_xbox_ext_slots: Vec<nyxia_d3d12::cmdlist::XboxExtSlotStat>,
     baseline_dstorage: nyxia_hle::dstorage::DStorageTelemetrySnapshot,
+    baseline_d3d12_telemetry: nyxia_d3d12::trace::D3D12TelemetrySummary,
     frame_time_tracker: Option<Arc<crate::boot_summary::FrameTimeStatsTracker>>,
     finalized: bool,
 }
@@ -117,6 +120,7 @@ impl CliLaunchState {
             baseline_execute_indirect: nyxia_d3d12::trace::snapshot_execute_indirect_telemetry(),
             baseline_xbox_ext_slots: nyxia_d3d12::cmdlist::snapshot_xbox_cmdlist_ext_slot_stats(),
             baseline_dstorage: nyxia_hle::dstorage::dstorage_telemetry_snapshot(),
+            baseline_d3d12_telemetry: nyxia_d3d12::trace::snapshot_global_d3d12_telemetry_summary(),
             frame_time_tracker,
             finalized: false,
         }
@@ -153,6 +157,43 @@ fn snapshot_pre_stop_rt_diagnostics() -> PreStopRtDiagnostics {
     }
 }
 
+/// Pre-stop ReBAR and `ShadowArena` origin telemetry snapshots captured before teardown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PreStopRebarTelemetry {
+    pub(crate) rebar_allocator: Option<RebarAllocatorSummary>,
+    pub(crate) rebar_d3d12: Option<RebarD3d12Summary>,
+    pub(crate) shadow_slabs_by_origin: Option<ShadowSlabsByOriginSummary>,
+}
+
+const fn merge_rebar_allocator_summaries(
+    pre: RebarAllocatorSummary,
+    post: RebarAllocatorSummary,
+) -> RebarAllocatorSummary {
+    const fn max_u64(a: u64, b: u64) -> u64 {
+        if a >= b { a } else { b }
+    }
+    RebarAllocatorSummary {
+        enabled: pre.enabled || post.enabled,
+        budget_bytes: max_u64(pre.budget_bytes, post.budget_bytes),
+        attempts: max_u64(pre.attempts, post.attempts),
+        allocs: max_u64(pre.allocs, post.allocs),
+        bytes_allocated: max_u64(pre.bytes_allocated, post.bytes_allocated),
+        live_bytes: if post.enabled {
+            post.live_bytes
+        } else {
+            pre.live_bytes
+        },
+        peak_bytes: max_u64(pre.peak_bytes, post.peak_bytes),
+        fallbacks_budget: max_u64(pre.fallbacks_budget, post.fallbacks_budget),
+        fallbacks_headroom: max_u64(pre.fallbacks_headroom, post.fallbacks_headroom),
+        fallbacks_va_ceiling: max_u64(pre.fallbacks_va_ceiling, post.fallbacks_va_ceiling),
+        fallbacks_small: max_u64(pre.fallbacks_small, post.fallbacks_small),
+        fallbacks_driver: max_u64(pre.fallbacks_driver, post.fallbacks_driver),
+        retires: max_u64(pre.retires, post.retires),
+        destroyed: max_u64(pre.destroyed, post.destroyed),
+    }
+}
+
 /// Build a privacy-safe [`BootProbeSummary`] from a completed `--launch` GUI session using
 /// pre-stop RT diagnostic snapshots (`rt_timestamps`, `bvh_telemetry`, `bvh_validation`) captured
 /// strictly before `SessionHostGpu` revocation.
@@ -180,6 +221,7 @@ pub(crate) fn build_launch_probe_summary(
     phase_timers: Option<PhaseTimersSummary>,
     frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
     rt_diagnostics: PreStopRtDiagnostics,
+    rebar_telemetry: PreStopRebarTelemetry,
 ) -> BootProbeSummary {
     let status = if timed_out {
         BootProbeStatus::Timeout
@@ -245,9 +287,9 @@ pub(crate) fn build_launch_probe_summary(
         bvh_validation: rt_diagnostics.bvh_validation,
         bvh_traversal_validate: rt_diagnostics.bvh_traversal_validate,
         frame_time_stats,
-        rebar_allocator: None,
-        rebar_d3d12: None,
-        shadow_slabs_by_origin: None,
+        rebar_allocator: rebar_telemetry.rebar_allocator,
+        rebar_d3d12: rebar_telemetry.rebar_d3d12,
+        shadow_slabs_by_origin: rebar_telemetry.shadow_slabs_by_origin,
     }
 }
 
@@ -273,6 +315,9 @@ struct PreStopLaunchSnapshot {
     time_to_first_3d: TimeToFirst3dSummary,
     phase_timers: PhaseTimersSummary,
     rt_diagnostics: PreStopRtDiagnostics,
+    rebar_allocator: RebarAllocatorSummary,
+    rebar_d3d12: RebarD3d12Summary,
+    shadow_slabs_by_origin: ShadowSlabsByOriginSummary,
     veh_faults: crate::boot_summary::BootFaultSummary,
     frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
     recent_calls_retained: usize,
@@ -283,6 +328,7 @@ fn snapshot_pre_stop_launch_metrics_with(
     started_at: std::time::Instant,
     time_to_first_3d: TimeToFirst3dSummary,
     phase_timers: PhaseTimersSummary,
+    rebar_allocator: RebarAllocatorSummary,
 ) -> PreStopLaunchSnapshot {
     let delta_upload_flush = nyxia_d3d12::trace::snapshot_upload_flush_stats()
         .saturating_sub(cli_state.baseline_upload_flush);
@@ -295,6 +341,16 @@ fn snapshot_pre_stop_launch_metrics_with(
         xbox_ext_slot_stats_delta(&after_xbox_ext_slots, &cli_state.baseline_xbox_ext_slots);
     let after_dstorage = nyxia_hle::dstorage::dstorage_telemetry_snapshot();
     let delta_dstorage = dstorage_telemetry_delta(&after_dstorage, &cli_state.baseline_dstorage);
+    let after_d3d12_telemetry = nyxia_d3d12::trace::snapshot_global_d3d12_telemetry_summary();
+    let rebar_d3d12 = RebarD3d12Summary::delta(
+        after_d3d12_telemetry.rebar,
+        cli_state.baseline_d3d12_telemetry.rebar,
+    );
+    let shadow_slabs_by_origin = ShadowSlabsByOriginSummary::from_snapshot(
+        after_d3d12_telemetry
+            .shadow_slabs_by_origin
+            .saturating_sub(cli_state.baseline_d3d12_telemetry.shadow_slabs_by_origin),
+    );
     let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     let milestones = milestones_summary_from_snapshot(
         snapshot_gpu_execution_milestones().saturating_sub(cli_state.baseline_milestones),
@@ -320,6 +376,9 @@ fn snapshot_pre_stop_launch_metrics_with(
         time_to_first_3d,
         phase_timers,
         rt_diagnostics,
+        rebar_allocator,
+        rebar_d3d12,
+        shadow_slabs_by_origin,
         veh_faults,
         frame_time_stats,
         recent_calls_retained,
@@ -335,6 +394,7 @@ fn snapshot_pre_stop_launch_metrics(
         session.session_started_at(),
         session.time_to_first_3d_snapshot(),
         session.phase_timers_delta(),
+        session.rebar_allocator_summary(),
     )
 }
 
@@ -372,9 +432,12 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
     // `win.session.stop()` revokes `SessionHostGpu`.
     let d3d12_trace_enabled = nyxia_d3d12::trace::d3d12_trace_enabled();
     let hle_trace_enabled = cli_state.trace_hle || nyxia_hle::hle_trace_stderr_enabled();
-    let pre_stop_snapshot =
-        (cli_state.probe_summary_json.is_some() || d3d12_trace_enabled || hle_trace_enabled)
-            .then(|| snapshot_pre_stop_launch_metrics(&win.session, cli_state));
+    let has_rebar = win.session.has_rebar_allocator();
+    let pre_stop_snapshot = (cli_state.probe_summary_json.is_some()
+        || d3d12_trace_enabled
+        || hle_trace_enabled
+        || has_rebar)
+        .then(|| snapshot_pre_stop_launch_metrics(&win.session, cli_state));
 
     win.session.stop();
     let _ = win.session.wait_for_teardown(Duration::from_secs(5));
@@ -419,6 +482,17 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
     }
 
     if let Some(pre) = pre_stop_snapshot {
+        let post_rebar = win.session.rebar_allocator_summary();
+        let final_rebar_allocator = if post_rebar.enabled {
+            merge_rebar_allocator_summaries(pre.rebar_allocator, post_rebar)
+        } else {
+            pre.rebar_allocator
+        };
+        let rebar_telemetry = PreStopRebarTelemetry {
+            rebar_allocator: Some(final_rebar_allocator),
+            rebar_d3d12: Some(pre.rebar_d3d12),
+            shadow_slabs_by_origin: Some(pre.shadow_slabs_by_origin),
+        };
         if let Some(summary_path) = cli_state.probe_summary_json.as_deref() {
             // Read post-flush telemetry and merge both pre-stop and post-teardown live VEH
             // fault counts element-wise via `.max(...)` so cache summaries capture post-flush
@@ -457,6 +531,7 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
                 Some(pre.phase_timers),
                 pre.frame_time_stats,
                 pre.rt_diagnostics,
+                rebar_telemetry,
             );
             if write_summary_json(summary_path, &summary).is_err() {
                 eprintln!("[nyxia-launch] warning: failed to write --probe-summary-json");
@@ -471,6 +546,12 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
             dstorage: pre.delta_dstorage,
         };
         emit_wave67_telemetry_stderr(&stderr_telemetry, d3d12_trace_enabled, hle_trace_enabled);
+        emit_rebar_telemetry_stderr(
+            rebar_telemetry.rebar_allocator,
+            rebar_telemetry.rebar_d3d12,
+            rebar_telemetry.shadow_slabs_by_origin,
+            d3d12_trace_enabled,
+        );
     }
 }
 
@@ -519,6 +600,7 @@ mod tests {
             started_at,
             pre_t3d.clone(),
             pre_phases,
+            RebarAllocatorSummary::disabled(),
         );
         let captured_completed = pre.milestones.completed_gpu_submissions;
         assert!(captured_completed >= 1);
@@ -568,6 +650,11 @@ mod tests {
             Some(pre.phase_timers),
             pre.frame_time_stats,
             pre.rt_diagnostics,
+            PreStopRebarTelemetry {
+                rebar_allocator: Some(pre.rebar_allocator),
+                rebar_d3d12: Some(pre.rebar_d3d12),
+                shadow_slabs_by_origin: Some(pre.shadow_slabs_by_origin),
+            },
         );
         assert_eq!(
             summary.gpu_milestones.completed_gpu_submissions, captured_completed,
@@ -616,6 +703,7 @@ mod tests {
             std::time::Instant::now(),
             TimeToFirst3dSummary::default(),
             PhaseTimersSummary::default(),
+            RebarAllocatorSummary::disabled(),
         );
         assert!(
             pre.rt_diagnostics.bvh_telemetry.is_some(),
@@ -688,6 +776,11 @@ mod tests {
             Some(pre.phase_timers),
             pre.frame_time_stats,
             expected_rt.clone(),
+            PreStopRebarTelemetry {
+                rebar_allocator: Some(pre.rebar_allocator),
+                rebar_d3d12: Some(pre.rebar_d3d12),
+                shadow_slabs_by_origin: Some(pre.shadow_slabs_by_origin),
+            },
         );
         assert_eq!(summary.rt_timestamps, expected_rt.rt_timestamps);
         assert_eq!(summary.bvh_telemetry, expected_rt.bvh_telemetry);
@@ -740,9 +833,161 @@ mod tests {
             None,
             None,
             PreStopRtDiagnostics::default(),
+            PreStopRebarTelemetry::default(),
         );
         assert_eq!(summary.status, BootProbeStatus::Timeout);
         assert_eq!(summary.exit_code, None);
         assert_eq!(summary.faults, pre_stop_live_faults);
+    }
+
+    #[test]
+    fn launch_summary_populates_rebar_allocator_d3d12_and_shadow_slabs_by_origin_json() {
+        let _lock = LAUNCH_PRE_STOP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let frame_sink = Arc::new(nyxia_d3d12::FrameSink::new());
+        let req = LaunchRequest {
+            path: PathBuf::from("dummy.xex"),
+            entry: None,
+            device: None,
+            validation: false,
+            fullscreen: false,
+            timeout_ms: Some(1000),
+            trace_hle: false,
+            probe_summary_json: Some(PathBuf::from("summary.json")),
+            dump_first_nonblack_frame: None,
+            dump_last_frame: None,
+            dump_frame_at: Vec::new(),
+        };
+        let cli_state = CliLaunchState::from_request(&req, Arc::clone(&frame_sink));
+
+        // Record D3D12 ReBAR and shadow-origin deltas after baseline capture.
+        let rebar_counters = nyxia_d3d12::trace::RebarTelemetry::new();
+        rebar_counters.record_uma_direct_hit();
+        rebar_counters.record_placed_alias_hit();
+        rebar_counters.record_shadow_bypass(3);
+        rebar_counters.record_slab_registered(4 << 20);
+        let origin_stats = nyxia_d3d12::trace::ShadowSlabOriginStats::new();
+        origin_stats.record(
+            nyxia_d3d12::exports::GuestAllocationOrigin::XMemVirtualAlloc,
+            2 << 20,
+        );
+
+        let pre_alloc = RebarAllocatorSummary {
+            enabled: true,
+            budget_bytes: 4096 << 20,
+            attempts: 5,
+            allocs: 2,
+            bytes_allocated: 4 << 20,
+            live_bytes: 4 << 20,
+            peak_bytes: 4 << 20,
+            fallbacks_budget: 1,
+            fallbacks_headroom: 0,
+            fallbacks_va_ceiling: 0,
+            fallbacks_small: 1,
+            fallbacks_driver: 1,
+            retires: 0,
+            destroyed: 0,
+        };
+        let pre = snapshot_pre_stop_launch_metrics_with(
+            &cli_state,
+            std::time::Instant::now(),
+            TimeToFirst3dSummary::default(),
+            PhaseTimersSummary::default(),
+            pre_alloc,
+        );
+        // Simulate teardown retiring and destroying one slab.
+        let post_alloc = RebarAllocatorSummary {
+            retires: 1,
+            destroyed: 1,
+            live_bytes: 2 << 20,
+            ..pre_alloc
+        };
+        let merged_alloc = merge_rebar_allocator_summaries(pre.rebar_allocator, post_alloc);
+
+        let summary = build_launch_probe_summary(
+            true,
+            cli_state.timeout_ms,
+            pre.elapsed_ms,
+            &RuntimeState::Stopped,
+            &LaunchSessionTelemetry::default(),
+            false,
+            0,
+            0,
+            &FirstNonBlackFrameDumpOutcome::default(),
+            &LateFrameDumpOutcome::default(),
+            pre.milestones,
+            None,
+            pre.fssm,
+            upload_flush_summary_from_snapshot(pre.delta_upload_flush),
+            ResourceMemoryProfileSummary::from_snapshot(pre.delta_resource_memory_profile),
+            ExecuteIndirectSummary::from_snapshot(pre.delta_execute_indirect),
+            xbox_ext_slot_summaries_from_stats(&pre.delta_xbox_ext_slots),
+            DStorageSummary::from_snapshot(&pre.delta_dstorage),
+            Some(pre.time_to_first_3d),
+            Some(pre.phase_timers),
+            pre.frame_time_stats,
+            pre.rt_diagnostics,
+            PreStopRebarTelemetry {
+                rebar_allocator: Some(merged_alloc),
+                rebar_d3d12: Some(pre.rebar_d3d12),
+                shadow_slabs_by_origin: Some(pre.shadow_slabs_by_origin),
+            },
+        );
+
+        let alloc = summary
+            .rebar_allocator
+            .expect("rebar_allocator must be populated");
+        assert!(alloc.enabled);
+        assert_eq!(alloc.attempts, 5);
+        assert_eq!(alloc.allocs, 2);
+        assert_eq!(alloc.live_bytes, 2 << 20);
+        assert_eq!(alloc.peak_bytes, 4 << 20);
+        assert_eq!(alloc.retires, 1);
+        assert_eq!(alloc.destroyed, 1);
+
+        let d3d12 = summary.rebar_d3d12.expect("rebar_d3d12 must be populated");
+        assert!(d3d12.uma_direct_hits >= 1);
+        assert!(d3d12.placed_alias_hits >= 1);
+        assert!(d3d12.shadow_bypasses >= 3);
+        assert!(d3d12.slabs_registered >= 1);
+        assert!(d3d12.bytes_registered >= 4 << 20);
+
+        let origins = summary
+            .shadow_slabs_by_origin
+            .expect("shadow_slabs_by_origin must be populated");
+        assert!(origins.xmem_virtual_alloc.count >= 1);
+        assert!(origins.xmem_virtual_alloc.bytes >= 2 << 20);
+
+        let json: serde_json::Value =
+            serde_json::to_value(&summary).expect("serialize launch summary");
+        let mut alloc_keys: Vec<&str> = json["rebar_allocator"]
+            .as_object()
+            .expect("rebar_allocator object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        alloc_keys.sort_unstable();
+        assert_eq!(
+            alloc_keys,
+            vec![
+                "allocs",
+                "attempts",
+                "budget_bytes",
+                "bytes_allocated",
+                "destroyed",
+                "enabled",
+                "fallbacks_budget",
+                "fallbacks_driver",
+                "fallbacks_headroom",
+                "fallbacks_small",
+                "fallbacks_va_ceiling",
+                "live_bytes",
+                "peak_bytes",
+                "retires",
+            ]
+        );
+        assert!(json["rebar_d3d12"].is_object());
+        assert!(json["shadow_slabs_by_origin"].is_object());
     }
 }

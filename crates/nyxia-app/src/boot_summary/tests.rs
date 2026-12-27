@@ -2356,8 +2356,10 @@ fn rebar_and_shadow_origin_summaries_serialize_with_exact_keys() {
     summary.rebar_allocator = Some(RebarAllocatorSummary {
         enabled: true,
         budget_bytes: 4096 << 20,
+        attempts: 18,
         allocs: 3,
         bytes_allocated: 6 << 20,
+        live_bytes: 2 << 20,
         peak_bytes: 4 << 20,
         fallbacks_budget: 1,
         fallbacks_headroom: 2,
@@ -2406,6 +2408,7 @@ fn rebar_and_shadow_origin_summaries_serialize_with_exact_keys() {
         sorted_object_keys(&value["rebar_allocator"]),
         vec![
             "allocs",
+            "attempts",
             "budget_bytes",
             "bytes_allocated",
             "destroyed",
@@ -2415,6 +2418,7 @@ fn rebar_and_shadow_origin_summaries_serialize_with_exact_keys() {
             "fallbacks_headroom",
             "fallbacks_small",
             "fallbacks_va_ceiling",
+            "live_bytes",
             "peak_bytes",
             "retires",
         ]
@@ -2443,4 +2447,37 @@ fn rebar_and_shadow_origin_summaries_serialize_with_exact_keys() {
     let roundtrip: BootProbeSummary =
         serde_json::from_str(&json).expect("round-trip rebar telemetry");
     assert_eq!(roundtrip, summary);
+
+    // Pre-#1081 summaries without `attempts` / `live_bytes` still deserialize with defaults.
+    let legacy_rebar_json = r#"{
+        "enabled": true,
+        "budget_bytes": 1048576,
+        "allocs": 1,
+        "bytes_allocated": 1048576,
+        "peak_bytes": 1048576,
+        "fallbacks_budget": 0,
+        "fallbacks_headroom": 0,
+        "fallbacks_va_ceiling": 0,
+        "fallbacks_small": 0,
+        "fallbacks_driver": 0,
+        "retires": 0,
+        "destroyed": 0
+    }"#;
+    let legacy_rebar: RebarAllocatorSummary =
+        serde_json::from_str(legacy_rebar_json).expect("legacy rebar_allocator");
+    assert_eq!(legacy_rebar.attempts, 0);
+    assert_eq!(legacy_rebar.live_bytes, 0);
+
+    // Stderr formatter includes attempts and live_mib when ReBAR is enabled.
+    let stderr_lines = format_rebar_telemetry_stderr_lines(
+        summary.rebar_allocator,
+        summary.rebar_d3d12,
+        summary.shadow_slabs_by_origin,
+        false,
+    );
+    assert_eq!(stderr_lines.len(), 3);
+    assert!(stderr_lines[0].contains("attempts=18"));
+    assert!(stderr_lines[0].contains("live_mib=2"));
+    assert!(stderr_lines[1].starts_with("[nyxia-d3d12] rebar_d3d12:"));
+    assert!(stderr_lines[2].starts_with("[nyxia-d3d12] shadow_slabs_by_origin:"));
 }

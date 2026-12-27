@@ -5,8 +5,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::boot_summary::{
-    BootFaultSummary, PhaseTimersSummary, PipelineCacheSummary, ShaderCacheSummary,
-    TimeToFirst3dSummary, TimeToFirst3dTracker, VkPipelineFeedbackSummary,
+    BootFaultSummary, PhaseTimersSummary, PipelineCacheSummary, RebarAllocatorSummary,
+    ShaderCacheSummary, TimeToFirst3dSummary, TimeToFirst3dTracker, VkPipelineFeedbackSummary,
 };
 use crate::native_surface::{NativePresentStatus, NativeWindowTarget};
 use crate::pipeline_cache::resolve_gui_cache_paths;
@@ -74,6 +74,7 @@ pub(crate) struct LaunchSessionTelemetry {
     pub(crate) shader_cache_load_outcome: Option<nyxia_d3d12::ShaderDiskCacheLoadOutcome>,
     pub(crate) shader_cache_summary: Option<ShaderCacheSummary>,
     pub(crate) vk_pipeline_feedback: Option<VkPipelineFeedbackSummary>,
+    pub(crate) rebar_allocator_summary: Option<RebarAllocatorSummary>,
 }
 
 /// Handle to a running (or completed) guest emulation session.
@@ -94,6 +95,7 @@ pub struct LaunchSession {
     pub(super) session_host: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
     pub(super) kernel: Arc<Mutex<Option<Weak<KernelContext>>>>,
     pub(super) shader_cache: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
+    pub(super) rebar_allocator: Arc<Mutex<Option<Weak<super::rebar::RebarGpuHeapAllocator>>>>,
     pub(super) cache_savers: Arc<CacheSaverSlots>,
     pub(super) telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
     pub(super) native_presenter: Arc<Mutex<Option<Weak<NativeSwapchainPresenter>>>>,
@@ -208,6 +210,7 @@ impl LaunchSession {
             session_host: Arc::new(Mutex::new(None)),
             kernel: Arc::new(Mutex::new(None)),
             shader_cache: Arc::new(Mutex::new(None)),
+            rebar_allocator: Arc::new(Mutex::new(None)),
             cache_savers: CacheSaverSlots::new(),
             telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
             native_presenter: Arc::new(Mutex::new(None)),
@@ -310,6 +313,7 @@ impl LaunchSession {
             session_host: Arc::new(Mutex::new(None)),
             kernel: Arc::new(Mutex::new(None)),
             shader_cache: Arc::new(Mutex::new(None)),
+            rebar_allocator: Arc::new(Mutex::new(None)),
             cache_savers: CacheSaverSlots::new(),
             telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
             native_presenter: Arc::new(Mutex::new(None)),
@@ -739,6 +743,47 @@ impl LaunchSession {
             .clone()
     }
 
+    /// Return whether a ReBAR guest graphics slab allocator was installed for this session.
+    #[must_use]
+    pub(crate) fn has_rebar_allocator(&self) -> bool {
+        if self
+            .rebar_allocator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some()
+        {
+            return true;
+        }
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .rebar_allocator_summary
+            .is_some_and(|s| s.enabled)
+    }
+
+    /// Snapshot the session's ReBAR slab allocator summary, preferring the live allocator while
+    /// active and falling back to the final teardown snapshot recorded when the runtime thread
+    /// released the allocator (or [`RebarAllocatorSummary::disabled`] when inactive).
+    #[must_use]
+    pub(crate) fn rebar_allocator_summary(&self) -> RebarAllocatorSummary {
+        if let Some(alloc) = self
+            .rebar_allocator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+        {
+            return RebarAllocatorSummary::from_allocator(&alloc);
+        }
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .rebar_allocator_summary
+            .unwrap_or_else(RebarAllocatorSummary::disabled)
+    }
+
     /// Wait (bounded) until the reaper thread finishes shutdown, cache flushing, and runtime join.
     pub(crate) fn wait_for_teardown(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
@@ -834,6 +879,7 @@ impl LaunchSession {
         let session_host = Arc::new(Mutex::new(None));
         let kernel = Arc::new(Mutex::new(None));
         let shader_cache_slot = Arc::new(Mutex::new(None));
+        let rebar_allocator_slot = Arc::new(Mutex::new(None));
         let cache_savers = CacheSaverSlots::new();
         let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
         let native_presenter = Arc::new(Mutex::new(None));
@@ -861,6 +907,7 @@ impl LaunchSession {
         let session_host_bg = Arc::clone(&session_host);
         let kernel_bg = Arc::clone(&kernel);
         let shader_cache_bg = Arc::clone(&shader_cache_slot);
+        let rebar_allocator_bg = Arc::clone(&rebar_allocator_slot);
         let cache_savers_bg = Arc::clone(&cache_savers);
         let telemetry_bg = Arc::clone(&telemetry);
 
@@ -888,6 +935,7 @@ impl LaunchSession {
                     session_host_bg,
                     kernel_bg,
                     shader_cache_bg,
+                    rebar_allocator_bg,
                     cache_savers_bg,
                     telemetry_bg,
                 );
@@ -911,6 +959,7 @@ impl LaunchSession {
             session_host,
             kernel,
             shader_cache: shader_cache_slot,
+            rebar_allocator: rebar_allocator_slot,
             cache_savers,
             telemetry,
             native_presenter,

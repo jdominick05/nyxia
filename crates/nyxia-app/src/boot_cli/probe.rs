@@ -10,7 +10,7 @@ use crate::boot_summary::{
     BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, FssmShaderCompilationSummary,
     GpuRuntimeKind, HostResourcesSummary, PhaseTimersSummary, PipelineCacheSummary,
     ShaderCacheSummary, TimeToFirst3dSummary, TimeToFirst3dTracker, VkPipelineFeedbackSummary,
-    emit_wave67_telemetry_stderr, format_rebar_d3d12_stderr_line, render_boot_probe_stdout,
+    emit_rebar_telemetry_stderr, emit_wave67_telemetry_stderr, render_boot_probe_stdout,
     write_summary_json,
 };
 #[cfg(windows)]
@@ -1527,42 +1527,6 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             }
             Err(err)
         }
-    }
-}
-
-fn emit_rebar_telemetry_stderr(
-    rebar_allocator: Option<crate::boot_summary::RebarAllocatorSummary>,
-    rebar_d3d12: Option<crate::boot_summary::RebarD3d12Summary>,
-    shadow_slabs_by_origin: Option<crate::boot_summary::ShadowSlabsByOriginSummary>,
-    d3d12_trace_enabled: bool,
-) {
-    let rebar_enabled = rebar_allocator.is_some_and(|a| a.enabled);
-    let has_shadow_slabs = shadow_slabs_by_origin.is_some_and(|o| o.total_count() > 0);
-    if !(rebar_enabled || has_shadow_slabs || d3d12_trace_enabled) {
-        return;
-    }
-    if let Some(a) = rebar_allocator {
-        eprintln!(
-            "[nyxia-rebar] enabled={} budget_mib={} allocs={} bytes_mib={} peak_mib={} retires={} destroyed={} fallbacks(budget={},headroom={},va_ceiling={},small={},driver={})",
-            a.enabled,
-            a.budget_bytes >> 20,
-            a.allocs,
-            a.bytes_allocated >> 20,
-            a.peak_bytes >> 20,
-            a.retires,
-            a.destroyed,
-            a.fallbacks_budget,
-            a.fallbacks_headroom,
-            a.fallbacks_va_ceiling,
-            a.fallbacks_small,
-            a.fallbacks_driver,
-        );
-    }
-    if let Some(d) = rebar_d3d12 {
-        eprintln!("{}", format_rebar_d3d12_stderr_line(d));
-    }
-    if let Some(o) = shadow_slabs_by_origin {
-        eprintln!("{}", o.format_stderr_line());
     }
 }
 
