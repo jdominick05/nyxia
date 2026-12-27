@@ -162,7 +162,6 @@ impl RebarSlabTable {
     }
 
     /// Locate the live slab completely covering `[addr, addr + size)` in O(log N) time.
-    #[allow(dead_code)] // Wired into D3D12RuntimeContext in Slice 3 follow-up.
     #[must_use]
     pub fn lookup_by_guest_va(&self, addr: usize, size: usize) -> Option<RebarSlabInfo> {
         let end = addr.checked_add(size)?;
@@ -173,14 +172,14 @@ impl RebarSlabTable {
     }
 
     /// Number of currently live slabs in the table.
-    #[allow(dead_code)] // Wired into D3D12RuntimeContext in Slice 3 follow-up.
+    #[cfg(test)]
     #[must_use]
     pub fn len(&self) -> usize {
         self.slabs.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Whether the slab table contains no live slabs.
-    #[allow(dead_code)] // Wired into D3D12RuntimeContext in Slice 3 follow-up.
+    #[cfg(test)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -194,6 +193,18 @@ pub trait DeferredRetirementHook: Send + Sync {
     fn current_retire_epoch(&self) -> u64;
     /// Highest epoch known to have completed on the GPU.
     fn completed_epoch(&self) -> u64;
+    /// Attempt to transfer ownership of a retired buffer onto a live device's timeline reaper.
+    ///
+    /// Returns `true` when the hook accepted ownership (the caller must NOT push the buffer into
+    /// `pending_retires` or call `destroy_buffer` a second time).
+    fn try_retire_buffer(&self, _buffer_id: BufferId, _size: u64) -> bool {
+        false
+    }
+    /// When `true`, a `false` return from [`Self::try_retire_buffer`] falls back to
+    /// `flush_retired()` (`wait_idle()` + destroy) instead of epoch-polling `drain_completed()`.
+    fn flush_on_unaccepted_retire(&self) -> bool {
+        false
+    }
 }
 
 /// Snapshot of [`RebarGpuHeapAllocator`] counters.
@@ -331,7 +342,6 @@ impl RebarGpuHeapAllocator {
     }
 
     /// Attach an optional deferred timeline retirement hook (may be set once).
-    #[allow(dead_code)] // Wired into D3D12RuntimeContext in Slice 3 follow-up.
     pub fn set_retirement_hook(&self, hook: Arc<dyn DeferredRetirementHook>) -> bool {
         self.retirement_hook.set(hook).is_ok()
     }
@@ -343,14 +353,30 @@ impl RebarGpuHeapAllocator {
     }
 
     /// Shared live slab lookup table for downstream resource routing.
-    #[allow(dead_code)] // Wired into D3D12RuntimeContext in Slice 3 follow-up.
+    #[cfg(test)]
     #[must_use]
     pub fn slab_table(&self) -> &Arc<RebarSlabTable> {
         &self.slabs
     }
 
+    /// Build a [`nyxia_d3d12::RebarBackingResolver`] backed by this allocator's live slab table.
+    #[must_use]
+    pub fn backing_resolver(&self) -> nyxia_d3d12::RebarBackingResolver {
+        let slabs = Arc::clone(&self.slabs);
+        Arc::new(move |addr: usize, size: usize| {
+            slabs
+                .lookup_by_guest_va(addr, size)
+                .map(|info| nyxia_d3d12::RebarSlabBacking {
+                    buffer_id: info.buffer_id,
+                    base_va: info.base_va,
+                    size: info.size,
+                    gpu_bda: info.gpu_bda,
+                })
+        })
+    }
+
     /// Convenience lookup forwarding to [`RebarSlabTable::lookup_by_guest_va`].
-    #[allow(dead_code)] // Wired into D3D12RuntimeContext in Slice 3 follow-up.
+    #[cfg(test)]
     #[must_use]
     pub fn lookup_by_guest_va(&self, addr: usize, size: usize) -> Option<RebarSlabInfo> {
         self.slabs.lookup_by_guest_va(addr, size)
@@ -583,13 +609,40 @@ impl GuestGpuHeapAllocator for RebarGpuHeapAllocator {
     fn retire(&self, allocation: GpuHeapAllocation) {
         self.slabs.remove_by_base(allocation.base);
         self.stats.retires.fetch_add(1, Ordering::Relaxed);
+        let buffer_id = unpack_buffer_id(allocation.token);
+        let size_u64 = allocation.size as u64;
+        if let Some(hook) = self.retirement_hook.get() {
+            if hook.try_retire_buffer(buffer_id, size_u64) {
+                // Ownership transferred to the device's `DeferredBufferReaper`; do NOT push into
+                // `pending_retires` (avoids double-destroy). Release budget on handoff so live
+                // churn does not permanently exhaust `effective_budget_bytes`; `destroyed` stays
+                // strictly equal to direct `host.destroy_buffer` calls made by this allocator.
+                self.release_budget(size_u64);
+                return;
+            }
+            let entry = PendingRetire {
+                buffer_id,
+                size: size_u64,
+                retire_epoch: hook.current_retire_epoch(),
+            };
+            {
+                let mut guard = self
+                    .pending_retires
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.push(entry);
+            }
+            if hook.flush_on_unaccepted_retire() {
+                let _ = self.flush_retired();
+            } else {
+                let _ = self.drain_completed();
+            }
+            return;
+        }
         let entry = PendingRetire {
-            buffer_id: unpack_buffer_id(allocation.token),
-            size: allocation.size as u64,
-            retire_epoch: self
-                .retirement_hook
-                .get()
-                .map_or(0, |h| h.current_retire_epoch()),
+            buffer_id,
+            size: size_u64,
+            retire_epoch: 0,
         };
         {
             let mut guard = self
@@ -598,11 +651,7 @@ impl GuestGpuHeapAllocator for RebarGpuHeapAllocator {
                 .unwrap_or_else(|e| e.into_inner());
             guard.push(entry);
         }
-        if self.retirement_hook.get().is_some() {
-            let _ = self.drain_completed();
-        } else {
-            let _ = self.flush_retired();
-        }
+        let _ = self.flush_retired();
     }
 }
 
@@ -652,6 +701,8 @@ mod tests {
         fail_wait_idle: AtomicBool,
         on_wait_idle: Mutex<Option<WaitIdleHook>>,
         destroyed: Mutex<Vec<BufferId>>,
+        import_calls: AtomicU64,
+        wait_idle_calls: AtomicU64,
     }
 
     impl TestHost {
@@ -664,7 +715,17 @@ mod tests {
                 fail_wait_idle: AtomicBool::new(false),
                 on_wait_idle: Mutex::new(None),
                 destroyed: Mutex::new(Vec::new()),
+                import_calls: AtomicU64::new(0),
+                wait_idle_calls: AtomicU64::new(0),
             })
+        }
+
+        fn import_calls(&self) -> u64 {
+            self.import_calls.load(Ordering::Acquire)
+        }
+
+        fn wait_idle_calls(&self) -> u64 {
+            self.wait_idle_calls.load(Ordering::Acquire)
         }
 
         fn set_budget(&self, usage: Option<MemoryBudgetUsage>) {
@@ -702,6 +763,17 @@ mod tests {
         }
         fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
             *self.budget.lock().unwrap_or_else(|e| e.into_inner())
+        }
+        fn host_memory_import_alignment(&self) -> Option<u64> {
+            Some(ALLOCATION_GRANULARITY as u64)
+        }
+        unsafe fn import_host_buffer(
+            &self,
+            desc: &BufferDesc,
+            _host_ptr: usize,
+        ) -> GpuResult<BufferId> {
+            self.import_calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.create_buffer(desc)
         }
         fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
             self.inner.create_buffer(desc)
@@ -1001,6 +1073,7 @@ mod tests {
             self.inner.signal_fence(fence, value)
         }
         fn wait_idle(&self) -> GpuResult<()> {
+            self.wait_idle_calls.fetch_add(1, Ordering::AcqRel);
             let hook = self
                 .on_wait_idle
                 .lock()
@@ -1184,6 +1257,7 @@ mod tests {
         assert_eq!(alloc.stats().peak_bytes, 8 << 20);
 
         alloc.retire(b);
+        assert!(alloc.slab_table().is_empty());
         assert_eq!(alloc.stats().live_bytes, 0);
         assert_eq!(alloc.stats().destroyed, 2);
         assert_eq!(host.destroyed_count(), 2);
@@ -1335,5 +1409,334 @@ mod tests {
         assert_eq!(alloc.stats().destroyed, 3);
         assert_eq!(host.destroyed_ids(), vec![id1, id2, id3]);
         assert_eq!(alloc.stats().live_bytes, 0);
+    }
+
+    fn reserve_committed_below_40bit(
+        mem: &dyn nyxia_os::HostMemory,
+        size: usize,
+    ) -> nyxia_os::VirtualRegion {
+        for step in 1u64..=32 {
+            let hint = (0x40_0000_0000u64 + step * 0x01_0000_0000u64) as usize;
+            if let Ok(region) = mem.reserve_at(Some(hint), size, ALLOCATION_GRANULARITY) {
+                let end = region.base().saturating_add(region.size()) as u64;
+                if end <= GUEST_VA_LIMIT_40BIT
+                    && mem
+                        .commit(&region, 0, size, nyxia_os::MemoryProtection::ReadWrite)
+                        .is_ok()
+                {
+                    return region;
+                }
+                let _ = mem.free(region);
+            }
+        }
+        panic!("could not reserve a real committed region below 40-bit guest VA ceiling");
+    }
+
+    fn make_empty_test_vfs(
+        prefix: &str,
+    ) -> (
+        crate::runtime::context::TempDir,
+        Arc<dyn nyxia_vfs::TitleVfs>,
+    ) {
+        let tmp = crate::runtime::context::TempDir::new(prefix).unwrap();
+        let vfs: Arc<dyn nyxia_vfs::TitleVfs> =
+            Arc::new(nyxia_vfs::LooseDirVfs::open(tmp.path()).unwrap());
+        (tmp, vfs)
+    }
+
+    fn create_test_xbox_device_and_cmdlist(
+        d3d_ctx: &Arc<nyxia_d3d12::D3D12RuntimeContext>,
+    ) -> (
+        nyxia_d3d12::com::ComPtr<nyxia_d3d12::ID3D12Device>,
+        nyxia_d3d12::com::ComPtr<nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList>,
+    ) {
+        let _dg = d3d_ctx.enter();
+        let mut dev_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let device_iid = nyxia_d3d12::trace::guid_to_bytes(&nyxia_d3d12::com::IID_ID3D12DEVICE);
+        let hr = unsafe {
+            nyxia_d3d12::win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &device_iid,
+                &mut dev_ptr,
+            )
+        };
+        assert_eq!(hr, nyxia_d3d12::com::S_OK);
+        assert!(!dev_ptr.is_null());
+        let dev = unsafe {
+            nyxia_d3d12::com::ComPtr::<nyxia_d3d12::ID3D12Device>::from_raw_owned(dev_ptr.cast())
+        };
+
+        let mut alloc_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            ((*dev.vtbl).create_command_allocator)(
+                dev.as_void_ptr(),
+                nyxia_d3d12::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &nyxia_d3d12::com::IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            )
+        };
+        assert_eq!(hr, nyxia_d3d12::com::S_OK);
+        let cmd_alloc = unsafe {
+            nyxia_d3d12::com::ComPtr::<nyxia_d3d12::allocator::ID3D12CommandAllocator>::from_raw_owned(
+                alloc_ptr.cast(),
+            )
+        };
+
+        let mut list_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            ((*dev.vtbl).create_command_list)(
+                dev.as_void_ptr(),
+                0,
+                nyxia_d3d12::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                cmd_alloc.as_void_ptr(),
+                std::ptr::null_mut(),
+                &nyxia_d3d12::com::IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut list_ptr,
+            )
+        };
+        assert_eq!(hr, nyxia_d3d12::com::S_OK);
+        let cmd_list = unsafe {
+            nyxia_d3d12::com::ComPtr::<nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList>::from_raw_owned(
+                list_ptr.cast(),
+            )
+        };
+        (dev, cmd_list)
+    }
+
+    #[test]
+    fn e2e_rebar_wiring_direct_uma_shadow_bypass_and_timeline_retire() {
+        let slab_size = 2usize << 20;
+        let memory: Arc<dyn nyxia_os::HostMemory> = Arc::from(nyxia_os::default_memory());
+        let backing = reserve_committed_below_40bit(&*memory, slab_size);
+        let host = TestHost::new(64 << 20, backing.base() as u64);
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+
+        let (_vfs_tmp, vfs) = make_empty_test_vfs("rebar-e2e-direct");
+        let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+        let kernel = KernelContext::new(vfs, Arc::clone(&memory), clock);
+
+        let rebar_alloc = RebarGpuHeapAllocator::new(
+            Arc::clone(&host_dyn),
+            RebarConfig {
+                enabled: true,
+                budget_bytes: 16 << 20,
+                min_slab_bytes: 1 << 20,
+                min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+            },
+        )
+        .expect("rebar allocator created");
+        assert!(
+            kernel
+                .set_gpu_heap_allocator(Arc::clone(&rebar_alloc) as Arc<dyn GuestGpuHeapAllocator>)
+        );
+
+        let d3d_ctx = crate::runtime::build_d3d12_runtime_context(
+            Arc::clone(&host_dyn),
+            Arc::new(nyxia_d3d12::FrameSink::new()),
+            None,
+            &kernel,
+        );
+        crate::runtime::install_rebar_context_wiring(&d3d_ctx, &rebar_alloc);
+        assert!(d3d_ctx.rebar_resolver().is_some());
+        assert!(d3d_ctx.allocation_origin_query().is_some());
+
+        let (dev, cmd_list) = create_test_xbox_device_and_cmdlist(&d3d_ctx);
+
+        // Allocate through KernelContext::virtual_alloc_graphics -> RebarGpuHeapAllocator.
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_COMMIT: u32 = 0x1000;
+        const PAGE_READWRITE: u32 = 0x04;
+        let va = kernel
+            .virtual_alloc_graphics(0, slab_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            .expect("MEM_GRAPHICS slab allocated via ReBAR");
+        assert_eq!(va, backing.base());
+        assert_eq!(rebar_alloc.stats().allocs, 1);
+
+        let slab_info = rebar_alloc
+            .lookup_by_guest_va(va, 4096)
+            .expect("live slab present in table");
+
+        // Resolve via UmaAutoImporter -> direct ReBAR hit, zero host import!
+        let importer = cmd_list
+            .state
+            .uma_importer
+            .as_ref()
+            .expect("xbox cmdlist has UmaAutoImporter");
+        let (buf_id, _bda, _rem, is_uma, is_rebar) = importer
+            .resolve_or_auto_import_host_address_with_rebar_provenance((va + 0x1000) as u64, 256)
+            .expect("rebar direct UMA hit");
+        assert_eq!(buf_id, slab_info.buffer_id);
+        assert!(!is_uma);
+        assert!(is_rebar);
+        assert_eq!(host.import_calls(), 0);
+        assert!(dev.state.buffer_addrs.is_rebar_buffer(buf_id));
+        assert!(dev.state.rebar_telemetry_snapshot().rebar_uma_direct_hits >= 1);
+
+        // ShadowArena bypasses ReBAR-coherent slabs without creating shadow buffers.
+        let shadow_res = dev.state.shadow_arena.ensure_shadow(buf_id);
+        assert!(shadow_res.is_err());
+        assert_eq!(dev.state.shadow_slabs_by_origin_snapshot().total_count(), 0);
+        assert!(dev.state.rebar_telemetry_snapshot().rebar_shadow_bypasses >= 1);
+
+        // Release via MEM_RELEASE -> retires onto live DeviceState's DeferredBufferReaper without
+        // stalling on wait_idle() and without double-destroying the BufferId!
+        let wait_idle_before = host.wait_idle_calls();
+        const MEM_RELEASE: u32 = 0x8000;
+        assert!(kernel.virtual_free(va, 0, MEM_RELEASE));
+        assert_eq!(host.wait_idle_calls(), wait_idle_before);
+        assert!(!dev.state.buffer_addrs.is_rebar_buffer(buf_id));
+        assert!(rebar_alloc.lookup_by_guest_va(va, 64).is_none());
+        assert_eq!(rebar_alloc.stats().retires, 1);
+        assert_eq!(rebar_alloc.stats().live_bytes, 0);
+        assert_eq!(rebar_alloc.stats().destroyed, 0);
+
+        // Exactly one destroy across reaper + allocator drop + device drop.
+        let _ = dev.state.deferred_buffer_reaper.reap_completed(&*host_dyn);
+        let destroys_for_slab = host
+            .destroyed_ids()
+            .into_iter()
+            .filter(|&id| id == buf_id)
+            .count();
+        assert_eq!(destroys_for_slab, 1);
+
+        drop(cmd_list);
+        drop(dev);
+        drop(d3d_ctx);
+        drop(kernel);
+        drop(rebar_alloc);
+        let _ = memory.free(backing);
+    }
+
+    #[test]
+    fn e2e_rebar_disabled_still_populates_shadow_slabs_by_origin() {
+        let host = TestHost::new(64 << 20, 0x2000_0000);
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let (_vfs_tmp, vfs) = make_empty_test_vfs("rebar-e2e-disabled");
+        let memory: Arc<dyn nyxia_os::HostMemory> = Arc::from(nyxia_os::default_memory());
+        let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+        let kernel = KernelContext::new(vfs, Arc::clone(&memory), clock);
+
+        // NYXIA_REBAR_ALLOC=0: no RebarGpuHeapAllocator, no rebar_resolver, but
+        // allocation_origin_query IS wired unconditionally!
+        let d3d_ctx = crate::runtime::build_d3d12_runtime_context(
+            Arc::clone(&host_dyn),
+            Arc::new(nyxia_d3d12::FrameSink::new()),
+            None,
+            &kernel,
+        );
+        assert!(d3d_ctx.rebar_resolver().is_none());
+        assert!(d3d_ctx.allocation_origin_query().is_some());
+
+        let (dev, cmd_list) = create_test_xbox_device_and_cmdlist(&d3d_ctx);
+
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_COMMIT: u32 = 0x1000;
+        const PAGE_READWRITE: u32 = 0x04;
+        let va = kernel.virtual_alloc_with_origin(
+            0,
+            64 << 10,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+            nyxia_hle::VirtualAllocationOrigin::XMemVirtualAlloc,
+        );
+        assert_ne!(va, 0);
+
+        let importer = cmd_list
+            .state
+            .uma_importer
+            .as_ref()
+            .expect("xbox cmdlist has UmaAutoImporter");
+        let (buf_id, _bda, _rem, is_uma, is_rebar) = importer
+            .resolve_or_auto_import_host_address_with_rebar_provenance(va as u64, 256)
+            .expect("fallback UMA import succeeds");
+        assert!(is_uma);
+        assert!(!is_rebar);
+        assert_eq!(host.import_calls(), 1);
+
+        let entry = dev
+            .state
+            .shadow_arena
+            .ensure_shadow(buf_id)
+            .expect("shadow slab created")
+            .entry;
+        let origins = dev.state.shadow_slabs_by_origin_snapshot();
+        assert_eq!(origins.xmem_virtual_alloc.count, 1);
+        assert_eq!(origins.xmem_virtual_alloc.bytes, entry.total_bytes);
+        assert_eq!(origins.unknown.count, 0);
+
+        drop(cmd_list);
+        drop(dev);
+        drop(d3d_ctx);
+        drop(kernel);
+    }
+
+    #[test]
+    fn e2e_rebar_multiple_live_devices_evicts_all_and_destroys_once() {
+        let host = TestHost::new(64 << 20, 0x3000_0000);
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let (_vfs_tmp, vfs) = make_empty_test_vfs("rebar-e2e-multidev");
+        let memory: Arc<dyn nyxia_os::HostMemory> = Arc::from(nyxia_os::default_memory());
+        let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+        let kernel = KernelContext::new(vfs, memory, clock);
+
+        let rebar_alloc = RebarGpuHeapAllocator::new(
+            Arc::clone(&host_dyn),
+            RebarConfig {
+                enabled: true,
+                budget_bytes: 16 << 20,
+                min_slab_bytes: 1 << 20,
+                min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+            },
+        )
+        .unwrap();
+        let d3d_ctx = crate::runtime::build_d3d12_runtime_context(
+            Arc::clone(&host_dyn),
+            Arc::new(nyxia_d3d12::FrameSink::new()),
+            None,
+            &kernel,
+        );
+        crate::runtime::install_rebar_context_wiring(&d3d_ctx, &rebar_alloc);
+
+        let (dev1, _) = create_test_xbox_device_and_cmdlist(&d3d_ctx);
+        let (dev2, _) = create_test_xbox_device_and_cmdlist(&d3d_ctx);
+
+        let slab = rebar_alloc
+            .try_alloc(2 << 20, ALLOCATION_GRANULARITY)
+            .unwrap();
+        let buf_id = unpack_buffer_id(slab.token);
+        assert!(dev1.state.buffer_addrs.insert_rebar_slab(
+            slab.base as u64,
+            slab.size as u64,
+            buf_id,
+            slab.gpu_bda
+        ));
+        assert!(dev2.state.buffer_addrs.insert_rebar_slab(
+            slab.base as u64,
+            slab.size as u64,
+            buf_id,
+            slab.gpu_bda
+        ));
+
+        let wait_idle_before = host.wait_idle_calls();
+        rebar_alloc.retire(slab);
+        // Both devices evicted; falls back to wait_idle() and destroys exactly once.
+        assert!(!dev1.state.buffer_addrs.is_rebar_buffer(buf_id));
+        assert!(!dev2.state.buffer_addrs.is_rebar_buffer(buf_id));
+        assert_eq!(host.wait_idle_calls(), wait_idle_before + 1);
+        assert_eq!(
+            host.destroyed_ids()
+                .into_iter()
+                .filter(|&id| id == buf_id)
+                .count(),
+            1
+        );
+        assert_eq!(rebar_alloc.stats().destroyed, 1);
+        assert_eq!(rebar_alloc.stats().live_bytes, 0);
+
+        drop(dev1);
+        drop(dev2);
+        drop(d3d_ctx);
+        drop(rebar_alloc);
     }
 }

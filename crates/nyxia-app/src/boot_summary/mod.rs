@@ -46,8 +46,10 @@ pub(crate) use self::resources::{
 #[allow(unused_imports)]
 pub(crate) use self::telemetry::{
     BvhTelemetrySummary, BvhTraversalValidateSummary, BvhValidationSummary, PipelineCacheSummary,
-    RtTimestampPsoSummary, RtTimestampsSummary, ShaderCacheSummary, VkPipelineFeedbackSummary,
-    Wave67StderrTelemetry, emit_wave67_telemetry_stderr, format_wave67_telemetry_stderr_lines,
+    RebarAllocatorSummary, RebarD3d12Summary, RtTimestampPsoSummary, RtTimestampsSummary,
+    ShaderCacheSummary, ShadowOriginBucketSummary, ShadowSlabsByOriginSummary,
+    VkPipelineFeedbackSummary, Wave67StderrTelemetry, emit_wave67_telemetry_stderr,
+    format_rebar_d3d12_stderr_line, format_wave67_telemetry_stderr_lines,
 };
 #[allow(unused_imports)]
 pub(crate) use self::timeline::{

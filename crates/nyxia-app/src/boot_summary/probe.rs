@@ -15,7 +15,8 @@ use super::resources::{
 };
 use super::telemetry::{
     BvhTelemetrySummary, BvhTraversalValidateSummary, BvhValidationSummary, PipelineCacheSummary,
-    RtTimestampsSummary, ShaderCacheSummary, VkPipelineFeedbackSummary,
+    RebarAllocatorSummary, RebarD3d12Summary, RtTimestampsSummary, ShaderCacheSummary,
+    ShadowSlabsByOriginSummary, VkPipelineFeedbackSummary,
 };
 use super::timeline::{PhaseTimersSummary, TimeToFirst3dSummary};
 
@@ -153,6 +154,15 @@ pub(crate) struct BootProbeSummary {
     /// intervals (`--probe-summary-json` runs only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) frame_time_stats: Option<FrameTimeStatsSummary>,
+    /// ReBAR guest graphics slab allocator counters (`#1078`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rebar_allocator: Option<RebarAllocatorSummary>,
+    /// D3D12 ReBAR direct-aliasing and `ShadowArena` bypass counters (`#1078`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rebar_d3d12: Option<RebarD3d12Summary>,
+    /// `ShadowArena` slab creation counts and bytes grouped by guest allocation origin (`#1078`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shadow_slabs_by_origin: Option<ShadowSlabsByOriginSummary>,
 }
 
 impl BootProbeSummary {
@@ -209,6 +219,9 @@ impl BootProbeSummary {
             bvh_validation: None,
             bvh_traversal_validate: None,
             frame_time_stats: None,
+            rebar_allocator: None,
+            rebar_d3d12: None,
+            shadow_slabs_by_origin: None,
         }
     }
 }

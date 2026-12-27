@@ -713,6 +713,9 @@ fn boot_probe_summary_status_mapping_renders_all_terminal_states() {
         bvh_validation: None,
         bvh_traversal_validate: None,
         frame_time_stats: None,
+        rebar_allocator: None,
+        rebar_d3d12: None,
+        shadow_slabs_by_origin: None,
     };
 
     let init = build(

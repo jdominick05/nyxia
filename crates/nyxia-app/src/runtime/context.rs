@@ -12,10 +12,10 @@ use gantry_host_api::swapchain::PresentMode;
 use gantry_host_api::{GpuError, HostGpu};
 use nyxia_d3d12::{
     BackingAlias, BackingAliasResolver, D3D12RuntimeContext, EventSignalerCallback, FrameSink,
-    GuestAllocationOutcome, GuestLogicalExtent, GuestLogicalExtentQueryCallback,
-    GuestLogicalExtentSource, GuestMemoryPin, GuestMemoryPinner, GuestResourceAllocator,
-    GuestVirtualAllocation, NativeSwapchainPresenter, SessionHostGpu,
-    VirtualAllocationQueryCallback, XboxPageMappingOp, XboxPageMappingOutcome,
+    GuestAllocationOrigin, GuestAllocationOriginQueryCallback, GuestAllocationOutcome,
+    GuestLogicalExtent, GuestLogicalExtentQueryCallback, GuestLogicalExtentSource, GuestMemoryPin,
+    GuestMemoryPinner, GuestResourceAllocator, GuestVirtualAllocation, NativeSwapchainPresenter,
+    SessionHostGpu, VirtualAllocationQueryCallback, XboxPageMappingOp, XboxPageMappingOutcome,
     XboxVirtualMemoryMapper,
 };
 use nyxia_hle::kernel::{
@@ -23,7 +23,8 @@ use nyxia_hle::kernel::{
 };
 use nyxia_hle::{
     GuestLogicalExtentSource as HleGuestLogicalExtentSource, KernelContext,
-    XMemTitleHookAllocOutcome, xmem_alloc_through_title_hooks, xmem_free_guest,
+    VirtualAllocationOrigin as HleVirtualAllocationOrigin, XMemTitleHookAllocOutcome,
+    xmem_alloc_through_title_hooks, xmem_free_guest,
 };
 
 use crate::upscale::FrameCapMode;
@@ -203,9 +204,72 @@ pub(crate) fn kernel_backing_alias_resolver(kernel: &Arc<KernelContext>) -> Back
     )
 }
 
+/// Adapt `KernelContext`'s tracked guest virtual-allocation origin to the `nyxia-d3d12`
+/// `ShadowArena` origin-telemetry query callback.
+pub(crate) fn kernel_allocation_origin_query(
+    kernel: &Arc<KernelContext>,
+) -> GuestAllocationOriginQueryCallback {
+    let kernel = Arc::clone(kernel);
+    Arc::new(move |addr: usize| {
+        kernel
+            .query_virtual_allocation(addr)
+            .map(|info| match info.origin {
+                HleVirtualAllocationOrigin::XMemGraphics => GuestAllocationOrigin::XMemGraphics,
+                HleVirtualAllocationOrigin::XMemVirtualAlloc => {
+                    GuestAllocationOrigin::XMemVirtualAlloc
+                }
+                HleVirtualAllocationOrigin::VirtualAlloc => GuestAllocationOrigin::VirtualAlloc,
+                HleVirtualAllocationOrigin::XMemAllocDefault => {
+                    GuestAllocationOrigin::XMemAllocDefault
+                }
+                HleVirtualAllocationOrigin::MemPhysical => GuestAllocationOrigin::MemPhysical,
+            })
+    })
+}
+
+struct D3d12RebarRetirementHook {
+    d3d_ctx: Weak<D3D12RuntimeContext>,
+}
+
+impl super::rebar::DeferredRetirementHook for D3d12RebarRetirementHook {
+    fn current_retire_epoch(&self) -> u64 {
+        u64::MAX
+    }
+
+    fn completed_epoch(&self) -> u64 {
+        0
+    }
+
+    fn try_retire_buffer(&self, buffer_id: gantry_host_api::BufferId, size: u64) -> bool {
+        self.d3d_ctx
+            .upgrade()
+            .is_some_and(|ctx| ctx.retire_rebar_buffer_on_live_devices(buffer_id, size))
+    }
+
+    fn flush_on_unaccepted_retire(&self) -> bool {
+        true
+    }
+}
+
+/// Wire a live [`super::rebar::RebarGpuHeapAllocator`] into `d3d_ctx` (direct slab resolver) and
+/// attach `d3d_ctx`'s weak live-device timeline reaper hook onto `rebar_alloc`.
+///
+/// Must be called on the **final** `Arc<D3D12RuntimeContext>` (after all `with_*` builders) and
+/// before `d3d_ctx.enter()` / D3D12 device creation so the resolver snapshot and weak hook stay live.
+pub(crate) fn install_rebar_context_wiring(
+    d3d_ctx: &Arc<D3D12RuntimeContext>,
+    rebar_alloc: &Arc<super::rebar::RebarGpuHeapAllocator>,
+) {
+    d3d_ctx.set_rebar_resolver(Some(rebar_alloc.backing_resolver()));
+    let _ = rebar_alloc.set_retirement_hook(Arc::new(D3d12RebarRetirementHook {
+        d3d_ctx: Arc::downgrade(d3d_ctx),
+    }));
+}
+
 /// Build a D3D12 runtime context with the guest virtual-allocation query, the HLE-backed
 /// committed-resource guest allocator, the guest virtual-memory pinner, the Xbox
-/// virtual-memory page mapper, and the live backing-VA alias resolver installed.
+/// virtual-memory page mapper, the live backing-VA alias resolver, and the allocation-origin
+/// telemetry query installed.
 pub(crate) fn build_d3d12_runtime_context(
     host: Arc<dyn HostGpu>,
     frame_sink: Arc<FrameSink>,
@@ -219,6 +283,7 @@ pub(crate) fn build_d3d12_runtime_context(
         .with_guest_memory_pinner(kernel_guest_memory_pinner(kernel))
         .with_xbox_virtual_memory_mapper(kernel_xbox_virtual_memory_mapper(kernel))
         .with_backing_alias_resolver(kernel_backing_alias_resolver(kernel))
+        .with_allocation_origin_query(kernel_allocation_origin_query(kernel))
 }
 
 pub(super) struct TempDir(PathBuf);

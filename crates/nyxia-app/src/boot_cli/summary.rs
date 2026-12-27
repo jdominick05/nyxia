@@ -7,10 +7,11 @@ use crate::boot_summary::{
     BootFaultSummary, BootGpuMilestonesSummary, BootProbeStatus, BvhTelemetrySummary,
     BvhTraversalValidateSummary, BvhValidationSummary, DStorageSummary, ExecuteIndirectSummary,
     FssmShaderCompilationSummary, GpuRuntimeKind, HostResourcesSummary, PhaseTimersSummary,
-    PipelineCacheSummary, ResourceCounterSummary, ResourceMemoryProfileSummary,
-    RtTimestampsSummary, ShaderCacheSummary, TimeToFirst3dSummary, TimeToFirst3dTracker,
-    UploadFlushSummary, VkPipelineFeedbackSummary, Wave67StderrTelemetry, XboxExtSlotSummary,
-    dstorage_telemetry_delta, xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
+    PipelineCacheSummary, RebarAllocatorSummary, RebarD3d12Summary, ResourceCounterSummary,
+    ResourceMemoryProfileSummary, RtTimestampsSummary, ShaderCacheSummary,
+    ShadowSlabsByOriginSummary, TimeToFirst3dSummary, TimeToFirst3dTracker, UploadFlushSummary,
+    VkPipelineFeedbackSummary, Wave67StderrTelemetry, XboxExtSlotSummary, dstorage_telemetry_delta,
+    xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
 };
 use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver, UsageJournalSaver};
 use nyxia_d3d12::SessionHostGpu;
@@ -213,6 +214,9 @@ pub(super) struct Wave67ProbeOutcomes {
     pub(super) execute_indirect: ExecuteIndirectSummary,
     pub(super) xbox_cmdlist_ext_slots: Vec<XboxExtSlotSummary>,
     pub(super) dstorage: DStorageSummary,
+    pub(super) rebar_allocator: Option<RebarAllocatorSummary>,
+    pub(super) rebar_d3d12: Option<RebarD3d12Summary>,
+    pub(super) shadow_slabs_by_origin: Option<ShadowSlabsByOriginSummary>,
     pub(super) stderr: Wave67StderrTelemetry,
 }
 
@@ -888,6 +892,45 @@ impl FrameTimeStatsGuard<'_> {
 impl Drop for FrameTimeStatsGuard<'_> {
     fn drop(&mut self) {
         let _ = self.finalize();
+    }
+}
+
+pub(super) struct RebarTelemetryDeltaGuard<'a> {
+    pub(super) before: Option<nyxia_d3d12::trace::D3D12TelemetrySummary>,
+    pub(super) allocator: Option<Arc<crate::runtime::RebarGpuHeapAllocator>>,
+    pub(super) out_alloc: &'a mut Option<RebarAllocatorSummary>,
+    pub(super) out_d3d12: &'a mut Option<RebarD3d12Summary>,
+    pub(super) out_origins: &'a mut Option<ShadowSlabsByOriginSummary>,
+    pub(super) finalized: bool,
+}
+
+impl RebarTelemetryDeltaGuard<'_> {
+    pub(super) fn finalize(&mut self) {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(before) = self.before {
+                let after = nyxia_d3d12::trace::snapshot_global_d3d12_telemetry_summary();
+                let alloc_summary = match self.allocator.as_ref() {
+                    Some(alloc) => RebarAllocatorSummary::from_allocator(alloc),
+                    None => RebarAllocatorSummary::disabled(),
+                };
+                let d3d12_summary = RebarD3d12Summary::delta(after.rebar, before.rebar);
+                let origin_summary = ShadowSlabsByOriginSummary::from_snapshot(
+                    after
+                        .shadow_slabs_by_origin
+                        .saturating_sub(before.shadow_slabs_by_origin),
+                );
+                *self.out_alloc = Some(alloc_summary);
+                *self.out_d3d12 = Some(d3d12_summary);
+                *self.out_origins = Some(origin_summary);
+            }
+        }
+    }
+}
+
+impl Drop for RebarTelemetryDeltaGuard<'_> {
+    fn drop(&mut self) {
+        self.finalize();
     }
 }
 
