@@ -1246,6 +1246,29 @@ fn parse_diag_psb_uma_mode_fails_closed() {
 }
 
 #[test]
+fn parse_diag_shadow_loop3_enabled_defaults_true_and_parses_false_tokens() {
+    assert!(parse_diag_shadow_loop3_enabled(None));
+    assert!(parse_diag_shadow_loop3_enabled(Some("")));
+    assert!(parse_diag_shadow_loop3_enabled(Some("   ")));
+    assert!(parse_diag_shadow_loop3_enabled(Some("1")));
+    assert!(parse_diag_shadow_loop3_enabled(Some("true")));
+    assert!(parse_diag_shadow_loop3_enabled(Some("ON")));
+    assert!(parse_diag_shadow_loop3_enabled(Some("yes")));
+    assert!(!parse_diag_shadow_loop3_enabled(Some("0")));
+    assert!(!parse_diag_shadow_loop3_enabled(Some("false")));
+    assert!(!parse_diag_shadow_loop3_enabled(Some("  FALSE  ")));
+    assert!(!parse_diag_shadow_loop3_enabled(Some("off")));
+    assert!(!parse_diag_shadow_loop3_enabled(Some("OFF")));
+    assert!(!parse_diag_shadow_loop3_enabled(Some("no")));
+
+    let state = RtControlState::with_config(RtControlConfig::default());
+    state.set_diag_shadow_loop3_enabled(false);
+    assert!(!state.diag_shadow_loop3_enabled());
+    state.set_diag_shadow_loop3_enabled(true);
+    assert!(state.diag_shadow_loop3_enabled());
+}
+
+#[test]
 fn rt_timestamps_histogram_percentiles_are_accurate_and_monotonic() {
     use super::timestamps::{RtTimestampDispatchTag, RtTimestampsSnapshot};
 

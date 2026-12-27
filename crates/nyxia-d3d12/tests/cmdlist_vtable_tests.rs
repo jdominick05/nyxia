@@ -1765,6 +1765,8 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             diag_shadow_initial_fill_submits: 0,
             diag_shadow_initial_fill_us_total: 0,
             diag_shadow_initial_fill_us_max: 0,
+            diag_shadow_copy_src_shadow_hits: 0,
+            diag_shadow_copy_src_guest_fallbacks: 0,
             rt_stage_gated_dispatches_skipped: 0,
             pso_stream_rejects: 0,
             pso_stream_rejects_mesh_stage: 0,

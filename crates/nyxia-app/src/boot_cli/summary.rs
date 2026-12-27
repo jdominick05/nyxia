@@ -383,6 +383,8 @@ pub(crate) fn milestones_summary_from_snapshot(
         diag_shadow_initial_fill_submits: snapshot.diag_shadow_initial_fill_submits,
         diag_shadow_initial_fill_us_total: snapshot.diag_shadow_initial_fill_us_total,
         diag_shadow_initial_fill_us_max: snapshot.diag_shadow_initial_fill_us_max,
+        diag_shadow_copy_src_shadow_hits: snapshot.diag_shadow_copy_src_shadow_hits,
+        diag_shadow_copy_src_guest_fallbacks: snapshot.diag_shadow_copy_src_guest_fallbacks,
         rt_stage_gated_dispatches_skipped: snapshot.rt_stage_gated_dispatches_skipped,
         pso_stream_rejects: snapshot.pso_stream_rejects,
         pso_stream_rejects_mesh_stage: snapshot.pso_stream_rejects_mesh_stage,

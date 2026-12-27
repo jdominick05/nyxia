@@ -34,6 +34,11 @@ pub const RT_DIAG_VALIDATE_ENV: &str = "NYXIA_RT_DIAG_VALIDATE";
 /// unrecognized value fails closed to [`DiagPsbUmaMode::Off`].
 pub const DIAG_PSB_UMA_MODE_ENV: &str = "NYXIA_DIAG_PSB_UMA_MODE";
 
+/// Environment variable toggling Loop-3 indirect-VA task-buffer shadowing in `shadow_arena` mode
+/// (`#1062`). Default `true`; `"0"`, `"false"`, `"off"`, or `"no"` disables Loop 3 for A/B
+/// isolation.
+pub const DIAG_SHADOW_LOOP3_ENV: &str = "NYXIA_DIAG_SHADOW_LOOP3";
+
 /// Opt-in safe diagnostic execution mode for guarded mutating PSB bitcasts over UMA (`#1009`, `#1015`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -109,6 +114,30 @@ static ENV_DIAG_PSB_UMA_MODE: OnceLock<DiagPsbUmaMode> = OnceLock::new();
 pub fn env_diag_psb_uma_mode() -> DiagPsbUmaMode {
     *ENV_DIAG_PSB_UMA_MODE.get_or_init(|| {
         parse_diag_psb_uma_mode(std::env::var(DIAG_PSB_UMA_MODE_ENV).ok().as_deref())
+    })
+}
+
+/// Parse `NYXIA_DIAG_SHADOW_LOOP3`. Default is `true`; `"0"`, `"false"`, `"off"`, or `"no"`
+/// (case-insensitive) disables Loop-3 indirect-VA shadowing for A/B testing (`#1062`).
+#[must_use]
+pub fn parse_diag_shadow_loop3_enabled(raw: Option<&str>) -> bool {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !matches!(
+        s.to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+static ENV_DIAG_SHADOW_LOOP3: OnceLock<bool> = OnceLock::new();
+
+/// Process-cached `NYXIA_DIAG_SHADOW_LOOP3` flag (default `true`, `#1062`).
+#[inline]
+#[must_use]
+pub fn env_diag_shadow_loop3_enabled() -> bool {
+    *ENV_DIAG_SHADOW_LOOP3.get_or_init(|| {
+        parse_diag_shadow_loop3_enabled(std::env::var(DIAG_SHADOW_LOOP3_ENV).ok().as_deref())
     })
 }
 
@@ -503,6 +532,7 @@ pub struct RtControlState {
     bvh_telemetry_enabled: AtomicBool,
     diag_validate_enabled: AtomicBool,
     diag_psb_uma_mode: AtomicU8,
+    diag_shadow_loop3_enabled: AtomicBool,
     config: RwLock<Arc<RtControlConfig>>,
     bvh_validation: Mutex<super::bvh_validate::BvhValidationSnapshot>,
 }
@@ -528,6 +558,7 @@ impl RtControlState {
             bvh_telemetry_enabled: AtomicBool::new(cfg.bvh_telemetry_enabled),
             diag_validate_enabled: AtomicBool::new(cfg.diag_validate_enabled),
             diag_psb_uma_mode: AtomicU8::new(diag_mode as u8),
+            diag_shadow_loop3_enabled: AtomicBool::new(env_diag_shadow_loop3_enabled()),
             config: RwLock::new(cfg),
             bvh_validation: Mutex::new(super::bvh_validate::BvhValidationSnapshot::default()),
         }
@@ -544,6 +575,20 @@ impl RtControlState {
     #[must_use]
     pub fn diag_psb_uma_mode(&self) -> DiagPsbUmaMode {
         DiagPsbUmaMode::from_u8(self.diag_psb_uma_mode.load(Ordering::Acquire))
+    }
+
+    /// Override the opt-in Loop-3 indirect-VA shadowing toggle on this device/command-list state
+    /// without mutating process environment variables (`#1062`).
+    pub fn set_diag_shadow_loop3_enabled(&self, enabled: bool) {
+        self.diag_shadow_loop3_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Lock-free atomic read of whether Loop-3 indirect-VA shadowing is enabled (`#1062`).
+    #[inline]
+    #[must_use]
+    pub fn diag_shadow_loop3_enabled(&self) -> bool {
+        self.diag_shadow_loop3_enabled.load(Ordering::Acquire)
     }
 
     /// Override the opt-in BVH shadow-subrange validator toggle on this device/command-list state

@@ -52,6 +52,17 @@ pub const DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT: Duration = Duration::from_secs(5)
 /// memory stays O(1) bounded.
 pub const MAX_WRITTEN_INTERVALS: usize = 4096;
 
+/// Defensive cap on GPU-written base anchors retained per [`ShadowArenaEntry`] (`#1062`).
+///
+/// Anchors record slab offsets where an unclamped GPU write started. When a copy covers
+/// `[src_off, src_end)` containing an anchor `a` (`src_off <= a < src_end`), `[a, src_end)` is
+/// unioned into the shadow-read intervals so full GPU-built buffer copies (header + payload) read
+/// from `S_shadow` while disjoint CPU-written suballocations keep reading live guest memory.
+/// If the cap is reached, new distinct anchors beyond `MAX_WRITTEN_ANCHORS` are dropped so
+/// tracking memory stays O(1) bounded without widening intervals over unrelated CPU suballocations.
+/// Anchors live on [`ShadowArenaEntry`] and reset automatically on shadow refresh or eviction.
+pub const MAX_WRITTEN_ANCHORS: usize = 4096;
+
 /// One GPU-only (`MemoryClass::Device`) chunk backing part or all of a shadowed UMA slab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShadowChunk {
@@ -89,6 +100,10 @@ pub struct ShadowArenaEntry {
     /// refresh so copy `src` redirection never reads stale creation-time zeros for CPU-written
     /// suballocations sharing a coarse shadowed UMA slab.
     written_intervals: Mutex<Vec<(u64, u64)>>,
+    /// Sorted, deduplicated slab-offset base anchors where unclamped GPU writes started (`#1062`).
+    /// Capped at [`MAX_WRITTEN_ANCHORS`]; cleared automatically when this entry is refreshed or
+    /// evicted.
+    written_anchors: Mutex<Vec<u64>>,
 }
 
 /// Error returned when resolving a root descriptor against [`ShadowArenaOwner`].
@@ -226,11 +241,57 @@ impl ShadowArenaEntry {
         out
     }
 
+    /// Record `slab_offset` as a GPU-written base anchor on this shadow entry (`#1062`).
+    ///
+    /// Ignores offsets `>= self.total_bytes`. Keeps the list sorted, deduplicated, and bounded by
+    /// [`MAX_WRITTEN_ANCHORS`] (dropping new distinct anchors once full).
+    pub fn record_written_anchor(&self, slab_offset: u64) {
+        if slab_offset >= self.total_bytes {
+            return;
+        }
+        let mut anchors = self
+            .written_anchors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Err(pos) = anchors.binary_search(&slab_offset)
+            && anchors.len() < MAX_WRITTEN_ANCHORS
+        {
+            anchors.insert(pos, slab_offset);
+        }
+    }
+
+    /// Return the smallest recorded GPU-written base anchor `a` with `start <= a < end` (`#1062`).
+    #[must_use]
+    pub fn first_written_anchor_in(&self, start: u64, end: u64) -> Option<u64> {
+        if start >= end {
+            return None;
+        }
+        let anchors = self
+            .written_anchors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if anchors.is_empty() {
+            return None;
+        }
+        let idx = anchors.partition_point(|&a| a < start);
+        anchors.get(idx).copied().filter(|&a| a < end)
+    }
+
     /// Snapshot all currently recorded GPU-written intervals on this shadow entry.
     #[cfg(test)]
     #[must_use]
     pub fn written_intervals_snapshot(&self) -> Vec<(u64, u64)> {
         self.written_intervals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Snapshot all currently recorded GPU-written base anchors on this shadow entry.
+    #[cfg(test)]
+    #[must_use]
+    pub fn written_anchors_snapshot(&self) -> Vec<u64> {
+        self.written_anchors
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
@@ -840,6 +901,7 @@ impl ShadowArenaCore {
             chunks,
             total_bytes: eff_size,
             written_intervals: Mutex::new(Vec::new()),
+            written_anchors: Mutex::new(Vec::new()),
         });
 
         let mut to_retire: Vec<(BufferId, u64)> = Vec::new();
@@ -920,8 +982,11 @@ impl ShadowEvictTarget for ShadowArenaCore {
 pub struct ShadowAwareBufferCopyPlan {
     /// Contiguous host [`BufferCopy`] sub-spans covering `[0 .. len)` in order.
     pub copies: Vec<BufferCopy>,
-    /// `true` when `src_id` resolved to a live shadow entry.
+    /// `true` when at least one sub-span redirected `src` to a shadow chunk buffer.
     pub src_shadowed: bool,
+    /// `true` when `src_id` is a shadowed slab and at least one sub-span read from live guest
+    /// `src_id` (no overlapping `written_intervals` or `written_anchors`) (`#1062`).
+    pub src_guest_fallback: bool,
     /// `true` when `dst_id` resolved to a live shadow entry.
     pub dst_shadowed: bool,
 }
@@ -963,7 +1028,11 @@ pub(crate) fn emit_shadow_aware_buffer_copy(
         copy.src.size,
     )?;
     if !plan.src_shadowed && !plan.dst_shadowed {
-        return host.copy_buffer(cmd, &copy);
+        let res = host.copy_buffer(cmd, &copy);
+        if res.is_ok() && plan.src_guest_fallback && copy.src.size > 0 {
+            crate::trace::record_diag_shadow_copy_src_guest_fallback();
+        }
+        return res;
     }
     if plan.src_shadowed && copy.src.size > 0 {
         if host.features().global_barriers {
@@ -1002,6 +1071,14 @@ pub(crate) fn emit_shadow_aware_buffer_copy(
     }
     for sub in &plan.copies {
         host.copy_buffer(cmd, sub)?;
+    }
+    if copy.src.size > 0 {
+        if plan.src_shadowed {
+            crate::trace::record_diag_shadow_copy_src_shadow_hit();
+        }
+        if plan.src_guest_fallback {
+            crate::trace::record_diag_shadow_copy_src_guest_fallback();
+        }
     }
     if plan.dst_shadowed && copy.src.size > 0 {
         sa.record_gpu_written_range(copy.dst_buffer, copy.dst_offset, copy.src.size);
@@ -1133,6 +1210,33 @@ impl ShadowArenaOwner {
         entry.record_written_range(slab_offset, len);
     }
 
+    /// Record `slab_offset` as a GPU-written base anchor on the live shadow entry for `slab_id`
+    /// (`#1062`). No-op if `slab_id` is not currently shadowed or `slab_offset >= entry.total_bytes`.
+    pub fn record_gpu_written_anchor(&self, slab_id: BufferId, slab_offset: u64) {
+        if !self.has_any() {
+            return;
+        }
+        let Some(entry) = self.get(slab_id) else {
+            return;
+        };
+        entry.record_written_anchor(slab_offset);
+    }
+
+    /// Record `orig_host_addr - entry.slab_host_bda` as a GPU-written base anchor on the live
+    /// shadow entry for `slab_id` (`#1062`).
+    pub fn record_gpu_written_host_addr_anchor(&self, slab_id: BufferId, orig_host_addr: u64) {
+        if !self.has_any() {
+            return;
+        }
+        let Some(entry) = self.get(slab_id) else {
+            return;
+        };
+        let Some(slab_offset) = orig_host_addr.checked_sub(entry.slab_host_bda) else {
+            return;
+        };
+        entry.record_written_anchor(slab_offset);
+    }
+
     /// Plan one or more host [`BufferCopy`] operations for copying `len` bytes from
     /// `(src_id, src_off)` to `(dst_id, dst_off)`, splitting cleanly at source GPU-written
     /// interval boundaries and shadow chunk boundaries (`#1054`, `#1060`).
@@ -1161,6 +1265,7 @@ impl ShadowArenaOwner {
             return Ok(ShadowAwareBufferCopyPlan {
                 copies: vec![orig],
                 src_shadowed: false,
+                src_guest_fallback: false,
                 dst_shadowed: false,
             });
         }
@@ -1180,6 +1285,7 @@ impl ShadowArenaOwner {
             return Ok(ShadowAwareBufferCopyPlan {
                 copies: vec![orig],
                 src_shadowed: false,
+                src_guest_fallback: false,
                 dst_shadowed: false,
             });
         }
@@ -1195,14 +1301,29 @@ impl ShadowArenaOwner {
         {
             return Err(GpuError::OutOfRange);
         }
-        let src_written_overlaps = match src_shadow.as_deref() {
+        let mut src_written_overlaps = match src_shadow.as_deref() {
             Some(entry) => entry.overlapping_written_intervals(src_off, src_end),
             None => Vec::new(),
         };
+        // Union `[anchor, src_end)` for the earliest GPU-written base anchor inside
+        // `[src_off, src_end)` so full GPU-built buffer copies (header + payload) read from
+        // `S_shadow` while disjoint CPU-written suballocations keep reading live guest memory
+        // (`#1062`).
+        if let Some(entry) = src_shadow.as_deref()
+            && let Some(anchor) = entry.first_written_anchor_in(src_off, src_end)
+        {
+            let idx = src_written_overlaps.partition_point(|&(_, e)| e < anchor);
+            let merged_start = src_written_overlaps
+                .get(idx)
+                .map_or(anchor, |&(s, _)| s.min(anchor));
+            src_written_overlaps.truncate(idx);
+            src_written_overlaps.push((merged_start, src_end));
+        }
         if dst_shadow.is_none() && src_written_overlaps.is_empty() {
             return Ok(ShadowAwareBufferCopyPlan {
                 copies: vec![orig],
                 src_shadowed: false,
+                src_guest_fallback: src_shadow.is_some(),
                 dst_shadowed: false,
             });
         }
@@ -1210,6 +1331,7 @@ impl ShadowArenaOwner {
         let mut copied = 0u64;
         let mut overlap_idx = 0usize;
         let mut any_src_shadowed = false;
+        let mut any_src_guest_fallback = false;
         while copied < len {
             let rem = len - copied;
             let cur_src_off = src_off + copied;
@@ -1253,6 +1375,8 @@ impl ShadowArenaOwner {
             }
             if this_src_shadowed {
                 any_src_shadowed = true;
+            } else if src_shadow.is_some() {
+                any_src_guest_fallback = true;
             }
             copies.push(BufferCopy::new(
                 BufferRange::new(eff_src_id, eff_src_off, span),
@@ -1264,6 +1388,7 @@ impl ShadowArenaOwner {
         Ok(ShadowAwareBufferCopyPlan {
             copies,
             src_shadowed: any_src_shadowed,
+            src_guest_fallback: any_src_guest_fallback,
             dst_shadowed: dst_shadow.is_some(),
         })
     }

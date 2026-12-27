@@ -69,6 +69,11 @@ pub struct GpuExecutionMilestones {
     pub diag_shadow_initial_fill_us_total: AtomicU64,
     /// Largest single immediate shadow initial-fill submit+wait duration in microseconds (`#1046`).
     pub diag_shadow_initial_fill_us_max: AtomicU64,
+    /// Shadow-aware buffer copies whose `src` read at least one sub-span from `S_shadow` (`#1062`).
+    pub diag_shadow_copy_src_shadow_hits: AtomicU64,
+    /// Shadow-aware buffer copies from a shadowed `src` slab that read at least one sub-span from
+    /// live guest memory (`#1062`).
+    pub diag_shadow_copy_src_guest_fallbacks: AtomicU64,
     pub rt_stage_gated_dispatches_skipped: AtomicU64,
     pub pso_stream_rejects: AtomicU64,
     pub pso_stream_rejects_mesh_stage: AtomicU64,
@@ -132,6 +137,8 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub diag_shadow_initial_fill_submits: u64,
     pub diag_shadow_initial_fill_us_total: u64,
     pub diag_shadow_initial_fill_us_max: u64,
+    pub diag_shadow_copy_src_shadow_hits: u64,
+    pub diag_shadow_copy_src_guest_fallbacks: u64,
     pub rt_stage_gated_dispatches_skipped: u64,
     pub pso_stream_rejects: u64,
     pub pso_stream_rejects_mesh_stage: u64,
@@ -266,6 +273,12 @@ impl GpuExecutionMilestonesSnapshot {
             } else {
                 0
             },
+            diag_shadow_copy_src_shadow_hits: self
+                .diag_shadow_copy_src_shadow_hits
+                .saturating_sub(baseline.diag_shadow_copy_src_shadow_hits),
+            diag_shadow_copy_src_guest_fallbacks: self
+                .diag_shadow_copy_src_guest_fallbacks
+                .saturating_sub(baseline.diag_shadow_copy_src_guest_fallbacks),
             rt_stage_gated_dispatches_skipped: self
                 .rt_stage_gated_dispatches_skipped
                 .saturating_sub(baseline.rt_stage_gated_dispatches_skipped),
@@ -344,6 +357,8 @@ impl GpuExecutionMilestones {
             diag_shadow_initial_fill_submits: AtomicU64::new(0),
             diag_shadow_initial_fill_us_total: AtomicU64::new(0),
             diag_shadow_initial_fill_us_max: AtomicU64::new(0),
+            diag_shadow_copy_src_shadow_hits: AtomicU64::new(0),
+            diag_shadow_copy_src_guest_fallbacks: AtomicU64::new(0),
             rt_stage_gated_dispatches_skipped: AtomicU64::new(0),
             pso_stream_rejects: AtomicU64::new(0),
             pso_stream_rejects_mesh_stage: AtomicU64::new(0),
@@ -413,6 +428,12 @@ impl GpuExecutionMilestones {
                 .load(Ordering::Acquire),
             diag_shadow_initial_fill_us_max: self
                 .diag_shadow_initial_fill_us_max
+                .load(Ordering::Acquire),
+            diag_shadow_copy_src_shadow_hits: self
+                .diag_shadow_copy_src_shadow_hits
+                .load(Ordering::Acquire),
+            diag_shadow_copy_src_guest_fallbacks: self
+                .diag_shadow_copy_src_guest_fallbacks
                 .load(Ordering::Acquire),
             rt_stage_gated_dispatches_skipped: self
                 .rt_stage_gated_dispatches_skipped
@@ -484,6 +505,10 @@ impl GpuExecutionMilestones {
         self.diag_shadow_initial_fill_us_total
             .store(0, Ordering::Release);
         self.diag_shadow_initial_fill_us_max
+            .store(0, Ordering::Release);
+        self.diag_shadow_copy_src_shadow_hits
+            .store(0, Ordering::Release);
+        self.diag_shadow_copy_src_guest_fallbacks
             .store(0, Ordering::Release);
         self.rt_stage_gated_dispatches_skipped
             .store(0, Ordering::Release);
@@ -862,6 +887,20 @@ pub fn record_diag_shadow_initial_fill(elapsed_us: u64) {
     GPU_MILESTONES
         .diag_shadow_initial_fill_us_max
         .fetch_max(elapsed_us, Ordering::Relaxed);
+}
+
+/// Increment `diag_shadow_copy_src_shadow_hits` (`#1062`).
+pub fn record_diag_shadow_copy_src_shadow_hit() {
+    GPU_MILESTONES
+        .diag_shadow_copy_src_shadow_hits
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `diag_shadow_copy_src_guest_fallbacks` (`#1062`).
+pub fn record_diag_shadow_copy_src_guest_fallback() {
+    GPU_MILESTONES
+        .diag_shadow_copy_src_guest_fallbacks
+        .fetch_add(1, Ordering::Relaxed);
 }
 
 /// Increment `rt_stage_gated_dispatches_skipped`.
