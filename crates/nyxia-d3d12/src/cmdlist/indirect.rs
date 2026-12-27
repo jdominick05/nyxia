@@ -1136,6 +1136,8 @@ fn execute_multi_arg_cpu_expanded(
                         rec.compute_pso_mutating_va_translated,
                         &rec.compute_pso_mutating_root_const_va_pairs,
                         None,
+                        None,
+                        obj.state.rt_control.diag_shadow_loop3_enabled(),
                         &rec.compute_root,
                         obj.state.shadow_arena().map(Arc::as_ref),
                     ) {

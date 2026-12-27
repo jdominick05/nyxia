@@ -208,6 +208,13 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// Largest single immediate shadow initial-fill submit+wait duration in microseconds (`#1046`).
     #[serde(default)]
     pub(crate) diag_shadow_initial_fill_us_max: u64,
+    /// Shadow-aware buffer copies whose `src` read at least one sub-span from `S_shadow` (`#1062`).
+    #[serde(default)]
+    pub(crate) diag_shadow_copy_src_shadow_hits: u64,
+    /// Shadow-aware buffer copies from a shadowed `src` slab that read at least one sub-span from
+    /// live guest memory (`#1062`).
+    #[serde(default)]
+    pub(crate) diag_shadow_copy_src_guest_fallbacks: u64,
     /// Number of VA-translated compute dispatches cleanly skipped by `NYXIA_RT_STAGE` /
     /// `NYXIA_RT_ALLOW_PSO` / `NYXIA_RT_DENY_PSO`.
     #[serde(default)]

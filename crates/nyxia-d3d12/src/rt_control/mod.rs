@@ -22,11 +22,12 @@ pub use bvh_validate::{
     validate_bvh_subrange, validate_bvh_subrange_with_extent,
 };
 pub use config::{
-    DIAG_PSB_UMA_MODE_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV, RT_BVH_TELEMETRY_ENV, RT_DENY_PSO_ENV,
-    RT_DIAG_VALIDATE_ENV, RT_STAGE_ENV, RT_TIMESTAMPS_ENV, RtControlConfig, RtControlState,
-    RtGateDecision, RtGateSkipReason, RtPassKind, RtStage, digest_matches_hex_prefix,
-    env_diag_psb_uma_mode, env_rt_control_config, format_pso_hash_prefix,
-    observed_rt_bvh_traversal_dispatches, parse_diag_psb_uma_mode, parse_pso_hex_prefix_list,
+    DIAG_PSB_UMA_MODE_ENV, DIAG_SHADOW_LOOP3_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV,
+    RT_BVH_TELEMETRY_ENV, RT_DENY_PSO_ENV, RT_DIAG_VALIDATE_ENV, RT_STAGE_ENV, RT_TIMESTAMPS_ENV,
+    RtControlConfig, RtControlState, RtGateDecision, RtGateSkipReason, RtPassKind, RtStage,
+    digest_matches_hex_prefix, env_diag_psb_uma_mode, env_diag_shadow_loop3_enabled,
+    env_rt_control_config, format_pso_hash_prefix, observed_rt_bvh_traversal_dispatches,
+    parse_diag_psb_uma_mode, parse_diag_shadow_loop3_enabled, parse_pso_hex_prefix_list,
     parse_rt_bvh_telemetry_enabled, parse_rt_diag_validate_enabled, parse_rt_stage,
     parse_rt_timestamps_enabled, record_observed_rt_bvh_traversal_dispatch,
     reset_observed_rt_bvh_traversal_dispatches, rt_bvh_telemetry_env_enabled,
