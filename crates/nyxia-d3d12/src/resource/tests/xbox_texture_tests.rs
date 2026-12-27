@@ -1360,6 +1360,7 @@ struct FenceTrackState {
     fail_wait_fence: bool,
     on_fence_value: Option<Arc<dyn Fn(FenceId) + Send + Sync>>,
     on_wait_fence: Option<Arc<dyn Fn(FenceId, u64) + Send + Sync>>,
+    on_host_io: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 struct FenceTrackHost {
@@ -1378,6 +1379,13 @@ impl FenceTrackHost {
             state,
         )
     }
+
+    fn notify_io(&self, op: &str) {
+        let hook = self.state.lock().unwrap().on_host_io.clone();
+        if let Some(cb) = hook {
+            cb(op);
+        }
+    }
 }
 
 impl HostGpu for FenceTrackHost {
@@ -1391,11 +1399,13 @@ impl HostGpu for FenceTrackHost {
         self.inner.features()
     }
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.notify_io("create_buffer");
         let id = self.inner.create_buffer(desc)?;
         self.state.lock().unwrap().created_buffers.push(id);
         Ok(id)
     }
     fn destroy_buffer(&self, buffer: BufferId) {
+        self.notify_io("destroy_buffer");
         self.state.lock().unwrap().destroyed_buffers.push(buffer);
         self.inner.destroy_buffer(buffer);
     }
@@ -1406,9 +1416,11 @@ impl HostGpu for FenceTrackHost {
         self.inner.buffer_address(buffer)
     }
     fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        self.notify_io("map_buffer");
         self.inner.map_buffer(buffer, offset, size)
     }
     fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.notify_io("unmap_buffer");
         self.inner.unmap_buffer(range);
     }
     fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
@@ -1471,6 +1483,7 @@ impl HostGpu for FenceTrackHost {
         self.inner.destroy_compute_pipeline(pipeline);
     }
     fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.notify_io("create_command_list");
         self.inner.create_command_list(kind)
     }
     fn destroy_command_list(&self, list: CommandListId) {
@@ -1499,6 +1512,7 @@ impl HostGpu for FenceTrackHost {
         list: CommandListId,
         copy: &BufferTextureCopy,
     ) -> GpuResult<()> {
+        self.notify_io("copy_buffer_to_texture");
         self.inner.copy_buffer_to_texture(list, copy)
     }
     fn copy_texture_to_buffer(
@@ -1593,6 +1607,7 @@ impl HostGpu for FenceTrackHost {
         self.inner.dispatch(list, args)
     }
     fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+        self.notify_io("create_fence");
         let id = self.inner.create_fence(initial_value)?;
         self.state.lock().unwrap().created_fences.push(id);
         Ok(id)
@@ -1612,6 +1627,7 @@ impl HostGpu for FenceTrackHost {
         self.inner.fence_value(fence)
     }
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        self.notify_io("submit");
         self.inner.submit(desc)
     }
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
@@ -4861,4 +4877,366 @@ fn pending_staging_preserves_monotonic_ticket_order_and_exact_bytes_across_parti
     assert!(reaper.drain_and_destroy(host.as_ref()));
     assert_eq!(reaper.pending_staging_count(), 0);
     assert_eq!(reaper.pending_staging_bytes(), 0);
+}
+
+#[test]
+fn xbox_texture_guest_backing_pins_across_detile_and_drops_before_host_staging() {
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner};
+    use crate::resource::gfx10_swizzle::{
+        DetileParams2d, Gfx10SwizzleMode, swizzle_subresource_2d,
+    };
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_D, DXGI_FORMAT_R8G8B8A8_UNORM};
+    use std::sync::atomic::AtomicUsize;
+
+    struct TrackedPin {
+        active: Arc<AtomicUsize>,
+    }
+    impl Drop for TrackedPin {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    impl GuestMemoryPin for TrackedPin {}
+
+    struct TrackingPinner {
+        active: Arc<AtomicUsize>,
+        pin_calls: AtomicUsize,
+        pinned_ranges: Mutex<Vec<(usize, usize)>>,
+    }
+    impl TrackingPinner {
+        fn new() -> Self {
+            Self {
+                active: Arc::new(AtomicUsize::new(0)),
+                pin_calls: AtomicUsize::new(0),
+                pinned_ranges: Mutex::new(Vec::new()),
+            }
+        }
+    }
+    impl GuestMemoryPinner for TrackingPinner {
+        fn pin_readable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.pin_calls.fetch_add(1, Ordering::AcqRel);
+            self.active.fetch_add(1, Ordering::AcqRel);
+            self.pinned_ranges.lock().unwrap().push((addr, size));
+            Some(Box::new(TrackedPin {
+                active: Arc::clone(&self.active),
+            }))
+        }
+    }
+
+    let pinner = Arc::new(TrackingPinner::new());
+    let (track_host, track_state) = FenceTrackHost::new();
+    let host_io_calls = Arc::new(AtomicUsize::new(0));
+    {
+        let active = Arc::clone(&pinner.active);
+        let calls = Arc::clone(&host_io_calls);
+        track_state.lock().unwrap().on_host_io = Some(Arc::new(move |op| {
+            calls.fetch_add(1, Ordering::AcqRel);
+            assert_eq!(
+                active.load(Ordering::Acquire),
+                0,
+                "GuestMemoryPin MUST be dropped before host staging call `{op}`!"
+            );
+        }));
+    }
+    let host: Arc<dyn HostGpu> = track_host;
+
+    let rd = make_tex_desc(
+        16,
+        16,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_D,
+    );
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    assert!(layout.is_tiled());
+    let sub = layout.subresources[0];
+    let linear_src = vec![0x7Au8; sub.logical_size];
+    let mut guest = vec![0u8; layout.total_size];
+    swizzle_subresource_2d(
+        DetileParams2d {
+            mode: Gfx10SwizzleMode::Sw64KBD,
+            elem_bytes: layout.block_bytes,
+            width_el: sub.row_bytes / layout.block_bytes,
+            height_el: sub.rows,
+            padded_width_el: sub.padded_width,
+            base_offset: sub.offset,
+            tail_coord_x: sub.mip_tail_coord_x,
+            tail_coord_y: sub.mip_tail_coord_y,
+        },
+        &linear_src,
+        &mut guest,
+    );
+    let tex_id = host
+        .create_texture(&TextureDesc::texture_2d(
+            16,
+            16,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+
+    let backing = Arc::new(
+        XboxTextureGuestBacking::new(
+            guest.as_ptr() as usize,
+            layout,
+            readable_query_for(guest.as_ptr() as usize, guest.len()),
+            rd.format,
+            Format::R8G8B8A8Unorm,
+            tex_id,
+            GpuResourceState::Common,
+        )
+        .with_memory_pinner(Some(Arc::clone(&pinner) as Arc<dyn GuestMemoryPinner>)),
+    );
+
+    // 1. `upload_initial_or_mark_pending`: pins across scan + detile, drops pin before staging!
+    assert_eq!(
+        backing.upload_initial_or_mark_pending(&host, true, true),
+        sub.logical_size as u64
+    );
+    assert_eq!(pinner.active.load(Ordering::Acquire), 0);
+    let pins_after_init = pinner.pin_calls.load(Ordering::Acquire);
+    assert!(pins_after_init >= 1);
+    assert!(backing.detile_count() >= 1);
+    assert!(host_io_calls.load(Ordering::Acquire) > 0);
+
+    // 2. `upload_subresources`: pins across detile, drops pin before staging!
+    assert_eq!(
+        backing.upload_subresources(&host, &[0]).unwrap(),
+        sub.logical_size as u64
+    );
+    assert_eq!(pinner.active.load(Ordering::Acquire), 0);
+    let pins_after_upload = pinner.pin_calls.load(Ordering::Acquire);
+    assert!(pins_after_upload > pins_after_init);
+
+    // 3. `upload_dirty_subresources`: pins across baseline scan + detile, drops pin before staging!
+    backing.ever_mapped.store(true, Ordering::Release);
+    guest[0] ^= 0xFF;
+    assert_eq!(
+        backing.upload_dirty_subresources(&host).unwrap(),
+        sub.logical_size as u64
+    );
+    assert_eq!(pinner.active.load(Ordering::Acquire), 0);
+    let pins_after_dirty = pinner.pin_calls.load(Ordering::Acquire);
+    assert!(pins_after_dirty > pins_after_upload);
+
+    // 4. `prepare_dirty_upload`: pins across scan + detile, drops pin before returning!
+    guest[0] ^= 0x55;
+    let prepared = backing
+        .prepare_dirty_upload(&host, false, None)
+        .unwrap()
+        .expect("prepared dirty upload");
+    assert_eq!(pinner.active.load(Ordering::Acquire), 0);
+    assert!(pinner.pin_calls.load(Ordering::Acquire) > pins_after_dirty);
+    assert_eq!(prepared.backing.tex_id, tex_id);
+
+    assert!(backing.destroy_host_resources(host.as_ref()));
+}
+
+#[test]
+fn xbox_texture_guest_backing_unpinnable_mem_reserve_fails_closed() {
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner};
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_D, DXGI_FORMAT_R8G8B8A8_UNORM};
+    use std::sync::atomic::AtomicUsize;
+
+    struct DenyPinner {
+        calls: AtomicUsize,
+    }
+    impl GuestMemoryPinner for DenyPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            None
+        }
+    }
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let rd = make_tex_desc(
+        16,
+        16,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_D,
+    );
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let tex_id = host
+        .create_texture(&TextureDesc::texture_2d(
+            16,
+            16,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+
+    // Unmapped sentinel address whose query falsely reports committed+readable: any dereference
+    // would immediately fault if `pin_readable == None` did not fail closed!
+    let sentinel_addr: usize = 0x0000_0000_DEAD_0000;
+    let pinner = Arc::new(DenyPinner {
+        calls: AtomicUsize::new(0),
+    });
+    let backing = Arc::new(
+        XboxTextureGuestBacking::new(
+            sentinel_addr,
+            layout.clone(),
+            readable_query_for(sentinel_addr, layout.total_size),
+            rd.format,
+            Format::R8G8B8A8Unorm,
+            tex_id,
+            GpuResourceState::Common,
+        )
+        .with_memory_pinner(Some(Arc::clone(&pinner) as Arc<dyn GuestMemoryPinner>)),
+    );
+
+    assert_eq!(backing.upload_initial_or_mark_pending(&host, true, true), 0);
+    assert!(backing.has_pending_unpopulated());
+    assert_eq!(backing.upload_subresources(&host, &[0]).unwrap(), 0);
+    assert_eq!(backing.upload_dirty_subresources(&host).unwrap(), 0);
+    assert_eq!(backing.upload_pending_subresources(&host).unwrap(), 0);
+    assert!(
+        backing
+            .prepare_dirty_upload(&host, false, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        backing
+            .prepare_pending_upload(&host, false, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(backing.detile_count(), 0);
+    assert!(pinner.calls.load(Ordering::Acquire) >= 6);
+    assert!(backing.destroy_host_resources(host.as_ref()));
+}
+
+#[test]
+fn xbox_texture_guest_backing_post_pin_readability_shrink_clamps_safely() {
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_D, DXGI_FORMAT_R8G8B8A8_UNORM};
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountPin(Arc<AtomicUsize>);
+    impl Drop for CountPin {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    impl GuestMemoryPin for CountPin {}
+
+    struct ShrinkingPinner {
+        active: Arc<AtomicUsize>,
+        readable_bytes: Arc<AtomicUsize>,
+        shrink_to: usize,
+    }
+    impl GuestMemoryPinner for ShrinkingPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.active.fetch_add(1, Ordering::AcqRel);
+            // Simulate concurrent shrink occurring right before pin stabilization!
+            self.readable_bytes.store(self.shrink_to, Ordering::Release);
+            Some(Box::new(CountPin(Arc::clone(&self.active))))
+        }
+    }
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let rd = make_tex_desc(
+        16,
+        16,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_D,
+    );
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let full_len = layout.total_size;
+    let half_len = full_len / 2;
+    assert!(half_len > 0);
+    let guest = vec![0x22u8; full_len];
+    let base = guest.as_ptr() as usize;
+    let tex_id = host
+        .create_texture(&TextureDesc::texture_2d(
+            16,
+            16,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+
+    // Case 1: Readability shrinks from `full_len` -> `half_len` under pin: clamps to `half_len`.
+    let readable_bytes = Arc::new(AtomicUsize::new(full_len));
+    let rb_q = Arc::clone(&readable_bytes);
+    let dynamic_query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+        let cur = rb_q.load(Ordering::Acquire);
+        if cur == 0 || addr < base || addr >= base + cur {
+            return None;
+        }
+        Some(GuestVirtualAllocation {
+            allocation_base: base,
+            allocation_size: cur,
+            region_base: base,
+            region_size: cur,
+            committed: true,
+            protection: 0x04,
+            is_physical: false,
+        })
+    });
+    let active = Arc::new(AtomicUsize::new(0));
+    let pinner = Arc::new(ShrinkingPinner {
+        active: Arc::clone(&active),
+        readable_bytes: Arc::clone(&readable_bytes),
+        shrink_to: half_len,
+    });
+    let backing = XboxTextureGuestBacking::new(
+        base,
+        layout.clone(),
+        Arc::clone(&dynamic_query),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        tex_id,
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(pinner));
+
+    let (verified_len, pin) = backing
+        .pin_readable_guest_len()
+        .expect("should clamp to half_len");
+    assert_eq!(verified_len, half_len);
+    assert_eq!(active.load(Ordering::Acquire), 1);
+    drop(pin);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    // Case 2: Readability shrinks to `0` under pin: returns `None` and drops pin immediately!
+    readable_bytes.store(full_len, Ordering::Release);
+    let pinner_zero = Arc::new(ShrinkingPinner {
+        active: Arc::clone(&active),
+        readable_bytes: Arc::clone(&readable_bytes),
+        shrink_to: 0,
+    });
+    let backing_zero = XboxTextureGuestBacking::new(
+        base,
+        layout,
+        dynamic_query,
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        tex_id,
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(pinner_zero));
+    assert!(backing_zero.pin_readable_guest_len().is_none());
+    assert_eq!(
+        active.load(Ordering::Acquire),
+        0,
+        "pin MUST be dropped immediately when post-pin readability shrinks to 0"
+    );
 }

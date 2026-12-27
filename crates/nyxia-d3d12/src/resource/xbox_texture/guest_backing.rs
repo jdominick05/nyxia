@@ -26,7 +26,7 @@ use super::super::{
 use super::batch::{PreparedTextureUpload, SubresourceStagingPlan};
 use super::layout::{XboxTextureLayout, has_any_nonzero_byte, lcm_u64};
 use super::staging::XboxTextureStagingReaper;
-use crate::exports::VirtualAllocationQueryCallback;
+use crate::exports::{GuestMemoryPin, GuestMemoryPinner, VirtualAllocationQueryCallback};
 use crate::types::{
     D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, DXGI_FORMAT,
     DXGI_FORMAT_B4G4R4A4_UNORM, dxgi_format_block_info, unpack_b4g4r4a4_to_b8g8r8a8,
@@ -99,6 +99,7 @@ pub(crate) struct XboxTextureGuestBacking {
     pub(crate) base_addr: usize,
     pub(crate) layout: XboxTextureLayout,
     pub(crate) query: VirtualAllocationQueryCallback,
+    pub(crate) memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
     pub(crate) guest_dxgi_format: DXGI_FORMAT,
     pub(crate) host_format: Format,
     pub(crate) tex_id: TextureId,
@@ -156,6 +157,7 @@ impl XboxTextureGuestBacking {
             base_addr,
             layout,
             query,
+            memory_pinner: None,
             guest_dxgi_format,
             host_format,
             tex_id,
@@ -173,6 +175,17 @@ impl XboxTextureGuestBacking {
             reaper,
             upload_state: Mutex::new(XboxTextureUploadState::default()),
         }
+    }
+
+    /// Attach a [`GuestMemoryPinner`] that pins `[base_addr .. base_addr + readable_len)` across
+    /// every guest-RAM scan, baseline comparison, snapshot capture, and detile pass (`#1070`).
+    #[must_use]
+    pub(crate) fn with_memory_pinner(
+        mut self,
+        memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    ) -> Self {
+        self.memory_pinner = memory_pinner;
+        self
     }
 
     /// Attach the owning [`super::super::UploadTracker`]'s dormant-reactivation flag.
@@ -387,7 +400,7 @@ impl XboxTextureGuestBacking {
     /// trailing tile-alignment padding past an allocation boundary never drops valid data or
     /// causes out-of-bounds reads.
     pub(crate) fn readable_guest_len(&self) -> usize {
-        if self.layout.total_size == 0 {
+        if self.base_addr == 0 || self.layout.total_size == 0 {
             return 0;
         }
         if self.layout.is_tiled() {
@@ -404,6 +417,33 @@ impl XboxTextureGuestBacking {
             self.layout.total_size
         } else {
             0
+        }
+    }
+
+    /// Pin `[self.base_addr .. self.base_addr + initial_len)` via `self.memory_pinner` (when
+    /// wired) and re-verify [`Self::readable_guest_len`] strictly under the active pin (`#1070`).
+    ///
+    /// Fails closed cleanly (`None`) if `initial_len == 0`, `pin_readable` returns `None` (e.g.
+    /// uncommitted `MEM_RESERVE` page), or post-pin readability shrinks to `0`. Callers MUST hold
+    /// the returned pin strictly across guest-RAM reads/detiles and drop it BEFORE any host
+    /// Vulkan staging/submission calls.
+    pub(crate) fn pin_readable_guest_len(
+        &self,
+    ) -> Option<(usize, Option<Box<dyn GuestMemoryPin>>)> {
+        let initial_len = self.readable_guest_len();
+        if initial_len == 0 {
+            return None;
+        }
+        if let Some(pinner) = self.memory_pinner.as_ref() {
+            let pin = pinner.pin_readable(self.base_addr, initial_len)?;
+            let verified_len = self.readable_guest_len().min(initial_len);
+            if verified_len == 0 {
+                drop(pin);
+                return None;
+            }
+            Some((verified_len, Some(pin)))
+        } else {
+            Some((initial_len, None))
         }
     }
 
@@ -641,15 +681,16 @@ impl XboxTextureGuestBacking {
             if !allow_initial_upload {
                 return 0;
             }
-            let readable_len = self.readable_guest_len();
-            if readable_len == 0 {
+            let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
                 return 0;
-            }
-            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
-            // committed, readable, and bounded by `isize::MAX`.
+            };
+            // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)`
+            // is committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
             let guest_bytes =
                 unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
-            if has_any_nonzero_byte(guest_bytes) {
+            let has_nonzero = has_any_nonzero_byte(guest_bytes);
+            drop(pin);
+            if has_nonzero {
                 let all_subs: Vec<usize> = (0..sub_count).collect();
                 return self.upload_subresources(host, &all_subs).unwrap_or(0);
             }
@@ -659,17 +700,16 @@ impl XboxTextureGuestBacking {
         if !allow_initial_upload {
             return 0;
         }
-        let readable_len = self.readable_guest_len();
-        if readable_len == 0 {
+        let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
             if track_pending_if_zero && sub_count > 0 {
                 let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
                 st.pending_unpopulated = (0..sub_count).collect();
                 self.has_pending.store(true, Ordering::Release);
             }
             return 0;
-        }
-        // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
-        // committed, readable, and bounded by `isize::MAX`.
+        };
+        // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+        // committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
         let guest_bytes =
             unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
         let mut nonzero = Vec::new();
@@ -681,6 +721,15 @@ impl XboxTextureGuestBacking {
                 zero.push(idx);
             }
         }
+        // Capture & detile non-zero snapshots strictly under `pin`, then drop `pin` BEFORE
+        // acquiring `upload_state` or performing any host Vulkan staging calls.
+        let capture_raw = self.needs_tiled_raw_baseline();
+        let snapshots: Vec<PreparedSubresourceSnapshot> = nonzero
+            .iter()
+            .map(|&idx| self.capture_subresource_snapshot(guest_bytes, idx, capture_raw))
+            .collect();
+        drop(pin);
+
         if track_pending_if_zero && !zero.is_empty() {
             let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
             st.pending_unpopulated = zero;
@@ -690,7 +739,8 @@ impl XboxTextureGuestBacking {
         if nonzero.is_empty() {
             0
         } else {
-            self.upload_subresources(host, &nonzero).unwrap_or(0)
+            self.upload_subresources_with_snapshots(host, &nonzero, Some(snapshots))
+                .unwrap_or(0)
         }
     }
 
@@ -1086,19 +1136,44 @@ impl XboxTextureGuestBacking {
         valid_subs.sort_unstable();
         valid_subs.dedup();
 
-        let readable_len = if pre_snapped.is_some() {
-            self.layout.total_size
-        } else {
-            let len = self.readable_guest_len();
-            if len == 0 {
-                return Ok(0);
-            }
-            len
-        };
         let is_tiled = self.layout.is_tiled();
         let (plans, staging_total, _dst_offset_align, unpack_b4g4r4a4) =
             self.compute_staging_plans(&valid_subs)?;
         if staging_total == 0 {
+            return Ok(0);
+        }
+
+        let in_place_linear = pre_snapped.is_none() && !is_tiled && !unpack_b4g4r4a4;
+        let mut snapshots: Vec<PreparedSubresourceSnapshot> = Vec::new();
+
+        // For non-in-place paths without pre-captured snapshots, capture & detile under a guest
+        // pin strictly BEFORE locking `upload_state` or issuing any host Vulkan staging calls.
+        if !in_place_linear {
+            if let Some(provided) = pre_snapped {
+                snapshots = provided;
+                snapshots.sort_unstable_by_key(|snap| snap.sub_idx);
+            } else {
+                let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
+                    return Ok(0);
+                };
+                // SAFETY: `pin_readable_guest_len` verified
+                // `[base_addr .. base_addr + readable_len)` is committed, readable, bounded by
+                // `isize::MAX`, and pinned (when wired) for `pin`.
+                let guest_bytes = unsafe {
+                    std::slice::from_raw_parts(self.base_addr as *const u8, readable_len)
+                };
+                let capture_raw = self.needs_tiled_raw_baseline();
+                snapshots.reserve(plans.len());
+                for plan in &plans {
+                    snapshots.push(self.capture_subresource_snapshot(
+                        guest_bytes,
+                        plan.sub_idx,
+                        capture_raw,
+                    ));
+                }
+                drop(pin);
+            }
+        } else if self.readable_guest_len() == 0 {
             return Ok(0);
         }
 
@@ -1114,14 +1189,24 @@ impl XboxTextureGuestBacking {
             .reaper
             .acquire_staging_buffer(host.as_ref(), staging_total)?;
 
-        let in_place_linear = pre_snapped.is_none() && !is_tiled && !unpack_b4g4r4a4;
-        let mut snapshots: Vec<PreparedSubresourceSnapshot> = Vec::new();
         if in_place_linear {
-            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
-            // committed, readable, and bounded by `isize::MAX`.
+            // Acquire guest-RAM pin ONLY for the `memcpy(guest -> st.last_flushed)` after staging
+            // buffer acquisition (preserving prior `last_flushed` on `create_buffer` failure) and
+            // drop `pin` STRICTLY BEFORE `map_buffer` / `unmap_buffer` / `submit_staging` (`#1070`).
+            let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
+                host.destroy_buffer(staging_id);
+                return Ok(0);
+            };
+            let snap_len = self.layout.total_size;
+            if readable_len < snap_len {
+                drop(pin);
+                host.destroy_buffer(staging_id);
+                return Ok(0);
+            }
+            // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)`
+            // is committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
             let guest_bytes =
                 unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
-            let snap_len = self.layout.total_size;
             let prev = st.last_flushed.get_or_insert_with(|| vec![0u8; snap_len]);
             if prev.len() != snap_len {
                 *prev = vec![0u8; snap_len];
@@ -1131,23 +1216,7 @@ impl XboxTextureGuestBacking {
                 let range = sub.offset..sub.offset + sub.size;
                 prev[range.clone()].copy_from_slice(&guest_bytes[range]);
             }
-        } else if let Some(provided) = pre_snapped {
-            snapshots = provided;
-            snapshots.sort_unstable_by_key(|snap| snap.sub_idx);
-        } else {
-            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
-            // committed, readable, and bounded by `isize::MAX`.
-            let guest_bytes =
-                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
-            let capture_raw = self.needs_tiled_raw_baseline();
-            snapshots.reserve(plans.len());
-            for plan in &plans {
-                snapshots.push(self.capture_subresource_snapshot(
-                    guest_bytes,
-                    plan.sub_idx,
-                    capture_raw,
-                ));
-            }
+            drop(pin);
         }
 
         let write_res = host
@@ -1331,52 +1400,68 @@ impl XboxTextureGuestBacking {
         if !self.has_pending.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let readable_len = self.readable_guest_len();
-        if readable_len == 0 {
+        let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
             return Ok(None);
-        }
-        let newly_populated: Vec<usize> = {
+        };
+        // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+        // committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
+        let guest_bytes =
+            unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+        let mut newly_populated: Vec<usize> = {
             let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
             if self.destroyed.load(Ordering::Acquire) || st.pending_unpopulated.is_empty() {
                 self.has_pending.store(false, Ordering::Release);
+                drop(pin);
                 return Ok(None);
             }
-            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
-            // committed, readable, and bounded by `isize::MAX`.
-            let guest_bytes =
-                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
             st.pending_unpopulated
                 .iter()
                 .copied()
-                .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
+                .filter(|&idx| {
+                    idx < self.layout.subresources.len()
+                        && self.subresource_has_nonzero(guest_bytes, idx)
+                })
                 .collect()
         };
         if newly_populated.is_empty() {
+            drop(pin);
             self.record_clean_scan();
             return Ok(None);
         }
-        self.prepare_upload_from_subs(host, &newly_populated, None, inline_trace, owner_resource)
+        newly_populated.sort_unstable();
+        newly_populated.dedup();
+        let capture_raw = self.needs_tiled_raw_baseline();
+        let snapshots: Vec<PreparedSubresourceSnapshot> = newly_populated
+            .iter()
+            .map(|&idx| self.capture_subresource_snapshot(guest_bytes, idx, capture_raw))
+            .collect();
+        drop(pin);
+        self.prepare_upload_from_subs(
+            host,
+            &newly_populated,
+            Some(snapshots),
+            inline_trace,
+            owner_resource,
+        )
     }
 
     /// Scan guest UMA memory against the stored baseline (`raw_tiled_baseline` for tiled textures
     /// with zero allocation and zero CPU detiling on clean subresources, falling back to detiled
     /// `last_flushed` only before a raw baseline exists or when `covering_byte_range_*` overflows).
     ///
-    /// Returns `None` when destroyed or when all subresources are clean (recording a clean scan),
-    /// or `Some((dirty_subs, pre_snapped))` when at least one subresource must upload.
+    /// Callers MUST borrow `guest_bytes` strictly under an active [`Self::pin_readable_guest_len`]
+    /// pin (`#1070`). Returns `None` when destroyed or when all subresources are clean (recording a
+    /// clean scan), or `Some((dirty_subs, pre_snapped))` when at least one subresource must upload.
     fn scan_dirty_subresources(
         &self,
-        readable_len: usize,
+        guest_bytes: &[u8],
     ) -> Option<(Vec<usize>, Option<Vec<PreparedSubresourceSnapshot>>)> {
         let is_tiled = self.layout.is_tiled();
+        let readable_len = guest_bytes.len();
         let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
         if self.destroyed.load(Ordering::Acquire) {
             return None;
         }
-        // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
-        // committed, readable, and bounded by `isize::MAX`.
-        let guest_bytes =
-            unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
 
         if !is_tiled {
             let snap_len = self.layout.total_size;
@@ -1553,14 +1638,37 @@ impl XboxTextureGuestBacking {
         if self.destroyed.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let readable_len = self.readable_guest_len();
-        if readable_len == 0 {
-            return Ok(None);
-        }
-        let Some((dirty_subs, pre_snapped)) = self.scan_dirty_subresources(readable_len) else {
+        let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
             return Ok(None);
         };
-        self.prepare_upload_from_subs(host, &dirty_subs, pre_snapped, inline_trace, owner_resource)
+        // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+        // committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
+        let guest_bytes =
+            unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+        let Some((dirty_subs, pre_snapped)) = self.scan_dirty_subresources(guest_bytes) else {
+            drop(pin);
+            return Ok(None);
+        };
+        // Capture snapshots strictly under the same `pin` so there is zero TOCTOU between dirty
+        // detection and snapshot capture, and drop `pin` before returning `PreparedTextureUpload`.
+        let snapshots = match pre_snapped {
+            Some(snaps) => snaps,
+            None => {
+                let capture_raw = self.needs_tiled_raw_baseline();
+                dirty_subs
+                    .iter()
+                    .map(|&idx| self.capture_subresource_snapshot(guest_bytes, idx, capture_raw))
+                    .collect()
+            }
+        };
+        drop(pin);
+        self.prepare_upload_from_subs(
+            host,
+            &dirty_subs,
+            Some(snapshots),
+            inline_trace,
+            owner_resource,
+        )
     }
 
     pub(in super::super) fn prepare_upload_from_subs(
@@ -1594,21 +1702,22 @@ impl XboxTextureGuestBacking {
             provided.sort_unstable_by_key(|snap| snap.sub_idx);
             provided
         } else {
-            let readable_len = self.readable_guest_len();
-            if readable_len == 0 {
+            let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
                 return Ok(None);
-            }
-            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
-            // committed, readable, and bounded by `isize::MAX`.
+            };
+            // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)`
+            // is committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
             let guest_bytes =
                 unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
             let capture_raw = self.needs_tiled_raw_baseline();
-            plans
+            let snaps = plans
                 .iter()
                 .map(|plan| {
                     self.capture_subresource_snapshot(guest_bytes, plan.sub_idx, capture_raw)
                 })
-                .collect()
+                .collect();
+            drop(pin);
+            snaps
         };
         Ok(Some(PreparedTextureUpload {
             backing: Arc::clone(self),
@@ -1642,31 +1751,43 @@ impl XboxTextureGuestBacking {
         if !self.has_pending.load(Ordering::Acquire) {
             return Ok(0);
         }
-        let readable_len = self.readable_guest_len();
-        if readable_len == 0 {
+        let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
             return Ok(0);
-        }
-        let newly_populated: Vec<usize> = {
+        };
+        // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+        // committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
+        let guest_bytes =
+            unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+        let mut newly_populated: Vec<usize> = {
             let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
             if self.destroyed.load(Ordering::Acquire) || st.pending_unpopulated.is_empty() {
                 self.has_pending.store(false, Ordering::Release);
+                drop(pin);
                 return Ok(0);
             }
-            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
-            // committed, readable, and bounded by `isize::MAX`.
-            let guest_bytes =
-                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
             st.pending_unpopulated
                 .iter()
                 .copied()
-                .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
+                .filter(|&idx| {
+                    idx < self.layout.subresources.len()
+                        && self.subresource_has_nonzero(guest_bytes, idx)
+                })
                 .collect()
         };
         if newly_populated.is_empty() {
+            drop(pin);
             self.record_clean_scan();
             return Ok(0);
         }
-        self.upload_subresources(host, &newly_populated)
+        newly_populated.sort_unstable();
+        newly_populated.dedup();
+        let capture_raw = self.needs_tiled_raw_baseline();
+        let snapshots: Vec<PreparedSubresourceSnapshot> = newly_populated
+            .iter()
+            .map(|&idx| self.capture_subresource_snapshot(guest_bytes, idx, capture_raw))
+            .collect();
+        drop(pin);
+        self.upload_subresources_with_snapshots(host, &newly_populated, Some(snapshots))
     }
 
     /// Compare guest UMA memory against the last flushed baseline (or check for any non-zero byte
@@ -1674,20 +1795,44 @@ impl XboxTextureGuestBacking {
     ///
     /// Performs zero-detile raw checks on clean mapped/ever-mapped tiled subresources, detiles
     /// dirty tiled subresources ONCE, and passes the pre-captured snapshots into
-    /// [`Self::upload_subresources_with_snapshots`]. Never holds `upload_state` across upload
-    /// submission. Returns `0` with zero GPU work when the range is unreadable or all subresources
-    /// are clean.
+    /// [`Self::upload_subresources_with_snapshots`]. Never holds `upload_state` or guest memory
+    /// pins across upload submission. Returns `0` with zero GPU work when the range is unreadable
+    /// or all subresources are clean.
     pub(crate) fn upload_dirty_subresources(&self, host: &Arc<dyn HostGpu>) -> GpuResult<u64> {
         if self.destroyed.load(Ordering::Acquire) {
             return Ok(0);
         }
-        let readable_len = self.readable_guest_len();
-        if readable_len == 0 {
-            return Ok(0);
-        }
-        let Some((dirty_subs, pre_snapped)) = self.scan_dirty_subresources(readable_len) else {
+        let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
             return Ok(0);
         };
+        // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+        // committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
+        let guest_bytes =
+            unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+        let Some((dirty_subs, pre_snapped)) = self.scan_dirty_subresources(guest_bytes) else {
+            drop(pin);
+            return Ok(0);
+        };
+        // For tiled textures without pre-captured snapshots, capture under the SAME pin before
+        // dropping `pin`; linear textures keep `in_place_linear` zero-extra-alloc in
+        // `upload_subresources_with_snapshots` (which pins strictly around its memcpy and drops
+        // before host staging).
+        let pre_snapped = match pre_snapped {
+            Some(snaps) => Some(snaps),
+            None if self.layout.is_tiled() => {
+                let capture_raw = self.needs_tiled_raw_baseline();
+                Some(
+                    dirty_subs
+                        .iter()
+                        .map(|&idx| {
+                            self.capture_subresource_snapshot(guest_bytes, idx, capture_raw)
+                        })
+                        .collect(),
+                )
+            }
+            None => None,
+        };
+        drop(pin);
         self.upload_subresources_with_snapshots(host, &dirty_subs, pre_snapped)
     }
 
