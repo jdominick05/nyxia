@@ -1,5 +1,5 @@
 //! Bounded privacy-safe `DeviceLost` diagnostic ring and ownership telemetry for `ShadowArena`
-//! (`#1064`, `#1066`, `#1072`).
+//! (`#1064`, `#1066`, `#1072`, `#1075`).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};

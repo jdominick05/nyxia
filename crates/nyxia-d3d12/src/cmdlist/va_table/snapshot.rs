@@ -578,6 +578,8 @@ pub fn build_va_table_snapshot_with_overrides(
         size,
         id,
         is_uma_slab,
+        is_rebar_coherent,
+        rebar_gpu_bda,
     } in &raw.entries
     {
         if *base == 0 || *size == 0 {
@@ -715,7 +717,11 @@ pub fn build_va_table_snapshot_with_overrides(
             flags
         };
         let resolved = *resolved_ids.entry(*id).or_insert_with(|| {
-            let host_bda = host.buffer_address(*id).ok().filter(|&b| b != 0)?;
+            let host_bda = if *is_rebar_coherent && *rebar_gpu_bda != 0 {
+                *rebar_gpu_bda
+            } else {
+                host.buffer_address(*id).ok().filter(|&b| b != 0)?
+            };
             let host_size = host
                 .buffer_desc(*id)
                 .ok()

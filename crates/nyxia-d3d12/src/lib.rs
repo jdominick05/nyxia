@@ -81,9 +81,10 @@ pub use dxgi::{
 };
 pub use exports::{
     BackingAlias, BackingAliasResolver, D3D12RuntimeContext, D3D12RuntimeGuard,
-    EventSignalerCallback, GuestAllocationOutcome, GuestLogicalExtent,
-    GuestLogicalExtentQueryCallback, GuestLogicalExtentSource, GuestMemoryPin, GuestMemoryPinner,
-    GuestResourceAllocator, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    EventSignalerCallback, GuestAllocationOrigin, GuestAllocationOriginQueryCallback,
+    GuestAllocationOutcome, GuestLogicalExtent, GuestLogicalExtentQueryCallback,
+    GuestLogicalExtentSource, GuestMemoryPin, GuestMemoryPinner, GuestResourceAllocator,
+    GuestVirtualAllocation, RebarBackingResolver, RebarSlabBacking, VirtualAllocationQueryCallback,
     XboxPageMappingOp, XboxPageMappingOutcome, XboxVirtualMemoryMapper, d3d12_export_table,
     win64_create_dxgi_factory1, win64_create_dxgi_factory2, win64_d3d12_create_device,
     win64_d3d12_create_root_signature_deserializer,

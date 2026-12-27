@@ -13,6 +13,7 @@ mod phase_timers;
 mod pso;
 mod pso_lifecycle;
 mod queue;
+mod rebar;
 mod resource;
 
 #[cfg(test)]
@@ -26,6 +27,7 @@ pub use phase_timers::*;
 pub use pso::*;
 pub use pso_lifecycle::*;
 pub use queue::*;
+pub use rebar::*;
 pub use resource::*;
 
 #[cfg(test)]

@@ -107,7 +107,10 @@ pub use shadow_arena::{
 };
 #[cfg(test)]
 pub(crate) use uma::compute_uma_auto_import_window;
-pub use uma::{BufferAddressRegistry, BufferAddressRegistryTelemetry, UmaAutoImporter};
+pub use uma::{
+    BufferAddressRegistry, BufferAddressRegistryTelemetry, UmaAutoImporter,
+    validate_rebar_slab_covers,
+};
 #[allow(unused_imports)]
 pub(crate) use uma::{MAX_UMA_AUTO_IMPORT_WINDOW, contiguous_committed_readable_span};
 pub use va_table::{

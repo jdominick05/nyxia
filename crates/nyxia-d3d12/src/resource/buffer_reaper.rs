@@ -826,7 +826,7 @@ impl DeferredBufferReaper {
     /// Used by device-owned GPU infrastructure such as `GpuVaTableOwner` so superseded immutable
     /// GPU table buffers and transient upload staging buffers retire cleanly through the shared
     /// `#932` timeline mechanism without mutating or destroying in-flight buffers.
-    pub(crate) fn retire_buffer(&self, host: &dyn HostGpu, buf_id: BufferId, estimated_bytes: u64) {
+    pub fn retire_buffer(&self, host: &dyn HostGpu, buf_id: BufferId, estimated_bytes: u64) {
         self.retire_or_drain_on_resource_drop(
             host,
             RetiredBuffer {
