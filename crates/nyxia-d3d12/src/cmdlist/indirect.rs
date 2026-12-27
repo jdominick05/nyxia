@@ -617,11 +617,14 @@ fn execute_single_arg_dispatch(
         return;
     }
     let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
-    let Some(mut rec) =
+    let Some(admitted) =
         super::recording::admit_compute_psb_two_phase(obj, rec, diag_mode, max_command_count, 0, 0)
     else {
         return;
     };
+    let mut rec = admitted.rec;
+    let zero_unbound_params = admitted.zero_unbound_params;
+    let use_shadow_safe_va_table = admitted.use_shadow_safe_va_table;
     if rec.compute_pso_uses_va_translated_bda
         && let crate::rt_control::RtGateDecision::Skip {
             kind,
@@ -657,7 +660,9 @@ fn execute_single_arg_dispatch(
         return;
     }
     rec.end_pass_if_active(host);
-    let Some(cmd) = rec.ensure_compute_segment_for_dispatch(host) else {
+    let Some(cmd) =
+        rec.ensure_compute_segment_for_dispatch_with_zero_params(host, &zero_unbound_params)
+    else {
         reject_indirect(
             action_kind,
             "ensure_segment_failed",
@@ -684,6 +689,7 @@ fn execute_single_arg_dispatch(
         &obj.state.buffer_addrs,
         host,
         cmd,
+        shadow_mode && use_shadow_safe_va_table,
     ) {
         reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
         return;
@@ -1111,6 +1117,7 @@ fn execute_multi_arg_cpu_expanded(
                         rec.compute_pso_uses_guarded_mutating_psb_bitcast,
                         rec.compute_pso_mutating_root_param_mask,
                         rec.compute_pso_mutating_unknown_root,
+                        rec.compute_pso_mutating_va_translated,
                         &rec.compute_root,
                         obj.state.shadow_arena().map(Arc::as_ref),
                     ) {

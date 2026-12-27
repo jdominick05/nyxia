@@ -785,11 +785,14 @@ pub(super) unsafe fn cmd_dispatch_inner(
         return;
     }
     let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
-    let Some(mut rec) =
+    let Some(admitted) =
         super::recording::admit_compute_psb_two_phase(obj, rec, diag_mode, gx, gy, gz)
     else {
         return;
     };
+    let mut rec = admitted.rec;
+    let zero_unbound_params = admitted.zero_unbound_params;
+    let use_shadow_safe_va_table = admitted.use_shadow_safe_va_table;
     if rec.compute_pso_uses_va_translated_bda
         && let crate::rt_control::RtGateDecision::Skip {
             kind,
@@ -825,7 +828,10 @@ pub(super) unsafe fn cmd_dispatch_inner(
         return;
     }
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(cmd) = rec.ensure_compute_segment_for_dispatch(&*obj.state.host) else {
+    let Some(cmd) = rec.ensure_compute_segment_for_dispatch_with_zero_params(
+        &*obj.state.host,
+        &zero_unbound_params,
+    ) else {
         crate::trace::record_compute_dispatch_rejected();
         crate::trace::trace_cmdlist_dispatch_rejected("ensure_segment_failed");
         return;
@@ -849,6 +855,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
         &obj.state.buffer_addrs,
         &*obj.state.host,
         cmd,
+        shadow_mode && use_shadow_safe_va_table,
     ) {
         crate::trace::record_compute_dispatch_rejected();
         crate::trace::trace_cmdlist_dispatch_rejected(reason);
@@ -1232,6 +1239,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_pso_uses_unbounded_psb_bitcast = meta.uses_unbounded_psb_bitcast;
             rec.compute_pso_mutating_root_param_mask = meta.mutating_root_param_mask;
             rec.compute_pso_mutating_unknown_root = meta.mutating_unknown_root;
+            rec.compute_pso_mutating_va_translated = meta.mutating_va_translated;
             let changed = rec.compute_pso.as_ref().map(|p| p.id()) != Some(id);
             if changed {
                 rec.compute_pso = Some(Arc::clone(&owned));
@@ -1310,6 +1318,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.graphics_pso_uses_unbounded_psb_bitcast = guard_meta.uses_unbounded_psb_bitcast;
             rec.graphics_pso_mutating_root_param_mask = guard_meta.mutating_root_param_mask;
             rec.graphics_pso_mutating_unknown_root = guard_meta.mutating_unknown_root;
+            rec.graphics_pso_mutating_va_translated = guard_meta.mutating_va_translated;
             if pso_changed {
                 rec.graphics_pso = Some(BoundGraphicsPso::Vertex(Arc::clone(tmpl)));
             }
@@ -1382,6 +1391,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.graphics_pso_uses_unbounded_psb_bitcast = guard_meta.uses_unbounded_psb_bitcast;
             rec.graphics_pso_mutating_root_param_mask = guard_meta.mutating_root_param_mask;
             rec.graphics_pso_mutating_unknown_root = guard_meta.mutating_unknown_root;
+            rec.graphics_pso_mutating_va_translated = guard_meta.mutating_va_translated;
             if pso_changed {
                 rec.graphics_pso = Some(BoundGraphicsPso::Mesh(Arc::clone(mesh)));
             }

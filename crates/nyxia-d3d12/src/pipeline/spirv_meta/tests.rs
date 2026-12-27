@@ -768,3 +768,228 @@ fn arithmetic_right_shift_nonzero_drops_provenance() {
         );
     }
 }
+
+#[test]
+fn mutating_va_translated_tracked_separately_from_unknown_root() {
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+    const OP_BITCAST: u32 = 124;
+    const OP_I_SUB: u32 = 130;
+    const OP_I_ADD_CARRY: u32 = 149;
+    const OP_LOGICAL_AND: u32 = 167;
+    const OP_U_LESS_THAN_EQUAL: u32 = 178;
+    const OP_SELECTION_MERGE: u32 = 247;
+    const OP_BRANCH: u32 = 249;
+    const OP_BRANCH_CONDITIONAL: u32 = 250;
+
+    let params = table_and_uav_root_params();
+
+    let build_mixed = |va_via_convert_u_to_ptr: bool, va_is_write: bool| {
+        let mut w = vec![SPIRV_MAGIC, 0x0001_0500, 0, 220, 0];
+        let ty_void = 10u32;
+        let ty_bool = 13u32;
+        let ty_carry = 14u32;
+        let ty_u32 = 2u32;
+        let ty_u64 = 3u32;
+        let ty_v2u32 = 4u32;
+        let ty_v4u32 = 5u32;
+        let ty_root = 6u32;
+        let ty_ptr_pc_root = 7u32;
+        let ty_ptr_pc_v2 = 8u32;
+        let ty_ptr_pc_v4 = 9u32;
+        let ty_ptr_psb_u32 = 11u32;
+        let ty_fn = 12u32;
+        let main_fn = 1u32;
+        let pc_var = 35u32;
+
+        emit_inst(&mut w, OP_CAPABILITY, &[CAP_SHADER]);
+        emit_inst(&mut w, OP_CAPABILITY, &[CAP_INT64]);
+        emit_inst(
+            &mut w,
+            OP_CAPABILITY,
+            &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES],
+        );
+        emit_inst(
+            &mut w,
+            OP_EXTENSION,
+            &emit_str_words("SPV_KHR_physical_storage_buffer"),
+        );
+        emit_inst(
+            &mut w,
+            OP_MEMORY_MODEL,
+            &[ADDR_MODEL_PHYSICAL_STORAGE_BUFFER64, MEM_MODEL_GLSL450],
+        );
+        let mut ep = vec![EXEC_MODEL_GL_COMPUTE, main_fn];
+        ep.extend(emit_str_words("main"));
+        ep.push(pc_var);
+        emit_inst(&mut w, OP_ENTRY_POINT, &ep);
+        emit_inst(
+            &mut w,
+            OP_EXECUTION_MODE,
+            &[main_fn, EXEC_MODE_LOCAL_SIZE, 1, 1, 1],
+        );
+        emit_inst(&mut w, OP_DECORATE, &[ty_root, DEC_BLOCK]);
+        emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 0, DEC_OFFSET, 0]);
+        emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 1, DEC_OFFSET, 16]);
+
+        emit_inst(&mut w, OP_TYPE_VOID, &[ty_void]);
+        emit_inst(&mut w, OP_TYPE_BOOL, &[ty_bool]);
+        emit_inst(&mut w, OP_TYPE_INT, &[ty_u32, 32, 0]);
+        emit_inst(&mut w, OP_TYPE_INT, &[ty_u64, 64, 0]);
+        emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v2u32, ty_u32, 2]);
+        emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
+        emit_inst(&mut w, OP_TYPE_STRUCT, &[ty_carry, ty_u32, ty_u32]);
+        emit_inst(&mut w, OP_TYPE_STRUCT, &[ty_root, ty_v2u32, ty_v4u32]);
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ty_ptr_pc_root, SC_PUSH_CONSTANT, ty_root],
+        );
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ty_ptr_pc_v2, SC_PUSH_CONSTANT, ty_v2u32],
+        );
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ty_ptr_pc_v4, SC_PUSH_CONSTANT, ty_v4u32],
+        );
+        emit_inst(&mut w, OP_TYPE_POINTER, &[ty_ptr_psb_u32, SC_PSB, ty_u32]);
+        emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn, ty_void]);
+
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, 20, 0]); // c_u32_0
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, 21, 1]); // c_u32_1
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, 22, 4]); // c_u32_4
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, 23, 8]); // c_u32_8
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, 24, 32]); // c_u32_32
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u64, 27, 4, 0]); // c_u64_4
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u64, 30, 0x30, 0]); // c_u64_0x30
+
+        emit_inst(
+            &mut w,
+            OP_VARIABLE,
+            &[ty_ptr_pc_root, pc_var, SC_PUSH_CONSTANT],
+        );
+
+        emit_inst(&mut w, OP_FUNCTION, &[ty_void, main_fn, 0, ty_fn]);
+        emit_inst(&mut w, OP_LABEL, &[36]);
+
+        // Load TableRooted table_ptr (member 0) and 1-hop load a guest VA, then shift it so it
+        // becomes unrooted and gets rewritten by `rewrite_fssm_compute_va_table`.
+        emit_inst(&mut w, OP_ACCESS_CHAIN, &[ty_ptr_pc_v2, 40, pc_var, 20]);
+        emit_inst(&mut w, OP_LOAD, &[ty_v2u32, 41, 40]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 42, 41, 0]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 43, 41, 1]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 44, 42]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 45, 43]);
+        emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 46, 45, 24]);
+        emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 50, 46, 44]);
+
+        emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 60, 50]);
+        emit_inst(&mut w, OP_LOAD, &[ty_u32, 54, 60, MEM_ACCESS_ALIGNED, 4]);
+        emit_inst(&mut w, OP_I_ADD, &[ty_u64, 61, 50, 27]);
+        emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 62, 61]);
+        emit_inst(&mut w, OP_LOAD, &[ty_u32, 55, 62, MEM_ACCESS_ALIGNED, 4]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 63, 54]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 64, 55]);
+        emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 65, 64, 24]);
+        emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 56, 65, 63]);
+        emit_inst(&mut w, OP_SHIFT_RIGHT_ARITHMETIC, &[ty_u64, 57, 56, 23]);
+        emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 58, 57, 30]);
+
+        // Load BufferRooted root UAV (member 1: param index 1) -> base uvec2 & size.
+        emit_inst(&mut w, OP_ACCESS_CHAIN, &[ty_ptr_pc_v4, 70, pc_var, 21]);
+        emit_inst(&mut w, OP_LOAD, &[ty_v4u32, 71, 70]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 72, 71, 0]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 73, 71, 1]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 74, 71, 2]);
+
+        // Exact #715 bounds check on root UAV param 1: (4 <= size) && (0 <= size - 4).
+        emit_inst(&mut w, OP_U_LESS_THAN_EQUAL, &[ty_bool, 80, 22, 74]);
+        emit_inst(&mut w, OP_I_SUB, &[ty_u32, 81, 74, 22]);
+        emit_inst(&mut w, OP_U_LESS_THAN_EQUAL, &[ty_bool, 82, 20, 81]);
+        emit_inst(&mut w, OP_LOGICAL_AND, &[ty_bool, 83, 80, 82]);
+        emit_inst(&mut w, OP_SELECTION_MERGE, &[92, 0]);
+        emit_inst(&mut w, OP_BRANCH_CONDITIONAL, &[83, 90, 92]);
+
+        emit_inst(&mut w, OP_LABEL, &[90]);
+        emit_inst(&mut w, OP_I_ADD_CARRY, &[ty_carry, 95, 72, 20]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 96, 95, 0]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 97, 95, 1]);
+        emit_inst(&mut w, OP_I_ADD, &[ty_u32, 98, 73, 97]);
+        emit_inst(&mut w, OP_COMPOSITE_CONSTRUCT, &[ty_v2u32, 100, 96, 98]);
+        emit_inst(&mut w, OP_BITCAST, &[ty_ptr_psb_u32, 101, 100]);
+        if va_via_convert_u_to_ptr {
+            emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 102, 58]);
+        } else {
+            emit_inst(&mut w, OP_BITCAST, &[ty_ptr_psb_u32, 102, 58]);
+        }
+        if va_is_write {
+            emit_inst(&mut w, OP_STORE, &[102, 21, MEM_ACCESS_ALIGNED, 4]);
+            emit_inst(&mut w, OP_STORE, &[101, 21, MEM_ACCESS_ALIGNED, 4]);
+        } else {
+            emit_inst(&mut w, OP_LOAD, &[ty_u32, 103, 102, MEM_ACCESS_ALIGNED, 4]);
+            emit_inst(&mut w, OP_STORE, &[101, 103, MEM_ACCESS_ALIGNED, 4]);
+        }
+        emit_inst(&mut w, OP_BRANCH, &[92]);
+
+        emit_inst(&mut w, OP_LABEL, &[92]);
+        emit_inst(&mut w, OP_RETURN, &[]);
+        emit_inst(&mut w, OP_FUNCTION_END, &[]);
+        w
+    };
+
+    for (label, via_convert) in [("bitcast", false), ("convert_u_to_ptr", true)] {
+        let spv = build_mixed(via_convert, true);
+        let rewritten = match rewrite_fssm_compute_va_table(&spv, &params) {
+            FssmVaRewriteOutcome::Rewritten { words, .. } => words,
+            other => panic!("{label}: expected Rewritten, got {other:?}"),
+        };
+        let meta = parse_compute_spirv_meta_with_roots(&rewritten, Some(&params));
+        assert!(
+            meta.uses_va_translated_bda,
+            "{label}: expected uses_va_translated_bda, got {meta:?}"
+        );
+        assert!(
+            !meta.uses_unguarded_psb_bitcast,
+            "{label}: expected !uses_unguarded_psb_bitcast, got {meta:?}"
+        );
+        assert!(
+            meta.uses_guarded_mutating_psb_bitcast,
+            "{label}: expected uses_guarded_mutating_psb_bitcast, got {meta:?}"
+        );
+        assert_eq!(
+            meta.mutating_root_param_mask,
+            1u64 << 1,
+            "{label}: expected root UAV param 1 bit"
+        );
+        assert!(
+            meta.mutating_va_translated,
+            "{label}: expected mutating_va_translated == true, got {meta:?}"
+        );
+        assert!(
+            !meta.mutating_unknown_root,
+            "{label}: verified VA-helper must NOT poison mutating_unknown_root, got {meta:?}"
+        );
+
+        // `root_params == None` still fails closed to unknown (never va_translated).
+        let no_roots = parse_compute_spirv_meta_with_roots(&rewritten, None);
+        assert!(no_roots.mutating_unknown_root);
+        assert!(!no_roots.mutating_va_translated);
+
+        // Read-only VA-translated load alongside a guarded root UAV write must stay
+        // `mutating_va_translated == false` and `mutating_unknown_root == false`.
+        let ro_spv = build_mixed(via_convert, false);
+        let ro_rewritten = match rewrite_fssm_compute_va_table(&ro_spv, &params) {
+            FssmVaRewriteOutcome::Rewritten { words, .. } => words,
+            other => panic!("{label}_ro: expected Rewritten, got {other:?}"),
+        };
+        let ro_meta = parse_compute_spirv_meta_with_roots(&ro_rewritten, Some(&params));
+        assert!(ro_meta.uses_va_translated_bda);
+        assert!(ro_meta.uses_guarded_mutating_psb_bitcast);
+        assert_eq!(ro_meta.mutating_root_param_mask, 1u64 << 1);
+        assert!(!ro_meta.mutating_va_translated);
+        assert!(!ro_meta.mutating_unknown_root);
+    }
+}

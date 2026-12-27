@@ -1104,3 +1104,183 @@ fn device_state_va_table_is_lazy_and_tears_down_cleanly() {
     assert!(host.was_destroyed(binding.zero_sentinel_buffer));
     assert!(host.was_destroyed(binding.sink_sentinel_buffer));
 }
+
+#[test]
+fn shadow_safe_snapshot_excludes_unshadowed_uma_and_caches_separately() {
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+
+    let (dev_buf, dev_bda) = host.alloc_real(4096);
+    let (shadowed_slab, _) = host.alloc_real(4096);
+    let (_shadow_chunk, shadow_chunk_bda) = host.alloc_real(4096);
+    let (unshadowed_slab, unshadowed_bda) = host.alloc_real(4096);
+
+    let dev_va = 0x1000_0000u64;
+    let shadowed_va = 0x2000_0000u64;
+    let unshadowed_va = 0x3000_0000u64;
+    let sparse_to_unshadowed_va = 0x4000_0000u64;
+    let sparse_to_shadowed_va = 0x5000_0000u64;
+
+    buffer_addrs.insert(dev_va, 4096, dev_buf);
+    buffer_addrs.insert_uma_slab(shadowed_va, 4096, shadowed_slab);
+    buffer_addrs.insert_uma_slab(unshadowed_va, 4096, unshadowed_slab);
+    buffer_addrs.apply_page_mapping_ops(&[
+        XboxPageMappingOp::Map {
+            dest_va: sparse_to_unshadowed_va,
+            byte_len: 4096,
+            backing_va: unshadowed_va,
+        },
+        XboxPageMappingOp::Map {
+            dest_va: sparse_to_shadowed_va,
+            byte_len: 4096,
+            backing_va: shadowed_va,
+        },
+    ]);
+
+    let shadowed_seq = buffer_addrs
+        .lookup_backing_by_id(shadowed_slab)
+        .expect("shadowed slab")
+        .seq;
+    let mut overrides = HashMap::new();
+    overrides.insert(
+        shadowed_slab,
+        crate::cmdlist::shadow_arena::ShadowVaOverride {
+            guest_base: shadowed_va,
+            slab_size: 4096,
+            slab_generation: shadowed_seq,
+            chunks: vec![(0, 4096, shadow_chunk_bda)],
+        },
+    );
+
+    // Normal snapshot keeps everything (including unshadowed UMA slab and its sparse alias).
+    let normal_snap = build_va_table_snapshot_with_overrides(
+        &buffer_addrs,
+        &*host,
+        1,
+        256 * 1024 * 1024,
+        Some(&overrides),
+        false,
+    );
+    assert!(matches!(
+        normal_snap.lookup_guest_va(dev_va + 16, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == dev_bda + 16
+    ));
+    assert!(matches!(
+        normal_snap.lookup_guest_va(shadowed_va + 16, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == shadow_chunk_bda + 16
+    ));
+    assert!(matches!(
+        normal_snap.lookup_guest_va(unshadowed_va + 16, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == unshadowed_bda + 16
+    ));
+    assert!(matches!(
+        normal_snap.lookup_guest_va(sparse_to_unshadowed_va + 16, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == unshadowed_bda + 16
+    ));
+
+    // Shadow-safe snapshot retains non-UMA device buffer and shadowed UMA slab (+ its sparse
+    // alias), while omitting unshadowed UMA slab and any sparse alias targeting it.
+    let safe_snap = build_va_table_snapshot_with_overrides(
+        &buffer_addrs,
+        &*host,
+        2,
+        256 * 1024 * 1024,
+        Some(&overrides),
+        true,
+    );
+    assert!(matches!(
+        safe_snap.lookup_guest_va(dev_va + 16, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == dev_bda + 16
+    ));
+    assert!(matches!(
+        safe_snap.lookup_guest_va(shadowed_va + 16, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == shadow_chunk_bda + 16
+    ));
+    assert!(matches!(
+        safe_snap.lookup_guest_va(sparse_to_shadowed_va + 16, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == shadow_chunk_bda + 16
+    ));
+    assert!(matches!(
+        safe_snap.lookup_guest_va(unshadowed_va + 16, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    assert!(matches!(
+        safe_snap.lookup_guest_va(sparse_to_unshadowed_va + 16, 4),
+        VaLookupResult::Miss { .. }
+    ));
+
+    // GpuVaTableOwner caches normal and shadow-safe tables separately and retires both on drop.
+    let owner = GpuVaTableOwner::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&buffer_addrs),
+        reaper,
+    );
+    let normal_binding = owner.sync_snapshot().expect("normal sync");
+    let safe_binding = owner.sync_shadow_safe_snapshot().expect("shadow-safe sync");
+    assert_ne!(normal_binding.header.version, safe_binding.header.version);
+    assert_ne!(normal_binding.table_buffer, safe_binding.table_buffer);
+    assert_eq!(
+        normal_binding.header.sink_sentinel_bda,
+        safe_binding.header.sink_sentinel_bda
+    );
+    assert_eq!(owner.current_va_table_binding(), Some(normal_binding));
+    assert_eq!(
+        owner.current_shadow_safe_va_table_binding(),
+        Some(safe_binding)
+    );
+
+    // Normal binding still maps unshadowed UMA; shadow-safe binding omits it.
+    assert!(matches!(
+        owner
+            .latest_snapshot()
+            .unwrap()
+            .lookup_guest_va(unshadowed_va, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == unshadowed_bda
+    ));
+    assert!(matches!(
+        owner
+            .latest_shadow_safe_snapshot()
+            .unwrap()
+            .lookup_guest_va(unshadowed_va, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    assert!(matches!(
+        owner
+            .latest_shadow_safe_snapshot()
+            .unwrap()
+            .lookup_guest_va(dev_va, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == dev_bda
+    ));
+
+    // Device-local copy path also caches independently.
+    let cmd = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd");
+    host.begin_command_list(cmd).expect("begin");
+    let normal_upload = owner
+        .sync_snapshot_with_copy(cmd, CommandListKind::Compute)
+        .expect("normal copy");
+    let safe_upload = owner
+        .sync_shadow_safe_snapshot_with_copy(cmd, CommandListKind::Compute)
+        .expect("safe copy");
+    host.end_command_list(cmd).expect("end");
+    let normal_copy_binding = normal_upload.binding;
+    let safe_copy_binding = safe_upload.binding;
+    assert_ne!(
+        normal_copy_binding.header.version,
+        safe_copy_binding.header.version
+    );
+    normal_upload.commit_after_submit();
+    safe_upload.commit_after_submit();
+    assert_eq!(owner.current_va_table_binding(), Some(normal_copy_binding));
+    assert_eq!(
+        owner.current_shadow_safe_va_table_binding(),
+        Some(safe_copy_binding)
+    );
+
+    drop(owner);
+    assert!(host.was_destroyed(normal_copy_binding.table_buffer));
+    assert!(host.was_destroyed(safe_copy_binding.table_buffer));
+}

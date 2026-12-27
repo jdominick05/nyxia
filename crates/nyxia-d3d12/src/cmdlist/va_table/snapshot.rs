@@ -530,12 +530,18 @@ pub fn build_va_table_snapshot_with_cap(
     version: u64,
     chunk_cap_bytes: u64,
 ) -> VaTableSnapshot {
-    build_va_table_snapshot_with_overrides(registry, host, version, chunk_cap_bytes, None)
+    build_va_table_snapshot_with_overrides(registry, host, version, chunk_cap_bytes, None, false)
 }
 
 /// Same as [`build_va_table_snapshot_with_cap`] with optional per-slab shadow-arena BDA overrides
 /// (`#1015`) so VA-translated readers (including software BVH traversal) resolve shadowed slabs
 /// to their GPU-only shadow chunk BDA(s).
+///
+/// When `exclude_unshadowed_uma_slabs` is `true` (`#1036`), any `is_uma_slab == true` entry
+/// lacking a matching `shadow_overrides` entry is omitted from the table (and cannot be resolved
+/// by sparse aliases), so VA-translated writes targeting unshadowed UMA slabs miss harmlessly
+/// into the dedicated GPU-only `sink_sentinel` while non-UMA device-local buffers and shadowed
+/// UMA slabs remain mapped.
 #[must_use]
 pub fn build_va_table_snapshot_with_overrides(
     registry: &BufferAddressRegistry,
@@ -543,6 +549,7 @@ pub fn build_va_table_snapshot_with_overrides(
     version: u64,
     chunk_cap_bytes: u64,
     shadow_overrides: Option<&HashMap<BufferId, crate::cmdlist::shadow_arena::ShadowVaOverride>>,
+    exclude_unshadowed_uma_slabs: bool,
 ) -> VaTableSnapshot {
     let start_time = Instant::now();
     let raw = registry.snapshot_raw_state();
@@ -612,6 +619,11 @@ pub fn build_va_table_snapshot_with_overrides(
             if chunk_cap_bytes > 0 && eff_total > chunk_cap_bytes {
                 entries_exceeding_max_buffer_bytes += 1;
             }
+            continue;
+        }
+        if exclude_unshadowed_uma_slabs && *is_uma_slab {
+            // Omit unshadowed host-imported UMA slabs so mutating VA-translated shaders miss
+            // harmlessly into GPU-only `sink_sentinel` instead of corrupting live guest memory.
             continue;
         }
         let resolved = *resolved_ids.entry(*id).or_insert_with(|| {

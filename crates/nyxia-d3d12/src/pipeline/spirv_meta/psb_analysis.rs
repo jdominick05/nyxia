@@ -95,8 +95,13 @@ pub(in super::super) struct SpirvPsbFlags {
     /// sink (`OpStore` dest, `OpCopyMemory*` dest, or mutating `OpAtomic*`).
     pub(in super::super) mutating_root_param_mask: u64,
     /// `true` when any mutating PSB sink may derive from an unknown/untracked/table/heap/1-hop/
-    /// VA-helper/`param_index >= 64`/non-converged source (or `root_params == None`).
+    /// `param_index >= 64`/non-converged source (or `root_params == None`).
     pub(in super::super) mutating_unknown_root: bool,
+    /// `true` when any mutating PSB sink may derive from a verified `#935` VA-table helper call
+    /// (`va_guarded_ids` / `va_guarded_convert_ids`). Tracked separately from
+    /// [`Self::mutating_unknown_root`] so diagnostic `shadow_arena` mode can bind a shadow-safe
+    /// VA table that excludes unshadowed host-imported UMA slabs (`#1036`).
+    pub(in super::super) mutating_va_translated: bool,
 }
 
 /// Per-function unrooted PSB conversion and call-site provenance plan produced by
@@ -547,6 +552,7 @@ fn analyze_psb_core(
     struct RootParamSet {
         root_mask: u64,
         unknown: bool,
+        va_translated: bool,
         fn_params: u64,
         fn_params_overflow: bool,
     }
@@ -555,12 +561,21 @@ fn analyze_psb_core(
         const EMPTY: Self = Self {
             root_mask: 0,
             unknown: false,
+            va_translated: false,
             fn_params: 0,
             fn_params_overflow: false,
         };
         const UNKNOWN: Self = Self {
             root_mask: 0,
             unknown: true,
+            va_translated: false,
+            fn_params: 0,
+            fn_params_overflow: false,
+        };
+        const VA_TRANSLATED: Self = Self {
+            root_mask: 0,
+            unknown: false,
+            va_translated: true,
             fn_params: 0,
             fn_params_overflow: false,
         };
@@ -571,6 +586,7 @@ fn analyze_psb_core(
                 Self {
                     root_mask: 1u64 << param_idx,
                     unknown: false,
+                    va_translated: false,
                     fn_params: 0,
                     fn_params_overflow: false,
                 }
@@ -585,6 +601,7 @@ fn analyze_psb_core(
                 Self {
                     root_mask: 0,
                     unknown: false,
+                    va_translated: false,
                     fn_params: 1u64 << idx,
                     fn_params_overflow: false,
                 }
@@ -592,6 +609,7 @@ fn analyze_psb_core(
                 Self {
                     root_mask: 0,
                     unknown: false,
+                    va_translated: false,
                     fn_params: 0,
                     fn_params_overflow: true,
                 }
@@ -600,7 +618,11 @@ fn analyze_psb_core(
 
         #[inline]
         fn is_empty(self) -> bool {
-            self.root_mask == 0 && !self.unknown && self.fn_params == 0 && !self.fn_params_overflow
+            self.root_mask == 0
+                && !self.unknown
+                && !self.va_translated
+                && self.fn_params == 0
+                && !self.fn_params_overflow
         }
 
         #[inline]
@@ -608,6 +630,7 @@ fn analyze_psb_core(
             Self {
                 root_mask: self.root_mask | other.root_mask,
                 unknown: self.unknown || other.unknown,
+                va_translated: self.va_translated || other.va_translated,
                 fn_params: self.fn_params | other.fn_params,
                 fn_params_overflow: self.fn_params_overflow || other.fn_params_overflow,
             }
@@ -617,6 +640,7 @@ fn analyze_psb_core(
             let mut out = Self {
                 root_mask: self.root_mask,
                 unknown: self.unknown,
+                va_translated: self.va_translated,
                 fn_params: 0,
                 fn_params_overflow: false,
             };
@@ -696,6 +720,7 @@ fn analyze_psb_core(
         unrooted: bool,
         has_va_guarded_bitcast: bool,
         has_va_guarded_bvh_hook: bool,
+        has_va_mutating_sink: bool,
         unguarded_psb_bitcast: bool,
         mutating_sink: PsbTaint,
         mutating_rp_sinks: Vec<(PsbTaint, RootParamSet)>,
@@ -1564,6 +1589,7 @@ fn analyze_psb_core(
                 unrooted,
                 has_va_guarded_bitcast,
                 has_va_guarded_bvh_hook,
+                has_va_mutating_sink: false,
                 unguarded_psb_bitcast,
                 mutating_sink: PsbTaint::EMPTY,
                 mutating_rp_sinks: Vec::new(),
@@ -1805,7 +1831,7 @@ fn analyze_psb_core(
                             if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) =>
                         {
                             let rp = if va_guarded_convert_ids.contains(&ops[1]) {
-                                RootParamSet::UNKNOWN
+                                RootParamSet::VA_TRANSLATED
                             } else {
                                 let src = get_rp(&val_rps, &local_var_rps, ops[2]);
                                 if src.is_empty() && poison_phase {
@@ -1833,9 +1859,10 @@ fn analyze_psb_core(
                                 };
                                 changed |= merge_taint(&mut val_taints, ops[1], t);
                                 let rp = if va_guarded_ids.contains(&ops[1]) {
-                                    // Never attribute VA-translated sinks to the appended private
-                                    // VA-table parameter.
-                                    RootParamSet::UNKNOWN
+                                    // Track verified `#935` VA-table helper provenance separately
+                                    // from `RootParamSet::UNKNOWN`; never attribute VA-translated
+                                    // sinks to the appended private VA-table parameter.
+                                    RootParamSet::VA_TRANSLATED
                                 } else if src_is_vec4 && !dst_is_vec4 {
                                     RootParamSet::UNKNOWN
                                 } else if !psb_ptr_vals.contains(&ops[2]) {
@@ -2136,6 +2163,7 @@ fn analyze_psb_core(
             }
 
             let mut mutating_sink = PsbTaint::EMPTY;
+            let mut has_va_mutating_sink = false;
             let mut mutating_rp_sinks: Vec<(PsbTaint, RootParamSet)> = Vec::new();
             let mut mutating_rp_overflow = !intra_converged
                 && (val_taints.values().any(|t| t.bitcast)
@@ -2204,6 +2232,9 @@ fn analyze_psb_core(
                             // non-local memory escapes the pointer to untracked storage.
                             let dst_taint = get_taint(&val_taints, &local_var_taints, ops[0]);
                             let dst_rp = get_rp(&val_rps, &local_var_rps, ops[0]);
+                            if dst_rp.va_translated {
+                                has_va_mutating_sink = true;
+                            }
                             mutating_sink = mutating_sink.union(dst_taint);
                             merge_rp_sink(
                                 &mut mutating_rp_sinks,
@@ -2222,6 +2253,9 @@ fn analyze_psb_core(
                         if !local_vars.contains(&ops[0]) {
                             let dst_taint = get_taint(&val_taints, &local_var_taints, ops[0]);
                             let dst_rp = get_rp(&val_rps, &local_var_rps, ops[0]);
+                            if dst_rp.va_translated {
+                                has_va_mutating_sink = true;
+                            }
                             mutating_sink = mutating_sink.union(dst_taint);
                             merge_rp_sink(
                                 &mut mutating_rp_sinks,
@@ -2243,6 +2277,9 @@ fn analyze_psb_core(
                         if !local_vars.contains(&ops[0]) {
                             let dst_taint = get_taint(&val_taints, &local_var_taints, ops[0]);
                             let dst_rp = get_rp(&val_rps, &local_var_rps, ops[0]);
+                            if dst_rp.va_translated {
+                                has_va_mutating_sink = true;
+                            }
                             mutating_sink = mutating_sink.union(dst_taint);
                             merge_rp_sink(
                                 &mut mutating_rp_sinks,
@@ -2315,6 +2352,9 @@ fn analyze_psb_core(
                         if let Some(&ptr_id) = ops.first() {
                             let dst_taint = get_taint(&val_taints, &local_var_taints, ptr_id);
                             let dst_rp = get_rp(&val_rps, &local_var_rps, ptr_id);
+                            if dst_rp.va_translated {
+                                has_va_mutating_sink = true;
+                            }
                             mutating_sink = mutating_sink.union(dst_taint);
                             merge_rp_sink(
                                 &mut mutating_rp_sinks,
@@ -2352,6 +2392,9 @@ fn analyze_psb_core(
                         if let Some(&ptr_id) = ops.get(2) {
                             let dst_taint = get_taint(&val_taints, &local_var_taints, ptr_id);
                             let dst_rp = get_rp(&val_rps, &local_var_rps, ptr_id);
+                            if dst_rp.va_translated {
+                                has_va_mutating_sink = true;
+                            }
                             mutating_sink = mutating_sink.union(dst_taint);
                             merge_rp_sink(
                                 &mut mutating_rp_sinks,
@@ -2438,6 +2481,7 @@ fn analyze_psb_core(
                 ret_taint_changed = true;
             }
             summaries[idx].mutating_sink = mutating_sink;
+            summaries[idx].has_va_mutating_sink = has_va_mutating_sink;
             summaries[idx].mutating_rp_sinks = mutating_rp_sinks;
             summaries[idx].mutating_rp_overflow = mutating_rp_overflow;
             summaries[idx].untracked_sink = untracked_sink;
@@ -2583,6 +2627,7 @@ fn analyze_psb_core(
     let mut has_va_guarded_bvh_hook = false;
     let mut mutating_root_param_mask: u64 = 0;
     let mut mutating_unknown_root = false;
+    let mut mutating_va_translated = false;
     while let Some(idx) = stack.pop() {
         if visited[idx] {
             continue;
@@ -2593,6 +2638,9 @@ fn analyze_psb_core(
         }
         if summaries[idx].has_va_guarded_bvh_hook {
             has_va_guarded_bvh_hook = true;
+        }
+        if summaries[idx].has_va_mutating_sink {
+            mutating_va_translated = true;
         }
         if summaries[idx].unguarded_psb_bitcast || summaries[idx].untracked_sink.bitcast {
             uses_unguarded_psb_bitcast = true;
@@ -2608,7 +2656,8 @@ fn analyze_psb_core(
                     matched_rp = true;
                     mutating_root_param_mask |= rp.root_mask;
                     mutating_unknown_root |= rp.unknown;
-                    if rp.root_mask == 0 && !rp.unknown {
+                    mutating_va_translated |= rp.va_translated;
+                    if rp.root_mask == 0 && !rp.unknown && !rp.va_translated {
                         mutating_unknown_root = true;
                     }
                 }
@@ -2632,10 +2681,12 @@ fn analyze_psb_core(
     let uses_unbounded_psb_bitcast =
         uses_unguarded_psb_bitcast || uses_guarded_mutating_psb_bitcast;
     if uses_guarded_mutating_psb_bitcast
-        && (root_params.is_none() || (mutating_root_param_mask == 0 && !mutating_unknown_root))
+        && (root_params.is_none()
+            || (mutating_root_param_mask == 0 && !mutating_unknown_root && !mutating_va_translated))
     {
         mutating_root_param_mask = 0;
         mutating_unknown_root = true;
+        mutating_va_translated = false;
     }
 
     let flags = SpirvPsbFlags {
@@ -2648,6 +2699,7 @@ fn analyze_psb_core(
         uses_unbounded_psb_bitcast,
         mutating_root_param_mask,
         mutating_unknown_root,
+        mutating_va_translated,
     };
     let site_plan = if build_site_plan {
         let mut reachable = vec![false; funcs.len()];

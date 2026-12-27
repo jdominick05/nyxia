@@ -129,6 +129,7 @@ pub(in crate::cmdlist) fn xbox_psb_bitcast_skip_reason(
 ///   (`!unclamped_uma_descriptors.contains(&p)`) or clamped to a trustworthy logical extent
 ///   (`verified_bounded_descriptors.contains(&p)`). Any unbound, missing, or coarse param stays
 ///   fail-closed (`(Some("guarded_mutating_psb_unclamped_uma"), false)`).
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(in crate::cmdlist) fn diag_xbox_psb_bitcast_skip_reason(
     mode: crate::rt_control::DiagPsbUmaMode,
@@ -137,6 +138,7 @@ pub(in crate::cmdlist) fn diag_xbox_psb_bitcast_skip_reason(
     uses_guarded_mutating: bool,
     mutating_root_param_mask: u64,
     mutating_unknown_root: bool,
+    mutating_va_translated: bool,
     phase_root: &PhaseRootState,
 ) -> (Option<&'static str>, bool) {
     if mode == crate::rt_control::DiagPsbUmaMode::Off {
@@ -164,7 +166,8 @@ pub(in crate::cmdlist) fn diag_xbox_psb_bitcast_skip_reason(
     if mode == crate::rt_control::DiagPsbUmaMode::ShadowArena {
         return (Some("guarded_mutating_psb_unclamped_uma"), false);
     }
-    if mutating_unknown_root {
+    // `VerifiedExtent` stays fail-closed for both unknown and VA-translated mutating sinks.
+    if mutating_unknown_root || mutating_va_translated {
         return (Some("guarded_mutating_psb_unclamped_uma"), false);
     }
     let mut rem = mutating_root_param_mask;
@@ -184,13 +187,19 @@ pub(in crate::cmdlist) fn diag_xbox_psb_bitcast_skip_reason(
 }
 
 /// Pure Phase-1 / Phase-2 admission decision for `NYXIA_DIAG_PSB_UMA_MODE=shadow_arena` compute
-/// dispatches (`#1015`).
+/// dispatches (`#1015`, `#1036`).
 pub(in crate::cmdlist) enum DiagComputePsbDecision {
     /// Admit immediately (not guarded-mutating, already bounded, or trustworthy `verified_extent`).
-    Admit { via_diag: bool },
+    Admit {
+        via_diag: bool,
+        zero_unbound_params: Vec<u32>,
+        use_shadow_safe_va_table: bool,
+    },
     /// Admit via live GPU-only shadow arena; record the listed mutating root subranges for `#1016`.
     AdmitShadow {
         mutating_refs: Vec<(gantry_host_api::BufferId, u64, u64)>,
+        zero_unbound_params: Vec<u32>,
+        use_shadow_safe_va_table: bool,
     },
     /// Release `rec`, ensure shadow buffer(s) exist for these slab `BufferId`s, then re-validate.
     NeedsShadows(Vec<gantry_host_api::BufferId>),
@@ -198,8 +207,19 @@ pub(in crate::cmdlist) enum DiagComputePsbDecision {
     Skip(&'static str),
 }
 
+/// Admitted compute dispatch handle returned by [`admit_compute_psb_two_phase`].
+pub(in crate::cmdlist) struct AdmittedComputePsb<'a> {
+    pub(in crate::cmdlist) rec: std::sync::MutexGuard<'a, Recording>,
+    /// Unbound optional mutating root-descriptor params (`Cbv`/`Srv`/`Uav`) that must see an
+    /// all-zero host push-constant slot (`address = 0, size = 0`) before dispatch (`#1036`).
+    pub(in crate::cmdlist) zero_unbound_params: Vec<u32>,
+    /// When `true` in `ShadowArena` mode, bind the shadow-safe VA table excluding unshadowed
+    /// host-imported UMA slabs (`#1036`).
+    pub(in crate::cmdlist) use_shadow_safe_va_table: bool,
+}
+
 /// Evaluate the pure `shadow_arena` compute admission predicate under `rec` without allocating
-/// buffers or emitting host commands (`#1015`).
+/// buffers or emitting host commands (`#1015`, `#1036`).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     is_xbox: bool,
@@ -207,29 +227,58 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     uses_guarded_mutating: bool,
     mutating_root_param_mask: u64,
     mutating_unknown_root: bool,
+    mutating_va_translated: bool,
     phase_root: &PhaseRootState,
     shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
 ) -> DiagComputePsbDecision {
     if !is_xbox {
-        return DiagComputePsbDecision::Admit { via_diag: false };
+        return DiagComputePsbDecision::Admit {
+            via_diag: false,
+            zero_unbound_params: Vec::new(),
+            use_shadow_safe_va_table: false,
+        };
     }
     if uses_unguarded {
         return DiagComputePsbDecision::Skip("unbounded_psb_bitcast");
     }
-    if !uses_guarded_mutating || !phase_root.has_unclamped_uma_root_descriptor() {
-        return DiagComputePsbDecision::Admit { via_diag: false };
+    let require_shadow_safe_va = !mutating_unknown_root && mutating_va_translated;
+    let has_unclamped_uma = phase_root.has_unclamped_uma_root_descriptor();
+    if !uses_guarded_mutating || (!has_unclamped_uma && !require_shadow_safe_va) {
+        return DiagComputePsbDecision::Admit {
+            via_diag: false,
+            zero_unbound_params: Vec::new(),
+            use_shadow_safe_va_table: false,
+        };
     }
     if mutating_unknown_root {
         return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
     }
+    let active_params = phase_root
+        .pso_params
+        .as_deref()
+        .map(Vec::as_slice)
+        .unwrap_or(&phase_root.params);
     let mut missing_shadows: Vec<gantry_host_api::BufferId> = Vec::new();
     let mut mutating_refs: Vec<(gantry_host_api::BufferId, u64, u64)> = Vec::new();
+    let mut zero_unbound_params: Vec<u32> = Vec::new();
     let mut rem = mutating_root_param_mask;
     while rem != 0 {
         let param = rem.trailing_zeros();
         rem &= rem - 1;
         let Some(&(host_addr, size, buf_id_opt, _)) = phase_root.descriptors.get(&param) else {
-            return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+            let is_root_desc = active_params.get(param as usize).is_some_and(|p| {
+                matches!(
+                    p,
+                    crate::root_sig::RootParamMeta::Cbv { .. }
+                        | crate::root_sig::RootParamMeta::Srv { .. }
+                        | crate::root_sig::RootParamMeta::Uav { .. }
+                )
+            });
+            if !is_root_desc {
+                return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+            }
+            zero_unbound_params.push(param);
+            continue;
         };
         if phase_root.unclamped_uma_descriptors.contains(&param)
             && !phase_root.verified_bounded_descriptors.contains(&param)
@@ -257,20 +306,73 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             }
         }
     }
+    // For verified VA-translated mutating writes, require shadows for ALL bound unclamped UMA
+    // root descriptors on the dispatch (both mutating and read-only, including any marked
+    // `verified_bounded`) so VA-translated reads and writes targeting bound slabs hit GPU-only
+    // shadow chunks rather than live host-imported UMA memory (`#1036`).
+    if require_shadow_safe_va {
+        let mut uma_params: Vec<u32> = phase_root
+            .unclamped_uma_descriptors
+            .iter()
+            .copied()
+            .collect();
+        uma_params.sort_unstable();
+        for param in uma_params {
+            let Some(&(host_addr, size, buf_id_opt, _)) = phase_root.descriptors.get(&param) else {
+                continue;
+            };
+            let Some(slab_id) = buf_id_opt else {
+                return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+            };
+            let Some(sa) = shadow_arena else {
+                return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+            };
+            if !sa.has_current_shadow(slab_id) {
+                if !missing_shadows.contains(&slab_id) {
+                    missing_shadows.push(slab_id);
+                }
+                continue;
+            }
+            match sa.resolve_root_descriptor(slab_id, host_addr, size) {
+                Ok(_) => {
+                    if !mutating_refs
+                        .iter()
+                        .any(|&(s, a, z)| s == slab_id && a == host_addr && z == size)
+                    {
+                        mutating_refs.push((slab_id, host_addr, size));
+                    }
+                }
+                Err(super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
+                    return DiagComputePsbDecision::Skip("shadow_chunk_crossing");
+                }
+                Err(_) => {
+                    return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+                }
+            }
+        }
+    }
     if !missing_shadows.is_empty() {
         return DiagComputePsbDecision::NeedsShadows(missing_shadows);
     }
     if mutating_refs.is_empty() {
-        DiagComputePsbDecision::Admit { via_diag: true }
+        DiagComputePsbDecision::Admit {
+            via_diag: has_unclamped_uma,
+            zero_unbound_params,
+            use_shadow_safe_va_table: require_shadow_safe_va,
+        }
     } else {
-        DiagComputePsbDecision::AdmitShadow { mutating_refs }
+        DiagComputePsbDecision::AdmitShadow {
+            mutating_refs,
+            zero_unbound_params,
+            use_shadow_safe_va_table: require_shadow_safe_va,
+        }
     }
 }
 
 /// Two-phase compute PSB-bitcast admission guard shared by `Dispatch`/`DispatchX` and
-/// `ExecuteIndirect(Dispatch)` (`#923`, `#1009`, `#1015`).
+/// `ExecuteIndirect(Dispatch)` (`#923`, `#1009`, `#1015`, `#1036`).
 ///
-/// Returns `Some(rec)` when the dispatch is admitted (holding the recording mutex), or `None`
+/// Returns `Some(admitted)` when the dispatch is admitted (holding the recording mutex), or `None`
 /// when skipped (counters, trace, and optional `frame_inspect` skip event already recorded).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
@@ -280,10 +382,14 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
     gx: u32,
     gy: u32,
     gz: u32,
-) -> Option<std::sync::MutexGuard<'a, Recording>> {
+) -> Option<AdmittedComputePsb<'a>> {
     if mode != crate::rt_control::DiagPsbUmaMode::ShadowArena {
         let Some(reason) = rec.eval_compute_psb_bitcast_skip_reason(mode) else {
-            return Some(rec);
+            return Some(AdmittedComputePsb {
+                rec,
+                zero_unbound_params: Vec::new(),
+                use_shadow_safe_va_table: false,
+            });
         };
         record_compute_psb_skip(obj, rec, reason, gx, gy, gz);
         return None;
@@ -296,18 +402,31 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
         rec.compute_pso_uses_guarded_mutating_psb_bitcast,
         rec.compute_pso_mutating_root_param_mask,
         rec.compute_pso_mutating_unknown_root,
+        rec.compute_pso_mutating_va_translated,
         &rec.compute_root,
         sa.map(Arc::as_ref),
     );
     match decision {
-        DiagComputePsbDecision::Admit { via_diag } => {
+        DiagComputePsbDecision::Admit {
+            via_diag,
+            zero_unbound_params,
+            use_shadow_safe_va_table,
+        } => {
             if via_diag {
                 rec.diag_psb_uma_admitted_in_list = true;
                 crate::trace::record_diag_psb_uma_admitted();
             }
-            Some(rec)
+            Some(AdmittedComputePsb {
+                rec,
+                zero_unbound_params,
+                use_shadow_safe_va_table,
+            })
         }
-        DiagComputePsbDecision::AdmitShadow { mutating_refs } => {
+        DiagComputePsbDecision::AdmitShadow {
+            mutating_refs,
+            zero_unbound_params,
+            use_shadow_safe_va_table,
+        } => {
             rec.diag_psb_uma_admitted_in_list = true;
             crate::trace::record_diag_psb_uma_admitted();
             crate::trace::record_diag_shadow_admitted();
@@ -322,7 +441,11 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                     }
                 }
             }
-            Some(rec)
+            Some(AdmittedComputePsb {
+                rec,
+                zero_unbound_params,
+                use_shadow_safe_va_table,
+            })
         }
         DiagComputePsbDecision::Skip(reason) => {
             if matches!(
@@ -400,17 +523,30 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 rec.compute_pso_uses_guarded_mutating_psb_bitcast,
                 rec.compute_pso_mutating_root_param_mask,
                 rec.compute_pso_mutating_unknown_root,
+                rec.compute_pso_mutating_va_translated,
                 &rec.compute_root,
                 Some(sa.as_ref()),
             ) {
-                DiagComputePsbDecision::Admit { via_diag } => {
+                DiagComputePsbDecision::Admit {
+                    via_diag,
+                    zero_unbound_params,
+                    use_shadow_safe_va_table,
+                } => {
                     if via_diag {
                         rec.diag_psb_uma_admitted_in_list = true;
                         crate::trace::record_diag_psb_uma_admitted();
                     }
-                    Some(rec)
+                    Some(AdmittedComputePsb {
+                        rec,
+                        zero_unbound_params,
+                        use_shadow_safe_va_table,
+                    })
                 }
-                DiagComputePsbDecision::AdmitShadow { mutating_refs } => {
+                DiagComputePsbDecision::AdmitShadow {
+                    mutating_refs,
+                    zero_unbound_params,
+                    use_shadow_safe_va_table,
+                } => {
                     rec.diag_psb_uma_admitted_in_list = true;
                     crate::trace::record_diag_psb_uma_admitted();
                     crate::trace::record_diag_shadow_admitted();
@@ -423,7 +559,11 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                             record_subrange_on_list(&mut rec, sub);
                         }
                     }
-                    Some(rec)
+                    Some(AdmittedComputePsb {
+                        rec,
+                        zero_unbound_params,
+                        use_shadow_safe_va_table,
+                    })
                 }
                 DiagComputePsbDecision::NeedsShadows(_) => {
                     crate::trace::record_diag_psb_uma_rejected_unknown();
@@ -619,6 +759,7 @@ impl Recording {
             self.compute_pso_uses_guarded_mutating_psb_bitcast,
             self.compute_pso_mutating_root_param_mask,
             self.compute_pso_mutating_unknown_root,
+            self.compute_pso_mutating_va_translated,
             &self.compute_root,
         );
         if admitted_via_diag {
@@ -648,6 +789,7 @@ impl Recording {
             self.graphics_pso_uses_guarded_mutating_psb_bitcast,
             self.graphics_pso_mutating_root_param_mask,
             self.graphics_pso_mutating_unknown_root,
+            self.graphics_pso_mutating_va_translated,
             &self.graphics_root,
         );
         if admitted_via_diag {
@@ -1274,6 +1416,11 @@ impl Recording {
             pso_ordinal,
             active_shadow,
         );
+        for op in &ops {
+            if let ReplayOp::SetRootDescriptor(desc) = op {
+                self.segment_bound_descriptor_params.insert(desc.parameter);
+            }
+        }
         if let Some(seg) = self.segments.last_mut() {
             seg.replay_ops.extend(ops);
         }
@@ -1295,6 +1442,10 @@ impl Recording {
     /// Synchronize `#933`'s device-owned GPU VA->BDA table and bind the 8-dword private
     /// `VaTableHeader` push-constant payload for a `#934` VA-translated compute pipeline.
     ///
+    /// When `shadow_safe` is `true` (`#1036`), binds the separately cached shadow-safe VA table
+    /// snapshot that retains non-UMA device-local buffers and shadowed UMA slabs while omitting
+    /// unshadowed host-imported UMA slabs so out-of-slab writes miss into `sink_sentinel`.
+    ///
     /// Returns `Ok(())` immediately when the active compute PSO does not use VA translation.
     /// Fails closed when `va_owner` or `compute_pso_va_table_root_param` is missing or when the
     /// GPU table upload / root-constant push fails.
@@ -1304,6 +1455,7 @@ impl Recording {
         buffer_addrs: &super::super::uma::BufferAddressRegistry,
         host: &dyn HostGpu,
         cmd: CommandListId,
+        shadow_safe: bool,
     ) -> Result<(), &'static str> {
         if !self.compute_pso_uses_va_translated_bda {
             return Ok(());
@@ -1314,13 +1466,23 @@ impl Recording {
         };
         let current_gen = buffer_addrs.mutation_generation();
         let current_shadow_gen = va_owner.active_shadow_generation();
-        let binding = if let Some(last) = self.last_va_table_binding
+        let cached = if shadow_safe {
+            self.last_shadow_safe_va_table_binding
+        } else {
+            self.last_va_table_binding
+        };
+        let binding = if let Some(last) = cached
             && last.mutation_generation == current_gen
             && last.shadow_generation == current_shadow_gen
         {
             last
         } else {
-            let upload = match va_owner.sync_snapshot_with_copy(cmd, CommandListKind::Compute) {
+            let upload_res = if shadow_safe {
+                va_owner.sync_shadow_safe_snapshot_with_copy(cmd, CommandListKind::Compute)
+            } else {
+                va_owner.sync_snapshot_with_copy(cmd, CommandListKind::Compute)
+            };
+            let upload = match upload_res {
                 Ok(upload) => upload,
                 Err(e) => {
                     let reason = crate::trace::classify_host_pipeline_error(&e);
@@ -1332,7 +1494,11 @@ impl Recording {
             if upload.uploaded_new_version {
                 self.pending_va_table_uploads.push(upload);
             }
-            self.last_va_table_binding = Some(binding);
+            if shadow_safe {
+                self.last_shadow_safe_va_table_binding = Some(binding);
+            } else {
+                self.last_va_table_binding = Some(binding);
+            }
             binding
         };
         let state_key = (cmd, va_param, binding.header.version);
@@ -1342,6 +1508,7 @@ impl Recording {
                 Ok(()) => {
                     self.push_replay_op(ReplayOp::SetVaTableRootConstants {
                         parameter: va_param,
+                        shadow_safe,
                     });
                     self.bound_va_table_state = Some(state_key);
                 }
@@ -1423,6 +1590,7 @@ impl Recording {
                             self.graphics_pso_mutating_root_param_mask =
                                 meta.mutating_root_param_mask;
                             self.graphics_pso_mutating_unknown_root = meta.mutating_unknown_root;
+                            self.graphics_pso_mutating_va_translated = meta.mutating_va_translated;
                         }
                         if self.bound_graphics_variant != Some(pipe_id) {
                             let r = host.bind_graphics_pipeline(cmd, pipe_id);
@@ -1459,6 +1627,7 @@ impl Recording {
                             self.graphics_pso_mutating_root_param_mask =
                                 meta.mutating_root_param_mask;
                             self.graphics_pso_mutating_unknown_root = meta.mutating_unknown_root;
+                            self.graphics_pso_mutating_va_translated = meta.mutating_va_translated;
                         }
                         if self.bound_graphics_variant != Some(pipe_id) {
                             let r = host.bind_graphics_pipeline(cmd, pipe_id);
@@ -1508,6 +1677,7 @@ impl Recording {
             self.graphics_pso_uses_unbounded_psb_bitcast = false;
             self.graphics_pso_mutating_root_param_mask = 0;
             self.graphics_pso_mutating_unknown_root = true;
+            self.graphics_pso_mutating_va_translated = false;
             self.graphics_root.pso_params = None;
             self.bound_graphics_variant = None;
         }
@@ -1537,6 +1707,7 @@ impl Recording {
             self.compute_pso_uses_unbounded_psb_bitcast = false;
             self.compute_pso_mutating_root_param_mask = 0;
             self.compute_pso_mutating_unknown_root = true;
+            self.compute_pso_mutating_va_translated = false;
             self.compute_root.pso_params = None;
         }
     }
@@ -1561,6 +1732,7 @@ impl Recording {
                 self.compute_pso_uses_unbounded_psb_bitcast = false;
                 self.compute_pso_mutating_root_param_mask = 0;
                 self.compute_pso_mutating_unknown_root = true;
+                self.compute_pso_mutating_va_translated = false;
                 self.compute_root.pso_params = None;
             }
             PsoTraceStage::Vertex | PsoTraceStage::Pixel | PsoTraceStage::Mesh => {
@@ -1572,6 +1744,7 @@ impl Recording {
                 self.graphics_pso_uses_unbounded_psb_bitcast = false;
                 self.graphics_pso_mutating_root_param_mask = 0;
                 self.graphics_pso_mutating_unknown_root = true;
+                self.graphics_pso_mutating_va_translated = false;
                 self.graphics_root.pso_params = None;
                 self.bound_graphics_variant = None;
             }
@@ -1656,6 +1829,7 @@ impl Recording {
                 }
                 match wanted {
                     CommandListKind::Compute => {
+                        self.segment_bound_descriptor_params.clear();
                         if let Some(pso) = self.compute_pso.as_ref() {
                             let pso_id = pso.id();
                             let r = host.bind_compute_pipeline(id, pso_id);
@@ -1752,10 +1926,25 @@ impl Recording {
         &mut self,
         host: &dyn HostGpu,
     ) -> Option<CommandListId> {
+        self.ensure_compute_segment_for_dispatch_with_zero_params(host, &[])
+    }
+
+    /// Return the active open `Compute` segment for a dispatch, splitting onto a fresh `Compute`
+    /// segment if the current segment reached [`COMPUTE_SEGMENT_MAX_DISPATCHES`] or if any param
+    /// in `zero_unbound_params` was previously written on the active segment (guaranteeing an
+    /// all-zero host push-constant shadow `[0, 0, 0, 0]` under pinned Gantry `VkHost`, `#1036`).
+    pub(in crate::cmdlist) fn ensure_compute_segment_for_dispatch_with_zero_params(
+        &mut self,
+        host: &dyn HostGpu,
+        zero_unbound_params: &[u32],
+    ) -> Option<CommandListId> {
+        let stale_unbound = zero_unbound_params
+            .iter()
+            .any(|p| self.segment_bound_descriptor_params.contains(p));
         let needs_split = self.active_segment().is_some_and(|seg| {
             seg.kind == CommandListKind::Compute
                 && !seg.ended
-                && seg.dispatch_count >= COMPUTE_SEGMENT_MAX_DISPATCHES
+                && (seg.dispatch_count >= COMPUTE_SEGMENT_MAX_DISPATCHES || stale_unbound)
         });
         if needs_split {
             self.split_compute_segment(host)
