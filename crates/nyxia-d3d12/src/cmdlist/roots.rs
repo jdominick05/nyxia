@@ -113,6 +113,9 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.descriptor_heaps = owned_heaps.clone();
+    if let Some(entry) = cbv_srv_uav_entry.as_ref() {
+        rec.retain_cbv_srv_uav_heap(entry);
+    }
     rec.bound_cbv_srv_uav_heap = cbv_srv_uav_entry;
     for heap in &owned_heaps {
         rec.retain_descriptor_heap(heap);
@@ -294,6 +297,7 @@ pub(super) fn record_root_table(
         },
     );
     phase.dirty = true;
+    rec.retain_cbv_srv_uav_heap(&heap);
     rec.ensure_recording_epoch();
     if let Some(sync_ranges) = xbox_ranges {
         for range in &sync_ranges {

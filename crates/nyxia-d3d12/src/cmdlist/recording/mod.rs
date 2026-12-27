@@ -1371,6 +1371,10 @@ pub(super) struct Recording {
     /// Currently bound shader-visible `CBV_SRV_UAV` descriptor heap entry (for bindless buffer
     /// view shadow reconciliation, `#1066`).
     pub(super) bound_cbv_srv_uav_heap: Option<Arc<HeapEntry>>,
+    /// Every shader-visible `CBV_SRV_UAV` descriptor heap bound (via `SetDescriptorHeaps` or
+    /// compute/graphics descriptor tables) since creation/`Reset` so submit-time shadow
+    /// reconciliation covers multi-heap command lists and both compute and graphics paths (`#1084`).
+    pub(super) retained_cbv_srv_uav_heaps: Vec<Arc<HeapEntry>>,
     pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
     pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,
     pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,

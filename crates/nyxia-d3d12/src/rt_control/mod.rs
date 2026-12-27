@@ -19,13 +19,14 @@ pub use bvh_telemetry::{
 pub use bvh_validate::{
     BvhTraversalValidateSnapshot, BvhValidationSnapshot, GuestBvhReader, MAX_BLAS_NODES,
     MAX_BLAS_WALKS, MAX_TLAS_NODES, MAX_TRAVERSAL_ROOTS, MAX_VALIDATE_READBACK_BYTES,
-    begin_bvh_validation_session, snapshot_global_bvh_traversal_validation,
-    snapshot_global_bvh_validation, validate_bvh_subrange, validate_bvh_subrange_with_extent,
+    TlasBuilderOverlapSnapshot, begin_bvh_validation_session,
+    snapshot_global_bvh_traversal_validation, snapshot_global_bvh_validation,
+    snapshot_tlas_builder_overlap, validate_bvh_subrange, validate_bvh_subrange_with_extent,
     walk_tlas_to_triangles,
 };
 pub(crate) use bvh_validate::{
-    BvhValidationCaptureGuard, read_shadow_subranges, validate_and_record_subranges,
-    validate_and_record_traversal_roots,
+    BvhValidationCaptureGuard, read_shadow_subranges, record_tlas_builder_overlap,
+    validate_and_record_subranges, validate_and_record_traversal_roots,
 };
 pub use config::{
     DIAG_PSB_UMA_MODE_ENV, DIAG_SHADOW_ANCHORS_ENV, DIAG_SHADOW_LOOP3_ENV,
