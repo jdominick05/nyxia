@@ -32,9 +32,9 @@ pub use registry::{DeferredTextureViewReaper, DescriptorRegistry, ResolvedCpuDes
 pub(crate) use storage::CpuDescriptorSlotStorage;
 pub use storage::{BufferViewMeta, CpuDescriptorSlot, HeapEntry, UavTextureSubresource};
 pub(crate) use storage::{
-    HeapCpuBacking, OwnedHeapBacking, try_alloc_descriptor_heap_backing_or_release,
-    try_alloc_descriptor_heap_last_synced, try_alloc_descriptor_heap_mirror,
-    try_alloc_descriptor_heap_storage,
+    HeapCpuBacking, OwnedHeapBacking, apply_texture_view_slot_change, slot_texture_view_id,
+    try_alloc_descriptor_heap_backing_or_release, try_alloc_descriptor_heap_last_synced,
+    try_alloc_descriptor_heap_mirror, try_alloc_descriptor_heap_storage,
 };
 #[cfg(test)]
 pub(crate) use storage::{

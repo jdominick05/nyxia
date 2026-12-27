@@ -1,6 +1,9 @@
 //! `ID3D12Device` COM object and `create_device` / `d3d12_create_device` entry points.
 
+#[cfg(not(test))]
 mod descriptors;
+#[cfg(test)]
+pub(crate) mod descriptors;
 mod pipelines;
 mod resources;
 mod sync;
@@ -573,6 +576,17 @@ impl Drop for DeviceState {
                 }
                 for view in deferred_views {
                     self.host.destroy_texture_view(view);
+                }
+                let mut dead_inline_views: std::collections::HashSet<
+                    gantry_host_api::TextureViewId,
+                > = inline_drop.live_views.iter().copied().collect();
+                for (_, _, view_ids, _) in &inline_drop.pending_retired {
+                    dead_inline_views.extend(view_ids.iter().copied());
+                }
+                if !dead_inline_views.is_empty() {
+                    let _ = self
+                        .descriptors
+                        .scrub_texture_views(&*self.host, &dead_inline_views);
                 }
                 for view in inline_drop.live_views {
                     self.host.destroy_texture_view(view);

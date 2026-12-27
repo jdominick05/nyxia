@@ -17551,7 +17551,7 @@ fn copy_host_descriptor_chunks_serializes_with_scrub_and_scrubs_src_and_dst() {
     let dst_host = dst.host_heap_id().unwrap();
     host.write_descriptors(src_host, 0, &[Descriptor::Texture(view)])
         .unwrap();
-    src.slots.write().unwrap()[0] = CpuDescriptorSlot::Shader(Descriptor::Texture(view));
+    src.set_slot_tracked(0, CpuDescriptorSlot::Shader(Descriptor::Texture(view)));
 
     let chunks = vec![DescriptorCopyChunk {
         dst_entry: Arc::clone(&dst),
@@ -18095,8 +18095,10 @@ fn recording_epoch_pins_open_and_closed_unsubmitted_cmdlists_and_ignores_idle() 
         ))
         .unwrap();
     let pinned_buf = host.create_buffer(&buf_desc).unwrap();
-    heap.state.entry.slots.write().unwrap()[0] =
-        CpuDescriptorSlot::Shader(Descriptor::Texture(pinned_view));
+    heap.state.entry.set_slot_tracked(
+        0,
+        CpuDescriptorSlot::Shader(Descriptor::Texture(pinned_view)),
+    );
     dev.state
         .deferred_texture_reaper
         .register_child_view(pinned_tex, pinned_view);

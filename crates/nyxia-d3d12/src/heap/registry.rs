@@ -30,6 +30,7 @@ use super::encoding::{
 };
 use super::storage::{
     BufferViewMeta, CpuDescriptorSlot, HeapCpuBacking, HeapEntry, UavTextureSubresource,
+    slot_texture_view_id,
 };
 #[cfg(test)]
 use super::storage::{OwnedHeapBacking, try_alloc_descriptor_heap_storage};
@@ -153,6 +154,16 @@ pub(super) struct DescriptorTokenTable {
     generation: u32,
     records: Vec<Option<DescriptorTokenRecord>>,
     dedup: HashMap<DescriptorTokenKey, u32>,
+    /// Sparse reverse index mapping each live texture view ID to its interned token IDs,
+    /// eliminating full-table scans during eviction/reap invalidation (`#1087`).
+    view_to_tokens: HashMap<TextureViewId, Vec<u32>>,
+}
+
+fn descriptor_texture_view_id(desc: Descriptor) -> Option<TextureViewId> {
+    match desc {
+        Descriptor::Texture(view) | Descriptor::StorageTexture(view) => Some(view),
+        _ => None,
+    }
 }
 
 impl DescriptorTokenTable {
@@ -161,6 +172,7 @@ impl DescriptorTokenTable {
             generation: allocate_registry_generation(),
             records: Vec::new(),
             dedup: HashMap::new(),
+            view_to_tokens: HashMap::new(),
         }
     }
 
@@ -193,6 +205,9 @@ impl DescriptorTokenTable {
             buffer_view_meta: normalized_meta,
         }));
         self.dedup.insert(key, token_id);
+        if let Some(view) = descriptor_texture_view_id(desc) {
+            self.view_to_tokens.entry(view).or_default().push(token_id);
+        }
         Some((token_id, self.generation))
     }
 
@@ -213,22 +228,22 @@ impl DescriptorTokenTable {
     }
 
     fn invalidate_texture_views(&mut self, dead_views: &HashSet<TextureViewId>) -> usize {
-        if dead_views.is_empty() {
+        if dead_views.is_empty() || self.view_to_tokens.is_empty() {
             return 0;
         }
         let mut invalidated = 0usize;
-        for slot in &mut self.records {
-            let matches_dead = slot.as_ref().is_some_and(|rec| {
-                matches!(
-                    rec.desc,
-                    Descriptor::Texture(view) | Descriptor::StorageTexture(view)
-                    if dead_views.contains(&view)
-                )
-            });
-            if matches_dead {
-                if let Some(rec) = slot.take()
-                    && let Some(desc_key) = DescriptorKey::from_descriptor(rec.desc)
-                {
+        for view in dead_views {
+            let Some(token_ids) = self.view_to_tokens.remove(view) else {
+                continue;
+            };
+            for token_id in token_ids {
+                let Some(slot) = self.records.get_mut((token_id - 1) as usize) else {
+                    continue;
+                };
+                let Some(rec) = slot.take() else {
+                    continue;
+                };
+                if let Some(desc_key) = DescriptorKey::from_descriptor(rec.desc) {
                     self.dedup.remove(&DescriptorTokenKey {
                         heap_type: rec.heap_type,
                         desc: desc_key,
@@ -840,9 +855,11 @@ impl DescriptorRegistry {
                         run_len as u32,
                     ));
                     for item in &resolved[run_start..run_start + run_len] {
-                        if let Some(target) = slots.get_mut(item.slot as usize) {
-                            *target = CpuDescriptorSlot::Shader(item.desc);
-                        }
+                        let _ = entry.replace_slot_tracked(
+                            &mut slots,
+                            item.slot,
+                            CpuDescriptorSlot::Shader(item.desc),
+                        );
                         entry.set_uav_subresource(item.slot, item.uav_subresource);
                         entry.set_buffer_view_meta(item.slot, item.buffer_view_meta);
                         if uses_last_synced {
@@ -859,9 +876,11 @@ impl DescriptorRegistry {
                             .is_ok()
                         {
                             host.descriptors_written(DescriptorRange::new(host_heap, item.slot, 1));
-                            if let Some(target) = slots.get_mut(item.slot as usize) {
-                                *target = CpuDescriptorSlot::Shader(item.desc);
-                            }
+                            let _ = entry.replace_slot_tracked(
+                                &mut slots,
+                                item.slot,
+                                CpuDescriptorSlot::Shader(item.desc),
+                            );
                             entry.set_uav_subresource(item.slot, item.uav_subresource);
                             entry.set_buffer_view_meta(item.slot, item.buffer_view_meta);
                             if uses_last_synced {
@@ -899,9 +918,11 @@ impl DescriptorRegistry {
                     .is_ok()
                 {
                     host.descriptors_written(DescriptorRange::new(host_heap, item.slot, 1));
-                    if let Some(target) = slots.get_mut(item.slot as usize) {
-                        *target = CpuDescriptorSlot::Shader(null_desc);
-                    }
+                    let _ = entry.replace_slot_tracked(
+                        &mut slots,
+                        item.slot,
+                        CpuDescriptorSlot::Shader(null_desc),
+                    );
                     entry.set_uav_subresource(item.slot, None);
                     entry.set_buffer_view_meta(item.slot, None);
                     if uses_last_synced {
@@ -968,17 +989,53 @@ impl DescriptorRegistry {
         covered_watched
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_token_live(
+        &self,
+        token_id: u32,
+        generation: u32,
+        expected_heap_type: u32,
+    ) -> bool {
+        self.tokens
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .resolve(token_id, generation, expected_heap_type)
+            .is_some()
+    }
+
+    /// Invalidate Xbox CPU descriptor tokens referencing any [`TextureViewId`] in `dead_views`
+    /// without mutating live shader-visible host descriptor heaps (`#1087`).
+    ///
+    /// Acquires `scrub_gate` write lock strictly around the O(dead_views + matching_tokens) CPU
+    /// token-table update so concurrent [`Self::sync_heap_range`] or descriptor writes/copies are
+    /// serialized with the caller's retirement snapshot, while zero `host.write_descriptors` calls
+    /// execute on live GPU heaps.
+    pub(crate) fn invalidate_texture_view_tokens(
+        &self,
+        dead_views: &HashSet<TextureViewId>,
+    ) -> usize {
+        if dead_views.is_empty() {
+            return 0;
+        }
+        let _scrub_guard = self.scrub_gate.write().unwrap_or_else(|p| p.into_inner());
+        let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
+        table.invalidate_texture_views(dead_views)
+    }
+
     /// Scrub every live `CBV_SRV_UAV` descriptor slot (including heaps detached from `heaps`
     /// while still referenced by a command list's `BoundTable`) and Xbox descriptor token
     /// referencing any [`TextureViewId`] in `dead_views`, replacing host heap entries with the
-    /// null resource descriptor before their parent texture is destroyed during live reclamation.
+    /// null resource descriptor before their parent texture is destroyed during reclamation.
+    ///
+    /// Uses each heap's sparse `texture_view_slots` reverse index and the token table's
+    /// `view_to_tokens` reverse index for O(dead_views) work without scanning full heaps (`#1087`).
     ///
     /// Preserves strict lock ordering (`scrub_gate` write -> `heaps` snapshot+drop ->
     /// `all_cbv_srv_uav_heaps` upgrade+prune+drop -> `tokens` write+drop -> per-heap `slots` ->
-    /// `uav_subresources` / `last_synced`). Owned CPU backing cells are zeroed under `slots`
-    /// atomically; guest-owned `Placed` RAM is never mutated, while `last_synced` is cleared for
-    /// both `Owned` and `Placed` heaps and token invalidation prevents [`Self::sync_heap_range`]
-    /// from ever re-materializing a dead view.
+    /// `texture_view_slots` / `uav_subresources` / `last_synced`). Owned CPU backing cells are
+    /// zeroed under `slots` atomically; guest-owned `Placed` RAM is never mutated, while
+    /// `last_synced` is cleared for both `Owned` and `Placed` heaps and token invalidation
+    /// prevents [`Self::sync_heap_range`] from ever re-materializing a dead view.
     pub(crate) fn scrub_texture_views(
         &self,
         host: &dyn HostGpu,
@@ -1027,20 +1084,35 @@ impl DescriptorRegistry {
         for entry in snapshot {
             let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
             let mut matching: Vec<u32> = Vec::new();
-            for (idx, slot) in slots.iter().enumerate() {
-                let is_dead = matches!(
-                    *slot,
-                    CpuDescriptorSlot::Shader(
-                        Descriptor::Texture(view) | Descriptor::StorageTexture(view)
-                    ) if dead_views.contains(&view)
-                );
-                if is_dead && let Ok(slot_u32) = u32::try_from(idx) {
-                    matching.push(slot_u32);
+            {
+                let mut index = entry
+                    .texture_view_slots
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                if index.is_empty() {
+                    continue;
+                }
+                for view in dead_views {
+                    if let Some(slot_set) = index.remove(view) {
+                        matching.extend(slot_set);
+                    }
                 }
             }
             if matching.is_empty() {
                 continue;
             }
+            // Confirm each candidate slot still holds a dead view (guards against stale entries).
+            matching.retain(|&s| {
+                slots
+                    .get(s as usize)
+                    .and_then(|slot| slot_texture_view_id(*slot))
+                    .is_some_and(|view| dead_views.contains(&view))
+            });
+            if matching.is_empty() {
+                continue;
+            }
+            matching.sort_unstable();
+            matching.dedup();
             let owned_storage = match &entry.cpu_backing {
                 HeapCpuBacking::Owned(storage) => Some(storage),
                 HeapCpuBacking::Placed(_) => None,
@@ -1307,6 +1379,7 @@ pub(crate) fn new_test_heap_entry(host: &Arc<dyn HostGpu>, count: u32) -> Arc<He
             crate::host_handle::OwnedDescriptorHeap::new_detached(Arc::clone(host), host_heap),
         )),
         slots: RwLock::new(slots),
+        texture_view_slots: RwLock::new(HashMap::new()),
         uav_subresources: RwLock::new(HashMap::new()),
         buffer_view_meta: RwLock::new(HashMap::new()),
         last_reconciled_shadow_gen: AtomicU64::new(0),

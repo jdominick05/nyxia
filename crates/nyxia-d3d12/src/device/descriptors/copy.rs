@@ -75,7 +75,7 @@ fn write_shader_descriptor_full(
         })
         .flatten();
     let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
-    let Some(target) = slots.get_mut(slot as usize) else {
+    let Some(&old_slot) = slots.get(slot as usize) else {
         return false;
     };
     if state
@@ -88,7 +88,9 @@ fn write_shader_descriptor_full(
     state
         .host
         .descriptors_written(DescriptorRange::new(host_heap, slot, 1));
-    *target = CpuDescriptorSlot::Shader(desc);
+    let new_slot = CpuDescriptorSlot::Shader(desc);
+    slots[slot as usize] = new_slot;
+    heap.track_texture_view_slot_change(slot, old_slot, new_slot);
     heap.set_uav_subresource(slot, uav_sub);
     heap.set_buffer_view_meta(slot, buf_meta);
     if is_xbox {
@@ -119,12 +121,22 @@ struct DescriptorCopyRange {
     count: u32,
 }
 
+#[cfg(not(test))]
 pub(in crate::device) struct DescriptorCopyChunk {
     pub(in crate::device) dst_entry: Arc<HeapEntry>,
     pub(in crate::device) dst_slot: u32,
     pub(in crate::device) src_entry: Arc<HeapEntry>,
     pub(in crate::device) src_slot: u32,
     pub(in crate::device) count: u32,
+}
+
+#[cfg(test)]
+pub(crate) struct DescriptorCopyChunk {
+    pub(crate) dst_entry: Arc<HeapEntry>,
+    pub(crate) dst_slot: u32,
+    pub(crate) src_entry: Arc<HeapEntry>,
+    pub(crate) src_slot: u32,
+    pub(crate) count: u32,
 }
 
 struct PreparedDescriptorWrite {
@@ -304,7 +316,29 @@ fn snapshot_copy_sources(
     Some(snapshot)
 }
 
+#[cfg(not(test))]
 pub(in crate::device) fn copy_host_descriptor_chunks(
+    host: &dyn HostGpu,
+    descriptors: &DescriptorRegistry,
+    device_origin: DeviceOrigin,
+    chunks: &[DescriptorCopyChunk],
+    total: u64,
+) -> bool {
+    copy_host_descriptor_chunks_inner(host, descriptors, device_origin, chunks, total)
+}
+
+#[cfg(test)]
+pub(crate) fn copy_host_descriptor_chunks(
+    host: &dyn HostGpu,
+    descriptors: &DescriptorRegistry,
+    device_origin: DeviceOrigin,
+    chunks: &[DescriptorCopyChunk],
+    total: u64,
+) -> bool {
+    copy_host_descriptor_chunks_inner(host, descriptors, device_origin, chunks, total)
+}
+
+fn copy_host_descriptor_chunks_inner(
     host: &dyn HostGpu,
     descriptors: &DescriptorRegistry,
     device_origin: DeviceOrigin,
@@ -402,7 +436,29 @@ pub(in crate::device) fn copy_host_descriptor_chunks(
         let Some(dst_slice) = dst_slots.get_mut(start..end) else {
             return false;
         };
-        dst_slice.copy_from_slice(src_slice);
+        let mut index_guard = None;
+        for (i, (dst, &src)) in dst_slice.iter_mut().zip(src_slice.iter()).enumerate() {
+            let old = *dst;
+            *dst = src;
+            let old_view = crate::heap::slot_texture_view_id(old);
+            let new_view = crate::heap::slot_texture_view_id(src);
+            if old_view != new_view {
+                let index = index_guard.get_or_insert_with(|| {
+                    chunk
+                        .dst_entry
+                        .texture_view_slots
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                });
+                crate::heap::apply_texture_view_slot_change(
+                    index,
+                    chunk.dst_slot + i as u32,
+                    old_view,
+                    new_view,
+                );
+            }
+        }
+        drop(index_guard);
         drop(dst_slots);
         chunk.dst_entry.copy_uav_subresources_from(
             &chunk.src_entry,

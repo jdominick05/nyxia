@@ -1,6 +1,6 @@
 //! CPU descriptor slot storage, backing allocations, and `HeapEntry`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -426,6 +426,12 @@ pub struct HeapEntry {
     pub host_heap: Option<Arc<crate::host_handle::OwnedDescriptorHeap>>,
     /// CPU-side slot mirror (used for RTV/DSV and descriptor validation).
     pub slots: RwLock<Vec<CpuDescriptorSlot>>,
+    /// Sparse reverse index mapping each live [`TextureViewId`] stored in `CBV_SRV_UAV` `slots`
+    /// (`Descriptor::Texture` / `Descriptor::StorageTexture`) to the slot indices referencing it,
+    /// eliminating full-heap linear scans during [`DescriptorRegistry::scrub_texture_views`].
+    ///
+    /// Lock order: acquired strictly AFTER `slots` (never reverse).
+    pub(crate) texture_view_slots: RwLock<HashMap<TextureViewId, HashSet<u32>>>,
     /// Sparse per-slot subresource metadata for `TEXTURE2D` / `TEXTURE2DARRAY` UAV views.
     pub(crate) uav_subresources: RwLock<HashMap<u32, UavTextureSubresource>>,
     /// Sparse per-slot buffer-view metadata for `ShadowArena` descriptor reconciliation (`#1066`).
@@ -495,6 +501,53 @@ impl HeapEntry {
     pub(crate) fn clear_reconciled_shadow_gen_preserving_patched(&self) {
         self.last_reconciled_shadow_gen
             .fetch_and(SHADOW_RECONCILED_PATCHED_FLAG, Ordering::AcqRel);
+    }
+
+    /// Update `texture_view_slots` when `slots[slot]` transitions from `old` to `new`.
+    ///
+    /// Lock order: caller holds `self.slots.write()`, never reverse.
+    pub(crate) fn track_texture_view_slot_change(
+        &self,
+        slot: u32,
+        old: CpuDescriptorSlot,
+        new: CpuDescriptorSlot,
+    ) {
+        let old_view = slot_texture_view_id(old);
+        let new_view = slot_texture_view_id(new);
+        if old_view == new_view {
+            return;
+        }
+        let mut index = self
+            .texture_view_slots
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        apply_texture_view_slot_change(&mut index, slot, old_view, new_view);
+    }
+
+    /// Replace `slots[slot]` with `new_slot` and keep `texture_view_slots` synchronized under the
+    /// caller's `slots` write lock.
+    #[inline]
+    pub(crate) fn replace_slot_tracked(
+        &self,
+        slots: &mut [CpuDescriptorSlot],
+        slot: u32,
+        new_slot: CpuDescriptorSlot,
+    ) -> bool {
+        let Some(target) = slots.get_mut(slot as usize) else {
+            return false;
+        };
+        let old = *target;
+        *target = new_slot;
+        self.track_texture_view_slot_change(slot, old, new_slot);
+        true
+    }
+
+    /// Convenience helper for tests inserting descriptors directly into a [`HeapEntry`] while
+    /// keeping `texture_view_slots` synchronized with `slots`.
+    #[cfg(test)]
+    pub(crate) fn set_slot_tracked(&self, slot: u32, new_slot: CpuDescriptorSlot) -> bool {
+        let mut slots = self.slots.write().unwrap_or_else(|p| p.into_inner());
+        self.replace_slot_tracked(&mut slots, slot, new_slot)
     }
 
     /// Record or clear subresource metadata for a UAV descriptor slot.
@@ -709,6 +762,7 @@ impl HeapEntry {
             },
             host_heap: None,
             slots: RwLock::new(Vec::new()),
+            texture_view_slots: RwLock::new(HashMap::new()),
             uav_subresources: RwLock::new(HashMap::new()),
             buffer_view_meta: RwLock::new(HashMap::new()),
             last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -736,5 +790,40 @@ impl HeapEntry {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => "sampler",
             _ => "other",
         }
+    }
+}
+
+/// Extract the [`TextureViewId`] referenced by a `CBV_SRV_UAV` shader texture descriptor slot.
+#[inline]
+pub(crate) fn slot_texture_view_id(slot: CpuDescriptorSlot) -> Option<TextureViewId> {
+    match slot {
+        CpuDescriptorSlot::Shader(Descriptor::Texture(view) | Descriptor::StorageTexture(view)) => {
+            Some(view)
+        }
+        _ => None,
+    }
+}
+
+/// Apply one `(old_view -> new_view)` transition for `slot` to a heap's reverse index.
+#[inline]
+pub(crate) fn apply_texture_view_slot_change(
+    index: &mut HashMap<TextureViewId, HashSet<u32>>,
+    slot: u32,
+    old_view: Option<TextureViewId>,
+    new_view: Option<TextureViewId>,
+) {
+    if old_view == new_view {
+        return;
+    }
+    if let Some(prev) = old_view
+        && let Some(slot_set) = index.get_mut(&prev)
+    {
+        slot_set.remove(&slot);
+        if slot_set.is_empty() {
+            index.remove(&prev);
+        }
+    }
+    if let Some(next) = new_view {
+        index.entry(next).or_default().insert(slot);
     }
 }
