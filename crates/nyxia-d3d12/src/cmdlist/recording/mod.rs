@@ -519,6 +519,12 @@ pub(super) struct PhaseRootState {
     /// Bound root descriptor parameter indices whose recorded span came from an unclamped UMA
     /// auto-import / `GuestVaSync` slab (`is_uma_slab && placed_rem.is_none()` at bind time).
     pub(super) unclamped_uma_descriptors: HashSet<u32>,
+    /// Bound root descriptor parameter indices backed by a host-imported UMA slab
+    /// (`is_uma_slab == true` at bind time, including placed buffers and `verified_bounded`
+    /// `sparse_alias`/`xmem_*` bindings). Used by `ShadowArena` mode so every mutating UMA-slab
+    /// descriptor routes into `ShadowArenaOwner` rather than mutating live `ImportedUmaSlab`
+    /// memory directly (`#1050`).
+    pub(super) uma_slab_descriptors: HashSet<u32>,
     /// Subset of `unclamped_uma_descriptors` whose recorded span was clamped at bind time to a
     /// trustworthy logical extent (`sparse_alias`, `xmem_alloc`, or `xmem_mapping`) while
     /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` was active (`#1009`). Always empty when `Off`.
@@ -534,6 +540,7 @@ impl PhaseRootState {
         self.constants.clear();
         self.descriptors.clear();
         self.unclamped_uma_descriptors.clear();
+        self.uma_slab_descriptors.clear();
         self.verified_bounded_descriptors.clear();
         self.tables.clear();
         self.dirty = false;
@@ -545,15 +552,17 @@ impl PhaseRootState {
     }
 
     /// Record a bound root descriptor `(address, size)` together with its snapshotted UMA
-    /// provenance (`is_unclamped_uma`), optional backing [`BufferId`], and optional internal
-    /// extent metadata (used only at guarded PSB skip-capture time), replacing any prior binding
-    /// on `param`.
+    /// provenance (`is_unclamped_uma`, `is_uma_slab`), optional backing [`BufferId`], and optional
+    /// internal extent metadata (used only at guarded PSB skip-capture time), replacing any prior
+    /// binding on `param`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn set_descriptor(
         &mut self,
         param: u32,
         address: u64,
         size: u64,
         is_unclamped_uma: bool,
+        is_uma_slab: bool,
         buffer_id: Option<BufferId>,
         extent_meta: Option<GuestExtentBindMeta>,
     ) {
@@ -563,6 +572,11 @@ impl PhaseRootState {
             self.unclamped_uma_descriptors.insert(param);
         } else {
             self.unclamped_uma_descriptors.remove(&param);
+        }
+        if is_uma_slab || is_unclamped_uma {
+            self.uma_slab_descriptors.insert(param);
+        } else {
+            self.uma_slab_descriptors.remove(&param);
         }
         // Any rebind clears prior diagnostic verification until the caller explicitly re-marks it.
         self.verified_bounded_descriptors.remove(&param);
@@ -581,6 +595,13 @@ impl PhaseRootState {
     #[inline]
     pub(super) fn has_unclamped_uma_root_descriptor(&self) -> bool {
         !self.unclamped_uma_descriptors.is_empty()
+    }
+
+    /// Whether any currently bound root descriptor in this phase is backed by a host-imported UMA
+    /// slab (`is_uma_slab == true`), including placed or `verified_bounded` descriptors (`#1050`).
+    #[inline]
+    pub(super) fn has_uma_slab_root_descriptor(&self) -> bool {
+        !self.uma_slab_descriptors.is_empty()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]

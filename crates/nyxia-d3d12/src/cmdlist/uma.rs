@@ -998,6 +998,43 @@ impl BufferAddressRegistry {
         (gpu_va < end).then(|| end - gpu_va)
     }
 
+    /// Strictly non-blocking sparse-alias translation for Windows VEH shadow queries (`#1050`).
+    ///
+    /// Uses `sparse_aliases.try_read()` ONLY (never blocks and never invokes HLE callbacks):
+    /// - `None` when the `sparse_aliases` lock is currently contended (or poisoned).
+    /// - `Some(Some(backing_va))` when `va` falls inside an active `UpdatePageMappingsX` sparse
+    ///   alias run, mapped to `run.backing_va + (va - run_start)`.
+    /// - `Some(None)` when `va` is zero or not covered by any active sparse alias run.
+    #[must_use]
+    pub fn try_translate_lookup_va(&self, va: u64) -> Option<Option<u64>> {
+        if va == 0 {
+            return Some(None);
+        }
+        let Ok(map) = self.sparse_aliases.try_read() else {
+            return None;
+        };
+        let Some((&start, &run)) = map.range(..=va).next_back() else {
+            return Some(None);
+        };
+        let Some(end) = start.checked_add(run.byte_len) else {
+            return Some(None);
+        };
+        if va < end {
+            Some(run.backing_va.checked_add(va - start))
+        } else {
+            Some(None)
+        }
+    }
+
+    /// Test helper holding the write lock on `sparse_aliases` to deterministically exercise
+    /// VEH-safe lock-contention paths (`#1050`).
+    #[cfg(test)]
+    pub(crate) fn lock_sparse_aliases_write_for_test(&self) -> impl Drop + '_ {
+        self.sparse_aliases
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Number of live placed-buffer logical extents currently tracked.
     #[must_use]
     pub fn live_placed_extent_count(&self) -> usize {

@@ -242,6 +242,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
         return DiagComputePsbDecision::Skip("unbounded_psb_bitcast");
     }
     let has_unclamped_uma = phase_root.has_unclamped_uma_root_descriptor();
+    let has_uma_slab = phase_root.has_uma_slab_root_descriptor();
     let require_shadow_safe_va = mutating_va_translated;
     if !uses_guarded_mutating && !require_shadow_safe_va {
         return DiagComputePsbDecision::Admit {
@@ -250,7 +251,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             use_shadow_safe_va_table: false,
         };
     }
-    if (has_unclamped_uma || require_shadow_safe_va) && mutating_unknown_root {
+    if (has_uma_slab || require_shadow_safe_va) && mutating_unknown_root {
         return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
     }
     let active_params = phase_root
@@ -260,7 +261,11 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
         .unwrap_or(&phase_root.params);
     let mut missing_shadows: Vec<gantry_host_api::BufferId> = Vec::new();
     let mut mutating_refs: Vec<(gantry_host_api::BufferId, u64, u64)> = Vec::new();
+    let mut shadow_only_refs: Vec<(gantry_host_api::BufferId, u64, u64)> = Vec::new();
     let mut zero_unbound_params: Vec<u32> = Vec::new();
+    // Loop 1: route EVERY mutating UMA-slab root descriptor (`sparse_alias`, `xmem_alloc`,
+    // `xmem_mapping`, `virtual_region`, AND `ImportedUmaSlab`-backed placed buffers) into
+    // `ShadowArenaOwner` so `ShadowArena` mode never writes directly to live guest memory (`#1050`).
     let mut rem = mutating_root_param_mask;
     while rem != 0 {
         let param = rem.trailing_zeros();
@@ -280,9 +285,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             zero_unbound_params.push(param);
             continue;
         };
-        if phase_root.unclamped_uma_descriptors.contains(&param)
-            && !phase_root.verified_bounded_descriptors.contains(&param)
-        {
+        if phase_root.uma_slab_descriptors.contains(&param) {
             let Some(slab_id) = buf_id_opt else {
                 return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
             };
@@ -306,18 +309,19 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             }
         }
     }
-    // For verified VA-translated mutating writes, require shadows for ALL bound unclamped UMA
-    // root descriptors on the dispatch (both mutating and read-only, including any marked
-    // `verified_bounded`) so VA-translated reads and writes targeting bound slabs hit GPU-only
-    // shadow chunks rather than live host-imported UMA memory (`#1036`).
+    // Loop 2: for verified VA-translated mutating writes, require shadows for ALL remaining
+    // read-only UMA-slab root descriptors on the dispatch (including placed and `verified_bounded`)
+    // so VA-translated reads and writes targeting bound slabs hit GPU-only shadow chunks rather
+    // than live host-imported UMA memory (`#1036`). Keep read-only shadow allocations in
+    // `shadow_only_refs` (never `mutating_refs`) so read-only SRVs/CBVs are not pushed into
+    // `recorded_mutating_shadow_subranges` for `bvh_validate` (`#1050`).
     if require_shadow_safe_va {
-        let mut uma_params: Vec<u32> = phase_root
-            .unclamped_uma_descriptors
-            .iter()
-            .copied()
-            .collect();
+        let mut uma_params: Vec<u32> = phase_root.uma_slab_descriptors.iter().copied().collect();
         uma_params.sort_unstable();
         for param in uma_params {
+            if param < 64 && (mutating_root_param_mask & (1u64 << param)) != 0 {
+                continue;
+            }
             let Some(&(host_addr, size, buf_id_opt, _)) = phase_root.descriptors.get(&param) else {
                 continue;
             };
@@ -335,11 +339,11 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             }
             match sa.resolve_root_descriptor(slab_id, host_addr, size) {
                 Ok(_) => {
-                    if !mutating_refs
+                    if !shadow_only_refs
                         .iter()
                         .any(|&(s, a, z)| s == slab_id && a == host_addr && z == size)
                     {
-                        mutating_refs.push((slab_id, host_addr, size));
+                        shadow_only_refs.push((slab_id, host_addr, size));
                     }
                 }
                 Err(super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
@@ -354,7 +358,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     if !missing_shadows.is_empty() {
         return DiagComputePsbDecision::NeedsShadows(missing_shadows);
     }
-    if mutating_refs.is_empty() {
+    if mutating_refs.is_empty() && shadow_only_refs.is_empty() {
         DiagComputePsbDecision::Admit {
             via_diag: has_unclamped_uma,
             zero_unbound_params,

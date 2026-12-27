@@ -1122,11 +1122,11 @@ fn skip_event_psb_attribution_selects_phase_root_and_falls_back_to_unknown() {
         register_space: 0,
     }];
     rec.graphics_root
-        .set_descriptor(0, 0x1000, 1024, true, Some(buf_a), None);
+        .set_descriptor(0, 0x1000, 1024, true, true, Some(buf_a), None);
     // Param 1 has no entry in `params` -> kind must fall back to `"unknown"`, and `None` buffer
     // ID must emit no `opaque_buffer_id`.
     rec.graphics_root
-        .set_descriptor(1, 0x2000, 512, false, None, None);
+        .set_descriptor(1, 0x2000, 512, false, false, None, None);
 
     rec.compute_root = PhaseRootState::default();
     rec.compute_root.params = vec![RootParamMeta::Uav {
@@ -1134,7 +1134,7 @@ fn skip_event_psb_attribution_selects_phase_root_and_falls_back_to_unknown() {
         register_space: 0,
     }];
     rec.compute_root
-        .set_descriptor(0, 0x3000, 2048, true, Some(buf_b), None);
+        .set_descriptor(0, 0x3000, 2048, true, true, Some(buf_b), None);
 
     rec.record_frame_inspect_skip(
         "unbounded_psb_bitcast_draws",
@@ -1208,7 +1208,7 @@ fn skip_event_psb_attribution_selects_phase_root_and_falls_back_to_unknown() {
 
     // Replacing param 0 with `buffer_id = None` removes the stale `BufferId`.
     rec.compute_root
-        .set_descriptor(0, 0x4000, 256, false, None, None);
+        .set_descriptor(0, 0x4000, 256, false, false, None, None);
     assert_eq!(
         rec.compute_root.descriptors.get(&0),
         Some(&(0x4000, 256, None, None))
@@ -2094,7 +2094,7 @@ fn diag_psb_uma_verified_extent_clamping_admission_and_fail_closed_invariants() 
         rec.compute_pso_mutating_root_param_mask = (1u64 << 1) | (1u64 << 2);
         rec.compute_root.descriptors.remove(&2);
         rec.compute_root
-            .set_descriptor(1, 0x1000, 1024, false, None, None);
+            .set_descriptor(1, 0x1000, 1024, false, false, None, None);
         assert_eq!(
             rec.eval_compute_psb_bitcast_skip_reason(DiagPsbUmaMode::VerifiedExtent),
             Some("guarded_mutating_psb_unclamped_uma")

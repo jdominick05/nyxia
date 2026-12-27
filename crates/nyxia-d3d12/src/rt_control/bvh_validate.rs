@@ -286,8 +286,9 @@ pub fn validate_bvh_subrange(before: &[u8], after: &[u8]) -> BvhValidationSnapsh
 /// cycle-safe visited-granule set without recursing into triangle payloads or assuming any
 /// undocumented BVH header layout:
 ///
-/// - Completely zeroed nodes (including an all-zero buffer) are skipped so `0x0000_0000` words are
-///   not miscounted as triangle pointers.
+/// - Completely zeroed nodes (including an all-zero buffer) and individual `0x0000_0000` padding
+///   dwords inside non-zero granules are skipped so zero words are not miscounted as triangle
+///   pointers targeting granule `0` (`#1050`).
 /// - `empty_child == u32::MAX` is counted as neither valid nor invalid.
 /// - Pointer tags `6` and `7` (no instance node type in `rdna2_public_spec()`) are counted under
 ///   `invalid_unsupported_tag`.
@@ -392,7 +393,7 @@ pub fn validate_bvh_subrange_with_extent(
                 after[ptr_off + 2],
                 after[ptr_off + 3],
             ]);
-            if ptr == empty_child {
+            if ptr == empty_child || ptr == 0 {
                 continue;
             }
             let tag = (ptr >> type_shift) & type_mask;
@@ -883,6 +884,53 @@ mod tests {
         assert_eq!(snap.tri_child_ptrs, 0);
         assert_eq!(snap.valid_child_ptrs, 0);
         assert_eq!(snap.invalid_child_ptrs, 0);
+    }
+
+    #[test]
+    fn validate_bvh_subrange_skips_zero_padding_words_inside_nonzero_granules() {
+        // Case 1: Non-zero granule 0 whose child pointer slots [0, 4, 8, 12] are all 0x0000_0000
+        // padding words (with non-zero bytes later in the granule). Zero words MUST be skipped
+        // instead of miscounted as triangle pointers targeting granule 0 (`#1050`).
+        let before = vec![0u8; 128];
+        let mut after_padding_only = vec![0u8; 128];
+        write_u32(&mut after_padding_only, 16, 0x3F80_0000);
+        write_u32(&mut after_padding_only, 20, 0xDEAD_BEEF);
+
+        let snap_pad = validate_bvh_subrange(&before, &after_padding_only);
+        assert_eq!(snap_pad.populated_granules, 1);
+        assert_eq!(snap_pad.tri_child_ptrs, 0);
+        assert_eq!(snap_pad.valid_tri_child_ptrs, 0);
+        assert_eq!(snap_pad.valid_child_ptrs, 0);
+        assert_eq!(snap_pad.invalid_child_ptrs, 0);
+
+        // Case 2: Non-zero granule 0 mixing 0x0000_0000 padding with genuine non-zero triangle
+        // pointers (gran_idx >= 1 with tag 0, and gran_idx == 0 with tags 1..=3): zero padding is
+        // skipped while every non-zero triangle pointer still validates cleanly.
+        let mut after_mixed = vec![0u8; 128];
+        write_u32(&mut after_mixed, 0, 0x0000_0000); // zero padding -> skipped
+        write_u32(&mut after_mixed, 4, encode_ptr(1, 0)); // tri @ granule 1 (tag 0) -> valid
+        write_u32(&mut after_mixed, 8, encode_ptr(0, 1)); // tri @ granule 0 (tag 1) -> valid
+        write_u32(&mut after_mixed, 12, encode_ptr(0, 3)); // tri @ granule 0 (tag 3) -> valid
+
+        let snap_mixed = validate_bvh_subrange(&before, &after_mixed);
+        assert_eq!(snap_mixed.populated_granules, 1);
+        assert_eq!(snap_mixed.tri_child_ptrs, 3);
+        assert_eq!(snap_mixed.valid_tri_child_ptrs, 3);
+        assert_eq!(snap_mixed.valid_child_ptrs, 3);
+        assert_eq!(snap_mixed.invalid_child_ptrs, 0);
+
+        // Case 3: tag 2 at granule 0 + u32::MAX empty + two 0x0000_0000 padding words -> 1 valid tri.
+        let mut after_tag2 = vec![0u8; 128];
+        write_u32(&mut after_tag2, 0, encode_ptr(0, 2));
+        write_u32(&mut after_tag2, 4, u32::MAX);
+        write_u32(&mut after_tag2, 8, 0x0000_0000);
+        write_u32(&mut after_tag2, 12, 0x0000_0000);
+
+        let snap_tag2 = validate_bvh_subrange(&before, &after_tag2);
+        assert_eq!(snap_tag2.tri_child_ptrs, 1);
+        assert_eq!(snap_tag2.valid_tri_child_ptrs, 1);
+        assert_eq!(snap_tag2.valid_child_ptrs, 1);
+        assert_eq!(snap_tag2.invalid_child_ptrs, 0);
     }
 
     #[test]

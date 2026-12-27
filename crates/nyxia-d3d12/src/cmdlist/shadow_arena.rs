@@ -280,21 +280,38 @@ struct ShadowArenaState {
 }
 
 /// Lightweight POD query slice registered weakly in [`ACTIVE_SHADOW_ARENAS`] so Windows VEH
-/// handlers can inspect shadowed guest VA membership strictly via `try_lock` without ever
-/// retaining or dropping `HostGpu`, `BufferAddressRegistry`, or `DeferredBufferReaper` handles.
+/// handlers can inspect shadowed guest VA membership strictly via `try_lock` / `try_read` without
+/// ever blocking or retaining strong handles to `HostGpu`, `BufferAddressRegistry`, or
+/// `DeferredBufferReaper` (`#1046`, `#1050`).
 struct ShadowArenaQueryState {
     /// Lock-free fast-path indicator (`false` while no shadow entries exist).
     has_shadows: AtomicBool,
     state: Mutex<ShadowArenaState>,
+    /// Weak handle to the device's [`BufferAddressRegistry`] for non-blocking `sparse_aliases`
+    /// resolution in [`try_query_shadowed_guest_va`]. Guaranteed strongly held by
+    /// `ShadowArenaCore` while registered in [`ACTIVE_SHADOW_ARENAS`] because
+    /// [`ShadowArenaOwner::drop`] unregisters under the write lock before dropping `core`.
+    buffer_addrs: Weak<BufferAddressRegistry>,
 }
 
-impl Default for ShadowArenaQueryState {
-    fn default() -> Self {
+impl ShadowArenaQueryState {
+    fn new(buffer_addrs: Weak<BufferAddressRegistry>) -> Self {
         Self {
             has_shadows: AtomicBool::new(false),
             state: Mutex::new(ShadowArenaState::default()),
+            buffer_addrs,
         }
     }
+}
+
+#[inline]
+fn entry_contains_va(entry: &ShadowArenaEntry, va: u64) -> bool {
+    entry.guest_base != 0
+        && va >= entry.guest_base
+        && entry
+            .guest_base
+            .checked_add(entry.slab_size)
+            .is_some_and(|end| va < end)
 }
 
 static ACTIVE_SHADOW_ARENAS: OnceLock<RwLock<Vec<Weak<ShadowArenaQueryState>>>> = OnceLock::new();
@@ -323,8 +340,10 @@ fn unregister_active_shadow_arena(query: &Arc<ShadowArenaQueryState>) {
     guard.retain(|w| w.strong_count() > 0 && !Weak::ptr_eq(w, &weak));
 }
 
-/// Non-blocking query returning whether `va` falls within `[entry.guest_base, entry.guest_base +
-/// entry.slab_size)` of any currently live shadow arena entry across active devices (`#1046`).
+/// Non-blocking query returning whether `va` (either directly or via an active
+/// `UpdatePageMappingsX` sparse alias resolved through [`BufferAddressRegistry::try_translate_lookup_va`])
+/// falls within `[entry.guest_base, entry.guest_base + entry.slab_size)` of any currently live
+/// shadow arena entry across active devices (`#1046`, `#1050`).
 ///
 /// Safe to invoke from a Windows VEH handler: uses strictly `try_read()` / `try_lock()` and
 /// returns `None` if any lock is contended rather than blocking.
@@ -351,15 +370,28 @@ pub fn try_query_shadowed_guest_va(va: u64) -> Option<bool> {
             saw_contended = true;
             continue;
         };
-        for entry in state.entries.values() {
-            if entry.guest_base != 0
-                && va >= entry.guest_base
-                && entry
-                    .guest_base
-                    .checked_add(entry.slab_size)
-                    .is_some_and(|end| va < end)
-            {
-                return Some(true);
+        if state
+            .entries
+            .values()
+            .any(|entry| entry_contains_va(entry, va))
+        {
+            return Some(true);
+        }
+        if let Some(buffer_addrs) = query.buffer_addrs.upgrade() {
+            match buffer_addrs.try_translate_lookup_va(va) {
+                Some(Some(backing_va)) => {
+                    if state
+                        .entries
+                        .values()
+                        .any(|entry| entry_contains_va(entry, backing_va))
+                    {
+                        return Some(true);
+                    }
+                }
+                Some(None) => {}
+                None => {
+                    saw_contended = true;
+                }
             }
         }
     }
@@ -807,7 +839,7 @@ impl ShadowArenaOwner {
         buffer_addrs: Arc<BufferAddressRegistry>,
         deferred_buffer_reaper: Arc<DeferredBufferReaper>,
     ) -> Self {
-        let query = Arc::new(ShadowArenaQueryState::default());
+        let query = Arc::new(ShadowArenaQueryState::new(Arc::downgrade(&buffer_addrs)));
         register_active_shadow_arena(&query);
         let core = Arc::new(ShadowArenaCore {
             host,
@@ -1215,6 +1247,17 @@ impl ShadowArenaOwner {
     /// `DeviceState::drop` destroys them under its single `wait_idle()` quiesce pass.
     pub(crate) fn retire_all_for_device_drop(&self) {
         self.core.retire_all_for_device_drop();
+    }
+
+    /// Test helper holding the query state mutex to deterministically exercise VEH-safe
+    /// lock-contention paths (`#1050`).
+    #[cfg(test)]
+    pub(crate) fn lock_query_state_for_test(&self) -> impl Drop + '_ {
+        self.core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 }
 
