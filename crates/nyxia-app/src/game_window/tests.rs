@@ -27,9 +27,11 @@ use super::pill::{
 use super::state::{
     BTN_A, BTN_B, BTN_BACK, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT, BTN_DPAD_UP,
     BTN_LEFT_SHOULDER, BTN_LEFT_THUMB, BTN_RIGHT_SHOULDER, BTN_RIGHT_THUMB, BTN_START, BTN_X,
-    BTN_Y, SuppressedHotkeyKeys, compute_aspect_letterbox_rect, format_screenshot_filename,
+    BTN_Y, DIAG_AUTO_PRESS_A_HOLD_MS, DIAG_AUTO_PRESS_A_MAX_PULSES, DiagAutoPressA,
+    SuppressedHotkeyKeys, compute_aspect_letterbox_rect, format_screenshot_filename,
     keyboard_to_gamepad_state, keyboard_to_gamepad_state_suppressed, mapping_to_gamepad,
-    mouse_release_shortcut_pressed, resolve_screenshots_dir, save_frame_screenshot_atomic,
+    mouse_release_shortcut_pressed, parse_diag_auto_press_a_ms, resolve_screenshots_dir,
+    resolve_slot0_gamepad_input, save_frame_screenshot_atomic,
 };
 
 #[test]
@@ -1569,4 +1571,95 @@ fn native_overlay_represent_gate_enforces_stall_pill_cadence_and_close_guards() 
         None,
         t0,
     ));
+}
+
+#[test]
+fn parse_diag_auto_press_a_ms_validates_sorts_dedups_and_caps() {
+    assert_eq!(parse_diag_auto_press_a_ms(None), Vec::<u64>::new());
+    assert_eq!(parse_diag_auto_press_a_ms(Some("")), Vec::<u64>::new());
+    assert_eq!(
+        parse_diag_auto_press_a_ms(Some(" ,  , ")),
+        Vec::<u64>::new()
+    );
+    assert_eq!(parse_diag_auto_press_a_ms(Some("12000")), vec![12_000]);
+    assert_eq!(
+        parse_diag_auto_press_a_ms(Some("20000, 12000, 12000")),
+        vec![12_000, 20_000]
+    );
+    // Any invalid non-empty token fails closed.
+    assert_eq!(
+        parse_diag_auto_press_a_ms(Some("12000,bad")),
+        Vec::<u64>::new()
+    );
+    assert_eq!(parse_diag_auto_press_a_ms(Some("-5")), Vec::<u64>::new());
+    // Capped at DIAG_AUTO_PRESS_A_MAX_PULSES (8) after sorting and dedup.
+    let many = (0..12)
+        .rev()
+        .map(|i| (i * 1000).to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let parsed = parse_diag_auto_press_a_ms(Some(&many));
+    assert_eq!(parsed.len(), DIAG_AUTO_PRESS_A_MAX_PULSES);
+    assert_eq!(parsed, vec![0, 1000, 2000, 3000, 4000, 5000, 6000, 7000]);
+}
+
+#[test]
+fn diag_auto_press_a_active_at_enforces_half_open_window_and_saturates() {
+    let empty = DiagAutoPressA::from_pulses(Vec::new());
+    assert!(!empty.is_active());
+    assert!(!empty.active_at(0));
+
+    let schedule = DiagAutoPressA::from_pulses(vec![12_000, 20_000, u64::MAX]);
+    assert!(!schedule.active_at(11_999));
+    assert!(schedule.active_at(12_000));
+    assert!(schedule.active_at(12_000 + DIAG_AUTO_PRESS_A_HOLD_MS - 1));
+    assert!(!schedule.active_at(12_000 + DIAG_AUTO_PRESS_A_HOLD_MS));
+    assert!(!schedule.active_at(19_999));
+    assert!(schedule.active_at(20_000));
+    assert!(!schedule.active_at(20_000 + DIAG_AUTO_PRESS_A_HOLD_MS));
+    // u64::MAX does not overflow or panic.
+    assert!(!schedule.active_at(u64::MAX - 1));
+    assert!(!schedule.active_at(u64::MAX));
+}
+
+#[test]
+fn resolve_slot0_gamepad_input_handles_unfocused_diag_pulse_and_overlay_guard() {
+    let hw = GamepadState {
+        connected: true,
+        buttons: BTN_B,
+        ..Default::default()
+    };
+    let kb = GamepadState::default();
+
+    // Unfocused multi-window, overlay closed, pulse active -> only connected + BTN_A.
+    assert_eq!(
+        resolve_slot0_gamepad_input(false, false, false, true, hw, kb),
+        Some(GamepadState {
+            connected: true,
+            buttons: BTN_A,
+            ..Default::default()
+        })
+    );
+    // Unfocused multi-window, overlay closed, pulse inactive -> cleared (buttons == 0).
+    assert_eq!(
+        resolve_slot0_gamepad_input(false, false, false, false, hw, kb).unwrap_or_default(),
+        GamepadState::default()
+    );
+    // Overlay open always suppresses both live input and diagnostic pulse (buttons == 0).
+    assert_eq!(
+        resolve_slot0_gamepad_input(true, true, true, true, hw, kb).unwrap_or_default(),
+        GamepadState::default()
+    );
+    assert_eq!(
+        resolve_slot0_gamepad_input(false, false, true, true, hw, kb).unwrap_or_default(),
+        GamepadState::default()
+    );
+    // Single-window or focused merges BTN_A onto live input.
+    let merged =
+        resolve_slot0_gamepad_input(true, false, false, true, hw, kb).expect("active slot 0");
+    assert!(merged.connected);
+    assert_eq!(merged.buttons, BTN_A | BTN_B);
+    let released =
+        resolve_slot0_gamepad_input(true, false, false, false, hw, kb).expect("live slot 0");
+    assert_eq!(released.buttons, BTN_B);
 }
