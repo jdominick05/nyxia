@@ -44,32 +44,101 @@ pub(super) enum MachineAction {
     Finish { start_frame: u64, end_frame: u64 },
 }
 
+/// Observed rendering-milestone flags sampled at a present boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct FrameMilestoneState {
+    /// `true` once any 3D/compute workload (`draw_calls`, `mesh_draws_recorded`,
+    /// `compute_dispatches`, or recorded `ExecuteIndirect` draw/dispatch) has been observed,
+    /// matching [`FrameSink`] / `TimeToFirst3dTracker` semantics.
+    pub(super) has_3d: bool,
+    /// `true` once any RT activity (RT builder/traversal timestamps, `diag_psb_uma_admitted`,
+    /// `diag_shadow_admitted`, or `bvh_validation.subranges_checked`) has been observed.
+    pub(super) has_rt: bool,
+}
+
+impl FrameMilestoneState {
+    /// Pure milestone classifier from plain-data snapshots (unit-testable without global state).
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn from_snapshots(
+        milestones: &GpuExecutionMilestonesSnapshot,
+        execute_indirect: &crate::trace::ExecuteIndirectTelemetrySnapshot,
+        rt_timestamps: Option<&crate::rt_control::RtTimestampsSnapshot>,
+        bvh_validation: Option<&crate::rt_control::BvhValidationSnapshot>,
+    ) -> Self {
+        let has_3d = milestones.draw_calls > 0
+            || milestones.mesh_draws_recorded > 0
+            || milestones.compute_dispatches > 0
+            || execute_indirect.draw.recorded > 0
+            || execute_indirect.draw_indexed.recorded > 0
+            || execute_indirect.dispatch.recorded > 0
+            || execute_indirect.dispatch_mesh.recorded > 0;
+        let has_rt = milestones.diag_psb_uma_admitted > 0
+            || milestones.diag_shadow_admitted > 0
+            || rt_timestamps
+                .is_some_and(|rt| rt.builder_dispatches > 0 || rt.traversal_dispatches > 0)
+            || bvh_validation.is_some_and(|bv| bv.subranges_checked > 0);
+        Self { has_3d, has_rt }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct InspectStateMachine {
     phase: MachinePhase,
+    frames_since_3d: Option<u64>,
+    frames_since_rt: Option<u64>,
 }
 
 impl InspectStateMachine {
     pub(super) const fn new() -> Self {
         Self {
             phase: MachinePhase::Armed,
+            frames_since_3d: None,
+            frames_since_rt: None,
         }
+    }
+
+    pub(super) const fn needs_3d_poll(&self) -> bool {
+        matches!(self.phase, MachinePhase::Armed) && self.frames_since_3d.is_none()
+    }
+
+    pub(super) const fn needs_rt_poll(&self) -> bool {
+        matches!(self.phase, MachinePhase::Armed) && self.frames_since_rt.is_none()
     }
 
     pub(super) fn step(
         &mut self,
         frame_index: u64,
         config: &FrameInspectConfig,
+        milestones: FrameMilestoneState,
         poll_trigger_file: impl FnOnce() -> bool,
     ) -> MachineAction {
         match self.phase {
             MachinePhase::Armed => {
+                if let Some(count) = self.frames_since_3d.as_mut() {
+                    *count = count.saturating_add(1);
+                } else if milestones.has_3d {
+                    self.frames_since_3d = Some(0);
+                }
+                if let Some(count) = self.frames_since_rt.as_mut() {
+                    *count = count.saturating_add(1);
+                } else if milestones.has_rt {
+                    self.frames_since_rt = Some(0);
+                }
+
                 let frame_ready = config
                     .trigger_frame
                     .is_some_and(|target| frame_index >= target);
+                let after_3d_ready = config
+                    .trigger_after_3d_frames
+                    .is_some_and(|target| self.frames_since_3d.is_some_and(|n| n >= target));
+                let after_rt_ready = config
+                    .trigger_after_rt_frames
+                    .is_some_and(|target| self.frames_since_rt.is_some_and(|n| n >= target));
+                let non_file_ready = frame_ready || after_3d_ready || after_rt_ready;
                 let file_ready =
-                    !frame_ready && config.trigger_file.is_some() && poll_trigger_file();
-                if frame_ready || file_ready {
+                    !non_file_ready && config.trigger_file.is_some() && poll_trigger_file();
+                if non_file_ready || file_ready {
                     let start_frame = frame_index.saturating_add(1);
                     self.phase = MachinePhase::Capturing { start_frame };
                     MachineAction::Start { frame_index }
@@ -114,9 +183,11 @@ pub(super) fn inspect_config() -> Option<&'static FrameInspectConfig> {
             PHASE.store(initial_phase, Ordering::Release);
             if let Some(ref c) = cfg {
                 emit_inspect_line(&format!(
-                    "[nyxia-d3d12] frame_inspect action=init trigger_frame={:?} trigger_file={} max_bytes={} png_targets={} exit_after_capture={} watch_tex_ids={} watch_desc_slots={} watch_psos={}",
+                    "[nyxia-d3d12] frame_inspect action=init trigger_frame={:?} trigger_file={} trigger_after_3d_frames={:?} trigger_after_rt_frames={:?} max_bytes={} png_targets={} exit_after_capture={} watch_tex_ids={} watch_desc_slots={} watch_psos={}",
                     c.trigger_frame,
                     c.trigger_file.is_some(),
+                    c.trigger_after_3d_frames,
+                    c.trigger_after_rt_frames,
                     c.max_bytes,
                     c.png_targets,
                     c.exit_after_capture,
@@ -232,6 +303,36 @@ pub(crate) fn notify_frame_presented(
     on_frame_presented(host, config, frame_index, presented_tex, sink);
 }
 
+fn sample_live_frame_milestones(
+    config: &FrameInspectConfig,
+    needs_3d: bool,
+    needs_rt: bool,
+) -> FrameMilestoneState {
+    let has_3d = if needs_3d && config.trigger_after_3d_frames.is_some() {
+        crate::trace::observed_gpu_draw_and_dispatch_count() > 0
+    } else {
+        false
+    };
+    let has_rt = if needs_rt && config.trigger_after_rt_frames.is_some() {
+        let gm = crate::trace::gpu_execution_milestones();
+        if gm.diag_psb_uma_admitted.load(Ordering::Relaxed) > 0
+            || gm.diag_shadow_admitted.load(Ordering::Relaxed) > 0
+        {
+            true
+        } else {
+            let rt_ts = crate::rt_control::snapshot_global_rt_timestamps();
+            if rt_ts.builder_dispatches > 0 || rt_ts.traversal_dispatches > 0 {
+                true
+            } else {
+                crate::rt_control::snapshot_global_bvh_validation().subranges_checked > 0
+            }
+        }
+    } else {
+        false
+    };
+    FrameMilestoneState { has_3d, has_rt }
+}
+
 fn on_frame_presented(
     host: &Arc<dyn HostGpu>,
     config: &FrameInspectConfig,
@@ -240,9 +341,14 @@ fn on_frame_presented(
     sink: Option<&FrameSink>,
 ) {
     let op_guard = INSPECT_OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (needs_3d, needs_rt) = {
+        let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        (st.needs_3d_poll(), st.needs_rt_poll())
+    };
+    let milestones = sample_live_frame_milestones(config, needs_3d, needs_rt);
     let action = {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        st.step(frame_index, config, || {
+        st.step(frame_index, config, milestones, || {
             config
                 .trigger_file
                 .as_deref()

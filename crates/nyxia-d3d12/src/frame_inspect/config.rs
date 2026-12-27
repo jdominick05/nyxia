@@ -60,6 +60,14 @@ pub(crate) struct FrameInspectConfig {
     pub(crate) out_dir: String,
     pub(crate) trigger_file: Option<String>,
     pub(crate) trigger_frame: Option<u64>,
+    /// Optional rendering-milestone trigger: arm capture `N` presented frames after first 3D
+    /// rendering (draws, mesh draws, compute dispatches, or recorded indirect draws/dispatches)
+    /// is observed (`0` triggers immediately on the first present once 3D is observed).
+    pub(crate) trigger_after_3d_frames: Option<u64>,
+    /// Optional RT-milestone trigger: arm capture `N` presented frames after first RT activity
+    /// (RT builder/traversal timestamps, `diag_psb_uma_admitted`, `diag_shadow_admitted`, or
+    /// `bvh_validation.subranges_checked`) is observed (`0` triggers immediately on that present).
+    pub(crate) trigger_after_rt_frames: Option<u64>,
     pub(crate) max_bytes: u64,
     pub(crate) png_targets: usize,
     pub(crate) exit_after_capture: bool,
@@ -147,7 +155,9 @@ pub(crate) fn parse_watch_psos(raw: &str) -> Vec<u64> {
 /// Parse frame-inspector configuration from an environment lookup closure.
 ///
 /// Requires `NYXIA_FRAME_INSPECT_OUT` and at least one trigger
-/// (`NYXIA_FRAME_INSPECT_TRIGGER_FILE` or `NYXIA_FRAME_INSPECT_FRAME`).
+/// (`NYXIA_FRAME_INSPECT_TRIGGER_FILE`, `NYXIA_FRAME_INSPECT_FRAME`,
+/// `NYXIA_FRAME_INSPECT_TRIGGER_AFTER_3D_FRAMES`, or
+/// `NYXIA_FRAME_INSPECT_TRIGGER_AFTER_RT_FRAMES`).
 pub(crate) fn parse_frame_inspect_config(
     get_env: impl Fn(&str) -> Option<String>,
 ) -> Option<FrameInspectConfig> {
@@ -159,8 +169,16 @@ pub(crate) fn parse_frame_inspect_config(
         .filter(|v| !v.is_empty() && !v.contains('\0'));
     let trigger_frame =
         get_env("NYXIA_FRAME_INSPECT_FRAME").and_then(|v| v.trim().parse::<u64>().ok());
+    let trigger_after_3d_frames = get_env("NYXIA_FRAME_INSPECT_TRIGGER_AFTER_3D_FRAMES")
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let trigger_after_rt_frames = get_env("NYXIA_FRAME_INSPECT_TRIGGER_AFTER_RT_FRAMES")
+        .and_then(|v| v.trim().parse::<u64>().ok());
 
-    if trigger_file.is_none() && trigger_frame.is_none() {
+    if trigger_file.is_none()
+        && trigger_frame.is_none()
+        && trigger_after_3d_frames.is_none()
+        && trigger_after_rt_frames.is_none()
+    {
         return None;
     }
 
@@ -188,6 +206,8 @@ pub(crate) fn parse_frame_inspect_config(
         out_dir,
         trigger_file,
         trigger_frame,
+        trigger_after_3d_frames,
+        trigger_after_rt_frames,
         max_bytes,
         png_targets,
         exit_after_capture,
