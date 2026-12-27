@@ -2104,8 +2104,8 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
             tri_hits: 7,
             box_hits: 18,
             invalid_nodes: 2,
-            reserved0: 0,
-            reserved1: 0,
+            tri_bad_or_degenerate: 5,
+            translate_invalid_nodes: 1,
         },
     ));
     let pop_json = render_boot_summary_json(&populated).expect("serialize populated");
@@ -2117,9 +2117,34 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
     assert_eq!(pop_val["bvh_telemetry"]["tri_hits"], 7);
     assert_eq!(pop_val["bvh_telemetry"]["box_hits"], 18);
     assert_eq!(pop_val["bvh_telemetry"]["invalid_nodes"], 2);
+    assert_eq!(pop_val["bvh_telemetry"]["tri_bad_or_degenerate"], 5);
+    assert_eq!(pop_val["bvh_telemetry"]["translate_invalid_nodes"], 1);
     let decoded: BootProbeSummary =
         serde_json::from_str(&pop_json).expect("round-trip bvh_telemetry");
     assert_eq!(decoded, populated);
+
+    // Legacy `bvh_telemetry` JSON lacking slots [6]/[7] still deserializes with both defaulting to 0.
+    let mut legacy_6slot_val = pop_val;
+    let obj = legacy_6slot_val["bvh_telemetry"]
+        .as_object_mut()
+        .expect("bvh_telemetry object");
+    obj.remove("tri_bad_or_degenerate");
+    obj.remove("translate_invalid_nodes");
+    let legacy_6slot: BootProbeSummary =
+        serde_json::from_value(legacy_6slot_val).expect("decode 6-slot legacy bvh_telemetry");
+    assert_eq!(
+        legacy_6slot.bvh_telemetry,
+        Some(BvhTelemetrySummary {
+            box16_tests: 12,
+            box32_tests: 34,
+            tri_tests: 56,
+            tri_hits: 7,
+            box_hits: 18,
+            invalid_nodes: 2,
+            tri_bad_or_degenerate: 0,
+            translate_invalid_nodes: 0,
+        })
+    );
 }
 
 #[test]

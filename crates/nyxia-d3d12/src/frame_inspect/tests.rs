@@ -6145,13 +6145,13 @@ fn frame_inspect_bvh_telemetry_json_serialization() {
         tri_hits: 4,
         box_hits: 15,
         invalid_nodes: 1,
-        reserved0: 0,
-        reserved1: 0,
+        tri_bad_or_degenerate: 5,
+        translate_invalid_nodes: 2,
     };
     let json_bvh_only = serialize_report_json(&make_report(None, Some(bvh)));
     assert!(!json_bvh_only.contains("\"rt_timestamps\""));
     assert!(json_bvh_only.contains(
-        "\"bvh_telemetry\": {\"box16_tests\":10,\"box32_tests\":20,\"tri_tests\":30,\"tri_hits\":4,\"box_hits\":15,\"invalid_nodes\":1}"
+        "\"bvh_telemetry\": {\"box16_tests\":10,\"box32_tests\":20,\"tri_tests\":30,\"tri_hits\":4,\"box_hits\":15,\"invalid_nodes\":1,\"tri_bad_or_degenerate\":5,\"translate_invalid_nodes\":2}"
     ));
     assert!(json_bvh_only.ends_with("}\n}\n"));
 
@@ -6162,7 +6162,7 @@ fn frame_inspect_bvh_telemetry_json_serialization() {
     assert!(json_both.contains("\"rt_timestamps\": {"));
     assert!(json_both.contains("]},\n  \"bvh_telemetry\": {"));
     assert!(json_both.contains(
-        "\"bvh_telemetry\": {\"box16_tests\":10,\"box32_tests\":20,\"tri_tests\":30,\"tri_hits\":4,\"box_hits\":15,\"invalid_nodes\":1}"
+        "\"bvh_telemetry\": {\"box16_tests\":10,\"box32_tests\":20,\"tri_tests\":30,\"tri_hits\":4,\"box_hits\":15,\"invalid_nodes\":1,\"tri_bad_or_degenerate\":5,\"translate_invalid_nodes\":2}"
     ));
     assert!(json_both.ends_with("}\n}\n"));
 }
