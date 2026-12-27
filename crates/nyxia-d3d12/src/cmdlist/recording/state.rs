@@ -1401,6 +1401,28 @@ impl Recording {
         }
     }
 
+    /// Retain a shader-visible `CBV_SRV_UAV` [`HeapEntry`] referenced by this recording so
+    /// submit-time shadow descriptor reconciliation covers multi-heap command lists and both
+    /// compute and graphics paths (`#1084`).
+    pub(in crate::cmdlist) fn retain_cbv_srv_uav_heap(
+        &mut self,
+        heap: &Arc<crate::heap::HeapEntry>,
+    ) {
+        if heap.desc.ty != crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            || (heap.desc.flags & crate::types::D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) == 0
+            || heap.host_heap_id().is_none()
+        {
+            return;
+        }
+        if !self
+            .retained_cbv_srv_uav_heaps
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, heap))
+        {
+            self.retained_cbv_srv_uav_heaps.push(Arc::clone(heap));
+        }
+    }
+
     pub(in crate::cmdlist) fn retain_descriptor_heap(&mut self, heap: &Arc<OwnedDescriptorHeap>) {
         if !self
             .retained_descriptor_heaps
@@ -1948,22 +1970,8 @@ impl Recording {
             }
         }
 
-        // Check whether any bound graphics descriptor heap needs reconciliation.
-        let cur_gen = sa.generation();
-        let heaps_need_reconcile = self
-            .graphics_root
-            .tables
-            .values()
-            .map(|t| t.heap.as_ref())
-            .chain(self.bound_cbv_srv_uav_heap.as_deref())
-            .any(|h| {
-                h.desc.ty == crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
-                    && h.last_reconciled_shadow_gen
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        != cur_gen
-            });
-
         // Check whether bound IA vertex/index buffers need shadow routing/re-binding.
+        let cur_gen = sa.generation();
         let ia_needs_check = self.last_ia_shadow_generation != cur_gen
             && (!self.vertex_buffers.is_empty() || self.index_buffer.is_some());
         let mut ia_needs_copy_outside_pass = false;
@@ -2008,26 +2016,10 @@ impl Recording {
                 }
             }
         }
-        // Safe live-heap hook (`#1072`): records `shadow_arena.generation()` only; never emits
-        // unsynchronized CPU `write_descriptors` mutations onto live GPU-visible heaps and never
-        // splits an active render pass.
-        if heaps_need_reconcile {
-            let cur_gen = sa.generation();
-            for h in self
-                .graphics_root
-                .tables
-                .values()
-                .map(|t| t.heap.as_ref())
-                .chain(self.bound_cbv_srv_uav_heap.as_deref())
-            {
-                if h.desc.ty == crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
-                    && h.host_heap_id().is_some()
-                {
-                    h.last_reconciled_shadow_gen
-                        .store(cur_gen, std::sync::atomic::Ordering::Release);
-                }
-            }
-        }
+        // Descriptor-table and bindless `CBV_SRV_UAV` heap reconciliation for graphics is deferred
+        // strictly to submission time (`ExecuteCommandLists`, `#1084`) so live GPU-visible heaps
+        // are never mutated via unsynchronized CPU `write_descriptors` during recording and
+        // active render passes are never split for heap patching.
 
         if ia_needs_check
             && let Some(cmd) = self.ensure_segment_kind(host, CommandListKind::Graphics)

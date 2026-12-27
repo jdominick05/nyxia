@@ -7359,4 +7359,286 @@ mod issue_1038_tests {
         assert_eq!(val.subranges_unchecked, 1);
         assert_eq!(val.subranges_checked, 0);
     }
+
+    #[test]
+    fn shadow_arena_1084_queue_submit_reconciles_compute_and_graphics_heaps() {
+        use crate::heap::{
+            BufferViewMeta, CpuDescriptorSlot, HeapCpuBacking, HeapEntry, OwnedHeapBacking,
+            try_alloc_descriptor_heap_storage,
+        };
+        use crate::types::{
+            D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        };
+        use gantry_host_api::descriptor::{
+            BufferView, Descriptor, DescriptorHeapDesc, DescriptorKind,
+        };
+        use std::sync::atomic::AtomicU64;
+
+        let host: Arc<dyn HostGpu> = Arc::new(gantry_host_api::mock::MockHost::new());
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let descriptors = Arc::new(DescriptorRegistry::new());
+        let device_timeline = Arc::new(crate::resource::DeviceTimeline::new());
+        let buf_reaper = Arc::new(crate::resource::DeferredBufferReaper::new_detached());
+        let handle_reaper = Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached());
+        let rt_control = Arc::new(crate::rt_control::RtControlState::with_config(
+            crate::rt_control::RtControlConfig::default(),
+        ));
+        let shadow_arena = Arc::new(crate::cmdlist::shadow_arena::ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&buf_reaper),
+        ));
+
+        let slab_size = 32 * 1024u64;
+        let slab_va = 0x5400_0000u64;
+        let slab_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    slab_size,
+                    BufferUsage {
+                        shader_read: true,
+                        unordered_access: true,
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("slab");
+        let slab_bda = host.buffer_address(slab_buf).expect("slab bda");
+        buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+        let ensure = shadow_arena.ensure_shadow(slab_buf).expect("shadow");
+        shadow_arena.record_gpu_written_range(slab_buf, 0, 4096);
+        let (shadow_bda, _, _) = ensure.entry.resolve_range(0, 4096).expect("resolve");
+
+        let make_heap_with_srv_and_rtas = || {
+            let host_heap = host
+                .create_descriptor_heap(&DescriptorHeapDesc::new(
+                    DescriptorKind::ShaderResourceView,
+                    2,
+                ))
+                .expect("host heap");
+            let (storage, mut slots) = try_alloc_descriptor_heap_storage(2).expect("storage");
+            slots[0] =
+                CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_bda, 4096)));
+            slots[1] =
+                CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_va + 4096, 0)));
+            let entry = Arc::new(HeapEntry {
+                desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    num_descriptors: 2,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    node_mask: 0,
+                },
+                host_heap: Some(Arc::new(crate::host_handle::OwnedDescriptorHeap::new(
+                    Arc::clone(&host),
+                    host_heap,
+                    Arc::clone(&handle_reaper),
+                ))),
+                cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
+                slots: std::sync::RwLock::new(slots),
+                uav_subresources: std::sync::RwLock::new(std::collections::HashMap::new()),
+                buffer_view_meta: std::sync::RwLock::new(std::collections::HashMap::new()),
+                last_reconciled_shadow_gen: AtomicU64::new(0),
+                last_synced: std::sync::Mutex::new(Vec::new()),
+                com_ptr: std::sync::atomic::AtomicUsize::new(0),
+            });
+            entry.set_buffer_view_meta(
+                0,
+                Some(BufferViewMeta {
+                    slab_id: Some(slab_buf),
+                    slab_offset: 0,
+                    size: 4096,
+                    stride: 0,
+                    format: None,
+                    is_uav: false,
+                    is_rtas: false,
+                    guest_va: slab_va,
+                    guest_host_bda: slab_bda,
+                    currently_shadow: false,
+                }),
+            );
+            entry.set_buffer_view_meta(
+                1,
+                Some(BufferViewMeta {
+                    slab_id: Some(slab_buf),
+                    slab_offset: 4096,
+                    size: 0,
+                    stride: 0,
+                    format: None,
+                    is_uav: false,
+                    is_rtas: true,
+                    guest_va: slab_va + 4096,
+                    guest_host_bda: slab_bda + 4096,
+                    currently_shadow: false,
+                }),
+            );
+            let heap_id = descriptors.try_insert(Arc::clone(&entry)).expect("insert");
+            (heap_id, entry)
+        };
+        let (compute_heap_id, compute_heap) = make_heap_with_srv_and_rtas();
+        let (gfx_heap_id, gfx_heap) = make_heap_with_srv_and_rtas();
+        let (swapped_heap_id, swapped_heap) = make_heap_with_srv_and_rtas();
+
+        let upload_tracker = Arc::new(UploadTracker::with_device_reapers(
+            &host,
+            None,
+            Arc::clone(&device_timeline),
+            Arc::clone(&buf_reaper),
+        ));
+        upload_tracker.attach_shadow_arena(&shadow_arena);
+        let queue = new_command_queue_for_device(
+            Arc::clone(&host),
+            upload_tracker,
+            Arc::clone(&descriptors),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+            DeviceOrigin::Windows,
+            None,
+            Some(Arc::clone(&buffer_addrs)),
+            None,
+        );
+        let cl = crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+            Arc::clone(&host),
+            Arc::clone(&descriptors),
+            Arc::clone(&buffer_addrs),
+            Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            None,
+            None,
+            Arc::clone(&handle_reaper),
+            Some(Arc::clone(&device_timeline)),
+            None,
+            Arc::clone(&rt_control),
+            None,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("cl");
+        cl.state.set_shadow_arena(Arc::clone(&shadow_arena));
+
+        // Create a real table root signature and bind compute table heap, graphics table heap,
+        // and a swapped-out bindless heap through the real COM vtable hooks.
+        let table_ranges = [gantry_host_api::pipeline::TableRange::new(
+            DescriptorKind::ShaderResourceView,
+            2,
+        )];
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc::new(&[
+                gantry_host_api::pipeline::RootParameter::Table {
+                    ranges: &table_ranges,
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            ]))
+            .expect("rs");
+        let root_params = vec![crate::root_sig::RootParamMeta::Table {
+            ranges: table_ranges.to_vec(),
+            shader_register: 0,
+            register_space: 0,
+        }];
+        let rs =
+            crate::root_sig::new_root_signature(Arc::clone(&host), rs_id, root_params, Vec::new());
+        unsafe {
+            let xvt = &*(cl.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+            (xvt.set_compute_root_signature)(cl.as_void_ptr(), rs.as_void_ptr());
+            (xvt.set_graphics_root_signature)(cl.as_void_ptr(), rs.as_void_ptr());
+            (xvt.set_compute_root_descriptor_table)(
+                cl.as_void_ptr(),
+                0,
+                crate::heap::encode_gpu_handle(compute_heap_id, 0),
+            );
+            (xvt.set_graphics_root_descriptor_table)(
+                cl.as_void_ptr(),
+                0,
+                crate::heap::encode_gpu_handle(gfx_heap_id, 0),
+            );
+        }
+        cl.state.retain_cbv_srv_uav_heap_for_test(&swapped_heap);
+        // Ensure the command list has a live recorded segment so `ExecuteCommandLists` submits it.
+        cl.state.ensure_empty_graphics_segment_for_test();
+        let referenced = cl.state.snapshot_referenced_cbv_srv_uav_heaps();
+        assert_eq!(referenced.len(), 3);
+        let slot_addr = |h: &HeapEntry, idx: usize| match h.slots.read().unwrap()[idx] {
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(bv)) => bv.address,
+            other => panic!("expected buffer descriptor at slot {idx}, got {other:?}"),
+        };
+
+        // Re-seed test descriptors after `record_root_table`'s Xbox token sync (the test heaps
+        // were populated directly without guest Xbox token backing words).
+        for h in [&compute_heap, &gfx_heap, &swapped_heap] {
+            let mut slots = h.slots.write().unwrap();
+            slots[0] =
+                CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_bda, 4096)));
+            slots[1] =
+                CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_va + 4096, 0)));
+            drop(slots);
+            h.set_buffer_view_meta(
+                0,
+                Some(BufferViewMeta {
+                    slab_id: Some(slab_buf),
+                    slab_offset: 0,
+                    size: 4096,
+                    stride: 0,
+                    format: None,
+                    is_uav: false,
+                    is_rtas: false,
+                    guest_va: slab_va,
+                    guest_host_bda: slab_bda,
+                    currently_shadow: false,
+                }),
+            );
+            h.set_buffer_view_meta(
+                1,
+                Some(BufferViewMeta {
+                    slab_id: Some(slab_buf),
+                    slab_offset: 4096,
+                    size: 0,
+                    stride: 0,
+                    format: None,
+                    is_uav: false,
+                    is_rtas: true,
+                    guest_va: slab_va + 4096,
+                    guest_host_bda: slab_bda + 4096,
+                    currently_shadow: false,
+                }),
+            );
+        }
+        // Before submit: all three heaps must still hold guest_host_bda (no recording-time race).
+        for h in [&compute_heap, &gfx_heap, &swapped_heap] {
+            assert_eq!(slot_addr(h, 0), slab_bda);
+            assert_eq!(slot_addr(h, 1), slab_va + 4096);
+            assert_eq!(h.last_reconciled_shadow_gen(), 0);
+        }
+
+        // Submit #1: record a no-op barrier/copy so `ids` is non-empty and submit runs reconciliation.
+        unsafe {
+            let xvt = &*(cl.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+            assert_eq!((xvt.close)(cl.as_void_ptr()), crate::com::S_OK);
+            let ptrs: [*mut c_void; 1] = [cl.as_void_ptr()];
+            queue_execute_command_lists(queue.as_void_ptr(), 1, ptrs.as_ptr());
+        }
+        for h in [&compute_heap, &gfx_heap, &swapped_heap] {
+            assert_eq!(slot_addr(h, 0), shadow_bda);
+            assert!(h.get_buffer_view_meta(0).unwrap().currently_shadow);
+            assert_eq!(slot_addr(h, 1), slab_va + 4096);
+            assert!(!h.get_buffer_view_meta(1).unwrap().currently_shadow);
+            assert!(h.has_shadow_patched_slots());
+        }
+
+        // CPU invalidation + Submit #2: all three heaps revert slot 0 -> guest_host_bda.
+        assert!(shadow_arena.invalidate_cpu_range(slab_buf, 0, 4096));
+        unsafe {
+            let ptrs: [*mut c_void; 1] = [cl.as_void_ptr()];
+            queue_execute_command_lists(queue.as_void_ptr(), 1, ptrs.as_ptr());
+        }
+        for h in [&compute_heap, &gfx_heap, &swapped_heap] {
+            assert_eq!(slot_addr(h, 0), slab_bda);
+            assert!(!h.get_buffer_view_meta(0).unwrap().currently_shadow);
+            assert_eq!(slot_addr(h, 1), slab_va + 4096);
+            assert!(!h.has_shadow_patched_slots());
+        }
+
+        let _ = (compute_heap_id, gfx_heap_id, swapped_heap_id);
+    }
 }

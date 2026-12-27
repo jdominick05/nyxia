@@ -616,6 +616,56 @@ impl ScratchBufferReaper {
         }
     }
 
+    /// Bounded wait for `ticket` returning the exact [`GpuError`] (`DeviceLost` vs `Timeout`) so
+    /// submit-time shadow descriptor reconciliation can fail closed on device loss (`#1084`).
+    pub(crate) fn wait_for_ticket_gpu(&self, ticket: u64, timeout: Duration) -> GpuResult<()> {
+        if ticket == 0 {
+            return Ok(());
+        }
+        if self.is_failed() {
+            return Err(
+                if self.diag_psb_uma_failed_gpu_fault.load(Ordering::Acquire) {
+                    GpuError::DeviceLost
+                } else {
+                    GpuError::Timeout
+                },
+            );
+        }
+        let drained_clean = self.drained_clean.read().unwrap_or_else(|p| p.into_inner());
+        if self.is_failed() {
+            return Err(
+                if self.diag_psb_uma_failed_gpu_fault.load(Ordering::Acquire) {
+                    GpuError::DeviceLost
+                } else {
+                    GpuError::Timeout
+                },
+            );
+        }
+        if *drained_clean {
+            return Ok(());
+        }
+        if let Ok(completed) = self.host.fence_value(self.fence)
+            && completed >= ticket
+        {
+            self.retire_diag_psb_uma_tickets_up_to(completed);
+            return Ok(());
+        }
+        match wait_fence_for_shutdown_outcome(&*self.host, self.fence, ticket, timeout) {
+            ShutdownWaitOutcome::Completed => {
+                self.retire_diag_psb_uma_tickets_up_to(ticket);
+                Ok(())
+            }
+            ShutdownWaitOutcome::TimedOut => {
+                self.mark_failed_with_reason_while_fence_live(false);
+                Err(GpuError::Timeout)
+            }
+            ShutdownWaitOutcome::Error(err) => {
+                self.mark_failed_with_reason_while_fence_live(matches!(err, GpuError::DeviceLost));
+                Err(err)
+            }
+        }
+    }
+
     pub(super) fn has_pending(&self) -> bool {
         self.pending_count.load(Ordering::Acquire) != 0
             || self.diag_psb_uma_has_tickets.load(Ordering::Acquire)

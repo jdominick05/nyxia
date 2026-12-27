@@ -8457,8 +8457,8 @@ fn shadow_range_ownership_descriptor_table_reconcile_copy_and_rtas_untouched() {
     );
     assert_eq!(
         dst_heap.last_reconciled_shadow_gen.load(Ordering::Acquire),
-        shadow_arena.generation(),
-        "last_reconciled_shadow_gen should record current generation"
+        0,
+        "recording-time hook must leave last_reconciled_shadow_gen unadvanced so submit-time reconciliation inspects the heap (#1084)"
     );
 
     // CPU invalidation + re-reconcile emits zero live-heap mutations and preserves metadata.
@@ -10437,14 +10437,19 @@ enum ShadowOrderEvent {
     Barrier(Barrier),
     Copy(BufferCopy),
     WriteDescriptors(DescriptorHeapId, u32, usize),
+    WriteDescriptorBda(DescriptorHeapId, u32, u64),
     DescriptorsWritten(DescriptorRange),
     RootDescriptor(RootDescriptor),
     DrawIndirect(gantry_host_api::command::IndirectArgs),
+    Submit(usize),
+    WaitFence(u64),
 }
 
 struct ShadowOrderSpyHost {
     inner: gantry_host_api::mock::MockHost,
     events: Mutex<Vec<ShadowOrderEvent>>,
+    /// When `!= u64::MAX`, overrides `fence_value()` so tests can force `wait_fence()` calls.
+    reported_fence_value: std::sync::atomic::AtomicU64,
 }
 
 impl ShadowOrderSpyHost {
@@ -10452,6 +10457,7 @@ impl ShadowOrderSpyHost {
         Self {
             inner: gantry_host_api::mock::MockHost::new(),
             events: Mutex::new(Vec::new()),
+            reported_fence_value: std::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 
@@ -10532,14 +10538,23 @@ impl HostGpu for ShadowOrderSpyHost {
         first: u32,
         descriptors: &[Descriptor],
     ) -> GpuResult<()> {
-        self.events
-            .lock()
-            .unwrap()
-            .push(ShadowOrderEvent::WriteDescriptors(
+        {
+            let mut evs = self.events.lock().unwrap();
+            evs.push(ShadowOrderEvent::WriteDescriptors(
                 heap,
                 first,
                 descriptors.len(),
             ));
+            for (i, d) in descriptors.iter().enumerate() {
+                if let Descriptor::Buffer(bv) = d {
+                    evs.push(ShadowOrderEvent::WriteDescriptorBda(
+                        heap,
+                        first + i as u32,
+                        bv.address,
+                    ));
+                }
+            }
+        }
         self.inner.write_descriptors(heap, first, descriptors)
     }
     fn copy_descriptors(
@@ -10756,13 +10771,34 @@ impl HostGpu for ShadowOrderSpyHost {
         self.inner.destroy_fence(fence)
     }
     fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
-        self.inner.fence_value(fence)
+        let reported = self.reported_fence_value.load(Ordering::Acquire);
+        if reported == u64::MAX {
+            self.inner.fence_value(fence)
+        } else {
+            Ok(reported)
+        }
     }
     fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(ShadowOrderEvent::Submit(desc.command_lists.len()));
         self.inner.submit(desc)
     }
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
-        self.inner.wait_fence(fence, value, timeout_ns)
+        self.events
+            .lock()
+            .unwrap()
+            .push(ShadowOrderEvent::WaitFence(value));
+        let res = self.inner.wait_fence(fence, value, timeout_ns);
+        if res.is_ok() {
+            let cur = self.reported_fence_value.load(Ordering::Acquire);
+            if cur != u64::MAX {
+                self.reported_fence_value
+                    .store(cur.max(value), Ordering::Release);
+            }
+        }
+        res
     }
     fn wait_idle(&self) -> GpuResult<()> {
         self.inner.wait_idle()
@@ -11407,4 +11443,534 @@ fn shadow_arena_1072_live_heap_zero_write_descriptors_on_gen_change() {
     );
     host.end_command_list(cmd).unwrap();
     host.destroy_command_list(cmd);
+}
+
+fn make_test_sv_heap(
+    host: &Arc<dyn HostGpu>,
+    handle_reaper: &Arc<crate::host_handle::DeferredHostHandleReaper>,
+    num_slots: u32,
+) -> (DescriptorHeapId, Arc<crate::heap::HeapEntry>) {
+    use crate::heap::{OwnedHeapBacking, try_alloc_descriptor_heap_storage};
+    use crate::types::{
+        D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    };
+    use gantry_host_api::descriptor::{DescriptorHeapDesc, DescriptorKind};
+    use std::sync::atomic::AtomicU64;
+
+    let host_heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            num_slots,
+        ))
+        .unwrap();
+    let (storage, slots) = try_alloc_descriptor_heap_storage(num_slots).unwrap();
+    let entry = Arc::new(crate::heap::HeapEntry {
+        desc: D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: num_slots,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        host_heap: Some(Arc::new(crate::host_handle::OwnedDescriptorHeap::new(
+            Arc::clone(host),
+            host_heap,
+            Arc::clone(handle_reaper),
+        ))),
+        cpu_backing: crate::heap::HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
+        slots: RwLock::new(slots),
+        uav_subresources: RwLock::new(HashMap::new()),
+        buffer_view_meta: RwLock::new(HashMap::new()),
+        last_reconciled_shadow_gen: AtomicU64::new(0),
+        last_synced: Mutex::new(Vec::new()),
+        com_ptr: AtomicUsize::new(0),
+    });
+    (host_heap, entry)
+}
+
+#[test]
+fn shadow_arena_1084_submit_drains_prior_ticket_before_write_descriptors_and_skips_rtas() {
+    use crate::cmdlist::shadow_arena::{
+        SubmitHeapReconcileOutcome, reconcile_heaps_for_shadow, reconcile_heaps_for_submit,
+        record_heap_submit_ticket,
+    };
+    use crate::heap::BufferViewMeta;
+    use gantry_host_api::descriptor::BufferView;
+
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    spy.reported_fence_value.store(0, Ordering::Release);
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let handle_reaper = Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached());
+    let sa = Arc::new(ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        reaper,
+    ));
+
+    let slab_size = 32 * 1024u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let slab_bda = host.buffer_address(slab_buf).unwrap();
+    let slab_va = 0x7_6100_0000u64;
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let outcome_ensure = sa.ensure_shadow(slab_buf).expect("shadow");
+    // Promote [4096, 8192) so slot 1 is AllShadow while slot 0 is AllGuest.
+    sa.record_gpu_written_range(slab_buf, 4096, 4096);
+    let (shadow_bda_4096, _, _) = outcome_ensure.entry.resolve_range(4096, 4096).unwrap();
+
+    let (host_heap, heap) = make_test_sv_heap(&host, &handle_reaper, 4);
+    {
+        let mut slots = heap.slots.write().unwrap();
+        slots[0] = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_bda, 4096)));
+        slots[1] =
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_bda + 4096, 4096)));
+        slots[2] =
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_va + 8192, 0)));
+    }
+    heap.set_buffer_view_meta(
+        0,
+        Some(BufferViewMeta {
+            slab_id: Some(slab_buf),
+            slab_offset: 0,
+            size: 4096,
+            stride: 0,
+            format: None,
+            is_uav: false,
+            is_rtas: false,
+            guest_va: slab_va,
+            guest_host_bda: slab_bda,
+            currently_shadow: false,
+        }),
+    );
+    heap.set_buffer_view_meta(
+        1,
+        Some(BufferViewMeta {
+            slab_id: Some(slab_buf),
+            slab_offset: 4096,
+            size: 4096,
+            stride: 0,
+            format: None,
+            is_uav: false,
+            is_rtas: false,
+            guest_va: slab_va + 4096,
+            guest_host_bda: slab_bda + 4096,
+            currently_shadow: false,
+        }),
+    );
+    heap.set_buffer_view_meta(
+        2,
+        Some(BufferViewMeta {
+            slab_id: Some(slab_buf),
+            slab_offset: 8192,
+            size: 0,
+            stride: 0,
+            format: None,
+            is_uav: false,
+            is_rtas: true,
+            guest_va: slab_va + 8192,
+            guest_host_bda: slab_bda + 8192,
+            currently_shadow: false,
+        }),
+    );
+
+    // 1. Recording-time hook emits ZERO writes and does NOT advance last_reconciled_shadow_gen.
+    let rec_cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(rec_cmd).unwrap();
+    spy.take_events();
+    reconcile_heaps_for_shadow(
+        &*host,
+        rec_cmd,
+        CommandListKind::Compute,
+        [heap.as_ref()],
+        &sa,
+    )
+    .unwrap();
+    assert!(spy.take_events().is_empty());
+    assert_eq!(heap.last_reconciled_shadow_gen(), 0);
+    host.end_command_list(rec_cmd).unwrap();
+    host.destroy_command_list(rec_cmd);
+
+    // 2. Simulate an in-flight submission (ticket 1) referencing `heap`.
+    let fence = host.create_fence(0).unwrap();
+    let q_reaper = Arc::new(crate::queue::ScratchBufferReaper::new(
+        Arc::clone(&host),
+        fence,
+    ));
+    let empty_cmd = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.begin_command_list(empty_cmd).unwrap();
+    host.end_command_list(empty_cmd).unwrap();
+    host.submit(&gantry_host_api::command::SubmitDesc::new(&[empty_cmd]).signalling(fence, 1))
+        .unwrap();
+    q_reaper.record_submitted(1);
+    record_heap_submit_ticket(&heap, &q_reaper, 1);
+    spy.take_events();
+
+    let outcome = reconcile_heaps_for_submit(&*host, &[Arc::clone(&heap)], &sa, |_, _| {
+        panic!("AllShadow slot must not allocate or submit a gap_cmd");
+    });
+    assert_eq!(outcome, SubmitHeapReconcileOutcome::Ok);
+    let evs = spy.take_events();
+    let wait_pos = evs
+        .iter()
+        .position(|e| matches!(e, ShadowOrderEvent::WaitFence(1)))
+        .expect("must wait on prior in-flight ticket 1 before patching live heap");
+    let write_pos = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::WriteDescriptorBda(h, 1, bda)
+                    if *h == host_heap && *bda == shadow_bda_4096
+            )
+        })
+        .expect("slot 1 must patch to shadow_bda");
+    assert!(
+        wait_pos < write_pos,
+        "WaitFence(1) MUST precede WriteDescriptor(slot 1 -> S_shadow): {evs:?}"
+    );
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, ShadowOrderEvent::WriteDescriptorBda(_, 0 | 2, _))),
+        "AllGuest slot 0 and is_rtas slot 2 must NEVER be rewritten: {evs:?}"
+    );
+    assert!(heap.get_buffer_view_meta(1).unwrap().currently_shadow);
+    assert!(!heap.get_buffer_view_meta(2).unwrap().currently_shadow);
+    assert!(heap.has_shadow_patched_slots());
+    assert_eq!(heap.last_reconciled_shadow_gen(), sa.generation());
+
+    // 3. Steady-state re-check performs ZERO waits, ZERO copies, and ZERO write_descriptors.
+    let steady = reconcile_heaps_for_submit(&*host, &[Arc::clone(&heap)], &sa, |_, _| {
+        panic!("steady state must not emit gap_cmd");
+    });
+    assert_eq!(steady, SubmitHeapReconcileOutcome::Ok);
+    assert!(spy.take_events().is_empty());
+
+    // 4. CPU invalidation reverts slot 1 back to guest_host_bda after draining ticket 2.
+    assert!(sa.invalidate_cpu_range(slab_buf, 4096, 4096));
+    let cmd2 = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.begin_command_list(cmd2).unwrap();
+    host.end_command_list(cmd2).unwrap();
+    host.submit(&gantry_host_api::command::SubmitDesc::new(&[cmd2]).signalling(fence, 2))
+        .unwrap();
+    q_reaper.record_submitted(2);
+    record_heap_submit_ticket(&heap, &q_reaper, 2);
+    spy.take_events();
+
+    let rev = reconcile_heaps_for_submit(&*host, &[Arc::clone(&heap)], &sa, |_, _| {
+        panic!("revert must not emit gap_cmd");
+    });
+    assert_eq!(rev, SubmitHeapReconcileOutcome::Ok);
+    let rev_evs = spy.take_events();
+    let w2 = rev_evs
+        .iter()
+        .position(|e| matches!(e, ShadowOrderEvent::WaitFence(2)))
+        .expect("must wait on ticket 2 before reverting");
+    let p2 = rev_evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::WriteDescriptorBda(_, 1, bda) if *bda == slab_bda + 4096
+            )
+        })
+        .expect("slot 1 must revert to guest_host_bda");
+    assert!(
+        w2 < p2,
+        "WaitFence(2) must precede revert write: {rev_evs:?}"
+    );
+    assert!(!heap.get_buffer_view_meta(1).unwrap().currently_shadow);
+    assert!(!heap.has_shadow_patched_slots());
+
+    host.destroy_command_list(empty_cmd);
+    host.destroy_command_list(cmd2);
+    drop(q_reaper);
+    host.destroy_fence(fence);
+}
+
+#[test]
+fn shadow_arena_1084_mixed_view_gap_fills_and_waits_before_patching() {
+    use crate::cmdlist::shadow_arena::{SubmitHeapReconcileOutcome, reconcile_heaps_for_submit};
+    use crate::heap::BufferViewMeta;
+    use gantry_host_api::descriptor::BufferView;
+
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    spy.reported_fence_value.store(u64::MAX, Ordering::Release);
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let handle_reaper = Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached());
+    let sa = Arc::new(ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        reaper,
+    ));
+
+    let slab_size = 32 * 1024u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let slab_bda = host.buffer_address(slab_buf).unwrap();
+    let slab_va = 0x7_6200_0000u64;
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let outcome_ensure = sa.ensure_shadow(slab_buf).expect("shadow");
+    // Only [4096, 8192) is Shadow; [8192, 12288) is still Guest!
+    sa.record_gpu_written_range(slab_buf, 4096, 4096);
+    let (shadow_bda_4096, _, _) = outcome_ensure.entry.resolve_range(4096, 8192).unwrap();
+    let chunk0 = outcome_ensure.entry.chunks[0].buffer_id;
+
+    let (_host_heap, heap) = make_test_sv_heap(&host, &handle_reaper, 2);
+    {
+        let mut slots = heap.slots.write().unwrap();
+        slots[0] =
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_bda + 4096, 8192)));
+    }
+    heap.set_buffer_view_meta(
+        0,
+        Some(BufferViewMeta {
+            slab_id: Some(slab_buf),
+            slab_offset: 4096,
+            size: 8192,
+            stride: 0,
+            format: None,
+            is_uav: false,
+            is_rtas: false,
+            guest_va: slab_va + 4096,
+            guest_host_bda: slab_bda + 4096,
+            currently_shadow: false,
+        }),
+    );
+
+    let fence = host.create_fence(0).unwrap();
+    spy.take_events();
+    let mut gap_submitted = false;
+    let outcome =
+        reconcile_heaps_for_submit(&*host, &[Arc::clone(&heap)], &sa, |gap_cmd, timeout| {
+            gap_submitted = true;
+            host.submit(
+                &gantry_host_api::command::SubmitDesc::new(&[gap_cmd]).signalling(fence, 1),
+            )?;
+            host.wait_fence(fence, 1, u64::try_from(timeout.as_nanos()).ok())?;
+            host.destroy_command_list(gap_cmd);
+            Ok((1usize, 1u64))
+        });
+    assert_eq!(outcome, SubmitHeapReconcileOutcome::Ok);
+    assert!(gap_submitted, "Mixed view must submit a gap_cmd");
+
+    let evs = spy.take_events();
+    let copy_pos = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::Copy(c)
+                    if c.src.buffer == slab_buf
+                        && c.src.offset == 8192
+                        && c.dst_buffer == chunk0
+                        && c.dst_offset == 8192
+                        && c.src.size == 4096
+            )
+        })
+        .expect("must copy ONLY the unpromoted Guest gap [8192, 12288) into S_shadow");
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, ShadowOrderEvent::Copy(c) if c.src.offset == 4096)),
+        "must NEVER overwrite already-Shadow [4096, 8192) during gap fill: {evs:?}"
+    );
+    let submit_pos = evs
+        .iter()
+        .position(|e| matches!(e, ShadowOrderEvent::Submit(1)))
+        .expect("gap_cmd must submit");
+    let wait_pos = evs
+        .iter()
+        .position(|e| matches!(e, ShadowOrderEvent::WaitFence(1)))
+        .expect("gap_cmd must wait before patching descriptors");
+    let write_pos = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::WriteDescriptorBda(_, 0, bda) if *bda == shadow_bda_4096
+            )
+        })
+        .expect("slot 0 must patch to shadow_bda after gap fill completes");
+    assert!(
+        copy_pos < submit_pos && submit_pos < wait_pos && wait_pos < write_pos,
+        "required ordering Copy -> Submit -> WaitFence -> WriteDescriptor violated: {evs:?}"
+    );
+    assert!(heap.get_buffer_view_meta(0).unwrap().currently_shadow);
+    host.destroy_fence(fence);
+}
+
+#[test]
+fn shadow_arena_1084_evicting_last_shadow_reverts_patched_heap_slot() {
+    use crate::cmdlist::shadow_arena::{SubmitHeapReconcileOutcome, reconcile_heaps_for_submit};
+    use crate::heap::BufferViewMeta;
+    use gantry_host_api::descriptor::BufferView;
+
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let handle_reaper = Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached());
+    let sa = Arc::new(ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        reaper,
+    ));
+
+    let slab_size = 16 * 1024u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let slab_bda = host.buffer_address(slab_buf).unwrap();
+    let slab_va = 0x7_6300_0000u64;
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let _entry = sa.ensure_shadow(slab_buf).expect("shadow");
+    sa.record_gpu_written_range(slab_buf, 0, 4096);
+
+    let (_host_heap, heap) = make_test_sv_heap(&host, &handle_reaper, 1);
+    {
+        let mut slots = heap.slots.write().unwrap();
+        slots[0] = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_bda, 4096)));
+    }
+    heap.set_buffer_view_meta(
+        0,
+        Some(BufferViewMeta {
+            slab_id: Some(slab_buf),
+            slab_offset: 0,
+            size: 4096,
+            stride: 0,
+            format: None,
+            is_uav: false,
+            is_rtas: false,
+            guest_va: slab_va,
+            guest_host_bda: slab_bda,
+            currently_shadow: false,
+        }),
+    );
+
+    assert_eq!(
+        reconcile_heaps_for_submit(&*host, &[Arc::clone(&heap)], &sa, |_, _| {
+            panic!("no gap_cmd expected")
+        }),
+        SubmitHeapReconcileOutcome::Ok
+    );
+    assert!(heap.has_shadow_patched_slots());
+
+    // Evict the ONLY shadowed slab so `sa.has_any()` becomes false.
+    assert!(sa.evict_shadow(slab_buf));
+    assert!(!sa.has_any());
+    spy.take_events();
+
+    assert_eq!(
+        reconcile_heaps_for_submit(&*host, &[Arc::clone(&heap)], &sa, |_, _| {
+            panic!("no gap_cmd expected on revert")
+        }),
+        SubmitHeapReconcileOutcome::Ok
+    );
+    let evs = spy.take_events();
+    assert!(
+        evs.iter().any(|e| matches!(
+            e,
+            ShadowOrderEvent::WriteDescriptorBda(_, 0, bda) if *bda == slab_bda
+        )),
+        "evicting last shadow must revert patched slot to guest_host_bda: {evs:?}"
+    );
+    assert!(!heap.get_buffer_view_meta(0).unwrap().currently_shadow);
+    assert!(!heap.has_shadow_patched_slots());
+
+    // Subsequent submit hits fast path with zero writes.
+    assert_eq!(
+        reconcile_heaps_for_submit(&*host, &[Arc::clone(&heap)], &sa, |_, _| {
+            panic!("no gap_cmd expected in steady state")
+        }),
+        SubmitHeapReconcileOutcome::Ok
+    );
+    assert!(spy.take_events().is_empty());
+}
+
+#[test]
+fn shadow_arena_1084_cross_chunk_view_never_patched_to_shadow() {
+    use crate::cmdlist::shadow_arena::{SubmitHeapReconcileOutcome, reconcile_heaps_for_submit};
+    use crate::heap::BufferViewMeta;
+    use gantry_host_api::descriptor::BufferView;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let chunk_cap = 32 * 1024u64;
+    let slab_size = 64 * 1024u64; // 2 chunks: [0..32K), [32K..64K)
+    let (test_host, buffer_addrs, _reaper, sa, _va, _rt_control, cl) =
+        setup_shadow_harness(chunk_cap);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    let slab_va = 0x7_6400_0000u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let slab_bda = host.buffer_address(slab_buf).unwrap();
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let ensure = sa.ensure_shadow(slab_buf).expect("chunked shadow");
+    assert_eq!(ensure.entry.chunks.len(), 2);
+    // Mark [28K..36K) Shadow (spans chunk boundary) and [0..4K) Shadow (within chunk 0).
+    sa.record_gpu_written_range(slab_buf, 28 * 1024, 8 * 1024);
+    sa.record_gpu_written_range(slab_buf, 0, 4096);
+    let (shadow_bda_0, _, _) = ensure.entry.resolve_range(0, 4096).unwrap();
+
+    let (_host_heap, heap) = make_test_sv_heap(&host, &cl.state.deferred_host_handle_reaper, 2);
+    {
+        let mut slots = heap.slots.write().unwrap();
+        slots[0] = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(
+            slab_bda + 28 * 1024,
+            8 * 1024,
+        )));
+        slots[1] = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_bda, 4096)));
+    }
+    heap.set_buffer_view_meta(
+        0,
+        Some(BufferViewMeta {
+            slab_id: Some(slab_buf),
+            slab_offset: 28 * 1024,
+            size: 8 * 1024,
+            stride: 0,
+            format: None,
+            is_uav: true,
+            is_rtas: false,
+            guest_va: slab_va + 28 * 1024,
+            guest_host_bda: slab_bda + 28 * 1024,
+            currently_shadow: false,
+        }),
+    );
+    heap.set_buffer_view_meta(
+        1,
+        Some(BufferViewMeta {
+            slab_id: Some(slab_buf),
+            slab_offset: 0,
+            size: 4096,
+            stride: 0,
+            format: None,
+            is_uav: false,
+            is_rtas: false,
+            guest_va: slab_va,
+            guest_host_bda: slab_bda,
+            currently_shadow: false,
+        }),
+    );
+
+    assert_eq!(
+        reconcile_heaps_for_submit(&*host, &[Arc::clone(&heap)], &sa, |_, _| {
+            panic!("chunk-crossing slot must not emit gap_cmd")
+        }),
+        SubmitHeapReconcileOutcome::Ok
+    );
+    let slot_addr = |idx: usize| match heap.slots.read().unwrap()[idx] {
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(bv)) => bv.address,
+        other => panic!("expected buffer descriptor at slot {idx}, got {other:?}"),
+    };
+    assert_eq!(
+        slot_addr(0),
+        slab_bda + 28 * 1024,
+        "chunk-crossing view must stay on live guest BDA"
+    );
+    assert!(!heap.get_buffer_view_meta(0).unwrap().currently_shadow);
+    assert_eq!(
+        slot_addr(1),
+        shadow_bda_0,
+        "in-chunk AllShadow view must patch to S_shadow"
+    );
+    assert!(heap.get_buffer_view_meta(1).unwrap().currently_shadow);
 }

@@ -105,6 +105,7 @@ pub(super) enum QueueDiagStage {
     Replay,
     ReaperFailed,
     BvhValidateWait,
+    ShadowDescReconcileWait,
     Submit,
 }
 
@@ -118,6 +119,7 @@ impl QueueDiagStage {
             QueueDiagStage::Replay => "replay",
             QueueDiagStage::ReaperFailed => "reaper_failed",
             QueueDiagStage::BvhValidateWait => "bvh_validate_wait",
+            QueueDiagStage::ShadowDescReconcileWait => "shadow_desc_reconcile_wait",
             QueueDiagStage::Submit => "submit",
         }
     }

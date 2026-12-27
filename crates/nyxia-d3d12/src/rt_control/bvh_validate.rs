@@ -553,6 +553,9 @@ pub fn begin_bvh_validation_session() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     *trav = BvhTraversalValidateSnapshot::default();
+    TLAS_ROOTS_OVERLAPPING_BUILDER_UAVS.store(0, Ordering::Release);
+    TLAS_ROOTS_OUTSIDE_BUILDER_UAVS.store(0, Ordering::Release);
+    TLAS_OVERLAP_TRACE_COUNT.store(0, Ordering::Release);
 }
 
 /// Return a snapshot of the process-global BVH validation accumulator (used by
@@ -1978,6 +1981,89 @@ fn read_single_buffer_range_raw(
     out
 }
 
+/// Bounded diagnostic snapshot comparing harvested `is_rtas` TLAS root guest VAs against
+/// mutating shadow subranges recorded for builder dispatches (`NYXIA_RT_DIAG_VALIDATE=1`, `#1084`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TlasBuilderOverlapSnapshot {
+    /// Harvested TLAS root guest VAs falling inside a mutated builder UAV shadow range.
+    pub tlas_roots_overlapping_builder_uavs: u64,
+    /// Harvested TLAS root guest VAs falling outside all mutated builder UAV shadow ranges.
+    pub tlas_roots_outside_builder_uavs: u64,
+}
+
+static TLAS_ROOTS_OVERLAPPING_BUILDER_UAVS: AtomicU64 = AtomicU64::new(0);
+static TLAS_ROOTS_OUTSIDE_BUILDER_UAVS: AtomicU64 = AtomicU64::new(0);
+static TLAS_OVERLAP_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+const MAX_TLAS_OVERLAP_TRACE_LINES: u64 = 16;
+
+/// Return a snapshot of the process-global TLAS-root vs builder-UAV overlap counters (`#1084`).
+#[must_use]
+pub fn snapshot_tlas_builder_overlap() -> TlasBuilderOverlapSnapshot {
+    TlasBuilderOverlapSnapshot {
+        tlas_roots_overlapping_builder_uavs: TLAS_ROOTS_OVERLAPPING_BUILDER_UAVS
+            .load(Ordering::Acquire),
+        tlas_roots_outside_builder_uavs: TLAS_ROOTS_OUTSIDE_BUILDER_UAVS.load(Ordering::Acquire),
+    }
+}
+
+/// Compare harvested candidate TLAS root guest VAs against the batch's recorded mutating shadow
+/// subranges (`#1084`). Only invoked when `NYXIA_RT_DIAG_VALIDATE=1`.
+pub(crate) fn record_tlas_builder_overlap(
+    buffer_addrs: &crate::cmdlist::BufferAddressRegistry,
+    builder_subranges: &[MutatingShadowSubrange],
+    roots: &[u64],
+) -> TlasBuilderOverlapSnapshot {
+    let mut delta = TlasBuilderOverlapSnapshot::default();
+    if roots.is_empty() {
+        return delta;
+    }
+    let mut seen: HashSet<u64> = HashSet::new();
+    for &root_va in roots {
+        if root_va == 0 || root_va >= MAX_CANONICAL_VA_EXCLUSIVE || !seen.insert(root_va) {
+            continue;
+        }
+        if seen.len() > MAX_TRAVERSAL_ROOTS {
+            break;
+        }
+        let resolved = buffer_addrs.resolve_covering(root_va, 1);
+        let overlaps = resolved.is_some_and(|(slab_id, slab_off, _)| {
+            builder_subranges.iter().any(|sub| {
+                if sub.slab_id != slab_id {
+                    return false;
+                }
+                let span = sub.allocation_len.max(sub.len);
+                slab_off >= sub.slab_offset && slab_off < sub.slab_offset.saturating_add(span)
+            })
+        });
+        if overlaps {
+            delta.tlas_roots_overlapping_builder_uavs =
+                delta.tlas_roots_overlapping_builder_uavs.saturating_add(1);
+        } else {
+            delta.tlas_roots_outside_builder_uavs =
+                delta.tlas_roots_outside_builder_uavs.saturating_add(1);
+        }
+    }
+    if delta.tlas_roots_overlapping_builder_uavs > 0 {
+        TLAS_ROOTS_OVERLAPPING_BUILDER_UAVS
+            .fetch_add(delta.tlas_roots_overlapping_builder_uavs, Ordering::AcqRel);
+    }
+    if delta.tlas_roots_outside_builder_uavs > 0 {
+        TLAS_ROOTS_OUTSIDE_BUILDER_UAVS
+            .fetch_add(delta.tlas_roots_outside_builder_uavs, Ordering::AcqRel);
+    }
+    if (delta.tlas_roots_overlapping_builder_uavs > 0 || delta.tlas_roots_outside_builder_uavs > 0)
+        && TLAS_OVERLAP_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < MAX_TLAS_OVERLAP_TRACE_LINES
+    {
+        eprintln!(
+            "[nyxia-rt-validate] tlas_builder_overlap overlap={} outside={} builder_subranges={}",
+            delta.tlas_roots_overlapping_builder_uavs,
+            delta.tlas_roots_outside_builder_uavs,
+            builder_subranges.len(),
+        );
+    }
+    delta
+}
+
 /// Run the opt-in post-submit 4-stage `TLAS -> InstanceNode -> BLAS -> Triangle` walker over
 /// harvested candidate TLAS roots and record the aggregate result into `rt_control` and the
 /// process-global accumulator (`#1067`).
@@ -3053,6 +3139,76 @@ mod tests {
         buffer_addrs.remove_by_id(slab_buf);
         shadow_arena.retire_all_for_device_drop();
         reaper.drain_live(&*host);
+        host.destroy_buffer(slab_buf);
+    }
+
+    #[test]
+    fn tlas_builder_overlap_counts_overlapping_and_outside_roots() {
+        let _guard = GLOBAL_BVH_VALIDATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        begin_bvh_validation_session();
+
+        let host = gantry_host_api::mock::MockHost::new();
+        let slab_size = 64 * 1024u64;
+        let slab_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    slab_size,
+                    BufferUsage {
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Device),
+            )
+            .unwrap();
+        let chunk_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    slab_size,
+                    BufferUsage {
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Device),
+            )
+            .unwrap();
+        let buffer_addrs = crate::cmdlist::BufferAddressRegistry::default();
+        let slab_va = 0x7_8000_0000u64;
+        buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+
+        let builder_sub = MutatingShadowSubrange {
+            slab_id: slab_buf,
+            entry_id: 1,
+            chunk_buffer_id: chunk_buf,
+            slab_offset: 4096,
+            chunk_offset: 4096,
+            len: 4096,
+            allocation_len: 16 * 1024,
+        };
+        let roots = [
+            slab_va + 8192,  // inside [4096, 20480) via allocation_len
+            slab_va + 32768, // outside builder range in same slab
+            0x7_9000_0000,   // unmapped VA
+            slab_va + 8192,  // duplicate ignored
+            0,               // null ignored
+        ];
+
+        let delta = record_tlas_builder_overlap(&buffer_addrs, &[builder_sub], &roots);
+        assert_eq!(delta.tlas_roots_overlapping_builder_uavs, 1);
+        assert_eq!(delta.tlas_roots_outside_builder_uavs, 2);
+        assert_eq!(snapshot_tlas_builder_overlap(), delta);
+
+        begin_bvh_validation_session();
+        assert_eq!(
+            snapshot_tlas_builder_overlap(),
+            TlasBuilderOverlapSnapshot::default()
+        );
+        host.destroy_buffer(chunk_buf);
         host.destroy_buffer(slab_buf);
     }
 }

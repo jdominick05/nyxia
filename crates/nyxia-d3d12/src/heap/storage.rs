@@ -407,6 +407,14 @@ impl BufferViewMeta {
     }
 }
 
+/// MSB packed into [`HeapEntry::last_reconciled_shadow_gen`] indicating that at least one
+/// `buffer_view_meta` slot on this heap currently points at `S_shadow` (`#1084`).
+pub(crate) const SHADOW_RECONCILED_PATCHED_FLAG: u64 = 1u64 << 63;
+
+/// Mask extracting the reconciled `ShadowArenaOwner::generation()` bits from
+/// [`HeapEntry::last_reconciled_shadow_gen`] (`#1084`).
+pub(crate) const SHADOW_RECONCILED_GEN_MASK: u64 = !SHADOW_RECONCILED_PATCHED_FLAG;
+
 /// Per-heap backing entry stored in [`DescriptorRegistry`].
 pub struct HeapEntry {
     /// Heap description.
@@ -437,6 +445,56 @@ impl HeapEntry {
     #[must_use]
     pub fn host_heap_id(&self) -> Option<DescriptorHeapId> {
         self.host_heap.as_ref().map(|h| h.id())
+    }
+
+    /// Last `ShadowArenaOwner::generation()` reconciled onto this heap (`0` = never / dirty),
+    /// excluding the packed [`SHADOW_RECONCILED_PATCHED_FLAG`] bit (`#1084`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn last_reconciled_shadow_gen(&self) -> u64 {
+        self.last_reconciled_shadow_gen.load(Ordering::Acquire) & SHADOW_RECONCILED_GEN_MASK
+    }
+
+    /// Whether at least one `buffer_view_meta` slot on this heap currently points at `S_shadow`
+    /// (`#1084`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_shadow_patched_slots(&self) -> bool {
+        (self.last_reconciled_shadow_gen.load(Ordering::Acquire) & SHADOW_RECONCILED_PATCHED_FLAG)
+            != 0
+    }
+
+    /// Store the reconciled `ShadowArenaOwner::generation()` together with whether any slot on
+    /// this heap currently points at `S_shadow` (`#1084`).
+    #[inline]
+    pub(crate) fn set_reconciled_shadow_state(&self, shadow_gen: u64, has_patched: bool) {
+        let mut packed = shadow_gen & SHADOW_RECONCILED_GEN_MASK;
+        if has_patched {
+            packed |= SHADOW_RECONCILED_PATCHED_FLAG;
+        }
+        self.last_reconciled_shadow_gen
+            .store(packed, Ordering::Release);
+    }
+
+    /// Update only the `has_shadow_patched_slots` bit without advancing the reconciled generation
+    /// (used when a partial pass skipped a slot and the next submit must retry) (`#1084`).
+    #[inline]
+    pub(crate) fn set_shadow_patched_flag(&self, has_patched: bool) {
+        if has_patched {
+            self.last_reconciled_shadow_gen
+                .fetch_or(SHADOW_RECONCILED_PATCHED_FLAG, Ordering::AcqRel);
+        } else {
+            self.last_reconciled_shadow_gen
+                .fetch_and(!SHADOW_RECONCILED_PATCHED_FLAG, Ordering::AcqRel);
+        }
+    }
+
+    /// Mark this heap's reconciled shadow generation dirty (`0`) while preserving
+    /// [`SHADOW_RECONCILED_PATCHED_FLAG`] so previously patched slots remain tracked (`#1084`).
+    #[inline]
+    pub(crate) fn clear_reconciled_shadow_gen_preserving_patched(&self) {
+        self.last_reconciled_shadow_gen
+            .fetch_and(SHADOW_RECONCILED_PATCHED_FLAG, Ordering::AcqRel);
     }
 
     /// Record or clear subresource metadata for a UAV descriptor slot.
@@ -513,8 +571,9 @@ impl HeapEntry {
         match meta {
             Some(m) => {
                 map.insert(slot, m);
-                // Force next shadow reconciliation pass to inspect the newly written slot.
-                self.last_reconciled_shadow_gen.store(0, Ordering::Release);
+                // Force next shadow reconciliation pass to inspect the newly written slot while
+                // preserving the flag tracking whether other slots currently point at `S_shadow`.
+                self.clear_reconciled_shadow_gen_preserving_patched();
             }
             None => {
                 map.remove(&slot);
@@ -586,7 +645,7 @@ impl HeapEntry {
             }
         }
         if inserted_any {
-            self.last_reconciled_shadow_gen.store(0, Ordering::Release);
+            self.clear_reconciled_shadow_gen_preserving_patched();
         }
     }
 

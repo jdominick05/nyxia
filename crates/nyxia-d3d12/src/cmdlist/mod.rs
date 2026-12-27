@@ -1095,6 +1095,52 @@ impl CommandListState {
         guard.bound_table_ranges.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn retain_cbv_srv_uav_heap_for_test(&self, heap: &Arc<HeapEntry>) {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain_cbv_srv_uav_heap(heap);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ensure_empty_graphics_segment_for_test(&self) {
+        let mut rec = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = rec.ensure_segment_kind(&*self.host, CommandListKind::Graphics);
+    }
+
+    /// Snapshot every unique shader-visible `CBV_SRV_UAV` [`HeapEntry`] referenced by this
+    /// command list (compute tables, graphics tables, and bound/previously-bound bindless heaps)
+    /// for submit-safe `ShadowArena` descriptor reconciliation (`#1084`).
+    pub(crate) fn snapshot_referenced_cbv_srv_uav_heaps(&self) -> Vec<Arc<HeapEntry>> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out: Vec<Arc<HeapEntry>> = Vec::new();
+        let mut push_unique = |heap: &Arc<HeapEntry>| {
+            if heap.desc.ty != crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                || (heap.desc.flags & crate::types::D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) == 0
+                || heap.host_heap_id().is_none()
+            {
+                return;
+            }
+            if !out.iter().any(|existing| Arc::ptr_eq(existing, heap)) {
+                out.push(Arc::clone(heap));
+            }
+        };
+        for heap in &guard.retained_cbv_srv_uav_heaps {
+            push_unique(heap);
+        }
+        if let Some(heap) = guard.bound_cbv_srv_uav_heap.as_ref() {
+            push_unique(heap);
+        }
+        for bound in guard.compute_root.tables.values() {
+            push_unique(&bound.heap);
+        }
+        for bound in guard.graphics_root.tables.values() {
+            push_unique(&bound.heap);
+        }
+        out
+    }
+
     /// Snapshot pending bottom-of-pipe guest-memory writes so closed command-list resubmission
     /// re-triggers them after each execution completes on the GPU.
     pub(crate) fn snapshot_pending_bop_writes(&self) -> Vec<PendingBottomOfPipeWrite> {
@@ -1535,6 +1581,7 @@ impl Drop for CommandListState {
             guard.pending_uma_copies.clear();
             guard.pending_query_resolves.clear();
             guard.bound_table_ranges.clear();
+            guard.retained_cbv_srv_uav_heaps.clear();
             guard.pending_va_table_uploads.clear();
             guard.last_va_table_binding = None;
             guard.last_shadow_safe_va_table_binding = None;
@@ -2019,6 +2066,7 @@ fn new_command_list_with_vtbl_and_allocator(
         raw_topology: 0,
         descriptor_heaps: Vec::new(),
         bound_cbv_srv_uav_heap: None,
+        retained_cbv_srv_uav_heaps: Vec::new(),
         retained_compute_pipelines: Vec::new(),
         retained_graphics_pipelines: Vec::new(),
         retained_mesh_pipelines: Vec::new(),
@@ -2333,6 +2381,7 @@ unsafe fn cmd_reset_inner(
             rec.raw_topology = 0;
             rec.descriptor_heaps.clear();
             rec.bound_cbv_srv_uav_heap = None;
+            rec.retained_cbv_srv_uav_heaps.clear();
             rec.retained_compute_pipelines.clear();
             rec.retained_graphics_pipelines.clear();
             rec.retained_mesh_pipelines.clear();

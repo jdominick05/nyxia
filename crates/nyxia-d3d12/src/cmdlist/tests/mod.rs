@@ -885,6 +885,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         last_ia_shadow_generation: 0,
         ia_shadow_redirected: false,
         bound_cbv_srv_uav_heap: None,
+        retained_cbv_srv_uav_heaps: Vec::new(),
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
         bound_graphics_variant: None,

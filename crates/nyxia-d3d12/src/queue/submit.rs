@@ -415,6 +415,165 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 }
             }
         }
+        // Submit-safe descriptor-table and bindless `CBV_SRV_UAV` heap reconciliation (`#1084`):
+        // - Zero-cost fast path when no `ShadowArena` is active and no referenced heap holds
+        //   shadow-patched slots.
+        // - When active, drains prior in-flight GPU work referencing any dirty heap and completes
+        //   any required `guest -> shadow` gap copies strictly before calling
+        //   `host.write_descriptors` and before submitting this batch.
+        let batch_shadow_arena = obj
+            .state
+            .upload_tracker
+            .shadow_arena()
+            .and_then(|w| w.upgrade())
+            .or_else(|| {
+                validated_lists
+                    .iter()
+                    .find_map(|cl| cl.state.shadow_arena().cloned())
+            });
+        let mut referenced_shadow_heaps: Vec<Arc<crate::heap::HeapEntry>> = Vec::new();
+        if let Some(sa) = batch_shadow_arena.as_deref() {
+            let sa_has_any = sa.has_any();
+            let mut collected: Vec<Arc<crate::heap::HeapEntry>> = Vec::new();
+            let mut any_patched = false;
+            if sa_has_any
+                || validated_lists.iter().any(|cl| {
+                    cl.state
+                        .snapshot_referenced_cbv_srv_uav_heaps()
+                        .iter()
+                        .any(|h| h.has_shadow_patched_slots())
+                })
+            {
+                for cl in &validated_lists {
+                    for h in cl.state.snapshot_referenced_cbv_srv_uav_heaps() {
+                        if h.has_shadow_patched_slots() {
+                            any_patched = true;
+                        }
+                        if !collected.iter().any(|e| Arc::ptr_eq(e, &h)) {
+                            collected.push(h);
+                        }
+                    }
+                }
+            }
+            if !collected.is_empty() && (sa_has_any || any_patched) {
+                let outcome = crate::cmdlist::shadow_arena::reconcile_heaps_for_submit(
+                    &*obj.state.host,
+                    &collected,
+                    sa,
+                    |gap_cmd, timeout| {
+                        let mut tl_guard = obj
+                            .state
+                            .timeline
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if tl_guard.is_none() {
+                            let fence = match obj.state.host.create_fence(0) {
+                                Ok(f) => f,
+                                Err(error) => {
+                                    drop(tl_guard);
+                                    obj.state.host.destroy_command_list(gap_cmd);
+                                    return Err(error);
+                                }
+                            };
+                            let reaper =
+                                Arc::new(ScratchBufferReaper::new(Arc::clone(&obj.state.host), fence));
+                            if let Some(device_timeline) = obj.state.upload_tracker.device_timeline()
+                            {
+                                device_timeline.register_queue(&reaper);
+                            }
+                            *tl_guard = Some(QueueTimeline {
+                                reaper,
+                                next_ticket: 1,
+                                last_worker_ticket: 0,
+                                worker: None,
+                            });
+                            obj.state.has_timeline.store(true, Ordering::Release);
+                        }
+                        let Some(tl) = tl_guard.as_mut() else {
+                            drop(tl_guard);
+                            obj.state.host.destroy_command_list(gap_cmd);
+                            return Err(GpuError::InvalidHandle);
+                        };
+                        if tl.reaper.is_failed() {
+                            drop(tl_guard);
+                            obj.state.host.destroy_command_list(gap_cmd);
+                            return Err(GpuError::DeviceLost);
+                        }
+                        let gap_ticket = tl.next_ticket;
+                        let fence = tl.reaper.fence();
+                        let submit_res = obj
+                            .state
+                            .host
+                            .submit(&SubmitDesc::new(&[gap_cmd]).signalling(fence, gap_ticket));
+                        if let Err(error) = submit_res {
+                            let is_device_lost = matches!(error, GpuError::DeviceLost);
+                            if is_device_lost {
+                                tl.reaper.mark_failed_with_reason(true);
+                                if let Some(device_timeline) =
+                                    obj.state.upload_tracker.device_timeline()
+                                {
+                                    device_timeline.mark_queue_failed();
+                                }
+                            }
+                            drop(tl_guard);
+                            obj.state.host.destroy_command_list(gap_cmd);
+                            return Err(error);
+                        }
+                        tl.next_ticket = tl.next_ticket.saturating_add(1);
+                        tl.reaper.record_submitted(gap_ticket);
+                        let reaper = Arc::clone(&tl.reaper);
+                        let reaper_key = Arc::as_ptr(&reaper) as usize;
+                        drop(tl_guard);
+                        let wait_res = reaper.wait_for_ticket_gpu(gap_ticket, timeout);
+                        match wait_res {
+                            Ok(()) => {
+                                obj.state.host.destroy_command_list(gap_cmd);
+                                Ok((reaper_key, gap_ticket))
+                            }
+                            Err(error) => {
+                                let is_device_lost = matches!(error, GpuError::DeviceLost);
+                                if is_device_lost {
+                                    if let Some(device_timeline) =
+                                        obj.state.upload_tracker.device_timeline()
+                                    {
+                                        device_timeline.mark_queue_failed();
+                                    }
+                                    obj.state.host.destroy_command_list(gap_cmd);
+                                }
+                                Err(error)
+                            }
+                        }
+                    },
+                );
+                if outcome == crate::cmdlist::shadow_arena::SubmitHeapReconcileOutcome::DeviceLost {
+                    let tl_guard = obj
+                        .state
+                        .timeline
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if let Some(tl) = tl_guard.as_ref() {
+                        tl.reaper.mark_failed_with_reason(true);
+                    }
+                    drop(tl_guard);
+                    if let Some(device_timeline) = obj.state.upload_tracker.device_timeline() {
+                        device_timeline.mark_queue_failed();
+                    }
+                    destroy_pending_replays(pending_replays);
+                    report_queue_diag_failure(
+                        QueueDiagOperation::ExecuteCommandLists,
+                        QueueDiagStage::ShadowDescReconcileWait,
+                        obj.state.desc,
+                        num_command_lists,
+                        ids.len(),
+                        None,
+                        Some(any_resubmitted),
+                        &GpuError::DeviceLost,
+                    );
+                    return;
+                }
+                referenced_shadow_heaps = collected;
+            }
+        }
         let pending_rbs: Vec<_> = validated_lists
             .iter()
             .flat_map(|cl| cl.state.snapshot_pending_b4g4r4a4_readbacks())
@@ -691,6 +850,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             || any_rt_timestamps
             || any_diag_psb_uma_admitted
             || !bvh_traversal_validate_targets.is_empty()
+            || !referenced_shadow_heaps.is_empty()
             || needs_worker
             || !pending_rbs.is_empty()
             || obj.state.upload_tracker.has_device_timeline()
@@ -808,6 +968,11 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 Ok(()) => {
                     tl.next_ticket = tl.next_ticket.saturating_add(1);
                     tl.reaper.record_submitted(ticket);
+                    for heap in &referenced_shadow_heaps {
+                        crate::cmdlist::shadow_arena::record_heap_submit_ticket(
+                            heap, &tl.reaper, ticket,
+                        );
+                    }
                     for cl in &validated_lists {
                         cl.state
                             .transition_recording_epoch_to_submitted(&tl.reaper, ticket);
@@ -888,6 +1053,15 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         match obj.state.host.wait_fence(reaper.fence(), ticket, None) {
                             Ok(()) => {
                                 let device_timeline = obj.state.upload_tracker.device_timeline();
+                                let builder_subs: Vec<crate::cmdlist::MutatingShadowSubrange> =
+                                    if !bvh_traversal_validate_targets.is_empty() {
+                                        bvh_validate_targets
+                                            .iter()
+                                            .flat_map(|bt| bt.subranges.iter().copied())
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
                                 for target in bvh_validate_targets {
                                     let after_reads = crate::rt_control::read_shadow_subranges(
                                         &*obj.state.host,
@@ -903,6 +1077,11 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                                     );
                                 }
                                 for target in bvh_traversal_validate_targets {
+                                    let _ = crate::rt_control::record_tlas_builder_overlap(
+                                        &target.buffer_addrs,
+                                        &builder_subs,
+                                        &target.roots,
+                                    );
                                     let _ = crate::rt_control::validate_and_record_traversal_roots(
                                         &target.rt_control,
                                         &*obj.state.host,

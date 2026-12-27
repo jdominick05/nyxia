@@ -94,4 +94,7 @@ pub use ownership::{
 };
 #[cfg(test)]
 pub(crate) use reconcile::reconcile_heap_buffer_views_for_shadow;
-pub(crate) use reconcile::reconcile_heaps_for_shadow;
+pub(crate) use reconcile::{
+    SubmitHeapReconcileOutcome, reconcile_heaps_for_shadow, reconcile_heaps_for_submit,
+    record_heap_submit_ticket,
+};
