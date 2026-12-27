@@ -34,8 +34,9 @@
 //!   one compile, `dropped` jobs were refused because the bounded queue was full (or shut down),
 //!   and `failed` jobs hit a host compile error (a deterministic error is memoized so a later demand
 //!   bind replays it; a transient one is retried), `throttled_waits` counts dequeue waits due to
-//!   memory pressure (including pause at `0`), and `effective_limit` is the most recent dynamic
-//!   concurrency cap gauge derived from memory headroom.
+//!   memory pressure (including pause at `0`), `effective_limit` is the most recent dynamic
+//!   concurrency cap gauge derived from memory headroom, and `cold_compute_mode` is the active
+//!   tri-state `NYXIA_PREWARM_COLD_COMPUTE` policy gauge (`0` = auto, `1` = force off, `2` = force on).
 //! * `usage_journal_*`: persistent usage-history accounting (counts only, no digests or paths).
 //!   `loaded` entries were read from the journal file, `matched_on_create` newly created canonical
 //!   templates had a record, `prewarm_enqueued` journal-driven jobs entered the prewarm queue,
@@ -228,6 +229,7 @@ pub struct PsoLifecycleCounters {
     prewarm_queue_depth_peak: AtomicU64,
     prewarm_throttled_waits: AtomicU64,
     prewarm_effective_limit: AtomicU64,
+    prewarm_cold_compute_mode: AtomicU64,
     usage_journal_loaded: AtomicU64,
     usage_journal_matched_on_create: AtomicU64,
     usage_journal_prewarm_enqueued: AtomicU64,
@@ -298,6 +300,9 @@ pub struct PsoLifecycleSnapshot {
     pub prewarm_throttled_waits: u64,
     /// Most recent dynamic prewarm worker concurrency limit derived from memory headroom (gauge).
     pub prewarm_effective_limit: u64,
+    /// Active tri-state `NYXIA_PREWARM_COLD_COMPUTE` policy gauge (`0` = auto, `1` = force off,
+    /// `2` = force on).
+    pub prewarm_cold_compute_mode: u64,
     /// Usage-journal entries loaded from the persisted file at device attach.
     pub usage_journal_loaded: u64,
     /// Newly created canonical templates the journal had a record for.
@@ -417,8 +422,9 @@ impl PsoLifecycleSnapshot {
             prewarm_throttled_waits: self
                 .prewarm_throttled_waits
                 .saturating_sub(baseline.prewarm_throttled_waits),
-            // Live gauge keeps `self`, matching `prewarm_worker_count`.
+            // Live gauges keep `self`, matching `prewarm_worker_count`.
             prewarm_effective_limit: self.prewarm_effective_limit,
+            prewarm_cold_compute_mode: self.prewarm_cold_compute_mode,
             usage_journal_loaded: self
                 .usage_journal_loaded
                 .saturating_sub(baseline.usage_journal_loaded),
@@ -484,6 +490,7 @@ impl PsoLifecycleCounters {
             prewarm_queue_depth_peak: AtomicU64::new(0),
             prewarm_throttled_waits: AtomicU64::new(0),
             prewarm_effective_limit: AtomicU64::new(0),
+            prewarm_cold_compute_mode: AtomicU64::new(0),
             usage_journal_loaded: AtomicU64::new(0),
             usage_journal_matched_on_create: AtomicU64::new(0),
             usage_journal_prewarm_enqueued: AtomicU64::new(0),
@@ -597,6 +604,13 @@ impl PsoLifecycleCounters {
     /// Set the most recent dynamic prewarm worker concurrency limit gauge.
     pub fn set_prewarm_effective_limit(&self, limit: u64) {
         self.prewarm_effective_limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// Set the active tri-state `NYXIA_PREWARM_COLD_COMPUTE` policy gauge (`0` = auto,
+    /// `1` = force off, `2` = force on).
+    pub fn set_prewarm_cold_compute_mode(&self, mode: u64) {
+        self.prewarm_cold_compute_mode
+            .store(mode, Ordering::Relaxed);
     }
 
     /// Count the first bind of one canonical template for `stage`.
@@ -745,6 +759,7 @@ impl PsoLifecycleCounters {
             prewarm_queue_depth_peak: self.prewarm_queue_depth_peak.load(Ordering::Acquire),
             prewarm_throttled_waits: self.prewarm_throttled_waits.load(Ordering::Acquire),
             prewarm_effective_limit: self.prewarm_effective_limit.load(Ordering::Acquire),
+            prewarm_cold_compute_mode: self.prewarm_cold_compute_mode.load(Ordering::Acquire),
             usage_journal_loaded: self.usage_journal_loaded.load(Ordering::Acquire),
             usage_journal_matched_on_create: self
                 .usage_journal_matched_on_create
@@ -817,6 +832,7 @@ impl PsoLifecycleCounters {
         self.prewarm_queue_depth_peak.store(0, Ordering::Release);
         self.prewarm_throttled_waits.store(0, Ordering::Release);
         self.prewarm_effective_limit.store(0, Ordering::Release);
+        self.prewarm_cold_compute_mode.store(0, Ordering::Release);
         for c in [
             &self.usage_journal_loaded,
             &self.usage_journal_matched_on_create,
@@ -916,6 +932,14 @@ pub fn record_pso_prewarm_effective_limit(limit: u64) {
     gpu_execution_milestones()
         .pso
         .set_prewarm_effective_limit(limit);
+}
+
+/// Set the active tri-state `NYXIA_PREWARM_COLD_COMPUTE` policy gauge on the process-global
+/// counters (`0` = auto, `1` = force off, `2` = force on).
+pub fn record_pso_prewarm_cold_compute_mode(mode: u64) {
+    gpu_execution_milestones()
+        .pso
+        .set_prewarm_cold_compute_mode(mode);
 }
 
 /// Count the first bind of one canonical template on the process-global counters.
@@ -1333,6 +1357,17 @@ mod tests {
         c.add_prewarm_throttled_wait();
         c.add_prewarm_throttled_wait();
         c.set_prewarm_effective_limit(2);
+        c.set_prewarm_cold_compute_mode(u64::from(crate::pipeline_prewarm::COLD_COMPUTE_AUTO));
+        assert_eq!(
+            c.snapshot().prewarm_cold_compute_mode,
+            u64::from(crate::pipeline_prewarm::COLD_COMPUTE_AUTO)
+        );
+        c.set_prewarm_cold_compute_mode(u64::from(crate::pipeline_prewarm::COLD_COMPUTE_FORCE_OFF));
+        assert_eq!(
+            c.snapshot().prewarm_cold_compute_mode,
+            u64::from(crate::pipeline_prewarm::COLD_COMPUTE_FORCE_OFF)
+        );
+        c.set_prewarm_cold_compute_mode(u64::from(crate::pipeline_prewarm::COLD_COMPUTE_FORCE_ON));
 
         let snap = c.snapshot();
         assert_eq!(snap.materialized, [1, 1, 1]);
@@ -1356,6 +1391,7 @@ mod tests {
         assert_eq!(snap.prewarm_queue_depth_peak, 9);
         assert_eq!(snap.prewarm_throttled_waits, 2);
         assert_eq!(snap.prewarm_effective_limit, 2);
+        assert_eq!(snap.prewarm_cold_compute_mode, 2);
 
         // Delta subtracts monotonic totals and keeps high-water marks/gauges.
         let delta = snap.saturating_sub(snap);
@@ -1375,6 +1411,7 @@ mod tests {
         assert_eq!(delta.prewarm_queue_depth_peak, 9);
         assert_eq!(delta.prewarm_throttled_waits, 0);
         assert_eq!(delta.prewarm_effective_limit, 2);
+        assert_eq!(delta.prewarm_cold_compute_mode, 2);
         assert_eq!(snap.saturating_sub(baseline), snap);
 
         c.reset();

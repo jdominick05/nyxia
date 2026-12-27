@@ -1362,3 +1362,13 @@ fn milestones_summary_from_snapshot_propagates_stream_reject_counters() {
     assert_eq!(summary.pso_stream_rejects_depth_bounds, 2);
     assert_eq!(summary.pso_stream_rejects_missing_ps, 4);
 }
+
+#[test]
+fn milestones_summary_from_snapshot_propagates_cold_compute_mode_gauge() {
+    for mode in [0, 1, 2] {
+        let mut snap = nyxia_d3d12::trace::GpuExecutionMilestonesSnapshot::default();
+        snap.pso.prewarm_cold_compute_mode = mode;
+        let summary = milestones_summary_from_snapshot(snap);
+        assert_eq!(summary.pso_prewarm_cold_compute_mode, mode);
+    }
+}

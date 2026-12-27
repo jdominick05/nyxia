@@ -1781,6 +1781,7 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
                 // Gauges are preserved by `saturating_sub`, matching `demand_compile_us_max`.
                 prewarm_worker_count: before.pso.prewarm_worker_count,
                 prewarm_effective_limit: before.pso.prewarm_effective_limit,
+                prewarm_cold_compute_mode: before.pso.prewarm_cold_compute_mode,
                 ..Default::default()
             },
         }

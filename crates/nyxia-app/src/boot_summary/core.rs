@@ -428,6 +428,10 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// Most recent dynamic prewarm worker concurrency limit derived from memory headroom (gauge).
     #[serde(default)]
     pub(crate) pso_prewarm_effective_limit: u64,
+    /// Active tri-state `NYXIA_PREWARM_COLD_COMPUTE` policy gauge (`0` = auto, `1` = force off,
+    /// `2` = force on).
+    #[serde(default)]
+    pub(crate) pso_prewarm_cold_compute_mode: u64,
     /// Persistent usage-journal entries loaded at device attach (count only).
     #[serde(default)]
     pub(crate) usage_journal_loaded: u64,

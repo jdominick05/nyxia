@@ -140,6 +140,10 @@ fn cold_compute_prewarm_forced_off_on_empty_journal_does_not_prewarm() {
     let rs = new_root_signature(Arc::clone(&dyn_host), rs_id, Vec::new(), Vec::new());
 
     dev.state.set_prewarm_cold_compute(false);
+    assert_eq!(
+        dev.state.prewarm_cold_compute.load(Ordering::Relaxed),
+        crate::pipeline_prewarm::COLD_COMPUTE_FORCE_OFF
+    );
     let bytes_no_journal = make_compute_spirv_bytes(0x0001_0600);
     let _pso_no_journal = create_cs_pso(&dev, &rs, &bytes_no_journal);
     assert!(dev.state.prewarm.wait_idle(TIMEOUT));
@@ -174,6 +178,10 @@ fn cold_compute_prewarm_auto_on_empty_journal_coalesces_with_demand() {
             .attach_usage_journal_unless(make_empty_journal(), false)
     );
     dev.state.set_prewarm_cold_compute_auto();
+    assert_eq!(
+        dev.state.prewarm_cold_compute.load(Ordering::Relaxed),
+        crate::pipeline_prewarm::COLD_COMPUTE_AUTO
+    );
     let rs_id = dyn_host
         .create_root_signature(&RootSignatureDesc::new(&[]))
         .expect("root sig");
@@ -266,6 +274,10 @@ fn cold_compute_prewarm_auto_off_on_warm_journal_and_forced_on_no_duplicate() {
 
     // 2. Forced-on with a warm journal still avoids double-enqueueing a journal-matched template.
     dev2.state.set_prewarm_cold_compute(true);
+    assert_eq!(
+        dev2.state.prewarm_cold_compute.load(Ordering::Relaxed),
+        crate::pipeline_prewarm::COLD_COMPUTE_FORCE_ON
+    );
     let before = snapshot_gpu_execution_milestones().pso;
     let _pso_hist = create_cs_pso(&dev2, &rs2, &bytes_hist);
     assert!(dev2.state.prewarm.wait_idle(TIMEOUT));
