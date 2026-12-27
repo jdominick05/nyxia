@@ -860,17 +860,20 @@ impl CommandListState {
     /// Returned handles are not retained on this command list; callers must destroy every
     /// returned handle via [`HostGpu::destroy_command_list`] immediately after submitting them
     /// (or if the batch is aborted prior to submission).
+    ///
+    /// Note: this convenience wrapper releases the replay [`crate::resource::DeviceTimeline`]
+    /// recording epoch pin upon return and does **not** hold it across a subsequent
+    /// `HostGpu::submit`. Production queue submission must use
+    /// `materialize_replay_segments_for_submit_with_va` and retain its `ReplayEpochPinGuard`
+    /// through submission and `transition_to_submitted`.
     pub fn materialize_replay_segments(&self) -> GpuResult<Vec<CommandListId>> {
         self.materialize_replay_segments_impl(false, false)
             .map(|(ids, _, _, _)| ids)
     }
 
-    /// [`Self::materialize_replay_segments`] for the queue submit path: while a watched frame
-    /// capture is active it additionally injects pass-boundary pre/post patch copies around every
-    /// replayed render pass and returns the frame-inspector group token to bind at harvest.
-    ///
-    /// With no watch list configured (or no active capture) the replayed op stream is identical to
-    /// [`Self::materialize_replay_segments`] and the token is `None`.
+    /// Test-only helper mirroring [`Self::materialize_replay_segments_for_submit_with_va`]
+    /// without VA-table upload collection; releases the replay epoch pin upon return (see
+    /// [`Self::materialize_replay_segments`]).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn materialize_replay_segments_for_submit(
         &self,

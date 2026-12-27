@@ -498,7 +498,24 @@ where
     true
 }
 
+#[inline]
+fn shadow_diag_active() -> bool {
+    crate::rt_control::env_diag_psb_uma_mode() == crate::rt_control::DiagPsbUmaMode::ShadowArena
+        || crate::cmdlist::shadow_arena::has_shadow_diag_ring_entries()
+        || crate::trace::gpu_execution_milestones()
+            .diag_shadow_slabs_created
+            .load(Ordering::Acquire)
+            > 0
+        || crate::trace::gpu_execution_milestones()
+            .diag_shadow_admitted
+            .load(Ordering::Acquire)
+            > 0
+}
+
 fn maybe_emit_device_lost_shadow_diag(error: &GpuError) {
+    if !matches!(error, GpuError::DeviceLost) || !shadow_diag_active() {
+        return;
+    }
     let _ = emit_device_lost_shadow_diag_once_with(
         &DEVICE_LOST_SHADOW_DIAG_EMITTED,
         error,

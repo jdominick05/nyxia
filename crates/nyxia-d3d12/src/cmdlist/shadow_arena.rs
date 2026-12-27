@@ -108,6 +108,14 @@ struct ShadowDiagRing {
 }
 
 static SHADOW_DIAG_RING: OnceLock<Mutex<ShadowDiagRing>> = OnceLock::new();
+static SHADOW_DIAG_RING_TOUCHED: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free check returning `true` when at least one RT dispatch or shadow copy plan has been
+/// recorded in the `ShadowArena` `DeviceLost` diagnostic ring (`#1064`).
+#[inline]
+pub(crate) fn has_shadow_diag_ring_entries() -> bool {
+    SHADOW_DIAG_RING_TOUCHED.load(Ordering::Acquire)
+}
 
 fn shadow_diag_ring() -> &'static Mutex<ShadowDiagRing> {
     SHADOW_DIAG_RING.get_or_init(|| {
@@ -141,6 +149,7 @@ pub(crate) fn record_shadow_rt_dispatch_diag(
         ring.rt_dispatches.pop_front();
     }
     ring.rt_dispatches.push_back(entry);
+    SHADOW_DIAG_RING_TOUCHED.store(true, Ordering::Release);
 }
 
 /// Record one shadow-redirected `CopyBuffer` plan in the bounded `DeviceLost` diagnostic ring
@@ -152,6 +161,7 @@ pub(crate) fn record_shadow_copy_plan_diag(entry: ShadowCopyPlanDiagEntry) {
         ring.shadow_copies.pop_front();
     }
     ring.shadow_copies.push_back(entry);
+    SHADOW_DIAG_RING_TOUCHED.store(true, Ordering::Release);
 }
 
 /// Snapshot the bounded `DeviceLost` shadow diagnostic ring without allocating if never touched.
@@ -169,6 +179,7 @@ pub(crate) fn snapshot_shadow_diag_ring() -> ShadowDiagRingSnapshot {
 
 #[cfg(test)]
 pub(crate) fn clear_shadow_diag_ring_for_test() {
+    SHADOW_DIAG_RING_TOUCHED.store(false, Ordering::Release);
     if let Some(cell) = SHADOW_DIAG_RING.get() {
         let mut ring = cell.lock().unwrap_or_else(|p| p.into_inner());
         ring.rt_dispatches.clear();
