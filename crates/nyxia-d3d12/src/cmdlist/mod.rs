@@ -205,6 +205,58 @@ pub(super) unsafe fn ffi_read_opt_aligned<T: Copy>(ptr: *const T) -> Option<Opti
     unsafe { ffi_read_aligned(ptr) }.map(Some)
 }
 
+/// RAII guard holding a pinned [`crate::resource::DeviceTimeline`] recording epoch across
+/// command-list replay materialization and queue submission (`#1064`).
+///
+/// Releases the pinned epoch automatically on `Drop` if replay or queue submission fails before
+/// [`Self::transition_to_submitted`] binds it to the submitted queue `(reaper, ticket)`.
+pub(crate) struct ReplayEpochPinGuard {
+    timeline: Option<Arc<crate::resource::DeviceTimeline>>,
+    epoch: u64,
+}
+
+impl ReplayEpochPinGuard {
+    pub(crate) fn pin(timeline: Option<Arc<crate::resource::DeviceTimeline>>) -> Self {
+        let epoch = timeline.as_deref().map_or(0, |tl| tl.pin_recording_epoch());
+        Self { timeline, epoch }
+    }
+
+    #[inline]
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.timeline.is_some() && self.epoch != 0
+    }
+
+    pub(crate) fn mark_queue_failed(&self) {
+        if let Some(ref tl) = self.timeline {
+            tl.mark_queue_failed();
+        }
+    }
+
+    pub(crate) fn transition_to_submitted(
+        mut self,
+        reaper: &Arc<crate::queue::ScratchBufferReaper>,
+        ticket: u64,
+    ) {
+        if let Some(tl) = self.timeline.take()
+            && self.epoch != 0
+        {
+            tl.transition_epoch_to_submitted(self.epoch, reaper, ticket);
+            self.epoch = 0;
+        }
+    }
+}
+
+impl Drop for ReplayEpochPinGuard {
+    fn drop(&mut self) {
+        if let Some(tl) = self.timeline.take()
+            && self.epoch != 0
+        {
+            tl.release_recording_epoch(self.epoch);
+            self.epoch = 0;
+        }
+    }
+}
+
 /// Replay `ops` onto the fresh one-shot host command list `id` (`begin` .. `end`).
 ///
 /// When `injector` is present it observes every op: pass-boundary samples are emitted
@@ -227,6 +279,7 @@ pub(crate) fn replay_ops_with_boundary(
         None,
         None,
         false,
+        true,
     )
 }
 
@@ -241,6 +294,7 @@ fn replay_ops_with_boundary_and_va(
     mut pending_va_uploads: Option<&mut Vec<VaTableUpload>>,
     shadow_arena: Option<&ShadowArenaOwner>,
     shadow_mode: bool,
+    anchors_enabled: bool,
 ) -> GpuResult<()> {
     host.begin_command_list(id)?;
     let mut in_pass = false;
@@ -262,7 +316,14 @@ fn replay_ops_with_boundary_and_va(
                     && let Some(sa) = shadow_arena
                     && sa.has_any() =>
             {
-                shadow_arena::emit_shadow_aware_buffer_copy(host, id, kind, *copy, Some(sa))?;
+                shadow_arena::emit_shadow_aware_buffer_copy(
+                    host,
+                    id,
+                    kind,
+                    *copy,
+                    Some(sa),
+                    anchors_enabled,
+                )?;
             }
             ReplayOp::SetRootDescriptor(desc)
                 if shadow_mode
@@ -799,31 +860,40 @@ impl CommandListState {
     /// Returned handles are not retained on this command list; callers must destroy every
     /// returned handle via [`HostGpu::destroy_command_list`] immediately after submitting them
     /// (or if the batch is aborted prior to submission).
+    ///
+    /// Note: this convenience wrapper releases the replay [`crate::resource::DeviceTimeline`]
+    /// recording epoch pin upon return and does **not** hold it across a subsequent
+    /// `HostGpu::submit`. Production queue submission must use
+    /// `materialize_replay_segments_for_submit_with_va` and retain its `ReplayEpochPinGuard`
+    /// through submission and `transition_to_submitted`.
     pub fn materialize_replay_segments(&self) -> GpuResult<Vec<CommandListId>> {
         self.materialize_replay_segments_impl(false, false)
-            .map(|(ids, _, _)| ids)
+            .map(|(ids, _, _, _)| ids)
     }
 
-    /// [`Self::materialize_replay_segments`] for the queue submit path: while a watched frame
-    /// capture is active it additionally injects pass-boundary pre/post patch copies around every
-    /// replayed render pass and returns the frame-inspector group token to bind at harvest.
-    ///
-    /// With no watch list configured (or no active capture) the replayed op stream is identical to
-    /// [`Self::materialize_replay_segments`] and the token is `None`.
+    /// Test-only helper mirroring [`Self::materialize_replay_segments_for_submit_with_va`]
+    /// without VA-table upload collection; releases the replay epoch pin upon return (see
+    /// [`Self::materialize_replay_segments`]).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn materialize_replay_segments_for_submit(
         &self,
     ) -> GpuResult<(Vec<CommandListId>, Option<u64>)> {
         self.materialize_replay_segments_impl(true, false)
-            .map(|(ids, group, _)| (ids, group))
+            .map(|(ids, group, _, _)| (ids, group))
     }
 
     /// Submit-path variant of [`Self::materialize_replay_segments_for_submit`] that also collects
-    /// any device-local VA->BDA table uploads recorded during replay so `queue_execute_command_lists`
-    /// commits them strictly after `HostGpu::submit` succeeds.
+    /// any device-local VA->BDA table uploads recorded during replay and returns a pinned
+    /// [`ReplayEpochPinGuard`] keeping referenced shadow chunks and resources alive across
+    /// `submit_ids_possibly_chunked` -> `transition_epoch_to_submitted` (`#1064`).
     pub(crate) fn materialize_replay_segments_for_submit_with_va(
         &self,
-    ) -> GpuResult<(Vec<CommandListId>, Option<u64>, Vec<VaTableUpload>)> {
+    ) -> GpuResult<(
+        Vec<CommandListId>,
+        Option<u64>,
+        Vec<VaTableUpload>,
+        ReplayEpochPinGuard,
+    )> {
         self.materialize_replay_segments_impl(true, true)
     }
 
@@ -831,12 +901,22 @@ impl CommandListState {
         &self,
         inject_boundary_samples: bool,
         collect_va_uploads: bool,
-    ) -> GpuResult<(Vec<CommandListId>, Option<u64>, Vec<VaTableUpload>)> {
-        let (snapshot, total_ops, empty, boundary_heaps) = {
+    ) -> GpuResult<(
+        Vec<CommandListId>,
+        Option<u64>,
+        Vec<VaTableUpload>,
+        ReplayEpochPinGuard,
+    )> {
+        let (snapshot, total_ops, empty, boundary_heaps, device_timeline) = {
             let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
             if !guard.closed {
                 return Err(GpuError::InvalidArgument("command list is not closed"));
             }
+            let device_timeline = guard.device_timeline.clone().or_else(|| {
+                self.shadow_arena
+                    .get()
+                    .and_then(|sa| sa.device_timeline().cloned())
+            });
             let non_empty: Vec<(CommandListKind, Vec<ReplayOp>)> = guard
                 .segments
                 .iter()
@@ -861,11 +941,22 @@ impl CommandListState {
                     .first()
                     .map(|s| s.kind)
                     .unwrap_or_else(|| default_kind_for_type(guard.list_type));
-                (vec![(kind, Vec::new())], 0, true, boundary_heaps)
+                (
+                    vec![(kind, Vec::new())],
+                    0,
+                    true,
+                    boundary_heaps,
+                    device_timeline,
+                )
             } else {
-                (non_empty, total_ops, false, boundary_heaps)
+                (non_empty, total_ops, false, boundary_heaps, device_timeline)
             }
         };
+        // Pin a `DeviceTimeline` recording epoch BEFORE `replay_ops_with_boundary_and_va`
+        // resolves live shadow chunks or `shadow_bda`s so concurrent `evict_shadow` cannot destroy
+        // referenced chunks before the replayed submission retires (`#1064`). Automatically
+        // releases on any error return before caller transitions it to a submitted queue ticket.
+        let replay_epoch_guard = ReplayEpochPinGuard::pin(device_timeline);
         let host = &*self.host;
         let mut injector = match boundary_heaps.as_ref() {
             Some(heaps) => crate::frame_inspect::begin_boundary_injection(&self.host, heaps),
@@ -890,6 +981,7 @@ impl CommandListState {
             };
             let shadow_mode = self.rt_control.diag_psb_uma_mode()
                 == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+            let anchors_enabled = self.rt_control.diag_shadow_anchors_enabled();
             let replay_res = replay_ops_with_boundary_and_va(
                 host,
                 id,
@@ -900,6 +992,7 @@ impl CommandListState {
                 collect_va_uploads.then_some(&mut va_uploads),
                 self.shadow_arena.get().map(Arc::as_ref),
                 shadow_mode,
+                anchors_enabled,
             );
             if let Err(e) = replay_res {
                 host.destroy_command_list(id);
@@ -916,7 +1009,12 @@ impl CommandListState {
             created.push(id);
         }
         trace_cmdlist_resubmit(total_ops, empty, "ok");
-        Ok((created, injector.map(|i| i.finish()), va_uploads))
+        Ok((
+            created,
+            injector.map(|i| i.finish()),
+            va_uploads,
+            replay_epoch_guard,
+        ))
     }
 
     /// Return a read-only snapshot of tracked Xbox extension slot 131/132 state.

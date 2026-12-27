@@ -305,6 +305,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         Vec<gantry_host_api::CommandListId>,
     )> = Vec::new();
     let mut pending_replay_va_uploads: Vec<crate::cmdlist::VaTableUpload> = Vec::new();
+    let mut pending_replay_epochs: Vec<crate::cmdlist::ReplayEpochPinGuard> = Vec::new();
     let mut any_resubmitted = false;
     // Frame-inspector pass-boundary sample groups per validated list (aligned with
     // `validated_lists`); any group still pending when this function returns without having been
@@ -348,8 +349,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         validated_lists.push(cl);
         if needs_replay {
             match cl.state.materialize_replay_segments_for_submit_with_va() {
-                Ok((replay_ids, boundary_group, replay_va_uploads)) => {
+                Ok((replay_ids, boundary_group, replay_va_uploads, replay_epoch_guard)) => {
                     pending_replay_va_uploads.extend(replay_va_uploads);
+                    pending_replay_epochs.push(replay_epoch_guard);
                     boundary_groups.push(boundary_group);
                     if let Some(group) = boundary_group {
                         boundary_guard.push(group);
@@ -623,7 +625,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             || any_diag_psb_uma_admitted
             || needs_worker
             || !pending_rbs.is_empty()
-            || obj.state.upload_tracker.has_device_timeline();
+            || obj.state.upload_tracker.has_device_timeline()
+            || pending_replay_epochs.iter().any(|g| g.is_pinned());
 
         if needs_timeline {
             // Hold `timeline` across lazy-init, ticket allocation, submit, and FIFO enqueue so
@@ -741,6 +744,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         cl.state
                             .transition_recording_epoch_to_submitted(&tl.reaper, ticket);
                         cl.state.commit_rt_timestamps_for_submit(&tl.reaper, ticket);
+                    }
+                    for replay_epoch in pending_replay_epochs.drain(..) {
+                        replay_epoch.transition_to_submitted(&tl.reaper, ticket);
                     }
                     // Publish any device-local VA->BDA table uploads strictly AFTER
                     // `HostGpu::submit` succeeds and the submission ticket is recorded (`#933`
@@ -872,6 +878,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         tl.reaper.mark_failed_with_reason(is_device_lost);
                         if let Some(device_timeline) = obj.state.upload_tracker.device_timeline() {
                             device_timeline.mark_queue_failed();
+                        }
+                        for replay_epoch in &pending_replay_epochs {
+                            replay_epoch.mark_queue_failed();
                         }
                     }
                     drop(tl_guard);

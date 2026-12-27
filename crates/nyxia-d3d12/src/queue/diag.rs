@@ -1,7 +1,8 @@
 //! Shared bounded diagnostics, error sanitization, and trace helpers for `ID3D12CommandQueue`.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use gantry_host_api::GpuError;
 
@@ -384,6 +385,151 @@ pub(super) fn claim_queue_trace_slot(counter: &AtomicU32, enabled: bool, cap: u3
     increment_saturating(counter) < cap
 }
 
+/// Process-wide one-shot guard ensuring `[nyxia-d3d12] device_lost_shadow_diag ...` prints at
+/// most once per process (`#1064`).
+static DEVICE_LOST_SHADOW_DIAG_EMITTED: AtomicBool = AtomicBool::new(false);
+
+fn format_hex_prefix_8(bytes: [u8; 8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(16);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Pure single-line privacy-safe formatter for the one-shot `DeviceLost` shadow diagnostic dump
+/// (`#1064`). Emits strictly numeric counts, 16-char lowercase hex hash prefixes, offsets/sizes,
+/// and boolean flags — zero paths, raw host pointers, guest VAs, or title strings.
+pub(super) fn format_device_lost_shadow_diag(
+    milestones: &crate::trace::GpuExecutionMilestonesSnapshot,
+    bvh: Option<crate::rt_control::BvhTelemetrySnapshot>,
+    ring: &crate::cmdlist::shadow_arena::ShadowDiagRingSnapshot,
+) -> String {
+    let mut out = format!(
+        "[nyxia-d3d12] device_lost_shadow_diag diag_shadow_copy_src_shadow_hits={} diag_shadow_copy_src_guest_fallbacks={} diag_shadow_copy_hybrid_splits={}",
+        milestones.diag_shadow_copy_src_shadow_hits,
+        milestones.diag_shadow_copy_src_guest_fallbacks,
+        milestones.diag_shadow_copy_hybrid_splits,
+    );
+    match bvh {
+        Some(b) => {
+            let _ = write!(
+                out,
+                " bvh={{box16={},box32={},tri={},tri_hits={},box_hits={},invalid={},tri_bad={},translate_invalid={}}}",
+                b.box16_tests,
+                b.box32_tests,
+                b.tri_tests,
+                b.tri_hits,
+                b.box_hits,
+                b.invalid_nodes,
+                b.tri_bad_or_degenerate,
+                b.translate_invalid_nodes,
+            );
+        }
+        None => {
+            out.push_str(" bvh=none");
+        }
+    }
+    out.push_str(" rt_dispatches=[");
+    for (i, d) in ring.rt_dispatches.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{pso_hash={},kind={},grid={}x{}x{},shadow_slabs={}}}",
+            format_hex_prefix_8(d.pso_hash_prefix),
+            d.kind,
+            d.grid[0],
+            d.grid[1],
+            d.grid[2],
+            d.shadow_slabs,
+        );
+    }
+    out.push_str("] shadow_copies=[");
+    for (i, c) in ring.shadow_copies.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{src_off={:#x},dst_off={:#x},len={},src_shadowed={},src_guest_fallback={},dst_shadowed={},sub_copies={}}}",
+            c.src_off,
+            c.dst_off,
+            c.len,
+            c.src_shadowed,
+            c.src_guest_fallback,
+            c.dst_shadowed,
+            c.sub_copies,
+        );
+    }
+    out.push(']');
+    out
+}
+
+/// Emit the one-shot `DeviceLost` shadow diagnostic line through `emit` at most once per `guard`
+/// (`#1064`). Evaluates `capture` strictly after claiming `guard` so readbacks run at most once.
+/// Returns `true` iff this call claimed the guard and emitted the line.
+pub(super) fn emit_device_lost_shadow_diag_once_with<F, E>(
+    guard: &AtomicBool,
+    error: &GpuError,
+    capture: F,
+    mut emit: E,
+) -> bool
+where
+    F: FnOnce() -> (
+        crate::trace::GpuExecutionMilestonesSnapshot,
+        Option<crate::rt_control::BvhTelemetrySnapshot>,
+        crate::cmdlist::shadow_arena::ShadowDiagRingSnapshot,
+    ),
+    E: FnMut(&str),
+{
+    if !matches!(error, GpuError::DeviceLost) {
+        return false;
+    }
+    if guard.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let (milestones, bvh, ring) = capture();
+    let line = format_device_lost_shadow_diag(&milestones, bvh, &ring);
+    emit(&line);
+    true
+}
+
+#[inline]
+fn shadow_diag_active() -> bool {
+    crate::rt_control::env_diag_psb_uma_mode() == crate::rt_control::DiagPsbUmaMode::ShadowArena
+        || crate::cmdlist::shadow_arena::has_shadow_diag_ring_entries()
+        || crate::trace::gpu_execution_milestones()
+            .diag_shadow_slabs_created
+            .load(Ordering::Acquire)
+            > 0
+        || crate::trace::gpu_execution_milestones()
+            .diag_shadow_admitted
+            .load(Ordering::Acquire)
+            > 0
+}
+
+fn maybe_emit_device_lost_shadow_diag(error: &GpuError) {
+    if !matches!(error, GpuError::DeviceLost) || !shadow_diag_active() {
+        return;
+    }
+    let _ = emit_device_lost_shadow_diag_once_with(
+        &DEVICE_LOST_SHADOW_DIAG_EMITTED,
+        error,
+        || {
+            (
+                crate::trace::snapshot_gpu_execution_milestones(),
+                crate::rt_control::snapshot_global_bvh_telemetry(),
+                crate::cmdlist::shadow_arena::snapshot_shadow_diag_ring(),
+            )
+        },
+        emit_queue_diag_line,
+    );
+}
+
 /// Always-on bounded failure diagnostic, independent of `NYXIA_TRACE_D3D12`.
 pub(super) fn report_queue_diag_failure(
     operation: QueueDiagOperation,
@@ -395,6 +541,7 @@ pub(super) fn report_queue_diag_failure(
     resubmitted: Option<bool>,
     error: &GpuError,
 ) {
+    maybe_emit_device_lost_shadow_diag(error);
     match claim_queue_diag_slot(&QUEUE_SUBMIT_WARN_STATE, QUEUE_SUBMIT_WARN_CAP) {
         QueueDiagDecision::Emit => {
             let line = format_queue_submit_diag(
@@ -445,4 +592,101 @@ pub(super) fn trace_queue_submit_ok(
         QueueDiagOutcome::Ok,
     );
     emit_queue_diag_line(&line);
+}
+
+#[cfg(test)]
+mod device_lost_shadow_diag_tests {
+    use super::*;
+    use crate::cmdlist::shadow_arena::{
+        ShadowCopyPlanDiagEntry, ShadowDiagRingSnapshot, ShadowRtDispatchDiagEntry,
+    };
+    use crate::rt_control::BvhTelemetrySnapshot;
+    use crate::trace::GpuExecutionMilestonesSnapshot;
+
+    #[test]
+    fn device_lost_shadow_diag_emits_once_and_formats_privacy_safe_fields() {
+        let guard = AtomicBool::new(false);
+        let mut lines: Vec<String> = Vec::new();
+        let milestones = GpuExecutionMilestonesSnapshot {
+            diag_shadow_copy_src_shadow_hits: 11,
+            diag_shadow_copy_src_guest_fallbacks: 4,
+            diag_shadow_copy_hybrid_splits: 2,
+            ..Default::default()
+        };
+        let bvh = Some(BvhTelemetrySnapshot {
+            box16_tests: 100,
+            box32_tests: 200,
+            tri_tests: 300,
+            tri_hits: 40,
+            box_hits: 50,
+            invalid_nodes: 3,
+            tri_bad_or_degenerate: 1,
+            translate_invalid_nodes: 2,
+        });
+        let ring = ShadowDiagRingSnapshot {
+            rt_dispatches: vec![ShadowRtDispatchDiagEntry {
+                pso_hash_prefix: [0xde, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45, 0x67],
+                kind: "rt_bvh_traversal",
+                grid: [32, 16, 1],
+                shadow_slabs: 5,
+            }],
+            shadow_copies: vec![ShadowCopyPlanDiagEntry {
+                src_off: 0x1000,
+                dst_off: 0x2000,
+                len: 4096,
+                src_shadowed: true,
+                src_guest_fallback: true,
+                dst_shadowed: false,
+                sub_copies: 3,
+            }],
+        };
+
+        // Non-DeviceLost errors never trigger the one-shot shadow dump.
+        assert!(!emit_device_lost_shadow_diag_once_with(
+            &guard,
+            &GpuError::Timeout,
+            || (milestones, bvh, ring.clone()),
+            |s| lines.push(s.to_string()),
+        ));
+        assert!(lines.is_empty());
+        assert!(!guard.load(Ordering::Acquire));
+
+        // First DeviceLost emits once.
+        assert!(emit_device_lost_shadow_diag_once_with(
+            &guard,
+            &GpuError::DeviceLost,
+            || (milestones, bvh, ring.clone()),
+            |s| lines.push(s.to_string()),
+        ));
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert!(line.starts_with("[nyxia-d3d12] device_lost_shadow_diag "));
+        assert!(line.contains("diag_shadow_copy_src_shadow_hits=11"));
+        assert!(line.contains("diag_shadow_copy_src_guest_fallbacks=4"));
+        assert!(line.contains("diag_shadow_copy_hybrid_splits=2"));
+        assert!(line.contains(
+            "bvh={box16=100,box32=200,tri=300,tri_hits=40,box_hits=50,invalid=3,tri_bad=1,translate_invalid=2}"
+        ));
+        assert!(line.contains(
+            "rt_dispatches=[{pso_hash=deadbeef01234567,kind=rt_bvh_traversal,grid=32x16x1,shadow_slabs=5}]"
+        ));
+        assert!(line.contains(
+            "shadow_copies=[{src_off=0x1000,dst_off=0x2000,len=4096,src_shadowed=true,src_guest_fallback=true,dst_shadowed=false,sub_copies=3}]"
+        ));
+        assert!(!line.contains('\n'));
+
+        // Subsequent DeviceLost does NOT emit again (and never invokes capture).
+        let mut captured_second = false;
+        assert!(!emit_device_lost_shadow_diag_once_with(
+            &guard,
+            &GpuError::DeviceLost,
+            || {
+                captured_second = true;
+                (milestones, None, ring.clone())
+            },
+            |s| lines.push(s.to_string()),
+        ));
+        assert!(!captured_second);
+        assert_eq!(lines.len(), 1);
+    }
 }

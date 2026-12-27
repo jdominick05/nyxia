@@ -217,6 +217,7 @@ impl PendingShadowWrittenIntervals {
     pub(in crate::cmdlist) fn commit(
         self,
         shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
+        anchors_enabled: bool,
     ) {
         let Some(sa) = shadow_arena else {
             return;
@@ -224,59 +225,67 @@ impl PendingShadowWrittenIntervals {
         for (slab_id, orig_addr, bound_size) in self.bounded_host_ranges {
             sa.record_gpu_written_host_addr(slab_id, orig_addr, bound_size);
         }
-        for (slab_id, orig_addr) in self.anchor_host_addrs {
-            sa.record_gpu_written_host_addr_anchor(slab_id, orig_addr);
+        if anchors_enabled {
+            for (slab_id, orig_addr) in self.anchor_host_addrs {
+                sa.record_gpu_written_host_addr_anchor(slab_id, orig_addr);
+            }
         }
         for (slab_id, slab_off, len) in self.slab_ranges {
             sa.record_gpu_written_range(slab_id, slab_off, len);
         }
-        for (slab_id, slab_off) in self.slab_anchors {
-            sa.record_gpu_written_anchor(slab_id, slab_off);
+        if anchors_enabled {
+            for (slab_id, slab_off) in self.slab_anchors {
+                sa.record_gpu_written_anchor(slab_id, slab_off);
+            }
         }
     }
 }
 
-/// Resolve a bounded logical extent for a VA-translated write target (`candidate_va`) without
-/// holding any `BufferAddressRegistry` or `ShadowArenaOwner` lock across external callbacks
-/// (`#1062`).
+/// Resolve a tight placed-buffer logical extent for a VA-translated write target (`candidate_va`)
+/// strictly from [`super::super::uma::BufferAddressRegistry`] without calling external HLE
+/// callbacks under `Recording` (`#1062`, `#1064`).
 ///
-/// Precedence matches bind-time extent resolution (`placed` > `sparse_alias` > `xmem_alloc` /
-/// `xmem_mapping`), clamping a placed extent to any covering sparse alias run so a multi-page
-/// sparse placed buffer never marks beyond the contiguous backing run in `slab_id`.
+/// Only explicit `CreatePlacedResource*` buffer extents (`resolve_placed_remaining`) qualify for
+/// full-interval marking in `written_intervals`; bare `sparse_alias` and `XMemAlloc`/`XMemMapping`
+/// extents are coarse shared arenas (16 MiB–1 GiB) that would poison unrelated CPU upload ranges.
+/// When a placed buffer sits over a sparse alias, its extent is still clamped to the contiguous
+/// sparse alias run so multi-run sparse placed buffers never mark past the backing run.
 #[inline]
 fn resolve_va_write_logical_extent(
     buffer_addrs: &super::super::uma::BufferAddressRegistry,
-    logical_extent_query: Option<&crate::exports::GuestLogicalExtentQueryCallback>,
     candidate_va: u64,
 ) -> Option<u64> {
     let placed_rem = buffer_addrs
         .resolve_placed_remaining(candidate_va)
-        .filter(|&r| r > 0);
-    let sparse_rem = buffer_addrs
+        .filter(|&r| r > 0)?;
+    match buffer_addrs
         .resolve_sparse_alias_remaining(candidate_va)
-        .filter(|&r| r > 0);
-    match (placed_rem, sparse_rem) {
-        (Some(p), Some(s)) => Some(p.min(s)),
-        (Some(p), None) => Some(p),
-        (None, Some(s)) => Some(s),
-        (None, None) => logical_extent_query
-            .and_then(|lq| usize::try_from(candidate_va).ok().and_then(|a| lq(a)))
-            .map(|ext| ext.remaining_bytes)
-            .filter(|&r| r > 0),
+        .filter(|&r| r > 0)
+    {
+        Some(sparse_rem) => Some(placed_rem.min(sparse_rem)),
+        None => Some(placed_rem),
     }
 }
 
 /// Inspect `RootParamMeta::Uav` bindings on already-shadowed UMA slabs (skipping parameters in
-/// `skip_param_mask` already handled by Loop 1) and record bounded intervals or unclamped base
-/// anchors without ever allocating new shadows (`#1062`).
+/// `skip_param_mask` already handled by Loop 1) and record tight placed intervals or exact-base
+/// anchors without ever allocating new shadows (`#1062`, `#1064`).
+///
+/// Only true placed buffers (`!unclamped_uma_descriptors.contains(&param)`) record full intervals
+/// in `written_intervals`; coarse `verified_bounded_descriptors` (`sparse_alias`/`XMem*`) record
+/// exact-base anchors so shared arenas never poison unrelated CPU upload ranges.
 fn collect_already_shadowed_uav_writes(
     active_params: &[crate::root_sig::RootParamMeta],
     phase_root: &PhaseRootState,
     shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
     skip_param_mask: u64,
+    ordinary_uav_enabled: bool,
     bounded_host_ranges: &mut Vec<(gantry_host_api::BufferId, u64, u64)>,
     anchor_host_addrs: &mut Vec<(gantry_host_api::BufferId, u64)>,
 ) {
+    if !ordinary_uav_enabled {
+        return;
+    }
     let Some(sa) = shadow_arena.filter(|sa| sa.has_any()) else {
         return;
     };
@@ -302,9 +311,8 @@ fn collect_already_shadowed_uav_writes(
         if !sa.has_current_shadow(slab_id) {
             continue;
         }
-        let is_bounded = phase_root.verified_bounded_descriptors.contains(&param)
-            || !phase_root.unclamped_uma_descriptors.contains(&param);
-        if is_bounded {
+        let is_placed_bounded = !phase_root.unclamped_uma_descriptors.contains(&param);
+        if is_placed_bounded {
             bounded_host_ranges.push((slab_id, host_addr, size));
         } else {
             anchor_host_addrs.push((slab_id, host_addr));
@@ -349,10 +357,12 @@ pub(in crate::cmdlist) struct AdmittedComputePsb<'a> {
     pub(in crate::cmdlist) use_shadow_safe_va_table: bool,
     /// Pending GPU-written intervals to commit strictly after the dispatch succeeds (`#1060`).
     pub(in crate::cmdlist) pending_written: PendingShadowWrittenIntervals,
+    /// `true` when this dispatch was admitted via [`DiagComputePsbDecision::AdmitShadow`] (`#1064`).
+    pub(in crate::cmdlist) admitted_via_shadow: bool,
 }
 
 /// Evaluate the pure `shadow_arena` compute admission predicate under `rec` without allocating
-/// buffers or emitting host commands (`#1015`, `#1036`, `#1058`, `#1060`, `#1062`).
+/// buffers or emitting host commands (`#1015`, `#1036`, `#1058`, `#1060`, `#1062`, `#1064`).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     is_xbox: bool,
@@ -363,8 +373,8 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     mutating_va_translated: bool,
     mutating_root_const_va_pairs: &[crate::pipeline::RootConstVaPair],
     indirect_ctx: Option<IndirectVaDispatchCtx<'_>>,
-    logical_extent_query: Option<&crate::exports::GuestLogicalExtentQueryCallback>,
     shadow_loop3_enabled: bool,
+    shadow_ordinary_uav_enabled: bool,
     phase_root: &PhaseRootState,
     shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
 ) -> DiagComputePsbDecision {
@@ -402,6 +412,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             phase_root,
             shadow_arena,
             0,
+            shadow_ordinary_uav_enabled,
             &mut bounded_host_ranges,
             &mut anchor_host_addrs,
         );
@@ -461,10 +472,12 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
                 }
                 continue;
             }
-            let is_bounded = phase_root.verified_bounded_descriptors.contains(&param)
-                || !phase_root.unclamped_uma_descriptors.contains(&param);
+            // Only true placed buffers (`!unclamped_uma_descriptors.contains(&param)`) mark a
+            // full interval in `written_intervals`; coarse `verified_bounded_descriptors`
+            // (`sparse_alias`/`XMem*`) record exact-base anchors instead (`#1064`).
+            let is_placed_bounded = !phase_root.unclamped_uma_descriptors.contains(&param);
             match sa.resolve_root_descriptor(slab_id, host_addr, size) {
-                Ok(_) => mutating_refs.push((slab_id, host_addr, size, is_bounded)),
+                Ok(_) => mutating_refs.push((slab_id, host_addr, size, is_placed_bounded)),
                 Err(super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
                     return DiagComputePsbDecision::Skip("shadow_chunk_crossing");
                 }
@@ -521,11 +534,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
                     shadow_only_slabs.push(slab_id);
                 }
                 if missing_shadows.is_empty() {
-                    if let Some(rem) = resolve_va_write_logical_extent(
-                        buffer_addrs,
-                        logical_extent_query,
-                        candidate_va,
-                    ) {
+                    if let Some(rem) = resolve_va_write_logical_extent(buffer_addrs, candidate_va) {
                         written_slab_ranges.push((slab_id, slab_off, rem));
                     } else {
                         written_slab_anchors.push((slab_id, slab_off));
@@ -693,11 +702,9 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
                             shadow_only_slabs.push(slab_id);
                         }
                         if missing_shadows.is_empty() {
-                            if let Some(rem) = resolve_va_write_logical_extent(
-                                buffer_addrs,
-                                logical_extent_query,
-                                candidate_va,
-                            ) {
+                            if let Some(rem) =
+                                resolve_va_write_logical_extent(buffer_addrs, candidate_va)
+                            {
                                 if written_slab_ranges.len() < MAX_INDIRECT_WRITTEN_RANGES {
                                     written_slab_ranges.push((slab_id, slab_off, rem));
                                 }
@@ -729,6 +736,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
         phase_root,
         shadow_arena,
         mutating_root_param_mask,
+        shadow_ordinary_uav_enabled,
         &mut uav_bounded_host_ranges,
         &mut uav_anchor_host_addrs,
     );
@@ -777,6 +785,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 zero_unbound_params: Vec::new(),
                 use_shadow_safe_va_table: false,
                 pending_written: PendingShadowWrittenIntervals::default(),
+                admitted_via_shadow: false,
             });
         };
         record_compute_psb_skip(obj, rec, reason, gx, gy, gz);
@@ -785,16 +794,12 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
 
     let sa = obj.state.shadow_arena();
     let loop3_enabled = obj.state.rt_control.diag_shadow_loop3_enabled();
+    let ordinary_uav_enabled = obj.state.rt_control.diag_shadow_ordinary_uav_enabled();
     let has_indirect = loop3_enabled && !rec.compute_pso_mutating_indirect_va_descs.is_empty();
     let va_query = has_indirect
         .then(|| obj.state.virtual_allocation_query())
         .flatten();
     let memory_pinner = has_indirect.then(|| obj.state.memory_pinner()).flatten();
-    let needs_logical_extent = rec.compute_pso_mutating_va_translated
-        && (!rec.compute_pso_mutating_root_const_va_pairs.is_empty() || has_indirect);
-    let logical_extent_query = needs_logical_extent
-        .then(|| obj.state.guest_logical_extent_query())
-        .flatten();
     let indirect_ctx = has_indirect.then(|| IndirectVaDispatchCtx {
         descs: &rec.compute_pso_mutating_indirect_va_descs,
         gx,
@@ -814,8 +819,8 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
         rec.compute_pso_mutating_va_translated,
         &rec.compute_pso_mutating_root_const_va_pairs,
         indirect_ctx,
-        logical_extent_query.as_ref(),
         loop3_enabled,
+        ordinary_uav_enabled,
         &rec.compute_root,
         sa.map(Arc::as_ref),
     );
@@ -835,6 +840,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 zero_unbound_params,
                 use_shadow_safe_va_table,
                 pending_written,
+                admitted_via_shadow: false,
             })
         }
         DiagComputePsbDecision::AdmitShadow {
@@ -869,6 +875,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 zero_unbound_params,
                 use_shadow_safe_va_table,
                 pending_written,
+                admitted_via_shadow: true,
             })
         }
         DiagComputePsbDecision::Skip(reason) => {
@@ -933,13 +940,6 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
             });
             let memory_pinner_p2 = memory_pinner
                 .or_else(|| has_indirect_p2.then(|| obj.state.memory_pinner()).flatten());
-            let needs_logical_extent_p2 = rec.compute_pso_mutating_va_translated
-                && (!rec.compute_pso_mutating_root_const_va_pairs.is_empty() || has_indirect_p2);
-            let logical_extent_query_p2 = logical_extent_query.or_else(|| {
-                needs_logical_extent_p2
-                    .then(|| obj.state.guest_logical_extent_query())
-                    .flatten()
-            });
             let indirect_ctx_p2 = has_indirect_p2.then(|| IndirectVaDispatchCtx {
                 descs: &rec.compute_pso_mutating_indirect_va_descs,
                 gx,
@@ -960,8 +960,8 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 rec.compute_pso_mutating_va_translated,
                 &rec.compute_pso_mutating_root_const_va_pairs,
                 indirect_ctx_p2,
-                logical_extent_query_p2.as_ref(),
                 loop3_enabled,
+                ordinary_uav_enabled,
                 &rec.compute_root,
                 Some(sa.as_ref()),
             ) {
@@ -980,6 +980,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                         zero_unbound_params,
                         use_shadow_safe_va_table,
                         pending_written,
+                        admitted_via_shadow: false,
                     })
                 }
                 DiagComputePsbDecision::AdmitShadow {
@@ -1012,6 +1013,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                         zero_unbound_params,
                         use_shadow_safe_va_table,
                         pending_written,
+                        admitted_via_shadow: true,
                     })
                 }
                 DiagComputePsbDecision::NeedsShadows(_) => {

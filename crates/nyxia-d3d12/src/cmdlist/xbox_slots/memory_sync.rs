@@ -83,6 +83,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
         let cmd_kind = rec
             .active_segment()
             .map_or(CommandListKind::Graphics, |s| s.kind);
+        let anchors_enabled = obj.state.rt_control.diag_shadow_anchors_enabled();
         let same_buf_overlap = src_buf == dst_buf
             && src_off < dst_off.saturating_add(size)
             && dst_off < src_off.saturating_add(size);
@@ -109,6 +110,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
                 cmd_kind,
                 copy_in,
                 active_shadow,
+                anchors_enabled,
             );
             let ok_in = r_in.is_ok();
             rec.record_op(r_in, ReplayOp::CopyBuffer(copy_in));
@@ -135,6 +137,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
                 cmd_kind,
                 copy_out,
                 active_shadow,
+                anchors_enabled,
             );
             let hr = if r_out.is_ok() { S_OK } else { E_FAIL };
             rec.record_op(r_out, ReplayOp::CopyBuffer(copy_out));
@@ -148,6 +151,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
             cmd_kind,
             copy,
             active_shadow,
+            anchors_enabled,
         );
         let hr = if r.is_ok() { S_OK } else { E_FAIL };
         rec.record_op(r, ReplayOp::CopyBuffer(copy));

@@ -22,8 +22,8 @@
 //!   and device drop retire shadow chunk buffers strictly through the shared
 //!   [`DeferredBufferReaper`] timeline (never destroying live GPU buffers synchronously).
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -52,16 +52,140 @@ pub const DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT: Duration = Duration::from_secs(5)
 /// memory stays O(1) bounded.
 pub const MAX_WRITTEN_INTERVALS: usize = 4096;
 
-/// Defensive cap on GPU-written base anchors retained per [`ShadowArenaEntry`] (`#1062`).
+/// Defensive cap on GPU-written base anchors retained per [`ShadowArenaEntry`] (`#1062`, `#1064`).
 ///
-/// Anchors record slab offsets where an unclamped GPU write started. When a copy covers
-/// `[src_off, src_end)` containing an anchor `a` (`src_off <= a < src_end`), `[a, src_end)` is
-/// unioned into the shadow-read intervals so full GPU-built buffer copies (header + payload) read
-/// from `S_shadow` while disjoint CPU-written suballocations keep reading live guest memory.
-/// If the cap is reached, new distinct anchors beyond `MAX_WRITTEN_ANCHORS` are dropped so
-/// tracking memory stays O(1) bounded without widening intervals over unrelated CPU suballocations.
-/// Anchors live on [`ShadowArenaEntry`] and reset automatically on shadow refresh or eviction.
+/// Anchors record exact slab offsets where an unclamped GPU write started. When a copy starts at
+/// an exact recorded anchor (`has_written_anchor(src_off)`), the full `[src_off, src_end)` copy
+/// redirects to `S_shadow` while disjoint or enclosing CPU-written suballocations keep reading
+/// live guest memory without interior hybrid stitching. If the cap is reached, new distinct
+/// anchors beyond `MAX_WRITTEN_ANCHORS` are dropped so tracking memory stays O(1) bounded without
+/// widening intervals over unrelated CPU suballocations. Anchors live on [`ShadowArenaEntry`] and
+/// reset automatically on shadow refresh or eviction.
 pub const MAX_WRITTEN_ANCHORS: usize = 4096;
+
+/// Hard cap on recent RT compute dispatches and shadow-redirected copy plans retained for
+/// one-shot `DeviceLost` diagnostics (`#1064`).
+pub(crate) const SHADOW_DIAG_RING_CAP: usize = 8;
+
+/// Privacy-safe POD summary of one recent RT/shadow compute dispatch retained in the bounded
+/// `DeviceLost` diagnostic ring (`#1064`). Only populated when `ShadowArena` mode is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShadowRtDispatchDiagEntry {
+    /// Leading 8 bytes of the compute PSO BLAKE3 digest (formatted as 16 lowercase hex chars).
+    pub(crate) pso_hash_prefix: [u8; 8],
+    /// Static pass classification (`"rt_va_builder"`, `"rt_bvh_traversal"`, or `"shadow_psb"`).
+    pub(crate) kind: &'static str,
+    /// Recorded dispatch grid `[gx, gy, gz]`.
+    pub(crate) grid: [u32; 3],
+    /// Count of live shadowed slabs in `ShadowArenaOwner` at dispatch time.
+    pub(crate) shadow_slabs: u32,
+}
+
+/// Privacy-safe POD summary of one recent shadow-redirected `CopyBuffer` plan retained in the
+/// bounded `DeviceLost` diagnostic ring (`#1064`). Only populated when `ShadowArena` mode is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShadowCopyPlanDiagEntry {
+    pub(crate) src_off: u64,
+    pub(crate) dst_off: u64,
+    pub(crate) len: u64,
+    pub(crate) src_shadowed: bool,
+    pub(crate) src_guest_fallback: bool,
+    pub(crate) dst_shadowed: bool,
+    pub(crate) sub_copies: u32,
+}
+
+/// Plain-data snapshot of the bounded `DeviceLost` shadow diagnostic ring (`#1064`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShadowDiagRingSnapshot {
+    pub(crate) rt_dispatches: Vec<ShadowRtDispatchDiagEntry>,
+    pub(crate) shadow_copies: Vec<ShadowCopyPlanDiagEntry>,
+}
+
+#[derive(Default)]
+struct ShadowDiagRing {
+    rt_dispatches: VecDeque<ShadowRtDispatchDiagEntry>,
+    shadow_copies: VecDeque<ShadowCopyPlanDiagEntry>,
+}
+
+static SHADOW_DIAG_RING: OnceLock<Mutex<ShadowDiagRing>> = OnceLock::new();
+static SHADOW_DIAG_RING_TOUCHED: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free check returning `true` when at least one RT dispatch or shadow copy plan has been
+/// recorded in the `ShadowArena` `DeviceLost` diagnostic ring (`#1064`).
+#[inline]
+pub(crate) fn has_shadow_diag_ring_entries() -> bool {
+    SHADOW_DIAG_RING_TOUCHED.load(Ordering::Acquire)
+}
+
+fn shadow_diag_ring() -> &'static Mutex<ShadowDiagRing> {
+    SHADOW_DIAG_RING.get_or_init(|| {
+        Mutex::new(ShadowDiagRing {
+            rt_dispatches: VecDeque::with_capacity(SHADOW_DIAG_RING_CAP),
+            shadow_copies: VecDeque::with_capacity(SHADOW_DIAG_RING_CAP),
+        })
+    })
+}
+
+/// Record one recent RT/shadow compute dispatch in the bounded `DeviceLost` diagnostic ring
+/// (`#1064`). Callers must invoke this strictly when `ShadowArena` mode is active.
+pub(crate) fn record_shadow_rt_dispatch_diag(
+    shader_digest: Option<[u8; 32]>,
+    kind: &'static str,
+    grid: [u32; 3],
+    shadow_slabs: usize,
+) {
+    let mut pso_hash_prefix = [0u8; 8];
+    if let Some(digest) = shader_digest {
+        pso_hash_prefix.copy_from_slice(&digest[..8]);
+    }
+    let entry = ShadowRtDispatchDiagEntry {
+        pso_hash_prefix,
+        kind,
+        grid,
+        shadow_slabs: u32::try_from(shadow_slabs).unwrap_or(u32::MAX),
+    };
+    let mut ring = shadow_diag_ring().lock().unwrap_or_else(|p| p.into_inner());
+    if ring.rt_dispatches.len() >= SHADOW_DIAG_RING_CAP {
+        ring.rt_dispatches.pop_front();
+    }
+    ring.rt_dispatches.push_back(entry);
+    SHADOW_DIAG_RING_TOUCHED.store(true, Ordering::Release);
+}
+
+/// Record one shadow-redirected `CopyBuffer` plan in the bounded `DeviceLost` diagnostic ring
+/// (`#1064`). Invoked strictly from `emit_shadow_aware_buffer_copy` when `ShadowArena` mode is
+/// active and the copy redirected `src` and/or `dst`.
+pub(crate) fn record_shadow_copy_plan_diag(entry: ShadowCopyPlanDiagEntry) {
+    let mut ring = shadow_diag_ring().lock().unwrap_or_else(|p| p.into_inner());
+    if ring.shadow_copies.len() >= SHADOW_DIAG_RING_CAP {
+        ring.shadow_copies.pop_front();
+    }
+    ring.shadow_copies.push_back(entry);
+    SHADOW_DIAG_RING_TOUCHED.store(true, Ordering::Release);
+}
+
+/// Snapshot the bounded `DeviceLost` shadow diagnostic ring without allocating if never touched.
+#[must_use]
+pub(crate) fn snapshot_shadow_diag_ring() -> ShadowDiagRingSnapshot {
+    let Some(cell) = SHADOW_DIAG_RING.get() else {
+        return ShadowDiagRingSnapshot::default();
+    };
+    let ring = cell.lock().unwrap_or_else(|p| p.into_inner());
+    ShadowDiagRingSnapshot {
+        rt_dispatches: ring.rt_dispatches.iter().copied().collect(),
+        shadow_copies: ring.shadow_copies.iter().copied().collect(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_shadow_diag_ring_for_test() {
+    SHADOW_DIAG_RING_TOUCHED.store(false, Ordering::Release);
+    if let Some(cell) = SHADOW_DIAG_RING.get() {
+        let mut ring = cell.lock().unwrap_or_else(|p| p.into_inner());
+        ring.rt_dispatches.clear();
+        ring.shadow_copies.clear();
+    }
+}
 
 /// One GPU-only (`MemoryClass::Device`) chunk backing part or all of a shadowed UMA slab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,21 +384,14 @@ impl ShadowArenaEntry {
         }
     }
 
-    /// Return the smallest recorded GPU-written base anchor `a` with `start <= a < end` (`#1062`).
+    /// Return `true` iff `slab_offset` is recorded as an exact GPU-written base anchor (`#1064`).
     #[must_use]
-    pub fn first_written_anchor_in(&self, start: u64, end: u64) -> Option<u64> {
-        if start >= end {
-            return None;
-        }
+    pub fn has_written_anchor(&self, slab_offset: u64) -> bool {
         let anchors = self
             .written_anchors
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if anchors.is_empty() {
-            return None;
-        }
-        let idx = anchors.partition_point(|&a| a < start);
-        anchors.get(idx).copied().filter(|&a| a < end)
+        anchors.binary_search(&slab_offset).is_ok()
     }
 
     /// Snapshot all currently recorded GPU-written intervals on this shadow entry.
@@ -439,6 +556,8 @@ struct ShadowArenaState {
 struct ShadowArenaQueryState {
     /// Lock-free fast-path indicator (`false` while no shadow entries exist).
     has_shadows: AtomicBool,
+    /// Lock-free count of live shadowed slab entries (for lightweight diagnostics, `#1064`).
+    live_slab_count: AtomicUsize,
     state: Mutex<ShadowArenaState>,
     /// Weak handle to the device's [`BufferAddressRegistry`] for non-blocking `sparse_aliases`
     /// resolution in [`try_query_shadowed_guest_va`]. Guaranteed strongly held by
@@ -451,6 +570,7 @@ impl ShadowArenaQueryState {
     fn new(buffer_addrs: Weak<BufferAddressRegistry>) -> Self {
         Self {
             has_shadows: AtomicBool::new(false),
+            live_slab_count: AtomicUsize::new(0),
             state: Mutex::new(ShadowArenaState::default()),
             buffer_addrs,
         }
@@ -661,6 +781,9 @@ impl ShadowArenaCore {
             let old = state.entries.remove(&slab_id);
             if old.is_some() {
                 self.query
+                    .live_slab_count
+                    .store(state.entries.len(), Ordering::Release);
+                self.query
                     .has_shadows
                     .store(!state.entries.is_empty(), Ordering::Release);
                 self.generation.fetch_add(1, Ordering::AcqRel);
@@ -692,6 +815,7 @@ impl ShadowArenaCore {
                 }
             }
             state.mutating_subranges.clear();
+            self.query.live_slab_count.store(0, Ordering::Release);
             self.query.has_shadows.store(false, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
@@ -944,6 +1068,9 @@ impl ShadowArenaCore {
                         to_retire.push((c.buffer_id, c.size));
                     }
                 }
+                self.query
+                    .live_slab_count
+                    .store(state.entries.len(), Ordering::Release);
                 self.query.has_shadows.store(true, Ordering::Release);
                 self.generation.fetch_add(1, Ordering::AcqRel);
                 Ok((true, true, was_refresh, new_entry))
@@ -1016,16 +1143,18 @@ pub(crate) fn emit_shadow_aware_buffer_copy(
     cmd_kind: CommandListKind,
     copy: BufferCopy,
     shadow_arena: Option<&ShadowArenaOwner>,
+    anchors_enabled: bool,
 ) -> GpuResult<()> {
     let Some(sa) = shadow_arena.filter(|sa| sa.has_any()) else {
         return host.copy_buffer(cmd, &copy);
     };
-    let plan = sa.plan_shadow_aware_buffer_copies(
+    let plan = sa.plan_shadow_aware_buffer_copies_with_anchors(
         copy.src.buffer,
         copy.src.offset,
         copy.dst_buffer,
         copy.dst_offset,
         copy.src.size,
+        anchors_enabled,
     )?;
     if !plan.src_shadowed && !plan.dst_shadowed {
         let res = host.copy_buffer(cmd, &copy);
@@ -1079,6 +1208,18 @@ pub(crate) fn emit_shadow_aware_buffer_copy(
         if plan.src_guest_fallback {
             crate::trace::record_diag_shadow_copy_src_guest_fallback();
         }
+        if plan.src_shadowed && plan.src_guest_fallback {
+            crate::trace::record_diag_shadow_copy_hybrid_split();
+        }
+        record_shadow_copy_plan_diag(ShadowCopyPlanDiagEntry {
+            src_off: copy.src.offset,
+            dst_off: copy.dst_offset,
+            len: copy.src.size,
+            src_shadowed: plan.src_shadowed,
+            src_guest_fallback: plan.src_guest_fallback,
+            dst_shadowed: plan.dst_shadowed,
+            sub_copies: u32::try_from(plan.copies.len()).unwrap_or(u32::MAX),
+        });
     }
     if plan.dst_shadowed && copy.src.size > 0 {
         sa.record_gpu_written_range(copy.dst_buffer, copy.dst_offset, copy.src.size);
@@ -1260,6 +1401,27 @@ impl ShadowArenaOwner {
         dst_off: u64,
         len: u64,
     ) -> GpuResult<ShadowAwareBufferCopyPlan> {
+        self.plan_shadow_aware_buffer_copies_with_anchors(
+            src_id,
+            src_off,
+            dst_id,
+            dst_off,
+            len,
+            crate::rt_control::env_diag_shadow_anchors_enabled(),
+        )
+    }
+
+    /// Same as [`Self::plan_shadow_aware_buffer_copies`] with an explicit `anchors_enabled`
+    /// override (`#1064`, `NYXIA_DIAG_SHADOW_ANCHORS`).
+    pub fn plan_shadow_aware_buffer_copies_with_anchors(
+        &self,
+        src_id: BufferId,
+        src_off: u64,
+        dst_id: BufferId,
+        dst_off: u64,
+        len: u64,
+        anchors_enabled: bool,
+    ) -> GpuResult<ShadowAwareBufferCopyPlan> {
         let orig = BufferCopy::new(BufferRange::new(src_id, src_off, len), dst_id, dst_off);
         if !self.has_any() || len == 0 {
             return Ok(ShadowAwareBufferCopyPlan {
@@ -1305,19 +1467,16 @@ impl ShadowArenaOwner {
             Some(entry) => entry.overlapping_written_intervals(src_off, src_end),
             None => Vec::new(),
         };
-        // Union `[anchor, src_end)` for the earliest GPU-written base anchor inside
-        // `[src_off, src_end)` so full GPU-built buffer copies (header + payload) read from
-        // `S_shadow` while disjoint CPU-written suballocations keep reading live guest memory
-        // (`#1062`).
-        if let Some(entry) = src_shadow.as_deref()
-            && let Some(anchor) = entry.first_written_anchor_in(src_off, src_end)
+        // Exact-base anchor match ONLY (`#1064`): when `anchors_enabled` and an unclamped GPU
+        // write started at the exact copy base `src_off`, redirect the full `[src_off, src_end)`
+        // copy to `S_shadow`. Never match an interior anchor strictly inside `(src_off, src_end)`
+        // because stitching `[live guest prefix | S_shadow tail]` corrupts unrelated CPU uploads
+        // that start before an older anchor.
+        if anchors_enabled
+            && let Some(entry) = src_shadow.as_deref()
+            && entry.has_written_anchor(src_off)
         {
-            let idx = src_written_overlaps.partition_point(|&(_, e)| e < anchor);
-            let merged_start = src_written_overlaps
-                .get(idx)
-                .map_or(anchor, |&(s, _)| s.min(anchor));
-            src_written_overlaps.truncate(idx);
-            src_written_overlaps.push((merged_start, src_end));
+            src_written_overlaps = vec![(src_off, src_end)];
         }
         if dst_shadow.is_none() && src_written_overlaps.is_empty() {
             return Ok(ShadowAwareBufferCopyPlan {
@@ -1425,6 +1584,13 @@ impl ShadowArenaOwner {
     #[must_use]
     pub fn has_any(&self) -> bool {
         self.core.query.has_shadows.load(Ordering::Acquire)
+    }
+
+    /// Lock-free count of currently live shadowed slab entries (`#1064`).
+    #[inline]
+    #[must_use]
+    pub fn live_slab_count(&self) -> usize {
+        self.core.query.live_slab_count.load(Ordering::Acquire)
     }
 
     /// Look up the live shadow entry for `slab_id`, if any.
