@@ -789,6 +789,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                                     );
                                     let _ = crate::rt_control::validate_and_record_subranges(
                                         &target.rt_control,
+                                        &target.subranges,
                                         &target.before_reads,
                                         &after_reads,
                                     );

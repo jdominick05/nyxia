@@ -351,6 +351,7 @@ fn shadow_arena_two_phase_admission_one_way_fill_and_subrange_cap() {
         subranges[0].len,
         MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES
     );
+    assert_eq!(subranges[0].allocation_len, slab_size - 1024);
 
     // Verify hard cap of 16 distinct recorded mutating subranges.
     for i in 1..25u64 {

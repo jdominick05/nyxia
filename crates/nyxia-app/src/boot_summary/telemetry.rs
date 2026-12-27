@@ -403,9 +403,31 @@ pub(crate) struct BvhValidationSummary {
     /// Valid in-bounds child pointers with known tags (`0..=5`).
     #[serde(default)]
     pub(crate) valid_child_ptrs: u64,
-    /// Invalid child pointers (out-of-bounds, overflow, or tags `6`/`7`).
+    /// Valid in-bounds `box16` child pointers (tag `4`).
+    #[serde(default)]
+    pub(crate) valid_box16_child_ptrs: u64,
+    /// Valid in-bounds `box32` child pointers (tag `5`).
+    #[serde(default)]
+    pub(crate) valid_box32_child_ptrs: u64,
+    /// Valid in-bounds `triangle` child pointers (tags `0..=3`).
+    #[serde(default)]
+    pub(crate) valid_tri_child_ptrs: u64,
+    /// Invalid child pointers (exact sum of the four disjoint failure buckets below).
     #[serde(default)]
     pub(crate) invalid_child_ptrs: u64,
+    /// Non-empty child pointers carrying an unsupported tag (e.g. tags `6` or `7`).
+    #[serde(default)]
+    pub(crate) invalid_unsupported_tag: u64,
+    /// Supported-tag child pointers extending past the sampled readback window while fitting
+    /// within the remaining allocation extent.
+    #[serde(default)]
+    pub(crate) invalid_outside_sampled_window: u64,
+    /// Supported-tag child pointers whose target byte offset or end calculation overflowed.
+    #[serde(default)]
+    pub(crate) invalid_arithmetic_overflow: u64,
+    /// Supported-tag child pointers extending genuinely past the remaining allocation extent.
+    #[serde(default)]
+    pub(crate) invalid_outside_allocation: u64,
 }
 
 impl BvhValidationSummary {
@@ -421,7 +443,14 @@ impl BvhValidationSummary {
             box32_child_ptrs: snap.box32_child_ptrs,
             tri_child_ptrs: snap.tri_child_ptrs,
             valid_child_ptrs: snap.valid_child_ptrs,
+            valid_box16_child_ptrs: snap.valid_box16_child_ptrs,
+            valid_box32_child_ptrs: snap.valid_box32_child_ptrs,
+            valid_tri_child_ptrs: snap.valid_tri_child_ptrs,
             invalid_child_ptrs: snap.invalid_child_ptrs,
+            invalid_unsupported_tag: snap.invalid_unsupported_tag,
+            invalid_outside_sampled_window: snap.invalid_outside_sampled_window,
+            invalid_arithmetic_overflow: snap.invalid_arithmetic_overflow,
+            invalid_outside_allocation: snap.invalid_outside_allocation,
         }
     }
 }

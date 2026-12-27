@@ -167,6 +167,11 @@ pub struct MutatingShadowSubrange {
     pub chunk_offset: u64,
     /// Bounded span starting at `slab_offset` (`<= MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES`).
     pub len: u64,
+    /// Remaining shadowed allocation extent starting at `slab_offset`
+    /// (`bound_size.min(entry.slab_size.min(entry.total_bytes).saturating_sub(slab_offset))`,
+    /// always `>= len`), allowing `#1043`'s BVH validator to distinguish sampled-window truncation
+    /// from genuine out-of-allocation child pointers.
+    pub allocation_len: u64,
 }
 
 /// Outcome returned by [`ShadowArenaOwner::ensure_shadow_on_cmd`].
@@ -714,18 +719,26 @@ impl ShadowArenaOwner {
         if len == 0 {
             return None;
         }
+        let remaining_allocation = entry
+            .slab_size
+            .min(entry.total_bytes)
+            .saturating_sub(slab_offset);
+        let allocation_len = bound_size.min(remaining_allocation).max(len);
         let subrange = MutatingShadowSubrange {
             slab_id,
             chunk_buffer_id,
             slab_offset,
             chunk_offset,
             len,
+            allocation_len,
         };
         if state.mutating_subranges.len() < MAX_RECORDED_MUTATING_SHADOW_SUBRANGES {
-            let exists = state
-                .mutating_subranges
-                .iter()
-                .any(|r| r.slab_id == slab_id && r.slab_offset == slab_offset && r.len == len);
+            let exists = state.mutating_subranges.iter().any(|r| {
+                r.slab_id == slab_id
+                    && r.slab_offset == slab_offset
+                    && r.len == len
+                    && r.allocation_len == allocation_len
+            });
             if !exists {
                 state.mutating_subranges.push(subrange);
             }
@@ -769,5 +782,96 @@ impl ShadowArenaOwner {
 impl Drop for ShadowArenaOwner {
     fn drop(&mut self) {
         self.retire_all_for_device_drop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gantry_host_api::mock::MockHost;
+
+    #[test]
+    fn record_mutating_subrange_captures_remaining_allocation_len() {
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let reaper = Arc::new(DeferredBufferReaper::new_detached());
+        let owner = ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        );
+
+        let slab_size: u64 = 256 * 1024; // 256 KiB (> 64 KiB readback cap)
+        let slab_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    slab_size,
+                    BufferUsage {
+                        shader_read: true,
+                        unordered_access: true,
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("create slab");
+        let slab_bda = host.buffer_address(slab_buf).expect("slab bda");
+        buffer_addrs.insert_uma_slab(0x4000_0000, slab_size, slab_buf);
+
+        let cmd = host
+            .create_command_list(gantry_host_api::command::CommandListKind::Compute)
+            .expect("create cmd");
+        host.begin_command_list(cmd).expect("begin cmd");
+        owner
+            .ensure_shadow_on_cmd(cmd, slab_buf)
+            .expect("ensure shadow");
+        host.end_command_list(cmd).expect("end cmd");
+
+        // 1. Bound span larger than the 64 KiB readback window but within the slab:
+        //    `len` caps at 64 KiB, `allocation_len` preserves the full bound span (160 KiB).
+        let sub_large = owner
+            .record_and_resolve_mutating_subrange(slab_buf, slab_bda + 4096, 160 * 1024)
+            .expect("large subrange");
+        assert_eq!(sub_large.slab_offset, 4096);
+        assert_eq!(sub_large.len, MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES);
+        assert_eq!(sub_large.allocation_len, 160 * 1024);
+        assert!(sub_large.allocation_len >= sub_large.len);
+
+        // 2. Bound span larger than remaining slab bytes clamps `allocation_len` to remaining slab.
+        let sub_clamped = owner
+            .record_and_resolve_mutating_subrange(slab_buf, slab_bda + 128 * 1024, 512 * 1024)
+            .expect("clamped subrange");
+        assert_eq!(sub_clamped.slab_offset, 128 * 1024);
+        assert_eq!(sub_clamped.len, MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES);
+        assert_eq!(sub_clamped.allocation_len, slab_size - 128 * 1024);
+
+        // 3. Bound span smaller than 64 KiB: both `len` and `allocation_len` equal bound span.
+        let sub_small = owner
+            .record_and_resolve_mutating_subrange(slab_buf, slab_bda + 8192, 2048)
+            .expect("small subrange");
+        assert_eq!(sub_small.len, 2048);
+        assert_eq!(sub_small.allocation_len, 2048);
+
+        // 4. Same `(slab_id, slab_offset, len)` with a different `allocation_len` is kept distinct.
+        let sub_diff_alloc = owner
+            .record_and_resolve_mutating_subrange(slab_buf, slab_bda + 4096, 200 * 1024)
+            .expect("distinct allocation_len subrange");
+        assert_eq!(
+            sub_diff_alloc.len,
+            MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES
+        );
+        assert_eq!(sub_diff_alloc.allocation_len, 200 * 1024);
+
+        let recorded = owner.recorded_mutating_subranges();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0], sub_large);
+        assert_eq!(recorded[1], sub_clamped);
+        assert_eq!(recorded[2], sub_small);
+        assert_eq!(recorded[3], sub_diff_alloc);
+
+        host.destroy_command_list(cmd);
+        host.destroy_buffer(slab_buf);
     }
 }

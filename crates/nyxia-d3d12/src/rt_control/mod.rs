@@ -19,7 +19,7 @@ pub(crate) use bvh_validate::{
 };
 pub use bvh_validate::{
     BvhValidationSnapshot, begin_bvh_validation_session, snapshot_global_bvh_validation,
-    validate_bvh_subrange,
+    validate_bvh_subrange, validate_bvh_subrange_with_extent,
 };
 pub use config::{
     DIAG_PSB_UMA_MODE_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV, RT_BVH_TELEMETRY_ENV, RT_DENY_PSO_ENV,

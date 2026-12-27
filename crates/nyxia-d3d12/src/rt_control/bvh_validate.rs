@@ -61,11 +61,30 @@ pub struct BvhValidationSnapshot {
     /// Total child pointers decoded with `triangle` tags (`0..=3`).
     pub tri_child_ptrs: u64,
     /// Total non-empty child pointers with a known `rdna2_public_spec()` tag (`0..=5`) whose
-    /// target node bytes fit completely within the readback slice.
+    /// target node bytes fit completely within the sampled readback slice.
     pub valid_child_ptrs: u64,
-    /// Total non-empty child pointers that are out of bounds, overflow, or carry an unsupported
-    /// tag (`6` or `7`, since `rdna2_public_spec()` has no instance node type).
+    /// Valid in-bounds `box16` child pointers (tag `4`).
+    pub valid_box16_child_ptrs: u64,
+    /// Valid in-bounds `box32` child pointers (tag `5`).
+    pub valid_box32_child_ptrs: u64,
+    /// Valid in-bounds `triangle` child pointers (tags `0..=3`).
+    pub valid_tri_child_ptrs: u64,
+    /// Total non-empty invalid child pointers (exact sum of the four disjoint failure buckets
+    /// below).
     pub invalid_child_ptrs: u64,
+    /// Non-empty child pointers carrying an unsupported tag (e.g. tags `6` or `7`, since
+    /// `rdna2_public_spec()` has no instance node type).
+    pub invalid_unsupported_tag: u64,
+    /// Supported-tag child pointers whose target node extends past the sampled readback window
+    /// (`after.len()`) without arithmetic overflow, while fitting completely within the actual
+    /// remaining allocation extent (`end <= effective_allocation_len`).
+    pub invalid_outside_sampled_window: u64,
+    /// Supported-tag child pointers whose target byte offset (`gran_idx * granule`) or end
+    /// (`off + node_size`) overflowed.
+    pub invalid_arithmetic_overflow: u64,
+    /// Supported-tag child pointers whose target node did not overflow and extends genuinely past
+    /// the actual remaining allocation extent (`end > effective_allocation_len`).
+    pub invalid_outside_allocation: u64,
 }
 
 impl BvhValidationSnapshot {
@@ -83,7 +102,14 @@ impl BvhValidationSnapshot {
             && self.box32_child_ptrs == 0
             && self.tri_child_ptrs == 0
             && self.valid_child_ptrs == 0
+            && self.valid_box16_child_ptrs == 0
+            && self.valid_box32_child_ptrs == 0
+            && self.valid_tri_child_ptrs == 0
             && self.invalid_child_ptrs == 0
+            && self.invalid_unsupported_tag == 0
+            && self.invalid_outside_sampled_window == 0
+            && self.invalid_arithmetic_overflow == 0
+            && self.invalid_outside_allocation == 0
     }
 
     /// Accumulate `other` into `self` with saturating arithmetic.
@@ -105,9 +131,30 @@ impl BvhValidationSnapshot {
         self.box32_child_ptrs = self.box32_child_ptrs.saturating_add(other.box32_child_ptrs);
         self.tri_child_ptrs = self.tri_child_ptrs.saturating_add(other.tri_child_ptrs);
         self.valid_child_ptrs = self.valid_child_ptrs.saturating_add(other.valid_child_ptrs);
+        self.valid_box16_child_ptrs = self
+            .valid_box16_child_ptrs
+            .saturating_add(other.valid_box16_child_ptrs);
+        self.valid_box32_child_ptrs = self
+            .valid_box32_child_ptrs
+            .saturating_add(other.valid_box32_child_ptrs);
+        self.valid_tri_child_ptrs = self
+            .valid_tri_child_ptrs
+            .saturating_add(other.valid_tri_child_ptrs);
         self.invalid_child_ptrs = self
             .invalid_child_ptrs
             .saturating_add(other.invalid_child_ptrs);
+        self.invalid_unsupported_tag = self
+            .invalid_unsupported_tag
+            .saturating_add(other.invalid_unsupported_tag);
+        self.invalid_outside_sampled_window = self
+            .invalid_outside_sampled_window
+            .saturating_add(other.invalid_outside_sampled_window);
+        self.invalid_arithmetic_overflow = self
+            .invalid_arithmetic_overflow
+            .saturating_add(other.invalid_arithmetic_overflow);
+        self.invalid_outside_allocation = self
+            .invalid_outside_allocation
+            .saturating_add(other.invalid_outside_allocation);
     }
 
     /// Component-wise saturating subtraction (`self - baseline`) for capture-window deltas.
@@ -137,15 +184,100 @@ impl BvhValidationSnapshot {
             valid_child_ptrs: self
                 .valid_child_ptrs
                 .saturating_sub(baseline.valid_child_ptrs),
+            valid_box16_child_ptrs: self
+                .valid_box16_child_ptrs
+                .saturating_sub(baseline.valid_box16_child_ptrs),
+            valid_box32_child_ptrs: self
+                .valid_box32_child_ptrs
+                .saturating_sub(baseline.valid_box32_child_ptrs),
+            valid_tri_child_ptrs: self
+                .valid_tri_child_ptrs
+                .saturating_sub(baseline.valid_tri_child_ptrs),
             invalid_child_ptrs: self
                 .invalid_child_ptrs
                 .saturating_sub(baseline.invalid_child_ptrs),
+            invalid_unsupported_tag: self
+                .invalid_unsupported_tag
+                .saturating_sub(baseline.invalid_unsupported_tag),
+            invalid_outside_sampled_window: self
+                .invalid_outside_sampled_window
+                .saturating_sub(baseline.invalid_outside_sampled_window),
+            invalid_arithmetic_overflow: self
+                .invalid_arithmetic_overflow
+                .saturating_sub(baseline.invalid_arithmetic_overflow),
+            invalid_outside_allocation: self
+                .invalid_outside_allocation
+                .saturating_sub(baseline.invalid_outside_allocation),
         }
     }
 }
 
+/// Disjoint classification of a supported-tag child pointer's target byte span
+/// `[gran_idx * granule, gran_idx * granule + node_size)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildTargetClassification {
+    /// Target fits completely within the sampled readback slice (`end <= sampled_len`).
+    Valid { offset: usize },
+    /// Target extends past `sampled_len` without overflow and fits completely within
+    /// `allocation_len.max(sampled_len)`.
+    OutsideSampledWindow,
+    /// Target offset or end calculation overflowed `u64` (or `usize` on narrower targets).
+    ArithmeticOverflow,
+    /// Target did not overflow and extends past `allocation_len.max(sampled_len)`.
+    OutsideAllocation,
+}
+
+/// Classify a supported-tag child pointer target using exact `u64` checked arithmetic.
+///
+/// Precedence is fixed so the outcome buckets are mutually exclusive and exhaustive:
+/// 1. Arithmetic overflow (`gran_idx * granule` or `off + node_size` overflows `u64`) ->
+///    [`ChildTargetClassification::ArithmeticOverflow`].
+/// 2. Fits within sampled readback slice (`end <= sampled_len`) ->
+///    [`ChildTargetClassification::Valid`].
+/// 3. Fits within effective allocation (`end <= allocation_len.max(sampled_len)`) ->
+///    [`ChildTargetClassification::OutsideSampledWindow`].
+/// 4. Otherwise (`end > allocation_len.max(sampled_len)`) ->
+///    [`ChildTargetClassification::OutsideAllocation`].
+fn classify_child_pointer_target(
+    gran_idx: u64,
+    granule: u64,
+    node_size: u64,
+    sampled_len: u64,
+    allocation_len: u64,
+) -> ChildTargetClassification {
+    let effective_allocation_len = allocation_len.max(sampled_len);
+    let Some(off) = gran_idx.checked_mul(granule) else {
+        return ChildTargetClassification::ArithmeticOverflow;
+    };
+    let Some(end) = off.checked_add(node_size) else {
+        return ChildTargetClassification::ArithmeticOverflow;
+    };
+    if end <= sampled_len {
+        match usize::try_from(off) {
+            Ok(offset) => ChildTargetClassification::Valid { offset },
+            Err(_) => ChildTargetClassification::ArithmeticOverflow,
+        }
+    } else if end <= effective_allocation_len {
+        ChildTargetClassification::OutsideSampledWindow
+    } else {
+        ChildTargetClassification::OutsideAllocation
+    }
+}
+
 /// Pure validator over a pre/post byte snapshot of one bounded shadow subrange using
-/// [`BvhSpec::rdna2_public_spec()`].
+/// [`BvhSpec::rdna2_public_spec()`], conservatively assuming the allocation extent equals
+/// `after.len()`.
+///
+/// For allocation-aware validation that distinguishes targets beyond the 64 KiB readback window
+/// from genuine out-of-allocation pointers, use [`validate_bvh_subrange_with_extent`].
+#[must_use]
+pub fn validate_bvh_subrange(before: &[u8], after: &[u8]) -> BvhValidationSnapshot {
+    validate_bvh_subrange_with_extent(before, after, after.len() as u64)
+}
+
+/// Pure validator over a pre/post byte snapshot of one bounded shadow subrange using
+/// [`BvhSpec::rdna2_public_spec()`] and the actual remaining `allocation_len` starting at the
+/// subrange base.
 ///
 /// Treats granule `0` as a candidate root box node (`box16` / `box32`, both with child pointer
 /// offsets `[0, 4, 8, 12]` in `rdna2_public_spec()`) and walks reachable box children via a
@@ -155,14 +287,23 @@ impl BvhValidationSnapshot {
 /// - Completely zeroed nodes (including an all-zero buffer) are skipped so `0x0000_0000` words are
 ///   not miscounted as triangle pointers.
 /// - `empty_child == u32::MAX` is counted as neither valid nor invalid.
-/// - Pointer tags `6` and `7` (no instance node type in `rdna2_public_spec()`) are counted as
-///   `invalid_child_ptrs`.
-/// - Pointers whose decoded target node `[byte_offset, byte_offset + node_size)` overflows or
-///   extends past `after.len()` are counted as `invalid_child_ptrs`.
+/// - Pointer tags `6` and `7` (no instance node type in `rdna2_public_spec()`) are counted under
+///   `invalid_unsupported_tag`.
+/// - Supported-tag pointers whose `[off, off + node_size)` overflows are counted under
+///   `invalid_arithmetic_overflow`.
+/// - Supported-tag pointers extending past `after.len()` but within
+///   `allocation_len.max(after.len() as u64)` are counted under `invalid_outside_sampled_window`.
+/// - Supported-tag pointers extending past `allocation_len.max(after.len() as u64)` are counted
+///   under `invalid_outside_allocation`.
 #[must_use]
-pub fn validate_bvh_subrange(before: &[u8], after: &[u8]) -> BvhValidationSnapshot {
+pub fn validate_bvh_subrange_with_extent(
+    before: &[u8],
+    after: &[u8],
+    allocation_len: u64,
+) -> BvhValidationSnapshot {
     let spec = BvhSpec::rdna2_public_spec();
     let granule = spec.granule_bytes.unwrap_or(64) as usize;
+    let granule_u64 = u64::from(spec.granule_bytes.unwrap_or(64));
     let type_mask = spec.type_mask.unwrap_or(0x7);
     let type_shift = spec.type_shift.unwrap_or(0);
     let box16_type = spec.box16_node_type.unwrap_or(4);
@@ -172,9 +313,12 @@ pub fn validate_bvh_subrange(before: &[u8], after: &[u8]) -> BvhValidationSnapsh
     let empty_child = spec.empty_child.unwrap_or(u32::MAX);
     let box16_size = spec.box16_size.unwrap_or(64) as usize;
     let box32_size = spec.box_size.unwrap_or(128) as usize;
-    let tri_size = spec.tri_size.unwrap_or(64) as usize;
+    let box16_size_u64 = u64::from(spec.box16_size.unwrap_or(64));
+    let box32_size_u64 = u64::from(spec.box_size.unwrap_or(128));
+    let tri_size_u64 = u64::from(spec.tri_size.unwrap_or(64));
     let box16_child_offsets = spec.box16_child_offsets.unwrap_or([0, 4, 8, 12]);
     let box32_child_offsets = spec.box_child_offsets.unwrap_or([0, 4, 8, 12]);
+    let sampled_len = after.len() as u64;
 
     let min_len = before.len().min(after.len());
     let mut mutated_bytes = before[..min_len]
@@ -250,50 +394,113 @@ pub fn validate_bvh_subrange(before: &[u8], after: &[u8]) -> BvhValidationSnapsh
                 continue;
             }
             let tag = (ptr >> type_shift) & type_mask;
-            let gran_idx = (ptr >> index_shift) as usize;
-            let target_off = gran_idx.checked_mul(granule);
+            let gran_idx = u64::from(ptr >> index_shift);
             if tag == box16_type {
                 snap.box16_child_ptrs = snap.box16_child_ptrs.saturating_add(1);
-                if let Some(off) = target_off
-                    && let Some(end) = off.checked_add(box16_size)
-                    && end <= after.len()
-                {
-                    snap.valid_child_ptrs = snap.valid_child_ptrs.saturating_add(1);
-                    if gran_idx < visited.len() && !visited[gran_idx] {
-                        visited[gran_idx] = true;
-                        worklist.push((off, box16_child_offsets, box16_size));
+                match classify_child_pointer_target(
+                    gran_idx,
+                    granule_u64,
+                    box16_size_u64,
+                    sampled_len,
+                    allocation_len,
+                ) {
+                    ChildTargetClassification::Valid { offset } => {
+                        snap.valid_child_ptrs = snap.valid_child_ptrs.saturating_add(1);
+                        snap.valid_box16_child_ptrs = snap.valid_box16_child_ptrs.saturating_add(1);
+                        if let Ok(gran_idx_usize) = usize::try_from(gran_idx)
+                            && gran_idx_usize < visited.len()
+                            && !visited[gran_idx_usize]
+                        {
+                            visited[gran_idx_usize] = true;
+                            worklist.push((offset, box16_child_offsets, box16_size));
+                        }
                     }
-                } else {
-                    snap.invalid_child_ptrs = snap.invalid_child_ptrs.saturating_add(1);
+                    ChildTargetClassification::OutsideSampledWindow => {
+                        snap.invalid_child_ptrs = snap.invalid_child_ptrs.saturating_add(1);
+                        snap.invalid_outside_sampled_window =
+                            snap.invalid_outside_sampled_window.saturating_add(1);
+                    }
+                    ChildTargetClassification::ArithmeticOverflow => {
+                        snap.invalid_child_ptrs = snap.invalid_child_ptrs.saturating_add(1);
+                        snap.invalid_arithmetic_overflow =
+                            snap.invalid_arithmetic_overflow.saturating_add(1);
+                    }
+                    ChildTargetClassification::OutsideAllocation => {
+                        snap.invalid_child_ptrs = snap.invalid_child_ptrs.saturating_add(1);
+                        snap.invalid_outside_allocation =
+                            snap.invalid_outside_allocation.saturating_add(1);
+                    }
                 }
             } else if tag == box32_type {
                 snap.box32_child_ptrs = snap.box32_child_ptrs.saturating_add(1);
-                if let Some(off) = target_off
-                    && let Some(end) = off.checked_add(box32_size)
-                    && end <= after.len()
-                {
-                    snap.valid_child_ptrs = snap.valid_child_ptrs.saturating_add(1);
-                    if gran_idx < visited.len() && !visited[gran_idx] {
-                        visited[gran_idx] = true;
-                        worklist.push((off, box32_child_offsets, box32_size));
+                match classify_child_pointer_target(
+                    gran_idx,
+                    granule_u64,
+                    box32_size_u64,
+                    sampled_len,
+                    allocation_len,
+                ) {
+                    ChildTargetClassification::Valid { offset } => {
+                        snap.valid_child_ptrs = snap.valid_child_ptrs.saturating_add(1);
+                        snap.valid_box32_child_ptrs = snap.valid_box32_child_ptrs.saturating_add(1);
+                        if let Ok(gran_idx_usize) = usize::try_from(gran_idx)
+                            && gran_idx_usize < visited.len()
+                            && !visited[gran_idx_usize]
+                        {
+                            visited[gran_idx_usize] = true;
+                            worklist.push((offset, box32_child_offsets, box32_size));
+                        }
                     }
-                } else {
-                    snap.invalid_child_ptrs = snap.invalid_child_ptrs.saturating_add(1);
+                    ChildTargetClassification::OutsideSampledWindow => {
+                        snap.invalid_child_ptrs = snap.invalid_child_ptrs.saturating_add(1);
+                        snap.invalid_outside_sampled_window =
+                            snap.invalid_outside_sampled_window.saturating_add(1);
+                    }
+                    ChildTargetClassification::ArithmeticOverflow => {
+                        snap.invalid_child_ptrs = snap.invalid_child_ptrs.saturating_add(1);
+                        snap.invalid_arithmetic_overflow =
+                            snap.invalid_arithmetic_overflow.saturating_add(1);
+                    }
+                    ChildTargetClassification::OutsideAllocation => {
+                        snap.invalid_child_ptrs = snap.invalid_child_ptrs.saturating_add(1);
+                        snap.invalid_outside_allocation =
+                            snap.invalid_outside_allocation.saturating_add(1);
+                    }
                 }
             } else if tag >= tri_type && tag <= tri_type.saturating_add(3) {
                 snap.tri_child_ptrs = snap.tri_child_ptrs.saturating_add(1);
-                if let Some(off) = target_off
-                    && let Some(end) = off.checked_add(tri_size)
-                    && end <= after.len()
-                {
-                    snap.valid_child_ptrs = snap.valid_child_ptrs.saturating_add(1);
-                } else {
-                    snap.invalid_child_ptrs = snap.invalid_child_ptrs.saturating_add(1);
+                match classify_child_pointer_target(
+                    gran_idx,
+                    granule_u64,
+                    tri_size_u64,
+                    sampled_len,
+                    allocation_len,
+                ) {
+                    ChildTargetClassification::Valid { .. } => {
+                        snap.valid_child_ptrs = snap.valid_child_ptrs.saturating_add(1);
+                        snap.valid_tri_child_ptrs = snap.valid_tri_child_ptrs.saturating_add(1);
+                    }
+                    ChildTargetClassification::OutsideSampledWindow => {
+                        snap.invalid_child_ptrs = snap.invalid_child_ptrs.saturating_add(1);
+                        snap.invalid_outside_sampled_window =
+                            snap.invalid_outside_sampled_window.saturating_add(1);
+                    }
+                    ChildTargetClassification::ArithmeticOverflow => {
+                        snap.invalid_child_ptrs = snap.invalid_child_ptrs.saturating_add(1);
+                        snap.invalid_arithmetic_overflow =
+                            snap.invalid_arithmetic_overflow.saturating_add(1);
+                    }
+                    ChildTargetClassification::OutsideAllocation => {
+                        snap.invalid_child_ptrs = snap.invalid_child_ptrs.saturating_add(1);
+                        snap.invalid_outside_allocation =
+                            snap.invalid_outside_allocation.saturating_add(1);
+                    }
                 }
             } else {
                 // `rdna2_public_spec()` has no instance node type: tags 6/7 (or any other tag)
-                // count as invalid child pointers.
+                // count as unsupported-tag invalid child pointers.
                 snap.invalid_child_ptrs = snap.invalid_child_ptrs.saturating_add(1);
+                snap.invalid_unsupported_tag = snap.invalid_unsupported_tag.saturating_add(1);
             }
         }
     }
@@ -511,10 +718,11 @@ pub(crate) fn read_shadow_subranges(
 /// `rt_control` and the process-global accumulator.
 pub(crate) fn validate_and_record_subranges(
     rt_control: &RtControlState,
+    subranges: &[MutatingShadowSubrange],
     before: &[Option<Vec<u8>>],
     after: &[Option<Vec<u8>>],
 ) -> BvhValidationSnapshot {
-    let len = before.len().max(after.len());
+    let len = before.len().max(after.len()).max(subranges.len());
     let mut total = BvhValidationSnapshot::default();
     for i in 0..len {
         match (
@@ -522,7 +730,10 @@ pub(crate) fn validate_and_record_subranges(
             after.get(i).and_then(Option::as_deref),
         ) {
             (Some(b), Some(a)) => {
-                let single = validate_bvh_subrange(b, a);
+                let allocation_len = subranges
+                    .get(i)
+                    .map_or(a.len() as u64, |s| s.allocation_len);
+                let single = validate_bvh_subrange_with_extent(b, a, allocation_len);
                 total.merge(&single);
             }
             _ => {
@@ -588,7 +799,14 @@ mod tests {
         assert_eq!(snap.box32_child_ptrs, 1);
         assert_eq!(snap.tri_child_ptrs, 5);
         assert_eq!(snap.valid_child_ptrs, 7);
+        assert_eq!(snap.valid_box16_child_ptrs, 1);
+        assert_eq!(snap.valid_box32_child_ptrs, 1);
+        assert_eq!(snap.valid_tri_child_ptrs, 5);
         assert_eq!(snap.invalid_child_ptrs, 0);
+        assert_eq!(snap.invalid_unsupported_tag, 0);
+        assert_eq!(snap.invalid_outside_sampled_window, 0);
+        assert_eq!(snap.invalid_arithmetic_overflow, 0);
+        assert_eq!(snap.invalid_outside_allocation, 0);
         assert!(snap.mutated_bytes > 0);
         assert_eq!(snap.mutated_bytes, snap.nonzero_after_bytes);
     }
@@ -629,8 +847,205 @@ mod tests {
         assert_eq!(snap.box32_child_ptrs, 1);
         assert_eq!(snap.tri_child_ptrs, 0);
         assert_eq!(snap.valid_child_ptrs, 0);
+        assert_eq!(snap.valid_box16_child_ptrs, 0);
+        assert_eq!(snap.valid_box32_child_ptrs, 0);
+        assert_eq!(snap.valid_tri_child_ptrs, 0);
         assert_eq!(snap.invalid_child_ptrs, 3);
+        assert_eq!(snap.invalid_unsupported_tag, 2);
+        assert_eq!(snap.invalid_outside_sampled_window, 0);
+        assert_eq!(snap.invalid_arithmetic_overflow, 0);
+        assert_eq!(snap.invalid_outside_allocation, 1);
         assert_eq!(snap.populated_granules, 1);
+    }
+
+    #[test]
+    fn validate_bvh_subrange_with_extent_splits_sampled_window_vs_outside_allocation() {
+        // Sampled readback window is 3 granules (192 bytes), while the actual remaining allocation
+        // is 8 granules (512 bytes):
+        //   granule 0 (root box16):
+        //     child0: box16 @ granule 1 (offset 64..128 <= 192 -> valid_box16)
+        //     child1: box32 @ granule 2 (offset 128..256 > 192, <= 512 -> outside_sampled_window)
+        //     child2: tri   @ granule 7 (offset 448..512 > 192, <= 512 -> outside_sampled_window)
+        //     child3: box32 @ granule 7 (offset 448..576 > 512 -> outside_allocation!)
+        //   granule 1 (visited box16):
+        //     child0: tri   @ granule 2 (offset 128..192 <= 192 -> valid_tri)
+        //     child1: tag 6 @ granule 1 (-> invalid_unsupported_tag)
+        //     child2: box16 @ granule 8 (offset 512..576 > 512 -> outside_allocation!)
+        //     child3: u32::MAX (empty -> neutral)
+        let before = vec![0u8; 192];
+        let mut after = vec![0u8; 192];
+        write_u32(&mut after, 0, encode_ptr(1, 4));
+        write_u32(&mut after, 4, encode_ptr(2, 5));
+        write_u32(&mut after, 8, encode_ptr(7, 0));
+        write_u32(&mut after, 12, encode_ptr(7, 5));
+
+        write_u32(&mut after, 64, encode_ptr(2, 2));
+        write_u32(&mut after, 68, encode_ptr(1, 6));
+        write_u32(&mut after, 72, encode_ptr(8, 4));
+        write_u32(&mut after, 76, u32::MAX);
+
+        let snap = validate_bvh_subrange_with_extent(&before, &after, 512);
+        assert_eq!(snap.box16_child_ptrs, 2);
+        assert_eq!(snap.box32_child_ptrs, 2);
+        assert_eq!(snap.tri_child_ptrs, 2);
+
+        assert_eq!(snap.valid_box16_child_ptrs, 1);
+        assert_eq!(snap.valid_box32_child_ptrs, 0);
+        assert_eq!(snap.valid_tri_child_ptrs, 1);
+        assert_eq!(snap.valid_child_ptrs, 2);
+        assert_eq!(
+            snap.valid_box16_child_ptrs + snap.valid_box32_child_ptrs + snap.valid_tri_child_ptrs,
+            snap.valid_child_ptrs
+        );
+
+        assert_eq!(snap.invalid_unsupported_tag, 1);
+        assert_eq!(snap.invalid_outside_sampled_window, 2);
+        assert_eq!(snap.invalid_arithmetic_overflow, 0);
+        assert_eq!(snap.invalid_outside_allocation, 2);
+        assert_eq!(snap.invalid_child_ptrs, 5);
+        assert_eq!(
+            snap.invalid_unsupported_tag
+                + snap.invalid_outside_sampled_window
+                + snap.invalid_arithmetic_overflow
+                + snap.invalid_outside_allocation,
+            snap.invalid_child_ptrs
+        );
+
+        // Conservative wrapper (`allocation_len == after.len()`) reclassifies the 2 sampled-window
+        // pointers into `invalid_outside_allocation` and preserves exact sum invariants.
+        let conservative = validate_bvh_subrange(&before, &after);
+        assert_eq!(conservative.valid_child_ptrs, 2);
+        assert_eq!(conservative.invalid_unsupported_tag, 1);
+        assert_eq!(conservative.invalid_outside_sampled_window, 0);
+        assert_eq!(conservative.invalid_arithmetic_overflow, 0);
+        assert_eq!(conservative.invalid_outside_allocation, 4);
+        assert_eq!(conservative.invalid_child_ptrs, 5);
+
+        // Allocation length smaller than `after.len()` clamps up to `after.len()` so sampled-valid
+        // pointers are never misclassified as outside-allocation.
+        let clamped = validate_bvh_subrange_with_extent(&before, &after, 64);
+        assert_eq!(clamped, conservative);
+    }
+
+    #[test]
+    fn classify_child_pointer_target_covers_all_buckets_and_arithmetic_overflow() {
+        // Exact boundary fits inside sampled window.
+        assert_eq!(
+            classify_child_pointer_target(2, 64, 64, 192, 512),
+            ChildTargetClassification::Valid { offset: 128 }
+        );
+        // Past sampled window, exact fit inside allocation.
+        assert_eq!(
+            classify_child_pointer_target(6, 64, 128, 192, 512),
+            ChildTargetClassification::OutsideSampledWindow
+        );
+        // Past allocation by 1 byte.
+        assert_eq!(
+            classify_child_pointer_target(7, 64, 65, 192, 512),
+            ChildTargetClassification::OutsideAllocation
+        );
+        // Multiplication overflow (`gran_idx * granule` > u64::MAX).
+        assert_eq!(
+            classify_child_pointer_target(u64::MAX / 64 + 1, 64, 64, 192, u64::MAX),
+            ChildTargetClassification::ArithmeticOverflow
+        );
+        // Addition overflow (`off + node_size` > u64::MAX).
+        assert_eq!(
+            classify_child_pointer_target(u64::MAX / 64, 64, 128, 192, u64::MAX),
+            ChildTargetClassification::ArithmeticOverflow
+        );
+        // Clamped allocation_len < sampled_len still honors sampled-valid pointers.
+        assert_eq!(
+            classify_child_pointer_target(1, 64, 64, 192, 64),
+            ChildTargetClassification::Valid { offset: 64 }
+        );
+    }
+
+    #[test]
+    fn bvh_validation_snapshot_is_empty_merge_and_saturating_sub_cover_all_fields() {
+        assert!(BvhValidationSnapshot::default().is_empty());
+
+        let base = BvhValidationSnapshot {
+            subranges_checked: 1,
+            subranges_unchecked: 2,
+            mutated_bytes: 3,
+            populated_granules: 4,
+            nonzero_after_bytes: 5,
+            box16_child_ptrs: 6,
+            box32_child_ptrs: 7,
+            tri_child_ptrs: 8,
+            valid_child_ptrs: 15,
+            valid_box16_child_ptrs: 4,
+            valid_box32_child_ptrs: 5,
+            valid_tri_child_ptrs: 6,
+            invalid_child_ptrs: 10,
+            invalid_unsupported_tag: 1,
+            invalid_outside_sampled_window: 2,
+            invalid_arithmetic_overflow: 3,
+            invalid_outside_allocation: 4,
+        };
+        assert!(!base.is_empty());
+
+        // Each of the 7 new fields alone must make `is_empty()` false.
+        let single_field_cases = [
+            BvhValidationSnapshot {
+                valid_box16_child_ptrs: 1,
+                ..Default::default()
+            },
+            BvhValidationSnapshot {
+                valid_box32_child_ptrs: 1,
+                ..Default::default()
+            },
+            BvhValidationSnapshot {
+                valid_tri_child_ptrs: 1,
+                ..Default::default()
+            },
+            BvhValidationSnapshot {
+                invalid_unsupported_tag: 1,
+                ..Default::default()
+            },
+            BvhValidationSnapshot {
+                invalid_outside_sampled_window: 1,
+                ..Default::default()
+            },
+            BvhValidationSnapshot {
+                invalid_arithmetic_overflow: 1,
+                ..Default::default()
+            },
+            BvhValidationSnapshot {
+                invalid_outside_allocation: 1,
+                ..Default::default()
+            },
+        ];
+        for case in single_field_cases {
+            assert!(!case.is_empty());
+        }
+
+        let delta = BvhValidationSnapshot {
+            subranges_checked: 10,
+            subranges_unchecked: 11,
+            mutated_bytes: 12,
+            populated_granules: 13,
+            nonzero_after_bytes: 14,
+            box16_child_ptrs: 15,
+            box32_child_ptrs: 16,
+            tri_child_ptrs: 17,
+            valid_child_ptrs: 30,
+            valid_box16_child_ptrs: 9,
+            valid_box32_child_ptrs: 10,
+            valid_tri_child_ptrs: 11,
+            invalid_child_ptrs: 22,
+            invalid_unsupported_tag: 4,
+            invalid_outside_sampled_window: 5,
+            invalid_arithmetic_overflow: 6,
+            invalid_outside_allocation: 7,
+        };
+
+        let mut merged = base;
+        merged.merge(&delta);
+        assert_eq!(merged.saturating_sub(&base), delta);
+        assert_eq!(merged.saturating_sub(&delta), base);
+        assert!(base.saturating_sub(&merged).is_empty());
     }
 
     #[test]
@@ -656,6 +1071,9 @@ mod tests {
         assert_eq!(snap.subranges_checked, 1);
         assert_eq!(snap.box16_child_ptrs, 2);
         assert_eq!(snap.valid_child_ptrs, 2);
+        assert_eq!(snap.valid_box16_child_ptrs, 2);
+        assert_eq!(snap.valid_box32_child_ptrs, 0);
+        assert_eq!(snap.valid_tri_child_ptrs, 0);
         assert_eq!(snap.invalid_child_ptrs, 0);
         // 1 byte at 0 + 12 bytes at 4..16 + 1 byte at 20 + 1 byte at 64 + 12 bytes at 68..80 = 27.
         assert_eq!(snap.mutated_bytes, 27);

@@ -2811,11 +2811,13 @@ fn bvh_validate_shadow_arena_disabled_zero_cost_and_enabled_end_to_end() {
             ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&spirv), "main"),
         ))
         .unwrap();
-    let mut meta = ComputeSpirvMeta::default();
-    meta.uses_unguarded_psb_bitcast = false;
-    meta.uses_guarded_mutating_psb_bitcast = true;
-    meta.mutating_root_param_mask = 1u64;
-    meta.mutating_unknown_root = false;
+    let meta = ComputeSpirvMeta {
+        uses_unguarded_psb_bitcast: false,
+        uses_guarded_mutating_psb_bitcast: true,
+        mutating_root_param_mask: 1u64,
+        mutating_unknown_root: false,
+        ..ComputeSpirvMeta::default()
+    };
     let pso = new_compute_pipeline_with_root_params_and_meta(
         Arc::clone(&host),
         pso_id,
@@ -2936,7 +2938,14 @@ fn bvh_validate_shadow_arena_disabled_zero_cost_and_enabled_end_to_end() {
     assert_eq!(snap.box32_child_ptrs, 1);
     assert_eq!(snap.tri_child_ptrs, 2);
     assert_eq!(snap.valid_child_ptrs, 4);
+    assert_eq!(snap.valid_box16_child_ptrs, 1);
+    assert_eq!(snap.valid_box32_child_ptrs, 1);
+    assert_eq!(snap.valid_tri_child_ptrs, 2);
     assert_eq!(snap.invalid_child_ptrs, 0);
+    assert_eq!(snap.invalid_unsupported_tag, 0);
+    assert_eq!(snap.invalid_outside_sampled_window, 0);
+    assert_eq!(snap.invalid_arithmetic_overflow, 0);
+    assert_eq!(snap.invalid_outside_allocation, 0);
     assert_eq!(snapshot_global_bvh_validation(), snap);
 
     // 3. Readback failure increments `subranges_unchecked` cleanly without failing submission.
@@ -3047,4 +3056,194 @@ fn bvh_validate_shadow_arena_disabled_zero_cost_and_enabled_end_to_end() {
     assert_eq!(after_submit_err.subranges_checked, 2);
     assert_eq!(after_submit_err.subranges_unchecked, 2);
     drop(cl_unsubmitted);
+}
+
+#[test]
+fn bvh_validate_shadow_arena_end_to_end_threads_allocation_len_for_taxonomy() {
+    use crate::cmdlist::shadow_arena::ShadowArenaOwner;
+    use crate::cmdlist::{
+        UmaAutoImporter, new_xbox_command_list_with_uma_allocator_reaper_and_timeline,
+    };
+    use crate::host_handle::DeferredHostHandleReaper;
+    use crate::pipeline::new_compute_pipeline_with_root_params_and_meta;
+    use crate::queue::new_command_queue_for_device;
+    use crate::resource::{DeferredBufferReaper, DeviceTimeline, UploadTracker};
+    use crate::root_sig::{RootParamMeta, new_root_signature};
+    use crate::types::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC};
+    use gantry_host_api::resource::BufferUsage;
+    use std::sync::RwLock;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _bvh_guard = super::bvh_validate::GLOBAL_BVH_VALIDATION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    begin_bvh_validation_session();
+
+    let test_host = Arc::new(BvhValidateTestHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&test_host) as Arc<dyn HostGpu>;
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let buf_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let handle_reaper = Arc::new(DeferredHostHandleReaper::new());
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig::default()));
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    rt_control.set_diag_validate_enabled(true);
+    let shadow_arena = Arc::new(ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&buf_reaper),
+    ));
+
+    // 128 KiB slab (> 64 KiB readback window): binding at offset 0 yields `len = 64 KiB` and
+    // `allocation_len = 128 KiB`.
+    let slab_va = 0x7800_0000u64;
+    let slab_size = 128 * 1024u64;
+    let slab_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                slab_size,
+                BufferUsage {
+                    shader_read: true,
+                    unordered_access: true,
+                    constant: true,
+                    copy_source: true,
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .unwrap();
+    test_host.set_buffer_bytes(slab_buf, 0, &vec![0u8; slab_size as usize]);
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+
+    let rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(&[
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ]))
+        .unwrap();
+    let root_params = vec![RootParamMeta::Uav {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    let rs = new_root_signature(Arc::clone(&host), rs_id, root_params.clone(), Vec::new());
+    let spirv: [u32; 5] = [0x0723_0203, 0x0001_0500, 0, 1, 0];
+    let pso_id = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&spirv), "main"),
+        ))
+        .unwrap();
+    let meta = ComputeSpirvMeta {
+        uses_unguarded_psb_bitcast: false,
+        uses_guarded_mutating_psb_bitcast: true,
+        mutating_root_param_mask: 1u64,
+        mutating_unknown_root: false,
+        ..ComputeSpirvMeta::default()
+    };
+    let pso = new_compute_pipeline_with_root_params_and_meta(
+        Arc::clone(&host),
+        pso_id,
+        root_params,
+        meta,
+    );
+
+    let make_cl = || {
+        let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+            Arc::clone(&host),
+            Arc::clone(&descriptors),
+            Arc::clone(&buffer_addrs),
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(Arc::new(UmaAutoImporter::new(
+                Arc::clone(&host),
+                Arc::clone(&buffer_addrs),
+                None,
+                None,
+                true,
+            ))),
+            None,
+            Arc::clone(&handle_reaper),
+            Some(Arc::clone(&timeline)),
+            None,
+            Arc::clone(&rt_control),
+            None,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        cl.state.set_shadow_arena(Arc::clone(&shadow_arena));
+        unsafe {
+            let xvt = &*(cl.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+            (xvt.set_compute_root_signature)(cl.as_void_ptr(), rs.as_void_ptr());
+            (xvt.set_pipeline_state)(cl.as_void_ptr(), pso.as_void_ptr());
+        }
+        cl
+    };
+
+    let q = new_command_queue_for_device(
+        Arc::clone(&host),
+        Arc::new(UploadTracker::with_dirty_page_tracker(None)),
+        Arc::clone(&descriptors),
+        D3D12_COMMAND_QUEUE_DESC::default(),
+        crate::device::DeviceOrigin::Xbox,
+        None,
+        Some(Arc::clone(&buffer_addrs)),
+        None,
+    );
+
+    // Prime the shadow slab first so we know its shadow chunk buffer ID.
+    let cl_prime = make_cl();
+    unsafe {
+        let xvt = &*(cl_prime.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.set_compute_root_unordered_access_view)(cl_prime.as_void_ptr(), 0, slab_va);
+        (xvt.dispatch)(cl_prime.as_void_ptr(), 1, 1, 1);
+        assert_eq!((xvt.close)(cl_prime.as_void_ptr()), S_OK);
+        let ptrs = [cl_prime.as_void_ptr()];
+        ((*q.vtbl).execute_command_lists)(q.as_void_ptr(), 1, ptrs.as_ptr());
+    }
+    let shadow_buf = shadow_arena.get(slab_buf).expect("shadow").chunks[0].buffer_id;
+
+    // Granule 0 root node writes:
+    //   child0: tri @ granule 1 (offset 64..128 <= 64 KiB -> valid_tri_child_ptrs)
+    //   child1: tri @ granule 1500 (offset 96000..96064 > 64 KiB, <= 128 KiB -> outside_sampled_window)
+    //   child2: tri @ granule 3000 (offset 192000..192064 > 128 KiB -> outside_allocation)
+    //   child3: tag 7 @ granule 1 (-> invalid_unsupported_tag)
+    let mut root_bytes = vec![0u8; 64];
+    let put = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    put(&mut root_bytes, 0, 1u32 << 3); // tag 0 (triangle) @ granule 1
+    put(&mut root_bytes, 4, (1500u32 << 3) | 1);
+    put(&mut root_bytes, 8, (3000u32 << 3) | 2);
+    put(&mut root_bytes, 12, (1u32 << 3) | 7);
+    *test_host.on_dispatch_write.lock().unwrap() = Some((shadow_buf, 0, root_bytes));
+
+    let cl_check = make_cl();
+    unsafe {
+        let xvt = &*(cl_check.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.set_compute_root_unordered_access_view)(cl_check.as_void_ptr(), 0, slab_va);
+        (xvt.dispatch)(cl_check.as_void_ptr(), 1, 1, 1);
+        assert_eq!((xvt.close)(cl_check.as_void_ptr()), S_OK);
+        let ptrs = [cl_check.as_void_ptr()];
+        ((*q.vtbl).execute_command_lists)(q.as_void_ptr(), 1, ptrs.as_ptr());
+    }
+
+    let snap = rt_control.bvh_validation_snapshot();
+    assert_eq!(snap.subranges_checked, 2);
+    assert_eq!(snap.tri_child_ptrs, 3);
+    assert_eq!(snap.valid_child_ptrs, 1);
+    assert_eq!(snap.valid_box16_child_ptrs, 0);
+    assert_eq!(snap.valid_box32_child_ptrs, 0);
+    assert_eq!(snap.valid_tri_child_ptrs, 1);
+    assert_eq!(snap.invalid_child_ptrs, 3);
+    assert_eq!(snap.invalid_unsupported_tag, 1);
+    assert_eq!(snap.invalid_outside_sampled_window, 1);
+    assert_eq!(snap.invalid_arithmetic_overflow, 0);
+    assert_eq!(snap.invalid_outside_allocation, 1);
 }
