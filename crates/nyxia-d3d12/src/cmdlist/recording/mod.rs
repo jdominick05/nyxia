@@ -1155,6 +1155,9 @@ pub(super) struct Recording {
     /// `true` when `compute_pso`'s mutating PSB sink may derive from a verified `#935` VA-table
     /// helper call.
     pub(super) compute_pso_mutating_va_translated: bool,
+    /// SPIR-V-proven root-constant `(param, dword)` pairs for `compute_pso` whose assembled 64-bit
+    /// guest VA reaches a mutating `F_va(..., is_write != false)` call (`#1058`).
+    pub(super) compute_pso_mutating_root_const_va_pairs: Arc<[crate::pipeline::RootConstVaPair]>,
     pub(super) graphics_pso: Option<BoundGraphicsPso>,
     /// Whether `graphics_pso`'s vertex/mesh or fragment `"main"` entry converts unrooted addresses
     /// to `PhysicalStorageBuffer`.

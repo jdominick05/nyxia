@@ -1,5 +1,6 @@
 //! `ID3D12PipelineState` COM object for Compute and Graphics PSOs (with per-topology variants).
 
+mod rc_va_scan;
 mod spirv_meta;
 mod state;
 mod template;
@@ -8,6 +9,7 @@ mod template;
 pub(crate) mod tests;
 
 pub use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
+pub(crate) use rc_va_scan::{RootConstVaPair, scan_mutating_root_const_va_pairs};
 #[cfg(test)]
 use spirv_meta::{AddrOrigin, ClauseSet, ParamClause, SpirvPsbFlags};
 pub use spirv_meta::{
