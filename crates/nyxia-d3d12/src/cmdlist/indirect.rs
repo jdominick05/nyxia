@@ -4,9 +4,9 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use gantry_host_api::command::{DispatchArgs, IndirectArgs};
+use gantry_host_api::command::{CommandListKind, DispatchArgs, IndirectArgs};
 use gantry_host_api::resource::{BufferUsage, GpuAddress};
-use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu};
+use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
 
 use super::recording::BoundGraphicsPso;
 use crate::command_signature::{
@@ -231,6 +231,45 @@ fn stage_host_visible_indirect_buffers(
     Ok((arg_addr, count_addr))
 }
 
+/// Resolve an indirect argument or count buffer against [`super::shadow_arena::ShadowArenaOwner`]
+/// outside any render pass (`#1066`).
+///
+/// Returns `(effective_bda, is_shadow)`. When routed to `S_shadow` (`AllShadow` or `Mixed` with
+/// in-band gap fill), emits an `UnorderedAccess -> IndirectArgument` barrier on the shadow chunk.
+fn resolve_indirect_buffer_for_shadow(
+    host: &dyn HostGpu,
+    cmd: CommandListId,
+    cmd_kind: CommandListKind,
+    buf: &ResolvedIndirectBuffer<'_>,
+    shadow_arena: Option<&super::shadow_arena::ShadowArenaOwner>,
+) -> GpuResult<(GpuAddress, bool)> {
+    let Some(sa) = shadow_arena.filter(|sa| sa.has_any()) else {
+        return Ok((buf.host_addr, false));
+    };
+    let Some(resolved) = sa.resolve_read_buffer(
+        host,
+        cmd,
+        cmd_kind,
+        buf.buf_id,
+        buf.host_offset,
+        buf.span_bytes,
+    )?
+    else {
+        return Ok((buf.host_addr, false));
+    };
+    if resolved.is_shadow {
+        let barrier = gantry_host_api::command::Barrier::buffer(
+            resolved.buffer_id,
+            gantry_host_api::resource::ResourceState::UnorderedAccess,
+            gantry_host_api::resource::ResourceState::IndirectArgument,
+        );
+        host.barriers(cmd, &[barrier])?;
+        Ok((resolved.bda, true))
+    } else {
+        Ok((buf.host_addr, false))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_single_arg_graphics(
     obj: &ID3D12GraphicsCommandList,
@@ -369,6 +408,97 @@ fn execute_single_arg_graphics(
         );
         return;
     }
+    let shadow_mode =
+        obj.state.rt_control.diag_psb_uma_mode() == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+    let active_shadow = obj.state.shadow_arena().map(Arc::as_ref);
+    if let Err(reason) = rec.prepare_graphics_shadow_state(host, active_shadow, shadow_mode) {
+        if terminal == IndirectArgumentDesc::DispatchMesh {
+            crate::trace::record_mesh_draw_skipped();
+        }
+        reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+        return;
+    }
+    let mut effective_arg_addr = arg.host_addr;
+    let mut effective_count_addr = count.map(|c| c.host_addr);
+    let mut arg_is_shadow = false;
+    let mut count_is_shadow = false;
+    if let Some(sa) = shadow_mode
+        .then_some(active_shadow)
+        .flatten()
+        .filter(|sa| sa.has_any())
+    {
+        let arg_needs_shadow = sa.get(arg.buf_id).is_some_and(|e| {
+            e.classify_range(
+                arg.host_offset,
+                arg.host_offset.saturating_add(arg.span_bytes),
+            ) != super::shadow_arena::RangeClassification::AllGuest
+        });
+        let cnt_needs_shadow = count.is_some_and(|c| {
+            sa.get(c.buf_id).is_some_and(|e| {
+                e.classify_range(c.host_offset, c.host_offset.saturating_add(c.span_bytes))
+                    != super::shadow_arena::RangeClassification::AllGuest
+            })
+        });
+        if arg_needs_shadow || cnt_needs_shadow {
+            rec.end_pass_if_active(host);
+            let Some(pre_cmd) = rec.ensure_segment_kind(host, CommandListKind::Graphics) else {
+                if terminal == IndirectArgumentDesc::DispatchMesh {
+                    crate::trace::record_mesh_draw_skipped();
+                }
+                reject_indirect(
+                    action_kind,
+                    "ensure_segment_failed",
+                    max_command_count,
+                    has_count_buffer,
+                );
+                return;
+            };
+            match resolve_indirect_buffer_for_shadow(
+                host,
+                pre_cmd,
+                CommandListKind::Graphics,
+                arg,
+                Some(sa),
+            ) {
+                Ok((addr, is_s)) => {
+                    effective_arg_addr = addr;
+                    arg_is_shadow = is_s;
+                }
+                Err(e) => {
+                    if terminal == IndirectArgumentDesc::DispatchMesh {
+                        crate::trace::record_mesh_draw_skipped();
+                    }
+                    let reason = classify_host_pipeline_error(&e);
+                    rec.record_err_for("ShadowResolveIndirectArg", Err(e));
+                    reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+                    return;
+                }
+            }
+            if let Some(cnt) = count {
+                match resolve_indirect_buffer_for_shadow(
+                    host,
+                    pre_cmd,
+                    CommandListKind::Graphics,
+                    cnt,
+                    Some(sa),
+                ) {
+                    Ok((addr, is_s)) => {
+                        effective_count_addr = Some(addr);
+                        count_is_shadow = is_s;
+                    }
+                    Err(e) => {
+                        if terminal == IndirectArgumentDesc::DispatchMesh {
+                            crate::trace::record_mesh_draw_skipped();
+                        }
+                        let reason = classify_host_pipeline_error(&e);
+                        rec.record_err_for("ShadowResolveIndirectCount", Err(e));
+                        reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+                        return;
+                    }
+                }
+            }
+        }
+    }
     let Some(cmd) = rec.ensure_pass_open(host) else {
         if terminal == IndirectArgumentDesc::DispatchMesh {
             crate::trace::record_mesh_draw_skipped();
@@ -381,7 +511,9 @@ fn execute_single_arg_graphics(
         );
         return;
     };
-    if let Err(reason) = rec.flush_graphics_root(&obj.state.host, cmd) {
+    if let Err(reason) =
+        rec.flush_graphics_root_with_shadow(&obj.state.host, cmd, active_shadow, shadow_mode)
+    {
         if terminal == IndirectArgumentDesc::DispatchMesh {
             crate::trace::record_mesh_draw_skipped();
         }
@@ -416,11 +548,13 @@ fn execute_single_arg_graphics(
         }
     };
 
-    let mut final_args = make_args(arg.host_addr, count.map(|c| c.host_addr));
+    let mut final_args = make_args(effective_arg_addr, effective_count_addr);
     let mut res = call_host(final_args);
 
     if let Err(ref err) = res
         && is_missing_indirect_usage_err(err)
+        && !arg_is_shadow
+        && !count_is_shadow
         && (arg.inner.memory_class.is_host_visible()
             || count.is_some_and(|c| c.inner.memory_class.is_host_visible()))
     {
@@ -680,6 +814,17 @@ fn execute_single_arg_dispatch(
         return;
     };
     let shadow_mode = diag_mode == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+    let active_sa = shadow_mode
+        .then(|| obj.state.shadow_arena().map(Arc::as_ref))
+        .flatten();
+    if let Some(pw) = pending_written.as_ref()
+        && let Err(e) = pw.promote_in_band(host, cmd, CommandListKind::Compute, active_sa)
+    {
+        let reason = classify_host_pipeline_error(&e);
+        rec.record_err_for("ShadowPromoteIndirectCompute", Err(e));
+        reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+        return;
+    }
     if let Err(reason) = rec.flush_compute_root(
         &obj.state.host,
         cmd,
@@ -704,6 +849,40 @@ fn execute_single_arg_dispatch(
     }
     rec.bind_bvh_telemetry_for_compute(&obj.state.rt_control, obj.state.bvh_telemetry(), host, cmd);
 
+    let (effective_arg_addr, arg_is_shadow) = match resolve_indirect_buffer_for_shadow(
+        host,
+        cmd,
+        CommandListKind::Compute,
+        arg,
+        active_sa,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            let reason = classify_host_pipeline_error(&e);
+            rec.record_err_for("ShadowResolveIndirectArg", Err(e));
+            reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+            return;
+        }
+    };
+    let (effective_count_addr, count_is_shadow) = match count {
+        Some(cnt) => match resolve_indirect_buffer_for_shadow(
+            host,
+            cmd,
+            CommandListKind::Compute,
+            cnt,
+            active_sa,
+        ) {
+            Ok((addr, is_s)) => (Some(addr), is_s),
+            Err(e) => {
+                let reason = classify_host_pipeline_error(&e);
+                rec.record_err_for("ShadowResolveIndirectCount", Err(e));
+                reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+                return;
+            }
+        },
+        None => (None, false),
+    };
+
     let ts_slot = rec.begin_rt_dispatch_timestamp(
         &obj.state.rt_control,
         obj.state.rt_timestamps.as_ref(),
@@ -712,10 +891,11 @@ fn execute_single_arg_dispatch(
     );
 
     if max_command_count == 1 && !has_count_buffer {
-        let mut final_addr = arg.host_addr;
+        let mut final_addr = effective_arg_addr;
         let mut res = host.dispatch_indirect(cmd, final_addr);
         if let Err(ref err) = res
             && is_missing_indirect_usage_err(err)
+            && !arg_is_shadow
             && arg.inner.memory_class.is_host_visible()
         {
             match stage_host_visible_indirect_buffers(host, &mut rec, arg, None) {
@@ -803,11 +983,13 @@ fn execute_single_arg_dispatch(
         args
     };
 
-    let mut final_args = make_args(arg.host_addr, count.map(|c| c.host_addr));
+    let mut final_args = make_args(effective_arg_addr, effective_count_addr);
     let mut res = host.dispatch_indirect_ex(cmd, final_args);
 
     if let Err(ref err) = res
         && is_missing_indirect_usage_err(err)
+        && !arg_is_shadow
+        && !count_is_shadow
         && (arg.inner.memory_class.is_host_visible()
             || count.is_some_and(|c| c.inner.memory_class.is_host_visible()))
     {
@@ -1829,6 +2011,16 @@ fn execute_multi_arg_cpu_expanded(
                         cursor += 12;
                         continue;
                     }
+                    let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
+                        == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+                    let active_shadow = obj.state.shadow_arena().map(Arc::as_ref);
+                    if let Err(reason) =
+                        rec.prepare_graphics_shadow_state(host, active_shadow, shadow_mode)
+                    {
+                        crate::trace::record_mesh_draw_skipped();
+                        reject_indirect(action_kind, reason, max_command_count, false);
+                        return;
+                    }
                     let Some(cmd) = rec.ensure_pass_open(host) else {
                         crate::trace::record_mesh_draw_skipped();
                         reject_indirect(
@@ -1839,7 +2031,12 @@ fn execute_multi_arg_cpu_expanded(
                         );
                         return;
                     };
-                    if let Err(reason) = rec.flush_graphics_root(&obj.state.host, cmd) {
+                    if let Err(reason) = rec.flush_graphics_root_with_shadow(
+                        &obj.state.host,
+                        cmd,
+                        active_shadow,
+                        shadow_mode,
+                    ) {
                         crate::trace::record_mesh_draw_skipped();
                         reject_indirect(action_kind, reason, max_command_count, false);
                         return;

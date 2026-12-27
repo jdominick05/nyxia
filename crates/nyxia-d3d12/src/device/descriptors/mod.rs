@@ -12,7 +12,7 @@ pub(super) use crate::format_name::format_name;
 pub(super) use copy::{DescriptorCopyChunk, copy_host_descriptor_chunks};
 pub(super) use copy::{
     dev_copy_descriptors, dev_copy_descriptors_simple, write_shader_descriptor,
-    write_shader_descriptor_with_uav_subresource,
+    write_shader_descriptor_with_buffer_meta, write_shader_descriptor_with_uav_subresource,
 };
 #[allow(unused_imports)]
 pub(super) use heaps::{create_descriptor_heap_inner_with_probe, validate_descriptor_heap_desc};

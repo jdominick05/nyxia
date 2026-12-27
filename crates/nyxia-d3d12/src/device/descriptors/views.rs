@@ -1,7 +1,7 @@
 //! Constant buffer, shader resource, unordered access, render target, and depth-stencil view handlers.
 
 use crate::format_name::format_name;
-use crate::heap::{CpuDescriptorSlot, UavTextureSubresource};
+use crate::heap::{BufferViewMeta, CpuDescriptorSlot, UavTextureSubresource};
 use crate::resource::{DualDepthUavState, ID3D12Resource, ResourceHandle};
 use crate::trace::{
     DepthUavViewDiag, classify_host_pipeline_error, is_depth_or_typeless_texture,
@@ -29,7 +29,10 @@ use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 
 use super::super::{DeviceOrigin, DeviceState, ID3D12Device};
-use super::copy::{write_shader_descriptor, write_shader_descriptor_with_uav_subresource};
+use super::copy::{
+    write_shader_descriptor, write_shader_descriptor_with_buffer_meta,
+    write_shader_descriptor_with_uav_subresource,
+};
 use super::resolve::{
     depth_stencil_plane_srv_format, resolve_descriptor_destination,
     resolve_dual_uav_storage_format, resolve_non_dual_depth_srv_format,
@@ -101,7 +104,33 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_constant_buffer_view(
         BufferView::raw(address, size)
     };
     let view = Descriptor::Buffer(buffer_view);
-    let _ = write_shader_descriptor(&dev.state, &resolved.entry, resolved.slot, view);
+    let buf_meta = if buffer_view.size > 0 {
+        dev.state
+            .buffer_addrs
+            .resolve_covering(d.buffer_location, buffer_view.size.max(1))
+            .or_else(|| dev.state.buffer_addrs.resolve(d.buffer_location))
+            .map(|(slab_id, slab_offset, _)| BufferViewMeta {
+                slab_id: Some(slab_id),
+                slab_offset,
+                size: buffer_view.size,
+                stride: buffer_view.stride,
+                format: buffer_view.format,
+                is_uav: false,
+                is_rtas: false,
+                guest_va: d.buffer_location,
+                guest_host_bda: buffer_view.address,
+                currently_shadow: false,
+            })
+    } else {
+        None
+    };
+    let _ = write_shader_descriptor_with_buffer_meta(
+        &dev.state,
+        &resolved.entry,
+        resolved.slot,
+        view,
+        buf_meta,
+    );
 }
 }
 
@@ -269,11 +298,24 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
             } else {
                 BufferView::raw(0, 0)
             };
-            let ok = write_shader_descriptor(
+            let rtas_meta = valid.then_some(BufferViewMeta {
+                slab_id: None,
+                slab_offset: 0,
+                size: 0,
+                stride: 0,
+                format: None,
+                is_uav: false,
+                is_rtas: true,
+                guest_va: location,
+                guest_host_bda: location,
+                currently_shadow: false,
+            });
+            let ok = write_shader_descriptor_with_buffer_meta(
                 &dev.state,
                 &resolved.entry,
                 resolved.slot,
                 Descriptor::Buffer(bv),
+                rtas_meta,
             );
             let status = if !ok {
                 "host-write-failed"
@@ -342,11 +384,41 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
                 ResolvedBufferBase::Null => BufferView::raw(0, 0),
                 ResolvedBufferBase::Unmapped => return,
             };
-            let _ = write_shader_descriptor(
+            let buf_meta = if bv.size > 0 {
+                let slab_offset = dev
+                    .state
+                    .host
+                    .buffer_address(buf_id)
+                    .ok()
+                    .filter(|&b| b != 0)
+                    .and_then(|b| bv.address.checked_sub(b))
+                    .unwrap_or_else(|| res.state.inner.host_buffer_offset().saturating_add(offset));
+                let guest_va = if res.state.inner.gpu_address != 0 {
+                    res.state.inner.gpu_address.saturating_add(offset)
+                } else {
+                    0
+                };
+                Some(BufferViewMeta {
+                    slab_id: Some(buf_id),
+                    slab_offset,
+                    size: bv.size,
+                    stride: bv.stride,
+                    format: bv.format,
+                    is_uav: false,
+                    is_rtas: false,
+                    guest_va,
+                    guest_host_bda: bv.address,
+                    currently_shadow: false,
+                })
+            } else {
+                None
+            };
+            let _ = write_shader_descriptor_with_buffer_meta(
                 &dev.state,
                 &resolved.entry,
                 resolved.slot,
                 Descriptor::Buffer(bv),
+                buf_meta,
             );
         }
         ResourceHandle::Texture { id, format } => {
@@ -681,11 +753,41 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_unordered_access_view(
                 ResolvedBufferBase::Null => BufferView::raw(0, 0),
                 ResolvedBufferBase::Unmapped => return,
             };
-            let _ = write_shader_descriptor(
+            let buf_meta = if bv.size > 0 {
+                let slab_offset = dev
+                    .state
+                    .host
+                    .buffer_address(buf_id)
+                    .ok()
+                    .filter(|&b| b != 0)
+                    .and_then(|b| bv.address.checked_sub(b))
+                    .unwrap_or_else(|| res.state.inner.host_buffer_offset().saturating_add(offset));
+                let guest_va = if res.state.inner.gpu_address != 0 {
+                    res.state.inner.gpu_address.saturating_add(offset)
+                } else {
+                    0
+                };
+                Some(BufferViewMeta {
+                    slab_id: Some(buf_id),
+                    slab_offset,
+                    size: bv.size,
+                    stride: bv.stride,
+                    format: bv.format,
+                    is_uav: true,
+                    is_rtas: false,
+                    guest_va,
+                    guest_host_bda: bv.address,
+                    currently_shadow: false,
+                })
+            } else {
+                None
+            };
+            let _ = write_shader_descriptor_with_buffer_meta(
                 &dev.state,
                 &resolved.entry,
                 resolved.slot,
                 Descriptor::Buffer(bv),
+                buf_meta,
             );
         }
         ResourceHandle::Texture { id, format } => {

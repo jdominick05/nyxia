@@ -1,23 +1,26 @@
 //! Device-scoped retained GPU-only shadow arena cache for diagnostic execution of
 //! `#715`-guarded mutating compute dispatches targeting coarse host-imported UMA slabs (`#1015`,
-//! `#1046`).
+//! `#1046`, `#1066`).
 //!
-//! # Coherence Contract (Creation-Only, One-Way, Immediately Synchronized)
+//! # Range-Level CPU/GPU Ownership Contract (`#1066`)
 //!
-//! - When a shadow entry is first allocated for a slab `BufferId` (or refreshed because the slab's
-//!   `(guest_base, slab_size, slab_generation)` changed), each GPU-only (`MemoryClass::Device`)
-//!   shadow chunk is initialized once via an immediate `CommandListKind::Copy` `copy_buffer`
-//!   submission (`guest slab -> shadow chunks`) with a bounded fence wait **before** the entry is
-//!   published into [`ShadowArenaOwner`].
-//! - Publication revalidates `(guest_base, slab_size, slab_generation)` against
-//!   [`BufferAddressRegistry`] under lock so slabs evicted or replaced mid-copy are never
-//!   published; superseded or rejected chunks retire strictly through [`DeferredBufferReaper`].
+//! - Shadow chunk buffers (`MemoryClass::Device`) are allocated lazily on first promotion with an
+//!   empty [`SlabOwnershipMap`] (`100%` [`RangeOwner::Guest`]) — no synchronous full-slab initial
+//!   copy submission and no blocking fence wait.
+//! - GPU writes promote only their target `[start, end)` range to [`RangeOwner::Shadow`] via
+//!   [`ShadowArenaOwner::promote_range_to_shadow`]:
+//!   - [`PromoteMode::ReadModifyWrite`] copies only unpromoted `Guest` gaps in-band (`guest slab ->
+//!     shadow chunks`) with a transfer-to-shader visibility barrier before promoting.
+//!   - [`PromoteMode::FullOverwrite`] skips pre-copy (`CopyBuffer` dst, full `ClearUAV`).
 //! - **Shadow writes are NEVER copied back to live guest CPU memory.**
-//! - Subsequent dispatches targeting an already-shadowed slab reuse the retained shadow chunks
-//!   without re-copying, preserving GPU writes across builder -> traversal sequences and
-//!   `ExecuteCommandLists([CL, CL])` / watched-frame replays.
-//! - Guest CPU writes to a zero-copy imported slab after shadow creation are not cheaply
-//!   detectable; this creation-only one-way coherence is an intentional diagnostic limitation.
+//! - Explicit API CPU writes (`Unmap`, `GuestVaSync` / `ShadowBacking` upload flushes,
+//!   `write_readback_bytes`, deferred `PendingGuestUmaCopy`) call
+//!   [`ShadowArenaOwner::invalidate_cpu_range`] / [`ShadowArenaOwner::invalidate_cpu_va_range`],
+//!   transitioning `[start, end)` back to [`RangeOwner::Guest`] and bumping `generation`.
+//! - Coherent zero-copy UMA CPU writes are detected at submit / pre-dispatch VA-table sync via
+//!   4 KiB guest-RAM page hashing over active `shadow_ranges` only
+//!   ([`ShadowArenaOwner::reconcile_coherent_cpu_writes`]), splitting only modified 4 KiB pages
+//!   back to [`RangeOwner::Guest`].
 //! - Eviction (automatically triggered on [`BufferAddressRegistry::remove_by_id`]), replacement,
 //!   and device drop retire shadow chunk buffers strictly through the shared
 //!   [`DeferredBufferReaper`] timeline (never destroying live GPU buffers synchronously).
@@ -25,15 +28,16 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind, SubmitDesc};
+use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind};
 use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
 
 use super::uma::{BufferAddressRegistry, ShadowEvictTarget};
-use crate::resource::{DeferredBufferReaper, DeviceTimeline};
+use crate::exports::{GuestMemoryPinner, VirtualAllocationQueryCallback};
+use crate::resource::{DeferredBufferReaper, DeviceTimeline, is_committed_readable_guest_range};
 
 /// Hard cap on distinct admitted mutating shadow subranges retained for follow-up validation
 /// (`#1016`).
@@ -42,26 +46,601 @@ pub const MAX_RECORDED_MUTATING_SHADOW_SUBRANGES: usize = 16;
 /// Maximum byte length recorded per admitted mutating shadow subrange (`#1016`).
 pub const MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES: u64 = 65_536;
 
-/// Default bounded fence wait timeout for immediate one-way shadow initial-fill copy submissions
-/// (`#1046`).
+/// Retained constant for API compatibility (`#1046`, `#1066`). Lazy shadow allocation performs no
+/// synchronous initial-fill fence wait.
 pub const DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Defensive cap on coalesced GPU-written intervals retained per [`ShadowArenaEntry`] (`#1060`).
-///
-/// If ever exceeded, the two adjacent intervals with the smallest gap are merged so tracking
-/// memory stays O(1) bounded.
-pub const MAX_WRITTEN_INTERVALS: usize = 4096;
+/// Page granularity (4 KiB) used for coherent zero-copy UMA CPU-write hash tracking (`#1066`).
+pub const OWNERSHIP_HASH_PAGE_BYTES: u64 = 4096;
 
-/// Defensive cap on GPU-written base anchors retained per [`ShadowArenaEntry`] (`#1062`, `#1064`).
+/// Defensive cap on coalesced [`ShadowRange`] entries retained per [`SlabOwnershipMap`] (`#1066`).
 ///
-/// Anchors record exact slab offsets where an unclamped GPU write started. When a copy starts at
-/// an exact recorded anchor (`has_written_anchor(src_off)`), the full `[src_off, src_end)` copy
-/// redirects to `S_shadow` while disjoint or enclosing CPU-written suballocations keep reading
-/// live guest memory without interior hybrid stitching. If the cap is reached, new distinct
-/// anchors beyond `MAX_WRITTEN_ANCHORS` are dropped so tracking memory stays O(1) bounded without
-/// widening intervals over unrelated CPU suballocations. Anchors live on [`ShadowArenaEntry`] and
-/// reset automatically on shadow refresh or eviction.
+/// If ever exceeded, the two adjacent ranges with the smallest gap are merged so tracking memory
+/// stays O(1) bounded.
+pub const MAX_OWNERSHIP_RANGES: usize = 4096;
+
+/// Defensive cap on tracked 4 KiB guest-RAM page hashes stored per single [`ShadowRange`]
+/// (256 MiB per range) so unclamped giant promotions stay bounded in CPU time and memory.
+pub const MAX_HASHED_PAGES_PER_RANGE: usize = 65_536;
+
+/// Compatibility alias for [`MAX_OWNERSHIP_RANGES`].
+pub const MAX_WRITTEN_INTERVALS: usize = MAX_OWNERSHIP_RANGES;
+
+/// Retained compatibility constant (`#1062`, `#1064`; superseded by [`SlabOwnershipMap`] in `#1066`).
 pub const MAX_WRITTEN_ANCHORS: usize = 4096;
+
+/// Sentinel hash stored when a 4 KiB guest page was unreadable, uncommitted, or had no guest
+/// virtual-allocation query wired at promotion time (`0` is never produced by [`hash_page_bytes`]).
+pub(crate) const PAGE_HASH_UNTRACKED: u64 = 0;
+
+/// Fast, dependency-free 64-bit hash over a 4 KiB guest-RAM page (never returns `0`).
+#[inline]
+pub(crate) fn hash_page_bytes(bytes: &[u8]) -> u64 {
+    const PRIME1: u64 = 0x9E37_79B1_85EB_CA87;
+    const PRIME2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const PRIME3: u64 = 0x1656_67B1_9E37_79F9;
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325 ^ (bytes.len() as u64).wrapping_mul(PRIME1);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        h ^= word.wrapping_mul(PRIME2);
+        h = h.rotate_left(27).wrapping_mul(PRIME1).wrapping_add(PRIME3);
+    }
+    for &b in chunks.remainder() {
+        h ^= u64::from(b).wrapping_mul(PRIME2);
+        h = h.rotate_left(11).wrapping_mul(PRIME1);
+    }
+    // SplitMix64 avalanche finalizer.
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    if h == PAGE_HASH_UNTRACKED { 1 } else { h }
+}
+
+/// Authoritative owner of a byte subrange within a shadowed UMA slab (`#1066`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeOwner {
+    /// Live guest CPU-coherent slab memory holds the latest bytes (default for every slab).
+    Guest,
+    /// GPU-only `S_shadow` chunks hold the latest bytes.
+    Shadow,
+}
+
+/// Classification of a half-open slab byte range `[start, end)` against [`SlabOwnershipMap`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeClassification {
+    /// Every byte in `[start, end)` is owned by [`RangeOwner::Guest`].
+    AllGuest,
+    /// Every byte in `[start, end)` is owned by [`RangeOwner::Shadow`].
+    AllShadow,
+    /// `[start, end)` contains both [`RangeOwner::Guest`] and [`RangeOwner::Shadow`] bytes.
+    Mixed,
+}
+
+/// Promotion policy when transitioning `[start, end)` to [`RangeOwner::Shadow`] (`#1066`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromoteMode {
+    /// Copy any unpromoted `Guest` gaps in-band (`guest slab -> shadow chunks`) with a
+    /// transfer-to-shader barrier before updating ownership.
+    ReadModifyWrite,
+    /// Skip pre-copy because the GPU operation will overwrite the entire promoted range
+    /// (`CopyBuffer` dst, full `ClearUAV`).
+    FullOverwrite,
+}
+
+/// One coalesced `Shadow`-owned byte interval `[start, end)` with per-4 KiB guest-RAM page hashes
+/// captured at promotion time (`#1066`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowRange {
+    /// Inclusive slab-relative byte start.
+    pub start: u64,
+    /// Exclusive slab-relative byte end (`start < end <= total_bytes`).
+    pub end: u64,
+    /// Fast 64-bit guest-RAM hashes for 4 KiB pages `[first_page .. first_page + len)`.
+    /// Entries equal to `0` (`PAGE_HASH_UNTRACKED`) indicate unreadable/untracked pages.
+    pub guest_page_hashes: Vec<u64>,
+}
+
+impl ShadowRange {
+    /// First 4 KiB slab page index overlapping `[self.start, self.end)`.
+    #[inline]
+    #[must_use]
+    pub const fn first_page(&self) -> u64 {
+        self.start / OWNERSHIP_HASH_PAGE_BYTES
+    }
+
+    /// Exclusive last 4 KiB slab page index overlapping `[self.start, self.end)`.
+    #[inline]
+    #[must_use]
+    pub const fn last_page_excl(&self) -> u64 {
+        self.end.div_ceil(OWNERSHIP_HASH_PAGE_BYTES)
+    }
+
+    /// Look up the stored 4 KiB page hash for `page_idx`, if tracked on this range.
+    #[inline]
+    #[must_use]
+    pub fn page_hash(&self, page_idx: u64) -> Option<u64> {
+        let first = self.first_page();
+        let rel = usize::try_from(page_idx.checked_sub(first)?).ok()?;
+        self.guest_page_hashes.get(rel).copied()
+    }
+
+    fn slice_hashes_for(&self, new_start: u64, new_end: u64) -> Vec<u64> {
+        let new_first = new_start / OWNERSHIP_HASH_PAGE_BYTES;
+        let new_last_excl = new_end.div_ceil(OWNERSHIP_HASH_PAGE_BYTES);
+        let page_count = usize::try_from(new_last_excl.saturating_sub(new_first))
+            .unwrap_or(usize::MAX)
+            .min(MAX_HASHED_PAGES_PER_RANGE);
+        let old_first = self.first_page();
+        let mut out = Vec::with_capacity(page_count);
+        for i in 0..page_count {
+            let page_idx = new_first + i as u64;
+            let h = page_idx
+                .checked_sub(old_first)
+                .and_then(|rel| usize::try_from(rel).ok())
+                .and_then(|idx| self.guest_page_hashes.get(idx).copied())
+                .unwrap_or(PAGE_HASH_UNTRACKED);
+            out.push(h);
+        }
+        out
+    }
+}
+
+/// Authoritative per-slab ownership map over `[0, total_bytes)` (`#1066`).
+///
+/// Maintains sorted, strictly disjoint, coalesced [`ShadowRange`] entries capped at
+/// [`MAX_OWNERSHIP_RANGES`]. Every byte not covered by `ranges` is owned by [`RangeOwner::Guest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlabOwnershipMap {
+    total_bytes: u64,
+    ranges: Vec<ShadowRange>,
+}
+
+impl SlabOwnershipMap {
+    /// Construct an ownership map covering `[0, total_bytes)` initialized to 100% `Guest`.
+    #[must_use]
+    pub fn new(total_bytes: u64) -> Self {
+        Self {
+            total_bytes,
+            ranges: Vec::new(),
+        }
+    }
+
+    /// Total slab byte length governed by this map.
+    #[inline]
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Current sorted, disjoint, coalesced `Shadow`-owned ranges.
+    #[inline]
+    #[must_use]
+    pub fn ranges(&self) -> &[ShadowRange] {
+        &self.ranges
+    }
+
+    /// Return `true` when the entire slab is currently [`RangeOwner::Guest`].
+    #[inline]
+    #[must_use]
+    pub fn is_all_guest(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// Classify `[start, end)` (clamped to `[0, total_bytes]`) as `AllGuest`, `AllShadow`, or
+    /// `Mixed`.
+    #[must_use]
+    pub fn classify(&self, start: u64, end: u64) -> RangeClassification {
+        let s = start.min(self.total_bytes);
+        let e = end.min(self.total_bytes);
+        if s >= e || self.ranges.is_empty() {
+            return RangeClassification::AllGuest;
+        }
+        let idx = self.ranges.partition_point(|r| r.end <= s);
+        let Some(first) = self.ranges.get(idx) else {
+            return RangeClassification::AllGuest;
+        };
+        if first.start >= e {
+            return RangeClassification::AllGuest;
+        }
+        if first.start <= s && first.end >= e {
+            return RangeClassification::AllShadow;
+        }
+        RangeClassification::Mixed
+    }
+
+    /// Compute the sorted, disjoint `Guest`-owned gaps `[start, end) \ shadow_ranges`.
+    #[must_use]
+    pub fn guest_gaps(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        let s = start.min(self.total_bytes);
+        let e = end.min(self.total_bytes);
+        if s >= e {
+            return Vec::new();
+        }
+        if self.ranges.is_empty() {
+            return vec![(s, e)];
+        }
+        let idx = self.ranges.partition_point(|r| r.end <= s);
+        let mut cursor = s;
+        let mut gaps = Vec::new();
+        for r in &self.ranges[idx..] {
+            if r.start >= e {
+                break;
+            }
+            if r.start > cursor {
+                gaps.push((cursor, r.start.min(e)));
+            }
+            cursor = cursor.max(r.end);
+            if cursor >= e {
+                break;
+            }
+        }
+        if cursor < e {
+            gaps.push((cursor, e));
+        }
+        gaps
+    }
+
+    /// Return sorted, disjoint sub-intervals of `[start, end)` owned by [`RangeOwner::Shadow`].
+    #[must_use]
+    pub fn overlapping_shadow_ranges(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        let s = start.min(self.total_bytes);
+        let e = end.min(self.total_bytes);
+        if s >= e || self.ranges.is_empty() {
+            return Vec::new();
+        }
+        let idx = self.ranges.partition_point(|r| r.end <= s);
+        let mut out = Vec::new();
+        for r in &self.ranges[idx..] {
+            if r.start >= e {
+                break;
+            }
+            let ov_s = r.start.max(s);
+            let ov_e = r.end.min(e);
+            if ov_s < ov_e {
+                out.push((ov_s, ov_e));
+            }
+        }
+        out
+    }
+
+    /// Partition `[start, end)` into contiguous `(sub_start, sub_end, owner)` pieces covering the
+    /// entire clamped span in ascending order.
+    #[must_use]
+    pub fn partition_range(&self, start: u64, end: u64) -> Vec<(u64, u64, RangeOwner)> {
+        let s = start.min(self.total_bytes);
+        let e = end.min(self.total_bytes);
+        if s >= e {
+            return Vec::new();
+        }
+        if self.ranges.is_empty() {
+            return vec![(s, e, RangeOwner::Guest)];
+        }
+        let idx = self.ranges.partition_point(|r| r.end <= s);
+        let mut cursor = s;
+        let mut out = Vec::new();
+        for r in &self.ranges[idx..] {
+            if r.start >= e {
+                break;
+            }
+            if r.start > cursor {
+                out.push((cursor, r.start.min(e), RangeOwner::Guest));
+            }
+            let sh_s = cursor.max(r.start);
+            let sh_e = e.min(r.end);
+            if sh_s < sh_e {
+                out.push((sh_s, sh_e, RangeOwner::Shadow));
+                cursor = sh_e;
+            }
+            if cursor >= e {
+                break;
+            }
+        }
+        if cursor < e {
+            out.push((cursor, e, RangeOwner::Guest));
+        }
+        out
+    }
+
+    /// Collect the deduplicated 4 KiB page indices overlapping `[start, end)` that are not yet
+    /// covered by a tracked non-zero hash in any existing [`ShadowRange`].
+    #[must_use]
+    pub fn pages_needing_hash(&self, start: u64, end: u64) -> Vec<u64> {
+        let s = start.min(self.total_bytes);
+        let e = end.min(self.total_bytes);
+        if s >= e {
+            return Vec::new();
+        }
+        let first_page = s / OWNERSHIP_HASH_PAGE_BYTES;
+        let last_page_excl = e.div_ceil(OWNERSHIP_HASH_PAGE_BYTES);
+        let total_pages = usize::try_from(last_page_excl.saturating_sub(first_page))
+            .unwrap_or(usize::MAX)
+            .min(MAX_HASHED_PAGES_PER_RANGE);
+        let idx = self.ranges.partition_point(|r| r.end <= s);
+        let mut out = Vec::new();
+        for i in 0..total_pages {
+            let page_idx = first_page + i as u64;
+            let page_start = page_idx * OWNERSHIP_HASH_PAGE_BYTES;
+            let page_end = page_start.saturating_add(OWNERSHIP_HASH_PAGE_BYTES);
+            let already_tracked = self.ranges[idx..]
+                .iter()
+                .take_while(|r| r.start < page_end)
+                .any(|r| {
+                    r.page_hash(page_idx)
+                        .is_some_and(|h| h != PAGE_HASH_UNTRACKED)
+                });
+            if !already_tracked {
+                out.push(page_idx);
+            }
+        }
+        out
+    }
+
+    /// Promote `[start, end)` to [`RangeOwner::Shadow`], coalescing overlapping/adjacent ranges
+    /// and preserving existing page hashes while populating newly covered 4 KiB pages via
+    /// `page_hasher`. Returns `true` iff at least one byte transitioned from `Guest -> Shadow`.
+    pub fn promote(
+        &mut self,
+        start: u64,
+        end: u64,
+        page_hasher: &mut dyn FnMut(u64) -> u64,
+    ) -> bool {
+        let s = start.min(self.total_bytes);
+        let e = end.min(self.total_bytes);
+        if s >= e {
+            return false;
+        }
+        if self.classify(s, e) == RangeClassification::AllShadow {
+            return false;
+        }
+        // First range with `r.end >= s` (adjacent `r.end == s` coalesces).
+        let idx = self.ranges.partition_point(|r| r.end < s);
+        let mut merged_start = s;
+        let mut merged_end = e;
+        let mut merge_end = idx;
+        while merge_end < self.ranges.len() && self.ranges[merge_end].start <= merged_end {
+            merged_start = merged_start.min(self.ranges[merge_end].start);
+            merged_end = merged_end.max(self.ranges[merge_end].end);
+            merge_end += 1;
+        }
+
+        let first_page = merged_start / OWNERSHIP_HASH_PAGE_BYTES;
+        let last_page_excl = merged_end.div_ceil(OWNERSHIP_HASH_PAGE_BYTES);
+        let page_count = usize::try_from(last_page_excl.saturating_sub(first_page))
+            .unwrap_or(usize::MAX)
+            .min(MAX_HASHED_PAGES_PER_RANGE);
+        let mut hashes = vec![PAGE_HASH_UNTRACKED; page_count];
+        // Preserve existing page hashes from overlapping/adjacent ranges first.
+        for existing in &self.ranges[idx..merge_end] {
+            let ex_first = existing.first_page();
+            for (rel, &h) in existing.guest_page_hashes.iter().enumerate() {
+                if h == PAGE_HASH_UNTRACKED {
+                    continue;
+                }
+                let page_idx = ex_first + rel as u64;
+                if let Some(dst_rel) = page_idx
+                    .checked_sub(first_page)
+                    .and_then(|d| usize::try_from(d).ok())
+                    && dst_rel < hashes.len()
+                {
+                    hashes[dst_rel] = h;
+                }
+            }
+        }
+        // Populate hashes for newly promoted pages.
+        for (rel, slot) in hashes.iter_mut().enumerate() {
+            if *slot == PAGE_HASH_UNTRACKED {
+                let page_idx = first_page + rel as u64;
+                *slot = page_hasher(page_idx);
+            }
+        }
+        self.ranges.splice(
+            idx..merge_end,
+            std::iter::once(ShadowRange {
+                start: merged_start,
+                end: merged_end,
+                guest_page_hashes: hashes,
+            }),
+        );
+
+        // Enforce `MAX_OWNERSHIP_RANGES` by merging the closest adjacent pair.
+        while self.ranges.len() > MAX_OWNERSHIP_RANGES {
+            let mut best_i = 0usize;
+            let mut best_gap = u64::MAX;
+            for i in 0..(self.ranges.len() - 1) {
+                let gap = self.ranges[i + 1].start.saturating_sub(self.ranges[i].end);
+                if gap < best_gap {
+                    best_gap = gap;
+                    best_i = i;
+                }
+            }
+            let right = self.ranges.remove(best_i + 1);
+            let left = &mut self.ranges[best_i];
+            let new_start = left.start;
+            let new_end = right.end;
+            let new_first = new_start / OWNERSHIP_HASH_PAGE_BYTES;
+            let new_last_excl = new_end.div_ceil(OWNERSHIP_HASH_PAGE_BYTES);
+            let new_count = usize::try_from(new_last_excl.saturating_sub(new_first))
+                .unwrap_or(usize::MAX)
+                .min(MAX_HASHED_PAGES_PER_RANGE);
+            let mut merged_hashes = vec![PAGE_HASH_UNTRACKED; new_count];
+            for (rel, &h) in left.guest_page_hashes.iter().enumerate() {
+                if rel < merged_hashes.len() {
+                    merged_hashes[rel] = h;
+                }
+            }
+            let r_first = right.first_page();
+            for (rel, &h) in right.guest_page_hashes.iter().enumerate() {
+                if h == PAGE_HASH_UNTRACKED {
+                    continue;
+                }
+                let page_idx = r_first + rel as u64;
+                if let Some(dst_rel) = page_idx
+                    .checked_sub(new_first)
+                    .and_then(|d| usize::try_from(d).ok())
+                    && dst_rel < merged_hashes.len()
+                {
+                    merged_hashes[dst_rel] = h;
+                }
+            }
+            for (rel, slot) in merged_hashes.iter_mut().enumerate() {
+                if *slot == PAGE_HASH_UNTRACKED {
+                    *slot = page_hasher(new_first + rel as u64);
+                }
+            }
+            left.end = new_end;
+            left.guest_page_hashes = merged_hashes;
+        }
+        true
+    }
+
+    /// Subtract `[start, end)` from `Shadow` ownership (transitioning overlapping bytes back to
+    /// [`RangeOwner::Guest`]), trimming or splitting ranges and their `guest_page_hashes`.
+    ///
+    /// When `boundary_hasher` is provided and an invalidated span trims mid-page, refreshes the
+    /// surviving boundary page's hash so subsequent coherent polls do not spuriously invalidate the
+    /// surviving neighbor. Returns `true` iff at least one byte transitioned from `Shadow -> Guest`.
+    pub fn invalidate(
+        &mut self,
+        start: u64,
+        end: u64,
+        mut boundary_hasher: Option<&mut dyn FnMut(u64) -> u64>,
+    ) -> bool {
+        let s = start.min(self.total_bytes);
+        let e = end.min(self.total_bytes);
+        if s >= e || self.ranges.is_empty() {
+            return false;
+        }
+        let idx = self.ranges.partition_point(|r| r.end <= s);
+        if idx >= self.ranges.len() || self.ranges[idx].start >= e {
+            return false;
+        }
+        let mut scan_end = idx;
+        while scan_end < self.ranges.len() && self.ranges[scan_end].start < e {
+            scan_end += 1;
+        }
+        let mut replacements: Vec<ShadowRange> = Vec::with_capacity(2);
+        for old in &self.ranges[idx..scan_end] {
+            if old.start < s {
+                let left_end = s;
+                let mut left_hashes = old.slice_hashes_for(old.start, left_end);
+                if !left_end.is_multiple_of(OWNERSHIP_HASH_PAGE_BYTES)
+                    && let Some(hasher) = boundary_hasher.as_deref_mut()
+                {
+                    let boundary_page = left_end / OWNERSHIP_HASH_PAGE_BYTES;
+                    let left_first = old.start / OWNERSHIP_HASH_PAGE_BYTES;
+                    if let Some(rel) = boundary_page
+                        .checked_sub(left_first)
+                        .and_then(|d| usize::try_from(d).ok())
+                        && rel < left_hashes.len()
+                    {
+                        left_hashes[rel] = hasher(boundary_page);
+                    }
+                }
+                replacements.push(ShadowRange {
+                    start: old.start,
+                    end: left_end,
+                    guest_page_hashes: left_hashes,
+                });
+            }
+            if old.end > e {
+                let right_start = e;
+                let mut right_hashes = old.slice_hashes_for(right_start, old.end);
+                if !right_start.is_multiple_of(OWNERSHIP_HASH_PAGE_BYTES)
+                    && let Some(hasher) = boundary_hasher.as_deref_mut()
+                {
+                    let boundary_page = right_start / OWNERSHIP_HASH_PAGE_BYTES;
+                    if !right_hashes.is_empty() {
+                        right_hashes[0] = hasher(boundary_page);
+                    }
+                }
+                replacements.push(ShadowRange {
+                    start: right_start,
+                    end: old.end,
+                    guest_page_hashes: right_hashes,
+                });
+            }
+        }
+        self.ranges.splice(idx..scan_end, replacements);
+        true
+    }
+
+    /// Snapshot `(page_idx, stored_hash)` for every tracked 4 KiB page across active `Shadow`
+    /// ranges so callers can re-hash guest RAM strictly outside the ownership lock.
+    #[must_use]
+    pub fn snapshot_tracked_pages(&self) -> Vec<(u64, u64)> {
+        let mut pages = Vec::new();
+        for r in &self.ranges {
+            let first = r.first_page();
+            for (rel, &h) in r.guest_page_hashes.iter().enumerate() {
+                if h != PAGE_HASH_UNTRACKED {
+                    let page_idx = first + rel as u64;
+                    if pages.last().is_none_or(|&(prev, _)| prev != page_idx) {
+                        pages.push((page_idx, h));
+                    }
+                }
+            }
+        }
+        pages
+    }
+
+    /// Invalidate every 4 KiB page in `modified_pages` (`(page_idx, expected_old_hash)`) whose
+    /// stored hash still matches `expected_old_hash`, returning the number of invalidated pages.
+    pub fn apply_modified_pages(&mut self, modified_pages: &[(u64, u64)]) -> u64 {
+        if modified_pages.is_empty() || self.ranges.is_empty() {
+            return 0;
+        }
+        let mut invalidated_pages = 0u64;
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for &(page_idx, expected_old) in modified_pages {
+            let page_start = page_idx.saturating_mul(OWNERSHIP_HASH_PAGE_BYTES);
+            let page_end = page_start
+                .saturating_add(OWNERSHIP_HASH_PAGE_BYTES)
+                .min(self.total_bytes);
+            if page_start >= page_end {
+                continue;
+            }
+            // Confirm at least one range still holds `expected_old` for `page_idx`.
+            let idx = self.ranges.partition_point(|r| r.end <= page_start);
+            let still_matches = self.ranges[idx..]
+                .iter()
+                .take_while(|r| r.start < page_end)
+                .any(|r| r.page_hash(page_idx) == Some(expected_old));
+            if !still_matches {
+                continue;
+            }
+            invalidated_pages = invalidated_pages.saturating_add(1);
+            if let Some(last) = spans.last_mut()
+                && last.1 == page_start
+            {
+                last.1 = page_end;
+            } else {
+                spans.push((page_start, page_end));
+            }
+        }
+        for (s, e) in spans {
+            let _ = self.invalidate(s, e, None);
+        }
+        invalidated_pages
+    }
+
+    /// Convenience synchronous page-hash reconciliation for pure unit tests and single-lock use.
+    pub fn reconcile_page_hashes(&mut self, page_hasher: &mut dyn FnMut(u64) -> u64) -> u64 {
+        let tracked = self.snapshot_tracked_pages();
+        let mut modified = Vec::new();
+        for (page_idx, old_hash) in tracked {
+            let cur_hash = page_hasher(page_idx);
+            if cur_hash != PAGE_HASH_UNTRACKED && cur_hash != old_hash {
+                modified.push((page_idx, old_hash));
+            }
+        }
+        self.apply_modified_pages(&modified)
+    }
+}
 
 /// Hard cap on recent RT compute dispatches and shadow-redirected copy plans retained for
 /// one-shot `DeviceLost` diagnostics (`#1064`).
@@ -219,15 +798,9 @@ pub struct ShadowArenaEntry {
     pub chunks: Vec<ShadowChunk>,
     /// Total shadowed byte length (`sum(chunk.size)`).
     pub total_bytes: u64,
-    /// Sorted, disjoint, non-adjacent half-open slab-offset byte intervals `[start, end)` known to
-    /// have been written on the GPU shadow (`#1060`). Automatically starts empty on creation or
-    /// refresh so copy `src` redirection never reads stale creation-time zeros for CPU-written
-    /// suballocations sharing a coarse shadowed UMA slab.
-    written_intervals: Mutex<Vec<(u64, u64)>>,
-    /// Sorted, deduplicated slab-offset base anchors where unclamped GPU writes started (`#1062`).
-    /// Capped at [`MAX_WRITTEN_ANCHORS`]; cleared automatically when this entry is refreshed or
-    /// evicted.
-    written_anchors: Mutex<Vec<u64>>,
+    /// Authoritative range-level CPU/GPU ownership map over `[0, total_bytes)` (`#1066`).
+    /// Starts 100% [`RangeOwner::Guest`] (empty `shadow_ranges`) on lazy creation or refresh.
+    ownership: Mutex<SlabOwnershipMap>,
 }
 
 /// Error returned when resolving a root descriptor against [`ShadowArenaOwner`].
@@ -268,6 +841,31 @@ impl ShadowArenaEntry {
         Ok((bda, size, chunk.buffer_id))
     }
 
+    /// Resolve a slab-relative `(offset, size)` range to `(chunk_buffer_id, offset_in_chunk, shadow_bda)`.
+    ///
+    /// Fails closed with [`ShadowResolveError::CrossesChunkBoundary`] when `[offset, offset + size)`
+    /// spans more than one shadow chunk.
+    pub fn resolve_chunk_range(
+        &self,
+        offset: u64,
+        size: u64,
+    ) -> Result<(BufferId, u64, u64), ShadowResolveError> {
+        let Some(chunk) = self.chunks.iter().find(|c| {
+            offset >= c.offset && c.offset.checked_add(c.size).is_some_and(|end| offset < end)
+        }) else {
+            return Err(ShadowResolveError::InvalidOffset);
+        };
+        let off_in_chunk = offset - chunk.offset;
+        let chunk_rem = chunk.size - off_in_chunk;
+        if size > chunk_rem {
+            return Err(ShadowResolveError::CrossesChunkBoundary);
+        }
+        let Some(bda) = chunk.shadow_bda.checked_add(off_in_chunk) else {
+            return Err(ShadowResolveError::InvalidOffset);
+        };
+        Ok((chunk.buffer_id, off_in_chunk, bda))
+    }
+
     /// Resolve a slab host BDA `(orig_host_addr, size)` to `(shadow_bda, size, chunk_buffer_id)`.
     pub fn resolve_host_addr(
         &self,
@@ -280,144 +878,109 @@ impl ShadowArenaEntry {
         self.resolve_range(offset, size)
     }
 
-    /// Export a VA-table override descriptor for this shadowed slab.
+    /// Compute the remaining bytes inside the shadow chunk containing `offset`, or `0` if out of
+    /// range.
+    #[must_use]
+    pub fn chunk_remaining(&self, offset: u64) -> u64 {
+        let Some(chunk) = self.chunks.iter().find(|c| {
+            offset >= c.offset && c.offset.checked_add(c.size).is_some_and(|end| offset < end)
+        }) else {
+            return 0;
+        };
+        chunk.size.saturating_sub(offset - chunk.offset)
+    }
+
+    /// Export a range-partitioned VA-table override descriptor for this shadowed slab (`#1066`).
     #[must_use]
     pub fn to_va_override(&self) -> ShadowVaOverride {
+        let shadow_ranges = {
+            let map = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+            map.ranges().iter().map(|r| (r.start, r.end)).collect()
+        };
         ShadowVaOverride {
             guest_base: self.guest_base,
             slab_size: self.slab_size,
             slab_generation: self.slab_generation,
+            slab_host_bda: self.slab_host_bda,
             chunks: self
                 .chunks
                 .iter()
                 .map(|c| (c.offset, c.size, c.shadow_bda))
                 .collect(),
+            shadow_ranges,
         }
     }
 
-    /// Record `[slab_offset, slab_offset + len)` (clamped to `[0, self.total_bytes]`) as
-    /// GPU-written in sorted, coalesced half-open interval form (`#1060`).
-    pub fn record_written_range(&self, slab_offset: u64, len: u64) {
-        if len == 0 || self.total_bytes == 0 {
-            return;
-        }
-        let start = slab_offset.min(self.total_bytes);
-        let end = slab_offset.saturating_add(len).min(self.total_bytes);
-        if start >= end {
-            return;
-        }
-        let mut intervals = self
-            .written_intervals
+    /// Classify `[start, end)` against this slab's [`SlabOwnershipMap`].
+    #[must_use]
+    pub fn classify_range(&self, start: u64, end: u64) -> RangeClassification {
+        self.ownership
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        // First interval whose `e >= start` (adjacent intervals `e == start` coalesce).
-        let idx = intervals.partition_point(|&(_, e)| e < start);
-        let mut merged_start = start;
-        let mut merged_end = end;
-        let mut merge_end = idx;
-        while merge_end < intervals.len() && intervals[merge_end].0 <= merged_end {
-            merged_start = merged_start.min(intervals[merge_end].0);
-            merged_end = merged_end.max(intervals[merge_end].1);
-            merge_end += 1;
-        }
-        intervals.splice(idx..merge_end, std::iter::once((merged_start, merged_end)));
-        while intervals.len() > MAX_WRITTEN_INTERVALS {
-            let mut best_i = 0usize;
-            let mut best_gap = u64::MAX;
-            for i in 0..(intervals.len() - 1) {
-                let gap = intervals[i + 1].0.saturating_sub(intervals[i].1);
-                if gap < best_gap {
-                    best_gap = gap;
-                    best_i = i;
-                }
-            }
-            intervals[best_i].1 = intervals[best_i + 1].1;
-            intervals.remove(best_i + 1);
-        }
+            .unwrap_or_else(|p| p.into_inner())
+            .classify(start, end)
     }
 
-    /// Return the sorted, disjoint sub-intervals of `[start, end)` that overlap recorded
-    /// GPU-written intervals on this shadow entry (`#1060`).
+    /// Return the sorted, disjoint `Guest`-owned gaps in `[start, end)`.
+    #[must_use]
+    pub fn guest_gaps(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .guest_gaps(start, end)
+    }
+
+    /// Return the sorted, disjoint sub-intervals of `[start, end)` owned by `Shadow`.
+    #[must_use]
+    pub fn overlapping_shadow_ranges(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .overlapping_shadow_ranges(start, end)
+    }
+
+    /// Compatibility helper returning [`Self::overlapping_shadow_ranges`].
     #[must_use]
     pub fn overlapping_written_intervals(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
-        if start >= end {
-            return Vec::new();
-        }
-        let intervals = self
-            .written_intervals
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if intervals.is_empty() {
-            return Vec::new();
-        }
-        let idx = intervals.partition_point(|&(_, e)| e <= start);
-        let mut out = Vec::new();
-        for &(s, e) in &intervals[idx..] {
-            if s >= end {
-                break;
-            }
-            let ov_start = s.max(start);
-            let ov_end = e.min(end);
-            if ov_start < ov_end {
-                out.push((ov_start, ov_end));
-            }
-        }
-        out
+        self.overlapping_shadow_ranges(start, end)
     }
 
-    /// Record `slab_offset` as a GPU-written base anchor on this shadow entry (`#1062`).
-    ///
-    /// Ignores offsets `>= self.total_bytes`. Keeps the list sorted, deduplicated, and bounded by
-    /// [`MAX_WRITTEN_ANCHORS`] (dropping new distinct anchors once full).
-    pub fn record_written_anchor(&self, slab_offset: u64) {
-        if slab_offset >= self.total_bytes {
-            return;
+    /// Record `[slab_offset, slab_offset + len)` as `Shadow`-owned without emitting a GPU copy
+    /// (metadata-only promotion used by full-overwrite paths and unit tests).
+    pub fn record_written_range(&self, slab_offset: u64, len: u64) -> bool {
+        if len == 0 || self.total_bytes == 0 {
+            return false;
         }
-        let mut anchors = self
-            .written_anchors
+        let end = slab_offset.saturating_add(len);
+        self.ownership
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if let Err(pos) = anchors.binary_search(&slab_offset)
-            && anchors.len() < MAX_WRITTEN_ANCHORS
-        {
-            anchors.insert(pos, slab_offset);
-        }
+            .unwrap_or_else(|p| p.into_inner())
+            .promote(slab_offset, end, &mut |_| PAGE_HASH_UNTRACKED)
     }
 
-    /// Return `true` iff `slab_offset` is recorded as an exact GPU-written base anchor (`#1064`).
+    /// Snapshot all currently `Shadow`-owned intervals `(start, end)` on this shadow entry.
     #[must_use]
-    pub fn has_written_anchor(&self, slab_offset: u64) -> bool {
-        let anchors = self
-            .written_anchors
+    pub fn shadow_ranges_snapshot(&self) -> Vec<(u64, u64)> {
+        self.ownership
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        anchors.binary_search(&slab_offset).is_ok()
+            .unwrap_or_else(|p| p.into_inner())
+            .ranges()
+            .iter()
+            .map(|r| (r.start, r.end))
+            .collect()
     }
 
-    /// Snapshot all currently recorded GPU-written intervals on this shadow entry.
+    /// Compatibility test snapshot returning [`Self::shadow_ranges_snapshot`].
     #[cfg(test)]
     #[must_use]
     pub fn written_intervals_snapshot(&self) -> Vec<(u64, u64)> {
-        self.written_intervals
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-    }
-
-    /// Snapshot all currently recorded GPU-written base anchors on this shadow entry.
-    #[cfg(test)]
-    #[must_use]
-    pub fn written_anchors_snapshot(&self) -> Vec<u64> {
-        self.written_anchors
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.shadow_ranges_snapshot()
     }
 }
 
 /// Immutable per-slab override passed into `build_va_table_snapshot_with_overrides` so every
-/// VA-translated reader (including software BVH traversal) resolves guest VAs inside a shadowed
-/// slab to its GPU-only shadow BDA(s).
+/// VA-translated reader/writer (including software BVH traversal) resolves `Owner::Guest` ranges
+/// to live guest slab BDA (`VA_ENTRY_FLAG_WRITE_PROTECTED`) and `Owner::Shadow` ranges to writable
+/// GPU-only shadow chunk BDA(s) (`#1066`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowVaOverride {
     /// Expected `RawBackingEntry::base`.
@@ -426,8 +989,13 @@ pub struct ShadowVaOverride {
     pub slab_size: u64,
     /// Expected `RawBackingEntry::seq`.
     pub slab_generation: u64,
+    /// Verified non-zero host BDA of the underlying live guest slab buffer.
+    pub slab_host_bda: u64,
     /// Ordered shadow chunk tuples `(slab_offset, chunk_size, shadow_bda)`.
     pub chunks: Vec<(u64, u64, u64)>,
+    /// Sorted, disjoint, coalesced slab-relative half-open `Shadow`-owned byte intervals
+    /// `(start, end)`. Every byte outside `shadow_ranges` is `Owner::Guest`.
+    pub shadow_ranges: Vec<(u64, u64)>,
 }
 
 /// Bounded record of an admitted mutating shadow root-descriptor subrange exposed for `#1016`'s
@@ -681,20 +1249,60 @@ struct SlabInFlight {
     cv: Condvar,
 }
 
+/// Snapshot of internal `#1066` range-ownership telemetry counters on [`ShadowArenaOwner`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShadowOwnershipTelemetry {
+    /// Total range promotions (`Guest -> Shadow`) that changed ownership.
+    pub promotions: u64,
+    /// Total in-band `ReadModifyWrite` gap copy spans emitted (`guest slab -> shadow chunks`).
+    pub gap_copies: u64,
+    /// Total explicit API CPU-write invalidations (`Shadow -> Guest`) that changed ownership.
+    pub cpu_invalidations: u64,
+    /// Total 4 KiB pages invalidated via coherent zero-copy guest-RAM hash reconciliation.
+    pub coherent_page_invalidations: u64,
+}
+
+/// Result of resolving a GPU buffer read against [`ShadowArenaOwner`] (`#1066`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedShadowBuffer {
+    /// Host `BufferId` to read from (live guest slab or GPU-only shadow chunk).
+    pub buffer_id: BufferId,
+    /// Byte offset inside `buffer_id`.
+    pub offset: u64,
+    /// Host `VkDeviceAddress` at `(buffer_id, offset)`.
+    pub bda: u64,
+    /// `true` when routed to a GPU-only shadow chunk; `false` when routed to live guest slab.
+    pub is_shadow: bool,
+}
+
 struct ShadowArenaCore {
     host: Arc<dyn HostGpu>,
     buffer_addrs: Arc<BufferAddressRegistry>,
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
     device_timeline: OnceLock<Arc<DeviceTimeline>>,
-    /// Monotonic generation bumped on every shadow creation, replacement, eviction, or teardown.
+    virtual_allocation_query: OnceLock<VirtualAllocationQueryCallback>,
+    memory_pinner: OnceLock<Arc<dyn GuestMemoryPinner>>,
+    /// Monotonic generation bumped on every shadow creation, replacement, eviction, promotion,
+    /// invalidation, or teardown.
     generation: AtomicU64,
     /// Monotonic unique ID assigned to each newly created/refreshed [`ShadowArenaEntry`].
     next_entry_id: AtomicU64,
-    /// Bounded wait timeout (in nanoseconds) for immediate one-way shadow initial-fill copies.
+    /// Retained timeout setting (kept for API compatibility; lazy allocation does not wait).
     initial_fill_timeout_ns: AtomicU64,
+    /// Monotonic epoch bumped on submission, fence completion, explicit unmap, or promotion so
+    /// [`ShadowArenaOwner::reconcile_coherent_cpu_writes`] deduplicates redundant back-to-back
+    /// dispatch polls within the same CPU epoch.
+    reconcile_epoch: AtomicU64,
+    /// Last `reconcile_epoch` reconciled by [`ShadowArenaOwner::reconcile_coherent_cpu_writes`].
+    last_reconciled_epoch: AtomicU64,
+    /// Diagnostic telemetry counters (never alter `summary.json` schema).
+    promotions: AtomicU64,
+    gap_copies: AtomicU64,
+    cpu_invalidations: AtomicU64,
+    coherent_page_invalidations: AtomicU64,
     query: Arc<ShadowArenaQueryState>,
     /// Per-slab single-flight map coordinating concurrent creations of the same `slab_id` without
-    /// serializing distinct slabs or holding locks across GPU allocations / fence waits.
+    /// serializing distinct slabs or holding locks across GPU allocations.
     in_flight: Mutex<HashMap<BufferId, Arc<SlabInFlight>>>,
 }
 
@@ -825,10 +1433,53 @@ impl ShadowArenaCore {
         }
     }
 
+    /// Safely hash one 4 KiB guest-RAM page at `guest_base + page_idx * 4096` strictly outside all
+    /// arena locks. Returns [`PAGE_HASH_UNTRACKED`] (`0`) when no `virtual_allocation_query` is
+    /// wired or the page is uncommitted/unreadable/unpinnable (never dereferencing unmapped or
+    /// `MEM_RESERVE` pages).
+    fn hash_guest_page(&self, guest_base: u64, page_idx: u64) -> u64 {
+        let Some(query) = self.virtual_allocation_query.get() else {
+            return PAGE_HASH_UNTRACKED;
+        };
+        let Some(page_off) = page_idx.checked_mul(OWNERSHIP_HASH_PAGE_BYTES) else {
+            return PAGE_HASH_UNTRACKED;
+        };
+        let Some(page_va) = guest_base.checked_add(page_off) else {
+            return PAGE_HASH_UNTRACKED;
+        };
+        let Ok(page_ptr) = usize::try_from(page_va) else {
+            return PAGE_HASH_UNTRACKED;
+        };
+        if page_ptr == 0
+            || !is_committed_readable_guest_range(query, page_va, OWNERSHIP_HASH_PAGE_BYTES)
+        {
+            return PAGE_HASH_UNTRACKED;
+        }
+        let _pin = if let Some(pinner) = self.memory_pinner.get() {
+            let Some(pin) = pinner.pin_readable(page_ptr, OWNERSHIP_HASH_PAGE_BYTES as usize)
+            else {
+                return PAGE_HASH_UNTRACKED;
+            };
+            if !is_committed_readable_guest_range(query, page_va, OWNERSHIP_HASH_PAGE_BYTES) {
+                return PAGE_HASH_UNTRACKED;
+            }
+            Some(pin)
+        } else {
+            None
+        };
+        // SAFETY: `is_committed_readable_guest_range` (re-verified under `_pin` when a
+        // `GuestMemoryPinner` is wired) confirmed `[page_va .. page_va + 4096)` is committed and
+        // CPU-readable for the duration of this scope.
+        let slice = unsafe {
+            std::slice::from_raw_parts(page_ptr as *const u8, OWNERSHIP_HASH_PAGE_BYTES as usize)
+        };
+        hash_page_bytes(slice)
+    }
+
     fn build_and_publish_shadow(
         &self,
         slab_id: BufferId,
-        timeout: Duration,
+        _timeout: Duration,
     ) -> GpuResult<ShadowArenaEnsureOutcome> {
         // Re-check fast path under `state -> buffer_addrs` before allocating GPU buffers.
         let raw = {
@@ -856,17 +1507,20 @@ impl ShadowArenaCore {
             raw
         };
 
-        // Pin a recording epoch (when wired) across GPU queries, copy submission, and fence wait
-        // so concurrent `UmaAutoImporter::evict_overlapping_slabs` cannot synchronously destroy
-        // `slab_id` while the immediate copy is reading from it.
+        // Pin a recording epoch (when wired) across host queries so concurrent eviction cannot
+        // destroy `slab_id` while we inspect its BDA and size.
         let epoch_pin = CopyEpochPinGuard::pin(self.device_timeline.get().map(Arc::as_ref));
 
-        // Allocate and execute the immediate one-way initial fill strictly outside ALL locks.
+        // Allocate lazy GPU-only shadow chunks strictly outside ALL locks (`#1066`).
+        // Ownership starts 100% `RangeOwner::Guest` (empty `shadow_ranges`) with ZERO synchronous
+        // initial-fill copy submission and ZERO fence wait.
         let slab_host_bda = self.host.buffer_address(slab_id)?;
         if slab_host_bda == 0 {
             return Err(GpuError::Unsupported("shadow slab missing BDA"));
         }
         let host_slab_size = self.host.buffer_desc(slab_id)?.size;
+        drop(epoch_pin);
+
         let eff_size = raw.size.min(host_slab_size);
         if eff_size == 0 {
             return Err(GpuError::InvalidArgument("shadow slab has zero host size"));
@@ -882,7 +1536,9 @@ impl ShadowArenaCore {
             constant: true,
             copy_source: true,
             copy_dest: true,
-            ..BufferUsage::NONE
+            vertex: true,
+            index: true,
+            indirect: true,
         };
 
         let mut chunks: Vec<ShadowChunk> = Vec::new();
@@ -925,95 +1581,6 @@ impl ShadowArenaCore {
             offset += chunk_len;
         }
 
-        // Record and immediately submit the one-way initial fill (`guest slab -> shadow chunks`)
-        // on a dedicated `CommandListKind::Copy` command list with a bounded fence wait BEFORE
-        // publishing `new_entry` into `state.entries`.
-        let cmd = match self.host.create_command_list(CommandListKind::Copy) {
-            Ok(c) => c,
-            Err(err) => {
-                for c in chunks {
-                    self.host.destroy_buffer(c.buffer_id);
-                }
-                return Err(err);
-            }
-        };
-        let fence = match self.host.create_fence(0) {
-            Ok(f) => f,
-            Err(err) => {
-                self.host.destroy_command_list(cmd);
-                for c in chunks {
-                    self.host.destroy_buffer(c.buffer_id);
-                }
-                return Err(err);
-            }
-        };
-
-        let record_res = (|| -> GpuResult<()> {
-            self.host.begin_command_list(cmd)?;
-            for chunk in &chunks {
-                let copy = BufferCopy::new(
-                    BufferRange::new(slab_id, chunk.offset, chunk.size),
-                    chunk.buffer_id,
-                    0,
-                );
-                self.host.copy_buffer(cmd, &copy)?;
-            }
-            self.host.end_command_list(cmd)?;
-            Ok(())
-        })();
-        if let Err(err) = record_res {
-            self.host.destroy_fence(fence);
-            self.host.destroy_command_list(cmd);
-            drop(epoch_pin);
-            for c in chunks {
-                self.deferred_buffer_reaper
-                    .retire_buffer(&*self.host, c.buffer_id, c.size);
-            }
-            return Err(err);
-        }
-
-        let fill_start = Instant::now();
-        let cmds = [cmd];
-        let submit_desc = SubmitDesc::new(&cmds).signalling(fence, 1);
-        if let Err(err) = self.host.submit(&submit_desc) {
-            let quiesced = self.host.wait_idle().is_ok();
-            if quiesced {
-                self.host.destroy_fence(fence);
-                self.host.destroy_command_list(cmd);
-            } else {
-                self.deferred_buffer_reaper.mark_quiesce_failed();
-            }
-            drop(epoch_pin);
-            for c in chunks {
-                self.deferred_buffer_reaper
-                    .retire_buffer(&*self.host, c.buffer_id, c.size);
-            }
-            return Err(err);
-        }
-
-        let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
-        if let Err(err) = self.host.wait_fence(fence, 1, Some(timeout_ns)) {
-            let quiesced = self.host.wait_idle().is_ok();
-            if quiesced {
-                self.host.destroy_fence(fence);
-                self.host.destroy_command_list(cmd);
-            } else {
-                self.deferred_buffer_reaper.mark_quiesce_failed();
-            }
-            drop(epoch_pin);
-            for c in chunks {
-                self.deferred_buffer_reaper
-                    .retire_buffer(&*self.host, c.buffer_id, c.size);
-            }
-            return Err(err);
-        }
-
-        let elapsed_us = u64::try_from(fill_start.elapsed().as_micros()).unwrap_or(u64::MAX);
-        crate::trace::record_diag_shadow_initial_fill(elapsed_us);
-        self.host.destroy_fence(fence);
-        self.host.destroy_command_list(cmd);
-        drop(epoch_pin);
-
         let entry_id = self.next_entry_id.fetch_add(1, Ordering::Relaxed);
         let new_entry = Arc::new(ShadowArenaEntry {
             entry_id,
@@ -1024,8 +1591,7 @@ impl ShadowArenaCore {
             slab_host_bda,
             chunks,
             total_bytes: eff_size,
-            written_intervals: Mutex::new(Vec::new()),
-            written_anchors: Mutex::new(Vec::new()),
+            ownership: Mutex::new(SlabOwnershipMap::new(eff_size)),
         });
 
         let mut to_retire: Vec<(BufferId, u64)> = Vec::new();
@@ -1222,7 +1788,17 @@ pub(crate) fn emit_shadow_aware_buffer_copy(
         });
     }
     if plan.dst_shadowed && copy.src.size > 0 {
-        sa.record_gpu_written_range(copy.dst_buffer, copy.dst_offset, copy.src.size);
+        // Destination copy overwrites `[dst_offset, dst_offset + size)` completely: promote via
+        // `FullOverwrite` (skipping redundant pre-copy) and snapshot 4 KiB guest page hashes.
+        let _ = sa.promote_range_to_shadow(
+            host,
+            cmd,
+            cmd_kind,
+            copy.dst_buffer,
+            copy.dst_offset,
+            copy.src.size,
+            PromoteMode::FullOverwrite,
+        )?;
         if host.features().global_barriers {
             let gb = crate::enhanced_barriers::adapt_global_barrier_for_kind(
                 GlobalBarrier::new(
@@ -1260,7 +1836,226 @@ pub(crate) fn emit_shadow_aware_buffer_copy(
     Ok(())
 }
 
-/// Device-scoped owner for retained GPU-only shadow arenas (`#1015`, `#1046`).
+/// Reconcile sparse buffer-view descriptor slots on `heap` against live [`ShadowArenaOwner`]
+/// ownership (`#1066`).
+///
+/// - Skips `is_rtas` views unconditionally (raw guest VA stays untouched for `F_va`).
+/// - Promotes `is_uav` buffer views on shadowed slabs via [`PromoteMode::ReadModifyWrite`] and
+///   points them at `S_shadow`.
+/// - Routes read-only CBV/SRV buffer views on shadowed slabs by [`RangeClassification`]:
+///   `AllGuest` -> live guest host BDA; `AllShadow` -> `S_shadow`; `Mixed` -> promote remaining
+///   `Guest` gaps in-band (`ReadModifyWrite`) and point at `S_shadow`.
+/// - Reverts any previously redirected slot whose slab was evicted back to `guest_host_bda`.
+/// - Never holds `heap.slots` or `heap.buffer_view_meta` locks across `promote_range_to_shadow`
+///   or host copy/barrier calls.
+pub(crate) fn reconcile_heap_buffer_views_for_shadow(
+    host: &dyn HostGpu,
+    cmd: CommandListId,
+    cmd_kind: CommandListKind,
+    heap: &crate::heap::HeapEntry,
+    shadow_arena: &ShadowArenaOwner,
+) -> GpuResult<()> {
+    if heap.desc.ty != crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+        return Ok(());
+    }
+    let Some(host_heap) = heap.host_heap_id() else {
+        return Ok(());
+    };
+    let shadow_gen = shadow_arena.generation();
+    if shadow_gen != 0 && heap.last_reconciled_shadow_gen.load(Ordering::Acquire) == shadow_gen {
+        return Ok(());
+    }
+    let mut snapshot: Vec<(u32, crate::heap::BufferViewMeta)> = {
+        let map = heap
+            .buffer_view_meta
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        if map.is_empty() {
+            heap.last_reconciled_shadow_gen
+                .store(shadow_gen, Ordering::Release);
+            return Ok(());
+        }
+        map.iter().map(|(&slot, &meta)| (slot, meta)).collect()
+    };
+    // Deterministic slot order: promote UAV slots first so overlapping SRV/CBV slots on the same
+    // heap always observe post-UAV-promotion ownership regardless of HashMap iteration order.
+    snapshot.sort_unstable_by_key(|(slot, _)| *slot);
+    for &(_, meta) in &snapshot {
+        if meta.is_rtas || meta.size == 0 || !meta.is_uav {
+            continue;
+        }
+        if let Some(slab_id) = meta.slab_id
+            && let Some(entry) = shadow_arena.get(slab_id)
+            && entry.resolve_range(meta.slab_offset, meta.size).is_ok()
+        {
+            let _ = shadow_arena.promote_range_to_shadow(
+                host,
+                cmd,
+                cmd_kind,
+                slab_id,
+                meta.slab_offset,
+                meta.size,
+                PromoteMode::ReadModifyWrite,
+            )?;
+        }
+    }
+
+    let mut updates: Vec<(
+        u32,
+        crate::heap::BufferViewMeta,
+        gantry_host_api::descriptor::BufferView,
+        bool,
+    )> = Vec::new();
+    for (slot, meta) in snapshot {
+        if meta.is_rtas || meta.size == 0 {
+            continue;
+        }
+        let Some(slab_id) = meta.slab_id else {
+            continue;
+        };
+        let desired: Option<(u64, bool)> = match shadow_arena.get(slab_id) {
+            None => meta
+                .currently_shadow
+                .then_some((meta.guest_host_bda, false)),
+            Some(entry) => {
+                if meta.is_uav {
+                    if let Ok((shadow_bda, _, _)) = entry.resolve_range(meta.slab_offset, meta.size)
+                    {
+                        let _ = shadow_arena.promote_range_to_shadow(
+                            host,
+                            cmd,
+                            cmd_kind,
+                            slab_id,
+                            meta.slab_offset,
+                            meta.size,
+                            PromoteMode::ReadModifyWrite,
+                        )?;
+                        Some((shadow_bda, true))
+                    } else {
+                        None
+                    }
+                } else {
+                    let end = meta.slab_offset.saturating_add(meta.size);
+                    match entry.classify_range(meta.slab_offset, end) {
+                        RangeClassification::AllGuest => Some((meta.guest_host_bda, false)),
+                        RangeClassification::AllShadow => entry
+                            .resolve_range(meta.slab_offset, meta.size)
+                            .ok()
+                            .map(|(shadow_bda, _, _)| (shadow_bda, true)),
+                        RangeClassification::Mixed => {
+                            if let Ok((shadow_bda, _, _)) =
+                                entry.resolve_range(meta.slab_offset, meta.size)
+                            {
+                                let _ = shadow_arena.promote_range_to_shadow(
+                                    host,
+                                    cmd,
+                                    cmd_kind,
+                                    slab_id,
+                                    meta.slab_offset,
+                                    meta.size,
+                                    PromoteMode::ReadModifyWrite,
+                                )?;
+                                Some((shadow_bda, true))
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if let Some((desired_bda, desired_shadow)) = desired
+            && (desired_shadow != meta.currently_shadow || desired_bda == 0)
+        {
+            if desired_bda == 0 {
+                continue;
+            }
+            let bv = gantry_host_api::descriptor::BufferView {
+                address: desired_bda,
+                size: meta.size,
+                stride: meta.stride,
+                format: meta.format,
+            };
+            updates.push((slot, meta, bv, desired_shadow));
+        }
+    }
+
+    if !updates.is_empty() {
+        let mut applied: Vec<(u32, crate::heap::BufferViewMeta, bool)> =
+            Vec::with_capacity(updates.len());
+        {
+            let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
+            for (slot, meta, bv, desired_shadow) in updates {
+                let Some(cur_slot) = slots.get_mut(slot as usize) else {
+                    continue;
+                };
+                // Only update if the slot still holds a matching buffer descriptor (never clobber
+                // a concurrently rewritten texture/sampler/different-size view).
+                let still_matching = matches!(
+                    cur_slot,
+                    crate::heap::CpuDescriptorSlot::Shader(
+                        gantry_host_api::descriptor::Descriptor::Buffer(cur_bv)
+                    ) if cur_bv.size == meta.size && cur_bv.stride == meta.stride && cur_bv.format == meta.format
+                );
+                if !still_matching {
+                    continue;
+                }
+                let desc = gantry_host_api::descriptor::Descriptor::Buffer(bv);
+                host.write_descriptors(host_heap, slot, &[desc])?;
+                host.descriptors_written(gantry_host_api::descriptor::DescriptorRange::new(
+                    host_heap, slot, 1,
+                ));
+                *cur_slot = crate::heap::CpuDescriptorSlot::Shader(desc);
+                applied.push((slot, meta, desired_shadow));
+            }
+        }
+        if !applied.is_empty() {
+            let mut map = heap
+                .buffer_view_meta
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            for (slot, snap_meta, desired_shadow) in applied {
+                if let Some(cur_meta) = map.get_mut(&slot)
+                    && cur_meta.slab_id == snap_meta.slab_id
+                    && cur_meta.slab_offset == snap_meta.slab_offset
+                    && cur_meta.size == snap_meta.size
+                    && cur_meta.is_uav == snap_meta.is_uav
+                {
+                    cur_meta.currently_shadow = desired_shadow;
+                }
+            }
+        }
+    }
+
+    heap.last_reconciled_shadow_gen
+        .store(shadow_arena.generation(), Ordering::Release);
+    Ok(())
+}
+
+/// Reconcile every unique descriptor heap referenced by `heaps` against `shadow_arena` (`#1066`).
+pub(crate) fn reconcile_heaps_for_shadow<'a>(
+    host: &dyn HostGpu,
+    cmd: CommandListId,
+    cmd_kind: CommandListKind,
+    heaps: impl IntoIterator<Item = &'a crate::heap::HeapEntry>,
+    shadow_arena: &ShadowArenaOwner,
+) -> GpuResult<()> {
+    if !shadow_arena.has_any() {
+        return Ok(());
+    }
+    let mut seen: Vec<usize> = Vec::new();
+    for heap in heaps {
+        let ptr = heap as *const crate::heap::HeapEntry as usize;
+        if seen.contains(&ptr) {
+            continue;
+        }
+        seen.push(ptr);
+        reconcile_heap_buffer_views_for_shadow(host, cmd, cmd_kind, heap, shadow_arena)?;
+    }
+    Ok(())
+}
+
+/// Device-scoped owner for retained GPU-only shadow arenas (`#1015`, `#1046`, `#1066`).
 pub struct ShadowArenaOwner {
     core: Arc<ShadowArenaCore>,
 }
@@ -1285,11 +2080,19 @@ impl ShadowArenaOwner {
             buffer_addrs: Arc::clone(&buffer_addrs),
             deferred_buffer_reaper,
             device_timeline: OnceLock::new(),
+            virtual_allocation_query: OnceLock::new(),
+            memory_pinner: OnceLock::new(),
             generation: AtomicU64::new(0),
             next_entry_id: AtomicU64::new(1),
             initial_fill_timeout_ns: AtomicU64::new(
                 u64::try_from(DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT.as_nanos()).unwrap_or(u64::MAX),
             ),
+            reconcile_epoch: AtomicU64::new(1),
+            last_reconciled_epoch: AtomicU64::new(0),
+            promotions: AtomicU64::new(0),
+            gap_copies: AtomicU64::new(0),
+            cpu_invalidations: AtomicU64::new(0),
+            coherent_page_invalidations: AtomicU64::new(0),
             query,
             in_flight: Mutex::new(HashMap::new()),
         });
@@ -1299,13 +2102,44 @@ impl ShadowArenaOwner {
         Self { core }
     }
 
-    /// Attach the owning device's [`DeviceTimeline`] so immediate initial-fill copies pin an
-    /// active recording epoch while reading from the source guest slab and BVH readbacks can pin
-    /// chunks against concurrent eviction.
+    /// Attach the owning device's [`DeviceTimeline`] so shadow queries and BVH readbacks can pin
+    /// epochs against concurrent eviction.
     #[must_use]
     pub fn with_device_timeline(self, timeline: Arc<DeviceTimeline>) -> Self {
         let _ = self.core.device_timeline.set(timeline);
         self
+    }
+
+    /// Attach guest virtual-memory query and readable page-pinning callbacks so range promotion
+    /// and coherent reconciliation can safely hash 4 KiB guest-RAM pages without ever
+    /// dereferencing unmapped or `MEM_RESERVE` memory (`#1066`).
+    #[must_use]
+    pub fn with_guest_memory_hooks(
+        self,
+        virtual_allocation_query: Option<VirtualAllocationQueryCallback>,
+        memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    ) -> Self {
+        if let Some(q) = virtual_allocation_query {
+            let _ = self.core.virtual_allocation_query.set(q);
+        }
+        if let Some(p) = memory_pinner {
+            let _ = self.core.memory_pinner.set(p);
+        }
+        self
+    }
+
+    /// Snapshot internal range-ownership telemetry counters (`#1066`).
+    #[must_use]
+    pub fn ownership_telemetry(&self) -> ShadowOwnershipTelemetry {
+        ShadowOwnershipTelemetry {
+            promotions: self.core.promotions.load(Ordering::Relaxed),
+            gap_copies: self.core.gap_copies.load(Ordering::Relaxed),
+            cpu_invalidations: self.core.cpu_invalidations.load(Ordering::Relaxed),
+            coherent_page_invalidations: self
+                .core
+                .coherent_page_invalidations
+                .load(Ordering::Relaxed),
+        }
     }
 
     /// Access the device's [`BufferAddressRegistry`] paired with this shadow arena (`#1054`).
@@ -1324,8 +2158,441 @@ impl ShadowArenaOwner {
             .filter(|&bda| bda != 0)
     }
 
-    /// Record `[slab_offset, slab_offset + len)` as GPU-written on the live shadow entry for
-    /// `slab_id` (`#1060`). No-op if `slab_id` is not currently shadowed or `len == 0`.
+    /// Advance the coherent reconciliation epoch so the next
+    /// [`Self::reconcile_coherent_cpu_writes`] call re-hashes active `Shadow` 4 KiB pages.
+    #[inline]
+    pub fn advance_reconcile_epoch(&self) {
+        if !self.has_any() {
+            return;
+        }
+        self.core.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Promote `[start, start + len)` on shadowed slab `slab_id` from `Guest` to `Shadow`
+    /// (`#1066`).
+    ///
+    /// - Under [`PromoteMode::ReadModifyWrite`], computes `guest_gaps = [start, end) \ shadow_ranges`
+    ///   and emits in-band `host.copy_buffer(guest slab -> shadow chunks)` plus a transfer-to-shader
+    ///   visibility barrier onto `cmd` strictly outside all locks.
+    /// - Under [`PromoteMode::FullOverwrite`], skips pre-copy.
+    /// - Snapshots 4 KiB guest-RAM page hashes for newly promoted pages (outside locks) and bumps
+    ///   `generation` only if ownership actually changed.
+    /// - Returns `Ok(true)` iff at least one byte transitioned `Guest -> Shadow`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_range_to_shadow(
+        &self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        cmd_kind: CommandListKind,
+        slab_id: BufferId,
+        start: u64,
+        len: u64,
+        mode: PromoteMode,
+    ) -> GpuResult<bool> {
+        if !self.has_any() || len == 0 {
+            return Ok(false);
+        }
+        let Some(entry) = self.get(slab_id) else {
+            return Ok(false);
+        };
+        let clamped_start = start.min(entry.total_bytes);
+        let clamped_end = start.saturating_add(len).min(entry.total_bytes);
+        if clamped_start >= clamped_end {
+            return Ok(false);
+        }
+        // Snapshot gaps and newly covered pages under brief ownership lock, then drop lock before
+        // emitting any host GPU calls or reading guest RAM.
+        let (gaps, pages_to_hash) = {
+            let map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+            if map.classify(clamped_start, clamped_end) == RangeClassification::AllShadow {
+                return Ok(false);
+            }
+            let gaps = if mode == PromoteMode::ReadModifyWrite {
+                map.guest_gaps(clamped_start, clamped_end)
+            } else {
+                Vec::new()
+            };
+            let pages = if self.core.virtual_allocation_query.get().is_some() {
+                map.pages_needing_hash(clamped_start, clamped_end)
+            } else {
+                Vec::new()
+            };
+            (gaps, pages)
+        };
+
+        // 1. Emit in-band gap copies (`guest slab -> shadow chunks`) + barrier for ReadModifyWrite.
+        if mode == PromoteMode::ReadModifyWrite && !gaps.is_empty() {
+            let mut copied_chunks: Vec<BufferId> = Vec::new();
+            let mut emitted_copies = 0u64;
+            for (gap_start, gap_end) in gaps {
+                let mut cur = gap_start;
+                while cur < gap_end {
+                    let (chunk_buf, off_in_chunk, chunk_avail) =
+                        resolve_shadow_chunk_span(&entry, cur).ok_or(GpuError::OutOfRange)?;
+                    let take = (gap_end - cur).min(chunk_avail);
+                    if take == 0 {
+                        return Err(GpuError::OutOfRange);
+                    }
+                    let copy = BufferCopy::new(
+                        BufferRange::new(slab_id, cur, take),
+                        chunk_buf,
+                        off_in_chunk,
+                    );
+                    host.copy_buffer(cmd, &copy)?;
+                    emitted_copies = emitted_copies.saturating_add(1);
+                    if !copied_chunks.contains(&chunk_buf) {
+                        copied_chunks.push(chunk_buf);
+                    }
+                    cur += take;
+                }
+            }
+            if emitted_copies > 0 {
+                self.core
+                    .gap_copies
+                    .fetch_add(emitted_copies, Ordering::Relaxed);
+                if host.features().global_barriers {
+                    let gb = crate::enhanced_barriers::adapt_global_barrier_for_kind(
+                        GlobalBarrier::new(
+                            SyncStages::COPY,
+                            MemoryAccess::COPY_WRITE,
+                            SyncStages::ALL,
+                            MemoryAccess::SHADER_READ
+                                .union(MemoryAccess::SHADER_WRITE)
+                                .union(MemoryAccess::ANY_READ)
+                                .union(MemoryAccess::ANY_WRITE),
+                        ),
+                        cmd_kind,
+                    );
+                    host.global_barriers(cmd, &[gb])?;
+                } else {
+                    let post_state = if cmd_kind == CommandListKind::Copy {
+                        ResourceState::Common
+                    } else {
+                        ResourceState::UnorderedAccess
+                    };
+                    let barriers: Vec<Barrier> = copied_chunks
+                        .into_iter()
+                        .map(|buf| Barrier::buffer(buf, ResourceState::CopyDest, post_state))
+                        .collect();
+                    if !barriers.is_empty() {
+                        host.barriers(cmd, &barriers)?;
+                    }
+                }
+            }
+        }
+
+        // 2. Hash newly promoted 4 KiB guest-RAM pages strictly outside locks.
+        let mut precomputed: HashMap<u64, u64> = HashMap::with_capacity(pages_to_hash.len());
+        for page_idx in pages_to_hash {
+            let h = self.core.hash_guest_page(entry.guest_base, page_idx);
+            if h != PAGE_HASH_UNTRACKED {
+                precomputed.insert(page_idx, h);
+            }
+        }
+
+        // 3. Commit promotion under ownership lock and bump generation only on actual change.
+        let changed = {
+            let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+            map.promote(clamped_start, clamped_end, &mut |page_idx| {
+                precomputed
+                    .get(&page_idx)
+                    .copied()
+                    .unwrap_or(PAGE_HASH_UNTRACKED)
+            })
+        };
+        if changed {
+            self.core.promotions.fetch_add(1, Ordering::Relaxed);
+            self.core.generation.fetch_add(1, Ordering::AcqRel);
+            self.core.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(changed)
+    }
+
+    /// Host-BDA variant of [`Self::promote_range_to_shadow`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_host_addr_to_shadow(
+        &self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        cmd_kind: CommandListKind,
+        slab_id: BufferId,
+        orig_host_addr: u64,
+        len: u64,
+        mode: PromoteMode,
+    ) -> GpuResult<bool> {
+        if !self.has_any() || len == 0 {
+            return Ok(false);
+        }
+        let Some(entry) = self.get(slab_id) else {
+            return Ok(false);
+        };
+        let Some(slab_offset) = orig_host_addr.checked_sub(entry.slab_host_bda) else {
+            return Ok(false);
+        };
+        self.promote_range_to_shadow(host, cmd, cmd_kind, slab_id, slab_offset, len, mode)
+    }
+
+    /// Unified consumer read router (`#1066`): resolves a GPU read of `(buf_id, offset, len)`
+    /// against `SlabOwnershipMap`:
+    /// - Not shadowed -> returns `Ok(None)`.
+    /// - `AllGuest` -> returns `Ok(Some(guest))` (`is_shadow = false`, zero copies).
+    /// - `AllShadow` -> returns `Ok(Some(shadow_chunk))` (`is_shadow = true`, zero copies).
+    /// - `Mixed` -> promotes remaining `Guest` gaps in-band (`PromoteMode::ReadModifyWrite`) and
+    ///   returns `Ok(Some(shadow_chunk))` (`is_shadow = true`).
+    ///
+    /// Fails closed with [`GpuError::OutOfRange`] if a `Shadow` or `Mixed` read crosses a shadow
+    /// chunk boundary.
+    pub fn resolve_read_buffer(
+        &self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        cmd_kind: CommandListKind,
+        buf_id: BufferId,
+        offset: u64,
+        len: u64,
+    ) -> GpuResult<Option<ResolvedShadowBuffer>> {
+        if !self.has_any() || len == 0 {
+            return Ok(None);
+        }
+        let Some(entry) = self.get(buf_id) else {
+            return Ok(None);
+        };
+        let end = offset.checked_add(len).ok_or(GpuError::OutOfRange)?;
+        if end > entry.total_bytes {
+            return Err(GpuError::OutOfRange);
+        }
+        let class = entry.classify_range(offset, end);
+        match class {
+            RangeClassification::AllGuest => {
+                let bda = entry
+                    .slab_host_bda
+                    .checked_add(offset)
+                    .ok_or(GpuError::OutOfRange)?;
+                Ok(Some(ResolvedShadowBuffer {
+                    buffer_id: buf_id,
+                    offset,
+                    bda,
+                    is_shadow: false,
+                }))
+            }
+            RangeClassification::AllShadow => {
+                let (bda, _, chunk_buf) = entry
+                    .resolve_range(offset, len)
+                    .map_err(|_| GpuError::OutOfRange)?;
+                let (_, off_in_chunk, _) =
+                    resolve_shadow_chunk_span(&entry, offset).ok_or(GpuError::OutOfRange)?;
+                Ok(Some(ResolvedShadowBuffer {
+                    buffer_id: chunk_buf,
+                    offset: off_in_chunk,
+                    bda,
+                    is_shadow: true,
+                }))
+            }
+            RangeClassification::Mixed => {
+                // Verify the range fits within a single chunk BEFORE emitting in-band gap copies.
+                let (bda, _, chunk_buf) = entry
+                    .resolve_range(offset, len)
+                    .map_err(|_| GpuError::OutOfRange)?;
+                let (_, off_in_chunk, _) =
+                    resolve_shadow_chunk_span(&entry, offset).ok_or(GpuError::OutOfRange)?;
+                let _ = self.promote_range_to_shadow(
+                    host,
+                    cmd,
+                    cmd_kind,
+                    buf_id,
+                    offset,
+                    len,
+                    PromoteMode::ReadModifyWrite,
+                )?;
+                Ok(Some(ResolvedShadowBuffer {
+                    buffer_id: chunk_buf,
+                    offset: off_in_chunk,
+                    bda,
+                    is_shadow: true,
+                }))
+            }
+        }
+    }
+
+    /// Explicitly invalidate `[start, start + len)` on shadowed slab `slab_id` back to
+    /// [`RangeOwner::Guest`] after a CPU write (`Unmap`, `GuestVaSync` / `ShadowBacking` flush,
+    /// `write_readback_bytes`, or deferred guest UMA copy) (`#1066`).
+    ///
+    /// Lock-free and zero-cost when `!self.has_any()`. Bumps `generation` iff any `Shadow` bytes
+    /// transitioned back to `Guest`.
+    pub fn invalidate_cpu_range(&self, slab_id: BufferId, start: u64, len: u64) -> bool {
+        if !self.has_any() || len == 0 {
+            return false;
+        }
+        let Some(entry) = self.get(slab_id) else {
+            return false;
+        };
+        let s = start.min(entry.total_bytes);
+        let e = start.saturating_add(len).min(entry.total_bytes);
+        if s >= e {
+            return false;
+        }
+        // Precompute boundary partial-page hashes outside the ownership lock so surviving
+        // neighbors sharing a 4 KiB page with `[s, e)` don't spuriously re-invalidate.
+        let mut boundary_hashes: [(u64, u64); 2] = [(u64::MAX, PAGE_HASH_UNTRACKED); 2];
+        let mut boundary_count = 0usize;
+        if self.core.virtual_allocation_query.get().is_some() {
+            if !s.is_multiple_of(OWNERSHIP_HASH_PAGE_BYTES) {
+                let p = s / OWNERSHIP_HASH_PAGE_BYTES;
+                boundary_hashes[boundary_count] =
+                    (p, self.core.hash_guest_page(entry.guest_base, p));
+                boundary_count += 1;
+            }
+            if !e.is_multiple_of(OWNERSHIP_HASH_PAGE_BYTES) {
+                let p = e / OWNERSHIP_HASH_PAGE_BYTES;
+                if boundary_count == 0 || boundary_hashes[0].0 != p {
+                    boundary_hashes[boundary_count] =
+                        (p, self.core.hash_guest_page(entry.guest_base, p));
+                    boundary_count += 1;
+                }
+            }
+        }
+        let changed = {
+            let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+            if boundary_count > 0 {
+                let mut lookup = |page_idx: u64| -> u64 {
+                    for &(p, h) in &boundary_hashes[..boundary_count] {
+                        if p == page_idx {
+                            return h;
+                        }
+                    }
+                    PAGE_HASH_UNTRACKED
+                };
+                map.invalidate(s, e, Some(&mut lookup))
+            } else {
+                map.invalidate(s, e, None)
+            }
+        };
+        if changed {
+            self.core.cpu_invalidations.fetch_add(1, Ordering::Relaxed);
+            self.core.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        changed
+    }
+
+    /// Guest-VA variant of [`Self::invalidate_cpu_range`]: resolves `[guest_va, guest_va + len)`
+    /// against live shadowed slabs (both direct guest VA ranges and `UpdatePageMappingsX` sparse
+    /// aliases) and invalidates every overlapping `Shadow` subrange back to [`RangeOwner::Guest`].
+    pub fn invalidate_cpu_va_range(&self, guest_va: u64, len: u64) -> bool {
+        if !self.has_any() || guest_va == 0 || len == 0 {
+            return false;
+        }
+        let mut any_changed = false;
+        // 1. Direct/sparse lookup via `BufferAddressRegistry`.
+        if let Some((slab_id, slab_off)) = self.core.buffer_addrs.resolve_uma_slab_for_va(guest_va)
+        {
+            any_changed |= self.invalidate_cpu_range(slab_id, slab_off, len);
+        }
+        // 2. Scan live shadowed entries directly in case `[guest_va, guest_va + len)` overlaps a
+        //    shadowed slab without starting at an alias head.
+        let end_va = guest_va.saturating_add(len);
+        let targets: Vec<(BufferId, u64, u64)> = {
+            let state = self
+                .core
+                .query
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut out = Vec::new();
+            for entry in state.entries.values() {
+                if entry.guest_base == 0 || entry.total_bytes == 0 {
+                    continue;
+                }
+                let entry_end = entry.guest_base.saturating_add(entry.total_bytes);
+                let ov_s = guest_va.max(entry.guest_base);
+                let ov_e = end_va.min(entry_end);
+                if ov_s < ov_e {
+                    out.push((entry.slab_id, ov_s - entry.guest_base, ov_e - ov_s));
+                }
+            }
+            out
+        };
+        for (slab_id, off, sub_len) in targets {
+            any_changed |= self.invalidate_cpu_range(slab_id, off, sub_len);
+        }
+        any_changed
+    }
+
+    /// Detect coherent zero-copy UMA CPU writes over active `Shadow` 4 KiB pages, deduplicated by
+    /// submission/fence epoch (`#1066`).
+    ///
+    /// Lock-free `Relaxed` fast path when no shadow entries exist. Returns the number of 4 KiB
+    /// pages invalidated back to [`RangeOwner::Guest`].
+    pub fn reconcile_coherent_cpu_writes(&self) -> u64 {
+        if !self.core.query.has_shadows.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let cur_epoch = self.core.reconcile_epoch.load(Ordering::Acquire);
+        if self.core.last_reconciled_epoch.load(Ordering::Acquire) == cur_epoch {
+            return 0;
+        }
+        let invalidated = self.reconcile_coherent_cpu_writes_force();
+        self.core
+            .last_reconciled_epoch
+            .store(cur_epoch, Ordering::Release);
+        invalidated
+    }
+
+    /// Unconditionally re-hash all tracked 4 KiB guest-RAM pages covering active `Shadow` ranges
+    /// and subtract any modified page back to [`RangeOwner::Guest`], bumping `generation` if any
+    /// page changed (`#1066`).
+    pub fn reconcile_coherent_cpu_writes_force(&self) -> u64 {
+        if !self.core.query.has_shadows.load(Ordering::Relaxed) {
+            return 0;
+        }
+        if self.core.virtual_allocation_query.get().is_none() {
+            return 0;
+        }
+        let entries: Vec<Arc<ShadowArenaEntry>> = {
+            let state = self
+                .core
+                .query
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            state.entries.values().cloned().collect()
+        };
+        let mut total_invalidated_pages = 0u64;
+        for entry in entries {
+            let tracked = {
+                let map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                map.snapshot_tracked_pages()
+            };
+            if tracked.is_empty() {
+                continue;
+            }
+            let mut modified: Vec<(u64, u64)> = Vec::new();
+            for (page_idx, old_hash) in tracked {
+                let cur_hash = self.core.hash_guest_page(entry.guest_base, page_idx);
+                if cur_hash != PAGE_HASH_UNTRACKED && cur_hash != old_hash {
+                    modified.push((page_idx, old_hash));
+                }
+            }
+            if modified.is_empty() {
+                continue;
+            }
+            let inv = {
+                let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                map.apply_modified_pages(&modified)
+            };
+            total_invalidated_pages = total_invalidated_pages.saturating_add(inv);
+        }
+        if total_invalidated_pages > 0 {
+            self.core
+                .coherent_page_invalidations
+                .fetch_add(total_invalidated_pages, Ordering::Relaxed);
+            self.core.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        total_invalidated_pages
+    }
+
+    /// Metadata-only promotion of `[slab_offset, slab_offset + len)` on `slab_id` (snapshots 4 KiB
+    /// guest page hashes when hooks are wired and bumps `generation` if ownership changed).
     pub fn record_gpu_written_range(&self, slab_id: BufferId, slab_offset: u64, len: u64) {
         if !self.has_any() || len == 0 {
             return;
@@ -1333,11 +2600,44 @@ impl ShadowArenaOwner {
         let Some(entry) = self.get(slab_id) else {
             return;
         };
-        entry.record_written_range(slab_offset, len);
+        let s = slab_offset.min(entry.total_bytes);
+        let e = slab_offset.saturating_add(len).min(entry.total_bytes);
+        if s >= e {
+            return;
+        }
+        let pages_to_hash = if self.core.virtual_allocation_query.get().is_some() {
+            let map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+            if map.classify(s, e) == RangeClassification::AllShadow {
+                return;
+            }
+            map.pages_needing_hash(s, e)
+        } else {
+            Vec::new()
+        };
+        let mut precomputed: HashMap<u64, u64> = HashMap::with_capacity(pages_to_hash.len());
+        for page_idx in pages_to_hash {
+            let h = self.core.hash_guest_page(entry.guest_base, page_idx);
+            if h != PAGE_HASH_UNTRACKED {
+                precomputed.insert(page_idx, h);
+            }
+        }
+        let changed = {
+            let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+            map.promote(s, e, &mut |page_idx| {
+                precomputed
+                    .get(&page_idx)
+                    .copied()
+                    .unwrap_or(PAGE_HASH_UNTRACKED)
+            })
+        };
+        if changed {
+            self.core.promotions.fetch_add(1, Ordering::Relaxed);
+            self.core.generation.fetch_add(1, Ordering::AcqRel);
+            self.core.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
-    /// Record `[orig_host_addr - entry.slab_host_bda, ... + len)` as GPU-written on the live
-    /// shadow entry for `slab_id` (`#1060`).
+    /// Record `[orig_host_addr - entry.slab_host_bda, ... + len)` as `Shadow`-owned on `slab_id`.
     pub fn record_gpu_written_host_addr(&self, slab_id: BufferId, orig_host_addr: u64, len: u64) {
         if !self.has_any() || len == 0 {
             return;
@@ -1348,51 +2648,13 @@ impl ShadowArenaOwner {
         let Some(slab_offset) = orig_host_addr.checked_sub(entry.slab_host_bda) else {
             return;
         };
-        entry.record_written_range(slab_offset, len);
-    }
-
-    /// Record `slab_offset` as a GPU-written base anchor on the live shadow entry for `slab_id`
-    /// (`#1062`). No-op if `slab_id` is not currently shadowed or `slab_offset >= entry.total_bytes`.
-    pub fn record_gpu_written_anchor(&self, slab_id: BufferId, slab_offset: u64) {
-        if !self.has_any() {
-            return;
-        }
-        let Some(entry) = self.get(slab_id) else {
-            return;
-        };
-        entry.record_written_anchor(slab_offset);
-    }
-
-    /// Record `orig_host_addr - entry.slab_host_bda` as a GPU-written base anchor on the live
-    /// shadow entry for `slab_id` (`#1062`).
-    pub fn record_gpu_written_host_addr_anchor(&self, slab_id: BufferId, orig_host_addr: u64) {
-        if !self.has_any() {
-            return;
-        }
-        let Some(entry) = self.get(slab_id) else {
-            return;
-        };
-        let Some(slab_offset) = orig_host_addr.checked_sub(entry.slab_host_bda) else {
-            return;
-        };
-        entry.record_written_anchor(slab_offset);
+        self.record_gpu_written_range(slab_id, slab_offset, len);
     }
 
     /// Plan one or more host [`BufferCopy`] operations for copying `len` bytes from
-    /// `(src_id, src_off)` to `(dst_id, dst_off)`, splitting cleanly at source GPU-written
-    /// interval boundaries and shadow chunk boundaries (`#1054`, `#1060`).
-    ///
-    /// - Always redirects `dst` when `dst_id` is shadowed (preserving `#923` write isolation).
-    /// - When `src_id` is shadowed, intersects `[src_off, src_off + len)` against `src_id`'s
-    ///   recorded GPU-written intervals: overlapping sub-spans read from `src_id`'s shadow chunks
-    ///   (`src_shadowed = true`), while non-overlapping sub-spans read directly from live guest
-    ///   `src_id` so CPU-written per-frame suballocations sharing a coarse shadowed UMA slab never
-    ///   copy stale creation-time zeros (`#1060`).
-    /// - When `!self.has_any()`, `len == 0`, or `dst_id` is unshadowed and `src` has zero overlap
-    ///   with recorded GPU-written intervals, fast-path returns the single original `BufferCopy`
-    ///   with `src_shadowed == false && dst_shadowed == false`.
-    /// - Fails closed with [`GpuError::OutOfRange`] if `offset + len` overflows or extends past a
-    ///   shadowed slab's live shadow chunks.
+    /// `(src_id, src_off)` to `(dst_id, dst_off)`, splitting strictly by source
+    /// [`SlabOwnershipMap`] boundaries (`Owner::Guest` -> guest slab, `Owner::Shadow` -> shadow
+    /// chunks) and shadow chunk boundaries (`#1054`, `#1060`, `#1066`).
     pub fn plan_shadow_aware_buffer_copies(
         &self,
         src_id: BufferId,
@@ -1402,17 +2664,12 @@ impl ShadowArenaOwner {
         len: u64,
     ) -> GpuResult<ShadowAwareBufferCopyPlan> {
         self.plan_shadow_aware_buffer_copies_with_anchors(
-            src_id,
-            src_off,
-            dst_id,
-            dst_off,
-            len,
-            crate::rt_control::env_diag_shadow_anchors_enabled(),
+            src_id, src_off, dst_id, dst_off, len, false,
         )
     }
 
-    /// Same as [`Self::plan_shadow_aware_buffer_copies`] with an explicit `anchors_enabled`
-    /// override (`#1064`, `NYXIA_DIAG_SHADOW_ANCHORS`).
+    /// Same as [`Self::plan_shadow_aware_buffer_copies`] (`_anchors_enabled` accepted for call-site
+    /// compatibility and ignored now that `#1066`'s [`SlabOwnershipMap`] is authoritative).
     pub fn plan_shadow_aware_buffer_copies_with_anchors(
         &self,
         src_id: BufferId,
@@ -1420,7 +2677,7 @@ impl ShadowArenaOwner {
         dst_id: BufferId,
         dst_off: u64,
         len: u64,
-        anchors_enabled: bool,
+        _anchors_enabled: bool,
     ) -> GpuResult<ShadowAwareBufferCopyPlan> {
         let orig = BufferCopy::new(BufferRange::new(src_id, src_off, len), dst_id, dst_off);
         if !self.has_any() || len == 0 {
@@ -1463,21 +2720,10 @@ impl ShadowArenaOwner {
         {
             return Err(GpuError::OutOfRange);
         }
-        let mut src_written_overlaps = match src_shadow.as_deref() {
-            Some(entry) => entry.overlapping_written_intervals(src_off, src_end),
+        let src_written_overlaps = match src_shadow.as_deref() {
+            Some(entry) => entry.overlapping_shadow_ranges(src_off, src_end),
             None => Vec::new(),
         };
-        // Exact-base anchor match ONLY (`#1064`): when `anchors_enabled` and an unclamped GPU
-        // write started at the exact copy base `src_off`, redirect the full `[src_off, src_end)`
-        // copy to `S_shadow`. Never match an interior anchor strictly inside `(src_off, src_end)`
-        // because stitching `[live guest prefix | S_shadow tail]` corrupts unrelated CPU uploads
-        // that start before an older anchor.
-        if anchors_enabled
-            && let Some(entry) = src_shadow.as_deref()
-            && entry.has_written_anchor(src_off)
-        {
-            src_written_overlaps = vec![(src_off, src_end)];
-        }
         if dst_shadow.is_none() && src_written_overlaps.is_empty() {
             return Ok(ShadowAwareBufferCopyPlan {
                 copies: vec![orig],
@@ -1707,19 +2953,15 @@ impl ShadowArenaOwner {
         entry.resolve_host_addr(orig_host_addr, size)
     }
 
-    /// Resolve a raw host BDA during command-list replay when only `(address, size)` is retained.
-    ///
-    /// Returns `Ok(Some((shadow_bda, shadow_size)))` if `orig_host_addr` falls inside a live
-    /// shadowed slab's original host BDA range, `Ok(None)` if it does not match any live shadowed
-    /// slab (idempotent for already-redirected shadow BDAs), or `Err(CrossesChunkBoundary)` if a
-    /// matching descriptor crosses a chunk boundary.
-    pub fn resolve_by_slab_bda(
+    /// Locate a live shadowed slab whose original host BDA range contains `orig_host_addr`,
+    /// returning `(slab_id, slab_offset, entry)` (`#1066`).
+    #[must_use]
+    pub fn find_by_slab_bda(
         &self,
         orig_host_addr: u64,
-        size: u64,
-    ) -> Result<Option<(u64, u64)>, ShadowResolveError> {
+    ) -> Option<(BufferId, u64, Arc<ShadowArenaEntry>)> {
         if !self.has_any() {
-            return Ok(None);
+            return None;
         }
         let state = self
             .core
@@ -1732,11 +2974,37 @@ impl ShadowArenaOwner {
                 && orig_host_addr >= entry.slab_host_bda
                 && orig_host_addr < end
             {
-                let (bda, sz, _) = entry.resolve_host_addr(orig_host_addr, size)?;
-                return Ok(Some((bda, sz)));
+                return Some((
+                    entry.slab_id,
+                    orig_host_addr - entry.slab_host_bda,
+                    Arc::clone(entry),
+                ));
             }
         }
-        Ok(None)
+        None
+    }
+
+    /// Resolve a raw host BDA during command-list replay when only `(address, size)` is retained.
+    ///
+    /// Classifies `[slab_offset, slab_offset + size)` against `SlabOwnershipMap`:
+    /// - `AllGuest` -> `Ok(None)` (keep live guest BDA).
+    /// - `AllShadow` -> `Ok(Some((shadow_bda, shadow_size)))`.
+    /// - `Mixed` -> `Ok(Some((shadow_bda, shadow_size)))` (caller should promote gaps outside any
+    ///   render pass when emitting replay commands).
+    pub fn resolve_by_slab_bda(
+        &self,
+        orig_host_addr: u64,
+        size: u64,
+    ) -> Result<Option<(u64, u64)>, ShadowResolveError> {
+        let Some((_, slab_offset, entry)) = self.find_by_slab_bda(orig_host_addr) else {
+            return Ok(None);
+        };
+        let end = slab_offset.saturating_add(size);
+        if entry.classify_range(slab_offset, end) == RangeClassification::AllGuest {
+            return Ok(None);
+        }
+        let (bda, sz, _) = entry.resolve_range(slab_offset, size)?;
+        Ok(Some((bda, sz)))
     }
 
     /// Ensure a retained GPU-only shadow arena exists for `slab_id`, allocating chunked

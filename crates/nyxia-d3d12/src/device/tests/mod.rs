@@ -10616,6 +10616,9 @@ fn b4g4r4a4_and_b8g8r8x8_resource_views_alloc_and_pso() {
 
 #[test]
 fn xbox_placed_texture_alloc_info_initial_upload_map_unmap_and_barriers() {
+    let _milestone_guard = GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     use crate::cmdlist::ID3D12GraphicsCommandList;
     use crate::com::{
         IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12RESOURCE,
@@ -13326,6 +13329,9 @@ fn xbox_vs_windows_copy_descriptors_shader_visible_source() {
 
 #[test]
 fn xbox_direct_memcpy_table_bindless_uav_and_clear() {
+    let _milestone_guard = GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let host = Arc::new(MirrorTestHost::new());
     let mut backing = vec![AlignedDescSlot([0u64; 4]); 16];
     let base = backing.as_mut_ptr() as usize;

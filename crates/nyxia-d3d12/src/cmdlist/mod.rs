@@ -97,10 +97,13 @@ pub(crate) use readback::{
 pub(crate) use recording::COMPUTE_SEGMENT_MAX_DISPATCHES;
 pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy, ReplayOp};
 pub use shadow_arena::{
-    DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES,
-    MAX_RECORDED_MUTATING_SHADOW_SUBRANGES, MutatingShadowSubrange, ShadowArenaEnsureOutcome,
-    ShadowArenaEntry, ShadowArenaOwner, ShadowChunk, ShadowResolveError, ShadowVaOverride,
-    SyntheticCanaryCheck, try_query_shadowed_guest_va, verify_synthetic_canary_span,
+    DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_OWNERSHIP_RANGES,
+    MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES, MAX_RECORDED_MUTATING_SHADOW_SUBRANGES,
+    MutatingShadowSubrange, OWNERSHIP_HASH_PAGE_BYTES, PromoteMode, RangeClassification,
+    RangeOwner, ResolvedShadowBuffer, ShadowArenaEnsureOutcome, ShadowArenaEntry, ShadowArenaOwner,
+    ShadowChunk, ShadowOwnershipTelemetry, ShadowRange, ShadowResolveError, ShadowVaOverride,
+    SlabOwnershipMap, SyntheticCanaryCheck, try_query_shadowed_guest_va,
+    verify_synthetic_canary_span,
 };
 #[cfg(test)]
 pub(crate) use uma::compute_uma_auto_import_window;
@@ -297,6 +300,13 @@ fn replay_ops_with_boundary_and_va(
     anchors_enabled: bool,
 ) -> GpuResult<()> {
     host.begin_command_list(id)?;
+    let active_sa = shadow_mode
+        .then_some(shadow_arena)
+        .flatten()
+        .filter(|sa| sa.has_any());
+    if let Some(sa) = active_sa {
+        let _ = sa.reconcile_coherent_cpu_writes();
+    }
     let mut in_pass = false;
     for op in ops {
         if let Some(inj) = injector.as_mut() {
@@ -311,11 +321,7 @@ fn replay_ops_with_boundary_and_va(
                 in_pass = false;
                 op.replay(host, id)?;
             }
-            ReplayOp::CopyBuffer(copy)
-                if shadow_mode
-                    && let Some(sa) = shadow_arena
-                    && sa.has_any() =>
-            {
+            ReplayOp::CopyBuffer(copy) if let Some(sa) = active_sa => {
                 shadow_arena::emit_shadow_aware_buffer_copy(
                     host,
                     id,
@@ -325,28 +331,234 @@ fn replay_ops_with_boundary_and_va(
                     anchors_enabled,
                 )?;
             }
-            ReplayOp::SetRootDescriptor(desc)
-                if shadow_mode
-                    && !in_pass
-                    && let Some(sa) = shadow_arena
-                    && sa.has_any() =>
+            ReplayOp::CopyBufferToTexture(copy) if !in_pass && let Some(sa) = active_sa => {
+                let height = u64::from(copy.extent.height.max(1));
+                let depth = u64::from(copy.extent.depth.max(1));
+                let slice = u64::from(copy.slice_pitch)
+                    .max(u64::from(copy.row_pitch).saturating_mul(height));
+                let span = slice.saturating_mul(depth);
+                let mut exec_copy = *copy;
+                if let Some(resolved) =
+                    sa.resolve_read_buffer(host, id, kind, copy.buffer, copy.buffer_offset, span)?
+                    && resolved.is_shadow
+                {
+                    let barrier = gantry_host_api::command::Barrier::buffer(
+                        resolved.buffer_id,
+                        gantry_host_api::resource::ResourceState::UnorderedAccess,
+                        gantry_host_api::resource::ResourceState::CopySource,
+                    );
+                    host.barriers(id, &[barrier])?;
+                    exec_copy.buffer = resolved.buffer_id;
+                    exec_copy.buffer_offset = resolved.offset;
+                }
+                host.copy_buffer_to_texture(id, &exec_copy)?;
+            }
+            ReplayOp::CopyTextureToBuffer(copy) if !in_pass && let Some(sa) = active_sa => {
+                let height = u64::from(copy.extent.height.max(1));
+                let depth = u64::from(copy.extent.depth.max(1));
+                let slice = u64::from(copy.slice_pitch)
+                    .max(u64::from(copy.row_pitch).saturating_mul(height));
+                let span = slice.saturating_mul(depth);
+                let mut exec_copy = *copy;
+                let mut dst_shadow_chunk = None;
+                if span > 0
+                    && let Some(entry) = sa.get(copy.buffer)
+                    && let Ok((chunk_buf, off_in_chunk, _)) =
+                        entry.resolve_chunk_range(copy.buffer_offset, span)
+                {
+                    let _ = sa.promote_range_to_shadow(
+                        host,
+                        id,
+                        kind,
+                        copy.buffer,
+                        copy.buffer_offset,
+                        span,
+                        PromoteMode::ReadModifyWrite,
+                    )?;
+                    let to_dst = gantry_host_api::command::Barrier::buffer(
+                        chunk_buf,
+                        gantry_host_api::resource::ResourceState::UnorderedAccess,
+                        gantry_host_api::resource::ResourceState::CopyDest,
+                    );
+                    host.barriers(id, &[to_dst])?;
+                    exec_copy.buffer = chunk_buf;
+                    exec_copy.buffer_offset = off_in_chunk;
+                    dst_shadow_chunk = Some(chunk_buf);
+                }
+                host.copy_texture_to_buffer(id, &exec_copy)?;
+                if let Some(chunk_buf) = dst_shadow_chunk {
+                    let to_uav = gantry_host_api::command::Barrier::buffer(
+                        chunk_buf,
+                        gantry_host_api::resource::ResourceState::CopyDest,
+                        gantry_host_api::resource::ResourceState::UnorderedAccess,
+                    );
+                    host.barriers(id, &[to_uav])?;
+                }
+            }
+            ReplayOp::FillBuffer(fill) if !in_pass && let Some(sa) = active_sa => {
+                if let Some(entry) = sa.get(fill.buffer) {
+                    let _ = sa.promote_range_to_shadow(
+                        host,
+                        id,
+                        kind,
+                        fill.buffer,
+                        fill.offset,
+                        fill.size,
+                        PromoteMode::FullOverwrite,
+                    )?;
+                    let end = fill.offset.saturating_add(fill.size);
+                    for chunk in &entry.chunks {
+                        let s = fill.offset.max(chunk.offset);
+                        let e = end.min(chunk.offset.saturating_add(chunk.size));
+                        if s < e {
+                            let to_dst = gantry_host_api::command::Barrier::buffer(
+                                chunk.buffer_id,
+                                gantry_host_api::resource::ResourceState::UnorderedAccess,
+                                gantry_host_api::resource::ResourceState::CopyDest,
+                            );
+                            host.barriers(id, &[to_dst])?;
+                            let sub_fill = gantry_host_api::command::BufferFill::new(
+                                chunk.buffer_id,
+                                s - chunk.offset,
+                                e - s,
+                                fill.data,
+                            );
+                            host.fill_buffer(id, &sub_fill)?;
+                            let to_uav = gantry_host_api::command::Barrier::buffer(
+                                chunk.buffer_id,
+                                gantry_host_api::resource::ResourceState::CopyDest,
+                                gantry_host_api::resource::ResourceState::UnorderedAccess,
+                            );
+                            host.barriers(id, &[to_uav])?;
+                        }
+                    }
+                } else {
+                    op.replay(host, id)?;
+                }
+            }
+            ReplayOp::SetVertexBuffers { first_slot, views }
+                if !in_pass && let Some(sa) = active_sa =>
             {
-                match sa.resolve_by_slab_bda(desc.address, desc.size) {
-                    Ok(Some((shadow_bda, shadow_size))) => {
-                        host.set_root_descriptor(
+                let mut resolved_views = Vec::with_capacity(views.len());
+                for vb in views {
+                    if let Some(resolved) =
+                        sa.resolve_read_buffer(host, id, kind, vb.buffer, vb.offset, vb.size)?
+                    {
+                        resolved_views.push(gantry_host_api::command::VertexBufferView {
+                            buffer: resolved.buffer_id,
+                            offset: resolved.offset,
+                            stride: vb.stride,
+                            size: vb.size,
+                        });
+                    } else {
+                        resolved_views.push(*vb);
+                    }
+                }
+                host.set_vertex_buffers(id, *first_slot, &resolved_views)?;
+            }
+            ReplayOp::SetIndexBuffer(ib) if !in_pass && let Some(sa) = active_sa => {
+                if let Some(resolved) =
+                    sa.resolve_read_buffer(host, id, kind, ib.buffer, ib.offset, ib.size)?
+                {
+                    let resolved_ib = gantry_host_api::command::IndexBufferView {
+                        buffer: resolved.buffer_id,
+                        offset: resolved.offset,
+                        size: ib.size,
+                        format: ib.format,
+                    };
+                    host.set_index_buffer(id, resolved_ib)?;
+                } else {
+                    op.replay(host, id)?;
+                }
+            }
+            ReplayOp::SetMutatingRootDescriptor(desc) if let Some(sa) = active_sa => {
+                if let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(desc.address) {
+                    if !in_pass {
+                        let _ = sa.promote_range_to_shadow(
+                            host,
                             id,
-                            gantry_host_api::command::RootDescriptor {
-                                parameter: desc.parameter,
-                                address: shadow_bda,
-                                size: shadow_size,
-                            },
+                            kind,
+                            slab_id,
+                            slab_off,
+                            desc.size,
+                            PromoteMode::ReadModifyWrite,
                         )?;
                     }
-                    Ok(None) => op.replay(host, id)?,
-                    Err(ShadowResolveError::CrossesChunkBoundary) => {
-                        return Err(GpuError::OutOfRange);
+                    match entry.resolve_range(slab_off, desc.size) {
+                        Ok((shadow_bda, _, _)) => {
+                            host.set_root_descriptor(
+                                id,
+                                gantry_host_api::command::RootDescriptor {
+                                    parameter: desc.parameter,
+                                    address: shadow_bda,
+                                    size: desc.size,
+                                },
+                            )?;
+                        }
+                        Err(ShadowResolveError::CrossesChunkBoundary) => {
+                            return Err(GpuError::OutOfRange);
+                        }
+                        Err(_) => return Err(GpuError::InvalidHandle),
                     }
-                    Err(_) => return Err(GpuError::InvalidHandle),
+                } else {
+                    op.replay(host, id)?;
+                }
+            }
+            ReplayOp::SetRootDescriptor(desc) if let Some(sa) = active_sa => {
+                if let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(desc.address) {
+                    let class = entry.classify_range(slab_off, slab_off.saturating_add(desc.size));
+                    match class {
+                        RangeClassification::AllGuest => op.replay(host, id)?,
+                        RangeClassification::AllShadow => {
+                            match entry.resolve_range(slab_off, desc.size) {
+                                Ok((shadow_bda, _, _)) => {
+                                    host.set_root_descriptor(
+                                        id,
+                                        gantry_host_api::command::RootDescriptor {
+                                            parameter: desc.parameter,
+                                            address: shadow_bda,
+                                            size: desc.size,
+                                        },
+                                    )?;
+                                }
+                                Err(ShadowResolveError::CrossesChunkBoundary) => {
+                                    return Err(GpuError::OutOfRange);
+                                }
+                                Err(_) => return Err(GpuError::InvalidHandle),
+                            }
+                        }
+                        RangeClassification::Mixed => {
+                            if !in_pass {
+                                let _ = sa.promote_range_to_shadow(
+                                    host,
+                                    id,
+                                    kind,
+                                    slab_id,
+                                    slab_off,
+                                    desc.size,
+                                    PromoteMode::ReadModifyWrite,
+                                )?;
+                            }
+                            match entry.resolve_range(slab_off, desc.size) {
+                                Ok((shadow_bda, _, _)) => {
+                                    host.set_root_descriptor(
+                                        id,
+                                        gantry_host_api::command::RootDescriptor {
+                                            parameter: desc.parameter,
+                                            address: shadow_bda,
+                                            size: desc.size,
+                                        },
+                                    )?;
+                                }
+                                Err(ShadowResolveError::CrossesChunkBoundary) => {
+                                    return Err(GpuError::OutOfRange);
+                                }
+                                Err(_) => return Err(GpuError::InvalidHandle),
+                            }
+                        }
+                    }
+                } else {
+                    op.replay(host, id)?;
                 }
             }
             ReplayOp::SetVaTableRootConstants {
@@ -1612,12 +1824,16 @@ fn new_command_list_with_vtbl_and_allocator(
         diag_psb_uma_admitted_in_list: false,
         recorded_mutating_shadow_subranges: Vec::new(),
         last_shadow_generation: 0,
+        last_graphics_shadow_generation: 0,
+        last_ia_shadow_generation: 0,
+        ia_shadow_redirected: false,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
         bound_graphics_variant: None,
         topology: None,
         raw_topology: 0,
         descriptor_heaps: Vec::new(),
+        bound_cbv_srv_uav_heap: None,
         retained_compute_pipelines: Vec::new(),
         retained_graphics_pipelines: Vec::new(),
         retained_mesh_pipelines: Vec::new(),
@@ -1921,12 +2137,16 @@ unsafe fn cmd_reset_inner(
             rec.diag_psb_uma_admitted_in_list = false;
             rec.recorded_mutating_shadow_subranges.clear();
             rec.last_shadow_generation = 0;
+            rec.last_graphics_shadow_generation = 0;
+            rec.last_ia_shadow_generation = 0;
+            rec.ia_shadow_redirected = false;
             rec.unavailable_compute_pso = None;
             rec.unavailable_graphics_pso = None;
             rec.bound_graphics_variant = None;
             rec.topology = None;
             rec.raw_topology = 0;
             rec.descriptor_heaps.clear();
+            rec.bound_cbv_srv_uav_heap = None;
             rec.retained_compute_pipelines.clear();
             rec.retained_graphics_pipelines.clear();
             rec.retained_mesh_pipelines.clear();
@@ -2061,12 +2281,16 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.diag_psb_uma_admitted_in_list = false;
         rec.recorded_mutating_shadow_subranges.clear();
         rec.last_shadow_generation = 0;
+        rec.last_graphics_shadow_generation = 0;
+        rec.last_ia_shadow_generation = 0;
+        rec.ia_shadow_redirected = false;
         rec.unavailable_compute_pso = None;
         rec.unavailable_graphics_pso = None;
         rec.bound_graphics_variant = None;
         rec.topology = None;
         rec.raw_topology = 0;
         rec.descriptor_heaps.clear();
+        rec.bound_cbv_srv_uav_heap = None;
         rec.stencil_ref = None;
         rec.blend_factor = None;
         rec.depth_bounds = None;

@@ -11,8 +11,8 @@ use crate::types::{
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
 };
 use gantry_host_api::command::{
-    Barrier, BufferCopy, BufferFill, BufferRange, BufferTextureCopy, ClearColor, Extent3, Offset3,
-    TextureSubresource,
+    Barrier, BufferCopy, BufferFill, BufferRange, BufferTextureCopy, ClearColor, CommandListKind,
+    Extent3, Offset3, TextureSubresource,
 };
 use gantry_host_api::descriptor::{BufferView, Descriptor};
 use gantry_host_api::resource::{
@@ -21,6 +21,7 @@ use gantry_host_api::resource::{
 use gantry_host_api::{BufferId, GpuError, TextureViewId};
 use std::ffi::c_void;
 use std::mem::align_of;
+use std::sync::Arc;
 
 use super::super::barriers::{
     mark_dual_plane_dirty, sync_dual_plane_depth_to_storage, transition_dual_backing_range,
@@ -80,6 +81,7 @@ unsafe fn record_clear_uav(
     if resolved.entry.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
         return;
     }
+    let buffer_view_meta = resolved.entry.get_buffer_view_meta(resolved.slot);
     let uav_slot = {
         let slots = resolved
             .entry
@@ -142,11 +144,25 @@ unsafe fn record_clear_uav(
 
     match (uav_slot, res.state.inner.handle) {
         (UavSlot::Buffer(bv), ResourceHandle::Buffer(dst_buf)) => {
-            if res.state.inner.memory_class != MemoryClass::Device {
+            let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
+                == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+            let active_shadow = shadow_mode
+                .then(|| obj.state.shadow_arena().map(Arc::as_ref))
+                .flatten()
+                .filter(|sa| sa.has_any());
+            let dst_shadow = active_shadow.and_then(|sa| sa.get(dst_buf));
+            if res.state.inner.memory_class != MemoryClass::Device && dst_shadow.is_none() {
                 return;
             }
             let buf_size = res.state.inner.desc.width;
-            let (view_off, view_len) = if bv.size > 0 && bv.address >= res.state.inner.gpu_address {
+            let host_base_off = res.state.inner.host_buffer_offset();
+            let (view_off, view_len) = if let Some(meta) = buffer_view_meta
+                && meta.slab_id == Some(dst_buf)
+                && meta.slab_offset >= host_base_off
+            {
+                let off = meta.slab_offset - host_base_off;
+                (off, meta.size.min(buf_size.saturating_sub(off)))
+            } else if bv.size > 0 && bv.address >= res.state.inner.gpu_address {
                 let off = bv.address - res.state.inner.gpu_address;
                 (off, bv.size.min(buf_size.saturating_sub(off)))
             } else {
@@ -214,7 +230,6 @@ unsafe fn record_clear_uav(
                         && len.is_multiple_of(4)
                         && off.checked_add(len).is_some_and(|end| end <= buf_size)
                 });
-            let host_base_off = res.state.inner.host_buffer_offset();
             if can_fill_buffer {
                 let word = u32::from_le_bytes([
                     fill_bytes[0],
@@ -226,6 +241,58 @@ unsafe fn record_clear_uav(
                 let Some(cmd) = rec.active_segment_id_pinned() else {
                     return;
                 };
+                if let (Some(sa), Some(entry)) = (active_shadow, dst_shadow.as_ref()) {
+                    let cmd_kind = rec
+                        .active_segment()
+                        .map_or(CommandListKind::Graphics, |s| s.kind);
+                    for (off, len) in spans {
+                        let Some(dst_off) = off.checked_add(host_base_off) else {
+                            rec.record_err_for(op, Err(GpuError::OutOfRange));
+                            return;
+                        };
+                        if let Err(e) = sa.promote_range_to_shadow(
+                            &*obj.state.host,
+                            cmd,
+                            cmd_kind,
+                            dst_buf,
+                            dst_off,
+                            len,
+                            super::super::shadow_arena::PromoteMode::FullOverwrite,
+                        ) {
+                            rec.record_err_for(op, Err(e));
+                            return;
+                        }
+                        let end = dst_off.saturating_add(len);
+                        let mut span_res = Ok(());
+                        for chunk in &entry.chunks {
+                            let s = dst_off.max(chunk.offset);
+                            let e = end.min(chunk.offset.saturating_add(chunk.size));
+                            if s < e {
+                                let to_dst = Barrier::buffer(
+                                    chunk.buffer_id,
+                                    ResourceState::UnorderedAccess,
+                                    ResourceState::CopyDest,
+                                );
+                                let _ = obj.state.host.barriers(cmd, &[to_dst]);
+                                let sub_fill =
+                                    BufferFill::new(chunk.buffer_id, s - chunk.offset, e - s, word);
+                                if let Err(err) = obj.state.host.fill_buffer(cmd, &sub_fill) {
+                                    span_res = Err(err);
+                                    break;
+                                }
+                                let to_uav = Barrier::buffer(
+                                    chunk.buffer_id,
+                                    ResourceState::CopyDest,
+                                    ResourceState::UnorderedAccess,
+                                );
+                                let _ = obj.state.host.barriers(cmd, &[to_uav]);
+                            }
+                        }
+                        let orig_fill = BufferFill::new(dst_buf, dst_off, len, word);
+                        rec.record_op_for(op, span_res, ReplayOp::FillBuffer(orig_fill));
+                    }
+                    return;
+                }
                 let barrier_to_dst = Barrier::buffer(
                     dst_buf,
                     ResourceState::UnorderedAccess,
@@ -295,6 +362,72 @@ unsafe fn record_clear_uav(
             let Some(cmd) = rec.active_segment_id_pinned() else {
                 return;
             };
+            if let (Some(sa), Some(entry)) = (active_shadow, dst_shadow.as_ref()) {
+                let cmd_kind = rec
+                    .active_segment()
+                    .map_or(CommandListKind::Graphics, |s| s.kind);
+                for (off, len) in spans {
+                    let mut cursor = off;
+                    let mut remaining = len;
+                    while remaining > 0 {
+                        let take = remaining.min(chunk_bytes);
+                        let Some(dst_cursor) = cursor.checked_add(host_base_off) else {
+                            rec.record_err_for(op, Err(GpuError::OutOfRange));
+                            return;
+                        };
+                        if let Err(e) = sa.promote_range_to_shadow(
+                            &*obj.state.host,
+                            cmd,
+                            cmd_kind,
+                            dst_buf,
+                            dst_cursor,
+                            take,
+                            super::super::shadow_arena::PromoteMode::FullOverwrite,
+                        ) {
+                            rec.record_err_for(op, Err(e));
+                            return;
+                        }
+                        let end = dst_cursor.saturating_add(take);
+                        let mut copy_res = Ok(());
+                        for chunk in &entry.chunks {
+                            let s = dst_cursor.max(chunk.offset);
+                            let e = end.min(chunk.offset.saturating_add(chunk.size));
+                            if s < e {
+                                let to_dst = Barrier::buffer(
+                                    chunk.buffer_id,
+                                    ResourceState::UnorderedAccess,
+                                    ResourceState::CopyDest,
+                                );
+                                let _ = obj.state.host.barriers(cmd, &[to_dst]);
+                                let sub_copy = BufferCopy::new(
+                                    BufferRange::new(staging_id, s - dst_cursor, e - s),
+                                    chunk.buffer_id,
+                                    s - chunk.offset,
+                                );
+                                if let Err(err) = obj.state.host.copy_buffer(cmd, &sub_copy) {
+                                    copy_res = Err(err);
+                                    break;
+                                }
+                                let to_uav = Barrier::buffer(
+                                    chunk.buffer_id,
+                                    ResourceState::CopyDest,
+                                    ResourceState::UnorderedAccess,
+                                );
+                                let _ = obj.state.host.barriers(cmd, &[to_uav]);
+                            }
+                        }
+                        let orig_copy = BufferCopy::new(
+                            BufferRange::new(staging_id, 0, take),
+                            dst_buf,
+                            dst_cursor,
+                        );
+                        rec.record_op_for(op, copy_res, ReplayOp::CopyBuffer(orig_copy));
+                        cursor += take;
+                        remaining -= take;
+                    }
+                }
+                return;
+            }
             let barrier_to_dst = Barrier::buffer(
                 dst_buf,
                 ResourceState::UnorderedAccess,

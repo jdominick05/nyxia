@@ -1,7 +1,7 @@
 //! Shader descriptor writes and CPU/host descriptor-copy handlers.
 
 use crate::heap::{
-    CpuDescriptorSlot, DeferredTextureViewReaper, DescriptorRegistry, HeapEntry,
+    BufferViewMeta, CpuDescriptorSlot, DeferredTextureViewReaper, DescriptorRegistry, HeapEntry,
     MAX_DESCRIPTOR_HEAP_DESCRIPTORS, ResolvedCpuDescriptor, UavTextureSubresource,
 };
 use crate::trace::{trace_device_slot, trace_xbox_copy_desc_sv};
@@ -25,7 +25,17 @@ pub(in crate::device) fn write_shader_descriptor(
     slot: u32,
     desc: Descriptor,
 ) -> bool {
-    write_shader_descriptor_with_uav_subresource(state, heap, slot, desc, None)
+    write_shader_descriptor_full(state, heap, slot, desc, None, None)
+}
+
+pub(in crate::device) fn write_shader_descriptor_with_buffer_meta(
+    state: &DeviceState,
+    heap: &HeapEntry,
+    slot: u32,
+    desc: Descriptor,
+    buf_meta: Option<BufferViewMeta>,
+) -> bool {
+    write_shader_descriptor_full(state, heap, slot, desc, None, buf_meta)
 }
 
 pub(in crate::device) fn write_shader_descriptor_with_uav_subresource(
@@ -34,6 +44,17 @@ pub(in crate::device) fn write_shader_descriptor_with_uav_subresource(
     slot: u32,
     desc: Descriptor,
     uav_sub: Option<UavTextureSubresource>,
+) -> bool {
+    write_shader_descriptor_full(state, heap, slot, desc, uav_sub, None)
+}
+
+fn write_shader_descriptor_full(
+    state: &DeviceState,
+    heap: &HeapEntry,
+    slot: u32,
+    desc: Descriptor,
+    uav_sub: Option<UavTextureSubresource>,
+    buf_meta: Option<BufferViewMeta>,
 ) -> bool {
     if slot >= heap.desc.num_descriptors {
         return false;
@@ -50,7 +71,7 @@ pub(in crate::device) fn write_shader_descriptor_with_uav_subresource(
         .then(|| {
             state
                 .descriptors
-                .intern_xbox_token(heap.desc.ty, desc, uav_sub)
+                .intern_xbox_token_with_meta(heap.desc.ty, desc, uav_sub, buf_meta)
         })
         .flatten();
     let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
@@ -69,6 +90,7 @@ pub(in crate::device) fn write_shader_descriptor_with_uav_subresource(
         .descriptors_written(DescriptorRange::new(host_heap, slot, 1));
     *target = CpuDescriptorSlot::Shader(desc);
     heap.set_uav_subresource(slot, uav_sub);
+    heap.set_buffer_view_meta(slot, buf_meta);
     if is_xbox {
         let words = token_words.unwrap_or([0; 4]);
         let _ = state.descriptors.write_xbox_slot_token(heap, slot, words);
@@ -344,6 +366,15 @@ pub(in crate::device) fn copy_host_descriptor_chunks(
         }
         out
     });
+    let buf_meta_snapshot: Vec<Option<BufferViewMeta>> = {
+        let mut out = Vec::with_capacity(snapshot.len());
+        for chunk in chunks {
+            for i in 0..chunk.count {
+                out.push(chunk.src_entry.get_buffer_view_meta(chunk.src_slot + i));
+            }
+        }
+        out
+    };
     if host.copy_descriptors(&copies).is_err() {
         return false;
     }
@@ -379,17 +410,25 @@ pub(in crate::device) fn copy_host_descriptor_chunks(
             chunk.dst_slot,
             chunk.count,
         );
+        chunk.dst_entry.copy_buffer_view_meta_from(
+            &chunk.src_entry,
+            chunk.src_slot,
+            chunk.dst_slot,
+            chunk.count,
+        );
         if let Some(ref uavs) = uav_snapshot {
             for (i, slot_val) in src_slice.iter().enumerate() {
                 let dst_slot = chunk.dst_slot + i as u32;
                 match *slot_val {
                     CpuDescriptorSlot::Shader(desc) => {
                         let uav_sub = uavs.get(cursor + i).copied().flatten();
-                        descriptors.record_xbox_slot_token(
+                        let buf_meta = buf_meta_snapshot.get(cursor + i).copied().flatten();
+                        descriptors.record_xbox_slot_token_with_meta(
                             &chunk.dst_entry,
                             dst_slot,
                             desc,
                             uav_sub,
+                            buf_meta,
                         );
                     }
                     CpuDescriptorSlot::Empty => {

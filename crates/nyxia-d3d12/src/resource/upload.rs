@@ -891,6 +891,7 @@ pub struct UploadTracker {
     device_timeline: Option<Arc<DeviceTimeline>>,
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
     deferred_texture_reaper: Mutex<Option<Weak<DeferredTextureReaper>>>,
+    shadow_arena: OnceLock<Weak<crate::cmdlist::ShadowArenaOwner>>,
     pending_tiled_cursor: AtomicUsize,
     cold_pending_tiled_cursor: AtomicUsize,
     cold_linear_cursor: AtomicUsize,
@@ -924,6 +925,7 @@ impl UploadTracker {
             device_timeline: None,
             deferred_buffer_reaper: Arc::new(DeferredBufferReaper::new_detached()),
             deferred_texture_reaper: Mutex::new(None),
+            shadow_arena: OnceLock::new(),
             pending_tiled_cursor: AtomicUsize::new(0),
             cold_pending_tiled_cursor: AtomicUsize::new(0),
             cold_linear_cursor: AtomicUsize::new(0),
@@ -970,6 +972,7 @@ impl UploadTracker {
             device_timeline: Some(device_timeline),
             deferred_buffer_reaper,
             deferred_texture_reaper: Mutex::new(None),
+            shadow_arena: OnceLock::new(),
             pending_tiled_cursor: AtomicUsize::new(0),
             cold_pending_tiled_cursor: AtomicUsize::new(0),
             cold_linear_cursor: AtomicUsize::new(0),
@@ -991,6 +994,19 @@ impl UploadTracker {
             .deferred_texture_reaper
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(reaper));
+    }
+
+    /// Link the device's [`crate::cmdlist::ShadowArenaOwner`] weakly so explicit CPU writes
+    /// (`Unmap`, `GuestVaSync` / `ShadowBacking` flushes, `write_readback_bytes`) invalidate
+    /// overlapping `Shadow` ranges back to `Guest` (`#1066`).
+    pub(crate) fn attach_shadow_arena(&self, owner: &Arc<crate::cmdlist::ShadowArenaOwner>) {
+        let _ = self.shadow_arena.set(Arc::downgrade(owner));
+    }
+
+    /// Return the owning device's weak [`crate::cmdlist::ShadowArenaOwner`] handle, if attached.
+    #[inline]
+    pub(crate) fn shadow_arena(&self) -> Option<Weak<crate::cmdlist::ShadowArenaOwner>> {
+        self.shadow_arena.get().cloned()
     }
 
     /// Return `true` when this tracker is attached to a device timeline.

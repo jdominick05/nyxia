@@ -30,7 +30,7 @@ pub(crate) use registry::new_test_heap_entry;
 pub use registry::{DeferredTextureViewReaper, DescriptorRegistry, ResolvedCpuDescriptor};
 #[allow(unused_imports)]
 pub(crate) use storage::CpuDescriptorSlotStorage;
-pub use storage::{CpuDescriptorSlot, HeapEntry, UavTextureSubresource};
+pub use storage::{BufferViewMeta, CpuDescriptorSlot, HeapEntry, UavTextureSubresource};
 pub(crate) use storage::{
     HeapCpuBacking, OwnedHeapBacking, try_alloc_descriptor_heap_backing_or_release,
     try_alloc_descriptor_heap_last_synced, try_alloc_descriptor_heap_mirror,

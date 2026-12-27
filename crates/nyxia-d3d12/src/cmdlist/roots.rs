@@ -40,6 +40,7 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         rec.descriptor_heaps.clear();
+        rec.bound_cbv_srv_uav_heap = None;
         if let Some(seg) = rec.active_segment() {
             if obj.state.host.set_descriptor_heaps(seg.id, &[]).is_ok() {
                 rec.push_replay_op(ReplayOp::SetDescriptorHeaps(Vec::new()));
@@ -60,6 +61,7 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
     }
     let mut ids = Vec::with_capacity(num_heaps as usize);
     let mut owned_heaps = Vec::with_capacity(num_heaps as usize);
+    let mut cbv_srv_uav_entry: Option<Arc<crate::heap::HeapEntry>> = None;
     let mut saw_cbv_srv_uav = false;
     let mut saw_sampler = false;
     for index in 0..num_heaps as usize {
@@ -87,6 +89,7 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
                 saw_cbv_srv_uav = true;
                 ids.push(host_heap.id());
                 owned_heaps.push(Arc::clone(host_heap));
+                cbv_srv_uav_entry = Some(Arc::clone(&entry));
             }
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => {
                 if saw_sampler {
@@ -110,6 +113,7 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.descriptor_heaps = owned_heaps.clone();
+    rec.bound_cbv_srv_uav_heap = cbv_srv_uav_entry;
     for heap in &owned_heaps {
         rec.retain_descriptor_heap(heap);
     }

@@ -37,16 +37,18 @@ pub(super) struct QueuedBopWrite {
     pub(super) pinner: Option<Arc<dyn GuestMemoryPinner>>,
 }
 
-pub(super) struct QueuedGuestUmaCopy {
-    pub(super) copy: PendingGuestUmaCopy,
-    pub(super) query: Option<VirtualAllocationQueryCallback>,
-    pub(super) pinner: Option<Arc<dyn GuestMemoryPinner>>,
+pub(crate) struct QueuedGuestUmaCopy {
+    pub(crate) copy: PendingGuestUmaCopy,
+    pub(crate) query: Option<VirtualAllocationQueryCallback>,
+    pub(crate) pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    pub(crate) shadow_arena: Option<Arc<crate::cmdlist::ShadowArenaOwner>>,
 }
 
-pub(super) struct QueuedQueryResolve {
-    pub(super) resolve: PendingQueryResolve,
-    pub(super) query: Option<VirtualAllocationQueryCallback>,
-    pub(super) pinner: Option<Arc<dyn GuestMemoryPinner>>,
+pub(crate) struct QueuedQueryResolve {
+    pub(crate) resolve: PendingQueryResolve,
+    pub(crate) query: Option<VirtualAllocationQueryCallback>,
+    pub(crate) pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    pub(crate) shadow_arena: Option<Arc<crate::cmdlist::ShadowArenaOwner>>,
 }
 
 /// Chunk size (64 KiB) used when materializing resolved query entries into destination buffers.
@@ -85,7 +87,7 @@ pub(super) fn reserve_monotonic_timestamp_ticks(count: u32) -> u64 {
 /// readable) and `[dst .. dst + size)` (committed writable) pass `virtual_allocation_query`
 /// verification and hold live pins from `GuestMemoryPinner` (re-verified after pinning). Uses
 /// overlap-safe `std::ptr::copy`.
-pub(super) fn execute_guest_uma_copies(copies: &[QueuedGuestUmaCopy]) {
+pub(crate) fn execute_guest_uma_copies(copies: &[QueuedGuestUmaCopy]) {
     for item in copies {
         let c = item.copy;
         if c.size == 0 {
@@ -148,6 +150,9 @@ pub(super) fn execute_guest_uma_copies(copies: &[QueuedGuestUmaCopy]) {
         unsafe {
             std::ptr::copy(src_usize as *const u8, dst_usize as *mut u8, size_usize);
         }
+        if let Some(sa) = item.shadow_arena.as_deref() {
+            let _ = sa.invalidate_cpu_va_range(c.dst_va, c.size);
+        }
     }
 }
 
@@ -196,12 +201,15 @@ fn mirror_query_bytes_to_guest_va(
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_usize as *mut u8, bytes.len());
     }
+    if let Some(sa) = item.shadow_arena.as_deref() {
+        let _ = sa.invalidate_cpu_va_range(dst_va, size);
+    }
     true
 }
 
 /// Materialize deferred `ResolveQueryData` results into their destination buffers (host buffer,
 /// active shadow backing, and verified Xbox guest-VA backing when present).
-pub(super) fn execute_query_resolves(resolves: &[QueuedQueryResolve]) {
+pub(crate) fn execute_query_resolves(resolves: &[QueuedQueryResolve]) {
     let mut chunk = Vec::new();
     for item in resolves {
         let r = &item.resolve;

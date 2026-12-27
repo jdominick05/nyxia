@@ -1113,7 +1113,7 @@ fn shadow_safe_snapshot_write_protects_unshadowed_uma_and_caches_separately() {
     let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
 
     let (dev_buf, dev_bda) = host.alloc_real(4096);
-    let (shadowed_slab, _) = host.alloc_real(4096);
+    let (shadowed_slab, shadowed_bda) = host.alloc_real(4096);
     let (_shadow_chunk, shadow_chunk_bda) = host.alloc_real(4096);
     let (unshadowed_slab, unshadowed_bda) = host.alloc_real(4096);
 
@@ -1150,7 +1150,9 @@ fn shadow_safe_snapshot_write_protects_unshadowed_uma_and_caches_separately() {
             guest_base: shadowed_va,
             slab_size: 4096,
             slab_generation: shadowed_seq,
+            slab_host_bda: shadowed_bda,
             chunks: vec![(0, 4096, shadow_chunk_bda)],
+            shadow_ranges: vec![(0, 4096)],
         },
     );
 
@@ -1373,7 +1375,9 @@ fn shadow_safe_write_protected_preserves_placed_clamping_chunk_splits_and_mixed_
             guest_base: 0x1_0004_0000,
             slab_size: PAGE,
             slab_generation: shadowed_seq,
+            slab_host_bda: 0x8100_0000,
             chunks: vec![(0, PAGE, 0x9000_0000)],
+            shadow_ranges: vec![(0, PAGE)],
         },
     );
 

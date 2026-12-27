@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use gantry_host_api::descriptor::Descriptor;
 use gantry_host_api::resource::Format;
-use gantry_host_api::{DescriptorHeapId, TextureId, TextureViewId};
+use gantry_host_api::{BufferId, DescriptorHeapId, TextureId, TextureViewId};
 
 use crate::com::{E_OUTOFMEMORY, HRESULT};
 use crate::exports::{DirtyPagePoll, WatchedBufferMemory};
@@ -370,6 +370,43 @@ pub struct UavTextureSubresource {
     pub layer_count: u32,
 }
 
+/// Sparse buffer-view provenance metadata recorded on `CBV_SRV_UAV` descriptor slots so
+/// `ShadowArena` mode can reconcile descriptor-table buffer views against
+/// [`crate::cmdlist::SlabOwnershipMap`] without touching `is_rtas` views (`#1066`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BufferViewMeta {
+    /// Backing host buffer ID (e.g. UMA slab `BufferId`), or `None` when unresolved / RTAS.
+    pub slab_id: Option<BufferId>,
+    /// Byte offset inside `slab_id`.
+    pub slab_offset: u64,
+    /// Logical byte size of the view (`0` for RTAS or null views).
+    pub size: u64,
+    /// Structured buffer stride in bytes (`0` for raw/typed views).
+    pub stride: u32,
+    /// Typed buffer view format (`None` for raw/structured views).
+    pub format: Option<Format>,
+    /// `true` for UAV buffer views (`CreateUnorderedAccessView*`).
+    pub is_uav: bool,
+    /// `true` for raytracing acceleration structure SRVs (must stay raw guest VA for `F_va`).
+    pub is_rtas: bool,
+    /// Original guest virtual address of the view (`0` when unknown / Windows host BDA).
+    pub guest_va: u64,
+    /// Original host BDA written before any shadow redirection.
+    pub guest_host_bda: u64,
+    /// Whether the host descriptor slot currently points at `S_shadow`.
+    pub currently_shadow: bool,
+}
+
+impl BufferViewMeta {
+    /// Normalize mutable shadow state for immutable Xbox descriptor-token deduplication.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn normalized_for_token(mut self) -> Self {
+        self.currently_shadow = false;
+        self
+    }
+}
+
 /// Per-heap backing entry stored in [`DescriptorRegistry`].
 pub struct HeapEntry {
     /// Heap description.
@@ -383,6 +420,10 @@ pub struct HeapEntry {
     pub slots: RwLock<Vec<CpuDescriptorSlot>>,
     /// Sparse per-slot subresource metadata for `TEXTURE2D` / `TEXTURE2DARRAY` UAV views.
     pub(crate) uav_subresources: RwLock<HashMap<u32, UavTextureSubresource>>,
+    /// Sparse per-slot buffer-view metadata for `ShadowArena` descriptor reconciliation (`#1066`).
+    pub(crate) buffer_view_meta: RwLock<HashMap<u32, BufferViewMeta>>,
+    /// Last `ShadowArenaOwner::generation()` reconciled on this heap (`0` = never / dirty).
+    pub(crate) last_reconciled_shadow_gen: AtomicU64,
     /// Compact packed `(token_id | (generation << 32))` mirror state for Xbox shader-visible
     /// CBV/SRV/UAV and Sampler heaps; empty (0 bytes) for CPU-only, RTV/DSV, and Windows heaps.
     pub(crate) last_synced: Mutex<Vec<u64>>,
@@ -463,6 +504,92 @@ impl HeapEntry {
         }
     }
 
+    /// Record or clear sparse buffer-view metadata for a `CBV_SRV_UAV` descriptor slot (`#1066`).
+    pub fn set_buffer_view_meta(&self, slot: u32, meta: Option<BufferViewMeta>) {
+        let mut map = self
+            .buffer_view_meta
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        match meta {
+            Some(m) => {
+                map.insert(slot, m);
+                // Force next shadow reconciliation pass to inspect the newly written slot.
+                self.last_reconciled_shadow_gen.store(0, Ordering::Release);
+            }
+            None => {
+                map.remove(&slot);
+            }
+        }
+    }
+
+    /// Look up sparse buffer-view metadata for `slot`, if present (`#1066`).
+    #[must_use]
+    pub fn get_buffer_view_meta(&self, slot: u32) -> Option<BufferViewMeta> {
+        self.buffer_view_meta
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&slot)
+            .copied()
+    }
+
+    /// Copy sparse buffer-view metadata from `[src_start..src_start + count)` in `src` to
+    /// `[dst_start..dst_start + count)` in `self`, clearing destination entries whose source
+    /// slot has no metadata (`#1066`).
+    pub fn copy_buffer_view_meta_from(
+        &self,
+        src: &HeapEntry,
+        src_start: u32,
+        dst_start: u32,
+        count: u32,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let snapshot: Vec<Option<BufferViewMeta>> = {
+            let src_map = src
+                .buffer_view_meta
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if src_map.is_empty() {
+                // Fast check: clear destination only if `self` actually holds entries.
+                drop(src_map);
+                let mut dst_map = self
+                    .buffer_view_meta
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !dst_map.is_empty() {
+                    for i in 0..count {
+                        dst_map.remove(&(dst_start + i));
+                    }
+                }
+                return;
+            }
+            (0..count)
+                .map(|i| src_map.get(&(src_start + i)).copied())
+                .collect()
+        };
+        let mut inserted_any = false;
+        let mut dst_map = self
+            .buffer_view_meta
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        for (i, meta) in snapshot.into_iter().enumerate() {
+            let dst_slot = dst_start + i as u32;
+            match meta {
+                Some(m) => {
+                    dst_map.insert(dst_slot, m);
+                    inserted_any = true;
+                }
+                None => {
+                    dst_map.remove(&dst_slot);
+                }
+            }
+        }
+        if inserted_any {
+            self.last_reconciled_shadow_gen.store(0, Ordering::Release);
+        }
+    }
+
     /// Address of the first CPU descriptor slot in this heap's backing storage.
     ///
     /// For an owned heap this is the host-allocated 32-byte-aligned slot storage pointer; for
@@ -524,6 +651,8 @@ impl HeapEntry {
             host_heap: None,
             slots: RwLock::new(Vec::new()),
             uav_subresources: RwLock::new(HashMap::new()),
+            buffer_view_meta: RwLock::new(HashMap::new()),
+            last_reconciled_shadow_gen: AtomicU64::new(0),
             last_synced: Mutex::new(Vec::new()),
             cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(Box::new([]))),
             com_ptr: AtomicUsize::new(0),

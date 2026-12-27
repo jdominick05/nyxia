@@ -1,6 +1,7 @@
 //! Xbox-origin sampler (slot 61), SRV (slot 70), and UAV (slot 71) descriptor-view handlers.
 
 use crate::com::{E_FAIL, E_INVALIDARG, GUID, HRESULT, S_OK};
+use crate::heap::BufferViewMeta;
 use crate::resource::DualDepthUavState;
 use crate::trace::{
     DepthUavViewDiag, XboxCreateSrvXInlineMeta, classify_host_pipeline_error,
@@ -32,7 +33,8 @@ use super::super::descriptors::{
     is_valid_rtas_srv_location, resolve_descriptor_destination, resolve_dual_uav_storage_format,
     resolve_non_dual_depth_srv_format, resolve_or_auto_import_xbox_host_address,
     resolve_uav_texture_subresource, resolve_uav_texture_view_dimension, srv_aspect_for_format,
-    write_shader_descriptor, write_shader_descriptor_with_uav_subresource,
+    write_shader_descriptor, write_shader_descriptor_with_buffer_meta,
+    write_shader_descriptor_with_uav_subresource,
 };
 use super::super::resources::resolve_or_create_xbox_texture;
 use super::super::{DeviceOrigin, ID3D12Device, is_active_device};
@@ -223,11 +225,24 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
         } else {
             BufferView::raw(0, 0)
         };
-        return if write_shader_descriptor(
+        let rtas_meta = valid.then_some(BufferViewMeta {
+            slab_id: None,
+            slab_offset: 0,
+            size: 0,
+            stride: 0,
+            format: None,
+            is_uav: false,
+            is_rtas: true,
+            guest_va: location,
+            guest_host_bda: location,
+            currently_shadow: false,
+        });
+        return if write_shader_descriptor_with_buffer_meta(
             &dev.state,
             &resolved.entry,
             resolved.slot,
             Descriptor::Buffer(bv),
+            rtas_meta,
         ) {
             trace.status = if valid { "written" } else { "null-written" };
             S_OK
@@ -341,11 +356,29 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
             stride,
             format: typed_fmt,
         };
-        if write_shader_descriptor(
+        let buf_meta = dev
+            .state
+            .buffer_addrs
+            .resolve_covering(guest_addr, size.max(1))
+            .or_else(|| dev.state.buffer_addrs.resolve(guest_addr))
+            .map(|(slab_id, slab_offset, _)| BufferViewMeta {
+                slab_id: Some(slab_id),
+                slab_offset,
+                size,
+                stride,
+                format: typed_fmt,
+                is_uav: false,
+                is_rtas: false,
+                guest_va: guest_addr,
+                guest_host_bda: address,
+                currently_shadow: false,
+            });
+        if write_shader_descriptor_with_buffer_meta(
             &dev.state,
             &resolved.entry,
             resolved.slot,
             Descriptor::Buffer(bv),
+            buf_meta,
         ) {
             trace.status = "written";
             S_OK
@@ -1056,11 +1089,29 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             stride,
             format: typed_fmt,
         };
-        if write_shader_descriptor(
+        let buf_meta = dev
+            .state
+            .buffer_addrs
+            .resolve_covering(guest_addr, size.max(1))
+            .or_else(|| dev.state.buffer_addrs.resolve(guest_addr))
+            .map(|(slab_id, slab_offset, _)| BufferViewMeta {
+                slab_id: Some(slab_id),
+                slab_offset,
+                size,
+                stride,
+                format: typed_fmt,
+                is_uav: true,
+                is_rtas: false,
+                guest_va: guest_addr,
+                guest_host_bda: address,
+                currently_shadow: false,
+            });
+        if write_shader_descriptor_with_buffer_meta(
             &dev.state,
             &resolved.entry,
             resolved.slot,
             Descriptor::Buffer(bv),
+            buf_meta,
         ) {
             trace.status = "written";
         } else {

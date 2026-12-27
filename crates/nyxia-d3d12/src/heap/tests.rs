@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorRange};
@@ -33,6 +33,8 @@ fn test_entry(count: u32) -> Arc<HeapEntry> {
         host_heap: None,
         slots: RwLock::new(slots),
         uav_subresources: RwLock::new(HashMap::new()),
+        buffer_view_meta: RwLock::new(HashMap::new()),
+        last_reconciled_shadow_gen: AtomicU64::new(0),
         last_synced: Mutex::new(Vec::new()),
         cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
         com_ptr: AtomicUsize::new(0),
@@ -51,6 +53,8 @@ fn placed_entry(count: u32, address: usize) -> Arc<HeapEntry> {
         host_heap: None,
         slots: RwLock::new(slots),
         uav_subresources: RwLock::new(HashMap::new()),
+        buffer_view_meta: RwLock::new(HashMap::new()),
+        last_reconciled_shadow_gen: AtomicU64::new(0),
         last_synced: Mutex::new(Vec::new()),
         cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
             address,
@@ -474,6 +478,8 @@ fn malformed_backing_ranges_fail_closed() {
             host_heap: None,
             slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
             uav_subresources: RwLock::new(HashMap::new()),
+            buffer_view_meta: RwLock::new(HashMap::new()),
+            last_reconciled_shadow_gen: AtomicU64::new(0),
             last_synced: Mutex::new(Vec::new()),
             cpu_backing: HeapCpuBacking::Placed(PlacementBacking { address, byte_len }),
             com_ptr: AtomicUsize::new(0),
@@ -1118,6 +1124,8 @@ fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
                 )),
                 slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
                 uav_subresources: RwLock::new(HashMap::new()),
+                buffer_view_meta: RwLock::new(HashMap::new()),
+                last_reconciled_shadow_gen: AtomicU64::new(0),
                 last_synced: Mutex::new(vec![0u64; 4]),
                 cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
                     address: *addr,
@@ -1143,6 +1151,8 @@ fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
                 )),
                 slots: RwLock::new(slots),
                 uav_subresources: RwLock::new(HashMap::new()),
+                buffer_view_meta: RwLock::new(HashMap::new()),
+                last_reconciled_shadow_gen: AtomicU64::new(0),
                 last_synced: Mutex::new(vec![0u64; 4]),
                 cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
                 com_ptr: AtomicUsize::new(0),
