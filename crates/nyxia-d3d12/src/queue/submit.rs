@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use gantry_host_api::command::SubmitDesc;
-use gantry_host_api::{CommandListId, FenceId, GpuError, GpuResult};
+use gantry_host_api::{CommandListId, FenceId, GpuError};
 
 use crate::cmdlist::ID3D12GraphicsCommandList;
 use crate::com::{E_FAIL, E_INVALIDARG, HRESULT, S_OK};
@@ -16,8 +16,9 @@ use crate::fence::ID3D12Fence;
 use crate::types::D3D12_COMMAND_QUEUE_DESC;
 
 use super::completion::{
-    CompletionWorkItem, QueueCompletionWorker, QueueTimeline, QueuedBopWrite, QueuedGuestUmaCopy,
-    QueuedQueryResolve, ScratchBufferReaper, execute_guest_uma_copies, execute_query_resolves,
+    COMPLETION_DROP_TIMEOUT, CompletionWorkItem, QueueCompletionWorker, QueueTimeline,
+    QueuedBopWrite, QueuedGuestUmaCopy, QueuedQueryResolve, ScratchBufferReaper,
+    execute_guest_uma_copies, execute_query_resolves, wait_fence_for_shutdown,
 };
 use super::diag::{
     QueueDiagOperation, QueueDiagStage, report_queue_diag_failure, trace_execute_command_lists_x,
@@ -36,6 +37,36 @@ pub(super) const SUBMIT_CHUNK_MAX_SEGMENTS: usize = 8;
 /// compute segments.
 pub(super) const SUBMIT_CHUNK_SIZE: usize = 4;
 
+/// Failure details returned by [`submit_ids_possibly_chunked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChunkSubmitError {
+    error: GpuError,
+    /// Number of leading chunks accepted by `HostGpu::submit` before failure.
+    submitted_prefix_chunks: usize,
+    /// When `submitted_prefix_chunks > 0`, the `(chain_fence, target_value)` covering all
+    /// accepted prefix chunks on the GPU.
+    chain_wait_target: Option<(FenceId, u64)>,
+}
+
+/// Wait bounded on any prefix chunks already submitted to the host before returning from a failed
+/// chunked `ExecuteCommandLists` so callers never drop staging/table buffers while partial GPU
+/// work may still be in flight. Returns `true` when no prefix chunks were submitted or when the
+/// chain fence confirmed completion.
+fn quiesce_submitted_prefix_chunks(
+    host: &dyn gantry_host_api::HostGpu,
+    err: &ChunkSubmitError,
+) -> bool {
+    if err.submitted_prefix_chunks == 0 {
+        return true;
+    }
+    match err.chain_wait_target {
+        Some((chain_fence, chain_target)) => {
+            wait_fence_for_shutdown(host, chain_fence, chain_target, COMPLETION_DROP_TIMEOUT)
+        }
+        None => false,
+    }
+}
+
 /// Submit `ids` either in a single `HostGpu::submit` call (normal batches with
 /// `ids.len() <= SUBMIT_CHUNK_MAX_SEGMENTS` and no split compute command lists) or in bounded
 /// chunks chained asynchronously via `state.chunk_chain_fence` with zero CPU `wait_fence` stalls.
@@ -49,13 +80,13 @@ pub(super) const SUBMIT_CHUNK_SIZE: usize = 4;
 ///   covering the final chunk's wait reference to `chain_fence`.
 /// - `chain.last_submitted` advances only after `host.submit` returns `Ok(())`; on the first chunk
 ///   error submission stops immediately without submitting subsequent chunks or signalling
-///   `final_signal`.
+///   `final_signal`, and returns the accepted prefix count plus its covering chain fence target.
 fn submit_ids_possibly_chunked(
     state: &CommandQueueState,
     ids: &[CommandListId],
     any_split_compute: bool,
     final_signal: Option<(FenceId, u64)>,
-) -> GpuResult<()> {
+) -> Result<(), ChunkSubmitError> {
     struct SubmitCpuTimerGuard(Instant);
     impl Drop for SubmitCpuTimerGuard {
         fn drop(&mut self) {
@@ -71,7 +102,14 @@ fn submit_ids_possibly_chunked(
         if let Some((fence, value)) = final_signal {
             submit_desc = submit_desc.signalling(fence, value);
         }
-        return state.host.submit(&submit_desc);
+        return state
+            .host
+            .submit(&submit_desc)
+            .map_err(|error| ChunkSubmitError {
+                error,
+                submitted_prefix_chunks: 0,
+                chain_wait_target: None,
+            });
     }
 
     let chunk_size = if any_split_compute {
@@ -84,19 +122,31 @@ fn submit_ids_possibly_chunked(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if chain_guard.is_none() {
-        let fence = state.host.create_fence(0)?;
+        let fence = state
+            .host
+            .create_fence(0)
+            .map_err(|error| ChunkSubmitError {
+                error,
+                submitted_prefix_chunks: 0,
+                chain_wait_target: None,
+            })?;
         *chain_guard = Some(ChunkChainFence {
             fence,
             last_submitted: 0,
         });
     }
     let Some(chain) = chain_guard.as_mut() else {
-        return Err(GpuError::InvalidHandle);
+        return Err(ChunkSubmitError {
+            error: GpuError::InvalidHandle,
+            submitted_prefix_chunks: 0,
+            chain_wait_target: None,
+        });
     };
     let chain_fence = chain.fence;
     let total_chunks = ids.len().div_ceil(chunk_size);
     for (chunk_idx, chunk) in ids.chunks(chunk_size).enumerate() {
         let is_last = chunk_idx + 1 == total_chunks;
+        let chain_wait_target = (chunk_idx > 0).then_some((chain_fence, chain.last_submitted));
         let mut submit_desc = SubmitDesc::new(chunk);
         if chunk_idx > 0 {
             submit_desc = submit_desc.waiting_on(chain_fence, chain.last_submitted);
@@ -109,7 +159,11 @@ fn submit_ids_possibly_chunked(
                 let next = chain
                     .last_submitted
                     .checked_add(1)
-                    .ok_or(GpuError::OutOfRange)?;
+                    .ok_or(ChunkSubmitError {
+                        error: GpuError::OutOfRange,
+                        submitted_prefix_chunks: chunk_idx,
+                        chain_wait_target,
+                    })?;
                 submit_desc = submit_desc.signalling(chain_fence, next);
                 Some(next)
             }
@@ -117,11 +171,22 @@ fn submit_ids_possibly_chunked(
             let next = chain
                 .last_submitted
                 .checked_add(1)
-                .ok_or(GpuError::OutOfRange)?;
+                .ok_or(ChunkSubmitError {
+                    error: GpuError::OutOfRange,
+                    submitted_prefix_chunks: chunk_idx,
+                    chain_wait_target,
+                })?;
             submit_desc = submit_desc.signalling(chain_fence, next);
             Some(next)
         };
-        state.host.submit(&submit_desc)?;
+        state
+            .host
+            .submit(&submit_desc)
+            .map_err(|error| ChunkSubmitError {
+                error,
+                submitted_prefix_chunks: chunk_idx,
+                chain_wait_target,
+            })?;
         if let Some(next) = next_chain_val {
             chain.last_submitted = next;
         }
@@ -462,18 +527,60 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 }
             }
             if !grouped.is_empty() {
-                let _ = obj.state.host.wait_idle();
-                for (_, rt_control, subranges) in grouped {
-                    if subranges.is_empty() {
-                        continue;
+                if let Err(error) = obj.state.host.wait_idle() {
+                    let is_device_lost = matches!(error, GpuError::DeviceLost);
+                    if is_device_lost {
+                        let tl_guard = obj
+                            .state
+                            .timeline
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if let Some(tl) = tl_guard.as_ref() {
+                            tl.reaper.mark_failed_with_reason(true);
+                        }
+                        drop(tl_guard);
+                        if let Some(device_timeline) = obj.state.upload_tracker.device_timeline() {
+                            device_timeline.mark_queue_failed();
+                        }
                     }
-                    let before_reads =
-                        crate::rt_control::read_shadow_subranges(&*obj.state.host, &subranges);
-                    bvh_validate_targets.push(PendingBvhValidateTarget {
-                        rt_control,
-                        subranges,
-                        before_reads,
-                    });
+                    for (_, rt_control, subranges) in grouped {
+                        let count = subranges.len() as u64;
+                        if count > 0 {
+                            rt_control.record_bvh_validation(
+                                &crate::rt_control::BvhValidationSnapshot {
+                                    subranges_unchecked: count,
+                                    ..crate::rt_control::BvhValidationSnapshot::default()
+                                },
+                            );
+                        }
+                    }
+                    report_queue_diag_failure(
+                        QueueDiagOperation::ExecuteCommandLists,
+                        QueueDiagStage::BvhValidateWait,
+                        obj.state.desc,
+                        num_command_lists,
+                        ids.len(),
+                        None,
+                        Some(any_resubmitted),
+                        &error,
+                    );
+                    if is_device_lost {
+                        destroy_pending_replays(pending_replays);
+                        return;
+                    }
+                } else {
+                    for (_, rt_control, subranges) in grouped {
+                        if subranges.is_empty() {
+                            continue;
+                        }
+                        let before_reads =
+                            crate::rt_control::read_shadow_subranges(&*obj.state.host, &subranges);
+                        bvh_validate_targets.push(PendingBvhValidateTarget {
+                            rt_control,
+                            subranges,
+                            before_reads,
+                        });
+                    }
                 }
             }
         }
@@ -543,7 +650,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 record_unchecked_bvh_validate_targets(bvh_validate_targets);
                 report_queue_diag_failure(
                     QueueDiagOperation::ExecuteCommandLists,
-                    QueueDiagStage::Submit,
+                    QueueDiagStage::ReaperFailed,
                     obj.state.desc,
                     num_command_lists,
                     ids.len(),
@@ -673,25 +780,43 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     obj.state.harvest_rt_timestamps();
                     obj.state.upload_tracker.reap_deferred(&*obj.state.host);
                     if !bvh_validate_targets.is_empty() {
-                        let wait_ok = obj
-                            .state
-                            .host
-                            .wait_fence(reaper.fence(), ticket, None)
-                            .is_ok();
-                        for target in bvh_validate_targets {
-                            let after_reads = if wait_ok {
-                                crate::rt_control::read_shadow_subranges(
-                                    &*obj.state.host,
-                                    &target.subranges,
-                                )
-                            } else {
-                                vec![None; target.subranges.len()]
-                            };
-                            let _ = crate::rt_control::validate_and_record_subranges(
-                                &target.rt_control,
-                                &target.before_reads,
-                                &after_reads,
-                            );
+                        match obj.state.host.wait_fence(reaper.fence(), ticket, None) {
+                            Ok(()) => {
+                                for target in bvh_validate_targets {
+                                    let after_reads = crate::rt_control::read_shadow_subranges(
+                                        &*obj.state.host,
+                                        &target.subranges,
+                                    );
+                                    let _ = crate::rt_control::validate_and_record_subranges(
+                                        &target.rt_control,
+                                        &target.before_reads,
+                                        &after_reads,
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                reaper.mark_failed_with_reason(matches!(
+                                    error,
+                                    GpuError::DeviceLost
+                                ));
+                                if let Some(device_timeline) =
+                                    obj.state.upload_tracker.device_timeline()
+                                {
+                                    device_timeline.mark_queue_failed();
+                                }
+                                report_queue_diag_failure(
+                                    QueueDiagOperation::ExecuteCommandLists,
+                                    QueueDiagStage::BvhValidateWait,
+                                    obj.state.desc,
+                                    num_command_lists,
+                                    ids.len(),
+                                    Some(ticket),
+                                    Some(any_resubmitted),
+                                    &error,
+                                );
+                                record_unchecked_bvh_validate_targets(bvh_validate_targets);
+                                return;
+                            }
                         }
                     }
                     crate::trace::record_completed_gpu_submission();
@@ -703,10 +828,18 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         None,
                     );
                 }
-                Err(error) => {
+                Err(chunk_err) => {
+                    let is_device_lost = matches!(chunk_err.error, GpuError::DeviceLost);
+                    let quiesce_ok = quiesce_submitted_prefix_chunks(&*obj.state.host, &chunk_err);
                     let count_diag_fault = any_diag_psb_uma_admitted
                         && tl.reaper.remove_diag_psb_uma_ticket(ticket)
-                        && matches!(error, GpuError::DeviceLost);
+                        && is_device_lost;
+                    if is_device_lost || !quiesce_ok {
+                        tl.reaper.mark_failed_with_reason(is_device_lost);
+                        if let Some(device_timeline) = obj.state.upload_tracker.device_timeline() {
+                            device_timeline.mark_queue_failed();
+                        }
+                    }
                     drop(tl_guard);
                     record_unchecked_bvh_validate_targets(bvh_validate_targets);
                     if count_diag_fault {
@@ -720,7 +853,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         ids.len(),
                         None,
                         Some(any_resubmitted),
-                        &error,
+                        &chunk_err.error,
                     );
                 }
             }
@@ -784,16 +917,25 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     None,
                 );
             }
-            Err(error) => report_queue_diag_failure(
-                QueueDiagOperation::ExecuteCommandLists,
-                QueueDiagStage::Submit,
-                obj.state.desc,
-                num_command_lists,
-                ids.len(),
-                None,
-                Some(any_resubmitted),
-                &error,
-            ),
+            Err(chunk_err) => {
+                let is_device_lost = matches!(chunk_err.error, GpuError::DeviceLost);
+                let quiesce_ok = quiesce_submitted_prefix_chunks(&*obj.state.host, &chunk_err);
+                if (is_device_lost || !quiesce_ok)
+                    && let Some(device_timeline) = obj.state.upload_tracker.device_timeline()
+                {
+                    device_timeline.mark_queue_failed();
+                }
+                report_queue_diag_failure(
+                    QueueDiagOperation::ExecuteCommandLists,
+                    QueueDiagStage::Submit,
+                    obj.state.desc,
+                    num_command_lists,
+                    ids.len(),
+                    None,
+                    Some(any_resubmitted),
+                    &chunk_err.error,
+                );
+            }
         }
     } else {
         destroy_pending_replays(pending_replays);

@@ -6254,3 +6254,1100 @@ fn diag_psb_uma_submit_window_races_do_not_under_or_over_count() {
         assert_eq!(delta.diag_psb_uma_gpu_faults, 1);
     }
 }
+
+#[cfg(test)]
+mod issue_1038_tests {
+    use super::super::completion::{QueueTimeline, ScratchBufferReaper};
+    use super::super::diag::{
+        QueueDiagOperation, QueueDiagOutcome, QueueDiagStage, format_queue_submit_diag,
+    };
+    use super::super::submit::queue_execute_command_lists;
+    use super::super::{new_command_queue, new_command_queue_for_device};
+    use crate::cmdlist::{BufferAddressRegistry, new_command_list};
+    use crate::device::DeviceOrigin;
+    use crate::heap::DescriptorRegistry;
+    use crate::resource::UploadTracker;
+    use crate::types::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC};
+    use gantry_host_api::command::{
+        Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+        DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+        ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    };
+    use gantry_host_api::descriptor::{
+        Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+    };
+    use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, GpuAddress, MappedRange, MemoryClass, TextureDesc, TextureViewDesc,
+    };
+    use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+    use gantry_host_api::{
+        BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuError, GpuResult,
+        GraphicsPipelineId, HostGpu, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+    };
+    use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn queue_diag_formats_reaper_failed_and_bvh_validate_wait_stages() {
+        let desc = D3D12_COMMAND_QUEUE_DESC {
+            ty: 0,
+            priority: 0,
+            flags: 0,
+            node_mask: 1,
+        };
+        let reaper_line = format_queue_submit_diag(
+            QueueDiagOperation::ExecuteCommandLists,
+            QueueDiagStage::ReaperFailed,
+            desc,
+            2,
+            3,
+            None,
+            Some(false),
+            QueueDiagOutcome::Failed(&GpuError::DeviceLost),
+        );
+        assert!(
+            reaper_line.contains("ID3D12CommandQueue::ExecuteCommandLists reaper_failed failed:"),
+            "unexpected reaper_failed line: {reaper_line}"
+        );
+        assert!(reaper_line.contains("DeviceLost"));
+
+        let bvh_line = format_queue_submit_diag(
+            QueueDiagOperation::ExecuteCommandLists,
+            QueueDiagStage::BvhValidateWait,
+            desc,
+            1,
+            1,
+            Some(7),
+            Some(false),
+            QueueDiagOutcome::Failed(&GpuError::DeviceLost),
+        );
+        assert!(
+            bvh_line.contains("ID3D12CommandQueue::ExecuteCommandLists bvh_validate_wait failed:"),
+            "unexpected bvh_validate_wait line: {bvh_line}"
+        );
+        assert!(bvh_line.contains("fence_value=7"));
+        assert!(bvh_line.contains("DeviceLost"));
+    }
+
+    type SubmitHook = Box<dyn Fn(&MockHost, &SubmitDesc<'_>, usize) -> GpuResult<()> + Send>;
+
+    /// Configurable MockHost wrapper for deterministic #1038 failure-injection tests.
+    struct FaultInjectingQueueHost {
+        inner: MockHost,
+        submit_count: std::sync::atomic::AtomicUsize,
+        fail_submit_on_call: Mutex<Option<(usize, GpuError)>>,
+        submit_signal_prefix_fences: std::sync::atomic::AtomicBool,
+        fail_wait_fence: Mutex<Option<GpuError>>,
+        fail_wait_idle: Mutex<Option<GpuError>>,
+        wait_fence_calls: Mutex<Vec<(FenceId, u64)>>,
+        events: Mutex<Vec<(&'static str, u64)>>,
+        destroyed_buffers: Mutex<Vec<BufferId>>,
+        copy_buffer_calls: std::sync::atomic::AtomicUsize,
+        on_submit_hook: Mutex<Option<SubmitHook>>,
+    }
+
+    impl FaultInjectingQueueHost {
+        fn new() -> Self {
+            Self {
+                inner: MockHost::new(),
+                submit_count: std::sync::atomic::AtomicUsize::new(0),
+                fail_submit_on_call: Mutex::new(None),
+                submit_signal_prefix_fences: std::sync::atomic::AtomicBool::new(false),
+                fail_wait_fence: Mutex::new(None),
+                fail_wait_idle: Mutex::new(None),
+                wait_fence_calls: Mutex::new(Vec::new()),
+                events: Mutex::new(Vec::new()),
+                destroyed_buffers: Mutex::new(Vec::new()),
+                copy_buffer_calls: std::sync::atomic::AtomicUsize::new(0),
+                on_submit_hook: Mutex::new(None),
+            }
+        }
+    }
+
+    impl HostGpu for FaultInjectingQueueHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.destroyed_buffers.lock().unwrap().push(buffer);
+            self.events.lock().unwrap().push(("destroy_buffer", 0));
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first_slot: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first_slot, descriptors)
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, root: RootSignatureId) {
+            self.inner.destroy_root_signature(root);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn global_barriers(
+            &self,
+            list: CommandListId,
+            barriers: &[gantry_host_api::execution::GlobalBarrier],
+        ) -> GpuResult<()> {
+            self.inner.global_barriers(list, barriers)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.copy_buffer_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            pass: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, pass)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(&self, list: CommandListId, rc: RootConstants<'_>) -> GpuResult<()> {
+            self.inner.set_root_constants(list, rc)
+        }
+        fn set_root_descriptor(&self, list: CommandListId, rd: RootDescriptor) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, rd)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial)
+        }
+        fn destroy_fence(&self, fence: FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            if let Some(err) = *self.fail_wait_fence.lock().unwrap() {
+                return Err(err);
+            }
+            self.inner.fence_value(fence)
+        }
+        fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.wait_fence_calls.lock().unwrap().push((fence, value));
+            self.events.lock().unwrap().push(("wait_fence", value));
+            if let Some(err) = *self.fail_wait_fence.lock().unwrap() {
+                return Err(err);
+            }
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            let call_idx = self.submit_count.fetch_add(1, Ordering::AcqRel);
+            self.events
+                .lock()
+                .unwrap()
+                .push(("submit", call_idx as u64));
+            if let Some((target_idx, err)) = *self.fail_submit_on_call.lock().unwrap()
+                && call_idx == target_idx
+            {
+                return Err(err);
+            }
+            if let Some(hook) = self.on_submit_hook.lock().unwrap().as_ref() {
+                return hook(&self.inner, desc, call_idx);
+            }
+            let res = self.inner.submit(desc);
+            if res.is_ok()
+                && self.submit_signal_prefix_fences.load(Ordering::Acquire)
+                && let Some(sig) = desc.signal
+            {
+                let _ = self.inner.signal_fence(sig.fence, sig.value);
+            }
+            res
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.events.lock().unwrap().push(("wait_idle", 0));
+            if let Some(err) = *self.fail_wait_idle.lock().unwrap() {
+                return Err(err);
+            }
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+    }
+
+    #[test]
+    fn submit_device_lost_marks_reaper_and_device_timeline_failed_and_short_circuits() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+
+        let host_impl = Arc::new(FaultInjectingQueueHost::new());
+        *host_impl.fail_submit_on_call.lock().unwrap() = Some((0, GpuError::DeviceLost));
+        let host: Arc<dyn HostGpu> = host_impl.clone();
+
+        let device_timeline = Arc::new(crate::resource::DeviceTimeline::new());
+        let buf_reaper = Arc::new(crate::resource::DeferredBufferReaper::with_timeline(
+            Arc::clone(&device_timeline),
+        ));
+        let upload_tracker = Arc::new(UploadTracker::with_device_reapers(
+            &host,
+            None,
+            Arc::clone(&device_timeline),
+            buf_reaper,
+        ));
+        let queue = new_command_queue(
+            Arc::clone(&host),
+            upload_tracker,
+            D3D12_COMMAND_QUEUE_DESC::default(),
+        );
+        let cl = new_command_list(
+            Arc::clone(&host),
+            Arc::new(DescriptorRegistry::default()),
+            Arc::new(BufferAddressRegistry::default()),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("cl");
+        cl.state.set_diag_psb_uma_admitted_for_test(true);
+        let vtbl = unsafe { &*cl.vtbl };
+        assert_eq!(unsafe { (vtbl.close)(cl.as_void_ptr()) }, crate::com::S_OK);
+
+        let ptrs: [*mut c_void; 1] = [cl.as_void_ptr()];
+        unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, ptrs.as_ptr()) };
+
+        let reaper = queue
+            .state
+            .timeline
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("timeline initialized")
+            .reaper
+            .clone();
+        assert!(
+            reaper.is_failed(),
+            "reaper must be marked failed on DeviceLost"
+        );
+        assert!(
+            device_timeline.any_queue_failed(),
+            "DeviceTimeline must be marked failed on DeviceLost"
+        );
+        assert_eq!(host_impl.submit_count.load(Ordering::Acquire), 1);
+        let delta1 = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(delta1.diag_psb_uma_gpu_faults, 1);
+
+        // Second submit must short-circuit via `reaper.is_failed()` (`QueueDiagStage::ReaperFailed`)
+        // without calling `host.submit` again and without double-counting GPU faults.
+        unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, ptrs.as_ptr()) };
+        assert_eq!(
+            host_impl.submit_count.load(Ordering::Acquire),
+            1,
+            "failed reaper must short-circuit subsequent ExecuteCommandLists before host.submit"
+        );
+        let delta2 = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(delta2.diag_psb_uma_gpu_faults, 1);
+    }
+
+    #[test]
+    fn chunked_submit_partial_failure_waits_chain_fence_and_fails_closed_on_device_lost() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        // Helper: create a closed command list whose replay materializes a fresh device-local
+        // VaTableUpload so dropping `pending_replay_va_uploads` exercises `DeferredBufferReaper`.
+        let build_replay_va_fixture = |host: &Arc<dyn HostGpu>| {
+            let device_timeline = Arc::new(crate::resource::DeviceTimeline::new());
+            let buf_reaper = Arc::new(crate::resource::DeferredBufferReaper::with_timeline(
+                Arc::clone(&device_timeline),
+            ));
+            let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+            let va_owner = Arc::new(crate::cmdlist::va_table::GpuVaTableOwner::new(
+                Arc::clone(host),
+                Arc::clone(&buffer_addrs),
+                Arc::clone(&buf_reaper),
+            ));
+            let slab_buf = host
+                .create_buffer(
+                    &BufferDesc::new(
+                        65536,
+                        BufferUsage {
+                            shader_read: true,
+                            unordered_access: true,
+                            copy_source: true,
+                            copy_dest: true,
+                            ..BufferUsage::NONE
+                        },
+                    )
+                    .in_memory(MemoryClass::Upload),
+                )
+                .expect("slab");
+            let slab_va = 0x4000_0000u64;
+            buffer_addrs.insert_uma_slab(slab_va, 65536, slab_buf);
+            let dev_buf = host
+                .create_buffer(
+                    &BufferDesc::new(
+                        65536,
+                        BufferUsage {
+                            shader_read: true,
+                            unordered_access: true,
+                            copy_source: true,
+                            copy_dest: true,
+                            ..BufferUsage::NONE
+                        },
+                    )
+                    .in_memory(MemoryClass::Upload),
+                )
+                .expect("dev");
+            let dev_va = 0x4100_0000u64;
+            buffer_addrs.insert(dev_va, 65536, dev_buf);
+            let upload_tracker = Arc::new(UploadTracker::with_device_reapers(
+                host,
+                None,
+                Arc::clone(&device_timeline),
+                Arc::clone(&buf_reaper),
+            ));
+            let descriptors = Arc::new(DescriptorRegistry::default());
+            let queue = new_command_queue_for_device(
+                Arc::clone(host),
+                upload_tracker,
+                Arc::clone(&descriptors),
+                D3D12_COMMAND_QUEUE_DESC::default(),
+                DeviceOrigin::Xbox,
+                None,
+                Some(Arc::clone(&buffer_addrs)),
+                None,
+            );
+            let rs_id = host
+                .create_root_signature(&RootSignatureDesc::new(&[
+                    gantry_host_api::pipeline::RootParameter::Uav {
+                        shader_register: 0,
+                        register_space: 0,
+                    },
+                    gantry_host_api::pipeline::RootParameter::Uav {
+                        shader_register: 1,
+                        register_space: 0,
+                    },
+                    gantry_host_api::pipeline::RootParameter::Constants {
+                        shader_register: 0,
+                        register_space: 0,
+                        dword_count: 8,
+                    },
+                ]))
+                .expect("rs");
+            let root_params = vec![
+                crate::root_sig::RootParamMeta::Uav {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+                crate::root_sig::RootParamMeta::Uav {
+                    shader_register: 1,
+                    register_space: 0,
+                },
+                crate::root_sig::RootParamMeta::Constants {
+                    shader_register: 0,
+                    register_space: 0,
+                    dword_count: 8,
+                },
+            ];
+            let rs = crate::root_sig::new_root_signature(
+                Arc::clone(host),
+                rs_id,
+                root_params.clone(),
+                Vec::new(),
+            );
+            let spirv: [u32; 5] = [0x0723_0203, 0x0001_0500, 0, 1, 0];
+            let pso_id = host
+                .create_compute_pipeline(&ComputePipelineDesc::new(
+                    rs_id,
+                    gantry_host_api::pipeline::ShaderDesc::new(
+                        gantry_host_api::pipeline::ShaderStage::Compute,
+                        gantry_host_api::pipeline::ShaderCode::Spirv(&spirv),
+                        "main",
+                    ),
+                ))
+                .expect("pso");
+            let meta = crate::pipeline::ComputeSpirvMeta {
+                uses_va_translated_bda: true,
+                va_table_root_param: Some(2),
+                uses_unguarded_psb_bitcast: false,
+                uses_guarded_mutating_psb_bitcast: true,
+                mutating_root_param_mask: (1u64 << 0) | (1u64 << 1),
+                mutating_unknown_root: false,
+                ..Default::default()
+            };
+            let pso = crate::pipeline::new_compute_pipeline_with_root_params_and_meta(
+                Arc::clone(host),
+                pso_id,
+                root_params,
+                meta,
+            );
+            let rt_control = Arc::new(crate::rt_control::RtControlState::with_config(
+                crate::rt_control::RtControlConfig::default(),
+            ));
+            rt_control.set_diag_psb_uma_mode(crate::rt_control::DiagPsbUmaMode::ShadowArena);
+            let shadow_arena = Arc::new(crate::cmdlist::shadow_arena::ShadowArenaOwner::new(
+                Arc::clone(host),
+                Arc::clone(&buffer_addrs),
+                Arc::clone(&buf_reaper),
+            ));
+            let handle_reaper = Arc::new(crate::host_handle::DeferredHostHandleReaper::new());
+            let cl = crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+                Arc::clone(host),
+                descriptors,
+                buffer_addrs,
+                Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+                None,
+                None,
+                handle_reaper,
+                Some(Arc::clone(&device_timeline)),
+                Some(Arc::clone(&va_owner)),
+                rt_control,
+                None,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+            )
+            .expect("cl");
+            cl.state.set_shadow_arena(shadow_arena);
+            unsafe {
+                let xvt = &*(cl.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+                // Dispatch 1 binds both params (dev_buf + slab_buf) and records VA-table root consts.
+                (xvt.set_compute_root_signature)(cl.as_void_ptr(), rs.as_void_ptr());
+                (xvt.set_pipeline_state)(cl.as_void_ptr(), pso.as_void_ptr());
+                (xvt.set_compute_root_unordered_access_view)(cl.as_void_ptr(), 0, dev_va);
+                (xvt.set_compute_root_unordered_access_view)(cl.as_void_ptr(), 1, dev_va + 256);
+                (xvt.dispatch)(cl.as_void_ptr(), 1, 1, 1);
+                // ClearState preserves `segment_bound_descriptor_params`, so leaving param 1 unbound
+                // forces a split compute segment on Dispatch 2.
+                (xvt.clear_state)(cl.as_void_ptr(), std::ptr::null_mut());
+                (xvt.set_compute_root_signature)(cl.as_void_ptr(), rs.as_void_ptr());
+                (xvt.set_pipeline_state)(cl.as_void_ptr(), pso.as_void_ptr());
+                (xvt.set_compute_root_unordered_access_view)(cl.as_void_ptr(), 0, dev_va);
+                (xvt.dispatch)(cl.as_void_ptr(), 1, 1, 1);
+                assert_eq!(
+                    (xvt.close)(cl.as_void_ptr()),
+                    crate::com::S_OK,
+                    "close failed: op={:?} reason={:?}",
+                    cl.state.last_recorded_error_op(),
+                    cl.state.last_recorded_error_reason()
+                );
+            }
+            assert!(cl.state.has_split_compute_segments());
+            let _ = slab_va;
+            (queue, cl, rs, pso, device_timeline, buf_reaper)
+        };
+
+        // Sub-case 1: Chunk 0 succeeds (signalling chain_fence=1), chunk 1 fails with non-DeviceLost
+        // error, and chain_fence wait returns Ok(()). `wait_fence(chain_fence, 1)` MUST run BEFORE
+        // any `destroy_buffer` call on the discarded VaTableUpload buffers.
+        {
+            let host_impl = Arc::new(FaultInjectingQueueHost::new());
+            host_impl
+                .submit_signal_prefix_fences
+                .store(true, Ordering::Release);
+            *host_impl.fail_submit_on_call.lock().unwrap() = Some((1, GpuError::InvalidHandle));
+            let host: Arc<dyn HostGpu> = host_impl.clone();
+            let (queue, cl, _rs, _pso, device_timeline, _buf_reaper) =
+                build_replay_va_fixture(&host);
+            // Pass `cl` twice to force replay (producing `pending_replay_va_uploads`) AND split compute
+            // chunking (`chunk_size == 1`).
+            let ptrs: [*mut c_void; 2] = [cl.as_void_ptr(), cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 2, ptrs.as_ptr()) };
+
+            assert_eq!(host_impl.submit_count.load(Ordering::Acquire), 2);
+            let waits = host_impl.wait_fence_calls.lock().unwrap();
+            assert!(
+                waits.iter().any(|&(_, val)| val == 1),
+                "must wait on chain_fence=1 for accepted chunk 0, got {waits:?}"
+            );
+            let events = host_impl.events.lock().unwrap();
+            let wait_pos = events
+                .iter()
+                .position(|&(ev, val)| ev == "wait_fence" && val == 1)
+                .expect("wait_fence event");
+            if let Some(destroy_pos) = events.iter().position(|&(ev, _)| ev == "destroy_buffer") {
+                assert!(
+                    wait_pos < destroy_pos,
+                    "chain_fence wait ({wait_pos}) must complete BEFORE destroy_buffer ({destroy_pos}): {events:?}"
+                );
+            }
+            assert!(
+                !device_timeline.any_queue_failed(),
+                "clean quiesce + non-DeviceLost error must not poison DeviceTimeline"
+            );
+        }
+
+        // Sub-case 2: Chunk 0 succeeds, chunk 1 fails with InvalidHandle, AND `chain_fence` wait fails
+        // with DeviceLost -> MUST fail closed: reaper failed, DeviceTimeline failed, and ZERO
+        // `destroy_buffer` calls on retired `VaTableUpload` buffers.
+        {
+            let host_impl = Arc::new(FaultInjectingQueueHost::new());
+            *host_impl.fail_submit_on_call.lock().unwrap() = Some((1, GpuError::InvalidHandle));
+            *host_impl.fail_wait_fence.lock().unwrap() = Some(GpuError::DeviceLost);
+            let host: Arc<dyn HostGpu> = host_impl.clone();
+            let (queue, cl, _rs, _pso, device_timeline, _buf_reaper) =
+                build_replay_va_fixture(&host);
+            let ptrs: [*mut c_void; 2] = [cl.as_void_ptr(), cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 2, ptrs.as_ptr()) };
+
+            assert_eq!(host_impl.submit_count.load(Ordering::Acquire), 2);
+            assert!(
+                host_impl
+                    .wait_fence_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|&(_, val)| val == 1)
+            );
+            let reaper = queue
+                .state
+                .timeline
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("timeline initialized")
+                .reaper
+                .clone();
+            assert!(
+                reaper.is_failed(),
+                "reaper must fail closed when chain wait fails"
+            );
+            assert!(
+                device_timeline.any_queue_failed(),
+                "DeviceTimeline must fail closed when chain wait fails"
+            );
+            assert!(
+                host_impl.destroyed_buffers.lock().unwrap().is_empty(),
+                "DeferredBufferReaper must NOT destroy retired VaTableUpload buffers when chain wait failed"
+            );
+        }
+    }
+
+    #[test]
+    fn bvh_validate_post_submit_wait_fence_device_lost_fails_closed_and_counts_fault() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let before = crate::trace::snapshot_gpu_execution_milestones();
+
+        let host_impl = Arc::new(FaultInjectingQueueHost::new());
+        *host_impl.fail_wait_fence.lock().unwrap() = Some(GpuError::DeviceLost);
+        let host: Arc<dyn HostGpu> = host_impl.clone();
+
+        let device_timeline = Arc::new(crate::resource::DeviceTimeline::new());
+        let buf_reaper = Arc::new(crate::resource::DeferredBufferReaper::with_timeline(
+            Arc::clone(&device_timeline),
+        ));
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let descriptors = Arc::new(DescriptorRegistry::default());
+        let handle_reaper = Arc::new(crate::host_handle::DeferredHostHandleReaper::new());
+        let rt_control = Arc::new(crate::rt_control::RtControlState::with_config(
+            crate::rt_control::RtControlConfig::default(),
+        ));
+        rt_control.set_diag_psb_uma_mode(crate::rt_control::DiagPsbUmaMode::ShadowArena);
+        rt_control.set_diag_validate_enabled(true);
+        let shadow_arena = Arc::new(crate::cmdlist::shadow_arena::ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&buf_reaper),
+        ));
+        let slab_size = 65536u64;
+        let slab_va = 0x5100_0000u64;
+        let slab_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    slab_size,
+                    BufferUsage {
+                        shader_read: true,
+                        unordered_access: true,
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("slab");
+        buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc::new(&[
+                gantry_host_api::pipeline::RootParameter::Uav {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            ]))
+            .expect("rs");
+        let root_params = vec![crate::root_sig::RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }];
+        let rs = crate::root_sig::new_root_signature(
+            Arc::clone(&host),
+            rs_id,
+            root_params.clone(),
+            Vec::new(),
+        );
+        let spirv: [u32; 5] = [0x0723_0203, 0x0001_0500, 0, 1, 0];
+        let pso_id = host
+            .create_compute_pipeline(&ComputePipelineDesc::new(
+                rs_id,
+                gantry_host_api::pipeline::ShaderDesc::new(
+                    gantry_host_api::pipeline::ShaderStage::Compute,
+                    gantry_host_api::pipeline::ShaderCode::Spirv(&spirv),
+                    "main",
+                ),
+            ))
+            .expect("pso");
+        let meta = crate::pipeline::ComputeSpirvMeta {
+            uses_unguarded_psb_bitcast: false,
+            uses_guarded_mutating_psb_bitcast: true,
+            mutating_root_param_mask: 1u64,
+            mutating_unknown_root: false,
+            ..Default::default()
+        };
+        let pso = crate::pipeline::new_compute_pipeline_with_root_params_and_meta(
+            Arc::clone(&host),
+            pso_id,
+            root_params,
+            meta,
+        );
+
+        let upload_tracker = Arc::new(UploadTracker::with_device_reapers(
+            &host,
+            None,
+            Arc::clone(&device_timeline),
+            Arc::clone(&buf_reaper),
+        ));
+        let queue = new_command_queue_for_device(
+            Arc::clone(&host),
+            upload_tracker,
+            Arc::clone(&descriptors),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+            DeviceOrigin::Xbox,
+            None,
+            Some(Arc::clone(&buffer_addrs)),
+            None,
+        );
+        let cl = crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+            Arc::clone(&host),
+            descriptors,
+            buffer_addrs,
+            Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            None,
+            None,
+            handle_reaper,
+            Some(Arc::clone(&device_timeline)),
+            None,
+            Arc::clone(&rt_control),
+            None,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("cl");
+        cl.state.set_shadow_arena(shadow_arena);
+        unsafe {
+            let xvt = &*(cl.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+            (xvt.set_compute_root_signature)(cl.as_void_ptr(), rs.as_void_ptr());
+            (xvt.set_pipeline_state)(cl.as_void_ptr(), pso.as_void_ptr());
+            (xvt.set_compute_root_unordered_access_view)(cl.as_void_ptr(), 0, slab_va + 512);
+            (xvt.dispatch)(cl.as_void_ptr(), 1, 1, 1);
+            assert_eq!((xvt.close)(cl.as_void_ptr()), crate::com::S_OK);
+            let ptrs: [*mut c_void; 1] = [cl.as_void_ptr()];
+            queue_execute_command_lists(queue.as_void_ptr(), 1, ptrs.as_ptr());
+        }
+
+        let reaper = queue
+            .state
+            .timeline
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("timeline initialized")
+            .reaper
+            .clone();
+        assert!(
+            reaper.is_failed(),
+            "post-submit wait_fence DeviceLost must poison reaper"
+        );
+        assert!(
+            device_timeline.any_queue_failed(),
+            "post-submit wait_fence DeviceLost must poison DeviceTimeline"
+        );
+        let val = rt_control.bvh_validation_snapshot();
+        assert_eq!(val.subranges_unchecked, 1);
+        assert_eq!(val.subranges_checked, 0);
+        assert!(
+            !host_impl.wait_fence_calls.lock().unwrap().is_empty(),
+            "post-submit BVH validation must call wait_fence"
+        );
+        let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(
+            delta.diag_psb_uma_gpu_faults, 1,
+            "post-submit wait_fence DeviceLost must NOT silently swallow diag_psb_uma_gpu_faults"
+        );
+    }
+
+    #[test]
+    fn bvh_validate_pre_submit_wait_idle_device_lost_aborts_without_submit() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        let host_impl = Arc::new(FaultInjectingQueueHost::new());
+        *host_impl.fail_wait_idle.lock().unwrap() = Some(GpuError::DeviceLost);
+        let host: Arc<dyn HostGpu> = host_impl.clone();
+
+        let device_timeline = Arc::new(crate::resource::DeviceTimeline::new());
+        let buf_reaper = Arc::new(crate::resource::DeferredBufferReaper::with_timeline(
+            Arc::clone(&device_timeline),
+        ));
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let descriptors = Arc::new(DescriptorRegistry::default());
+        let handle_reaper = Arc::new(crate::host_handle::DeferredHostHandleReaper::new());
+        let rt_control = Arc::new(crate::rt_control::RtControlState::with_config(
+            crate::rt_control::RtControlConfig::default(),
+        ));
+        rt_control.set_diag_psb_uma_mode(crate::rt_control::DiagPsbUmaMode::ShadowArena);
+        rt_control.set_diag_validate_enabled(true);
+        let shadow_arena = Arc::new(crate::cmdlist::shadow_arena::ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&buf_reaper),
+        ));
+        let slab_size = 65536u64;
+        let slab_va = 0x5200_0000u64;
+        let slab_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    slab_size,
+                    BufferUsage {
+                        shader_read: true,
+                        unordered_access: true,
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("slab");
+        buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc::new(&[
+                gantry_host_api::pipeline::RootParameter::Uav {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            ]))
+            .expect("rs");
+        let root_params = vec![crate::root_sig::RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }];
+        let rs = crate::root_sig::new_root_signature(
+            Arc::clone(&host),
+            rs_id,
+            root_params.clone(),
+            Vec::new(),
+        );
+        let spirv: [u32; 5] = [0x0723_0203, 0x0001_0500, 0, 1, 0];
+        let pso_id = host
+            .create_compute_pipeline(&ComputePipelineDesc::new(
+                rs_id,
+                gantry_host_api::pipeline::ShaderDesc::new(
+                    gantry_host_api::pipeline::ShaderStage::Compute,
+                    gantry_host_api::pipeline::ShaderCode::Spirv(&spirv),
+                    "main",
+                ),
+            ))
+            .expect("pso");
+        let meta = crate::pipeline::ComputeSpirvMeta {
+            uses_unguarded_psb_bitcast: false,
+            uses_guarded_mutating_psb_bitcast: true,
+            mutating_root_param_mask: 1u64,
+            mutating_unknown_root: false,
+            ..Default::default()
+        };
+        let pso = crate::pipeline::new_compute_pipeline_with_root_params_and_meta(
+            Arc::clone(&host),
+            pso_id,
+            root_params,
+            meta,
+        );
+
+        let upload_tracker = Arc::new(UploadTracker::with_device_reapers(
+            &host,
+            None,
+            Arc::clone(&device_timeline),
+            Arc::clone(&buf_reaper),
+        ));
+        let queue = new_command_queue_for_device(
+            Arc::clone(&host),
+            upload_tracker,
+            Arc::clone(&descriptors),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+            DeviceOrigin::Xbox,
+            None,
+            Some(Arc::clone(&buffer_addrs)),
+            None,
+        );
+        // Pre-initialize the queue timeline so we also verify `tl.reaper.mark_failed_with_reason(true)`.
+        let fence = host.create_fence(0).expect("fence");
+        let reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&host), fence));
+        device_timeline.register_queue(&reaper);
+        *queue.state.timeline.lock().unwrap() = Some(QueueTimeline {
+            reaper: Arc::clone(&reaper),
+            next_ticket: 1,
+            last_worker_ticket: 0,
+            worker: None,
+        });
+        queue.state.has_timeline.store(true, Ordering::Release);
+
+        let cl = crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+            Arc::clone(&host),
+            descriptors,
+            buffer_addrs,
+            Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            None,
+            None,
+            handle_reaper,
+            Some(Arc::clone(&device_timeline)),
+            None,
+            Arc::clone(&rt_control),
+            None,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("cl");
+        cl.state.set_shadow_arena(shadow_arena);
+        unsafe {
+            let xvt = &*(cl.vtbl as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+            (xvt.set_compute_root_signature)(cl.as_void_ptr(), rs.as_void_ptr());
+            (xvt.set_pipeline_state)(cl.as_void_ptr(), pso.as_void_ptr());
+            (xvt.set_compute_root_unordered_access_view)(cl.as_void_ptr(), 0, slab_va + 512);
+            (xvt.dispatch)(cl.as_void_ptr(), 1, 1, 1);
+            assert_eq!((xvt.close)(cl.as_void_ptr()), crate::com::S_OK);
+            let ptrs: [*mut c_void; 1] = [cl.as_void_ptr()];
+            queue_execute_command_lists(queue.as_void_ptr(), 1, ptrs.as_ptr());
+        }
+
+        assert_eq!(
+            host_impl.submit_count.load(Ordering::Acquire),
+            0,
+            "pre-submit wait_idle DeviceLost must abort without calling host.submit"
+        );
+        assert!(
+            reaper.is_failed(),
+            "reaper must be poisoned on pre-submit wait_idle DeviceLost"
+        );
+        assert!(
+            device_timeline.any_queue_failed(),
+            "DeviceTimeline must be poisoned on pre-submit wait_idle DeviceLost"
+        );
+        let val = rt_control.bvh_validation_snapshot();
+        assert_eq!(val.subranges_unchecked, 1);
+        assert_eq!(val.subranges_checked, 0);
+    }
+}

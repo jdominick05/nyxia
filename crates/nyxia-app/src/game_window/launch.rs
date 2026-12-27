@@ -233,6 +233,73 @@ pub(crate) fn build_launch_probe_summary(
 /// 120 seconds).
 pub(crate) const CLI_LAUNCH_CACHE_FLUSH_TIMEOUT: Duration = Duration::from_secs(120);
 
+struct PreStopLaunchSnapshot {
+    delta_upload_flush: nyxia_d3d12::trace::UploadFlushSnapshot,
+    delta_resource_memory_profile: nyxia_d3d12::trace::ResourceMemoryProfileSnapshot,
+    delta_execute_indirect: nyxia_d3d12::trace::ExecuteIndirectTelemetrySnapshot,
+    delta_xbox_ext_slots: Vec<nyxia_d3d12::cmdlist::XboxExtSlotStat>,
+    delta_dstorage: nyxia_hle::dstorage::DStorageTelemetrySnapshot,
+    elapsed_ms: u64,
+    milestones: BootGpuMilestonesSummary,
+    fssm: FssmShaderCompilationSummary,
+    time_to_first_3d: TimeToFirst3dSummary,
+    phase_timers: PhaseTimersSummary,
+    frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
+    recent_calls_retained: usize,
+}
+
+fn snapshot_pre_stop_launch_metrics_with(
+    cli_state: &CliLaunchState,
+    started_at: std::time::Instant,
+    time_to_first_3d: TimeToFirst3dSummary,
+    phase_timers: PhaseTimersSummary,
+) -> PreStopLaunchSnapshot {
+    let delta_upload_flush = nyxia_d3d12::trace::snapshot_upload_flush_stats()
+        .saturating_sub(cli_state.baseline_upload_flush);
+    let delta_resource_memory_profile = nyxia_d3d12::trace::resource_memory_profile_snapshot()
+        .saturating_sub(cli_state.baseline_resource_memory_profile);
+    let delta_execute_indirect = nyxia_d3d12::trace::snapshot_execute_indirect_telemetry()
+        .saturating_sub(cli_state.baseline_execute_indirect);
+    let after_xbox_ext_slots = nyxia_d3d12::cmdlist::snapshot_xbox_cmdlist_ext_slot_stats();
+    let delta_xbox_ext_slots =
+        xbox_ext_slot_stats_delta(&after_xbox_ext_slots, &cli_state.baseline_xbox_ext_slots);
+    let after_dstorage = nyxia_hle::dstorage::dstorage_telemetry_snapshot();
+    let delta_dstorage = dstorage_telemetry_delta(&after_dstorage, &cli_state.baseline_dstorage);
+    let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let milestones = milestones_summary_from_snapshot(
+        snapshot_gpu_execution_milestones().saturating_sub(cli_state.baseline_milestones),
+    );
+    let fssm = fssm_summary_delta(fssm_emit_counters(), cli_state.baseline_fssm);
+    let frame_time_stats = cli_state.frame_time_tracker.as_ref().map(|t| t.snapshot());
+    let recent_calls_retained = nyxia_hle::recent_hle_calls(usize::MAX).len();
+    PreStopLaunchSnapshot {
+        delta_upload_flush,
+        delta_resource_memory_profile,
+        delta_execute_indirect,
+        delta_xbox_ext_slots,
+        delta_dstorage,
+        elapsed_ms,
+        milestones,
+        fssm,
+        time_to_first_3d,
+        phase_timers,
+        frame_time_stats,
+        recent_calls_retained,
+    }
+}
+
+fn snapshot_pre_stop_launch_metrics(
+    session: &crate::runtime::LaunchSession,
+    cli_state: &CliLaunchState,
+) -> PreStopLaunchSnapshot {
+    snapshot_pre_stop_launch_metrics_with(
+        cli_state,
+        session.session_started_at(),
+        session.time_to_first_3d_snapshot(),
+        session.phase_timers_delta(),
+    )
+}
+
 /// Idempotently stop a `--launch` session, flush caches and readbacks, finalize requested PNG
 /// dumps, and write `--probe-summary-json` when configured.
 ///
@@ -262,6 +329,15 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
     // Stop new presents and drain completed async readbacks before revoking the host GPU.
     win.session.frame_sink.request_stop();
     win.session.frame_sink.flush_pending_readbacks();
+
+    // Snapshot GPU milestones, Wave67 deltas, and timing metrics strictly BEFORE
+    // `win.session.stop()` revokes `SessionHostGpu`.
+    let d3d12_trace_enabled = nyxia_d3d12::trace::d3d12_trace_enabled();
+    let hle_trace_enabled = cli_state.trace_hle || nyxia_hle::hle_trace_stderr_enabled();
+    let pre_stop_snapshot =
+        (cli_state.probe_summary_json.is_some() || d3d12_trace_enabled || hle_trace_enabled)
+            .then(|| snapshot_pre_stop_launch_metrics(&win.session, cli_state));
+
     win.session.stop();
     let _ = win.session.wait_for_teardown(Duration::from_secs(5));
     let _ = win.session.flush_caches(CLI_LAUNCH_CACHE_FLUSH_TIMEOUT);
@@ -304,62 +380,41 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
         }
     }
 
-    let d3d12_trace_enabled = nyxia_d3d12::trace::d3d12_trace_enabled();
-    let hle_trace_enabled = cli_state.trace_hle || nyxia_hle::hle_trace_stderr_enabled();
-    if cli_state.probe_summary_json.is_some() || d3d12_trace_enabled || hle_trace_enabled {
-        let delta_upload_flush = nyxia_d3d12::trace::snapshot_upload_flush_stats()
-            .saturating_sub(cli_state.baseline_upload_flush);
-        let delta_resource_memory_profile = nyxia_d3d12::trace::resource_memory_profile_snapshot()
-            .saturating_sub(cli_state.baseline_resource_memory_profile);
-        let delta_execute_indirect = nyxia_d3d12::trace::snapshot_execute_indirect_telemetry()
-            .saturating_sub(cli_state.baseline_execute_indirect);
-        let after_xbox_ext_slots = nyxia_d3d12::cmdlist::snapshot_xbox_cmdlist_ext_slot_stats();
-        let delta_xbox_ext_slots =
-            xbox_ext_slot_stats_delta(&after_xbox_ext_slots, &cli_state.baseline_xbox_ext_slots);
-        let after_dstorage = nyxia_hle::dstorage::dstorage_telemetry_snapshot();
-        let delta_dstorage =
-            dstorage_telemetry_delta(&after_dstorage, &cli_state.baseline_dstorage);
-
+    if let Some(pre) = pre_stop_snapshot {
         if let Some(summary_path) = cli_state.probe_summary_json.as_deref() {
-            let elapsed_ms = u64::try_from(win.session.session_started_at().elapsed().as_millis())
-                .unwrap_or(u64::MAX);
+            // Read `telemetry_snapshot()` after `flush_caches(...)` so cache summaries capture
+            // the post-flush save outcome.
             let telemetry = win.session.telemetry_snapshot();
-            let milestones = milestones_summary_from_snapshot(
-                snapshot_gpu_execution_milestones().saturating_sub(cli_state.baseline_milestones),
-            );
-            let fssm = fssm_summary_delta(fssm_emit_counters(), cli_state.baseline_fssm);
-            let upload_flush = upload_flush_summary_from_snapshot(delta_upload_flush);
+            let upload_flush = upload_flush_summary_from_snapshot(pre.delta_upload_flush);
             let resource_memory_profile =
-                ResourceMemoryProfileSummary::from_snapshot(delta_resource_memory_profile);
-            let execute_indirect = ExecuteIndirectSummary::from_snapshot(delta_execute_indirect);
-            let xbox_cmdlist_ext_slots = xbox_ext_slot_summaries_from_stats(&delta_xbox_ext_slots);
-            let dstorage = DStorageSummary::from_snapshot(&delta_dstorage);
-            let time_to_first_3d = Some(win.session.time_to_first_3d_snapshot());
-            let phase_timers = Some(win.session.phase_timers_delta());
-            let frame_time_stats = cli_state.frame_time_tracker.as_ref().map(|t| t.snapshot());
-            let recent_calls_retained = nyxia_hle::recent_hle_calls(usize::MAX).len();
+                ResourceMemoryProfileSummary::from_snapshot(pre.delta_resource_memory_profile);
+            let execute_indirect =
+                ExecuteIndirectSummary::from_snapshot(pre.delta_execute_indirect);
+            let xbox_cmdlist_ext_slots =
+                xbox_ext_slot_summaries_from_stats(&pre.delta_xbox_ext_slots);
+            let dstorage = DStorageSummary::from_snapshot(&pre.delta_dstorage);
             let summary = build_launch_probe_summary(
                 timed_out,
                 cli_state.timeout_ms,
-                elapsed_ms,
+                pre.elapsed_ms,
                 &runtime_state,
                 &telemetry,
                 cli_state.trace_hle,
-                recent_calls_retained,
+                pre.recent_calls_retained,
                 win.session.frame_sink.frame_count(),
                 &nonblack_outcome,
                 &late_outcome,
-                milestones,
+                pre.milestones,
                 host_resources,
-                fssm,
+                pre.fssm,
                 upload_flush,
                 resource_memory_profile,
                 execute_indirect,
                 xbox_cmdlist_ext_slots,
                 dstorage,
-                time_to_first_3d,
-                phase_timers,
-                frame_time_stats,
+                Some(pre.time_to_first_3d),
+                Some(pre.phase_timers),
+                pre.frame_time_stats,
             );
             if write_summary_json(summary_path, &summary).is_err() {
                 eprintln!("[nyxia-launch] warning: failed to write --probe-summary-json");
@@ -367,12 +422,108 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
         }
 
         let stderr_telemetry = Wave67StderrTelemetry {
-            upload_flush: delta_upload_flush,
-            resource_memory_profile: delta_resource_memory_profile,
-            execute_indirect: delta_execute_indirect,
-            xbox_ext_slots: delta_xbox_ext_slots,
-            dstorage: delta_dstorage,
+            upload_flush: pre.delta_upload_flush,
+            resource_memory_profile: pre.delta_resource_memory_profile,
+            execute_indirect: pre.delta_execute_indirect,
+            xbox_ext_slots: pre.delta_xbox_ext_slots,
+            dstorage: pre.delta_dstorage,
         };
         emit_wave67_telemetry_stderr(&stderr_telemetry, d3d12_trace_enabled, hle_trace_enabled);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_stop_snapshot_isolates_milestones_from_post_stop_mutations_while_keeping_post_flush_telemetry()
+     {
+        let frame_sink = Arc::new(nyxia_d3d12::FrameSink::new());
+        let req = LaunchRequest {
+            path: PathBuf::from("dummy.xex"),
+            entry: None,
+            device: None,
+            validation: false,
+            fullscreen: false,
+            timeout_ms: Some(1000),
+            trace_hle: false,
+            probe_summary_json: Some(PathBuf::from("summary.json")),
+            dump_first_nonblack_frame: None,
+            dump_last_frame: None,
+            dump_frame_at: Vec::new(),
+        };
+        let cli_state = CliLaunchState::from_request(&req, Arc::clone(&frame_sink));
+        let started_at = std::time::Instant::now() - Duration::from_millis(25);
+        let pre_t3d = TimeToFirst3dSummary {
+            first_presented_frame_ms: Some(12),
+            ..TimeToFirst3dSummary::default()
+        };
+        let pre_phases = PhaseTimersSummary::default();
+
+        nyxia_d3d12::trace::record_completed_gpu_submission();
+        let pre = snapshot_pre_stop_launch_metrics_with(
+            &cli_state,
+            started_at,
+            pre_t3d.clone(),
+            pre_phases.clone(),
+        );
+        let captured_completed = pre.milestones.completed_gpu_submissions;
+        assert!(captured_completed >= 1);
+        assert!(pre.elapsed_ms >= 20);
+        assert_eq!(pre.time_to_first_3d.first_presented_frame_ms, Some(12));
+
+        // Simulate post-stop / teardown activity occurring after snapshot capture.
+        nyxia_d3d12::trace::record_completed_gpu_submission();
+        let post_flush_telemetry = LaunchSessionTelemetry {
+            shader_cache_summary: Some(crate::boot_summary::ShaderCacheSummary {
+                load_outcome: "disabled".to_string(),
+                loaded_compiled: 0,
+                loaded_exceeded_budget: 0,
+                loaded_failed: 0,
+                loaded_by_bucket: [0; nyxia_d3d12::TRANSLATOR_BUCKET_COUNT],
+                dropped_by_bucket: [0; nyxia_d3d12::TRANSLATOR_BUCKET_COUNT],
+                hits: 0,
+                misses: 0,
+                negative_hits: 0,
+                budget_hits: 0,
+                saved: true,
+                saved_entries: 7,
+                saved_bytes: 128,
+            }),
+            ..LaunchSessionTelemetry::default()
+        };
+        let summary = build_launch_probe_summary(
+            false,
+            cli_state.timeout_ms,
+            pre.elapsed_ms,
+            &RuntimeState::Stopped,
+            &post_flush_telemetry,
+            cli_state.trace_hle,
+            pre.recent_calls_retained,
+            0,
+            &FirstNonBlackFrameDumpOutcome::default(),
+            &LateFrameDumpOutcome::default(),
+            pre.milestones,
+            None,
+            pre.fssm,
+            upload_flush_summary_from_snapshot(pre.delta_upload_flush),
+            ResourceMemoryProfileSummary::from_snapshot(pre.delta_resource_memory_profile),
+            ExecuteIndirectSummary::from_snapshot(pre.delta_execute_indirect),
+            xbox_ext_slot_summaries_from_stats(&pre.delta_xbox_ext_slots),
+            DStorageSummary::from_snapshot(&pre.delta_dstorage),
+            Some(pre.time_to_first_3d),
+            Some(pre.phase_timers),
+            pre.frame_time_stats,
+        );
+        assert_eq!(
+            summary.gpu_milestones.completed_gpu_submissions, captured_completed,
+            "summary must retain pre-stop milestone snapshot"
+        );
+        assert_eq!(
+            summary.shader_cache.as_ref().map(|s| s.saved_entries),
+            Some(7),
+            "summary must preserve post-flush telemetry cache outcome"
+        );
     }
 }
