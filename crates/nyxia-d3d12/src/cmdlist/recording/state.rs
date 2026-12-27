@@ -2312,7 +2312,8 @@ impl Recording {
             }
         }
 
-        // 2. Table-bound RTAS descriptor views (`Descriptor::Buffer(bv)` with `address != 0 && size == 0`).
+        // 2. Table-bound RTAS descriptor views (`Descriptor::Buffer(bv)` with `address != 0 && size == 0`,
+        //    plus `#1066` `buffer_view_meta` entries marked `is_rtas`).
         let mut budget = MAX_TABLE_SLOTS_PER_DISPATCH;
         for bound in self.compute_root.tables.values() {
             if budget == 0
@@ -2323,32 +2324,86 @@ impl Recording {
             if bound.heap.desc.ty != crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
                 continue;
             }
-            let slots = bound.heap.slots.read().unwrap_or_else(|p| p.into_inner());
-            let cap = (bound.heap.desc.num_descriptors as usize).min(slots.len());
-            for range in &bound.ranges {
-                if budget == 0
-                    || self.recorded_traversal_roots.len() >= crate::rt_control::MAX_TRAVERSAL_ROOTS
-                {
-                    break;
-                }
-                let start = range.first as usize;
-                let end = start.saturating_add(range.count as usize).min(cap);
-                for slot in &slots[start..end] {
+            {
+                let slots = bound.heap.slots.read().unwrap_or_else(|p| p.into_inner());
+                let cap = (bound.heap.desc.num_descriptors as usize).min(slots.len());
+                for range in &bound.ranges {
                     if budget == 0
                         || self.recorded_traversal_roots.len()
                             >= crate::rt_control::MAX_TRAVERSAL_ROOTS
                     {
                         break;
                     }
-                    budget -= 1;
-                    if let crate::heap::CpuDescriptorSlot::Shader(
-                        gantry_host_api::descriptor::Descriptor::Buffer(bv),
-                    ) = slot
-                        && bv.address != 0
-                        && bv.size == 0
-                    {
-                        push_unique(&mut self.recorded_traversal_roots, bv.address);
+                    let start = range.first as usize;
+                    let end = start.saturating_add(range.count as usize).min(cap);
+                    for slot in &slots[start..end] {
+                        if budget == 0
+                            || self.recorded_traversal_roots.len()
+                                >= crate::rt_control::MAX_TRAVERSAL_ROOTS
+                        {
+                            break;
+                        }
+                        budget -= 1;
+                        if let crate::heap::CpuDescriptorSlot::Shader(
+                            gantry_host_api::descriptor::Descriptor::Buffer(bv),
+                        ) = slot
+                            && bv.address != 0
+                            && bv.size == 0
+                        {
+                            push_unique(&mut self.recorded_traversal_roots, bv.address);
+                        }
                     }
+                }
+            }
+            if self.recorded_traversal_roots.len() < crate::rt_control::MAX_TRAVERSAL_ROOTS {
+                let meta_map = bound
+                    .heap
+                    .buffer_view_meta
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !meta_map.is_empty() {
+                    let mut rtas_slots: Vec<(u32, u64)> = Vec::new();
+                    for range in &bound.ranges {
+                        let start = range.first;
+                        let end = start.saturating_add(range.count);
+                        for (&slot_idx, meta) in meta_map.iter() {
+                            if meta.is_rtas
+                                && meta.guest_va != 0
+                                && slot_idx >= start
+                                && slot_idx < end
+                            {
+                                rtas_slots.push((slot_idx, meta.guest_va));
+                            }
+                        }
+                    }
+                    rtas_slots.sort_unstable_by_key(|&(slot_idx, _)| slot_idx);
+                    for (_, va) in rtas_slots {
+                        push_unique(&mut self.recorded_traversal_roots, va);
+                    }
+                }
+            }
+        }
+
+        // 3. Bindless RTAS descriptor views recorded in the bound CBV/SRV/UAV heap's sparse
+        //    `buffer_view_meta` (`meta.is_rtas == true`, `#1066`).
+        if self.recorded_traversal_roots.len() < crate::rt_control::MAX_TRAVERSAL_ROOTS
+            && let Some(heap) = self.bound_cbv_srv_uav_heap.as_ref()
+            && heap.desc.ty == crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+        {
+            let meta_map = heap
+                .buffer_view_meta
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if !meta_map.is_empty() {
+                let mut rtas_slots: Vec<(u32, u64)> = meta_map
+                    .iter()
+                    .filter_map(|(&slot_idx, meta)| {
+                        (meta.is_rtas && meta.guest_va != 0).then_some((slot_idx, meta.guest_va))
+                    })
+                    .collect();
+                rtas_slots.sort_unstable_by_key(|&(slot_idx, _)| slot_idx);
+                for (_, va) in rtas_slots {
+                    push_unique(&mut self.recorded_traversal_roots, va);
                 }
             }
         }

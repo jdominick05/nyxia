@@ -1341,6 +1341,7 @@ pub fn walk_tlas_to_triangles(
     let mut snap = BvhTraversalValidateSnapshot::default();
     let mut seen_roots: HashSet<u64> = HashSet::new();
     let mut seen_blas: HashSet<u64> = HashSet::new();
+    let mut total_tlas_nodes_walked: usize = 0;
     let mut total_blas_nodes_walked: usize = 0;
 
     for &root_va in roots {
@@ -1375,13 +1376,12 @@ pub fn walk_tlas_to_triangles(
         let mut tlas_queue: VecDeque<(u64, BoxNodeKind, [u8; 128], bool)> = VecDeque::new();
         tlas_visited.insert(root_node_va);
         tlas_queue.push_back((root_node_va, root_kind, root_bytes, true));
-        let mut tlas_nodes_walked: usize = 0;
 
         while let Some((_node_va, kind, node_bytes, is_root)) = tlas_queue.pop_front() {
-            if tlas_nodes_walked >= MAX_TLAS_NODES {
+            if total_tlas_nodes_walked >= MAX_TLAS_NODES {
                 break;
             }
-            tlas_nodes_walked += 1;
+            total_tlas_nodes_walked += 1;
             match kind {
                 BoxNodeKind::Box16 => {
                     snap.tlas_box16_nodes = snap.tlas_box16_nodes.saturating_add(1);
@@ -1425,7 +1425,7 @@ pub fn walk_tlas_to_triangles(
                 match tag {
                     4 => {
                         if !tlas_visited.insert(child_va)
-                            || tlas_nodes_walked + tlas_queue.len() >= MAX_TLAS_NODES
+                            || total_tlas_nodes_walked + tlas_queue.len() >= MAX_TLAS_NODES
                         {
                             continue;
                         }
@@ -1442,7 +1442,7 @@ pub fn walk_tlas_to_triangles(
                     }
                     5 => {
                         if !tlas_visited.insert(child_va)
-                            || tlas_nodes_walked + tlas_queue.len() >= MAX_TLAS_NODES
+                            || total_tlas_nodes_walked + tlas_queue.len() >= MAX_TLAS_NODES
                         {
                             continue;
                         }
@@ -1775,60 +1775,11 @@ impl<'a> SubmitBvhGuestReader<'a> {
         self.shadow_page_cache.get(&key).and_then(Option::as_deref)
     }
 
-    fn try_read_from_shadow(&mut self, guest_va: u64, dst: &mut [u8]) -> Option<bool> {
-        let sa = self.shadow_arena.filter(|sa| sa.has_any())?;
-        let len = dst.len() as u64;
-        let (slab_id, slab_off, _rem) = self.buffer_addrs.resolve_covering(guest_va, len)?;
-        let entry = sa.get(slab_id)?;
-        let chunk = entry.chunks.iter().find(|c| {
-            slab_off >= c.offset
-                && c.offset
-                    .checked_add(c.size)
-                    .is_some_and(|end| slab_off < end)
-        })?;
-        let off_in_chunk = slab_off - chunk.offset;
-        let chunk_rem = chunk.size.saturating_sub(off_in_chunk);
-        if len > chunk_rem {
-            return Some(false);
-        }
-        let chunk_buf = chunk.buffer_id;
-        let chunk_size = chunk.size;
-        let mut written = 0usize;
-        while written < dst.len() {
-            let cur_off = off_in_chunk + (written as u64);
-            let page_off = cur_off & !(VALIDATE_READBACK_PAGE_BYTES - 1);
-            let page_len = VALIDATE_READBACK_PAGE_BYTES.min(chunk_size.saturating_sub(page_off));
-            let in_page = (cur_off - page_off) as usize;
-            let take = (dst.len() - written).min((page_len as usize).saturating_sub(in_page));
-            if take == 0 {
-                return Some(false);
-            }
-            let Some(page) = self.read_shadow_chunk_page(slab_id, chunk_buf, page_off, page_len)
-            else {
-                return Some(false);
-            };
-            if in_page + take > page.len() {
-                return Some(false);
-            }
-            dst[written..written + take].copy_from_slice(&page[in_page..in_page + take]);
-            written += take;
-        }
-        Some(true)
-    }
-}
-
-impl GuestBvhReader for SubmitBvhGuestReader<'_> {
-    fn read_bytes(&mut self, guest_va: u64, dst: &mut [u8]) -> bool {
+    fn read_guest_ram(&self, guest_va: u64, dst: &mut [u8]) -> bool {
         if dst.is_empty() {
             return true;
         }
-        if guest_va == 0 || guest_va >= MAX_CANONICAL_VA_EXCLUSIVE {
-            return false;
-        }
-        if let Some(res) = self.try_read_from_shadow(guest_va, dst) {
-            return res;
-        }
-        // Unshadowed guest-backed memory: require explicit readable pin (fail closed if absent).
+        // Guest-owned memory: require explicit readable pin (fail closed if absent).
         let Some(pinner) = self.memory_pinner else {
             return false;
         };
@@ -1844,13 +1795,121 @@ impl GuestBvhReader for SubmitBvhGuestReader<'_> {
         let Some(_pin) = pinner.pin_readable(addr_usize, dst.len()) else {
             return false;
         };
-        // SAFETY: `pin_readable(addr_usize, dst.len())` succeeded and the pin guard stays live
-        // across this copy, guaranteeing `[addr_usize, addr_usize + dst.len())` is mapped and
-        // readable for the duration of the read.
+        if let Some(query) = self.va_query
+            && !crate::resource::is_committed_readable_guest_range(query, guest_va, len)
+        {
+            return false;
+        }
+        // SAFETY: `pin_readable(addr_usize, dst.len())` succeeded (and `va_query`, when present,
+        // re-verified commit/readability under the live pin guard), guaranteeing
+        // `[addr_usize, addr_usize + dst.len())` is mapped and readable for the duration of the
+        // copy.
         unsafe {
             std::ptr::copy_nonoverlapping(addr_usize as *const u8, dst.as_mut_ptr(), dst.len());
         }
         true
+    }
+
+    fn read_shadow_subspan(
+        &mut self,
+        slab_id: BufferId,
+        entry: &crate::cmdlist::ShadowArenaEntry,
+        slab_start: u64,
+        dst: &mut [u8],
+    ) -> bool {
+        let mut written = 0usize;
+        while written < dst.len() {
+            let Some(cur_slab_off) = slab_start.checked_add(written as u64) else {
+                return false;
+            };
+            let Some(chunk) = entry.chunks.iter().find(|c| {
+                cur_slab_off >= c.offset
+                    && c.offset
+                        .checked_add(c.size)
+                        .is_some_and(|end| cur_slab_off < end)
+            }) else {
+                return false;
+            };
+            let off_in_chunk = cur_slab_off - chunk.offset;
+            let chunk_rem = chunk.size.saturating_sub(off_in_chunk);
+            let page_off = off_in_chunk & !(VALIDATE_READBACK_PAGE_BYTES - 1);
+            let page_len = VALIDATE_READBACK_PAGE_BYTES.min(chunk.size.saturating_sub(page_off));
+            let in_page = (off_in_chunk - page_off) as usize;
+            let take = (dst.len() - written)
+                .min(usize::try_from(chunk_rem).unwrap_or(usize::MAX))
+                .min((page_len as usize).saturating_sub(in_page));
+            if take == 0 {
+                return false;
+            }
+            let Some(page) =
+                self.read_shadow_chunk_page(slab_id, chunk.buffer_id, page_off, page_len)
+            else {
+                return false;
+            };
+            if in_page + take > page.len() {
+                return false;
+            }
+            dst[written..written + take].copy_from_slice(&page[in_page..in_page + take]);
+            written += take;
+        }
+        true
+    }
+
+    fn try_read_from_shadow_partitioned(&mut self, guest_va: u64, dst: &mut [u8]) -> Option<bool> {
+        let sa = self.shadow_arena.filter(|sa| sa.has_any())?;
+        let len = dst.len() as u64;
+        let (slab_id, slab_off, _rem) = self.buffer_addrs.resolve_covering(guest_va, len)?;
+        let entry = sa.get(slab_id)?;
+        let Some(slab_end) = slab_off.checked_add(len) else {
+            return Some(false);
+        };
+        if slab_off >= entry.total_bytes {
+            return None;
+        }
+        let clamp_end = slab_end.min(entry.total_bytes);
+        let mut spans = entry.partition_range(slab_off, clamp_end);
+        if clamp_end < slab_end {
+            spans.push((clamp_end, slab_end, crate::cmdlist::RangeOwner::Guest));
+        }
+        if spans.is_empty() {
+            return None;
+        }
+        for (sub_start, sub_end, owner) in spans {
+            let rel_start = (sub_start - slab_off) as usize;
+            let rel_end = (sub_end - slab_off) as usize;
+            let sub_dst = &mut dst[rel_start..rel_end];
+            match owner {
+                crate::cmdlist::RangeOwner::Shadow => {
+                    if !self.read_shadow_subspan(slab_id, &entry, sub_start, sub_dst) {
+                        return Some(false);
+                    }
+                }
+                crate::cmdlist::RangeOwner::Guest => {
+                    let Some(sub_guest_va) = guest_va.checked_add(rel_start as u64) else {
+                        return Some(false);
+                    };
+                    if !self.read_guest_ram(sub_guest_va, sub_dst) {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+        Some(true)
+    }
+}
+
+impl GuestBvhReader for SubmitBvhGuestReader<'_> {
+    fn read_bytes(&mut self, guest_va: u64, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
+        if guest_va == 0 || guest_va >= MAX_CANONICAL_VA_EXCLUSIVE {
+            return false;
+        }
+        if let Some(res) = self.try_read_from_shadow_partitioned(guest_va, dst) {
+            return res;
+        }
+        self.read_guest_ram(guest_va, dst)
     }
 }
 
@@ -2740,5 +2799,260 @@ mod tests {
         assert_eq!(snap_hdr.instance_nodes_inspected, 1);
         assert_eq!(snap_hdr.unique_blas_reached, 1);
         assert_eq!(snap_hdr.blas_reachable_tri_nodes, 2);
+    }
+
+    #[test]
+    fn walk_tlas_to_triangles_enforces_max_tlas_nodes_across_multiple_roots() {
+        let mut reader = MapGuestReader::new();
+        let unit = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+        let chain_len: usize = 3000;
+        let build_chain = || -> Vec<u8> {
+            let mut buf = vec![0u8; chain_len * 64];
+            for i in 0..chain_len {
+                let next_ptr = if i + 1 < chain_len {
+                    encode_ptr((i + 1) as u32, 4)
+                } else {
+                    u32::MAX
+                };
+                let node = make_box16([
+                    (next_ptr, unit),
+                    (u32::MAX, [0.0; 6]),
+                    (u32::MAX, [0.0; 6]),
+                    (u32::MAX, [0.0; 6]),
+                ]);
+                buf[i * 64..(i + 1) * 64].copy_from_slice(&node);
+            }
+            buf
+        };
+        let root1 = 0x1_0000_0000u64;
+        let root2 = 0x2_0000_0000u64;
+        reader.insert(root1, build_chain());
+        reader.insert(root2, build_chain());
+
+        let snap = walk_tlas_to_triangles(&[root1, root2], &mut reader);
+        assert_eq!(snap.tlas_roots_inspected, 2);
+        assert_eq!(
+            snap.tlas_box16_nodes + snap.tlas_box32_nodes,
+            MAX_TLAS_NODES as u64,
+            "MAX_TLAS_NODES must cap total TLAS nodes walked across all harvested roots"
+        );
+    }
+
+    #[test]
+    fn submit_bvh_guest_reader_partitions_guest_and_shadow_ownership_on_shared_slab() {
+        use crate::cmdlist::{BufferAddressRegistry, ShadowArenaOwner};
+        use crate::exports::{
+            GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation,
+            VirtualAllocationQueryCallback,
+        };
+        use crate::resource::{DeferredBufferReaper, DeviceTimeline};
+        use gantry_host_api::mock::MockHost;
+        use std::sync::Arc;
+
+        struct TestPin;
+        impl GuestMemoryPin for TestPin {}
+
+        struct SlicePinner {
+            base: usize,
+            len: usize,
+        }
+        impl GuestMemoryPinner for SlicePinner {
+            fn pin_readable(&self, address: usize, len: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                let end = address.checked_add(len)?;
+                if address >= self.base && end <= self.base + self.len {
+                    Some(Box::new(TestPin))
+                } else {
+                    None
+                }
+            }
+            fn pin_writable(&self, address: usize, len: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                self.pin_readable(address, len)
+            }
+        }
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let timeline = Arc::new(DeviceTimeline::new());
+        let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+        let shadow_arena = Arc::new(
+            ShadowArenaOwner::new(
+                Arc::clone(&host),
+                Arc::clone(&buffer_addrs),
+                Arc::clone(&reaper),
+            )
+            .with_device_timeline(Arc::clone(&timeline)),
+        );
+
+        // Allocate a 4 KiB live guest slab buffer in process memory:
+        // - [0..1024)    is `RangeOwner::Guest` (CPU-written TLAS box32 + InstanceNode + boundary sentinel)
+        // - [1024..2048) is `RangeOwner::Shadow` (GPU-written BLAS box16 + valid Triangle leaf; guest RAM left zeroed)
+        let mut guest_mem = vec![0u8; 4096];
+        let slab_va = guest_mem.as_ptr() as u64;
+        let slab_len = guest_mem.len() as u64;
+        let unit = [-10.0, -10.0, -10.0, 10.0, 10.0, 10.0];
+        let blas_off = 1024u64;
+        let blas_va = slab_va + blas_off;
+
+        // Guest-written TLAS at [0..256)
+        guest_mem[0..128].copy_from_slice(&make_box32([
+            (encode_ptr(2, 6), unit), // InstanceNode @ +128
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+        ]));
+        guest_mem[128..256].copy_from_slice(&make_instance_node(identity_3x4(), 0xFF, blas_va));
+        // Distinct sentinel bytes right before the Guest/Shadow boundary [992..1024).
+        guest_mem[992..1024].fill(0xA5);
+
+        let slab_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    slab_len,
+                    BufferUsage {
+                        shader_read: true,
+                        unordered_access: true,
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("create slab buffer");
+        buffer_addrs.insert(slab_va, slab_len, slab_buf);
+
+        // Lazily create shadow entry (starts 100% `RangeOwner::Guest`).
+        let outcome = shadow_arena
+            .ensure_shadow(slab_buf)
+            .expect("ensure shadow entry");
+        let chunk_buf = outcome.entry.chunks[0].buffer_id;
+
+        // Populate GPU-only shadow chunk at [1024..1152) with BLAS box16 + valid triangle via Copy.
+        let mut blas_bytes = vec![0u8; 128];
+        blas_bytes[0..64].copy_from_slice(&make_box16([
+            (encode_ptr(1, 0), unit), // Triangle leaf @ +64 relative to blas_va
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+        ]));
+        blas_bytes[64..128].copy_from_slice(&make_triangle_node(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ));
+        let upload = host
+            .create_buffer(
+                &BufferDesc::new(
+                    blas_bytes.len() as u64,
+                    BufferUsage {
+                        copy_source: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("create upload staging");
+        {
+            let mut mapped = host
+                .map_buffer(upload, 0, blas_bytes.len() as u64)
+                .expect("map upload");
+            mapped.write(0, &blas_bytes).expect("write upload");
+            host.unmap_buffer(mapped);
+        }
+        let copy_cmd = host
+            .create_command_list(CommandListKind::Copy)
+            .expect("copy cmd");
+        let fence = host.create_fence(0).expect("fence");
+        host.begin_command_list(copy_cmd).expect("begin");
+        host.copy_buffer(
+            copy_cmd,
+            &BufferCopy::new(
+                BufferRange::new(upload, 0, blas_bytes.len() as u64),
+                chunk_buf,
+                blas_off,
+            ),
+        )
+        .expect("copy into shadow chunk");
+        host.end_command_list(copy_cmd).expect("end");
+        let cmds = [copy_cmd];
+        host.submit(&SubmitDesc::new(&cmds).signalling(fence, 1))
+            .expect("submit shadow fill");
+        host.wait_fence(fence, 1, None).expect("wait shadow fill");
+        host.destroy_fence(fence);
+        host.destroy_command_list(copy_cmd);
+        host.destroy_buffer(upload);
+
+        // Promote ONLY [1024..2048) to `RangeOwner::Shadow`; [0..1024) remains `RangeOwner::Guest`.
+        shadow_arena.record_gpu_written_range(slab_buf, blas_off, 1024);
+
+        let pinner = SlicePinner {
+            base: guest_mem.as_ptr() as usize,
+            len: guest_mem.len(),
+        };
+        let slab_base_usize = guest_mem.as_ptr() as usize;
+        let slab_len_usize = guest_mem.len();
+        let va_query: VirtualAllocationQueryCallback = Arc::new(move |va: usize| {
+            if va >= slab_base_usize && va < slab_base_usize + slab_len_usize {
+                Some(GuestVirtualAllocation {
+                    allocation_base: slab_base_usize,
+                    allocation_size: slab_len_usize,
+                    region_base: slab_base_usize,
+                    region_size: slab_len_usize,
+                    committed: true,
+                    protection: 0x04, // PAGE_READWRITE
+                    is_physical: false,
+                })
+            } else {
+                None
+            }
+        });
+
+        let mut reader = SubmitBvhGuestReader::new(
+            &*host,
+            &buffer_addrs,
+            Some(&shadow_arena),
+            Some(&timeline),
+            Some(&va_query),
+            Some(&pinner),
+        );
+
+        // 1. Single read straddling the Guest ([992..1024)) / Shadow ([1024..1056)) boundary must
+        //    stitch live guest RAM bytes for the Guest sub-span and S_shadow bytes for the Shadow
+        //    sub-span.
+        let mut mixed = [0u8; 64];
+        assert!(reader.read_bytes(slab_va + 992, &mut mixed));
+        assert_eq!(&mixed[..32], &[0xA5u8; 32]);
+        assert_eq!(&mixed[32..64], &blas_bytes[..32]);
+
+        // 2. Full 4-stage walk starting at Guest-owned TLAS -> Guest-owned InstanceNode ->
+        //    Shadow-owned BLAS -> Shadow-owned Triangle leaf on the same shadowed slab!
+        let snap = walk_tlas_to_triangles(&[slab_va], &mut reader);
+        assert_eq!(snap.tlas_roots_inspected, 1);
+        assert_eq!(snap.tlas_root_zeroed, 0);
+        assert_eq!(snap.tlas_box32_nodes, 1);
+        assert_eq!(snap.instance_nodes_inspected, 1);
+        assert_eq!(snap.unique_blas_reached, 1);
+        assert_eq!(snap.blas_reachable_tri_nodes, 1);
+
+        // 3. Without a memory pinner, Guest-owned sub-ranges fail closed while Shadow-owned
+        //    sub-ranges still read from `S_shadow`.
+        let mut no_pinner_reader = SubmitBvhGuestReader::new(
+            &*host,
+            &buffer_addrs,
+            Some(&shadow_arena),
+            Some(&timeline),
+            Some(&va_query),
+            None,
+        );
+        let mut guest_buf = [0u8; 64];
+        assert!(!no_pinner_reader.read_bytes(slab_va, &mut guest_buf));
+        let mut shadow_buf = [0u8; 64];
+        assert!(no_pinner_reader.read_bytes(blas_va, &mut shadow_buf));
+        assert_eq!(&shadow_buf[..], &blas_bytes[..64]);
+
+        buffer_addrs.remove_by_id(slab_buf);
+        shadow_arena.retire_all_for_device_drop();
+        reaper.drain_live(&*host);
+        host.destroy_buffer(slab_buf);
     }
 }

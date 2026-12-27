@@ -3600,6 +3600,7 @@ fn bvh_traversal_validate_mock_host_harvests_roots_and_zero_overhead_when_off() 
     buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
     let shadow_entry = shadow_arena.ensure_shadow(slab_buf).expect("shadow").entry;
     test_host.set_buffer_bytes(shadow_entry.chunks[0].buffer_id, 0, &slab_bytes);
+    shadow_arena.record_gpu_written_range(slab_buf, 0, slab_size);
 
     let rs_id = host
         .create_root_signature(&RootSignatureDesc::new(&[
