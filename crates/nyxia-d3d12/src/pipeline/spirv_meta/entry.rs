@@ -26,6 +26,9 @@ pub struct GraphicsSpirvMeta {
     /// `true` when any stage's mutating PSB sink may derive from an unknown/untracked root, when
     /// `root_params` is absent, or when metadata is unavailable.
     pub mutating_unknown_root: bool,
+    /// `true` when any stage's mutating PSB sink may derive from a verified `#935` VA-table helper
+    /// call (`va_guarded_ids` / `va_guarded_convert_ids`).
+    pub mutating_va_translated: bool,
 }
 
 impl Default for GraphicsSpirvMeta {
@@ -37,6 +40,7 @@ impl Default for GraphicsSpirvMeta {
             uses_unbounded_psb_bitcast: false,
             mutating_root_param_mask: 0,
             mutating_unknown_root: true,
+            mutating_va_translated: false,
         }
     }
 }
@@ -102,6 +106,9 @@ pub struct ComputeSpirvMeta {
     /// `true` when any mutating PSB sink may derive from an unknown/untracked root, when
     /// `root_params` is absent, or when metadata is unavailable.
     pub mutating_unknown_root: bool,
+    /// `true` when any mutating PSB sink may derive from a verified `#935` VA-table helper call
+    /// (`va_guarded_ids` / `va_guarded_convert_ids`).
+    pub mutating_va_translated: bool,
 }
 
 impl Default for ComputeSpirvMeta {
@@ -118,6 +125,7 @@ impl Default for ComputeSpirvMeta {
             uses_unbounded_psb_bitcast: false,
             mutating_root_param_mask: 0,
             mutating_unknown_root: true,
+            mutating_va_translated: false,
         }
     }
 }
@@ -255,11 +263,14 @@ pub fn parse_compute_spirv_meta_with_roots(
 
     let mut mutating_root_param_mask = psb_flags.mutating_root_param_mask;
     let mut mutating_unknown_root = psb_flags.mutating_unknown_root;
+    let mut mutating_va_translated = psb_flags.mutating_va_translated;
     if psb_flags.uses_guarded_mutating_psb_bitcast
-        && (root_params.is_none() || (mutating_root_param_mask == 0 && !mutating_unknown_root))
+        && (root_params.is_none()
+            || (mutating_root_param_mask == 0 && !mutating_unknown_root && !mutating_va_translated))
     {
         mutating_root_param_mask = 0;
         mutating_unknown_root = true;
+        mutating_va_translated = false;
     }
 
     ComputeSpirvMeta {
@@ -274,6 +285,7 @@ pub fn parse_compute_spirv_meta_with_roots(
         uses_unbounded_psb_bitcast: psb_flags.uses_unbounded_psb_bitcast,
         mutating_root_param_mask,
         mutating_unknown_root,
+        mutating_va_translated,
     }
 }
 
@@ -290,6 +302,7 @@ pub(crate) fn parse_graphics_spirv_meta_with_roots(
     let mut meta = GraphicsSpirvMeta {
         mutating_root_param_mask: 0,
         mutating_unknown_root: false,
+        mutating_va_translated: false,
         ..GraphicsSpirvMeta::default()
     };
     for words in stage_words {
@@ -299,16 +312,20 @@ pub(crate) fn parse_graphics_spirv_meta_with_roots(
         meta.uses_guarded_mutating_psb_bitcast |= flags.uses_guarded_mutating_psb_bitcast;
         meta.mutating_root_param_mask |= flags.mutating_root_param_mask;
         meta.mutating_unknown_root |= flags.mutating_unknown_root;
+        meta.mutating_va_translated |= flags.mutating_va_translated;
     }
     if meta.uses_unguarded_psb_bitcast {
         meta.uses_guarded_mutating_psb_bitcast = false;
     }
     if meta.uses_guarded_mutating_psb_bitcast
         && (root_params.is_none()
-            || (meta.mutating_root_param_mask == 0 && !meta.mutating_unknown_root))
+            || (meta.mutating_root_param_mask == 0
+                && !meta.mutating_unknown_root
+                && !meta.mutating_va_translated))
     {
         meta.mutating_root_param_mask = 0;
         meta.mutating_unknown_root = true;
+        meta.mutating_va_translated = false;
     }
     meta.uses_unbounded_psb_bitcast =
         meta.uses_unguarded_psb_bitcast || meta.uses_guarded_mutating_psb_bitcast;

@@ -77,6 +77,9 @@ pub struct PipelineState {
     /// `true` when any mutating PSB sink may derive from an unknown/untracked root, when
     /// `root_params` is absent, or when metadata is unavailable.
     pub(crate) mutating_unknown_root: bool,
+    /// `true` when any mutating PSB sink may derive from a verified `#935` VA-table helper call
+    /// (`va_guarded_ids` / `va_guarded_convert_ids`).
+    pub(crate) mutating_va_translated: bool,
 }
 
 /// Normalize caller-supplied PSB bitcast flags so a legacy caller setting only
@@ -95,17 +98,18 @@ const fn normalize_psb_bitcast_flags(
 }
 
 /// Normalize mutating-root provenance fail-closed: if `uses_guarded_mutating_psb_bitcast` is set
-/// with neither a proven root bit nor `unknown`, force `(0, true)`.
+/// with neither a proven root bit, `unknown`, nor `va_translated`, force `(0, true, false)`.
 #[inline]
 const fn normalize_mutating_root_provenance(
     guarded_mutating: bool,
     mask: u64,
     unknown: bool,
-) -> (u64, bool) {
-    if guarded_mutating && mask == 0 && !unknown {
-        (0, true)
+    va_translated: bool,
+) -> (u64, bool, bool) {
+    if guarded_mutating && mask == 0 && !unknown && !va_translated {
+        (0, true, false)
     } else {
-        (mask, unknown)
+        (mask, unknown, va_translated)
     }
 }
 
@@ -137,6 +141,7 @@ impl PipelineState {
             uses_unbounded_psb_bitcast: self.uses_unbounded_psb_bitcast,
             mutating_root_param_mask: self.mutating_root_param_mask,
             mutating_unknown_root: self.mutating_unknown_root,
+            mutating_va_translated: self.mutating_va_translated,
         }
     }
 
@@ -181,6 +186,7 @@ impl PipelineState {
             uses_unbounded_psb_bitcast: self.uses_unbounded_psb_bitcast,
             mutating_root_param_mask: self.mutating_root_param_mask,
             mutating_unknown_root: self.mutating_unknown_root,
+            mutating_va_translated: self.mutating_va_translated,
         }
     }
 }
@@ -248,11 +254,13 @@ pub fn new_compute_pipeline_with_meta(
             meta.uses_guarded_mutating_psb_bitcast,
             meta.uses_unbounded_psb_bitcast,
         );
-    let (mutating_root_param_mask, mutating_unknown_root) = normalize_mutating_root_provenance(
-        uses_guarded_mutating_psb_bitcast,
-        meta.mutating_root_param_mask,
-        meta.mutating_unknown_root,
-    );
+    let (mutating_root_param_mask, mutating_unknown_root, mutating_va_translated) =
+        normalize_mutating_root_provenance(
+            uses_guarded_mutating_psb_bitcast,
+            meta.mutating_root_param_mask,
+            meta.mutating_unknown_root,
+            meta.mutating_va_translated,
+        );
     let owned_compute = Arc::new(OwnedComputePipeline::new_detached(Arc::clone(&host), id));
     ComObject::new(
         &PSO_VTBL,
@@ -278,6 +286,7 @@ pub fn new_compute_pipeline_with_meta(
             uses_unbounded_psb_bitcast,
             mutating_root_param_mask,
             mutating_unknown_root,
+            mutating_va_translated,
         },
     )
 }
@@ -360,11 +369,13 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             meta.uses_guarded_mutating_psb_bitcast,
             meta.uses_unbounded_psb_bitcast,
         );
-    let (mutating_root_param_mask, mutating_unknown_root) = normalize_mutating_root_provenance(
-        uses_guarded_mutating_psb_bitcast,
-        meta.mutating_root_param_mask,
-        meta.mutating_unknown_root,
-    );
+    let (mutating_root_param_mask, mutating_unknown_root, mutating_va_translated) =
+        normalize_mutating_root_provenance(
+            uses_guarded_mutating_psb_bitcast,
+            meta.mutating_root_param_mask,
+            meta.mutating_unknown_root,
+            meta.mutating_va_translated,
+        );
     let owned_root_signature = template.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
@@ -387,6 +398,7 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             uses_unbounded_psb_bitcast,
             mutating_root_param_mask,
             mutating_unknown_root,
+            mutating_va_translated,
         },
     )
 }
@@ -406,11 +418,13 @@ pub fn new_graphics_pipeline(
         },
         None => GraphicsSpirvMeta::default(),
     };
-    let (mutating_root_param_mask, mutating_unknown_root) = normalize_mutating_root_provenance(
-        meta.uses_guarded_mutating_psb_bitcast,
-        meta.mutating_root_param_mask,
-        meta.mutating_unknown_root,
-    );
+    let (mutating_root_param_mask, mutating_unknown_root, mutating_va_translated) =
+        normalize_mutating_root_provenance(
+            meta.uses_guarded_mutating_psb_bitcast,
+            meta.mutating_root_param_mask,
+            meta.mutating_unknown_root,
+            meta.mutating_va_translated,
+        );
     let owned_root_signature = template.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
@@ -432,6 +446,7 @@ pub fn new_graphics_pipeline(
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
             mutating_root_param_mask,
             mutating_unknown_root,
+            mutating_va_translated,
         },
     )
 }
@@ -469,11 +484,13 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
         },
         None => GraphicsSpirvMeta::default(),
     };
-    let (mutating_root_param_mask, mutating_unknown_root) = normalize_mutating_root_provenance(
-        meta.uses_guarded_mutating_psb_bitcast,
-        meta.mutating_root_param_mask,
-        meta.mutating_unknown_root,
-    );
+    let (mutating_root_param_mask, mutating_unknown_root, mutating_va_translated) =
+        normalize_mutating_root_provenance(
+            meta.uses_guarded_mutating_psb_bitcast,
+            meta.mutating_root_param_mask,
+            meta.mutating_unknown_root,
+            meta.mutating_va_translated,
+        );
     let owned_root_signature = template.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
@@ -495,6 +512,7 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
             mutating_root_param_mask,
             mutating_unknown_root,
+            mutating_va_translated,
         },
     )
 }
@@ -560,11 +578,13 @@ fn new_mesh_pipeline_with_flags(
             meta.uses_guarded_mutating_psb_bitcast,
             meta.uses_unbounded_psb_bitcast,
         );
-    let (mutating_root_param_mask, mutating_unknown_root) = normalize_mutating_root_provenance(
-        uses_guarded_mutating_psb_bitcast,
-        meta.mutating_root_param_mask,
-        meta.mutating_unknown_root,
-    );
+    let (mutating_root_param_mask, mutating_unknown_root, mutating_va_translated) =
+        normalize_mutating_root_provenance(
+            uses_guarded_mutating_psb_bitcast,
+            meta.mutating_root_param_mask,
+            meta.mutating_unknown_root,
+            meta.mutating_va_translated,
+        );
     let owned_root_signature = mesh.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
@@ -586,6 +606,7 @@ fn new_mesh_pipeline_with_flags(
             uses_unbounded_psb_bitcast,
             mutating_root_param_mask,
             mutating_unknown_root,
+            mutating_va_translated,
         },
     )
 }
@@ -615,6 +636,7 @@ pub fn new_unavailable_pipeline(
             uses_unbounded_psb_bitcast: false,
             mutating_root_param_mask: 0,
             mutating_unknown_root: true,
+            mutating_va_translated: false,
         },
     )
 }

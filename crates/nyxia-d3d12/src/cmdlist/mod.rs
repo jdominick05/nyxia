@@ -291,17 +291,27 @@ fn replay_ops_with_boundary_and_va(
                     Err(_) => return Err(GpuError::InvalidHandle),
                 }
             }
-            ReplayOp::SetVaTableRootConstants { parameter } => {
+            ReplayOp::SetVaTableRootConstants {
+                parameter,
+                shadow_safe,
+            } => {
                 let Some(owner) = va_owner else {
                     return Err(GpuError::InvalidHandle);
                 };
+                let use_shadow_safe = *shadow_safe && shadow_mode;
                 let binding = if let Some(uploads) = pending_va_uploads.as_deref_mut() {
-                    let upload = owner.sync_snapshot_with_copy(id, kind)?;
+                    let upload = if use_shadow_safe {
+                        owner.sync_shadow_safe_snapshot_with_copy(id, kind)?
+                    } else {
+                        owner.sync_snapshot_with_copy(id, kind)?
+                    };
                     let binding = upload.binding;
                     if upload.uploaded_new_version {
                         uploads.push(upload);
                     }
                     binding
+                } else if use_shadow_safe {
+                    owner.sync_shadow_safe_snapshot()?
                 } else {
                     owner.sync_snapshot()?
                 };
@@ -1044,7 +1054,9 @@ impl Drop for CommandListState {
             guard.bound_table_ranges.clear();
             guard.pending_va_table_uploads.clear();
             guard.last_va_table_binding = None;
+            guard.last_shadow_safe_va_table_binding = None;
             guard.bound_va_table_state = None;
+            guard.segment_bound_descriptor_params.clear();
             guard.release_recording_epoch();
             (
                 segs,
@@ -1491,12 +1503,15 @@ fn new_command_list_with_vtbl_and_allocator(
         recorded_rt_timestamps: Vec::new(),
         pending_va_table_uploads: Vec::new(),
         last_va_table_binding: None,
+        last_shadow_safe_va_table_binding: None,
         bound_va_table_state: None,
+        segment_bound_descriptor_params: HashSet::new(),
         compute_pso_uses_unguarded_psb_bitcast: false,
         compute_pso_uses_guarded_mutating_psb_bitcast: false,
         compute_pso_uses_unbounded_psb_bitcast: false,
         compute_pso_mutating_root_param_mask: 0,
         compute_pso_mutating_unknown_root: true,
+        compute_pso_mutating_va_translated: false,
         graphics_pso: None,
         graphics_pso_uses_unrooted_bda: false,
         graphics_pso_uses_unguarded_psb_bitcast: false,
@@ -1504,6 +1519,7 @@ fn new_command_list_with_vtbl_and_allocator(
         graphics_pso_uses_unbounded_psb_bitcast: false,
         graphics_pso_mutating_root_param_mask: 0,
         graphics_pso_mutating_unknown_root: true,
+        graphics_pso_mutating_va_translated: false,
         diag_psb_uma_admitted_in_list: false,
         recorded_mutating_shadow_subranges: Vec::new(),
         last_shadow_generation: 0,
@@ -1771,7 +1787,9 @@ unsafe fn cmd_reset_inner(
         rec.bound_table_ranges.clear();
         rec.pending_va_table_uploads.clear();
         rec.last_va_table_binding = None;
+        rec.last_shadow_safe_va_table_binding = None;
         rec.bound_va_table_state = None;
+        rec.segment_bound_descriptor_params.clear();
         rec.release_recording_epoch();
         let begin_err = obj.state.host.begin_command_list(seg_id).is_err();
         if !begin_err {
@@ -1800,6 +1818,7 @@ unsafe fn cmd_reset_inner(
             rec.compute_pso_uses_unbounded_psb_bitcast = false;
             rec.compute_pso_mutating_root_param_mask = 0;
             rec.compute_pso_mutating_unknown_root = true;
+            rec.compute_pso_mutating_va_translated = false;
             rec.graphics_pso = None;
             rec.graphics_pso_uses_unrooted_bda = false;
             rec.graphics_pso_uses_unguarded_psb_bitcast = false;
@@ -1807,6 +1826,7 @@ unsafe fn cmd_reset_inner(
             rec.graphics_pso_uses_unbounded_psb_bitcast = false;
             rec.graphics_pso_mutating_root_param_mask = 0;
             rec.graphics_pso_mutating_unknown_root = true;
+            rec.graphics_pso_mutating_va_translated = false;
             rec.diag_psb_uma_admitted_in_list = false;
             rec.recorded_mutating_shadow_subranges.clear();
             rec.last_shadow_generation = 0;
@@ -1927,11 +1947,14 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.compute_pso_va_table_root_param = None;
         rec.compute_pso_bvh_telemetry_root_param = None;
         rec.bound_va_table_state = None;
+        rec.last_shadow_safe_va_table_binding = None;
+        rec.segment_bound_descriptor_params.clear();
         rec.compute_pso_uses_unguarded_psb_bitcast = false;
         rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
         rec.compute_pso_uses_unbounded_psb_bitcast = false;
         rec.compute_pso_mutating_root_param_mask = 0;
         rec.compute_pso_mutating_unknown_root = true;
+        rec.compute_pso_mutating_va_translated = false;
         rec.graphics_pso = None;
         rec.graphics_pso_uses_unrooted_bda = false;
         rec.graphics_pso_uses_unguarded_psb_bitcast = false;
@@ -1939,6 +1962,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.graphics_pso_uses_unbounded_psb_bitcast = false;
         rec.graphics_pso_mutating_root_param_mask = 0;
         rec.graphics_pso_mutating_unknown_root = true;
+        rec.graphics_pso_mutating_va_translated = false;
         rec.diag_psb_uma_admitted_in_list = false;
         rec.recorded_mutating_shadow_subranges.clear();
         rec.last_shadow_generation = 0;

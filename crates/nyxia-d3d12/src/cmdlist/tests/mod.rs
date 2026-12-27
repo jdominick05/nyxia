@@ -857,12 +857,15 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         recorded_rt_timestamps: Vec::new(),
         pending_va_table_uploads: Vec::new(),
         last_va_table_binding: None,
+        last_shadow_safe_va_table_binding: None,
         bound_va_table_state: None,
+        segment_bound_descriptor_params: HashSet::new(),
         compute_pso_uses_unguarded_psb_bitcast: false,
         compute_pso_uses_guarded_mutating_psb_bitcast: false,
         compute_pso_uses_unbounded_psb_bitcast: false,
         compute_pso_mutating_root_param_mask: 0,
         compute_pso_mutating_unknown_root: true,
+        compute_pso_mutating_va_translated: false,
         graphics_pso: None,
         graphics_pso_uses_unrooted_bda: false,
         graphics_pso_uses_unguarded_psb_bitcast: false,
@@ -870,6 +873,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         graphics_pso_uses_unbounded_psb_bitcast: false,
         graphics_pso_mutating_root_param_mask: 0,
         graphics_pso_mutating_unknown_root: true,
+        graphics_pso_mutating_va_translated: false,
         diag_psb_uma_admitted_in_list: false,
         recorded_mutating_shadow_subranges: Vec::new(),
         last_shadow_generation: 0,
@@ -1102,6 +1106,7 @@ struct ReplayTestHost {
     fail_wait_idle: AtomicBool,
     lifecycle_events: Mutex<Vec<&'static str>>,
     root_descriptor_calls: Mutex<Vec<RootDescriptor>>,
+    root_constant_calls: Mutex<Vec<(u32, Vec<u32>)>>,
     features: gantry_host_api::device::Features,
 }
 
@@ -1145,6 +1150,7 @@ impl ReplayTestHost {
             fail_wait_idle: AtomicBool::new(false),
             lifecycle_events: Mutex::new(Vec::new()),
             root_descriptor_calls: Mutex::new(Vec::new()),
+            root_constant_calls: Mutex::new(Vec::new()),
             features,
         }
     }
@@ -1593,6 +1599,10 @@ impl HostGpu for ReplayTestHost {
         constants: RootConstants<'_>,
     ) -> GpuResult<()> {
         self.inner.set_root_constants(list, constants)?;
+        self.root_constant_calls
+            .lock()
+            .unwrap()
+            .push((constants.parameter, constants.data.to_vec()));
         self.record(list, "set_root_constants");
         Ok(())
     }
@@ -10482,6 +10492,7 @@ fn xbox_deferred_mesh_bda_and_psb_guards_use_resolved_metadata() {
                 uses_unbounded_psb_bitcast: true,
                 mutating_root_param_mask: 0,
                 mutating_unknown_root: false,
+                mutating_va_translated: false,
             }
         );
     }
@@ -10855,6 +10866,7 @@ fn xbox_deferred_graphics_bda_and_psb_guards_use_resolved_metadata() {
                 uses_unbounded_psb_bitcast: true,
                 mutating_root_param_mask: 0,
                 mutating_unknown_root: false,
+                mutating_va_translated: false,
             }
         );
     }

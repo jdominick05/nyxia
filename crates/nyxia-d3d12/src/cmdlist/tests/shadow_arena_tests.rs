@@ -197,6 +197,7 @@ fn shadow_arena_default_off_allocates_zero_and_matches_923() {
             true,
             1u64 << 0,
             false,
+            false,
             &rec.compute_root,
         );
         assert_eq!(prod, Some("guarded_mutating_psb_unclamped_uma"));
@@ -604,6 +605,7 @@ fn shadow_arena_chunked_slab_rejects_cross_chunk_rooted_descriptor() {
         1,
         chunk_cap,
         Some(&overrides),
+        false,
     );
     assert!(snap.entries.len() >= 3);
     for (idx, chunk) in entry.chunks.iter().enumerate() {
@@ -701,6 +703,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
             true,
             1u64 << 1,
             false,
+            false,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ),
@@ -714,18 +717,20 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
             true,
             1u64 << 1,
             true,
+            false,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ),
         DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma")
     ));
-    // 3. Unbound / table-bound mutating param stays strictly fail-closed.
+    // 3. Out-of-range / non-descriptor unbound mutating param stays strictly fail-closed.
     assert!(matches!(
         diag_compute_psb_shadow_decision(
             true,
             false,
             true,
             1u64 << 5,
+            false,
             false,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -740,6 +745,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
             false,
             true,
             1u64 << 1,
+            false,
             false,
             &rec.compute_root,
         ),
@@ -760,10 +766,15 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
                 true,
                 1u64 << 1,
                 false,
+                false,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
             ),
-            DiagComputePsbDecision::Admit { via_diag: true }
+            DiagComputePsbDecision::Admit {
+                via_diag: true,
+                use_shadow_safe_va_table: false,
+                ..
+            }
         ));
     }
     assert!(!shadow_arena.has_any());
@@ -1325,4 +1336,803 @@ fn shadow_arena_cross_submission_coherence_preserves_gpu_writes() {
     mapped.read(0, &mut guest_after).expect("read slab");
     host.unmap_buffer(mapped);
     assert_eq!(guest_after, initial_guest_bytes);
+}
+
+#[test]
+fn shadow_arena_unbound_optional_mutating_root_desc_and_segment_split() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, shadow_arena, _va, rt_control, cl) =
+        setup_shadow_harness(1024 * 1024);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+
+    let slab_va = 0x7000_0000u64;
+    let slab_size = 65536u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &cl.state.deferred_host_handle_reaper,
+        &[
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 1,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Cbv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 1,
+                register_space: 0,
+                dword_count: 1,
+            },
+        ],
+    );
+    let root_params = vec![
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 1,
+            register_space: 0,
+        },
+        RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Constants {
+            shader_register: 1,
+            register_space: 0,
+            dword_count: 1,
+        },
+    ];
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(pso);
+        rec.compute_root.params = root_params.clone();
+        rec.compute_root.pso_params = Some(Arc::new(root_params));
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask =
+            (1u64 << 0) | (1u64 << 1) | (1u64 << 2) | (1u64 << 3);
+        rec.compute_pso_mutating_unknown_root = false;
+        rec.compute_pso_mutating_va_translated = false;
+    }
+
+    // Bind only param 0 (leave optional mutating UAV 1, CBV 2, SRV 3 unbound).
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, slab_va + 256);
+    }
+    // Off and VerifiedExtent remain strictly fail-closed for unbound mutating root descriptors.
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert_eq!(
+            diag_xbox_psb_bitcast_skip_reason(
+                DiagPsbUmaMode::Off,
+                true,
+                false,
+                true,
+                (1u64 << 0) | (1u64 << 1),
+                false,
+                false,
+                &rec.compute_root,
+            ),
+            (Some("guarded_mutating_psb_unclamped_uma"), false)
+        );
+        assert_eq!(
+            diag_xbox_psb_bitcast_skip_reason(
+                DiagPsbUmaMode::VerifiedExtent,
+                true,
+                false,
+                true,
+                (1u64 << 0) | (1u64 << 1),
+                false,
+                false,
+                &rec.compute_root,
+            ),
+            (Some("guarded_mutating_psb_unclamped_uma"), false)
+        );
+        // Non-descriptor unbound mutating param (param 4 = Constants) stays fail-closed.
+        assert!(matches!(
+            diag_compute_psb_shadow_decision(
+                true,
+                false,
+                true,
+                1u64 << 4,
+                false,
+                false,
+                &rec.compute_root,
+                Some(shadow_arena.as_ref()),
+            ),
+            DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma")
+        ));
+        // Unbound Cbv/Srv/Uav mutating params are collected into zero_unbound_params.
+        match diag_compute_psb_shadow_decision(
+            true,
+            false,
+            true,
+            (1u64 << 1) | (1u64 << 2) | (1u64 << 3),
+            false,
+            false,
+            &rec.compute_root,
+            Some(shadow_arena.as_ref()),
+        ) {
+            DiagComputePsbDecision::Admit {
+                via_diag,
+                zero_unbound_params,
+                use_shadow_safe_va_table,
+            } => {
+                assert!(via_diag);
+                assert!(!use_shadow_safe_va_table);
+                assert_eq!(zero_unbound_params, vec![1, 2, 3]);
+            }
+            other => panic!(
+                "expected Admit with zero_unbound_params=[1,2,3], got {}",
+                match other {
+                    DiagComputePsbDecision::Admit { .. } => "Admit",
+                    DiagComputePsbDecision::AdmitShadow { .. } => "AdmitShadow",
+                    DiagComputePsbDecision::NeedsShadows(_) => "NeedsShadows",
+                    DiagComputePsbDecision::Skip(r) => r,
+                }
+            ),
+        }
+    }
+
+    // Dispatch 1: params 1, 2, 3 were never written on this segment -> single compute segment!
+    let base_segs = cl.state.recording.lock().unwrap().segments.len();
+    unsafe {
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert_eq!(test_host.captured_dispatches.lock().unwrap().len(), 1);
+    let segs_after_d1 = cl.state.recording.lock().unwrap().segments.len();
+    assert!(segs_after_d1 <= base_segs + 1);
+    assert!(cl.state.last_recorded_error_reason().is_none());
+
+    // Dispatch 2: bind param 1 explicitly so the active segment's push-constant shadow holds it.
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, slab_va + 512);
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert_eq!(test_host.captured_dispatches.lock().unwrap().len(), 2);
+    assert_eq!(
+        cl.state.recording.lock().unwrap().segments.len(),
+        segs_after_d1
+    );
+
+    // Dispatch 3: simulate root-signature reset leaving param 1 unbound again. Because param 1
+    // was written on the active compute segment, ShadowArena splits onto a fresh compute segment
+    // whose host RootState::shadow is all-zero [0, 0, 0, 0] and never re-emits stale param 1.
+    let seg_before_id = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .segments
+        .last()
+        .unwrap()
+        .id;
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.compute_root.clear();
+        rec.compute_root.params = rec.compute_root.pso_params.as_deref().unwrap().clone();
+    }
+    test_host.root_descriptor_calls.lock().unwrap().clear();
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, slab_va + 256);
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert_eq!(test_host.captured_dispatches.lock().unwrap().len(), 3);
+    assert!(cl.state.last_recorded_error_reason().is_none());
+    let segs_len = cl.state.recording.lock().unwrap().segments.len();
+    assert_eq!(
+        segs_len,
+        segs_after_d1 + 1,
+        "stale unbound param 1 must trigger compute segment split"
+    );
+    let seg_after_id = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .segments
+        .last()
+        .unwrap()
+        .id;
+    assert_ne!(seg_before_id, seg_after_id);
+    // Only bound param 0 was emitted onto segment 1 (stale param 1 never re-emitted).
+    let emitted = test_host.root_descriptor_calls.lock().unwrap();
+    assert!(emitted.iter().any(|r| r.parameter == 0));
+    assert!(!emitted.iter().any(|r| r.parameter == 1));
+    assert!(!emitted.iter().any(|r| r.parameter == 2));
+    assert!(!emitted.iter().any(|r| r.parameter == 3));
+}
+
+#[test]
+fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_table() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, shadow_arena, va_table, rt_control, cl) =
+        setup_shadow_harness(1024 * 1024);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+
+    let dev_va = 0x8000_0000u64;
+    let ro_slab_va = 0x8100_0000u64;
+    let rw_slab_va = 0x8200_0000u64;
+    let unshadowed_slab_va = 0x8300_0000u64;
+    let size = 65536u64;
+
+    let dev_buf = make_slab_buf(&*host, size);
+    let dev_bda = host.buffer_address(dev_buf).unwrap();
+    let ro_slab_buf = make_slab_buf(&*host, size);
+    let rw_slab_buf = make_slab_buf(&*host, size);
+    let unshadowed_slab_buf = make_slab_buf(&*host, size);
+    let unshadowed_slab_bda = host.buffer_address(unshadowed_slab_buf).unwrap();
+
+    buffer_addrs.insert(dev_va, size, dev_buf);
+    buffer_addrs.insert_uma_slab(ro_slab_va, size, ro_slab_buf);
+    buffer_addrs.insert_uma_slab(rw_slab_va, size, rw_slab_buf);
+    buffer_addrs.insert_uma_slab(unshadowed_slab_va, size, unshadowed_slab_buf);
+
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &cl.state.deferred_host_handle_reaper,
+        &[
+            gantry_host_api::pipeline::RootParameter::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 8,
+            },
+        ],
+    );
+    let root_params = vec![
+        RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        },
+    ];
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(pso);
+        rec.compute_root.params = root_params.clone();
+        rec.compute_root.pso_params = Some(Arc::new(root_params));
+        rec.compute_pso_uses_va_translated_bda = true;
+        rec.compute_pso_va_table_root_param = Some(2);
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = 1u64 << 1;
+        rec.compute_pso_mutating_unknown_root = false;
+        rec.compute_pso_mutating_va_translated = true;
+    }
+
+    // Bind read-only UMA slab on param 0 and mutating UMA slab on param 1.
+    unsafe {
+        cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 0, ro_slab_va + 256);
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, rw_slab_va + 512);
+    }
+
+    // VerifiedExtent stays strictly fail-closed whenever mutating_va_translated is true.
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert_eq!(
+            diag_xbox_psb_bitcast_skip_reason(
+                DiagPsbUmaMode::VerifiedExtent,
+                true,
+                false,
+                true,
+                1u64 << 1,
+                false,
+                true,
+                &rec.compute_root,
+            ),
+            (Some("guarded_mutating_psb_unclamped_uma"), false)
+        );
+        // mutating_unknown_root + mutating_va_translated stays strictly fail-closed.
+        assert!(matches!(
+            diag_compute_psb_shadow_decision(
+                true,
+                false,
+                true,
+                1u64 << 1,
+                true,
+                true,
+                &rec.compute_root,
+                Some(shadow_arena.as_ref()),
+            ),
+            DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma")
+        ));
+        // Phase 1 requires shadows for BOTH mutating (rw_slab_buf) AND read-only (ro_slab_buf).
+        match diag_compute_psb_shadow_decision(
+            true,
+            false,
+            true,
+            1u64 << 1,
+            false,
+            true,
+            &rec.compute_root,
+            Some(shadow_arena.as_ref()),
+        ) {
+            DiagComputePsbDecision::NeedsShadows(ids) => {
+                assert!(ids.contains(&rw_slab_buf), "missing mutating UMA slab");
+                assert!(ids.contains(&ro_slab_buf), "missing read-only UMA slab");
+                assert!(!ids.contains(&unshadowed_slab_buf));
+            }
+            _ => panic!("expected NeedsShadows for both bound UMA slabs"),
+        }
+    }
+
+    // Dispatch: creates shadows for both bound UMA slabs, binds shadow-safe VA table.
+    unsafe {
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert_eq!(test_host.captured_dispatches.lock().unwrap().len(), 1);
+    assert!(shadow_arena.has_current_shadow(ro_slab_buf));
+    assert!(shadow_arena.has_current_shadow(rw_slab_buf));
+    assert!(!shadow_arena.has_current_shadow(unshadowed_slab_buf));
+
+    // Commit pending VA table upload and verify shadow-safe vs normal snapshots.
+    cl.state.commit_pending_va_table_uploads();
+    assert!(va_table.current_va_table_binding().is_none());
+    let safe_binding = va_table
+        .current_shadow_safe_va_table_binding()
+        .expect("shadow-safe VA table committed");
+    let safe_snap = va_table
+        .latest_shadow_safe_snapshot()
+        .expect("shadow-safe snapshot");
+    let ro_shadow_bda = shadow_arena.get(ro_slab_buf).unwrap().chunks[0].shadow_bda;
+    let rw_shadow_bda = shadow_arena.get(rw_slab_buf).unwrap().chunks[0].shadow_bda;
+    assert!(matches!(
+        safe_snap.lookup_guest_va(dev_va + 64, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == dev_bda + 64
+    ));
+    assert!(matches!(
+        safe_snap.lookup_guest_va(ro_slab_va + 256, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == ro_shadow_bda + 256
+    ));
+    assert!(matches!(
+        safe_snap.lookup_guest_va(rw_slab_va + 512, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == rw_shadow_bda + 512
+    ));
+    assert!(matches!(
+        safe_snap.lookup_guest_va(unshadowed_slab_va + 128, 4),
+        VaLookupResult::Miss { .. }
+    ));
+
+    // Normal VA table remains independent and still sees the unshadowed UMA slab.
+    let normal_binding = va_table.sync_snapshot().expect("normal va table sync");
+    assert_ne!(normal_binding.header.version, safe_binding.header.version);
+    assert!(matches!(
+        va_table
+            .latest_snapshot()
+            .unwrap()
+            .lookup_guest_va(unshadowed_slab_va + 128, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == unshadowed_slab_bda + 128
+    ));
+
+    // Replay of `SetVaTableRootConstants { shadow_safe: true }` binds the shadow-safe header,
+    // while `shadow_safe: false` binds the normal header.
+    let replay_cl = host.create_command_list(CommandListKind::Compute).unwrap();
+    replay_ops_with_boundary_and_va(
+        &*host,
+        replay_cl,
+        CommandListKind::Compute,
+        &[ReplayOp::SetVaTableRootConstants {
+            parameter: 2,
+            shadow_safe: true,
+        }],
+        &mut None,
+        Some(va_table.as_ref()),
+        None,
+        Some(shadow_arena.as_ref()),
+        true,
+        false,
+    )
+    .expect("shadow-safe va replay ok");
+    host.destroy_command_list(replay_cl);
+    let pushed_safe = test_host
+        .root_constant_calls
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("shadow-safe va root constants");
+    assert_eq!(pushed_safe.0, 2);
+    assert_eq!(
+        pushed_safe.1,
+        safe_binding.header.to_shader_dwords().to_vec()
+    );
+
+    let replay_cl2 = host.create_command_list(CommandListKind::Compute).unwrap();
+    replay_ops_with_boundary_and_va(
+        &*host,
+        replay_cl2,
+        CommandListKind::Compute,
+        &[ReplayOp::SetVaTableRootConstants {
+            parameter: 2,
+            shadow_safe: false,
+        }],
+        &mut None,
+        Some(va_table.as_ref()),
+        None,
+        Some(shadow_arena.as_ref()),
+        true,
+        false,
+    )
+    .expect("normal va replay ok");
+    host.destroy_command_list(replay_cl2);
+    let pushed_normal = test_host
+        .root_constant_calls
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("normal va root constants");
+    assert_eq!(pushed_normal.0, 2);
+    assert_eq!(
+        pushed_normal.1,
+        normal_binding.header.to_shader_dwords().to_vec()
+    );
+
+    // Even when NO unclamped UMA root descriptors are bound, mutating_va_translated still
+    // selects the shadow-safe VA table.
+    unsafe {
+        cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 0, dev_va);
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, dev_va + 1024);
+    }
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(!rec.compute_root.has_unclamped_uma_root_descriptor());
+        match diag_compute_psb_shadow_decision(
+            true,
+            false,
+            true,
+            1u64 << 1,
+            false,
+            true,
+            &rec.compute_root,
+            Some(shadow_arena.as_ref()),
+        ) {
+            DiagComputePsbDecision::Admit {
+                via_diag,
+                use_shadow_safe_va_table,
+                ..
+            } => {
+                assert!(!via_diag);
+                assert!(use_shadow_safe_va_table);
+            }
+            _ => panic!("expected Admit with use_shadow_safe_va_table=true"),
+        }
+    }
+}
+
+#[test]
+fn shadow_arena_pure_va_translated_mutating_requires_shadows_and_shadow_safe_va_table() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, shadow_arena, va_table, rt_control, cl) =
+        setup_shadow_harness(1024 * 1024);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+
+    let dev_va = 0x9000_0000u64;
+    let ro_slab_va = 0x9100_0000u64;
+    let unshadowed_slab_va = 0x9200_0000u64;
+    let size = 65536u64;
+
+    let dev_buf = make_slab_buf(&*host, size);
+    let dev_bda = host.buffer_address(dev_buf).unwrap();
+    let ro_slab_buf = make_slab_buf(&*host, size);
+    let unshadowed_slab_buf = make_slab_buf(&*host, size);
+    let unshadowed_slab_bda = host.buffer_address(unshadowed_slab_buf).unwrap();
+
+    buffer_addrs.insert(dev_va, size, dev_buf);
+    buffer_addrs.insert_uma_slab(ro_slab_va, size, ro_slab_buf);
+    buffer_addrs.insert_uma_slab(unshadowed_slab_va, size, unshadowed_slab_buf);
+
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &cl.state.deferred_host_handle_reaper,
+        &[
+            gantry_host_api::pipeline::RootParameter::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 8,
+            },
+        ],
+    );
+    let root_params = vec![
+        RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        },
+    ];
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(pso);
+        rec.compute_root.params = root_params.clone();
+        rec.compute_root.pso_params = Some(Arc::new(root_params));
+        rec.compute_pso_uses_va_translated_bda = true;
+        rec.compute_pso_va_table_root_param = Some(1);
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
+        rec.compute_pso_mutating_root_param_mask = 0;
+        rec.compute_pso_mutating_unknown_root = false;
+        rec.compute_pso_mutating_va_translated = true;
+    }
+
+    // Bind a read-only unclamped UMA slab on param 0; pure VA-translated mutating write
+    // (`uses_guarded_mutating == false, mutating_va_translated == true`) MUST still require
+    // shadowing param 0 and bind the shadow-safe VA table (never the normal VA table).
+    unsafe {
+        cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 0, ro_slab_va + 128);
+    }
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(matches!(
+            diag_compute_psb_shadow_decision(
+                true,
+                false,
+                false,
+                0,
+                true,
+                true,
+                &rec.compute_root,
+                Some(shadow_arena.as_ref()),
+            ),
+            DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma")
+        ));
+        match diag_compute_psb_shadow_decision(
+            true,
+            false,
+            false,
+            0,
+            false,
+            true,
+            &rec.compute_root,
+            Some(shadow_arena.as_ref()),
+        ) {
+            DiagComputePsbDecision::NeedsShadows(ids) => {
+                assert_eq!(ids, vec![ro_slab_buf]);
+            }
+            _ => panic!("expected NeedsShadows for bound UMA slab on pure VA mutating shader"),
+        }
+    }
+
+    unsafe {
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert_eq!(test_host.captured_dispatches.lock().unwrap().len(), 1);
+    assert!(shadow_arena.has_current_shadow(ro_slab_buf));
+    assert!(!shadow_arena.has_current_shadow(unshadowed_slab_buf));
+    cl.state.commit_pending_va_table_uploads();
+    assert!(va_table.current_va_table_binding().is_none());
+    let safe_snap = va_table
+        .latest_shadow_safe_snapshot()
+        .expect("shadow-safe snapshot committed");
+    let ro_shadow_bda = shadow_arena.get(ro_slab_buf).unwrap().chunks[0].shadow_bda;
+    assert!(matches!(
+        safe_snap.lookup_guest_va(dev_va, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == dev_bda
+    ));
+    assert!(matches!(
+        safe_snap.lookup_guest_va(ro_slab_va + 128, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == ro_shadow_bda + 128
+    ));
+    assert!(matches!(
+        safe_snap.lookup_guest_va(unshadowed_slab_va, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    let _ = va_table.sync_snapshot().expect("normal va sync");
+    assert!(matches!(
+        va_table
+            .latest_snapshot()
+            .unwrap()
+            .lookup_guest_va(unshadowed_slab_va, 4),
+        VaLookupResult::Hit { host_bda, .. } if host_bda == unshadowed_slab_bda
+    ));
+}
+
+#[test]
+fn shadow_arena_unbound_mutating_param_without_uma_forces_segment_split() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, shadow_arena, _va, rt_control, cl) =
+        setup_shadow_harness(1024 * 1024);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+
+    let dev_va = 0x9800_0000u64;
+    let size = 65536u64;
+    let dev_buf = make_slab_buf(&*host, size);
+    buffer_addrs.insert(dev_va, size, dev_buf);
+
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &cl.state.deferred_host_handle_reaper,
+        &[
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 1,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 1,
+            },
+        ],
+    );
+    let root_params = vec![
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 1,
+            register_space: 0,
+        },
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 1,
+        },
+    ];
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(pso);
+        rec.compute_root.params = root_params.clone();
+        rec.compute_root.pso_params = Some(Arc::new(root_params));
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = (1u64 << 0) | (1u64 << 1);
+        rec.compute_pso_mutating_unknown_root = false;
+        rec.compute_pso_mutating_va_translated = false;
+    }
+
+    // Dispatch 1 binds BOTH params to a non-UMA device-local buffer (no unclamped UMA bound).
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, dev_va);
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, dev_va + 256);
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert_eq!(test_host.captured_dispatches.lock().unwrap().len(), 1);
+    let segs_after_d1 = cl.state.recording.lock().unwrap().segments.len();
+    let seg_before_id = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .segments
+        .last()
+        .unwrap()
+        .id;
+
+    // Clear root state leaving param 1 unbound and rebind only device-local param 0.
+    // Even with zero unclamped UMA descriptors bound, `zero_unbound_params` must still contain
+    // param 1, non-descriptor unbound param 2 must still fail closed, and the stale slot on
+    // the active segment must force a compute segment split.
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.compute_root.clear();
+        rec.compute_root.params = rec.compute_root.pso_params.as_deref().unwrap().clone();
+    }
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, dev_va);
+    }
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(!rec.compute_root.has_unclamped_uma_root_descriptor());
+        assert!(matches!(
+            diag_compute_psb_shadow_decision(
+                true,
+                false,
+                true,
+                1u64 << 2,
+                false,
+                false,
+                &rec.compute_root,
+                Some(shadow_arena.as_ref()),
+            ),
+            DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma")
+        ));
+        match diag_compute_psb_shadow_decision(
+            true,
+            false,
+            true,
+            (1u64 << 0) | (1u64 << 1),
+            false,
+            false,
+            &rec.compute_root,
+            Some(shadow_arena.as_ref()),
+        ) {
+            DiagComputePsbDecision::Admit {
+                via_diag,
+                zero_unbound_params,
+                use_shadow_safe_va_table,
+            } => {
+                assert!(!via_diag);
+                assert!(!use_shadow_safe_va_table);
+                assert_eq!(zero_unbound_params, vec![1]);
+            }
+            _ => panic!("expected Admit with zero_unbound_params=[1]"),
+        }
+    }
+
+    test_host.root_descriptor_calls.lock().unwrap().clear();
+    unsafe {
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert_eq!(test_host.captured_dispatches.lock().unwrap().len(), 2);
+    assert_eq!(
+        cl.state.recording.lock().unwrap().segments.len(),
+        segs_after_d1 + 1,
+        "stale unbound param 1 without UMA must still trigger compute segment split"
+    );
+    let seg_after_id = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .segments
+        .last()
+        .unwrap()
+        .id;
+    assert_ne!(seg_before_id, seg_after_id);
+    let emitted = test_host.root_descriptor_calls.lock().unwrap();
+    assert!(emitted.iter().any(|r| r.parameter == 0));
+    assert!(!emitted.iter().any(|r| r.parameter == 1));
+    assert!(!shadow_arena.has_any());
 }

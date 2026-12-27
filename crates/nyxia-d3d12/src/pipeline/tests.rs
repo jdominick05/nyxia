@@ -3051,6 +3051,7 @@ fn guarded_psb_bitcast_read_only_gate_rejects_writes_and_untracked_sinks() {
             uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
             mutating_root_param_mask: meta.mutating_root_param_mask,
             mutating_unknown_root: meta.mutating_unknown_root,
+            mutating_va_translated: meta.mutating_va_translated,
         }
     };
 
@@ -5044,9 +5045,11 @@ fn mutating_psb_root_param_dataflow_covers_all_cases() {
         assert!(meta.mutating_unknown_root);
     }
 
-    // 12. Defaults fail closed to `(0, true)`.
+    // 12. Defaults fail closed to `(0, true, false)`.
     assert_eq!(ComputeSpirvMeta::default().mutating_root_param_mask, 0);
     assert!(ComputeSpirvMeta::default().mutating_unknown_root);
+    assert!(!ComputeSpirvMeta::default().mutating_va_translated);
     assert_eq!(GraphicsSpirvMeta::default().mutating_root_param_mask, 0);
     assert!(GraphicsSpirvMeta::default().mutating_unknown_root);
+    assert!(!GraphicsSpirvMeta::default().mutating_va_translated);
 }

@@ -70,6 +70,9 @@ struct GpuVaTableOwnerState {
     active_binding: Option<VaTableBinding>,
     active_storage: Option<TableStorageKind>,
     latest_snapshot: Option<Arc<VaTableSnapshot>>,
+    shadow_safe_active_binding: Option<VaTableBinding>,
+    shadow_safe_active_storage: Option<TableStorageKind>,
+    shadow_safe_latest_snapshot: Option<Arc<VaTableSnapshot>>,
     next_version: u64,
     retired_for_drop: bool,
 }
@@ -79,6 +82,7 @@ struct PendingDeviceLocalTable {
     snapshot: Arc<VaTableSnapshot>,
     staging: (BufferId, u64),
     owner_state: Arc<Mutex<GpuVaTableOwnerState>>,
+    shadow_safe: bool,
 }
 
 /// Submission-gated RAII upload handle returned by [`GpuVaTableOwner::sync_snapshot_with_copy`].
@@ -128,16 +132,29 @@ impl VaTableUpload {
                 .owner_state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            let state = &mut *state;
+            let (slot_binding, slot_storage, slot_snapshot) = if pending.shadow_safe {
+                (
+                    &mut state.shadow_safe_active_binding,
+                    &mut state.shadow_safe_active_storage,
+                    &mut state.shadow_safe_latest_snapshot,
+                )
+            } else {
+                (
+                    &mut state.active_binding,
+                    &mut state.active_storage,
+                    &mut state.latest_snapshot,
+                )
+            };
             let should_publish = !state.retired_for_drop
-                && state
-                    .active_binding
+                && slot_binding
                     .is_none_or(|cur| pending.binding.header.version > cur.header.version);
             if should_publish {
-                if let Some(prev) = state.active_binding.replace(pending.binding) {
+                if let Some(prev) = slot_binding.replace(pending.binding) {
                     to_retire.push((prev.table_buffer, prev.table_byte_size));
                 }
-                state.active_storage = Some(TableStorageKind::DeviceLocal);
-                state.latest_snapshot = Some(pending.snapshot);
+                *slot_storage = Some(TableStorageKind::DeviceLocal);
+                *slot_snapshot = Some(pending.snapshot);
             } else {
                 to_retire.push((
                     pending.binding.table_buffer,
@@ -273,6 +290,16 @@ impl GpuVaTableOwner {
             .active_binding
     }
 
+    /// Return the latest committed shadow-safe [`VaTableBinding`] (excluding unshadowed UMA
+    /// slabs, `#1036`), if any.
+    #[must_use]
+    pub fn current_shadow_safe_va_table_binding(&self) -> Option<VaTableBinding> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shadow_safe_active_binding
+    }
+
     /// Return the latest committed snapshot build and fragmentation telemetry, if any.
     #[must_use]
     pub fn latest_stats(&self) -> Option<VaTableBuildStats> {
@@ -291,6 +318,16 @@ impl GpuVaTableOwner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .latest_snapshot
+            .clone()
+    }
+
+    /// Return the latest committed immutable shadow-safe CPU [`VaTableSnapshot`], if any.
+    #[must_use]
+    pub fn latest_shadow_safe_snapshot(&self) -> Option<Arc<VaTableSnapshot>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shadow_safe_latest_snapshot
             .clone()
     }
 
@@ -392,22 +429,33 @@ impl GpuVaTableOwner {
     /// path publishes immediately into [`Self::current_va_table_binding`] and retires superseded
     /// table buffers non-blockingly through [`DeferredBufferReaper`].
     pub fn sync_snapshot(&self) -> GpuResult<VaTableBinding> {
-        self.sync_upload_impl(false)
+        self.sync_upload_impl(false, false)
+    }
+
+    /// Synchronize the shadow-safe GPU VA->BDA table (retaining non-UMA device-local buffers and
+    /// shadowed UMA slabs while omitting unshadowed host-imported UMA slabs, `#1036`).
+    pub fn sync_shadow_safe_snapshot(&self) -> GpuResult<VaTableBinding> {
+        self.sync_upload_impl(false, true)
     }
 
     /// Force-build and upload a fresh immutable versioned table buffer even if the registry
     /// mutation generation has not changed.
     pub fn force_rebuild_snapshot(&self) -> GpuResult<VaTableBinding> {
-        self.sync_upload_impl(true)
+        self.sync_upload_impl(true, false)
     }
 
-    fn sync_upload_impl(&self, force: bool) -> GpuResult<VaTableBinding> {
+    fn sync_upload_impl(&self, force: bool, shadow_safe: bool) -> GpuResult<VaTableBinding> {
         let current_gen = self.buffer_addrs.mutation_generation();
         let current_shadow_gen = self.active_shadow_generation();
         {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let slot_binding = if shadow_safe {
+                state.shadow_safe_active_binding
+            } else {
+                state.active_binding
+            };
             if !force
-                && let Some(binding) = state.active_binding
+                && let Some(binding) = slot_binding
                 && binding.mutation_generation == current_gen
                 && binding.shadow_generation == current_shadow_gen
             {
@@ -424,6 +472,7 @@ impl GpuVaTableOwner {
             0,
             self.host.features().max_buffer_bytes,
             shadow_overrides.as_ref(),
+            shadow_safe,
         );
         let payload = snapshot.to_gpu_bytes();
         let byte_size = payload.len() as u64;
@@ -465,23 +514,37 @@ impl GpuVaTableOwner {
 
         let mut retired_buf: Option<(BufferId, u64)> = None;
         let binding = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let sentinels = match self.ensure_sentinels_locked(&mut state) {
+            let mut state_guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let sentinels = match self.ensure_sentinels_locked(&mut state_guard) {
                 Ok(s) => s,
                 Err(err) => {
-                    drop(state);
+                    drop(state_guard);
                     self.host.destroy_buffer(table_buf);
                     return Err(err);
                 }
             };
+            let state = &mut *state_guard;
+            let (slot_binding, slot_storage, slot_snapshot) = if shadow_safe {
+                (
+                    &mut state.shadow_safe_active_binding,
+                    &mut state.shadow_safe_active_storage,
+                    &mut state.shadow_safe_latest_snapshot,
+                )
+            } else {
+                (
+                    &mut state.active_binding,
+                    &mut state.active_storage,
+                    &mut state.latest_snapshot,
+                )
+            };
             if !force
-                && let Some(existing) = state.active_binding
+                && let Some(existing) = *slot_binding
                 && existing.mutation_generation >= snapshot.mutation_generation
                 && existing.shadow_generation == shadow_gen
             {
                 // A concurrent sync already published an equal-or-newer generation; destroy our
                 // never-published buffer cleanly outside the lock.
-                drop(state);
+                drop(state_guard);
                 self.host.destroy_buffer(table_buf);
                 return Ok(existing);
             }
@@ -504,11 +567,11 @@ impl GpuVaTableOwner {
                 mutation_generation: snapshot.mutation_generation,
                 shadow_generation: shadow_gen,
             };
-            if let Some(prev) = state.active_binding.replace(binding) {
+            if let Some(prev) = slot_binding.replace(binding) {
                 retired_buf = Some((prev.table_buffer, prev.table_byte_size));
             }
-            state.active_storage = Some(TableStorageKind::HostUpload);
-            state.latest_snapshot = Some(Arc::new(snapshot));
+            *slot_storage = Some(TableStorageKind::HostUpload);
+            *slot_snapshot = Some(Arc::new(snapshot));
             state.next_version = version;
             binding
         };
@@ -540,12 +603,40 @@ impl GpuVaTableOwner {
         cmd: CommandListId,
         cmd_kind: CommandListKind,
     ) -> GpuResult<VaTableUpload> {
+        self.sync_snapshot_with_copy_impl(cmd, cmd_kind, false)
+    }
+
+    /// Device-local copy variant of [`Self::sync_shadow_safe_snapshot`], cached separately from
+    /// the normal VA table so read-only VA dispatches continue observing all live mappings
+    /// (`#1036`).
+    pub fn sync_shadow_safe_snapshot_with_copy(
+        &self,
+        cmd: CommandListId,
+        cmd_kind: CommandListKind,
+    ) -> GpuResult<VaTableUpload> {
+        self.sync_snapshot_with_copy_impl(cmd, cmd_kind, true)
+    }
+
+    fn sync_snapshot_with_copy_impl(
+        &self,
+        cmd: CommandListId,
+        cmd_kind: CommandListKind,
+        shadow_safe: bool,
+    ) -> GpuResult<VaTableUpload> {
         let current_gen = self.buffer_addrs.mutation_generation();
         let current_shadow_gen = self.active_shadow_generation();
         {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.active_storage == Some(TableStorageKind::DeviceLocal)
-                && let Some(binding) = state.active_binding
+            let (slot_storage, slot_binding) = if shadow_safe {
+                (
+                    state.shadow_safe_active_storage,
+                    state.shadow_safe_active_binding,
+                )
+            } else {
+                (state.active_storage, state.active_binding)
+            };
+            if slot_storage == Some(TableStorageKind::DeviceLocal)
+                && let Some(binding) = slot_binding
                 && binding.mutation_generation == current_gen
                 && binding.shadow_generation == current_shadow_gen
             {
@@ -567,6 +658,7 @@ impl GpuVaTableOwner {
             0,
             self.host.features().max_buffer_bytes,
             shadow_overrides.as_ref(),
+            shadow_safe,
         );
         let payload = snapshot.to_gpu_bytes();
         let byte_size = payload.len() as u64;
@@ -575,8 +667,16 @@ impl GpuVaTableOwner {
         let (sentinels, version) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let sentinels = self.ensure_sentinels_locked(&mut state)?;
-            if state.active_storage == Some(TableStorageKind::DeviceLocal)
-                && let Some(existing) = state.active_binding
+            let (slot_storage, slot_binding) = if shadow_safe {
+                (
+                    state.shadow_safe_active_storage,
+                    state.shadow_safe_active_binding,
+                )
+            } else {
+                (state.active_storage, state.active_binding)
+            };
+            if slot_storage == Some(TableStorageKind::DeviceLocal)
+                && let Some(existing) = slot_binding
                 && existing.mutation_generation >= snapshot.mutation_generation
                 && existing.shadow_generation == shadow_gen
             {
@@ -708,6 +808,7 @@ impl GpuVaTableOwner {
                 snapshot: Arc::new(snapshot),
                 staging: (staging_buf, byte_size),
                 owner_state: Arc::clone(&self.state),
+                shadow_safe,
             }),
         })
     }
@@ -725,11 +826,15 @@ impl GpuVaTableOwner {
             if let Some(binding) = state.active_binding.take() {
                 to_retire.push((binding.table_buffer, binding.table_byte_size));
             }
+            if let Some(binding) = state.shadow_safe_active_binding.take() {
+                to_retire.push((binding.table_buffer, binding.table_byte_size));
+            }
             if let Some(sentinels) = state.sentinels.take() {
                 to_retire.push((sentinels.zero_buf, VA_SENTINEL_ALLOC_BYTES));
                 to_retire.push((sentinels.sink_buf, VA_SENTINEL_ALLOC_BYTES));
             }
             state.active_storage = None;
+            state.shadow_safe_active_storage = None;
         }
         for (buf_id, bytes) in to_retire {
             self.deferred_buffer_reaper

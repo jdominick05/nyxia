@@ -96,6 +96,9 @@ pub(crate) enum ReplayOp {
     },
     SetVaTableRootConstants {
         parameter: u32,
+        /// When `true` and replaying in `ShadowArena` mode, bind the shadow-safe VA table
+        /// snapshot excluding unshadowed host-imported UMA slabs (`#1036`).
+        shadow_safe: bool,
     },
     EnsureShadowInitialFill {
         slab_id: BufferId,
@@ -1111,9 +1114,16 @@ pub(super) struct Recording {
     /// dispatches within the same open list while `BufferAddressRegistry::mutation_generation()`
     /// is unchanged.
     pub(super) last_va_table_binding: Option<super::va_table::VaTableBinding>,
+    /// Last shadow-safe VA->BDA table binding (excluding unshadowed UMA slabs, `#1036`)
+    /// synchronized during this recording, cached separately from [`Self::last_va_table_binding`].
+    pub(super) last_shadow_safe_va_table_binding: Option<super::va_table::VaTableBinding>,
     /// `(segment_cmd_id, va_table_root_param, table_version)` last pushed via `set_root_constants`
     /// so redundant pushes on the same segment and version are skipped.
     pub(super) bound_va_table_state: Option<(CommandListId, u32, u64)>,
+    /// Root descriptor parameter indices written on the active `CommandListKind::Compute` segment
+    /// via `set_root_descriptor`. Used by `ShadowArena` mode (`#1036`) to force a fresh segment
+    /// (all-zero host push-constant shadow) when a previously written slot is later left unbound.
+    pub(super) segment_bound_descriptor_params: HashSet<u32>,
     /// Whether `compute_pso` has an unguarded / untracked / non-converged non-PSB -> PSB bitcast.
     pub(super) compute_pso_uses_unguarded_psb_bitcast: bool,
     /// Whether `!compute_pso_uses_unguarded_psb_bitcast` and a `#715`-guarded PSB bitcast reaches
@@ -1127,6 +1137,9 @@ pub(super) struct Recording {
     /// `true` when `compute_pso`'s mutating PSB sink may derive from an unknown root or metadata
     /// is absent.
     pub(super) compute_pso_mutating_unknown_root: bool,
+    /// `true` when `compute_pso`'s mutating PSB sink may derive from a verified `#935` VA-table
+    /// helper call.
+    pub(super) compute_pso_mutating_va_translated: bool,
     pub(super) graphics_pso: Option<BoundGraphicsPso>,
     /// Whether `graphics_pso`'s vertex/mesh or fragment `"main"` entry converts unrooted addresses
     /// to `PhysicalStorageBuffer`.
@@ -1144,6 +1157,9 @@ pub(super) struct Recording {
     /// `true` when `graphics_pso`'s mutating PSB sink may derive from an unknown root or metadata
     /// is absent.
     pub(super) graphics_pso_mutating_unknown_root: bool,
+    /// `true` when `graphics_pso`'s mutating PSB sink may derive from a verified `#935` VA-table
+    /// helper call.
+    pub(super) graphics_pso_mutating_va_translated: bool,
     /// `true` when at least one draw/dispatch on this command list was admitted via
     /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` or `shadow_arena` (`#1009`, `#1015`).
     /// Cleared on `Reset` and `ClearState`.
