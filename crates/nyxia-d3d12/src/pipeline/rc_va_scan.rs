@@ -58,6 +58,8 @@ const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
 const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
 const OP_BITWISE_OR: u32 = 197;
 const OP_BITWISE_AND: u32 = 199;
+const OP_BIT_FIELD_S_EXTRACT: u32 = 202;
+const OP_BIT_FIELD_U_EXTRACT: u32 = 203;
 const OP_ATOMIC_LOAD: u32 = 227;
 const OP_ATOMIC_STORE: u32 = 228;
 const OP_ATOMIC_EXCHANGE: u32 = 229;
@@ -261,6 +263,8 @@ fn parse_module(words: &[u32]) -> Option<ScanModule<'_>> {
                         | OP_SHIFT_LEFT_LOGICAL
                         | OP_BITWISE_OR
                         | OP_BITWISE_AND
+                        | OP_BIT_FIELD_S_EXTRACT
+                        | OP_BIT_FIELD_U_EXTRACT
                         | OP_PHI
                         | OP_FUNCTION_CALL
                 ) && ops.len() >= 2
@@ -558,6 +562,115 @@ impl<'a> BackwardWalker<'a> {
         }
     }
 
+    /// Resolve a 32-bit SSA value to a single `PushConstant` struct member index through trivial
+    /// constant-operand scalar ALU wrappers (e.g. `PC[hi] & 0xFFFF`, `PC[lo] + 16`, or bitfield
+    /// extract). Used solely for little-endian adjacency disambiguation so a root-constant 32-bit
+    /// byte offset added to `base_lo` is not falsely paired with `base_hi`.
+    fn trace_pc_u32_member_through_const_alu(&self, fn_id: u32, mut id: u32) -> Option<usize> {
+        let f = self.module.funcs.get(&fn_id)?;
+        for _ in 0..8 {
+            if let Some(m) = self.trace_pc_u32_member(fn_id, id) {
+                return Some(m);
+            }
+            let unwrapped = self.unwrap_copy_bitcast(fn_id, id);
+            let def = f.defs.get(&unwrapped)?;
+            let ops = def.ops(self.module.words);
+            match def.opcode {
+                OP_BIT_FIELD_U_EXTRACT | OP_BIT_FIELD_S_EXTRACT if ops.len() == 5 => {
+                    id = ops[2];
+                }
+                OP_I_SUB if ops.len() == 4 && self.module.const_u32.contains_key(&ops[3]) => {
+                    id = ops[2];
+                }
+                OP_I_ADD | OP_BITWISE_OR | OP_BITWISE_AND if ops.len() == 4 => {
+                    let a_const = self.module.const_u32.contains_key(&ops[2]);
+                    let b_const = self.module.const_u32.contains_key(&ops[3]);
+                    if b_const && !a_const {
+                        id = ops[2];
+                    } else if a_const && !b_const {
+                        id = ops[3];
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Walk a binary low-32-bit ALU operation `(a_lo op b_lo)` paired with `hi`, skipping constant
+    /// operands and preferring exact little-endian adjacency (`lo_member + 1 == hi_member`) when
+    /// both operands resolve to `PushConstant` members so a root-constant byte offset is not
+    /// spuriously paired with `hi`.
+    fn walk_binary_lo_with_hi(&mut self, fn_id: u32, a_lo: u32, b_lo: u32, hi: u32) {
+        let a_const = self.module.const_u32.contains_key(&a_lo);
+        let b_const = self.module.const_u32.contains_key(&b_lo);
+        if a_const && b_const {
+            return;
+        }
+        if a_const {
+            self.walk_pair32(fn_id, b_lo, hi);
+            return;
+        }
+        if b_const {
+            self.walk_pair32(fn_id, a_lo, hi);
+            return;
+        }
+        if let (Some(am), Some(bm), Some(hm)) = (
+            self.trace_pc_u32_member_through_const_alu(fn_id, a_lo),
+            self.trace_pc_u32_member_through_const_alu(fn_id, b_lo),
+            self.trace_pc_u32_member_through_const_alu(fn_id, hi),
+        ) {
+            let a_adj = am.checked_add(1) == Some(hm);
+            let b_adj = bm.checked_add(1) == Some(hm);
+            if a_adj && !b_adj {
+                self.walk_pair32(fn_id, a_lo, hi);
+                return;
+            } else if b_adj && !a_adj {
+                self.walk_pair32(fn_id, b_lo, hi);
+                return;
+            }
+        }
+        self.walk_pair32(fn_id, a_lo, hi);
+        self.walk_pair32(fn_id, b_lo, hi);
+    }
+
+    /// Symmetric helper for a binary high-32-bit ALU operation `(a_hi op b_hi)` paired with `lo`
+    /// (for example `gfx10-spv` masking a 48-bit VA high dword via `hi & 0xFFFF` before `pack_u64`).
+    fn walk_binary_hi_with_lo(&mut self, fn_id: u32, lo: u32, a_hi: u32, b_hi: u32) {
+        let a_const = self.module.const_u32.contains_key(&a_hi);
+        let b_const = self.module.const_u32.contains_key(&b_hi);
+        if a_const && b_const {
+            return;
+        }
+        if a_const {
+            self.walk_pair32(fn_id, lo, b_hi);
+            return;
+        }
+        if b_const {
+            self.walk_pair32(fn_id, lo, a_hi);
+            return;
+        }
+        if let (Some(lm), Some(am), Some(bm)) = (
+            self.trace_pc_u32_member_through_const_alu(fn_id, lo),
+            self.trace_pc_u32_member_through_const_alu(fn_id, a_hi),
+            self.trace_pc_u32_member_through_const_alu(fn_id, b_hi),
+        ) {
+            let a_adj = lm.checked_add(1) == Some(am);
+            let b_adj = lm.checked_add(1) == Some(bm);
+            if a_adj && !b_adj {
+                self.walk_pair32(fn_id, lo, a_hi);
+                return;
+            } else if b_adj && !a_adj {
+                self.walk_pair32(fn_id, lo, b_hi);
+                return;
+            }
+        }
+        self.walk_pair32(fn_id, lo, a_hi);
+        self.walk_pair32(fn_id, lo, b_hi);
+    }
+
     /// Match `OpUConvert(u64, inner_32)` (allowing `OpCopyObject`/`OpBitcast` wrappers).
     fn unwrap_uconvert_from_32(&self, fn_id: u32, id: u32) -> Option<u32> {
         let f = self.module.funcs.get(&fn_id)?;
@@ -849,26 +962,7 @@ impl<'a> BackwardWalker<'a> {
                             }
                         }
                         // 64-bit + 32-bit carry form (`hi_add = base_hi + carry`).
-                        // If both `a_lo` and `b_lo` are direct PC loads alongside a PC `other_hi`,
-                        // prefer the exact adjacent little-endian low half (`hi_m - 1`) to avoid
-                        // falsely pairing a root-constant 32-bit byte offset with `base_hi`.
-                        if let (Some(am), Some(bm), Some(hm)) = (
-                            self.trace_pc_u32_member(fn_id, a_lo),
-                            self.trace_pc_u32_member(fn_id, b_lo),
-                            self.trace_pc_u32_member(fn_id, other_hi),
-                        ) {
-                            let a_adj = am.checked_add(1) == Some(hm);
-                            let b_adj = bm.checked_add(1) == Some(hm);
-                            if a_adj && !b_adj {
-                                self.walk_pair32(fn_id, a_lo, other_hi);
-                                return;
-                            } else if b_adj && !a_adj {
-                                self.walk_pair32(fn_id, b_lo, other_hi);
-                                return;
-                            }
-                        }
-                        self.walk_pair32(fn_id, a_lo, other_hi);
-                        self.walk_pair32(fn_id, b_lo, other_hi);
+                        self.walk_binary_lo_with_hi(fn_id, a_lo, b_lo, other_hi);
                         return;
                     }
                 }
@@ -953,16 +1047,19 @@ impl<'a> BackwardWalker<'a> {
             }
         }
 
-        // 8. Low-32-bit-only offset/mask/select/phi while `hi` stays invariant.
+        // 8. Low-32-bit-only offset/mask/bitfield/select/phi while `hi` stays invariant.
         if let Some(ld) = lo_def {
             let lops = ld.ops(self.module.words);
             match ld.opcode {
                 OP_I_ADD | OP_BITWISE_OR | OP_BITWISE_AND if lops.len() == 4 => {
-                    self.walk_pair32(fn_id, lops[2], hi);
-                    self.walk_pair32(fn_id, lops[3], hi);
+                    self.walk_binary_lo_with_hi(fn_id, lops[2], lops[3], hi);
                     return;
                 }
                 OP_I_SUB if lops.len() == 4 => {
+                    self.walk_pair32(fn_id, lops[2], hi);
+                    return;
+                }
+                OP_BIT_FIELD_U_EXTRACT | OP_BIT_FIELD_S_EXTRACT if lops.len() == 5 => {
                     self.walk_pair32(fn_id, lops[2], hi);
                     return;
                 }
@@ -983,10 +1080,20 @@ impl<'a> BackwardWalker<'a> {
             }
         }
 
-        // 9. High-32-bit-only select/phi while `lo` stays invariant.
+        // 9. High-32-bit-only mask/ALU/bitfield/select/phi while `lo` stays invariant
+        //    (e.g. `gfx10-spv` masking a 48-bit VA high dword via `hi & 0xFFFF` before `pack_u64`).
         if let Some(hd) = hi_def {
             let hops = hd.ops(self.module.words);
             match hd.opcode {
+                OP_I_ADD | OP_BITWISE_OR | OP_BITWISE_AND if hops.len() == 4 => {
+                    self.walk_binary_hi_with_lo(fn_id, lo, hops[2], hops[3]);
+                }
+                OP_I_SUB if hops.len() == 4 => {
+                    self.walk_pair32(fn_id, lo, hops[2]);
+                }
+                OP_BIT_FIELD_U_EXTRACT | OP_BIT_FIELD_S_EXTRACT if hops.len() == 5 => {
+                    self.walk_pair32(fn_id, lo, hops[2]);
+                }
                 OP_SELECT if hops.len() == 5 => {
                     self.walk_pair32(fn_id, lo, hops[3]);
                     self.walk_pair32(fn_id, lo, hops[4]);
@@ -2021,6 +2128,169 @@ mod tests {
         a.emit(
             OP_FUNCTION_CALL,
             &[ty_va_ret, rd_call, va_fn, va45, c4, false_copy],
+        );
+
+        a.emit(OP_RETURN, &[]);
+        a.emit(OP_FUNCTION_END, &[]);
+
+        let words = a.finish();
+        assert_eq!(
+            scan_mutating_root_const_va_pairs(&words, &root_params),
+            vec![
+                RootConstVaPair {
+                    lo_param: 0,
+                    lo_dword: 0,
+                    hi_param: 0,
+                    hi_dword: 1,
+                },
+                RootConstVaPair {
+                    lo_param: 0,
+                    lo_dword: 2,
+                    hi_param: 0,
+                    hi_dword: 3,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn fssm_hi_dword_masked_0xffff_and_lo_pc_offset_disambiguated() {
+        // Param 0 = Constants(6 dwords):
+        //   [0, 1] -> FSSM pack_u64 with `lo = PC[0] + PC[4]` (PC[4] is a byte offset!) and
+        //             `hi = PC[1] & 0xFFFF` (48-bit VA mask emitted by gfx10-spv) -> MUST extract
+        //             ONLY `(0, 0) / (0, 1)` and NEVER spurious `(0, 4) / (0, 1)`!
+        //   [2, 3] -> DXIL uvec2 with `hi = OpBitFieldUExtract(PC[3], 0, 16)` -> MUST extract
+        //             `(0, 2) / (0, 3)`!
+        //   [4, 5] -> scalar offset PC[4] & unused PC[5] -> MUST NOT be extracted!
+        let root_params = vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 6,
+        }];
+
+        let mut a = SpvAsm::new();
+        let main_fn = a.id();
+        a.emit(OP_CAPABILITY, &[1]);
+        a.emit(OP_MEMORY_MODEL, &[0, 1]);
+        a.emit_entry_main(main_fn);
+
+        let ty_void = a.id();
+        let ty_bool = a.id();
+        let ty_u32 = a.id();
+        let ty_u64 = a.id();
+        let ty_uvec2 = a.id();
+        let ty_va_ret = a.id();
+        let ty_va_fn = a.id();
+        let ty_main_fn = a.id();
+        let ty_pc_struct = a.id();
+        let ptr_pc_struct = a.id();
+        let ptr_pc_u32 = a.id();
+        let pc_var = a.id();
+
+        a.emit(OP_TYPE_VOID, &[ty_void]);
+        a.emit(OP_TYPE_BOOL, &[ty_bool]);
+        a.emit(OP_TYPE_INT, &[ty_u32, 32, 0]);
+        a.emit(OP_TYPE_INT, &[ty_u64, 64, 0]);
+        a.emit(OP_TYPE_VECTOR, &[ty_uvec2, ty_u32, 2]);
+        a.emit(OP_TYPE_STRUCT, &[ty_va_ret, ty_uvec2, ty_bool]);
+        a.emit(
+            OP_TYPE_FUNCTION,
+            &[ty_va_fn, ty_va_ret, ty_uvec2, ty_u32, ty_bool],
+        );
+        a.emit(OP_TYPE_FUNCTION, &[ty_main_fn, ty_void]);
+        let mut pc_members = vec![ty_pc_struct];
+        pc_members.extend(std::iter::repeat_n(ty_u32, 6 + 8));
+        a.emit(OP_TYPE_STRUCT, &pc_members);
+        a.emit(
+            OP_TYPE_POINTER,
+            &[ptr_pc_struct, STORAGE_CLASS_PUSH_CONSTANT, ty_pc_struct],
+        );
+        a.emit(
+            OP_TYPE_POINTER,
+            &[ptr_pc_u32, STORAGE_CLASS_PUSH_CONSTANT, ty_u32],
+        );
+        a.emit(
+            OP_VARIABLE,
+            &[ptr_pc_struct, pc_var, STORAGE_CLASS_PUSH_CONSTANT],
+        );
+
+        let c_true = a.id();
+        let c0 = a.id();
+        let c1 = a.id();
+        let c2 = a.id();
+        let c3 = a.id();
+        let c4 = a.id();
+        let c6 = a.id();
+        let c16 = a.id();
+        let c_0xffff = a.id();
+        let c32_u64 = a.id();
+        a.emit(OP_CONSTANT_TRUE, &[ty_bool, c_true]);
+        a.emit(OP_CONSTANT, &[ty_u32, c0, 0]);
+        a.emit(OP_CONSTANT, &[ty_u32, c1, 1]);
+        a.emit(OP_CONSTANT, &[ty_u32, c2, 2]);
+        a.emit(OP_CONSTANT, &[ty_u32, c3, 3]);
+        a.emit(OP_CONSTANT, &[ty_u32, c4, 4]);
+        a.emit(OP_CONSTANT, &[ty_u32, c6, 6]);
+        a.emit(
+            OP_CONSTANT,
+            &[ty_u32, c16, VA_ENTRY_FLAG_WRITE_PROTECTED as u32],
+        );
+        a.emit(OP_CONSTANT, &[ty_u32, c_0xffff, 0xFFFF]);
+        a.emit(OP_CONSTANT, &[ty_u64, c32_u64, 32, 0]);
+
+        let va_fn = emit_va_helper_uvec2(
+            &mut a, ty_u32, ty_bool, ty_uvec2, ty_va_ret, ty_va_fn, ptr_pc_u32, pc_var, c6, c16,
+        );
+
+        let lbl = a.id();
+        a.emit(OP_FUNCTION, &[ty_void, main_fn, 0, ty_main_fn]);
+        a.emit(OP_LABEL, &[lbl]);
+
+        let mut pcs = [0u32; 5];
+        for (idx, c_idx) in [c0, c1, c2, c3, c4].into_iter().enumerate() {
+            let ac = a.id();
+            let val = a.id();
+            a.emit(OP_ACCESS_CHAIN, &[ptr_pc_u32, ac, pc_var, c_idx]);
+            a.emit(OP_LOAD, &[ty_u32, val, ac]);
+            pcs[idx] = val;
+        }
+
+        // Case 1: FSSM `pack_u64(PC[0] + PC[4], PC[1] & 0xFFFF)` split -> F_va(..., true).
+        let lo_plus_off = a.id();
+        let hi_masked = a.id();
+        let u_lo = a.id();
+        let u_hi = a.id();
+        let sh_hi = a.id();
+        let va64 = a.id();
+        let s_lo = a.id();
+        let s_hi64 = a.id();
+        let s_hi = a.id();
+        let s_v2 = a.id();
+        let call1 = a.id();
+        a.emit(OP_I_ADD, &[ty_u32, lo_plus_off, pcs[0], pcs[4]]);
+        a.emit(OP_BITWISE_AND, &[ty_u32, hi_masked, pcs[1], c_0xffff]);
+        a.emit(OP_U_CONVERT, &[ty_u64, u_lo, lo_plus_off]);
+        a.emit(OP_U_CONVERT, &[ty_u64, u_hi, hi_masked]);
+        a.emit(OP_SHIFT_LEFT_LOGICAL, &[ty_u64, sh_hi, u_hi, c32_u64]);
+        a.emit(OP_BITWISE_OR, &[ty_u64, va64, u_lo, sh_hi]);
+        a.emit(OP_U_CONVERT, &[ty_u32, s_lo, va64]);
+        a.emit(OP_SHIFT_RIGHT_LOGICAL, &[ty_u64, s_hi64, va64, c32_u64]);
+        a.emit(OP_U_CONVERT, &[ty_u32, s_hi, s_hi64]);
+        a.emit(OP_COMPOSITE_CONSTRUCT, &[ty_uvec2, s_v2, s_lo, s_hi]);
+        a.emit(
+            OP_FUNCTION_CALL,
+            &[ty_va_ret, call1, va_fn, s_v2, c4, c_true],
+        );
+
+        // Case 2: DXIL `uvec2(PC[2], OpBitFieldUExtract(PC[3], 0, 16))` -> F_va(..., true).
+        let hi_bfe = a.id();
+        let v2_bfe = a.id();
+        let call2 = a.id();
+        a.emit(OP_BIT_FIELD_U_EXTRACT, &[ty_u32, hi_bfe, pcs[3], c0, c16]);
+        a.emit(OP_COMPOSITE_CONSTRUCT, &[ty_uvec2, v2_bfe, pcs[2], hi_bfe]);
+        a.emit(
+            OP_FUNCTION_CALL,
+            &[ty_va_ret, call2, va_fn, v2_bfe, c4, c_true],
         );
 
         a.emit(OP_RETURN, &[]);
