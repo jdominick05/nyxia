@@ -1915,7 +1915,7 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
         &[(2, vec![bda as u32, (bda >> 32) as u32])]
     );
 
-    // Decode all 8 counter slots cleanly from GPU readback.
+    // Decode all 8 counter slots cleanly from GPU readback (including slots [6] and [7]).
     *host.inject_words.lock().unwrap() = Some([11, 22, 33, 14, 19, 3, 7, 9]);
     let snap = buf.readback().expect("readback ok");
     assert_eq!(
@@ -1927,10 +1927,40 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
             tri_hits: 14,
             box_hits: 19,
             invalid_nodes: 3,
-            reserved0: 7,
-            reserved1: 9,
+            tri_bad_or_degenerate: 7,
+            translate_invalid_nodes: 9,
         }
     );
+    assert_eq!(snap.to_words(), [11, 22, 33, 14, 19, 3, 7, 9]);
+    assert!(!snap.is_zero());
+    assert!(BvhTelemetrySnapshot::default().is_zero());
+    assert!(
+        !BvhTelemetrySnapshot {
+            tri_bad_or_degenerate: 1,
+            ..Default::default()
+        }
+        .is_zero()
+    );
+    assert!(
+        !BvhTelemetrySnapshot {
+            translate_invalid_nodes: 1,
+            ..Default::default()
+        }
+        .is_zero()
+    );
+    let mut raw_le = [0u8; 32];
+    raw_le[24..28].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    raw_le[28..32].copy_from_slice(&0x9ABC_DEF0u32.to_le_bytes());
+    let from_bytes = BvhTelemetrySnapshot::from_le_bytes(&raw_le);
+    assert_eq!(from_bytes.tri_bad_or_degenerate, 0x1234_5678);
+    assert_eq!(from_bytes.translate_invalid_nodes, 0x9ABC_DEF0);
+    let added = snap.saturating_add(BvhTelemetrySnapshot {
+        tri_bad_or_degenerate: u32::MAX - 2,
+        translate_invalid_nodes: 4,
+        ..Default::default()
+    });
+    assert_eq!(added.tri_bad_or_degenerate, u32::MAX);
+    assert_eq!(added.translate_invalid_nodes, 13);
 
     // Readback failure returns None without panicking.
     host.fail_readback_copy.store(true, Ordering::Relaxed);

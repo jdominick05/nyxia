@@ -1106,13 +1106,15 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         out.push_str(",\n  \"bvh_telemetry\": {");
         let _ = write!(
             out,
-            "\"box16_tests\":{},\"box32_tests\":{},\"tri_tests\":{},\"tri_hits\":{},\"box_hits\":{},\"invalid_nodes\":{}",
+            "\"box16_tests\":{},\"box32_tests\":{},\"tri_tests\":{},\"tri_hits\":{},\"box_hits\":{},\"invalid_nodes\":{},\"tri_bad_or_degenerate\":{},\"translate_invalid_nodes\":{}",
             bvh_telem.box16_tests,
             bvh_telem.box32_tests,
             bvh_telem.tri_tests,
             bvh_telem.tri_hits,
             bvh_telem.box_hits,
-            bvh_telem.invalid_nodes
+            bvh_telem.invalid_nodes,
+            bvh_telem.tri_bad_or_degenerate,
+            bvh_telem.translate_invalid_nodes
         );
         out.push('}');
     }

@@ -25,7 +25,7 @@ const MAX_BDA_EXCLUSIVE: u64 = 1u64 << 48;
 /// Decoded `u32[8]` software BVH intersection telemetry counter block.
 ///
 /// Matches upstream `gfx10-spv` `BvhTelemetry::CountersAt` slot order:
-/// `[box16_tests, box32_tests, tri_tests, tri_hits, box_hits, invalid_nodes, reserved0, reserved1]`.
+/// `[box16_tests, box32_tests, tri_tests, tri_hits, box_hits, invalid_nodes, tri_bad_or_degenerate, translate_invalid_nodes]`.
 /// Per-device counters are cumulative `u32` device-scope atomics since device creation and may wrap
 /// on very long runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,10 +42,10 @@ pub struct BvhTelemetrySnapshot {
     pub box_hits: u32,
     /// Active lanes reaching `invalid_blk` or `GuestVaHook` returning `0`.
     pub invalid_nodes: u32,
-    /// Reserved slot 6 (deferred traversal depth).
-    pub reserved0: u32,
-    /// Reserved slot 7 (deferred traversal depth).
-    pub reserved1: u32,
+    /// Active lanes in `tri_tests` where T1/T2 input guards failed or `t_denom == 0.0` (slot `[6]`, byte offset 24).
+    pub tri_bad_or_degenerate: u32,
+    /// Active lanes where `BvhAddressMode::GuestVaHook` returned `0`, a subset of `invalid_nodes` (slot `[7]`, byte offset 28).
+    pub translate_invalid_nodes: u32,
 }
 
 impl BvhTelemetrySnapshot {
@@ -60,8 +60,8 @@ impl BvhTelemetrySnapshot {
             tri_hits: words[3],
             box_hits: words[4],
             invalid_nodes: words[5],
-            reserved0: words[6],
-            reserved1: words[7],
+            tri_bad_or_degenerate: words[6],
+            translate_invalid_nodes: words[7],
         }
     }
 
@@ -89,8 +89,8 @@ impl BvhTelemetrySnapshot {
             self.tri_hits,
             self.box_hits,
             self.invalid_nodes,
-            self.reserved0,
-            self.reserved1,
+            self.tri_bad_or_degenerate,
+            self.translate_invalid_nodes,
         ]
     }
 
@@ -105,8 +105,12 @@ impl BvhTelemetrySnapshot {
             tri_hits: self.tri_hits.saturating_add(other.tri_hits),
             box_hits: self.box_hits.saturating_add(other.box_hits),
             invalid_nodes: self.invalid_nodes.saturating_add(other.invalid_nodes),
-            reserved0: self.reserved0.saturating_add(other.reserved0),
-            reserved1: self.reserved1.saturating_add(other.reserved1),
+            tri_bad_or_degenerate: self
+                .tri_bad_or_degenerate
+                .saturating_add(other.tri_bad_or_degenerate),
+            translate_invalid_nodes: self
+                .translate_invalid_nodes
+                .saturating_add(other.translate_invalid_nodes),
         }
     }
 
@@ -120,8 +124,8 @@ impl BvhTelemetrySnapshot {
             && self.tri_hits == 0
             && self.box_hits == 0
             && self.invalid_nodes == 0
-            && self.reserved0 == 0
-            && self.reserved1 == 0
+            && self.tri_bad_or_degenerate == 0
+            && self.translate_invalid_nodes == 0
     }
 }
 

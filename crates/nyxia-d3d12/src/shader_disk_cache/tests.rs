@@ -1025,6 +1025,47 @@ fn v6_cross_build_retention_bvh_only_bump_and_compiler_epoch_invalidation() {
 }
 
 #[test]
+fn v6_pinned_gantry_epochs_invalidate_only_bvh_entries_from_epoch_2_to_3() {
+    assert_eq!(gfx10_spv::SPIRV_COMPILER_EPOCH, 3);
+    assert_eq!(gfx10_spv::SPIRV_BVH_EPOCH, 3);
+
+    let dir = unique_temp_dir("bvh-epoch-2-to-3");
+    let path = dir.join("upgrade.spvcache");
+    let entries = vec![
+        (
+            ([0x31; 32], 2u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::NobcFssm, false, 31),
+        ),
+        (
+            ([0x32; 32], 2u8),
+            make_compiled_entry_with_bvh(TranslatorBucket::NobcFssm, true, 32),
+        ),
+    ];
+    let (encoded, _) = encode_shader_cache_entries_with_bvh_epoch(
+        &entries,
+        SHADER_CACHE_BUCKET_FINGERPRINTS,
+        2,
+        MAX_SHADER_CACHE_BYTES,
+    )
+    .expect("encode epoch-2 v6 cache");
+    fs::write(&path, &encoded).expect("write epoch-2 v6 cache");
+
+    let (cache, outcome) = load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
+        &path,
+        MAX_SHADER_CACHE_BYTES,
+        MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
+        SHADER_CACHE_BUCKET_FINGERPRINTS,
+        gfx10_spv::SPIRV_BVH_EPOCH,
+    );
+    assert_eq!(outcome.status, ShaderDiskCacheLoadStatus::Loaded);
+    assert_eq!(outcome.loaded_compiled, 1);
+    assert_eq!(outcome.loaded_by_bucket, [0, 0, 0, 0, 1]);
+    assert_eq!(outcome.dropped_by_bucket, [0, 0, 0, 0, 1]);
+    assert_eq!(cache.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn v6_inspect_header_detects_bvh_epoch_mismatch() {
     let dir = unique_temp_dir("inspect-bvh-epoch");
     let path = dir.join("inspect.spvcache");

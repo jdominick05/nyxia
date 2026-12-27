@@ -180,8 +180,9 @@ pub(super) fn find_va_table_pc_member_base(
 /// a verified `DontInline` `guarded_phys_atomic_helper(u64, u32, bool) -> u32` executing only a
 /// `cond`-guarded Device-scope relaxed `OpAtomicIAdd` AND every reachable load of `(telem_lo,
 /// telem_hi)` is strictly confined to building `u64(lo) | (u64(hi) << 32)` and passing it to a
-/// helper that uses it exclusively for `bda != 0` checks and `bda + offset` (`offset` in
-/// `{0,4,8,12,16,20}`) calls into that atomic helper with constant addend `1`.
+/// helper that uses it exclusively for `bda != 0` checks and `bda + offset` (4-byte aligned
+/// `offset < BVH_TELEMETRY_BUFFER_BYTES`, i.e. `{0,4,8,12,16,20,24,28}`) calls into that atomic
+/// helper with constant addend `1`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn find_bvh_telemetry_pc_members(
     words: &[u32],
@@ -320,11 +321,15 @@ pub(super) fn find_bvh_telemetry_pc_members(
 
     // 3. Verify every access to `(pc_var, telem_lo)` and `(pc_var, telem_hi)` in every function
     //    only feeds `telem_bda = u64(lo) | (u64(hi) << 32)` passed to a helper whose parameter
-    //    only feeds `!= 0`, `param + offset` (`offset` in `{0,4,8,12,16,20}` or `OpSelect` of
-    //    two such constants), and calls to `telem_atomic_fns` with constant addend `1`.
+    //    only feeds `!= 0`, `param + offset` (4-byte aligned `offset < BVH_TELEMETRY_BUFFER_BYTES`,
+    //    i.e. `{0,4,8,12,16,20,24,28}`, or `OpSelect` of two such constants), and calls to
+    //    `telem_atomic_fns` with constant addend `1`.
     let func_by_id: HashMap<u32, &SpirvFunc> = funcs.iter().map(|f| (f.id, f)).collect();
-    let is_telem_off =
-        |id: u32| -> bool { matches!(const_u64_val(id), Some(0 | 4 | 8 | 12 | 16 | 20)) };
+    let is_telem_off = |id: u32| -> bool {
+        const_u64_val(id).is_some_and(|off| {
+            off < crate::rt_control::BVH_TELEMETRY_BUFFER_BYTES && off.is_multiple_of(4)
+        })
+    };
     let mut saw_any_telem_access = false;
     let mut checked_helper_params: HashSet<(u32, usize)> = HashSet::new();
 
@@ -451,7 +456,7 @@ pub(super) fn find_bvh_telemetry_pc_members(
     }
 
     // 4. Verify each callee receiving `telem_bda` uses that parameter strictly for `!= 0`,
-    //    `param + {0,4,8,12,16,20}`, and calls to `telem_atomic_fns` with constant addend `1`.
+    //    `param + {0,4,8,12,16,20,24,28}`, and calls to `telem_atomic_fns` with constant addend `1`.
     for (callee_id, param_idx) in checked_helper_params {
         let callee = func_by_id.get(&callee_id)?;
         let &(param_ty, param_id) = callee.params.get(param_idx)?;

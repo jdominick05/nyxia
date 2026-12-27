@@ -634,6 +634,8 @@ mod tests {
                 tri_hits: 19,
                 box_hits: 31,
                 invalid_nodes: 2,
+                tri_bad_or_degenerate: 5,
+                translate_invalid_nodes: 1,
             }),
             bvh_validation: Some(crate::boot_summary::BvhValidationSummary {
                 subranges_checked: 4,

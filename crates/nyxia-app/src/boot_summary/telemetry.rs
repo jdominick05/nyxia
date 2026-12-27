@@ -543,6 +543,12 @@ pub(crate) struct BvhTelemetrySummary {
     pub(crate) box_hits: u32,
     /// Active lanes reaching `invalid_blk` or `GuestVaHook` returning `0`.
     pub(crate) invalid_nodes: u32,
+    /// Active lanes in `tri_tests` where T1/T2 input guards failed or `t_denom == 0.0`.
+    #[serde(default)]
+    pub(crate) tri_bad_or_degenerate: u32,
+    /// Active lanes where `BvhAddressMode::GuestVaHook` returned `0` (a subset of `invalid_nodes`).
+    #[serde(default)]
+    pub(crate) translate_invalid_nodes: u32,
 }
 
 impl BvhTelemetrySummary {
@@ -555,6 +561,8 @@ impl BvhTelemetrySummary {
             tri_hits: snap.tri_hits,
             box_hits: snap.box_hits,
             invalid_nodes: snap.invalid_nodes,
+            tri_bad_or_degenerate: snap.tri_bad_or_degenerate,
+            translate_invalid_nodes: snap.translate_invalid_nodes,
         }
     }
 }
