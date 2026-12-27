@@ -12,7 +12,8 @@ use crate::types::{
     D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, DXGI_FORMAT_B4G4R4A4_UNORM, unpack_b4g4r4a4_to_b8g8r8a8,
 };
 use gantry_host_api::command::{
-    BufferCopy, BufferRange, BufferTextureCopy, Extent3, Offset3, TextureCopy, TextureSubresource,
+    BufferCopy, BufferRange, BufferTextureCopy, CommandListKind, Extent3, Offset3, TextureCopy,
+    TextureSubresource,
 };
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, TextureAspect,
@@ -135,7 +136,23 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_buffer_region(
         dst_buf,
         dst_off,
     );
-    let r = obj.state.host.copy_buffer(cmd, &copy);
+    let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
+        == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+    let active_shadow = shadow_mode
+        .then(|| obj.state.shadow_arena().map(Arc::as_ref))
+        .flatten();
+    let cmd_kind = rec
+        .active_segment()
+        .map_or(CommandListKind::Graphics, |s| s.kind);
+    let r = super::super::shadow_arena::emit_shadow_aware_buffer_copy(
+        &*obj.state.host,
+        cmd,
+        cmd_kind,
+        copy,
+        active_shadow,
+    );
+    // Retain the original (pre-redirect) `BufferCopy` in `replay_ops` so replaying after shadow
+    // creation, refresh, or eviction resolves against the live `ShadowArenaOwner` state (`#1054`).
     rec.record_op_for("CopyBufferRegion", r, ReplayOp::CopyBuffer(copy));
 }
 }
@@ -807,7 +824,23 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
                 return;
             }
             let copy = BufferCopy::new(BufferRange::new(src_buf, src_off, size), dst_buf, dst_off);
-            let r = obj.state.host.copy_buffer(cmd, &copy);
+            let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
+                == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+            let active_shadow = shadow_mode
+                .then(|| obj.state.shadow_arena().map(Arc::as_ref))
+                .flatten();
+            let cmd_kind = rec
+                .active_segment()
+                .map_or(CommandListKind::Graphics, |s| s.kind);
+            let r = super::super::shadow_arena::emit_shadow_aware_buffer_copy(
+                &*obj.state.host,
+                cmd,
+                cmd_kind,
+                copy,
+                active_shadow,
+            );
+            // Retain the original (pre-redirect) `BufferCopy` in `replay_ops` so replaying after
+            // shadow creation, refresh, or eviction resolves against live shadow state (`#1054`).
             rec.record_op_for("CopyResource", r, ReplayOp::CopyBuffer(copy));
             trace_cmdlist_copy(
                 "CopyResource",

@@ -3,9 +3,10 @@
 use crate::com::{E_FAIL, E_INVALIDARG, HRESULT, S_OK};
 use crate::trace::trace_xbox_copymem;
 use crate::types::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
-use gantry_host_api::command::{Barrier, BufferCopy, BufferRange};
+use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use super::super::copy::{cmd_copy_resource, cmd_copy_texture_region};
 use super::super::recording::{PendingGuestUmaCopy, ReplayOp};
@@ -74,6 +75,14 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
             trace_xbox_copymem("no_segment", size, flags, E_FAIL);
             return E_FAIL;
         };
+        let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
+            == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+        let active_shadow = shadow_mode
+            .then(|| obj.state.shadow_arena().map(Arc::as_ref))
+            .flatten();
+        let cmd_kind = rec
+            .active_segment()
+            .map_or(CommandListKind::Graphics, |s| s.kind);
         let same_buf_overlap = src_buf == dst_buf
             && src_off < dst_off.saturating_add(size)
             && dst_off < src_off.saturating_add(size);
@@ -94,7 +103,13 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
             };
             rec.scratch_buffers.push(scratch);
             let copy_in = BufferCopy::new(BufferRange::new(src_buf, src_off, size), scratch, 0);
-            let r_in = obj.state.host.copy_buffer(cmd, &copy_in);
+            let r_in = super::super::shadow_arena::emit_shadow_aware_buffer_copy(
+                &*obj.state.host,
+                cmd,
+                cmd_kind,
+                copy_in,
+                active_shadow,
+            );
             let ok_in = r_in.is_ok();
             rec.record_op(r_in, ReplayOp::CopyBuffer(copy_in));
             if !ok_in {
@@ -114,14 +129,26 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
                 return E_FAIL;
             }
             let copy_out = BufferCopy::new(BufferRange::new(scratch, 0, size), dst_buf, dst_off);
-            let r_out = obj.state.host.copy_buffer(cmd, &copy_out);
+            let r_out = super::super::shadow_arena::emit_shadow_aware_buffer_copy(
+                &*obj.state.host,
+                cmd,
+                cmd_kind,
+                copy_out,
+                active_shadow,
+            );
             let hr = if r_out.is_ok() { S_OK } else { E_FAIL };
             rec.record_op(r_out, ReplayOp::CopyBuffer(copy_out));
             trace_xbox_copymem("host_bounce_copy", size, flags, hr);
             return hr;
         }
         let copy = BufferCopy::new(BufferRange::new(src_buf, src_off, size), dst_buf, dst_off);
-        let r = obj.state.host.copy_buffer(cmd, &copy);
+        let r = super::super::shadow_arena::emit_shadow_aware_buffer_copy(
+            &*obj.state.host,
+            cmd,
+            cmd_kind,
+            copy,
+            active_shadow,
+        );
         let hr = if r.is_ok() { S_OK } else { E_FAIL };
         rec.record_op(r, ReplayOp::CopyBuffer(copy));
         trace_xbox_copymem("host_copy", size, flags, hr);

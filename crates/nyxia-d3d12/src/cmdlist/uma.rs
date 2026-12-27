@@ -1026,6 +1026,38 @@ impl BufferAddressRegistry {
         }
     }
 
+    /// Resolve a candidate 64-bit guest VA (either directly or through an active
+    /// `UpdatePageMappingsX` sparse alias / `backing_alias_resolver`) to its covering backing
+    /// [`BufferId`] strictly when the newest covering entry is a host-imported UMA slab
+    /// (`is_uma_slab == true`) (`#1054`).
+    ///
+    /// Returns `None` for zero VAs, unmapped addresses, and non-UMA device-local buffers so
+    /// root-constant 64-bit VA scanning never allocates shadows for non-UMA or non-VA scalars.
+    #[must_use]
+    pub(crate) fn resolve_uma_slab_id_for_va(&self, va: u64) -> Option<BufferId> {
+        if va == 0 {
+            return None;
+        }
+        let sparse_backing_va = {
+            let map = self
+                .sparse_aliases
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            map.range(..=va).next_back().and_then(|(&start, &run)| {
+                let end = start.checked_add(run.byte_len)?;
+                (va < end)
+                    .then(|| run.backing_va.checked_add(va - start))
+                    .flatten()
+            })
+        };
+        let effective = match sparse_backing_va {
+            Some(backing_va) => backing_va,
+            None => self.translate_lookup_va(va, 1),
+        };
+        let (buf_id, _, _, is_uma_slab) = self.resolve_raw_with_provenance(effective)?;
+        is_uma_slab.then_some(buf_id)
+    }
+
     /// Test helper holding the write lock on `sparse_aliases` to deterministically exercise
     /// VEH-safe lock-contention paths (`#1050`).
     #[cfg(test)]
