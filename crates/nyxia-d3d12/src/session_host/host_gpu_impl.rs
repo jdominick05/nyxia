@@ -102,6 +102,10 @@ impl HostGpu for SessionHostGpu {
         self.require_inner()?.buffer_address(buffer)
     }
 
+    fn buffer_host_ptr(&self, buffer: BufferId) -> GpuResult<*mut u8> {
+        self.require_inner()?.buffer_host_ptr(buffer)
+    }
+
     fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
         let inner = self.require_inner()?;
         let inner_range = inner.map_buffer(buffer, offset, size)?;

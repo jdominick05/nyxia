@@ -86,7 +86,7 @@ pub(super) fn d3d12_resource_desc_to_gantry_with_state(
                     ..BufferUsage::NONE
                 },
                 MemoryClass::Readback => BufferUsage::STAGING,
-                MemoryClass::Device => BufferUsage {
+                MemoryClass::Device | MemoryClass::DeviceHostCoherent => BufferUsage {
                     copy_source: true,
                     copy_dest: true,
                     vertex: true,

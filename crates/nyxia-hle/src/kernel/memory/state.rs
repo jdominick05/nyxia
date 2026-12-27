@@ -5,6 +5,7 @@ use nyxia_os::VirtualRegion;
 
 use super::allocation::{GuestAllocation, HostReservation};
 use super::backing::BackingAliasTable;
+use super::types::VirtualAllocationOrigin;
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::kernel) struct PinnedRange {
@@ -42,6 +43,16 @@ impl VirtualMemoryState {
         self.pinned_ranges
             .iter()
             .any(|pin| start < pin.end && pin.start < end)
+    }
+
+    pub(super) fn has_overlapping_allocation(&self, start: usize, end: usize) -> bool {
+        if start >= end || self.allocations.is_empty() {
+            return false;
+        }
+        self.allocations
+            .range(..end)
+            .next_back()
+            .is_some_and(|(&base, alloc)| base.saturating_add(alloc.region.size()) > start)
     }
 
     pub(super) fn has_overlapping_writable_pin(&self, start: usize, end: usize) -> bool {
@@ -133,4 +144,8 @@ pub struct VirtualAllocationInfo {
     pub protection: u32,
     /// Whether the containing reservation was allocated with `MEM_PHYSICAL`.
     pub is_physical: bool,
+    /// Whether the containing reservation is backed by an external GPU-coherent heap (e.g. ReBAR).
+    pub is_gpu_coherent: bool,
+    /// Allocation origin category recorded when the reservation was created.
+    pub origin: VirtualAllocationOrigin,
 }

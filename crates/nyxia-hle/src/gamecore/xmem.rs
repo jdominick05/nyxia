@@ -1630,8 +1630,9 @@ pub(super) unsafe extern "win64" fn win64_xmem_virtual_alloc(
         return ptr as *mut c_void;
     }
 
-    let _console_flags =
-        fl_allocation_type & (MEM_GRAPHICS | MEM_LARGE_PAGES | MEM_TITLE | MEM_4MB_PAGES);
+    let is_graphics = (fl_allocation_type & MEM_GRAPHICS) != 0;
+    let is_physical = (fl_allocation_type & MEM_PHYSICAL) != 0;
+    let _console_flags = fl_allocation_type & (MEM_LARGE_PAGES | MEM_TITLE | MEM_4MB_PAGES);
     let raw_alloc_bits = fl_allocation_type & (MEM_RESERVE | MEM_COMMIT);
     let alloc_bits = if raw_alloc_bits == 0 {
         MEM_RESERVE | MEM_COMMIT
@@ -1643,7 +1644,31 @@ pub(super) unsafe extern "win64" fn win64_xmem_virtual_alloc(
     let mut had_kernel_ctx = false;
     if let Some(ctx) = KernelContext::current() {
         had_kernel_ctx = true;
-        let ptr = ctx.virtual_alloc(preferred, dw_size, alloc_bits, prot);
+        // Never route MEM_PHYSICAL (even with MEM_COMMIT) or reserve-only MEM_GRAPHICS
+        // to ExternalGpuHeap, whose slabs are eagerly backed and reported as committed.
+        if is_graphics
+            && !is_physical
+            && (alloc_bits & MEM_COMMIT) != 0
+            && preferred == 0
+            && let Some(ptr) = ctx.virtual_alloc_graphics(preferred, dw_size, alloc_bits, prot)
+        {
+            trace_xmem_virtual_alloc(
+                preferred,
+                dw_size,
+                fl_allocation_type,
+                xmem_flags,
+                fl_protect,
+                ptr,
+            );
+            return ptr as *mut c_void;
+        }
+        let ptr = ctx.virtual_alloc_with_origin(
+            preferred,
+            dw_size,
+            alloc_bits,
+            prot,
+            crate::kernel::VirtualAllocationOrigin::XMemVirtualAlloc,
+        );
         if ptr != 0 {
             trace_xmem_virtual_alloc(
                 preferred,

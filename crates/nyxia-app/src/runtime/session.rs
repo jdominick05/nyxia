@@ -988,6 +988,15 @@ where
 
     let memory: Arc<dyn HostMemory> = Arc::from(default_memory());
     let clock: Arc<dyn HostClock> = Arc::from(default_clock());
+    struct RebarStatsLogGuard(Option<Arc<super::rebar::RebarGpuHeapAllocator>>);
+    impl Drop for RebarStatsLogGuard {
+        fn drop(&mut self) {
+            if let Some(alloc) = &self.0 {
+                eprintln!("{}", alloc.format_stats());
+            }
+        }
+    }
+    let mut rebar_stats_guard = RebarStatsLogGuard(None);
     let kernel = match save_slot_paths.as_ref() {
         Some(slot) => {
             push_log(
@@ -1014,6 +1023,9 @@ where
         }
     };
     *kernel_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&kernel));
+    let session_host_for_rebar: Arc<dyn HostGpu> = Arc::clone(&session_host) as Arc<dyn HostGpu>;
+    rebar_stats_guard.0 =
+        super::rebar::maybe_install_rebar_allocator(&session_host_for_rebar, &kernel);
     struct KernelFaultSnapshotGuard {
         kernel: Weak<KernelContext>,
         slot: Arc<Mutex<Option<Weak<KernelContext>>>>,

@@ -1631,6 +1631,9 @@ fn build_runtime_with_session_host(
     frame_sink: Arc<FrameSink>,
 ) -> (Arc<D3D12RuntimeContext>, Arc<SessionHostGpu>, String) {
     let session_host = Arc::new(SessionHostGpu::new(raw_host));
+    let session_host_for_rebar: Arc<dyn HostGpu> = Arc::clone(&session_host) as Arc<dyn HostGpu>;
+    let _rebar_allocator =
+        crate::runtime::maybe_install_rebar_allocator(&session_host_for_rebar, kernel);
     let adapter_name = session_host.adapter_info().name.clone();
     let kernel_for_events = Arc::clone(kernel);
     let event_signaler = Arc::new(move |handle_val: u64| {

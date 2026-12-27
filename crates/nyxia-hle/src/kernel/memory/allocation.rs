@@ -6,6 +6,9 @@ use nyxia_os::{ALLOCATION_GRANULARITY, PhysicalMapping, PhysicalSection, Virtual
 use crate::kernel::PAGE_NOACCESS;
 
 use super::helpers::{is_readable_win32_protection, is_writable_win32_protection};
+use super::types::{
+    GpuHeapAllocation, GuestGpuHeapAllocator, HostBackingKind, VirtualAllocationOrigin,
+};
 
 #[derive(Debug)]
 pub(in crate::kernel) struct HostReservation {
@@ -43,6 +46,9 @@ pub(in crate::kernel) struct GuestAllocation {
     pub(super) is_placeholder: bool,
     pub(super) was_placeholder: bool,
     pub(super) is_physical: bool,
+    pub(super) is_gpu_coherent: bool,
+    pub(super) origin: VirtualAllocationOrigin,
+    pub(super) backing_kind: HostBackingKind,
     pub(super) xmem_flags: u64,
     pub(in crate::kernel) page_count: usize,
     /// Coalesced run-length map keyed by run start page index (`0 <= k < page_count`).
@@ -81,11 +87,27 @@ impl GuestAllocation {
             is_placeholder: true,
             was_placeholder: false,
             is_physical: false,
+            is_gpu_coherent: false,
+            origin: VirtualAllocationOrigin::XMemVirtualAlloc,
+            backing_kind: HostBackingKind::PhysicalPlaceholder,
             xmem_flags,
             page_count,
             runs: Self::new_runs(page_count, PageState::UNCOMMITTED),
             physical_runs: BTreeMap::new(),
             page_size,
+        }
+    }
+
+    pub(super) fn is_external_gpu_heap(&self) -> bool {
+        matches!(self.backing_kind, HostBackingKind::ExternalGpuHeap(_))
+    }
+
+    pub(in crate::kernel) fn take_external_gpu_heap(
+        &mut self,
+    ) -> Option<(GpuHeapAllocation, Arc<dyn GuestGpuHeapAllocator>)> {
+        match &mut self.backing_kind {
+            HostBackingKind::ExternalGpuHeap(backing) => backing.take(),
+            HostBackingKind::OsVirtual | HostBackingKind::PhysicalPlaceholder => None,
         }
     }
 

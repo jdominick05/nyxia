@@ -761,7 +761,7 @@ fn make_buffer_res(
     let heap_ty = match memory {
         MemoryClass::Upload => D3D12_HEAP_TYPE_UPLOAD,
         MemoryClass::Readback => D3D12_HEAP_TYPE_READBACK,
-        MemoryClass::Device => D3D12_HEAP_TYPE_DEFAULT,
+        MemoryClass::Device | MemoryClass::DeviceHostCoherent => D3D12_HEAP_TYPE_DEFAULT,
     };
     let res = new_resource(
         Arc::clone(host),
