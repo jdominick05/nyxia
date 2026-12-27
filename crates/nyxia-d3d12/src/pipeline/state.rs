@@ -16,8 +16,8 @@ use crate::root_sig::RootParamMeta;
 
 use super::{
     ComputeSpirvMeta, GraphicsPipelineTemplate, GraphicsSpirvMeta, ID3D12PipelineStateVtbl,
-    PipelineKind, UnavailablePsoInfo, parse_graphics_spirv_meta_with_roots,
-    sanitize_workgroup_size,
+    PipelineKind, RootConstVaPair, UnavailablePsoInfo, parse_graphics_spirv_meta_with_roots,
+    sanitize_workgroup_size, scan_mutating_root_const_va_pairs,
 };
 
 /// Inner state of `ID3D12PipelineState`.
@@ -80,6 +80,9 @@ pub struct PipelineState {
     /// `true` when any mutating PSB sink may derive from a verified `#935` VA-table helper call
     /// (`va_guarded_ids` / `va_guarded_convert_ids`).
     pub(crate) mutating_va_translated: bool,
+    /// SPIR-V-proven root-constant `(param, dword)` pairs whose assembled 64-bit guest VA reaches a
+    /// mutating `F_va(..., is_write != false)` call (`#1058`). Empty for non-mutating PSOs.
+    pub(crate) mutating_root_const_va_pairs: Arc<[RootConstVaPair]>,
 }
 
 /// Normalize caller-supplied PSB bitcast flags so a legacy caller setting only
@@ -143,6 +146,19 @@ impl PipelineState {
             mutating_unknown_root: self.mutating_unknown_root,
             mutating_va_translated: self.mutating_va_translated,
         }
+    }
+
+    /// SPIR-V-proven mutating root-constant VA pairs to apply when this compute PSO is bound
+    /// (`#1058`). Prefers the compute template's resolved pairs (so deferred Xbox PSOs populate
+    /// after single-flight translation) and falls back to the pairs stored on this COM object.
+    #[must_use]
+    pub(crate) fn compute_mutating_root_const_va_pairs(&self) -> Arc<[RootConstVaPair]> {
+        if let PipelineKind::Compute(template) = &self.kind
+            && let Some(pairs) = template.resolved_mutating_root_const_va_pairs()
+        {
+            return pairs;
+        }
+        Arc::clone(&self.mutating_root_const_va_pairs)
     }
 
     /// Deterministic 32-byte BLAKE3 shader digest of a compute PSO, used for RT PSO allow/deny
@@ -287,6 +303,7 @@ pub fn new_compute_pipeline_with_meta(
             mutating_root_param_mask,
             mutating_unknown_root,
             mutating_va_translated,
+            mutating_root_const_va_pairs: Arc::from([]),
         },
     )
 }
@@ -377,6 +394,17 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             meta.mutating_va_translated,
         );
     let owned_root_signature = template.owned_root_signature.clone();
+    let mutating_root_const_va_pairs: Arc<[RootConstVaPair]> =
+        if let Some(pairs) = template.resolved_mutating_root_const_va_pairs() {
+            pairs
+        } else if mutating_va_translated
+            && let Some(words) = template.cs_words()
+            && !words.is_empty()
+        {
+            Arc::from(scan_mutating_root_const_va_pairs(&words, &root_params))
+        } else {
+            Arc::from([])
+        };
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
@@ -399,6 +427,7 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             mutating_root_param_mask,
             mutating_unknown_root,
             mutating_va_translated,
+            mutating_root_const_va_pairs,
         },
     )
 }
@@ -447,6 +476,7 @@ pub fn new_graphics_pipeline(
             mutating_root_param_mask,
             mutating_unknown_root,
             mutating_va_translated,
+            mutating_root_const_va_pairs: Arc::from([]),
         },
     )
 }
@@ -513,6 +543,7 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
             mutating_root_param_mask,
             mutating_unknown_root,
             mutating_va_translated,
+            mutating_root_const_va_pairs: Arc::from([]),
         },
     )
 }
@@ -607,6 +638,7 @@ fn new_mesh_pipeline_with_flags(
             mutating_root_param_mask,
             mutating_unknown_root,
             mutating_va_translated,
+            mutating_root_const_va_pairs: Arc::from([]),
         },
     )
 }
@@ -637,6 +669,7 @@ pub fn new_unavailable_pipeline(
             mutating_root_param_mask: 0,
             mutating_unknown_root: true,
             mutating_va_translated: false,
+            mutating_root_const_va_pairs: Arc::from([]),
         },
     )
 }

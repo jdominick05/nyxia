@@ -228,6 +228,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     mutating_root_param_mask: u64,
     mutating_unknown_root: bool,
     mutating_va_translated: bool,
+    mutating_root_const_va_pairs: &[crate::pipeline::RootConstVaPair],
     phase_root: &PhaseRootState,
     shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
 ) -> DiagComputePsbDecision {
@@ -309,49 +310,57 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             }
         }
     }
-    // Loop 2 (`#1054`): for verified VA-translated mutating writes (`require_shadow_safe_va`),
-    // scan adjacent 32-bit compute root-constant pairs `(c[i], c[i+1])` as candidate little-endian
-    // 64-bit guest VAs (`0x1_0000 .. (1 << 48)`) against `BufferAddressRegistry` (resolving
-    // `sparse_aliases` too) and shadow any matching live `is_uma_slab` backing buffer so
+    // Loop 2 (`#1058`): for verified VA-translated mutating writes (`require_shadow_safe_va`),
+    // resolve ONLY the SPIR-V-proven `mutating_root_const_va_pairs` `(lo, hi)` root-constant slots
+    // as little-endian 64-bit guest VAs (`0x1_0000 .. (1 << 48)`) against `BufferAddressRegistry`
+    // (resolving `sparse_aliases` too) and shadow any matching live `is_uma_slab` backing buffer so
     // `build_va_table_snapshot_with_overrides` clears `VA_ENTRY_FLAG_WRITE_PROTECTED` on its
-    // GPU-only shadow chunks before dispatch. Read-only SRV/CBV UMA root descriptors are NO LONGER
-    // unconditionally shadowed here: `#1051` keeps unshadowed UMA slabs readable for
-    // `is_write == false` under `VA_ENTRY_FLAG_WRITE_PROTECTED` while already-shadowed slabs
-    // transparently redirect on read.
-    if require_shadow_safe_va && !phase_root.constants.is_empty() {
+    // GPU-only shadow chunks before dispatch. Read-only root-constant VA pairs (`is_write == false`),
+    // adjacent non-pointer scalar pairs, and read-only SRV/CBV UMA root descriptors stay unshadowed
+    // and readable under `VA_ENTRY_FLAG_WRITE_PROTECTED` (`#1051`, `#1058`).
+    if require_shadow_safe_va
+        && !mutating_root_const_va_pairs.is_empty()
+        && !phase_root.constants.is_empty()
+    {
         const MIN_CANDIDATE_GUEST_VA: u64 = 0x1_0000;
         const MAX_CANDIDATE_GUEST_VA_EXCLUSIVE: u64 = 1u64 << 48;
         if let Some(sa) = shadow_arena {
             let buffer_addrs = sa.buffer_addrs();
-            let mut const_params: Vec<u32> = phase_root.constants.keys().copied().collect();
-            const_params.sort_unstable();
             let mut seen_rc_slabs: Vec<gantry_host_api::BufferId> = Vec::new();
-            for param in const_params {
-                let Some(words) = phase_root.constants.get(&param) else {
+            for pair in mutating_root_const_va_pairs {
+                let Some(lo) = phase_root
+                    .constants
+                    .get(&pair.lo_param)
+                    .and_then(|words| words.get(pair.lo_dword as usize))
+                else {
                     continue;
                 };
-                for pair in words.windows(2) {
-                    let candidate_va = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
-                    if !(MIN_CANDIDATE_GUEST_VA..MAX_CANDIDATE_GUEST_VA_EXCLUSIVE)
-                        .contains(&candidate_va)
-                    {
-                        continue;
+                let Some(hi) = phase_root
+                    .constants
+                    .get(&pair.hi_param)
+                    .and_then(|words| words.get(pair.hi_dword as usize))
+                else {
+                    continue;
+                };
+                let candidate_va = u64::from(*lo) | (u64::from(*hi) << 32);
+                if !(MIN_CANDIDATE_GUEST_VA..MAX_CANDIDATE_GUEST_VA_EXCLUSIVE)
+                    .contains(&candidate_va)
+                {
+                    continue;
+                }
+                let Some(slab_id) = buffer_addrs.resolve_uma_slab_id_for_va(candidate_va) else {
+                    continue;
+                };
+                if seen_rc_slabs.contains(&slab_id) {
+                    continue;
+                }
+                seen_rc_slabs.push(slab_id);
+                if !sa.has_current_shadow(slab_id) {
+                    if !missing_shadows.contains(&slab_id) {
+                        missing_shadows.push(slab_id);
                     }
-                    let Some(slab_id) = buffer_addrs.resolve_uma_slab_id_for_va(candidate_va)
-                    else {
-                        continue;
-                    };
-                    if seen_rc_slabs.contains(&slab_id) {
-                        continue;
-                    }
-                    seen_rc_slabs.push(slab_id);
-                    if !sa.has_current_shadow(slab_id) {
-                        if !missing_shadows.contains(&slab_id) {
-                            missing_shadows.push(slab_id);
-                        }
-                    } else if !shadow_only_slabs.contains(&slab_id) {
-                        shadow_only_slabs.push(slab_id);
-                    }
+                } else if !shadow_only_slabs.contains(&slab_id) {
+                    shadow_only_slabs.push(slab_id);
                 }
             }
         }
@@ -408,6 +417,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
         rec.compute_pso_mutating_root_param_mask,
         rec.compute_pso_mutating_unknown_root,
         rec.compute_pso_mutating_va_translated,
+        &rec.compute_pso_mutating_root_const_va_pairs,
         &rec.compute_root,
         sa.map(Arc::as_ref),
     );
@@ -513,6 +523,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 rec.compute_pso_mutating_root_param_mask,
                 rec.compute_pso_mutating_unknown_root,
                 rec.compute_pso_mutating_va_translated,
+                &rec.compute_pso_mutating_root_const_va_pairs,
                 &rec.compute_root,
                 Some(sa.as_ref()),
             ) {
@@ -1686,6 +1697,7 @@ impl Recording {
             self.compute_pso_mutating_root_param_mask = 0;
             self.compute_pso_mutating_unknown_root = true;
             self.compute_pso_mutating_va_translated = false;
+            self.compute_pso_mutating_root_const_va_pairs = Arc::from([]);
             self.compute_root.pso_params = None;
         }
     }
@@ -1711,6 +1723,7 @@ impl Recording {
                 self.compute_pso_mutating_root_param_mask = 0;
                 self.compute_pso_mutating_unknown_root = true;
                 self.compute_pso_mutating_va_translated = false;
+                self.compute_pso_mutating_root_const_va_pairs = Arc::from([]);
                 self.compute_root.pso_params = None;
             }
             PsoTraceStage::Vertex | PsoTraceStage::Pixel | PsoTraceStage::Mesh => {

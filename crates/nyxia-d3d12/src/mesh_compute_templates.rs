@@ -824,6 +824,7 @@ impl ComputePipelineTemplate {
             cs_words,
             cs_subgroup_size,
             meta: None,
+            mutating_root_const_va_pairs: None,
             cache_hit: false,
             translate_us: 0,
         });
@@ -966,6 +967,16 @@ impl ComputePipelineTemplate {
     #[must_use]
     pub fn resolved_meta(&self) -> Option<ComputeSpirvMeta> {
         self.resolved().and_then(|r| r.meta)
+    }
+
+    /// SPIR-V-proven mutating root-constant VA pairs derived from the translated compute module
+    /// (`#1058`), when this template translated its own shader.
+    #[must_use]
+    pub(crate) fn resolved_mutating_root_const_va_pairs(
+        &self,
+    ) -> Option<Arc<[crate::pipeline::RootConstVaPair]>> {
+        self.resolved()
+            .and_then(|r| r.mutating_root_const_va_pairs.clone())
     }
 
     /// BLAKE3 digest of the raw guest compute shader bytecode (or SPIR-V words for born-resolved

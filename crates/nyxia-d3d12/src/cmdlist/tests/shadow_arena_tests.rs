@@ -715,6 +715,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
             1u64 << 1,
             false,
             false,
+            &[],
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ),
@@ -729,6 +730,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
             1u64 << 1,
             true,
             false,
+            &[],
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ),
@@ -743,6 +745,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
             1u64 << 5,
             false,
             false,
+            &[],
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ),
@@ -795,6 +798,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
                 1u64 << 1,
                 false,
                 false,
+                &[],
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
             ),
@@ -1488,6 +1492,7 @@ fn shadow_arena_unbound_optional_mutating_root_desc_and_segment_split() {
                 1u64 << 4,
                 false,
                 false,
+                &[],
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
             ),
@@ -1501,6 +1506,7 @@ fn shadow_arena_unbound_optional_mutating_root_desc_and_segment_split() {
             (1u64 << 1) | (1u64 << 2) | (1u64 << 3),
             false,
             false,
+            &[],
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ) {
@@ -1703,6 +1709,7 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
                 1u64 << 1,
                 true,
                 true,
+                &[],
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
             ),
@@ -1718,6 +1725,7 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
             1u64 << 1,
             false,
             true,
+            &[],
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ) {
@@ -1886,6 +1894,7 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
             1u64 << 1,
             false,
             true,
+            &[],
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ) {
@@ -1986,6 +1995,7 @@ fn shadow_arena_pure_va_translated_mutating_requires_shadows_and_shadow_safe_va_
                 0,
                 true,
                 true,
+                &[],
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
             ),
@@ -1998,6 +2008,7 @@ fn shadow_arena_pure_va_translated_mutating_requires_shadows_and_shadow_safe_va_
             0,
             false,
             true,
+            &[],
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ) {
@@ -2170,6 +2181,7 @@ fn shadow_arena_unbound_mutating_param_without_uma_forces_segment_split() {
                 1u64 << 2,
                 false,
                 false,
+                &[],
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
             ),
@@ -2182,6 +2194,7 @@ fn shadow_arena_unbound_mutating_param_without_uma_forces_segment_split() {
             (1u64 << 0) | (1u64 << 1),
             false,
             false,
+            &[],
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ) {
@@ -4225,6 +4238,7 @@ fn shadow_arena_shadows_verified_bounded_sparse_alias_and_placed_uma_uavs_withou
                 1u64 << 0,
                 false,
                 false,
+                &[],
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
             ),
@@ -4265,6 +4279,7 @@ fn shadow_arena_shadows_verified_bounded_sparse_alias_and_placed_uma_uavs_withou
                 1u64 << 0,
                 false,
                 false,
+                &[],
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
             ),
@@ -4528,6 +4543,7 @@ fn shadow_arena_loop2_readonly_uma_not_recorded_in_mutating_subranges() {
             0,
             false,
             true,
+            &[],
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ) {
@@ -4674,6 +4690,8 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
     let dev_va = 0x2_4000_0000u64;
     let ro_srv_slab_va = 0x2_5000_0000u64;
     let already_shadowed_va = 0x2_6000_0000u64;
+    let ro_rc_slab_va = 0x2_7000_0000u64;
+    let false_pos_slab_va = 0x2_7800_0000u64;
 
     let direct_rc_slab = make_slab_buf(&*host, size);
     let sparse_backing_slab = make_slab_buf(&*host, size);
@@ -4681,6 +4699,9 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
     let ro_srv_slab = make_slab_buf(&*host, size);
     let ro_srv_bda = host.buffer_address(ro_srv_slab).unwrap();
     let already_shadowed_slab = make_slab_buf(&*host, size);
+    let ro_rc_slab = make_slab_buf(&*host, size);
+    let ro_rc_bda = host.buffer_address(ro_rc_slab).unwrap();
+    let false_pos_slab = make_slab_buf(&*host, size);
 
     buffer_addrs.insert_uma_slab(direct_rc_slab_va, size, direct_rc_slab);
     buffer_addrs.insert_uma_slab(sparse_backing_va, size, sparse_backing_slab);
@@ -4692,6 +4713,8 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
     buffer_addrs.insert(dev_va, size, dev_buf); // non-UMA device buffer
     buffer_addrs.insert_uma_slab(ro_srv_slab_va, size, ro_srv_slab);
     buffer_addrs.insert_uma_slab(already_shadowed_va, size, already_shadowed_slab);
+    buffer_addrs.insert_uma_slab(ro_rc_slab_va, size, ro_rc_slab);
+    buffer_addrs.insert_uma_slab(false_pos_slab_va, size, false_pos_slab);
 
     // Pre-shadow `already_shadowed_slab` (simulating an earlier mutating pass) so we also verify
     // that read-only SRVs referencing an ALREADY-shadowed slab still transparently redirect!
@@ -4744,6 +4767,47 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
             dword_count: 8,
         },
     ];
+    // Proven mutating root-constant VA pairs (`#1058`):
+    // - PC[0..2]: read-only input slab VA (`ro_rc_slab_va + 0x80`) — NOT in proven mutating pairs!
+    // - PC[3..5] (ODD dword offset!): proven mutating VA into `direct_rc_slab_va + 0x120`
+    // - PC[5..7]: false-positive adjacent scalars matching `false_pos_slab_va + 0x200` — NOT proven!
+    // - PC[7..9]: proven mutating VA into `dev_va + 0x40` (non-UMA -> must NOT be shadowed!)
+    // - PC[9..11]: proven mutating VA into `sparse_dest_va + 0x340` (`sparse_alias` -> shadows `sparse_backing_slab`!)
+    // - PC[11..13]: duplicate proven mutating VA into `direct_rc_slab_va + 0x500` (deduplicated!)
+    // - PC[13..15]: proven unmapped high VA `0x7_DEAD_0000` (ignored cleanly!)
+    // - PC[15]: trailing scalar
+    let proven_rc_pairs: Arc<[crate::pipeline::RootConstVaPair]> = Arc::from([
+        crate::pipeline::RootConstVaPair {
+            lo_param: 0,
+            lo_dword: 3,
+            hi_param: 0,
+            hi_dword: 4,
+        },
+        crate::pipeline::RootConstVaPair {
+            lo_param: 0,
+            lo_dword: 7,
+            hi_param: 0,
+            hi_dword: 8,
+        },
+        crate::pipeline::RootConstVaPair {
+            lo_param: 0,
+            lo_dword: 9,
+            hi_param: 0,
+            hi_dword: 10,
+        },
+        crate::pipeline::RootConstVaPair {
+            lo_param: 0,
+            lo_dword: 11,
+            hi_param: 0,
+            hi_dword: 12,
+        },
+        crate::pipeline::RootConstVaPair {
+            lo_param: 0,
+            lo_dword: 13,
+            hi_param: 0,
+            hi_dword: 14,
+        },
+    ]);
     {
         let mut rec = cl.state.recording.lock().unwrap();
         rec.retain_root_signature(&rs);
@@ -4757,31 +4821,24 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
         rec.compute_pso_mutating_root_param_mask = 0;
         rec.compute_pso_mutating_unknown_root = false;
         rec.compute_pso_mutating_va_translated = true;
+        rec.compute_pso_mutating_root_const_va_pairs = Arc::clone(&proven_rc_pairs);
     }
 
-    // Build a 16-dword root-constant block containing:
-    // - PC[0..2]: non-VA small scalars (1, 0) & (0xFFFF, 0)
-    // - PC[2]: float 1.0f (0x3f800000)
-    // - PC[3..5] (ODD dword offset!): 64-bit guest VA into `direct_rc_slab_va + 0x120`
-    // - PC[5..7]: float/sentinel scalars (0x3f800000, 0xFFFF_FFFF)
-    // - PC[7..9]: 64-bit guest VA into `dev_va + 0x40` (non-UMA -> must NOT be shadowed!)
-    // - PC[9..11]: 64-bit guest VA into `sparse_dest_va + 0x340` (`sparse_alias` -> must shadow `sparse_backing_slab`!)
-    // - PC[11..13]: duplicate VA into `direct_rc_slab_va + 0x500` (deduplicated!)
-    // - PC[13..15]: unmapped high VA `0x7_DEAD_0000` (ignored cleanly!)
-    // - PC[15]: trailing scalar
+    let ro_rc_target = ro_rc_slab_va + 0x80;
     let direct_target = direct_rc_slab_va + 0x120;
+    let false_pos_target = false_pos_slab_va + 0x200;
     let direct_dup = direct_rc_slab_va + 0x500;
     let dev_target = dev_va + 0x40;
     let sparse_target = sparse_dest_va + 0x340;
     let unmapped_va = 0x7_DEAD_0000u64;
     let pc_words: [u32; 16] = [
-        1,
-        0,
+        ro_rc_target as u32,
+        (ro_rc_target >> 32) as u32,
         0x3F80_0000,
         direct_target as u32,
         (direct_target >> 32) as u32,
-        0x3F80_0000,
-        u32::MAX,
+        false_pos_target as u32,
+        (false_pos_target >> 32) as u32,
         dev_target as u32,
         (dev_target >> 32) as u32,
         sparse_target as u32,
@@ -4807,7 +4864,8 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
         cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 2, already_shadowed_va + 128);
     }
 
-    // First verify `mutating_va_translated == false` does NOT trigger root-constant shadowing.
+    // First verify `mutating_va_translated == false` does NOT trigger root-constant shadowing,
+    // and empty proven pairs (`&[]`) NEVER trigger blind `words.windows(2)` shadowing (`#1058`)!
     {
         let rec = cl.state.recording.lock().unwrap();
         assert!(matches!(
@@ -4818,6 +4876,7 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
                 0,
                 false,
                 false,
+                &proven_rc_pairs,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
             ),
@@ -4826,8 +4885,26 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
                 ..
             }
         ));
-        // With `mutating_va_translated == true`, Phase 1 requests shadows for BOTH
-        // `direct_rc_slab` and `sparse_backing_slab` (deduplicated!), NOT `dev_buf` or `ro_srv_slab`.
+        assert!(matches!(
+            diag_compute_psb_shadow_decision(
+                true,
+                false,
+                false,
+                0,
+                false,
+                true,
+                &[],
+                &rec.compute_root,
+                Some(shadow_arena.as_ref()),
+            ),
+            DiagComputePsbDecision::Admit {
+                use_shadow_safe_va_table: true,
+                ..
+            }
+        ));
+        // With `mutating_va_translated == true` and `proven_rc_pairs`, Phase 1 requests shadows
+        // ONLY for `direct_rc_slab` and `sparse_backing_slab` (deduplicated!), NEVER `ro_rc_slab`,
+        // `false_pos_slab`, `dev_buf`, or `ro_srv_slab`.
         match diag_compute_psb_shadow_decision(
             true,
             false,
@@ -4835,6 +4912,7 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
             0,
             false,
             true,
+            &proven_rc_pairs,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ) {
@@ -4845,13 +4923,15 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
         }
     }
 
-    // Dispatch: shadows both root-constant target slabs BEFORE syncing `shadow_safe` VA table.
+    // Dispatch: shadows ONLY proven mutating root-constant target slabs BEFORE syncing `shadow_safe` VA table.
     unsafe {
         cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
     }
     assert_eq!(test_host.captured_dispatches.lock().unwrap().len(), 1);
     assert!(shadow_arena.has_current_shadow(direct_rc_slab));
     assert!(shadow_arena.has_current_shadow(sparse_backing_slab));
+    assert!(!shadow_arena.has_current_shadow(ro_rc_slab));
+    assert!(!shadow_arena.has_current_shadow(false_pos_slab));
     assert!(!shadow_arena.has_current_shadow(dev_buf));
     assert!(!shadow_arena.has_current_shadow(ro_srv_slab));
     assert!(shadow_arena.has_current_shadow(already_shadowed_slab));
@@ -4926,6 +5006,196 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
             if host_bda == pre_shadow_bda + 128
                 && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
+    // Read-only root-constant VA slab stays unshadowed (live BDA) and write-protected!
+    assert!(matches!(
+        safe_snap.lookup_guest_va(ro_rc_target, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == ro_rc_bda + 0x80
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+    ));
+}
+
+#[test]
+fn shadow_arena_set_pipeline_state_wires_spirv_proven_rc_va_pairs_and_clears_on_reset() {
+    use crate::cmdlist::draws::cmd_set_pipeline_state;
+    use crate::pipeline::{
+        ComputePipelineTemplate, ComputeSpirvMeta, RootConstVaPair,
+        new_compute_pipeline_with_shared_template,
+    };
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, shadow_arena, _va_table, rt_control, cl) =
+        setup_shadow_harness(1024 * 1024);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+
+    // Build a minimal compute SPIR-V module with:
+    // - param 0 = Constants(4 dwords): PC[0,1] -> F_va(..., true), PC[2,3] -> F_va(..., false)
+    // - private VA-table header at PC[4..12]
+    let mut words: Vec<u32> = vec![0x0723_0203, 0x0001_0500, 0, 60, 0];
+    let mut emit = |op: u32, ops: &[u32]| {
+        words.push((((ops.len() + 1) as u32) << 16) | (op & 0xFFFF));
+        words.extend_from_slice(ops);
+    };
+    emit(17, &[1]); // OpCapability Shader
+    emit(14, &[0, 1]); // OpMemoryModel Logical GLSL450
+    emit(15, &[5, 20, 0x6E69_616D, 0]); // OpEntryPoint GLCompute %20 "main"
+    emit(19, &[1]); // void
+    emit(20, &[2]); // bool
+    emit(21, &[3, 32, 0]); // u32
+    emit(23, &[4, 3, 2]); // uvec2
+    emit(30, &[5, 4, 2]); // { uvec2, bool }
+    emit(33, &[6, 5, 4, 3, 2]); // fn(uvec2, u32, bool) -> { uvec2, bool }
+    emit(33, &[7, 1]); // fn() -> void
+    emit(30, &[8, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]); // RootBlock: 4 guest + 8 VA
+    emit(32, &[9, 9, 8]); // ptr PushConstant RootBlock
+    emit(32, &[10, 9, 3]); // ptr PushConstant u32
+    emit(59, &[9, 11, 9]); // %11 = OpVariable PushConstant
+    emit(42, &[2, 12]); // false
+    emit(41, &[2, 13]); // true
+    emit(43, &[3, 14, 0]); // 0
+    emit(43, &[3, 15, 1]); // 1
+    emit(43, &[3, 16, 2]); // 2
+    emit(43, &[3, 17, 3]); // 3
+    emit(43, &[3, 18, 4]); // 4
+    emit(43, &[3, 19, 16]); // 16 (VA_ENTRY_FLAG_WRITE_PROTECTED)
+    // VA helper %21(uvec2, u32, bool) -> { uvec2, bool }
+    emit(54, &[5, 21, 2, 6]);
+    emit(55, &[4, 22]);
+    emit(55, &[3, 23]);
+    emit(55, &[2, 24]);
+    emit(248, &[25]);
+    emit(65, &[10, 26, 11, 18]); // AC(pc, 4)
+    emit(61, &[3, 27, 26]);
+    emit(199, &[3, 28, 27, 19]); // & 16
+    emit(80, &[5, 29, 22, 24]);
+    emit(254, &[29]);
+    emit(56, &[]);
+    // main %20()
+    emit(54, &[1, 20, 0, 7]);
+    emit(248, &[30]);
+    emit(65, &[10, 31, 11, 14]); // PC[0]
+    emit(65, &[10, 32, 11, 15]); // PC[1]
+    emit(61, &[3, 33, 31]);
+    emit(61, &[3, 34, 32]);
+    emit(80, &[4, 35, 33, 34]);
+    emit(57, &[5, 36, 21, 35, 18, 13]); // F_va(PC[0,1], 4, true)
+    emit(65, &[10, 37, 11, 16]); // PC[2]
+    emit(65, &[10, 38, 11, 17]); // PC[3]
+    emit(61, &[3, 39, 37]);
+    emit(61, &[3, 40, 38]);
+    emit(80, &[4, 41, 39, 40]);
+    emit(57, &[5, 42, 21, 41, 18, 12]); // F_va(PC[2,3], 4, false)
+    emit(253, &[]);
+    emit(56, &[]);
+
+    let rs_desc = gantry_host_api::pipeline::RootSignatureDesc::new(&[
+        gantry_host_api::pipeline::RootParameter::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 4,
+        },
+        gantry_host_api::pipeline::RootParameter::Constants {
+            shader_register: 1,
+            register_space: 0,
+            dword_count: 8,
+        },
+    ]);
+    let rs_id = host.create_root_signature(&rs_desc).expect("root sig");
+    let rs_owner = Arc::new(OwnedRootSignature::new(
+        Arc::clone(&host),
+        rs_id,
+        Arc::clone(&cl.state.deferred_host_handle_reaper),
+    ));
+    let root_params = vec![RootParamMeta::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 4,
+    }];
+    let meta = ComputeSpirvMeta {
+        uses_va_translated_bda: true,
+        va_table_root_param: Some(1),
+        mutating_unknown_root: false,
+        mutating_va_translated: true,
+        ..ComputeSpirvMeta::default()
+    };
+    let tmpl = Arc::new(ComputePipelineTemplate::new(
+        rs_id,
+        Arc::new(words),
+        None,
+        None,
+        Some(Arc::clone(&rs_owner)),
+    ));
+    let pso = new_compute_pipeline_with_shared_template(
+        Arc::clone(&host),
+        tmpl,
+        root_params.clone(),
+        meta,
+    );
+    let expected = [RootConstVaPair {
+        lo_param: 0,
+        lo_dword: 0,
+        hi_param: 0,
+        hi_dword: 1,
+    }];
+    assert_eq!(
+        pso.state.compute_mutating_root_const_va_pairs().as_ref(),
+        &expected
+    );
+
+    let size = 65536u64;
+    let wr_va = 0x2_C000_0000u64;
+    let ro_va = 0x2_D000_0000u64;
+    let wr_slab = make_slab_buf(&*host, size);
+    let ro_slab = make_slab_buf(&*host, size);
+    buffer_addrs.insert_uma_slab(wr_va, size, wr_slab);
+    buffer_addrs.insert_uma_slab(ro_va, size, ro_slab);
+
+    unsafe {
+        cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr());
+    }
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        assert_eq!(
+            rec.compute_pso_mutating_root_const_va_pairs.as_ref(),
+            &expected
+        );
+        rec.compute_root.params = root_params;
+    }
+
+    let consts = [
+        (wr_va + 0x40) as u32,
+        ((wr_va + 0x40) >> 32) as u32,
+        (ro_va + 0x40) as u32,
+        ((ro_va + 0x40) >> 32) as u32,
+    ];
+    unsafe {
+        cmd_set_compute_root_32bit_constants(
+            cl.as_void_ptr(),
+            0,
+            consts.len() as u32,
+            consts.as_ptr().cast(),
+            0,
+        );
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert!(shadow_arena.has_current_shadow(wr_slab));
+    assert!(!shadow_arena.has_current_shadow(ro_slab));
+
+    // ClearState clears `compute_pso_mutating_root_const_va_pairs`.
+    unsafe {
+        crate::cmdlist::cmd_clear_state(cl.as_void_ptr(), std::ptr::null_mut());
+    }
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .compute_pso_mutating_root_const_va_pairs
+            .is_empty()
+    );
 }
 
 #[test]
