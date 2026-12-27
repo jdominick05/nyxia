@@ -215,6 +215,10 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// live guest memory (`#1062`).
     #[serde(default)]
     pub(crate) diag_shadow_copy_src_guest_fallbacks: u64,
+    /// Shadow-aware buffer copies whose `src` split across both `S_shadow` and live guest memory
+    /// (`#1064`).
+    #[serde(default)]
+    pub(crate) diag_shadow_copy_hybrid_splits: u64,
     /// Number of VA-translated compute dispatches cleanly skipped by `NYXIA_RT_STAGE` /
     /// `NYXIA_RT_ALLOW_PSO` / `NYXIA_RT_DENY_PSO`.
     #[serde(default)]

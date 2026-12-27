@@ -39,6 +39,16 @@ pub const DIAG_PSB_UMA_MODE_ENV: &str = "NYXIA_DIAG_PSB_UMA_MODE";
 /// isolation.
 pub const DIAG_SHADOW_LOOP3_ENV: &str = "NYXIA_DIAG_SHADOW_LOOP3";
 
+/// Environment variable toggling exact-base GPU-written anchor tracking and copy redirection in
+/// `shadow_arena` mode (`#1064`). Default `true`; `"0"`, `"false"`, `"off"`, or `"no"` disables
+/// anchor recording and exact-base copy redirection for A/B isolation.
+pub const DIAG_SHADOW_ANCHORS_ENV: &str = "NYXIA_DIAG_SHADOW_ANCHORS";
+
+/// Environment variable toggling ordinary (non-PSB-guarded) compute root UAV write tracking on
+/// already-shadowed UMA slabs in `shadow_arena` mode (`#1064`). Default `true`; `"0"`, `"false"`,
+/// `"off"`, or `"no"` disables ordinary UAV write tracking for A/B isolation.
+pub const DIAG_SHADOW_ORDINARY_UAV_ENV: &str = "NYXIA_DIAG_SHADOW_ORDINARY_UAV";
+
 /// Opt-in safe diagnostic execution mode for guarded mutating PSB bitcasts over UMA (`#1009`, `#1015`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -138,6 +148,45 @@ static ENV_DIAG_SHADOW_LOOP3: OnceLock<bool> = OnceLock::new();
 pub fn env_diag_shadow_loop3_enabled() -> bool {
     *ENV_DIAG_SHADOW_LOOP3.get_or_init(|| {
         parse_diag_shadow_loop3_enabled(std::env::var(DIAG_SHADOW_LOOP3_ENV).ok().as_deref())
+    })
+}
+
+/// Parse `NYXIA_DIAG_SHADOW_ANCHORS`. Default is `true`; `"0"`, `"false"`, `"off"`, or `"no"`
+/// (case-insensitive) disables exact-base anchor tracking and copy redirection (`#1064`).
+#[must_use]
+pub fn parse_diag_shadow_anchors_enabled(raw: Option<&str>) -> bool {
+    parse_diag_shadow_loop3_enabled(raw)
+}
+
+static ENV_DIAG_SHADOW_ANCHORS: OnceLock<bool> = OnceLock::new();
+
+/// Process-cached `NYXIA_DIAG_SHADOW_ANCHORS` flag (default `true`, `#1064`).
+#[inline]
+#[must_use]
+pub fn env_diag_shadow_anchors_enabled() -> bool {
+    *ENV_DIAG_SHADOW_ANCHORS.get_or_init(|| {
+        parse_diag_shadow_anchors_enabled(std::env::var(DIAG_SHADOW_ANCHORS_ENV).ok().as_deref())
+    })
+}
+
+/// Parse `NYXIA_DIAG_SHADOW_ORDINARY_UAV`. Default is `true`; `"0"`, `"false"`, `"off"`, or `"no"`
+/// (case-insensitive) disables ordinary compute root UAV tracking on already-shadowed slabs
+/// (`#1064`).
+#[must_use]
+pub fn parse_diag_shadow_ordinary_uav_enabled(raw: Option<&str>) -> bool {
+    parse_diag_shadow_loop3_enabled(raw)
+}
+
+static ENV_DIAG_SHADOW_ORDINARY_UAV: OnceLock<bool> = OnceLock::new();
+
+/// Process-cached `NYXIA_DIAG_SHADOW_ORDINARY_UAV` flag (default `true`, `#1064`).
+#[inline]
+#[must_use]
+pub fn env_diag_shadow_ordinary_uav_enabled() -> bool {
+    *ENV_DIAG_SHADOW_ORDINARY_UAV.get_or_init(|| {
+        parse_diag_shadow_ordinary_uav_enabled(
+            std::env::var(DIAG_SHADOW_ORDINARY_UAV_ENV).ok().as_deref(),
+        )
     })
 }
 
@@ -533,6 +582,8 @@ pub struct RtControlState {
     diag_validate_enabled: AtomicBool,
     diag_psb_uma_mode: AtomicU8,
     diag_shadow_loop3_enabled: AtomicBool,
+    diag_shadow_anchors_enabled: AtomicBool,
+    diag_shadow_ordinary_uav_enabled: AtomicBool,
     config: RwLock<Arc<RtControlConfig>>,
     bvh_validation: Mutex<super::bvh_validate::BvhValidationSnapshot>,
 }
@@ -559,6 +610,10 @@ impl RtControlState {
             diag_validate_enabled: AtomicBool::new(cfg.diag_validate_enabled),
             diag_psb_uma_mode: AtomicU8::new(diag_mode as u8),
             diag_shadow_loop3_enabled: AtomicBool::new(env_diag_shadow_loop3_enabled()),
+            diag_shadow_anchors_enabled: AtomicBool::new(env_diag_shadow_anchors_enabled()),
+            diag_shadow_ordinary_uav_enabled: AtomicBool::new(
+                env_diag_shadow_ordinary_uav_enabled(),
+            ),
             config: RwLock::new(cfg),
             bvh_validation: Mutex::new(super::bvh_validate::BvhValidationSnapshot::default()),
         }
@@ -589,6 +644,36 @@ impl RtControlState {
     #[must_use]
     pub fn diag_shadow_loop3_enabled(&self) -> bool {
         self.diag_shadow_loop3_enabled.load(Ordering::Acquire)
+    }
+
+    /// Override the opt-in exact-base shadow anchor toggle on this device/command-list state
+    /// without mutating process environment variables (`#1064`).
+    pub fn set_diag_shadow_anchors_enabled(&self, enabled: bool) {
+        self.diag_shadow_anchors_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Lock-free atomic read of whether exact-base shadow anchors are enabled (`#1064`).
+    #[inline]
+    #[must_use]
+    pub fn diag_shadow_anchors_enabled(&self) -> bool {
+        self.diag_shadow_anchors_enabled.load(Ordering::Acquire)
+    }
+
+    /// Override the opt-in ordinary compute root UAV shadow tracking toggle on this
+    /// device/command-list state without mutating process environment variables (`#1064`).
+    pub fn set_diag_shadow_ordinary_uav_enabled(&self, enabled: bool) {
+        self.diag_shadow_ordinary_uav_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Lock-free atomic read of whether ordinary compute root UAV shadow tracking is enabled
+    /// (`#1064`).
+    #[inline]
+    #[must_use]
+    pub fn diag_shadow_ordinary_uav_enabled(&self) -> bool {
+        self.diag_shadow_ordinary_uav_enabled
+            .load(Ordering::Acquire)
     }
 
     /// Override the opt-in BVH shadow-subrange validator toggle on this device/command-list state

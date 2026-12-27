@@ -524,6 +524,7 @@ fn shadow_arena_all_readers_root_va_table_and_replay_redirection() {
         None,
         Some(shadow_arena.as_ref()),
         true,
+        true,
     )
     .expect("replay ok");
     host.destroy_command_list(replay_cl);
@@ -717,7 +718,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
             false,
             &[],
             None,
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -735,7 +736,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
             false,
             &[],
             None,
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -753,7 +754,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
             false,
             &[],
             None,
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -809,7 +810,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
                 false,
                 &[],
                 None,
-                None,
+                true,
                 true,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
@@ -1506,7 +1507,7 @@ fn shadow_arena_unbound_optional_mutating_root_desc_and_segment_split() {
                 false,
                 &[],
                 None,
-                None,
+                true,
                 true,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
@@ -1523,7 +1524,7 @@ fn shadow_arena_unbound_optional_mutating_root_desc_and_segment_split() {
             false,
             &[],
             None,
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -1730,7 +1731,7 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
                 true,
                 &[],
                 None,
-                None,
+                true,
                 true,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
@@ -1749,7 +1750,7 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
             true,
             &[],
             None,
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -1857,6 +1858,7 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
         None,
         Some(shadow_arena.as_ref()),
         true,
+        true,
     )
     .expect("shadow-safe va replay ok");
     host.destroy_command_list(replay_cl);
@@ -1886,6 +1888,7 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
         Some(va_table.as_ref()),
         None,
         Some(shadow_arena.as_ref()),
+        true,
         true,
     )
     .expect("normal va replay ok");
@@ -1921,7 +1924,7 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
             true,
             &[],
             None,
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -2025,7 +2028,7 @@ fn shadow_arena_pure_va_translated_mutating_requires_shadows_and_shadow_safe_va_
                 true,
                 &[],
                 None,
-                None,
+                true,
                 true,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
@@ -2041,7 +2044,7 @@ fn shadow_arena_pure_va_translated_mutating_requires_shadows_and_shadow_safe_va_
             true,
             &[],
             None,
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -2217,7 +2220,7 @@ fn shadow_arena_unbound_mutating_param_without_uma_forces_segment_split() {
                 false,
                 &[],
                 None,
-                None,
+                true,
                 true,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
@@ -2233,7 +2236,7 @@ fn shadow_arena_unbound_mutating_param_without_uma_forces_segment_split() {
             false,
             &[],
             None,
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -2810,7 +2813,7 @@ fn replay_equivalence_preserves_split_compute_segments_and_shadow_safe_va_table(
     assert_eq!(orig_va_ops, vec![(0, 2, true), (1, 2, false)]);
 
     test_host.captured_dispatches.lock().unwrap().clear();
-    let (replay_ids, _boundary, replay_uploads) = cl
+    let (replay_ids, _boundary, replay_uploads, _replay_epoch) = cl
         .state
         .materialize_replay_segments_for_submit_with_va()
         .expect("materialize replay");
@@ -2937,6 +2940,9 @@ struct ShadowHookHost {
     bda_overrides: Mutex<HashMap<BufferId, u64>>,
     dispatches: Mutex<Vec<(CommandListId, DispatchArgs)>>,
     root_descriptors: Mutex<Vec<RootDescriptor>>,
+    set_root_descriptor_hook: Mutex<Option<Box<dyn FnMut(CommandListId, RootDescriptor) + Send>>>,
+    hold_fence_at: Mutex<Option<u64>>,
+    end_cmd_error: Mutex<Option<GpuError>>,
 }
 
 impl ShadowHookHost {
@@ -2955,6 +2961,9 @@ impl ShadowHookHost {
             bda_overrides: Mutex::new(HashMap::new()),
             dispatches: Mutex::new(Vec::new()),
             root_descriptors: Mutex::new(Vec::new()),
+            set_root_descriptor_hook: Mutex::new(None),
+            hold_fence_at: Mutex::new(None),
+            end_cmd_error: Mutex::new(None),
         }
     }
 }
@@ -3085,6 +3094,9 @@ impl HostGpu for ShadowHookHost {
         self.inner.begin_command_list(list)
     }
     fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        if let Some(err) = self.end_cmd_error.lock().unwrap().take() {
+            return Err(err);
+        }
         self.inner.end_command_list(list)
     }
     fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
@@ -3191,6 +3203,10 @@ impl HostGpu for ShadowHookHost {
         descriptor: RootDescriptor,
     ) -> GpuResult<()> {
         self.root_descriptors.lock().unwrap().push(descriptor);
+        let hook = self.set_root_descriptor_hook.lock().unwrap().take();
+        if let Some(mut f) = hook {
+            f(list, descriptor);
+        }
         self.inner.set_root_descriptor(list, descriptor)
     }
     fn set_descriptor_table(
@@ -3228,7 +3244,11 @@ impl HostGpu for ShadowHookHost {
         self.inner.destroy_fence(fence);
     }
     fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
-        self.inner.fence_value(fence)
+        let val = self.inner.fence_value(fence)?;
+        if let Some(cap) = *self.hold_fence_at.lock().unwrap() {
+            return Ok(val.min(cap));
+        }
+        Ok(val)
     }
     fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
         if let Some(err) = self.submit_error.lock().unwrap().take() {
@@ -4281,7 +4301,7 @@ fn shadow_arena_shadows_verified_bounded_sparse_alias_and_placed_uma_uavs_withou
                 false,
                 &[],
                 None,
-                None,
+                true,
                 true,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
@@ -4325,7 +4345,7 @@ fn shadow_arena_shadows_verified_bounded_sparse_alias_and_placed_uma_uavs_withou
                 false,
                 &[],
                 None,
-                None,
+                true,
                 true,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
@@ -4364,6 +4384,7 @@ fn shadow_arena_shadows_verified_bounded_sparse_alias_and_placed_uma_uavs_withou
         None,
         None,
         Some(shadow_arena.as_ref()),
+        true,
         true,
     )
     .expect("replay placed UMA ok");
@@ -4592,7 +4613,7 @@ fn shadow_arena_loop2_readonly_uma_not_recorded_in_mutating_subranges() {
             true,
             &[],
             None,
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -4928,7 +4949,7 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
                 false,
                 &proven_rc_pairs,
                 None,
-                None,
+                true,
                 true,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
@@ -4948,7 +4969,7 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
                 true,
                 &[],
                 None,
-                None,
+                true,
                 true,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
@@ -4970,7 +4991,7 @@ fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slab
             true,
             &proven_rc_pairs,
             None,
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -5562,6 +5583,7 @@ fn shadow_arena_copy_buffer_region_copy_resource_and_replay_routing() {
         None,
         Some(shadow_arena.as_ref()),
         true,
+        true,
     )
     .expect("replay shadow copy ok");
     host.destroy_command_list(replay_cl);
@@ -5584,6 +5606,7 @@ fn shadow_arena_copy_buffer_region_copy_resource_and_replay_routing() {
         None,
         None,
         Some(shadow_arena.as_ref()),
+        true,
         true,
     )
     .expect("replay after eviction ok");
@@ -5650,6 +5673,7 @@ fn shadow_arena_interval_gated_src_copy_mixed_cpu_gpu_and_straddling_splits() {
         CommandListKind::Graphics,
         BufferCopy::new(BufferRange::new(slab_buf, 0x4000, 0x1000), raw_buf, 0),
         Some(shadow_arena.as_ref()),
+        true,
     )
     .expect("emit cpu copy");
     assert!(test_host.captured_barriers.lock().unwrap().is_empty());
@@ -5689,6 +5713,7 @@ fn shadow_arena_interval_gated_src_copy_mixed_cpu_gpu_and_straddling_splits() {
         CommandListKind::Graphics,
         BufferCopy::new(BufferRange::new(slab_buf, 0x1800, 0x3000), raw_buf, 0x100),
         Some(shadow_arena.as_ref()),
+        true,
     )
     .expect("emit straddling copy");
     {
@@ -5751,6 +5776,7 @@ fn shadow_arena_interval_gated_src_copy_mixed_cpu_gpu_and_straddling_splits() {
         CommandListKind::Graphics,
         BufferCopy::new(BufferRange::new(raw_buf, 0, 0x800), slab_buf, 0x6000),
         Some(shadow_arena.as_ref()),
+        true,
     )
     .expect("emit dst copy");
     let plan_after_dst = shadow_arena
@@ -6149,7 +6175,7 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                 va_query: Some(&va_query),
                 memory_pinner: None,
             }),
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -6191,7 +6217,7 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                     va_query: None,
                     memory_pinner: None,
                 }),
-                None,
+                true,
                 true,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
@@ -6219,7 +6245,7 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                     va_query: Some(&va_query),
                     memory_pinner: Some(&deny_pinner),
                 }),
-                None,
+                true,
                 true,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
@@ -6249,7 +6275,7 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                 va_query: Some(&va_query),
                 memory_pinner: Some(&allow_pinner),
             }),
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -6282,7 +6308,7 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                 va_query: Some(&va_query),
                 memory_pinner: Some(&allow_pinner),
             }),
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -6312,7 +6338,7 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                 va_query: Some(&va_query),
                 memory_pinner: Some(&allow_pinner),
             }),
-            None,
+            true,
             true,
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -6357,10 +6383,11 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                 && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     // Verify written intervals and base anchors were recorded for the indirect-VA destinations:
-    // - `dst_a_slab` has no placed/sparse/xmem logical extent -> records base anchor `0x100`
-    //   plus the 256-byte header interval `[0x100..0x200)`.
-    // - `dst_b_slab` resolves through a 64 KiB sparse alias -> records full logical extent
-    //   `[0x200..slab_size)` in `written_intervals` with no anchor needed (`#1062`).
+    // - `dst_a_slab` has no placed extent -> records exact-base anchor `0x100` plus the 256-byte
+    //   header interval `[0x100..0x200)`.
+    // - `dst_b_slab` resolves only through a bare 64 KiB `sparse_alias` (no placed buffer) ->
+    //   under `#1064`, bare `sparse_alias` arenas must NOT poison `written_intervals`; records
+    //   exact-base anchor `0x200` plus the 256-byte header interval `[0x200..0x300)`.
     let dst_a_entry = shadow_arena.get(dst_a_slab).unwrap();
     assert_eq!(
         dst_a_entry.written_intervals_snapshot(),
@@ -6370,9 +6397,9 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
     let dst_b_entry = shadow_arena.get(dst_b_slab).unwrap();
     assert_eq!(
         dst_b_entry.written_intervals_snapshot(),
-        vec![(0x200, slab_size)]
+        vec![(0x200, 0x300)]
     );
-    assert!(dst_b_entry.written_anchors_snapshot().is_empty());
+    assert_eq!(dst_b_entry.written_anchors_snapshot(), vec![0x200]);
 }
 
 #[test]
@@ -6467,78 +6494,100 @@ fn shadow_arena_written_anchors_redirect_full_copy_and_preserve_disjoint_cpu_upl
         )]
     );
 
-    // 3. Copy straddling before anchor [0x800 .. 0x2800) reads [0x800..0x1000) from live guest
-    //    and [0x1000..0x2800) from `S_shadow`.
-    let plan_straddle = shadow_arena2
+    // 3. Copy straddling before anchor [0x800 .. 0x2800) with interior anchor 0x1000 strictly
+    //    inside (0x800, 0x2800) MUST NOT stitch a hybrid [guest | shadow] buffer (`#1064`); it
+    //    reads 100% live guest `slab2`!
+    let plan_interior = shadow_arena2
         .plan_shadow_aware_buffer_copies(slab2, 0x800, raw2, 0x100, 0x2000)
-        .expect("plan straddle anchor");
-    assert!(plan_straddle.src_shadowed);
-    assert!(plan_straddle.src_guest_fallback);
+        .expect("plan interior anchor");
+    assert!(!plan_interior.src_shadowed);
+    assert!(plan_interior.src_guest_fallback);
     assert_eq!(
-        plan_straddle.copies,
-        vec![
-            BufferCopy::new(BufferRange::new(slab2, 0x800, 0x800), raw2, 0x100),
-            BufferCopy::new(
-                BufferRange::new(entry2.chunks[0].buffer_id, 0x1000, 0x1800),
-                raw2,
-                0x900,
-            ),
-        ]
+        plan_interior.copies,
+        vec![BufferCopy::new(
+            BufferRange::new(slab2, 0x800, 0x2000),
+            raw2,
+            0x100,
+        )]
     );
 
-    // 4. Verify `diag_shadow_copy_src_shadow_hits` and `diag_shadow_copy_src_guest_fallbacks`
-    //    increment accurately inside `emit_shadow_aware_buffer_copy`.
+    // 4. Verify `diag_shadow_copy_{src_shadow_hits,src_guest_fallbacks,hybrid_splits}` increment
+    //    accurately inside `emit_shadow_aware_buffer_copy`.
     let cmd = host2
         .create_command_list(CommandListKind::Graphics)
         .unwrap();
     host2.begin_command_list(cmd).unwrap();
     let m0 = crate::trace::snapshot_gpu_execution_milestones();
-    // Pure shadow hit: hits += 1, fallbacks += 0.
+    // Pure exact-base anchor shadow hit: hits += 1, fallbacks += 0, hybrid_splits += 0.
     emit_shadow_aware_buffer_copy(
         &*host2,
         cmd,
         CommandListKind::Graphics,
         BufferCopy::new(BufferRange::new(slab2, 0x1000, 64 * 1024), raw2, 0),
         Some(shadow_arena2.as_ref()),
+        true,
     )
     .expect("emit shadow hit");
     let d1 = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(m0);
     assert_eq!(d1.diag_shadow_copy_src_shadow_hits, 1);
     assert_eq!(d1.diag_shadow_copy_src_guest_fallbacks, 0);
+    assert_eq!(d1.diag_shadow_copy_hybrid_splits, 0);
 
-    // Pure guest fallback (shadowed src, unwritten suballocation): hits += 0, fallbacks += 1.
+    // Pure guest fallback (shadowed src, unwritten suballocation): hits += 0, fallbacks += 1, hybrid += 0.
     emit_shadow_aware_buffer_copy(
         &*host2,
         cmd,
         CommandListKind::Graphics,
         BufferCopy::new(BufferRange::new(slab2, 0x20000, 4096), raw2, 0),
         Some(shadow_arena2.as_ref()),
+        true,
     )
     .expect("emit guest fallback");
     let d2 = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(m0);
     assert_eq!(d2.diag_shadow_copy_src_shadow_hits, 1);
     assert_eq!(d2.diag_shadow_copy_src_guest_fallbacks, 1);
+    assert_eq!(d2.diag_shadow_copy_hybrid_splits, 0);
 
-    // Straddling copy (part guest + part shadow): hits += 1, fallbacks += 1.
+    // Interior anchor copy [0x800..0x2800) with anchor at 0x1000: pure guest fallback, ZERO hybrid split!
     emit_shadow_aware_buffer_copy(
         &*host2,
         cmd,
         CommandListKind::Graphics,
         BufferCopy::new(BufferRange::new(slab2, 0x800, 0x2000), raw2, 0),
         Some(shadow_arena2.as_ref()),
+        true,
     )
-    .expect("emit straddle");
+    .expect("emit interior anchor fallback");
+    let d2b = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(m0);
+    assert_eq!(d2b.diag_shadow_copy_src_shadow_hits, 1);
+    assert_eq!(d2b.diag_shadow_copy_src_guest_fallbacks, 2);
+    assert_eq!(d2b.diag_shadow_copy_hybrid_splits, 0);
+
+    // Explicit bounded interval [0x30000..0x30800) straddled by copy [0x2F800..0x31000):
+    // hits += 1, fallbacks += 1, hybrid_splits += 1!
+    shadow_arena2.record_gpu_written_range(slab2, 0x30000, 0x800);
+    emit_shadow_aware_buffer_copy(
+        &*host2,
+        cmd,
+        CommandListKind::Graphics,
+        BufferCopy::new(BufferRange::new(slab2, 0x2F800, 0x1800), raw2, 0),
+        Some(shadow_arena2.as_ref()),
+        true,
+    )
+    .expect("emit bounded hybrid split");
     let d3 = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(m0);
     assert_eq!(d3.diag_shadow_copy_src_shadow_hits, 2);
-    assert_eq!(d3.diag_shadow_copy_src_guest_fallbacks, 2);
+    assert_eq!(d3.diag_shadow_copy_src_guest_fallbacks, 3);
+    assert_eq!(d3.diag_shadow_copy_hybrid_splits, 1);
 
-    // Unshadowed src copy & zero-length copy: neither counter changes.
+    // Unshadowed src copy & zero-length copy: no counters change.
     emit_shadow_aware_buffer_copy(
         &*host2,
         cmd,
         CommandListKind::Graphics,
         BufferCopy::new(BufferRange::new(raw2, 0, 4096), raw2, 4096),
         Some(shadow_arena2.as_ref()),
+        true,
     )
     .expect("emit unshadowed");
     // Zero-length copy: `plan` leaves both flags false and host rejects `size == 0` -> no counters change.
@@ -6548,10 +6597,12 @@ fn shadow_arena_written_anchors_redirect_full_copy_and_preserve_disjoint_cpu_upl
         CommandListKind::Graphics,
         BufferCopy::new(BufferRange::new(slab2, 0x1000, 0), raw2, 0),
         Some(shadow_arena2.as_ref()),
+        true,
     );
     let d4 = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(m0);
     assert_eq!(d4.diag_shadow_copy_src_shadow_hits, 2);
-    assert_eq!(d4.diag_shadow_copy_src_guest_fallbacks, 2);
+    assert_eq!(d4.diag_shadow_copy_src_guest_fallbacks, 3);
+    assert_eq!(d4.diag_shadow_copy_hybrid_splits, 1);
     host2.end_command_list(cmd).unwrap();
     host2.destroy_command_list(cmd);
 
@@ -6837,10 +6888,11 @@ fn shadow_arena_loop2_and_loop3_logical_extents_and_anchor_fallback() {
     );
     assert!(e_placed.written_anchors_snapshot().is_empty());
 
-    // - XMem target -> exact 32 KiB interval, no anchor.
+    // - XMem target (no placed buffer) -> under `#1064`, coarse XMem extents MUST NOT poison
+    //   `written_intervals`; falls back to exact-base anchor `0x2000` + 256B header window!
     let e_xmem = shadow_arena.get(xmem_slab).expect("xmem shadowed");
-    assert_eq!(e_xmem.written_intervals_snapshot(), vec![(0x2000, 0xA000)]);
-    assert!(e_xmem.written_anchors_snapshot().is_empty());
+    assert_eq!(e_xmem.written_intervals_snapshot(), vec![(0x2000, 0x2100)]);
+    assert_eq!(e_xmem.written_anchors_snapshot(), vec![0x2000]);
 
     // - No-extent target -> base anchor 0x4000 + 256B header interval; full 64 KiB copy AND
     //   mid-header readback read from shadow, while disjoint CPU upload reads live guest memory!
@@ -6878,9 +6930,9 @@ fn shadow_arena_loop2_and_loop3_logical_extents_and_anchor_fallback() {
     let e_ind_xmem = shadow_arena.get(ind_xmem_slab).expect("ind xmem shadowed");
     assert_eq!(
         e_ind_xmem.written_intervals_snapshot(),
-        vec![(0x3000, 0x9000)]
+        vec![(0x3000, 0x3100)]
     );
-    assert!(e_ind_xmem.written_anchors_snapshot().is_empty());
+    assert_eq!(e_ind_xmem.written_anchors_snapshot(), vec![0x3000]);
 
     let e_ind_anchor = shadow_arena
         .get(ind_anchor_slab)
@@ -7186,8 +7238,8 @@ fn shadow_arena_loop3_toggle_disables_indirect_va_task_scanning() {
                     va_query: Some(&va_query),
                     memory_pinner: None,
                 }),
-                None,
                 false,
+                true,
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
             ),
@@ -7210,4 +7262,458 @@ fn shadow_arena_loop3_toggle_disables_indirect_va_task_scanning() {
         cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
     }
     assert!(shadow_arena.has_current_shadow(dst_slab));
+}
+
+#[test]
+fn shadow_arena_exact_base_anchor_toggle_and_coarse_verified_bounded_loop1_and_ordinary_uav() {
+    use crate::cmdlist::shadow_arena::emit_shadow_aware_buffer_copy;
+    use crate::exports::{
+        GuestLogicalExtent, GuestLogicalExtentQueryCallback, GuestLogicalExtentSource,
+    };
+    use gantry_host_api::command::BufferRange;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, shadow_arena, _va, rt_control, cl) =
+        setup_shadow_harness(256 * 1024);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+
+    let slab_size = 256 * 1024u64;
+    let coarse_loop1_va = 0x6_1000_0000u64;
+    let placed_loop1_va = 0x6_2000_0000u64;
+    let coarse_uav_va = 0x6_3000_0000u64;
+    let placed_uav_va = 0x6_4000_0000u64;
+    let raw_va = 0x6_5000_0000u64;
+
+    let coarse_loop1_slab = make_slab_buf(&*host, slab_size);
+    let placed_loop1_slab = make_slab_buf(&*host, slab_size);
+    let coarse_uav_slab = make_slab_buf(&*host, slab_size);
+    let placed_uav_slab = make_slab_buf(&*host, slab_size);
+    let raw_buf = make_slab_buf(&*host, slab_size);
+
+    buffer_addrs.insert_uma_slab(coarse_loop1_va, slab_size, coarse_loop1_slab);
+    buffer_addrs.insert_uma_slab(placed_loop1_va, slab_size, placed_loop1_slab);
+    buffer_addrs.insert_uma_slab(coarse_uav_va, slab_size, coarse_uav_slab);
+    buffer_addrs.insert_uma_slab(placed_uav_va, slab_size, placed_uav_slab);
+    buffer_addrs.insert(raw_va, slab_size, raw_buf);
+
+    let _tok_l1 = buffer_addrs
+        .insert_placed_extent(placed_loop1_va + 0x1000, 0x2000)
+        .expect("placed l1");
+    let _tok_uav = buffer_addrs
+        .insert_placed_extent(placed_uav_va + 0x2000, 0x3000)
+        .expect("placed uav");
+
+    // Wire a coarse 128 KiB XMemMapping logical extent for `coarse_loop1_va + 0x4000` and
+    // `coarse_uav_va + 0x5000` so bind-time clamping marks them `verified_bounded_descriptors`
+    // while they REMAIN in `unclamped_uma_descriptors`!
+    let coarse_l1_addr = (coarse_loop1_va + 0x4000) as usize;
+    let coarse_uav_addr = (coarse_uav_va + 0x5000) as usize;
+    let logical_query: GuestLogicalExtentQueryCallback = Arc::new(move |addr: usize| {
+        if addr == coarse_l1_addr || addr == coarse_uav_addr {
+            Some(GuestLogicalExtent {
+                source: GuestLogicalExtentSource::XMemMapping,
+                remaining_bytes: 128 * 1024,
+            })
+        } else {
+            None
+        }
+    });
+    cl.state.set_guest_logical_extent_query(Some(logical_query));
+
+    let host_params = [
+        gantry_host_api::pipeline::RootParameter::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        gantry_host_api::pipeline::RootParameter::Uav {
+            shader_register: 1,
+            register_space: 0,
+        },
+        gantry_host_api::pipeline::RootParameter::Uav {
+            shader_register: 2,
+            register_space: 0,
+        },
+        gantry_host_api::pipeline::RootParameter::Uav {
+            shader_register: 3,
+            register_space: 0,
+        },
+    ];
+    let (rs, pso) =
+        make_dummy_compute_pipeline(&host, &cl.state.deferred_host_handle_reaper, &host_params);
+    let root_params = vec![
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 1,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 2,
+            register_space: 0,
+        },
+        RootParamMeta::Uav {
+            shader_register: 3,
+            register_space: 0,
+        },
+    ];
+
+    // Pre-shadow the ordinary-UAV slabs (params 2 & 3).
+    shadow_arena
+        .ensure_shadow(coarse_uav_slab)
+        .expect("shadow coarse uav");
+    shadow_arena
+        .ensure_shadow(placed_uav_slab)
+        .expect("shadow placed uav");
+
+    // 1. Dispatch with Loop-1 mutating params {0 (coarse verified_bounded), 1 (placed)} and
+    //    ordinary UAV params {2 (coarse verified_bounded), 3 (placed)}.
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(Arc::clone(&pso));
+        rec.compute_root.params = root_params.clone();
+        rec.compute_root.pso_params = Some(Arc::new(root_params.clone()));
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = (1u64 << 0) | (1u64 << 1);
+        rec.compute_pso_mutating_unknown_root = false;
+        rec.compute_pso_mutating_va_translated = false;
+    }
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, coarse_loop1_va + 0x4000);
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, placed_loop1_va + 0x1000);
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 2, coarse_uav_va + 0x5000);
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 3, placed_uav_va + 0x2000);
+        // Confirm bind-time classification: params 0 & 2 are `verified_bounded_descriptors` AND
+        // `unclamped_uma_descriptors`, while params 1 & 3 are NOT in `unclamped_uma_descriptors`.
+        {
+            let rec = cl.state.recording.lock().unwrap();
+            assert!(rec.compute_root.verified_bounded_descriptors.contains(&0));
+            assert!(rec.compute_root.unclamped_uma_descriptors.contains(&0));
+            assert!(!rec.compute_root.unclamped_uma_descriptors.contains(&1));
+            assert!(rec.compute_root.verified_bounded_descriptors.contains(&2));
+            assert!(rec.compute_root.unclamped_uma_descriptors.contains(&2));
+            assert!(!rec.compute_root.unclamped_uma_descriptors.contains(&3));
+        }
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+
+    // Coarse `verified_bounded_descriptors` (params 0 & 2) MUST record exact-base anchors ONLY,
+    // NEVER poisoning 128 KiB into `written_intervals`!
+    let e_coarse_l1 = shadow_arena.get(coarse_loop1_slab).expect("coarse l1");
+    assert!(e_coarse_l1.written_intervals_snapshot().is_empty());
+    assert_eq!(e_coarse_l1.written_anchors_snapshot(), vec![0x4000]);
+
+    let e_coarse_uav = shadow_arena.get(coarse_uav_slab).expect("coarse uav");
+    assert!(e_coarse_uav.written_intervals_snapshot().is_empty());
+    assert_eq!(e_coarse_uav.written_anchors_snapshot(), vec![0x5000]);
+
+    // True placed buffers (params 1 & 3) MUST record their exact tight placed intervals!
+    let e_placed_l1 = shadow_arena.get(placed_loop1_slab).expect("placed l1");
+    assert_eq!(
+        e_placed_l1.written_intervals_snapshot(),
+        vec![(0x1000, 0x3000)]
+    );
+    assert!(e_placed_l1.written_anchors_snapshot().is_empty());
+
+    let e_placed_uav = shadow_arena.get(placed_uav_slab).expect("placed uav");
+    assert_eq!(
+        e_placed_uav.written_intervals_snapshot(),
+        vec![(0x2000, 0x5000)]
+    );
+    assert!(e_placed_uav.written_anchors_snapshot().is_empty());
+
+    // 2. `NYXIA_DIAG_SHADOW_ANCHORS=0` disables BOTH honoring existing anchors and recording new ones!
+    let plan_anchor_on = shadow_arena
+        .plan_shadow_aware_buffer_copies_with_anchors(
+            coarse_loop1_slab,
+            0x4000,
+            raw_buf,
+            0,
+            4096,
+            true,
+        )
+        .expect("anchor on");
+    assert!(plan_anchor_on.src_shadowed && !plan_anchor_on.src_guest_fallback);
+
+    let plan_anchor_off = shadow_arena
+        .plan_shadow_aware_buffer_copies_with_anchors(
+            coarse_loop1_slab,
+            0x4000,
+            raw_buf,
+            0,
+            4096,
+            false,
+        )
+        .expect("anchor off");
+    assert!(!plan_anchor_off.src_shadowed && plan_anchor_off.src_guest_fallback);
+
+    // Toggle off on `rt_control` and dispatch at a new coarse offset `0x8000`: anchor NOT recorded!
+    rt_control.set_diag_shadow_anchors_enabled(false);
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, coarse_loop1_va + 0x8000);
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert!(!e_coarse_l1.has_written_anchor(0x8000));
+    rt_control.set_diag_shadow_anchors_enabled(true);
+
+    // 3. `NYXIA_DIAG_SHADOW_ORDINARY_UAV=0` disables ordinary UAV tracking cleanly!
+    let ord_off_va = 0x6_6000_0000u64;
+    let ord_off_slab = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(ord_off_va, slab_size, ord_off_slab);
+    let _tok_off = buffer_addrs
+        .insert_placed_extent(ord_off_va + 0x1000, 0x2000)
+        .expect("placed off");
+    shadow_arena
+        .ensure_shadow(ord_off_slab)
+        .expect("shadow ord_off");
+    rt_control.set_diag_shadow_ordinary_uav_enabled(false);
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
+        rec.compute_pso_mutating_root_param_mask = 0;
+        rec.compute_pso_mutating_va_translated = false;
+    }
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, ord_off_va + 0x1000);
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    let e_ord_off = shadow_arena.get(ord_off_slab).expect("ord_off");
+    assert!(e_ord_off.written_intervals_snapshot().is_empty());
+    assert!(e_ord_off.written_anchors_snapshot().is_empty());
+
+    // Re-enabling ordinary UAV tracking records the placed interval on the next dispatch.
+    rt_control.set_diag_shadow_ordinary_uav_enabled(true);
+    unsafe {
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert_eq!(
+        e_ord_off.written_intervals_snapshot(),
+        vec![(0x1000, 0x3000)]
+    );
+
+    // 4. Verify bounded 8-entry shadow diag ring cap on both RT dispatches and shadow copies!
+    crate::cmdlist::shadow_arena::clear_shadow_diag_ring_for_test();
+    let cmd = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    for i in 0..12u64 {
+        crate::cmdlist::shadow_arena::record_shadow_rt_dispatch_diag(
+            Some([i as u8; 32]),
+            "rt_va_builder",
+            [i as u32 + 1, 1, 1],
+            2,
+        );
+        emit_shadow_aware_buffer_copy(
+            &*host,
+            cmd,
+            CommandListKind::Graphics,
+            BufferCopy::new(
+                BufferRange::new(coarse_loop1_slab, 0x4000, 64 + i),
+                raw_buf,
+                i * 128,
+            ),
+            Some(shadow_arena.as_ref()),
+            true,
+        )
+        .expect("emit ring copy");
+    }
+    host.end_command_list(cmd).unwrap();
+    host.destroy_command_list(cmd);
+    let snap = crate::cmdlist::shadow_arena::snapshot_shadow_diag_ring();
+    assert_eq!(snap.rt_dispatches.len(), 8);
+    assert_eq!(snap.rt_dispatches[0].grid, [5, 1, 1]);
+    assert_eq!(snap.rt_dispatches[7].grid, [12, 1, 1]);
+    assert_eq!(snap.shadow_copies.len(), 8);
+    assert_eq!(snap.shadow_copies[0].len, 68);
+    assert_eq!(snap.shadow_copies[7].len, 75);
+}
+
+#[test]
+fn shadow_arena_replay_materialization_pins_recording_epoch_across_concurrent_evict() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hook_host = Arc::new(ShadowHookHost::new());
+    let host: Arc<dyn HostGpu> = hook_host.clone();
+    let dev = crate::device::create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        crate::device::DeviceOrigin::Xbox,
+    );
+    dev.state
+        .rt_control
+        .set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+
+    let slab_va = 0x6_A000_0000u64;
+    let slab_size = 65536u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    dev.state
+        .buffer_addrs
+        .insert_uma_slab(slab_va, slab_size, slab_buf);
+
+    let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::clone(&dev.state.descriptors),
+        Arc::clone(&dev.state.buffer_addrs),
+        Arc::clone(&dev.state.dual_depth_uav_textures),
+        Some(Arc::clone(&dev.state.uma_importer)),
+        None,
+        Arc::clone(&dev.state.deferred_host_handle_reaper),
+        Some(Arc::clone(&dev.state.device_timeline)),
+        Some(Arc::clone(&dev.state.va_table)),
+        Arc::clone(&dev.state.rt_control),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cl");
+    cl.state
+        .set_shadow_arena(Arc::clone(&dev.state.shadow_arena));
+
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &dev.state.deferred_host_handle_reaper,
+        &[gantry_host_api::pipeline::RootParameter::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+    );
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(pso);
+        rec.compute_root.params = vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }];
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = 1u64 << 0;
+        rec.compute_pso_mutating_unknown_root = false;
+    }
+
+    unsafe {
+        cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, slab_va + 256);
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+        assert_eq!(((*cl.vtbl).close)(cl.as_void_ptr()), crate::com::S_OK);
+    }
+
+    let chunk_id = dev
+        .state
+        .shadow_arena
+        .get(slab_buf)
+        .expect("shadow live")
+        .chunks[0]
+        .buffer_id;
+
+    let queue = crate::queue::new_command_queue_for_origin(
+        Arc::clone(&host),
+        Arc::clone(&dev.state.upload_tracker),
+        crate::types::D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+        crate::device::DeviceOrigin::Xbox,
+    );
+
+    // 1. First submission transitions and retires CL's initial recording epoch (ticket = 1).
+    let list_once = [cl.as_void_ptr()];
+    unsafe {
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, list_once.as_ptr());
+    }
+    assert!(
+        cl.state.recording.lock().unwrap().recording_epoch.is_none(),
+        "initial recording epoch must be consumed by first submission"
+    );
+
+    // 2. Hold the queue timeline fence at ticket 1 so submission #2 (resubmit replay, ticket = 2)
+    //    stays in flight after `HostGpu::submit`, AND inject a concurrent `evict_shadow` +
+    //    `reap_completed` right inside replay materialization (`set_root_descriptor`)!
+    *hook_host.hold_fence_at.lock().unwrap() = Some(1);
+    let sa_hook = Arc::clone(&dev.state.shadow_arena);
+    let reaper_hook = Arc::clone(&dev.state.deferred_buffer_reaper);
+    let host_hook = Arc::clone(&host);
+    let evicted_during_replay = Arc::new(AtomicBool::new(false));
+    let evicted_flag = Arc::clone(&evicted_during_replay);
+    *hook_host.set_root_descriptor_hook.lock().unwrap() = Some(Box::new(move |_, _| {
+        assert!(sa_hook.evict_shadow(slab_buf));
+        let reaped = reaper_hook.reap_completed(&*host_hook);
+        assert_eq!(
+            reaped, 0,
+            "evicted shadow chunk must NOT be reaped while replay recording epoch is pinned"
+        );
+        evicted_flag.store(true, Ordering::Release);
+    }));
+
+    unsafe {
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, list_once.as_ptr());
+    }
+    assert!(
+        evicted_during_replay.load(Ordering::Acquire),
+        "replay materialization must have invoked set_root_descriptor hook"
+    );
+
+    // While replayed submission #2 (ticket 2) is still in flight (fence held at 1), the evicted
+    // shadow chunk MUST remain deferred in `DeferredBufferReaper` and NOT destroyed!
+    assert_eq!(dev.state.deferred_buffer_reaper.reap_completed(&*host), 0);
+    assert!(dev.state.deferred_buffer_reaper.pending_count() >= 1);
+    assert!(
+        !hook_host
+            .destroyed_buffers
+            .lock()
+            .unwrap()
+            .contains(&chunk_id),
+        "shadow chunk referenced by in-flight replayed submission must NEVER be destroyed early"
+    );
+
+    // 3. Once the GPU retires ticket 2 (release fence hold), `reap_completed` destroys the chunk!
+    *hook_host.hold_fence_at.lock().unwrap() = None;
+    assert!(dev.state.deferred_buffer_reaper.reap_completed(&*host) >= 1);
+    assert_eq!(dev.state.deferred_buffer_reaper.pending_count(), 0);
+    assert!(
+        hook_host
+            .destroyed_buffers
+            .lock()
+            .unwrap()
+            .contains(&chunk_id),
+        "shadow chunk must be destroyed cleanly once replayed submission retires"
+    );
+
+    // 4. Error during replay materialization MUST release the pinned epoch via RAII `Drop` so
+    //    subsequent retirements are not permanently blocked!
+    let _ = dev
+        .state
+        .shadow_arena
+        .ensure_shadow(slab_buf)
+        .expect("re-shadow");
+    let chunk_id2 = dev.state.shadow_arena.get(slab_buf).unwrap().chunks[0].buffer_id;
+    let sa_hook2 = Arc::clone(&dev.state.shadow_arena);
+    *hook_host.set_root_descriptor_hook.lock().unwrap() = Some(Box::new(move |_, _| {
+        assert!(sa_hook2.evict_shadow(slab_buf));
+    }));
+    *hook_host.end_cmd_error.lock().unwrap() = Some(GpuError::OutOfMemory);
+    unsafe {
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, list_once.as_ptr());
+    }
+    // Since replay failed before submit, `ReplayEpochPinGuard` dropped and released its epoch ->
+    // `reap_completed` can immediately destroy `chunk_id2`!
+    assert_eq!(dev.state.deferred_buffer_reaper.reap_completed(&*host), 1);
+    assert_eq!(dev.state.deferred_buffer_reaper.pending_count(), 0);
+    assert!(
+        hook_host
+            .destroyed_buffers
+            .lock()
+            .unwrap()
+            .contains(&chunk_id2)
+    );
 }

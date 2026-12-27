@@ -794,6 +794,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
     let zero_unbound_params = admitted.zero_unbound_params;
     let use_shadow_safe_va_table = admitted.use_shadow_safe_va_table;
     let pending_written = admitted.pending_written;
+    let admitted_via_shadow = admitted.admitted_via_shadow;
     if rec.compute_pso_uses_va_translated_bda
         && let crate::rt_control::RtGateDecision::Skip {
             kind,
@@ -888,7 +889,27 @@ pub(super) unsafe fn cmd_dispatch_inner(
     }
     match &r {
         Ok(()) => {
-            pending_written.commit(obj.state.shadow_arena().map(Arc::as_ref));
+            let active_sa = obj.state.shadow_arena().map(Arc::as_ref);
+            pending_written.commit(
+                active_sa,
+                obj.state.rt_control.diag_shadow_anchors_enabled(),
+            );
+            if shadow_mode && (rec.compute_pso_uses_va_translated_bda || admitted_via_shadow) {
+                let kind = if rec.compute_pso_uses_va_translated_bda {
+                    crate::rt_control::RtPassKind::from_bvh_flag(
+                        rec.compute_pso_uses_bvh_software_traversal,
+                    )
+                    .as_str()
+                } else {
+                    "shadow_psb"
+                };
+                super::shadow_arena::record_shadow_rt_dispatch_diag(
+                    rec.compute_pso_shader_digest,
+                    kind,
+                    [gx, gy, gz],
+                    active_sa.map_or(0, super::shadow_arena::ShadowArenaOwner::live_slab_count),
+                );
+            }
             rec.push_replay_op(ReplayOp::Dispatch(args));
             rec.increment_active_segment_dispatch_count();
             let ordinal = crate::trace::record_compute_dispatch_with_ordinal();

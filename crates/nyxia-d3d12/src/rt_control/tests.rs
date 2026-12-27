@@ -1269,6 +1269,47 @@ fn parse_diag_shadow_loop3_enabled_defaults_true_and_parses_false_tokens() {
 }
 
 #[test]
+fn parse_diag_shadow_anchors_and_ordinary_uav_toggles_default_true_and_parse_false_tokens() {
+    for (parse_fn, _env_name) in [
+        (
+            parse_diag_shadow_anchors_enabled as fn(Option<&str>) -> bool,
+            DIAG_SHADOW_ANCHORS_ENV,
+        ),
+        (
+            parse_diag_shadow_ordinary_uav_enabled as fn(Option<&str>) -> bool,
+            DIAG_SHADOW_ORDINARY_UAV_ENV,
+        ),
+    ] {
+        assert!(parse_fn(None));
+        assert!(parse_fn(Some("")));
+        assert!(parse_fn(Some("   ")));
+        assert!(parse_fn(Some("1")));
+        assert!(parse_fn(Some("true")));
+        assert!(parse_fn(Some("ON")));
+        assert!(parse_fn(Some("yes")));
+        assert!(!parse_fn(Some("0")));
+        assert!(!parse_fn(Some("false")));
+        assert!(!parse_fn(Some("  FALSE  ")));
+        assert!(!parse_fn(Some("off")));
+        assert!(!parse_fn(Some("OFF")));
+        assert!(!parse_fn(Some("no")));
+    }
+
+    let state = RtControlState::with_config(RtControlConfig::default());
+    assert!(state.diag_shadow_anchors_enabled());
+    assert!(state.diag_shadow_ordinary_uav_enabled());
+    state.set_diag_shadow_anchors_enabled(false);
+    assert!(!state.diag_shadow_anchors_enabled());
+    state.set_diag_shadow_anchors_enabled(true);
+    assert!(state.diag_shadow_anchors_enabled());
+
+    state.set_diag_shadow_ordinary_uav_enabled(false);
+    assert!(!state.diag_shadow_ordinary_uav_enabled());
+    state.set_diag_shadow_ordinary_uav_enabled(true);
+    assert!(state.diag_shadow_ordinary_uav_enabled());
+}
+
+#[test]
 fn rt_timestamps_histogram_percentiles_are_accurate_and_monotonic() {
     use super::timestamps::{RtTimestampDispatchTag, RtTimestampsSnapshot};
 

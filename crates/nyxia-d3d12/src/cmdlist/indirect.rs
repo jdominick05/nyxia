@@ -632,6 +632,7 @@ fn execute_single_arg_dispatch(
     let zero_unbound_params = admitted.zero_unbound_params;
     let use_shadow_safe_va_table = admitted.use_shadow_safe_va_table;
     let mut pending_written = Some(admitted.pending_written);
+    let admitted_via_shadow = admitted.admitted_via_shadow;
     if rec.compute_pso_uses_va_translated_bda
         && let crate::rt_control::RtGateDecision::Skip {
             kind,
@@ -740,7 +741,30 @@ fn execute_single_arg_dispatch(
         match res {
             Ok(()) => {
                 if let Some(pw) = pending_written.take() {
-                    pw.commit(obj.state.shadow_arena().map(Arc::as_ref));
+                    let active_sa = obj.state.shadow_arena().map(Arc::as_ref);
+                    pw.commit(
+                        active_sa,
+                        obj.state.rt_control.diag_shadow_anchors_enabled(),
+                    );
+                    if shadow_mode
+                        && (rec.compute_pso_uses_va_translated_bda || admitted_via_shadow)
+                    {
+                        let kind = if rec.compute_pso_uses_va_translated_bda {
+                            crate::rt_control::RtPassKind::from_bvh_flag(
+                                rec.compute_pso_uses_bvh_software_traversal,
+                            )
+                            .as_str()
+                        } else {
+                            "shadow_psb"
+                        };
+                        super::shadow_arena::record_shadow_rt_dispatch_diag(
+                            rec.compute_pso_shader_digest,
+                            kind,
+                            [max_command_count, 0, 0],
+                            active_sa
+                                .map_or(0, super::shadow_arena::ShadowArenaOwner::live_slab_count),
+                        );
+                    }
                 }
                 rec.push_replay_op(ReplayOp::DispatchIndirect(final_addr));
                 rec.increment_active_segment_dispatch_count();
@@ -801,7 +825,27 @@ fn execute_single_arg_dispatch(
     match res {
         Ok(()) => {
             if let Some(pw) = pending_written.take() {
-                pw.commit(obj.state.shadow_arena().map(Arc::as_ref));
+                let active_sa = obj.state.shadow_arena().map(Arc::as_ref);
+                pw.commit(
+                    active_sa,
+                    obj.state.rt_control.diag_shadow_anchors_enabled(),
+                );
+                if shadow_mode && (rec.compute_pso_uses_va_translated_bda || admitted_via_shadow) {
+                    let kind = if rec.compute_pso_uses_va_translated_bda {
+                        crate::rt_control::RtPassKind::from_bvh_flag(
+                            rec.compute_pso_uses_bvh_software_traversal,
+                        )
+                        .as_str()
+                    } else {
+                        "shadow_psb"
+                    };
+                    super::shadow_arena::record_shadow_rt_dispatch_diag(
+                        rec.compute_pso_shader_digest,
+                        kind,
+                        [max_command_count, 0, 0],
+                        active_sa.map_or(0, super::shadow_arena::ShadowArenaOwner::live_slab_count),
+                    );
+                }
             }
             if let Some(slot) = ts_slot {
                 rec.end_rt_dispatch_timestamp(
@@ -905,7 +949,32 @@ fn execute_single_arg_dispatch(
                 match entry_res {
                     Ok(()) => {
                         if let Some(pw) = pending_written.take() {
-                            pw.commit(obj.state.shadow_arena().map(Arc::as_ref));
+                            let active_sa = obj.state.shadow_arena().map(Arc::as_ref);
+                            pw.commit(
+                                active_sa,
+                                obj.state.rt_control.diag_shadow_anchors_enabled(),
+                            );
+                            if shadow_mode
+                                && (rec.compute_pso_uses_va_translated_bda || admitted_via_shadow)
+                            {
+                                let kind = if rec.compute_pso_uses_va_translated_bda {
+                                    crate::rt_control::RtPassKind::from_bvh_flag(
+                                        rec.compute_pso_uses_bvh_software_traversal,
+                                    )
+                                    .as_str()
+                                } else {
+                                    "shadow_psb"
+                                };
+                                super::shadow_arena::record_shadow_rt_dispatch_diag(
+                                    rec.compute_pso_shader_digest,
+                                    kind,
+                                    [max_command_count, 0, 0],
+                                    active_sa.map_or(
+                                        0,
+                                        super::shadow_arena::ShadowArenaOwner::live_slab_count,
+                                    ),
+                                );
+                            }
                         }
                         let actual_addr = if i == 0 { base_addr } else { entry_addr };
                         rec.push_replay_op(ReplayOp::DispatchIndirect(actual_addr));
@@ -1136,8 +1205,8 @@ fn execute_multi_arg_cpu_expanded(
                         rec.compute_pso_mutating_va_translated,
                         &rec.compute_pso_mutating_root_const_va_pairs,
                         None,
-                        None,
                         obj.state.rt_control.diag_shadow_loop3_enabled(),
+                        obj.state.rt_control.diag_shadow_ordinary_uav_enabled(),
                         &rec.compute_root,
                         obj.state.shadow_arena().map(Arc::as_ref),
                     ) {

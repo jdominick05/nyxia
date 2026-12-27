@@ -150,6 +150,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_buffer_region(
         cmd_kind,
         copy,
         active_shadow,
+        obj.state.rt_control.diag_shadow_anchors_enabled(),
     );
     // Retain the original (pre-redirect) `BufferCopy` in `replay_ops` so replaying after shadow
     // creation, refresh, or eviction resolves against the live `ShadowArenaOwner` state (`#1054`).
@@ -838,6 +839,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
                 cmd_kind,
                 copy,
                 active_shadow,
+                obj.state.rt_control.diag_shadow_anchors_enabled(),
             );
             // Retain the original (pre-redirect) `BufferCopy` in `replay_ops` so replaying after
             // shadow creation, refresh, or eviction resolves against live shadow state (`#1054`).
