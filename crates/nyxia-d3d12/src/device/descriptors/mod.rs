@@ -9,7 +9,10 @@ mod views;
 pub(super) use crate::format_name::format_name;
 
 #[allow(unused_imports)]
+#[cfg(not(test))]
 pub(super) use copy::{DescriptorCopyChunk, copy_host_descriptor_chunks};
+#[cfg(test)]
+pub(crate) use copy::{DescriptorCopyChunk, copy_host_descriptor_chunks};
 pub(super) use copy::{
     dev_copy_descriptors, dev_copy_descriptors_simple, write_shader_descriptor,
     write_shader_descriptor_with_buffer_meta, write_shader_descriptor_with_uav_subresource,

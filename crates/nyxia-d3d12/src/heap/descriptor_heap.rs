@@ -285,6 +285,7 @@ pub(crate) fn new_descriptor_heap_with_last_synced(
         desc,
         host_heap: owned_host_heap.clone(),
         slots: RwLock::new(slots),
+        texture_view_slots: RwLock::new(HashMap::new()),
         uav_subresources: RwLock::new(HashMap::new()),
         buffer_view_meta: RwLock::new(HashMap::new()),
         last_reconciled_shadow_gen: AtomicU64::new(0),

@@ -23,13 +23,17 @@ use crate::types::{
 use super::super::{DeviceState, InlineTextureKey, TextureVaEntry};
 use super::{GantryResourceDesc, d3d12_resource_desc_to_gantry};
 
-/// Default byte budget for cached inline Xbox textures (`2048 MiB`).
-/// Set `NYXIA_INLINE_TEXTURE_BUDGET_MB=0` to disable byte-budget eviction (debugging).
-pub const DEFAULT_INLINE_TEXTURE_BUDGET_BYTES: u64 = 2048 * 1024 * 1024;
+/// Default byte budget for cached inline Xbox textures (`0` = unbounded / opt-in).
+/// Set `NYXIA_INLINE_TEXTURE_BUDGET_MB=<N>` to enable byte-budget LRU eviction.
+pub const DEFAULT_INLINE_TEXTURE_BUDGET_BYTES: u64 = 0;
 
-/// Default maximum number of live cached inline Xbox textures (`8192`).
-/// Set `NYXIA_INLINE_TEXTURE_MAX_ENTRIES=0` to disable entry-count eviction (debugging).
-pub const DEFAULT_INLINE_TEXTURE_MAX_ENTRIES: usize = 8192;
+/// Default maximum number of live cached inline Xbox textures (`0` = unbounded / opt-in).
+/// Set `NYXIA_INLINE_TEXTURE_MAX_ENTRIES=<N>` to enable entry-count LRU eviction.
+pub const DEFAULT_INLINE_TEXTURE_MAX_ENTRIES: usize = 0;
+
+/// Upper bound on view invalidation / scrub retry passes so sustained concurrent view
+/// creation cannot spin indefinitely (`#1087`).
+const MAX_SCRUB_PASSES: usize = 4;
 
 /// Parse `NYXIA_INLINE_TEXTURE_BUDGET_MB` into bytes (`0` = unbounded).
 #[must_use]
@@ -364,18 +368,23 @@ impl InlineTextureCache {
         (None, victims)
     }
 
-    /// Scrub every view attached to the given pending `retire_ids` from `DescriptorRegistry`
-    /// strictly outside `inner`, looping until no newly registered views remain unscrubbed.
-    fn scrub_retired_views_until_clean(&self, host: &dyn HostGpu, retire_ids: &[u64]) {
+    /// Invalidate CPU descriptor tokens for every view attached to the given pending `retire_ids`
+    /// strictly outside `inner` without calling `host.write_descriptors` on live shader-visible
+    /// heaps (`#1087`).
+    ///
+    /// Bounded to [`MAX_SCRUB_PASSES`] passes so sustained concurrent view creation cannot spin
+    /// indefinitely. Any view registered after this step stays attached to `pending_retired` and
+    /// will be scrubbed and destroyed during [`Self::reap_completed`] once the timeline completes.
+    fn invalidate_retired_view_tokens_bounded(&self, retire_ids: &[u64]) {
         if retire_ids.is_empty() {
             return;
         }
         let Some(descriptors) = self.descriptors.upgrade() else {
             return;
         };
-        let mut scrubbed_views = HashSet::new();
-        loop {
-            let to_scrub: HashSet<TextureViewId> = {
+        let mut invalidated_views = HashSet::new();
+        for _ in 0..MAX_SCRUB_PASSES {
+            let to_invalidate: HashSet<TextureViewId> = {
                 let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 if inner.closed || inner.quiesce_failed {
                     return;
@@ -384,7 +393,7 @@ impl InlineTextureCache {
                 for pending in &inner.pending_retired {
                     if retire_ids.contains(&pending.retire_id) {
                         for &view_id in &pending.view_ids {
-                            if !scrubbed_views.contains(&view_id) {
+                            if !invalidated_views.contains(&view_id) {
                                 unscrubbed.insert(view_id);
                             }
                         }
@@ -392,11 +401,11 @@ impl InlineTextureCache {
                 }
                 unscrubbed
             };
-            if to_scrub.is_empty() {
+            if to_invalidate.is_empty() {
                 return;
             }
-            let _ = descriptors.scrub_texture_views(host, &to_scrub);
-            scrubbed_views.extend(to_scrub);
+            let _ = descriptors.invalidate_texture_view_tokens(&to_invalidate);
+            invalidated_views.extend(to_invalidate);
         }
     }
 
@@ -533,7 +542,8 @@ impl InlineTextureCache {
         }
         let mut scrubbed_views = HashSet::new();
         let descriptors = self.descriptors.upgrade();
-        let ready: Vec<PendingRetiredInlineTexture> = loop {
+        let mut ready: Vec<PendingRetiredInlineTexture> = Vec::new();
+        for pass in 0..=MAX_SCRUB_PASSES {
             let (to_scrub, extracted) = {
                 let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 if inner.quiesce_failed || inner.closed {
@@ -551,31 +561,45 @@ impl InlineTextureCache {
                         }
                     }
                 }
-                if !unscrubbed.is_empty() {
-                    (unscrubbed, None)
-                } else {
+                if unscrubbed.is_empty() || pass == MAX_SCRUB_PASSES {
+                    // Extract every reaping entry whose views have all been scrubbed; leave any
+                    // entry that still gained an unscrubbed late view at the pass cap armed for
+                    // the next `reap_completed` call so no view is ever destroyed unscrubbed.
                     let mut extracted = Vec::new();
                     let mut i = 0;
                     while i < inner.pending_retired.len() {
-                        if inner.pending_retired[i].reaping
-                            && reaping_ids.contains(&inner.pending_retired[i].retire_id)
-                        {
+                        let is_target = inner.pending_retired[i].reaping
+                            && reaping_ids.contains(&inner.pending_retired[i].retire_id);
+                        if !is_target {
+                            i += 1;
+                            continue;
+                        }
+                        let all_scrubbed = descriptors.is_none()
+                            || inner.pending_retired[i]
+                                .view_ids
+                                .iter()
+                                .all(|v| scrubbed_views.contains(v));
+                        if all_scrubbed {
                             extracted.push(inner.pending_retired.swap_remove(i));
                         } else {
+                            inner.pending_retired[i].reaping = false;
                             i += 1;
                         }
                     }
                     (HashSet::new(), Some(extracted))
+                } else {
+                    (unscrubbed, None)
                 }
             };
             if let Some(extracted) = extracted {
-                break extracted;
+                ready = extracted;
+                break;
             }
             if let Some(ref registry) = descriptors {
                 let _ = registry.scrub_texture_views(host, &to_scrub);
             }
             scrubbed_views.extend(to_scrub);
-        };
+        }
         if ready.is_empty() {
             return 0;
         }
@@ -885,13 +909,12 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
                 state.upload_tracker.unregister_inline_xbox_texture(b);
             }
         }
-        // Scrub evicted views from `DescriptorRegistry` strictly BEFORE snapshotting
-        // `(retire_epoch, tickets)` so no command list recorded after the scrub can bind or copy
-        // an evicted view handle, and every command list recorded before it is covered by the
-        // snapshot.
+        // Invalidate evicted views' CPU tokens strictly BEFORE snapshotting
+        // `(retire_epoch, tickets)` without mutating live shader-visible GPU descriptor heaps.
+        // Host descriptor scrubbing runs later during `reap_completed` after the timeline completes.
         state
             .xbox_inline_textures
-            .scrub_retired_views_until_clean(&*state.host, &retire_ids);
+            .invalidate_retired_view_tokens_bounded(&retire_ids);
         // Strict `DeviceTimeline` invariant: read `current_epoch()` BEFORE `snapshot_tickets()`
         // so any active recording command list is tracked in either `active` or `in_flight`.
         let retire_epoch = state.device_timeline.current_epoch();

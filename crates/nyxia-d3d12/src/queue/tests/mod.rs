@@ -7439,6 +7439,7 @@ mod issue_1038_tests {
                 ))),
                 cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
                 slots: std::sync::RwLock::new(slots),
+                texture_view_slots: std::sync::RwLock::new(std::collections::HashMap::new()),
                 uav_subresources: std::sync::RwLock::new(std::collections::HashMap::new()),
                 buffer_view_meta: std::sync::RwLock::new(std::collections::HashMap::new()),
                 last_reconciled_shadow_gen: AtomicU64::new(0),

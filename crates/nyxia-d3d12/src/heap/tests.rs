@@ -32,6 +32,7 @@ fn test_entry(count: u32) -> Arc<HeapEntry> {
         },
         host_heap: None,
         slots: RwLock::new(slots),
+        texture_view_slots: RwLock::new(HashMap::new()),
         uav_subresources: RwLock::new(HashMap::new()),
         buffer_view_meta: RwLock::new(HashMap::new()),
         last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -52,6 +53,7 @@ fn placed_entry(count: u32, address: usize) -> Arc<HeapEntry> {
         },
         host_heap: None,
         slots: RwLock::new(slots),
+        texture_view_slots: RwLock::new(HashMap::new()),
         uav_subresources: RwLock::new(HashMap::new()),
         buffer_view_meta: RwLock::new(HashMap::new()),
         last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -477,6 +479,7 @@ fn malformed_backing_ranges_fail_closed() {
             },
             host_heap: None,
             slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
+            texture_view_slots: RwLock::new(HashMap::new()),
             uav_subresources: RwLock::new(HashMap::new()),
             buffer_view_meta: RwLock::new(HashMap::new()),
             last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -1123,6 +1126,7 @@ fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
                     ),
                 )),
                 slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
+                texture_view_slots: RwLock::new(HashMap::new()),
                 uav_subresources: RwLock::new(HashMap::new()),
                 buffer_view_meta: RwLock::new(HashMap::new()),
                 last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -1150,6 +1154,7 @@ fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
                     ),
                 )),
                 slots: RwLock::new(slots),
+                texture_view_slots: RwLock::new(HashMap::new()),
                 uav_subresources: RwLock::new(HashMap::new()),
                 buffer_view_meta: RwLock::new(HashMap::new()),
                 last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -1254,7 +1259,7 @@ fn scrub_texture_views_covers_detached_cbv_srv_uav_heap_and_prunes_dead_weak() {
 
     let entry = new_test_heap_entry(&host, 4);
     let id = registry.insert(Arc::clone(&entry)).expect("insert");
-    entry.slots.write().unwrap()[0] = CpuDescriptorSlot::Shader(Descriptor::Texture(view));
+    entry.set_slot_tracked(0, CpuDescriptorSlot::Shader(Descriptor::Texture(view)));
     registry.remove(id);
     assert!(registry.get(id).is_none());
 
@@ -1269,4 +1274,166 @@ fn scrub_texture_views_covers_detached_cbv_srv_uav_heap_and_prunes_dead_weak() {
     let replacement = new_test_heap_entry(&host, 4);
     let _ = registry.insert(replacement).expect("insert replacement");
     assert_eq!(registry.all_cbv_srv_uav_heaps.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn reverse_index_scrub_and_token_invalidation_on_large_heap_with_overwrites_and_copy() {
+    use crate::device::DeviceOrigin;
+    use crate::device::descriptors::{DescriptorCopyChunk, copy_host_descriptor_chunks};
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::resource::{TextureDesc, TextureUsage, TextureViewDesc};
+
+    const HEAP_SLOTS: u32 = 65_536;
+    const TOKEN_COUNT: usize = 10_000;
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let registry = DescriptorRegistry::new();
+
+    let make_view = || {
+        let tex = host
+            .create_texture(&TextureDesc::texture_2d(
+                2,
+                2,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        host.create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+            .unwrap()
+    };
+
+    let v_dead = make_view();
+    let v_overwrite = make_view();
+    let v_copied = make_view();
+
+    let src = new_test_heap_entry(&host, 8);
+    let dst = new_test_heap_entry(&host, 64);
+    let big = test_entry(HEAP_SLOTS);
+    registry.insert(Arc::clone(&src)).expect("insert src");
+    registry.insert(Arc::clone(&dst)).expect("insert dst");
+    registry.insert(Arc::clone(&big)).expect("insert big");
+
+    // Place v_dead in slots 10, 11, and 60_000 of the 65,536-slot heap; overwrite slot 11 with
+    // v_overwrite so the reverse index must stop tracking v_dead at slot 11 while keeping slots
+    // 10 and 60_000.
+    big.set_slot_tracked(10, CpuDescriptorSlot::Shader(Descriptor::Texture(v_dead)));
+    big.set_slot_tracked(11, CpuDescriptorSlot::Shader(Descriptor::Texture(v_dead)));
+    big.set_slot_tracked(
+        60_000,
+        CpuDescriptorSlot::Shader(Descriptor::Texture(v_dead)),
+    );
+    big.set_slot_tracked(
+        11,
+        CpuDescriptorSlot::Shader(Descriptor::Texture(v_overwrite)),
+    );
+
+    // Copy v_copied into slot 32 of `dst` via CopyDescriptors path, then overwrite slot 32 with
+    // v_dead via CopyDescriptors to verify reverse index tracks copies and overwrites.
+    src.set_slot_tracked(0, CpuDescriptorSlot::Shader(Descriptor::Texture(v_copied)));
+    src.set_slot_tracked(1, CpuDescriptorSlot::Shader(Descriptor::Texture(v_dead)));
+    let copy_v_copied = vec![DescriptorCopyChunk {
+        dst_entry: Arc::clone(&dst),
+        dst_slot: 32,
+        src_entry: Arc::clone(&src),
+        src_slot: 0,
+        count: 1,
+    }];
+    assert!(copy_host_descriptor_chunks(
+        &*host,
+        &registry,
+        DeviceOrigin::Windows,
+        &copy_v_copied,
+        1
+    ));
+    assert_eq!(
+        dst.texture_view_slots
+            .read()
+            .unwrap()
+            .get(&v_copied)
+            .map(HashSet::len),
+        Some(1)
+    );
+    let overwrite_copy = vec![DescriptorCopyChunk {
+        dst_entry: Arc::clone(&dst),
+        dst_slot: 32,
+        src_entry: Arc::clone(&src),
+        src_slot: 1,
+        count: 1,
+    }];
+    assert!(copy_host_descriptor_chunks(
+        &*host,
+        &registry,
+        DeviceOrigin::Windows,
+        &overwrite_copy,
+        1
+    ));
+    assert!(
+        !dst.texture_view_slots
+            .read()
+            .unwrap()
+            .contains_key(&v_copied),
+        "overwritten slot must be removed from v_copied reverse index"
+    );
+
+    // Intern many unrelated buffer tokens plus one token for v_dead.
+    for i in 0..TOKEN_COUNT {
+        let bv = BufferView::raw((i as u64 + 1) * 256, 256);
+        let _ = registry
+            .intern_xbox_token(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                Descriptor::Buffer(bv),
+                None,
+            )
+            .expect("intern buffer token");
+    }
+    let dead_token = registry
+        .intern_xbox_token(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            Descriptor::Texture(v_dead),
+            None,
+        )
+        .expect("intern dead view token");
+    let (tok_id, tok_gen, _) = decode_xbox_desc_token(dead_token).expect("decode dead token");
+    assert!(
+        registry
+            .tokens
+            .read()
+            .unwrap()
+            .resolve(tok_id, tok_gen, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            .is_some()
+    );
+
+    // CPU-only token invalidation must clear v_dead token without touching heap slots.
+    let dead = HashSet::from([v_dead]);
+    assert_eq!(registry.invalidate_texture_view_tokens(&dead), 1);
+    assert!(
+        registry
+            .tokens
+            .read()
+            .unwrap()
+            .resolve(tok_id, tok_gen, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            .is_none()
+    );
+    assert_eq!(
+        big.slots.read().unwrap()[10],
+        CpuDescriptorSlot::Shader(Descriptor::Texture(v_dead))
+    );
+
+    // Scrubbing dead view must hit src[1], dst[32], and big[10, 60_000] = 4 slots without scanning
+    // all 65,536 slots, leaving big[11] (v_overwrite) untouched.
+    let null_slot = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0, 0)));
+    assert_eq!(registry.scrub_texture_views(&*host, &dead), 4);
+    assert_eq!(src.slots.read().unwrap()[1], null_slot);
+    assert_eq!(dst.slots.read().unwrap()[32], null_slot);
+    assert_eq!(big.slots.read().unwrap()[10], CpuDescriptorSlot::Empty);
+    assert_eq!(big.slots.read().unwrap()[60_000], CpuDescriptorSlot::Empty);
+    assert_eq!(
+        big.slots.read().unwrap()[11],
+        CpuDescriptorSlot::Shader(Descriptor::Texture(v_overwrite))
+    );
+    assert!(!big.texture_view_slots.read().unwrap().contains_key(&v_dead));
+    assert!(!dst.texture_view_slots.read().unwrap().contains_key(&v_dead));
 }
